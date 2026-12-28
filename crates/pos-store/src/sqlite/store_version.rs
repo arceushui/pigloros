@@ -339,6 +339,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_log_is_not_folded_into_a_database_refused_before_its_version_is_read() -> TestResult {
+        let source = tempfile::tempdir()?;
+        let writer = Connection::open(source.path().join("store.db"))?;
+        writer.execute_batch(
+            "PRAGMA encoding = 'UTF-16le'; PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER)",
+        )?;
+        // The writer is still open, so this copy is what a crash leaves.
+        let copy = tempfile::tempdir()?;
+        for name in ["store.db", "store.db-wal"] {
+            std::fs::copy(source.path().join(name), copy.path().join(name))?;
+        }
+        drop(writer);
+        let before = files(copy.path())?;
+        let error = SqliteStore::open(text(&copy.path().join("store.db"))?)
+            .err()
+            .ok_or("a UTF-16 database opened")?;
+        assert!(error.to_string().contains("encoding"), "{error}");
+        let after = files(copy.path())?;
+        assert_eq!(after.get("store.db"), before.get("store.db"));
+        assert_eq!(after.get("store.db-wal"), before.get("store.db-wal"));
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_log_is_not_folded_into_a_database_whose_version_cannot_be_read() -> TestResult {

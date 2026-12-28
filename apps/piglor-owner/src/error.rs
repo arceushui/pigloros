@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use pos_core::StoreVersionRefusalV1;
 use pos_owner_adapter::root::OwnerRootErrorV1;
 use pos_owner_bridge::BridgeError;
 
@@ -71,11 +72,15 @@ pub enum CliError {
     /// A data key of the subject is pending destruction under another
     /// authorization.
     DestructionConflict,
+    /// The database is newer than this program.
+    StoreNewer,
+    /// The database was not made by this version of the program.
+    StoreNotThisVersion,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -107,10 +112,12 @@ impl CliError {
         Self::AlreadyEnrolled,
         Self::DestructionFailed,
         Self::DestructionConflict,
+        Self::StoreNewer,
+        Self::StoreNotThisVersion,
     ];
 
     /// The fixed text of each kind, in declaration order.
-    const TEXTS: [&str; 31] = [
+    const TEXTS: [&str; 33] = [
         "missing command",
         "unknown command",
         "missing argument",
@@ -142,6 +149,8 @@ impl CliError {
         "already enrolled",
         "destruction failed",
         "destruction pending under another authorization",
+        "the database is newer than this program",
+        "the database was not made by this version of the program",
     ];
 
     /// The fixed text after `error: `.
@@ -196,6 +205,14 @@ const fn root_refusal(error: OwnerRootErrorV1) -> CliError {
         OwnerRootErrorV1::ErasureFenceUnreadable => CliError::ErasureFenceUnreadable,
         OwnerRootErrorV1::InterfaceUnavailable => CliError::InterfaceUnavailable,
         OwnerRootErrorV1::SigningIdentityRefused => CliError::SigningIdentityRefused,
+        OwnerRootErrorV1::StoreVersion(refusal) => version_refusal(refusal),
+    }
+}
+
+const fn version_refusal(refusal: StoreVersionRefusalV1) -> CliError {
+    match refusal {
+        StoreVersionRefusalV1::Newer { .. } => CliError::StoreNewer,
+        StoreVersionRefusalV1::NotThisVersion { .. } => CliError::StoreNotThisVersion,
     }
 }
 
@@ -256,6 +273,8 @@ mod tests {
             CliError::AlreadyEnrolled => (28, 1),
             CliError::DestructionFailed => (29, 1),
             CliError::DestructionConflict => (30, 1),
+            CliError::StoreNewer => (31, 1),
+            CliError::StoreNotThisVersion => (32, 1),
         }
     }
 
@@ -277,6 +296,14 @@ mod tests {
             (
                 OwnerRootErrorV1::SigningIdentityRefused,
                 CliError::SigningIdentityRefused,
+            ),
+            (
+                OwnerRootErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { found: 2 }),
+                CliError::StoreNewer,
+            ),
+            (
+                OwnerRootErrorV1::StoreVersion(StoreVersionRefusalV1::NotThisVersion { found: 0 }),
+                CliError::StoreNotThisVersion,
             ),
         ];
         for (error, kind) in cases {
@@ -318,6 +345,8 @@ mod tests {
             "already enrolled",
             "destruction failed",
             "destruction pending under another authorization",
+            "the database is newer than this program",
+            "the database was not made by this version of the program",
         ];
         for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
             assert_eq!(kind.text(), text);
@@ -326,7 +355,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 31);
+        assert_eq!(CliError::ALL.len(), 33);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
             assert_eq!(*kind as usize, position);

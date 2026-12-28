@@ -614,15 +614,16 @@ fn bind_native(
     // Atomic with the caller's `is_claimed` check only because the interlock
     // is held across both steps.
     claim_identity(key);
-    let bound = configure(&store.conn)
-        .then_some(())
-        .ok_or(StepV1::Refuse(OwnerStoreBindingErrorV1::Unavailable))
-        .and_then(|()| begin(&store.conn))
+    let bound = enter_setup(&store.conn)
         .and_then(|()| prove_in_transaction(&store.conn, &witnesses))
         .and_then(|native_witnesses| {
             let attached = (file_id == pre_screen_key)
                 .then_some(())
-                .ok_or(OwnerStoreBindingErrorV1::IdentityMismatch)
+                // This refusal comes before the version is read.
+                .ok_or_else(|| {
+                    super::store_version::keep_log(&store.conn);
+                    OwnerStoreBindingErrorV1::IdentityMismatch
+                })
                 .and_then(|()| {
                     validate_and_attach(&mut ProtectedStoreFileBindingV1 {
                         store: &mut store,
@@ -651,6 +652,16 @@ fn bind_native(
             Err(StepV1::Retain)
         }
     }
+}
+
+/// Configure the connection and begin the setup transaction.
+fn enter_setup(conn: &Connection) -> Result<(), StepV1> {
+    configure(conn)
+        .then_some(())
+        .ok_or(StepV1::Refuse(OwnerStoreBindingErrorV1::Unavailable))
+        .and_then(|()| begin(conn))
+        // The store version is unread, so a close must not fold a log into the file.
+        .inspect_err(|_| super::store_version::keep_log(conn))
 }
 
 /// `busy_timeout` 0, then require the existing WAL journal mode (never
@@ -932,6 +943,7 @@ mod tests {
     use std::thread::LocalKey;
 
     use pos_core::{GatewayModeBindingHostV1, GatewayModeProfileRefV1};
+    use rusqlite::config::DbConfig;
 
     use super::*;
     use crate::owner_store_installation::install_owner_store_namespace_v1;
@@ -1437,6 +1449,48 @@ mod tests {
         ] {
             assert_eq!(fixture.open().err(), Some(refused));
             assert_eq!(fixture.open().err(), Some(refused));
+        }
+        Ok(())
+    }
+
+    /// Commit a change that stays in the log, as a crash would leave it.
+    fn leave_log(fixture: &Fixture) -> TestResult {
+        let conn = Connection::open(fixture.path(""))?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        conn.execute_batch("CREATE TABLE left_in_log (value INTEGER)")?;
+        Ok(())
+    }
+
+    /// The bytes of the main file and of its log.
+    fn main_and_log(fixture: &Fixture) -> TestResult<[Vec<u8>; 2]> {
+        Ok([
+            std::fs::read(fixture.path(""))?,
+            std::fs::read(fixture.path("-wal"))?,
+        ])
+    }
+
+    #[test]
+    fn a_refusal_before_the_version_is_read_keeps_the_log() -> TestResult {
+        let unavailable = OwnerStoreBindingErrorV1::Unavailable;
+        let mismatch = OwnerStoreBindingErrorV1::IdentityMismatch;
+        let utf16 = installed_utf16()?;
+        let busy = installed(true)?;
+        let replaced = installed(true)?;
+        replaced.replace_main(true)?;
+        for (fixture, fail_begin, refused) in [
+            (utf16, false, unavailable),
+            (busy, true, unavailable),
+            (replaced, false, mismatch),
+        ] {
+            leave_log(&fixture)?;
+            let before = main_and_log(&fixture)?;
+            assert!(!before[1].is_empty());
+            let seam = &super::super::FAIL_BEGIN_IMMEDIATE;
+            seam.with(|flag| flag.set(fail_begin));
+            let error = fixture.open().err();
+            seam.with(|flag| flag.set(false));
+            assert_eq!(error, Some(refused));
+            assert_eq!(main_and_log(&fixture)?, before);
         }
         Ok(())
     }

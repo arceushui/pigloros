@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use pos_core::{
     EntityId, GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, OwnerIdV1,
+    GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, OwnerIdV1, StoreVersionRefusalV1,
 };
 use pos_crypto::signing::generate_keypair;
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
@@ -191,6 +191,21 @@ fn a_store_that_is_not_installed_is_reported_as_store_lock_unavailable() -> Test
     assert_eq!(
         refusal(&fixture),
         Some(OwnerRootErrorV1::StoreLockUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_newer_database_is_reported_with_its_version_refusal() -> TestResult {
+    let fixture = uninstalled(true)?;
+    rusqlite::Connection::open(fixture.database.path().join(MAIN))?
+        .execute_batch("PRAGMA user_version = 2")?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    let newer = OwnerRootErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { found: 2 });
+    assert_eq!(refusal(&fixture), Some(newer));
+    assert_eq!(
+        newer.to_string(),
+        "the database is newer than this program: its store version is 2"
     );
     Ok(())
 }

@@ -1208,7 +1208,8 @@ pub enum StoreConfig {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Storage`] if the backend cannot be initialised
+/// Returns [`CoreError::StoreVersion`] for a database of another store version,
+/// and [`CoreError::Storage`] if the backend cannot be initialised
 /// (e.g. the `SQLite` file path is not writable or schema initialisation fails).
 ///
 /// # Panics
