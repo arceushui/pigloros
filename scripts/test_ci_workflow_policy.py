@@ -423,6 +423,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_air_gapped_seccomp_exec.py",
         },
         {
+            "name": "Test the EPF1 budget measurement tool",
+            "run": "python scripts/test_epf1_budget_tool.py",
+        },
+        {
             "name": "Check current community Plugin adapter documentation",
             "run": (
                 "python scripts/check_plugin_adapter_docs.py\n"
@@ -515,6 +519,13 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/check_resident_keys_dependencies.py\n"
                 "python scripts/test_check_resident_keys_dependencies.py\n"
+            ),
+        },
+        {
+            "name": "Check Gateway host-call confinement policy",
+            "run": (
+                "python scripts/check_gateway_host_calls.py\n"
+                "python scripts/test_check_gateway_host_calls.py\n"
             ),
         },
         {
@@ -2971,16 +2982,19 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-5:], [
+        self.assertEqual(job["steps"][-6:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
              "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
             {"name": "Build the drill's sealer of key file copies",
              "run": "cargo build -p pos-resident-keys --locked --example resident_drill_copy"},
+            {"name": "Build the drill's signer of trust records",
+             "run": "cargo build -p pos-conformance --locked --bin sign-conformance-report"},
             {"name": "Run the resident key script and its units under systemd",
              "run": "scripts/check_resident_keys_systemd.py target/debug/piglor-gateway "
-                    "target/debug/examples/resident_drill_copy\n"},
+                    "target/debug/examples/resident_drill_copy "
+                    "target/debug/sign-conformance-report\n"},
             {"name": "Refuse a release build of the hand-built credential feature",
              "run": "set -euo pipefail\n"
                     'if output="$(cargo check --color=never --release -p pos-local-erasure-loader \\\n'

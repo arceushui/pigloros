@@ -163,7 +163,7 @@ pub fn router_for_addr(
 /// Timeline and Ledger mutation routes are available only on a loopback Gateway.
 pub fn spectator_router(state: AppState) -> Router {
     finish(
-        with_fallbacks(spectator_routes()),
+        closed_while_repeating(with_fallbacks(spectator_routes()), &state),
         state,
         MAX_HTTP_BODY_BYTES,
     )
@@ -185,11 +185,25 @@ fn loopback_router(
     max_body_bytes: usize,
     listed: &BTreeSet<ListedHostV1>,
 ) -> Router {
-    let checked = with_fallbacks(routes).layer(middleware::from_fn_with_state(
-        Arc::new(listed.clone()),
-        refuse_foreign_origin,
-    ));
+    // Inside the origin check, which every request passes first.
+    let checked = closed_while_repeating(with_fallbacks(routes), &state).layer(
+        middleware::from_fn_with_state(Arc::new(listed.clone()), refuse_foreign_origin),
+    );
     finish(checked, state, max_body_bytes)
+}
+
+/// `routes`, closed while an erasure has to be repeated. Only a Linux host has
+/// resident keys, so elsewhere they are unchanged.
+fn closed_while_repeating(routes: Router<AppState>, state: &AppState) -> Router<AppState> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::resident_service::close_while_repeating(routes, &state.gateway)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        routes
+    }
 }
 
 fn loopback_routes(state: &AppState) -> Router<AppState> {
@@ -208,6 +222,7 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         )
         .route("/v1/timelines/{timeline_id}/signals", post(post_signal))
         .route("/v1/session", get(get_session))
+        .route("/v1/authoring-context", get(get_authoring_context))
         .route("/v1/scenario-rooms", post(create_scenario_room))
         .route(
             "/v1/scenario-rooms/{room_id}/revisions",
@@ -298,7 +313,7 @@ fn no_store(mut response: Response) -> std::future::Ready<Response> {
 }
 
 #[cfg(test)]
-const PROTECTED_ROUTES: &[(&str, &str)] = &[
+pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/ledger/predictions"),
     ("POST", "/v1/timelines"),
     ("GET", "/v1/timelines/{timeline_id}/events"),
@@ -306,6 +321,7 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/timelines/{timeline_id}/projection"),
     ("POST", "/v1/timelines/{timeline_id}/signals"),
     ("GET", "/v1/session"),
+    ("GET", "/v1/authoring-context"),
     ("POST", "/v1/scenario-rooms"),
     ("POST", "/v1/scenario-rooms/{room_id}/revisions"),
     ("GET", "/v1/scenario-rooms/{room_id}/revisions/{revision}"),
@@ -776,6 +792,16 @@ async fn get_session(
         .map(Json)
 }
 
+async fn get_authoring_context(
+    State(state): State<AppState>,
+    authority: OperationAuthority<ReadSessionOperation>,
+) -> Result<Json<serde_json::Value>, GatewayError> {
+    let permit = authority.authorize(&state.gateway, None).await?;
+    let response = state.gateway.authoring_context_v1(&permit).await.map(Json);
+    drop(permit);
+    response
+}
+
 async fn create_scenario_room(
     State(state): State<AppState>,
     authority: OperationAuthority<CreateScenarioRoomOperation>,
@@ -1240,7 +1266,9 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ActionAuthorizationUnavailable | GatewayError::AuthorizationUnavailable => {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
-        GatewayError::IngressConflict => (Code::IdempotencyConflict, StatusCode::CONFLICT, false),
+        GatewayError::IngressConflict | GatewayError::IncompatibleProfile => {
+            conflict_problem(error)
+        }
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
         }
@@ -1266,6 +1294,17 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         ),
         other => bound_problem(other),
     }
+}
+
+/// A request the current state of the Gateway refuses: a key another request
+/// holds, or a live profile the current trust policy refuses.
+const fn conflict_problem(error: &GatewayError) -> ProblemShape {
+    let code = if matches!(error, GatewayError::IncompatibleProfile) {
+        ProblemCodeV1::IncompatibleProfile
+    } else {
+        ProblemCodeV1::IdempotencyConflict
+    };
+    (code, StatusCode::CONFLICT, false)
 }
 
 const fn refusal_problem(error: &GatewayError) -> ProblemShape {
@@ -2703,7 +2742,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 19] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 20] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2747,6 +2786,11 @@ osf_link = \"https://osf.io/example\"\n";
                 false,
             ),
             (GatewayError::IngressConflict, "idempotency-conflict", false),
+            (
+                GatewayError::IncompatibleProfile,
+                "incompatible-profile",
+                false,
+            ),
             (GatewayError::StaleEventCursor, "append-conflict", false),
             (
                 GatewayError::ResourceUnavailable,
@@ -3616,6 +3660,7 @@ osf_link = \"https://osf.io/example\"\n";
                     simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
                     action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(
                     ),
+                    registration: crate::launch_composition::LaunchRegistrationV1::default(),
                     counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
                     telemetry: crate::telemetry::TelemetryV1::default(),
                 },

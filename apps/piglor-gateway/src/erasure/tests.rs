@@ -202,7 +202,7 @@ impl Served {
             &binding,
         );
         let started = erasure.start(&mut host);
-        let gateway = local_gateway(host, None, &binding)?;
+        let gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
         Ok(Self::driven(world, (gateway, None), started))
     }
 
@@ -227,7 +227,7 @@ impl Served {
                 credentials.as_path(),
                 world.inputs(&credentials).trust_state,
             ),
-            &socket_of(&world)?,
+            (&socket_of(&world)?, None),
             limits,
         )?;
         Ok(Self::driven(world, (gateway, Some(listener)), started))
@@ -255,7 +255,12 @@ impl Served {
         let world = erasure_world_granting(operations)?;
         let erasure = LocalErasureServeV1::closed();
         let host = world.host(erasure.composition())?;
-        let gateway = local_gateway(host, None, &test_binding(GatewayModeProfileIdV1::Local, []))?;
+        let gateway = local_gateway(
+            host,
+            None,
+            &test_binding(GatewayModeProfileIdV1::Local, []),
+            crate::PositiveRegistrationV1::Refused,
+        )?;
         Ok(Self::routed(world, gateway))
     }
 

@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::ResidentCommandErrorV1;
 
-const FILE_KEY_NAME: &str = "pigloros.resident-keys";
+pub(super) const FILE_KEY_NAME: &str = "pigloros.resident-keys";
 /// The file key that the host had before, which a unit that makes a new one
 /// loads too.
 const OLD_FILE_KEY_NAME: &str = "pigloros.resident-keys.old";
@@ -65,7 +65,10 @@ fn read(
     })
 }
 
-fn read_key(directory: &CredentialDirectoryV1, name: &str) -> Result<FileKey, CredentialErrorV1> {
+pub(super) fn read_key(
+    directory: &CredentialDirectoryV1,
+    name: &str,
+) -> Result<FileKey, CredentialErrorV1> {
     directory.read(name, FILE_KEY_BYTES).and_then(|bytes| {
         let mut key = Zeroizing::new([0; FILE_KEY_BYTES]);
         (bytes.len() == FILE_KEY_BYTES)

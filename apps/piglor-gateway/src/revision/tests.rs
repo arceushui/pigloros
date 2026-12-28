@@ -88,6 +88,7 @@ fn compose(path: &str) -> TestResult<Gateway> {
         test_attach_host(host, &binding),
         None,
         &binding,
+        crate::PositiveRegistrationV1::Refused,
     )?)
 }
 

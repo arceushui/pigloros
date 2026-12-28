@@ -33,7 +33,7 @@ use ulid::Ulid;
 use super::{app_of, id, post, preference, send, signal, TestResult, ACTOR, PRINCIPAL, TRANSCRIPT};
 use crate::{
     authorization::test_authorization_for,
-    counterfactual_routes::tests::Installed,
+    counterfactual_routes::tests::serving_forks,
     decision_preview::{
         route::tests::body_of,
         tests::{on_host, seam, seed, served_granting, store_path, Served, OTHER_ACTOR},
@@ -243,7 +243,7 @@ fn home(telemetry: &TelemetryV1) -> TestResult<Home> {
     )?;
     let mut host = test_attach_host(opened, &binding);
     let started = erasure.start(&mut host);
-    let mut gateway = local_gateway(host, None, &binding)?;
+    let mut gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
     gateway.telemetry = telemetry.clone();
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     Ok(Home {
@@ -671,10 +671,7 @@ async fn fork_canaries(
         Ok((parent, installed_for(host, &room)))
     })
     .await?;
-    let gateway = served
-        .gateway
-        .clone()
-        .with_admission_inputs_for_test(Arc::new(Installed(installed)), true);
+    let gateway = serving_forks(&served.gateway, installed)?;
     let app = app_of(&gateway);
     let item = |value_micro: i64| {
         json!({

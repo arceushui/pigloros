@@ -92,6 +92,7 @@ pub fn installed_for(
     let composition = must(load_room_sources(host, room)).plugin_composition_hash;
     InstalledAdmissionV1 {
         bindings: installed_bindings(composition),
+        profile_digest: [0x44; 32],
         targets: vec![(7, "price".to_owned())],
         tick_events: MAX_TICK_EVENTS,
     }
@@ -229,6 +230,7 @@ impl Forkable {
                 },
                 room,
                 mode_profile_digest,
+                profile_digest: [0x44; 32],
                 schema_ids,
             },
             room_consent: consent(),

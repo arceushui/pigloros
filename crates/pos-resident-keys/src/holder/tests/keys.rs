@@ -24,6 +24,43 @@ fn nothing_is_made_or_lent_before_the_start_has_finished() -> TestResult {
         Err(refused)
     );
     assert_eq!(holder.drop_due_entries(now(), None), Err(refused));
+    assert_eq!(holder.reserved_material_digest([1; 16]), Err(refused));
+    Ok(())
+}
+
+#[test]
+fn only_a_reserved_key_tells_its_fingerprint() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    holder.make_keys()?;
+    let first = holder.take_ready(ROOM)?.ok_or("no key")?;
+    let second = holder.take_ready(ROOM)?.ok_or("no key")?;
+    let digest = holder.reserved_material_digest(first)?;
+    let entries = holder.content.shared.keys.iter();
+    let own: Vec<Hash> = entries
+        .filter(|entry| entry.key.id() == first)
+        .map(|entry| entry.key.material_digest())
+        .collect();
+    assert_eq!(own, [digest]);
+    assert_ne!(holder.reserved_material_digest(second)?, digest);
+    let unknown = Err(ResidentKeyErrorV1::UnknownKey);
+    holder.give_back(second);
+    assert_eq!(holder.reserved_material_digest(second), unknown);
+    holder.mark_handed_out(first)?;
+    assert_eq!(holder.reserved_material_digest(first), unknown);
+    Ok(())
+}
+
+#[test]
+fn it_says_whether_anything_stands_under_the_key_files_name() -> TestResult {
+    let directory = state()?;
+    assert!(!config(&directory).key_file_there());
+    fs::write(key_path(&directory), b"not a key file")?;
+    assert!(config(&directory).key_file_there());
+    // A name that can't be looked up counts as there.
+    let mut settings = config(&directory);
+    settings.state_directory = key_path(&directory);
+    assert!(settings.key_file_there());
     Ok(())
 }
 
@@ -242,6 +279,19 @@ fn no_new_key_passes_the_size_bounds() -> TestResult {
         holder.make_kept_out_key(ROOM),
         Err(ResidentKeyErrorV1::Full)
     );
+    Ok(())
+}
+
+#[test]
+fn every_write_of_the_file_is_counted() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    let before = holder.writes();
+    assert!(holder.make_keys()? > 0);
+    assert_eq!(holder.writes(), before + 1);
+    // No role is low now, so nothing is written.
+    assert_eq!(holder.make_keys()?, 0);
+    assert_eq!(holder.writes(), before + 1);
     Ok(())
 }
 

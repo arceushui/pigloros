@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# The workload's part of preparing a store for the EPF1 budget runs, as root on a release VM.
+# The install, the first start, the trust state store, the erasure bundle and the serve unit
+# follow "Installing on a host" in apps/piglor-gateway/README.md; this script adds the
+# documents the workload lists need and saves the result. It never makes or reads a private
+# key: every such step is the owner's.
+#
+#   setup-store.sh principal          after the README's first start, the Gateway stopped
+#   setup-store.sh consent            after the erasure bundle and the resident keys
+#   setup-store.sh save <directory>   after the README's Serve step and a stop
+set -euo pipefail
+umask 077
+
+readonly STORE=/var/lib/pigloros
+readonly CREDSTORE=/etc/credstore.encrypted
+
+die() {
+  echo "setup-store.sh: $*" >&2
+  exit 1
+}
+
+encrypt() { # credential-name plaintext-file
+  systemd-creds encrypt --name="$1" --with-key=host+tpm2 "$2" "${CREDSTORE}/$1.cred"
+}
+
+principal() {
+  [[ -f ${STORE}/gateway.db ]] || die "do the README's first start first"
+
+  cat >"${SCRATCH}/local-principal.toml" <<'DOCUMENT'
+principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
+trust_domain = "local"
+actor_entity_ids = ["01JC0GATEWAYF1XTVREACT0R00"]
+governance_record_id = "01JC0GATEWAYW90G0VERN00001"
+operations = [
+  "session.read",
+  "timeline.create",
+  "timeline.events.read",
+  "timeline.projection.read",
+  "timeline.signals.append",
+  "world.action.v1.submit",
+  "preference.create",
+  "option-spec.create",
+  "scenario-room.create",
+  "scenario-room.derive",
+  "decision-preview.create",
+  "decision-preview.read",
+  "export.create",
+  "export.read",
+  "export.member.read",
+  "fork.create",
+  "fork.read",
+  "ensemble.create",
+  "ensemble.read",
+]
+
+[consent]
+subject_entity_id = "01JC0GATEWAYF1XTVREACT0R00"
+grantee_entity_id = "01JC0GATEWAYF1XTVREACT0R00"
+
+[[consent.grants]]
+purpose = "operation"
+data_categories = ["export", "fork", "ensemble"]
+export_permitted = true
+fork_permitted = true
+DOCUMENT
+  encrypt pigloros.local-principal "${SCRATCH}/local-principal.toml"
+  # Without resident keys this records the root grant and opens the consent Timeline only.
+  systemctl start piglor-gateway-local-principal-provision.service
+
+  cat >"${SCRATCH}/world-bodies.toml" <<'DOCUMENT'
+schema_version = 1
+bodies = ["01JC0GATEWAYF1XTVREB0DY000"]
+DOCUMENT
+  encrypt pigloros.world-bodies "${SCRATCH}/world-bodies.toml"
+  # Before the erasure identity exists, so the unit needs no trust credentials.
+  systemctl start piglor-gateway-world-bodies-provision.service
+
+  cat <<'OWNER'
+OWNER STEPS, in this order:
+1. "Installing on a host", Provision steps 4 (trust state) and 5 (erasure bundle) of the
+   Gateway README. Sign the TPS1 and the ELB1 on your own computer, with the
+   passphrase-encrypted keys of the signing tool those steps name (trust-snapshot,
+   sign-erasure-bundle).
+2. Switch the resident keys on (resident-keys switch-on).
+3. Install the pigloros.gateway-revocation-signer credential.
+Then run: setup-store.sh consent
+OWNER
+}
+
+consent() {
+  [[ -f ${CREDSTORE}/pigloros.gateway-revocation-signer.cred ]] ||
+    die "the owner must install pigloros.gateway-revocation-signer.cred first"
+  # The second run records the document's consent grants.
+  systemctl start piglor-gateway-local-principal-provision.service
+  echo "Now do the README's Serve step, check /health, stop the Gateway and run: save <directory>"
+}
+
+save() { # new-directory
+  [[ $# -eq 1 ]] || die "save needs a new directory"
+  local target=${1%/}
+  local partial=${target}.partial
+  [[ ! -e ${target} ]] || die "${target} exists"
+  [[ ! -e ${partial} ]] || die "${partial} is left from a failed save: remove it"
+  install -d -m 0700 "${partial}"
+  # The trust state store is provisioned once per build on each VM and never restored.
+  find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' \
+    -exec cp -a -t "${partial}" {} +
+  mv -T "${partial}" "${target}"
+  echo "Prepared store saved to ${target}"
+}
+
+[[ $# -ge 1 ]] || die "usage: setup-store.sh <principal|consent|save <directory>>"
+readonly STAGE=$1
+shift
+[[ ${STAGE} == principal || ${STAGE} == consent || ${STAGE} == save ]] ||
+  die "unknown stage ${STAGE}"
+[[ ${EUID} -eq 0 ]] || die "run as root"
+! systemctl is-active --quiet piglor-gateway.service || die "stop piglor-gateway.service first"
+SCRATCH=$(mktemp -d)
+readonly SCRATCH
+trap 'rm -rf -- "${SCRATCH}"' EXIT
+"${STAGE}" "$@"

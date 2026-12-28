@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use pos_core::{
-    EntityId, ErasureLifecycleV1, ErasureReferenceV1, ErasureScopeV1, OwnerIdV1, PrincipalRefV1,
+    EntityId, ErasureLifecycleV1, ErasureReferenceV1, ErasureScopeV1, LocalErasureBundleV1,
+    OwnerIdV1, PrincipalRefV1,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::deployment_trust::{
@@ -29,7 +30,7 @@ use pos_store::StoreConfig;
 use ulid::Ulid;
 
 use super::{
-    log_wake, wake_once, LocalErasureDriverTaskV1, LocalErasureServeErrorV1,
+    log_wake, resident_source, wake_once, LocalErasureDriverTaskV1, LocalErasureServeErrorV1,
     LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
 };
 use crate::authorization::GatewayOperationV1;
@@ -216,7 +217,7 @@ async fn valid_credentials_compose_the_local_erasure_authority() -> TestResult {
     let started = erasure.start(&mut host);
     assert_eq!(started.sweep(), Some(LocalErasureSweepV1::Swept(0)));
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(host, None, &mode)?;
+    let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     let trigger = driver.trigger().ok_or("a Local driver has a trigger")?;
     driver.stop().await;
@@ -250,6 +251,21 @@ async fn without_the_flag_the_composition_stays_closed() -> TestResult {
     driver.stop().await;
     assert!(gateway.shutdown().await.is_ok());
     drop(gateway);
+    Ok(())
+}
+
+/// The status of the resident keys says how long the bundle holds.
+#[test]
+fn the_resident_keys_take_the_bundles_expiry() -> TestResult {
+    let world = World::new()?;
+    let mut bundle = LocalErasureBundleV1::from_canonical_cbor(&world.bundle)?;
+    bundle.expiry = 1_900_000_000;
+    let inputs = world.inputs(Path::new("/credentials"));
+    let source = resident_source(&inputs, &bundle.to_canonical_cbor()?);
+    assert_eq!(source.bundle_expiry, 1_900_000_000);
+    assert_eq!(source.credential_directory, Path::new("/credentials"));
+    assert_eq!(source.second_place, None);
+    assert_eq!(resident_source(&inputs, b"no bundle").bundle_expiry, 0);
     Ok(())
 }
 
@@ -483,7 +499,7 @@ async fn a_skipped_startup_sweep_does_not_fail_startup() -> TestResult {
     let started = erasure.start(&mut host);
     assert_eq!(started.sweep(), Some(LocalErasureSweepV1::Skipped));
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(host, None, &mode)?;
+    let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     driver.stop().await;
     assert!(gateway.shutdown().await.is_ok());

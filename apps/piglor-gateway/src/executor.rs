@@ -378,6 +378,9 @@ pub(crate) struct AuthorizedActionContext {
     bus: broadcast::Sender<EventNotice>,
     /// The clock the commit fence re-authorizes at.
     clock: fn() -> WallTime,
+    /// The current trust policy refuses the route's live row, so only an
+    /// exact retry is answered.
+    live_refused: bool,
 }
 
 impl AuthorizedActionContext {
@@ -391,7 +394,14 @@ impl AuthorizedActionContext {
             decision,
             bus,
             clock: WallTime::now,
+            live_refused: false,
         }
+    }
+
+    /// This context with the verdict of the route's live row.
+    pub(crate) const fn with_live_refused(mut self, live_refused: bool) -> Self {
+        self.live_refused = live_refused;
+        self
     }
 
     /// This context with `clock` as the commit fence's clock.
@@ -433,6 +443,7 @@ impl ActionCommand {
                 attempt: self.attempt,
                 maximum: self.maximum,
                 clock: self.authorized.clock,
+                live_refused: self.authorized.live_refused,
             },
             self.reply,
         );
@@ -1026,10 +1037,19 @@ pub(crate) enum ActionCommandError {
     Executor(StoreExecutorError),
     Authorization(GatewayAuthorizationError),
     Admission(HumanActionAdmissionErrorV1),
+    Unadmitted(UnadmittedActionV1),
+}
+
+/// Why a command is refused before any admission.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UnadmittedActionV1 {
+    /// The current trust policy refuses the route's live row and the request
+    /// is no exact retry.
+    LiveRowRefused,
     /// A test store has no host-owned admission port, so no human action can
     /// commit through it.
     #[cfg(test)]
-    AdmissionUnavailable,
+    NoAdmissionPort,
 }
 
 impl ActionCommandError {
@@ -1059,6 +1079,7 @@ struct ActionCommandContext<'a> {
     attempt: ActionAttemptRequest,
     maximum: u64,
     clock: fn() -> WallTime,
+    live_refused: bool,
 }
 
 impl From<StoreExecutorError> for ActionCommandError {
@@ -1855,6 +1876,16 @@ impl StoreExecutor {
     ) -> Result<Option<crate::mode_profile::GatewayProducedUnderV1>, StoreExecutorError> {
         submit!(self, |reply| Command::Action(Box::new(
             ProducedUnderCommand { commit, reply }
+        )))
+    }
+
+    /// Read the store-wide redaction generation and `world-bodies` Logical
+    /// Head and identifiers for `GET /v1/authoring-context`.
+    pub(crate) async fn authoring_context_snapshot(
+        &self,
+    ) -> Result<AuthoringContextStoreSnapshotV1, StoreExecutorError> {
+        submit!(self, |reply| Command::Action(Box::new(
+            AuthoringContextSnapshotCommand { reply }
         )))
     }
     pub(crate) async fn remove_append_identities_bounded(
@@ -2763,6 +2794,61 @@ impl WorkerCommandV1 for ProducedUnderCommand {
     fn expire_unrun(self: Box<Self>) {
         drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
     }
+}
+
+/// Store-owned fields read for `GET /v1/authoring-context`.
+pub(crate) struct AuthoringContextStoreSnapshotV1 {
+    pub(crate) redaction_generation: u64,
+    pub(crate) world_bodies_head: u64,
+    pub(crate) world_bodies: Vec<EntityId>,
+}
+
+struct AuthoringContextSnapshotCommand {
+    reply: oneshot::Sender<Result<AuthoringContextStoreSnapshotV1, StoreExecutorError>>,
+}
+
+impl WorkerCommandV1 for AuthoringContextSnapshotCommand {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let result = match &mut state.store {
+            ExecutorStore::Host(host, _) => read_host_authoring_context_snapshot(host),
+            #[cfg(test)]
+            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(
+                StoreExecutorError::Store(CoreError::ErasureContainmentUnavailable),
+            ),
+        };
+        drop(self.reply.send(result));
+    }
+
+    fn expire_unrun(self: Box<Self>) {
+        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+    }
+}
+
+fn sender_authoring_context_snapshot(
+    reads: &mut ErasureReadSenderV1<'_>,
+) -> Result<(u64, Vec<Event>), ErasureHostErrorV1> {
+    reads.export_redaction_generation().and_then(|generation| {
+        crate::world_bodies::recorded_events_on_sender(reads).map(|events| (generation, events))
+    })
+}
+
+fn world_bodies_record_error(error: crate::world_bodies::WorldBodiesErrorV1) -> StoreExecutorError {
+    StoreExecutorError::Store(CoreError::Storage(error.to_string()))
+}
+
+fn read_host_authoring_context_snapshot(
+    host: &mut ErasureExecutionHostV1,
+) -> Result<AuthoringContextStoreSnapshotV1, StoreExecutorError> {
+    let (redaction_generation, events) = host
+        .read_fenced(sender_authoring_context_snapshot)
+        .map_err(consent_read::executor_error)?;
+    let (world_bodies_head, world_bodies) =
+        crate::world_bodies::latest_bodies_with_head(&events).map_err(world_bodies_record_error)?;
+    Ok(AuthoringContextStoreSnapshotV1 {
+        redaction_generation,
+        world_bodies_head,
+        world_bodies,
+    })
 }
 
 /// The result of one Gateway revision operation on the host store (#304).
@@ -3845,7 +3931,9 @@ fn execute_admit_action_command(
         // instead of offering an append path outside host admission.
         #[cfg(test)]
         ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
-            drop(reply.send(Err(ActionCommandError::AdmissionUnavailable)));
+            drop(reply.send(Err(ActionCommandError::Unadmitted(
+                UnadmittedActionV1::NoAdmissionPort,
+            ))));
         }
     }
 }
@@ -3906,37 +3994,61 @@ fn admit_host_action(
         .and_then(|()| persisted_action_authority(host, context.authorization, context.decision))
         .and_then(|authority| {
             with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context).and_then(|decision| {
-                    admission_state(sender, context.timeline).and_then(
-                        |(owned_head, logical_head)| {
-                            let admission = GatewayActionAdmission {
-                                registry: context.registry,
-                                authorization: context.authorization,
-                                authority: &authority,
-                                decision: &decision,
-                                proposal: context.proposal,
-                                attempt: context.attempt,
-                                timeline: context.timeline,
-                                logical_head,
-                                remaining_event_budget: context.maximum.saturating_sub(owned_head),
-                            };
-                            sender
-                                .with_scheduled_admission(|ports| admission.admit(ports))
-                                .map_err(host_action_error)
-                                .and_then(|admitted| {
-                                    admitted.map_err(|error| commit_fence_refusal(&decision, error))
-                                })
-                                .and_then(|admitted| {
-                                    committed_action(sender, context.timeline, &admitted)
-                                })
-                                .map(|action| (action, decision))
-                        },
-                    )
-                })
+                reauthorize_action(context.authorization, context.decision, context.clock).and_then(
+                    |decision| {
+                        admission_state(sender, context.timeline).and_then(
+                            |(owned_head, logical_head)| {
+                                if context.live_refused {
+                                    return refused_row_action(sender, context, &decision)
+                                        .map(|action| (action, decision));
+                                }
+                                let admission = GatewayActionAdmission {
+                                    registry: context.registry,
+                                    authorization: context.authorization,
+                                    authority: &authority,
+                                    decision: &decision,
+                                    proposal: context.proposal,
+                                    attempt: context.attempt,
+                                    timeline: context.timeline,
+                                    logical_head,
+                                    remaining_event_budget: context
+                                        .maximum
+                                        .saturating_sub(owned_head),
+                                };
+                                sender
+                                    .with_scheduled_admission(|ports| admission.admit(ports))
+                                    .map_err(host_action_error)
+                                    .and_then(|admitted| {
+                                        admitted
+                                            .map_err(|error| commit_fence_refusal(&decision, error))
+                                    })
+                                    .and_then(|admitted| {
+                                        committed_action(sender, context.timeline, &admitted)
+                                    })
+                                    .map(|action| (action, decision))
+                            },
+                        )
+                    },
+                )
             })
         });
     retain_admitted_action_release(context, &result);
     result
+}
+
+/// The answer on a route whose live row is refused: the action of an exact
+/// retry, else the refusal. No approver runs.
+fn refused_row_action(
+    sender: &mut pos_runtime::ErasureCommandSenderV1<'_>,
+    context: &ActionCommandContext<'_>,
+    decision: &GatewayAuthorizationDecision,
+) -> Result<AdmittedAction, ActionCommandError> {
+    let request = (context.timeline, context.proposal, context.attempt);
+    simulated_action::retained_retry(sender, decision, request).and_then(|retained| {
+        retained.ok_or(ActionCommandError::Unadmitted(
+            UnadmittedActionV1::LiveRowRefused,
+        ))
+    })
 }
 
 /// Prove the Timeline's erasure fence admits the action before the authority
@@ -4165,12 +4277,13 @@ pub(crate) const fn commit_fence_authority(
 }
 
 fn reauthorize_action(
-    context: &ActionCommandContext<'_>,
+    authorization: &GatewayAuthorization,
+    decision: &GatewayAuthorizationDecision,
+    clock: fn() -> WallTime,
 ) -> Result<GatewayAuthorizationDecision, ActionCommandError> {
-    let mut request = context.decision.request().clone();
-    request.at_time = (context.clock)();
-    context
-        .authorization
+    let mut request = decision.request().clone();
+    request.at_time = clock();
+    authorization
         .authorize(request)
         .map_err(ActionCommandError::Authorization)
 }
@@ -4288,7 +4401,7 @@ mod tests {
         execute_admit_action_command, execute_append_command, prepare_owntracks_ingress,
         ActionCommand, ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command,
         ExecutorState, ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
-        RevokeConsentCommand, WorkerCommandV1,
+        RevokeConsentCommand, UnadmittedActionV1, WorkerCommandV1,
     };
     use crate::authorization::{
         test_authorization_for, GatewayAuthorizationDecision, GatewayAuthorizationRequest,
@@ -4341,6 +4454,7 @@ mod tests {
             attempt: ActionAttemptRequest::new(Some("executor-test"), None),
             maximum: 1,
             clock: WallTime::now,
+            live_refused: false,
         }
     }
 
@@ -4369,7 +4483,9 @@ mod tests {
             execute_admit_action_command(&mut state, &context, reply);
             assert!(matches!(
                 result.blocking_recv().test_ok()?,
-                Err(ActionCommandError::AdmissionUnavailable)
+                Err(ActionCommandError::Unadmitted(
+                    UnadmittedActionV1::NoAdmissionPort
+                ))
             ));
         }
         Ok(())
@@ -5366,6 +5482,15 @@ mod tests {
                 authorization,
                 reply,
             })),
+            receiver,
+        );
+    }
+
+    #[test]
+    fn expired_authoring_context_snapshot_replies() {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        assert_expired(
+            Command::Action(Box::new(super::AuthoringContextSnapshotCommand { reply })),
             receiver,
         );
     }

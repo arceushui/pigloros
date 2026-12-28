@@ -580,19 +580,63 @@ pub(crate) struct GatewaySessionModeV1 {
     network_grants: Vec<&'static str>,
 }
 
+fn mode_profile_fields(
+    id: GatewayModeProfileIdV1,
+    digest_hex: &str,
+    binding_epoch: NonZeroU64,
+    capacity: usize,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut fields = serde_json::Map::with_capacity(capacity);
+    fields.insert(
+        "profile_kind".to_owned(),
+        serde_json::Value::String("gateway-mode-v1".to_owned()),
+    );
+    fields.insert(
+        "mode_profile_id".to_owned(),
+        serde_json::Value::String(id.as_str().to_owned()),
+    );
+    fields.insert(
+        "mode".to_owned(),
+        serde_json::Value::String(id.mode().to_owned()),
+    );
+    fields.insert(
+        "mode_profile_digest".to_owned(),
+        serde_json::Value::String(digest_hex.to_owned()),
+    );
+    fields.insert(
+        "binding_epoch".to_owned(),
+        serde_json::Value::from(binding_epoch.get()),
+    );
+    fields
+}
+
 impl GatewaySessionModeV1 {
     /// The `SessionModeProfile` of a Principal that does or does not hold
     /// [`GATEWAY_NETWORK_CAPABILITY_V1`].
     pub(crate) fn disclosure(&self, network_capability: bool) -> serde_json::Value {
-        serde_json::json!({
-            "profile_kind": "gateway-mode-v1",
-            "mode_profile_id": self.id.as_str(),
-            "mode": self.id.mode(),
-            "mode_profile_digest": self.digest_hex,
-            "binding_epoch": self.binding_epoch.get(),
-            "network_grants": self.network_grants,
-            "network": network_posture(self.network_allowed, network_capability),
-        })
+        let mut fields = mode_profile_fields(self.id, &self.digest_hex, self.binding_epoch, 7);
+        fields.insert(
+            "network_grants".to_owned(),
+            serde_json::json!(self.network_grants),
+        );
+        fields.insert(
+            "network".to_owned(),
+            serde_json::Value::String(
+                network_posture(self.network_allowed, network_capability).to_owned(),
+            ),
+        );
+        serde_json::Value::Object(fields)
+    }
+
+    /// The `ModeProfile` disclosure of this binding without Session-only
+    /// network fields.
+    pub(crate) fn mode_profile_disclosure(&self) -> serde_json::Value {
+        serde_json::Value::Object(mode_profile_fields(
+            self.id,
+            &self.digest_hex,
+            self.binding_epoch,
+            5,
+        ))
     }
 
     /// Whether the bound profile allows network (ADR-134 §2 field 5).
@@ -600,7 +644,7 @@ impl GatewaySessionModeV1 {
         self.network_allowed
     }
 
-    /// The disclosed digest and binding epoch the Session provenance binds.
+    /// The disclosed digest and binding epoch a host provenance digest binds.
     pub(crate) const fn provenance_fields(&self) -> (&str, u64) {
         (self.digest_hex.as_str(), self.binding_epoch.get())
     }
@@ -618,13 +662,12 @@ pub(crate) struct GatewayProducedUnderV1 {
 impl GatewayProducedUnderV1 {
     /// The `ModeProfile` disclosure of the binding.
     pub(crate) fn disclosure(&self) -> serde_json::Value {
-        serde_json::json!({
-            "profile_kind": "gateway-mode-v1",
-            "mode_profile_id": self.id.as_str(),
-            "mode": self.id.mode(),
-            "mode_profile_digest": self.digest_hex,
-            "binding_epoch": self.binding_epoch.get(),
-        })
+        serde_json::Value::Object(mode_profile_fields(
+            self.id,
+            &self.digest_hex,
+            self.binding_epoch,
+            5,
+        ))
     }
 
     /// The `ProducedUnderModeProfile` entry of the binding.
@@ -811,6 +854,7 @@ impl GatewayModeBindingV1 {
 
     /// `authorization` bound to this mode over `host`, whose store must
     /// record this binding.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn bind_host_authorization(
         &self,
         host: &mut ErasureExecutionHostV1,
@@ -838,6 +882,12 @@ impl GatewayModeBindingV1 {
             revocation_current_by_construction: self.profile.record.revocation_freshness
                 == REVOCATION_CURRENT_BY_CONSTRUCTION,
         }
+    }
+
+    /// The bound execution mode.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn mode_id(&self) -> GatewayModeProfileIdV1 {
+        self.profile.id
     }
 
     /// The ADR-058 profile this mode's own Plugin registration selects
@@ -915,6 +965,7 @@ fn bind_verified(
 /// The Gateway error of a failed host binding check: a store bound to
 /// another mode, or unbound, makes this handle stale (the process stops); a
 /// binding that cannot be read is an unavailable store, not a stale one.
+#[cfg(any(test, feature = "test-support"))]
 fn binding_check_error(error: GatewayModeErrorV1) -> crate::GatewayError {
     match error {
         GatewayModeErrorV1::ModeMismatch

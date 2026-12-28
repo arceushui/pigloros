@@ -24,6 +24,9 @@ exclude_globs = [
   # This closed erasure-composition stub is `cfg(not(target_os = "linux"))`, so
   # the Linux mutation gate does not build it.
   "apps/piglor-gateway/src/local_erasure_composition_closed.rs",
+  # This installation stub is `cfg(not(target_os = "linux"))`, so the Linux
+  # mutation gate does not build it.
+  "apps/piglor-gateway/src/installed_profiles_closed.rs",
 ]
 
 # These `const fn` stubs are `cfg(not(target_os = "linux"))`, so the Linux

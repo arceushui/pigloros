@@ -14,10 +14,14 @@ use pos_core::{
     ConsentQuarantineCauseV1, CoreError, EntityId, ErasureErrorV1,
     ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
     ErasureProtectedEffectIntervalV1, ErasureVerifiedEmptyInventoryQueryV1,
-    ErasureVerifiedInventoryQueryV1, EventDraft, EventStore, GatewayModeBindingHostV1,
+    ErasureVerifiedInventoryQueryV1, EventDraft, EventId, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, Kind,
-    PublicKey, ResidentKeyStoreErrorV1, ResidentPersonErasurePortV1, TimelineId,
-    ERASURE_MAX_INVENTORY_REQUESTS,
+    PublicKey, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonErasurePortV1,
+    ResidentRepeatNoteV1, ResidentStartActionsV1, ResidentStartQueryV1, ResidentWithdrawnV1,
+    TimelineId, WallTime, ERASURE_MAX_INVENTORY_REQUESTS,
 };
 
 use super::{
@@ -469,6 +473,147 @@ fn the_person_erasure_port_reaches_the_store_and_a_busy_hold_refuses_it() -> Tes
         Err(ResidentKeyStoreErrorV1::NotFound)
     );
     let refused = fixture.while_busy(|| view.resident_person_key(identity))?;
+    assert_eq!(refused, Err(ResidentKeyStoreErrorV1::Unavailable));
+    view.close()?;
+    Ok(())
+}
+
+const UNREAD: WallTime = WallTime::from_micros(0);
+
+#[test]
+fn the_resident_key_rows_of_rooms_reach_the_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let room = EntityId::new();
+    let key_id = [1; 16];
+    let assignment = ResidentKeyAssignmentV1::RoomSpeech { room };
+    view.assign_resident_key(key_id, assignment, false, UNREAD)?;
+    let row = view.resident_key(key_id)?.ok_or("no row")?;
+    assert_eq!(row.assignment, assignment);
+    let active = view.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)?;
+    assert_eq!(active, [row]);
+
+    let ended = view.end_resident_room_retention(room)?;
+    assert_eq!(ended.keys, [key_id]);
+    let reason = ResidentDestructionReasonV1::RetentionEnding(room);
+    view.begin_resident_key_destruction(key_id, reason)?;
+    view.finish_resident_key_destruction(key_id)?;
+    view.erase_resident_key(key_id)?;
+    assert_eq!(view.resident_key(key_id)?, None);
+    assert_eq!(
+        view.record_resident_key_lost([9; 16]),
+        Err(ResidentKeyStoreErrorV1::NotFound)
+    );
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_resident_person_key_rows_reach_the_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let person = EntityId::new();
+    let key_id = [2; 16];
+    let material = Hash::from_bytes([3; 32]);
+    let epoch = view.assign_resident_person_key(key_id, person, material, UNREAD)?;
+    assert_eq!(epoch, 1);
+    let entry = ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([4; 32]));
+    view.begin_resident_person_key_destruction(key_id, entry)?;
+    view.finish_resident_person_key_destruction(key_id)?;
+    let row = view.resident_key(key_id)?.ok_or("no row")?;
+    assert_eq!(row.state, ResidentKeyStateV1::Destroyed);
+    assert_eq!(
+        view.record_resident_person_key_lost([9; 16]),
+        Err(ResidentKeyStoreErrorV1::NotFound)
+    );
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_resident_key_notes_and_start_reach_the_store_and_a_busy_hold_refuses() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let holder = ResidentHolderV1::Gateway;
+    let file = ResidentNotedFileV1 {
+        file_id: [4; 16],
+        number: std::num::NonZeroU64::new(2),
+    };
+    let note = ResidentFileNoteV1 {
+        file,
+        logged_erasures: Vec::new(),
+        logged_grants: Vec::new(),
+    };
+    view.note_resident_key_file(holder, &note)?;
+    assert_eq!(view.resident_key_files(holder)?, [file]);
+    let highest = WallTime::from_micros(900);
+    view.raise_resident_highest_time(highest)?;
+    assert_eq!(view.resident_highest_time()?, highest);
+
+    let person = EntityId::new();
+    let withdrawn = ResidentWithdrawnV1 {
+        room: EntityId::new(),
+        person,
+        grant: ResidentGrantRefV1 {
+            timeline: planted_timeline(),
+            event: EventId::from_ulid(ulid::Ulid::from_bytes([5; 16])),
+        },
+        grant_digest: Hash::from_bytes([6; 32]),
+        time: highest,
+    };
+    view.note_resident_withdrawal(&withdrawn)?;
+    let request = pos_core::ErasureReferenceV1::from_digest([7; 32]);
+    let repeat = ResidentRepeatNoteV1 {
+        identity: ResidentErasureIdentityV1 {
+            request,
+            erasure_id: ulid::Ulid::from_bytes([8; 16]),
+            person,
+            class: ResidentErasureClassV1::PrivateSubjectData,
+        },
+        time: highest,
+    };
+    view.note_resident_erasure_to_repeat(&repeat)?;
+    // No newer erasure has run, so the note stays.
+    assert_eq!(
+        view.end_resident_erasure_to_repeat(request),
+        Err(ResidentKeyStoreErrorV1::NotRepeated)
+    );
+
+    let unreadable = EventDraft::new(
+        person,
+        Kind::new("consent.revoked.v1"),
+        CanonicalBytes::from_vec(vec![0xff]),
+    );
+    let ending = view.append_resident_grant_ending(
+        planted_timeline(),
+        &unreadable,
+        EntityId::new(),
+        ResidentEndCauseV1::Revoked,
+        authority().serving_append_permit()?,
+        AppendDedupScope::from_keyed_hash([6; 32]),
+    );
+    assert!(matches!(
+        ending,
+        Err(CoreError::ErasureContainmentUnavailable)
+    ));
+
+    view.apply_resident_start(&ResidentStartActionsV1 {
+        holder,
+        highest_time: highest,
+        destroyed: Vec::new(),
+        lost: Vec::new(),
+        withdrawn: Vec::new(),
+        repeats: Vec::new(),
+        file: note,
+    })?;
+    let facts = view.resident_start_facts(&ResidentStartQueryV1 {
+        holder,
+        log_grants: Vec::new(),
+        principal_grant: None,
+    })?;
+    assert_eq!(facts.withdrawn, [withdrawn]);
+
+    let refused = fixture.while_busy(|| view.resident_highest_time())?;
     assert_eq!(refused, Err(ResidentKeyStoreErrorV1::Unavailable));
     view.close()?;
     Ok(())
