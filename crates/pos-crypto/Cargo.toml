@@ -37,6 +37,11 @@ bech32 = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 
+# Times the person forms in a release build; its own workflow runs it.
+[[bench]]
+name = "person_seal_measurement"
+harness = false
+
 # Release-query tests need the unchecked PMF1 projection fixture; tests that
 # need no fixture live in `plugin_trust_public` and `plugin_manifest_public`
 # and run without features.
