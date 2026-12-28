@@ -35,11 +35,12 @@ impl MemoryStore {
             })?;
             let mut result = Err(Error::ContainmentUnavailable);
             let fenced = gate.with_fence(timeline, ErasureProtectedOperationV1::Read, &mut || {
-                let read = effect(context);
-                result = self
-                    .require_history_keys(timeline)
-                    .map_err(|error| crate::fork_replay::key_error(&error))
-                    .and(read);
+                // Only an answer needs the keys: a failed read shows nothing.
+                result = effect(context).and_then(|node| {
+                    self.require_history_keys(timeline)
+                        .map_err(|error| crate::fork_replay::key_error(&error))
+                        .map(|()| node)
+                });
             });
             context.check()?;
             context.step(|_| {
