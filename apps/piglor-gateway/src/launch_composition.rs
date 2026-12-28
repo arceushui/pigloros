@@ -335,6 +335,7 @@ impl Gateway {
 
     /// This Gateway with the launch composition registered as its action
     /// registry when `permit` allows it, configured with `bodies`.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_launch_registration(
         self,
         permit: Result<(), RegistrationInactiveV1>,
@@ -347,8 +348,9 @@ impl Gateway {
             .0
     }
 
-    /// [`Self::with_launch_registration`] under the Plugin ids `ids`, with the
-    /// installed composition when every entry registered.
+    /// This Gateway with the launch composition registered under the Plugin ids
+    /// `ids` when `permit` allows it, with the installed composition when every
+    /// entry registered.
     fn composing_launch(
         mut self,
         permit: Result<(), RegistrationInactiveV1>,
