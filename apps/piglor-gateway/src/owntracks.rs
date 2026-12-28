@@ -7,7 +7,6 @@ use pos_core::{
     EntityId, GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1,
     OwnTracksEnrollmentStatusV1, OwnTracksEnrollmentStore, TimelineId,
 };
-use pos_store::open_owntracks_enrollment_store;
 use rand::RngExt;
 use serde::Deserialize;
 use std::path::Path;
@@ -295,7 +294,7 @@ pub fn execute(arguments: &[String]) -> Result<String, OwnTracksCommandError> {
             Ok(credential.terminal_display())
         }
         [command, sqlite_path] if command == "status" => {
-            let store = enrollment_store(sqlite_path)?;
+            let (_lock, store) = existing_enrollment_store(sqlite_path)?;
             let status = store
                 .owntracks_enrollment_status()
                 .map_err(|_| OwnTracksCommandError::EnrollmentStateUnavailable)?;
@@ -350,11 +349,26 @@ fn parse_pair_target(
     Ok((timeline, entity))
 }
 
-fn enrollment_store(
+/// [`bound_enrollment_store`] for a command that only reads, which Air-Gapped
+/// allows. A missing database is refused rather than made.
+fn existing_enrollment_store(
     sqlite_path: &str,
-) -> Result<Box<dyn OwnTracksEnrollmentStore>, OwnTracksCommandError> {
-    open_owntracks_enrollment_store(sqlite_path)
-        .map_err(|_| OwnTracksCommandError::EnrollmentStateUnavailable)
+) -> Result<
+    (
+        crate::mode_profile::GatewayModeStoreLockV1,
+        pos_store::sqlite::SqliteStore,
+    ),
+    OwnTracksCommandError,
+> {
+    // A dangling link has metadata of its own, and the lock refuses it.
+    std::fs::symlink_metadata(sqlite_path)
+        .map_err(|_| {
+            crate::mode_profile::GatewayModeErrorV1::Store(
+                pos_core::GatewayModeBindingErrorV1::Unbound,
+            )
+        })
+        .map_err(OwnTracksCommandError::from)
+        .and_then(|_| bound_enrollment_store(sqlite_path, true))
 }
 
 /// Open the store of an offline `OwnTracks` writer (ADR-134 §8): under the
@@ -781,9 +795,6 @@ mod tests {
         let timeline = TimelineId::new().to_string();
         let entity = EntityId::new().to_string();
 
-        let status = super::execute(&["status".to_owned(), database.clone()]).test_ok()?;
-        assert_eq!(status, "OwnTracks status: unpaired\nPolicy version: none");
-
         let pair_error = super::execute(&[
             "pair".to_owned(),
             database,
@@ -949,6 +960,66 @@ mod tests {
             "OwnTracks enrollment state is unavailable"
         );
         std::fs::remove_dir_all(directory).test_ok()?;
+        Ok(())
+    }
+
+    /// `status` reads a bound store of either mode under its shared mode lock,
+    /// and never makes a database.
+    #[test]
+    fn owntracks_status_reads_a_bound_store_under_the_mode_lock(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (label, profile) in [
+            (
+                "status-local",
+                crate::mode_profile::GatewayModeProfileIdV1::Local,
+            ),
+            (
+                "status-air-gapped",
+                crate::mode_profile::GatewayModeProfileIdV1::AirGapped,
+            ),
+        ] {
+            let directory = temporary_path(label);
+            std::fs::create_dir(&directory).test_ok()?;
+            let database_path = directory.join("owntracks.db");
+            let database = database_path.to_str().test_ok()?.to_owned();
+            let status = ["status".to_owned(), database.clone()];
+
+            let missing = super::execute(&status).test_err()?;
+            assert!(missing.to_string().contains("not bound"), "{missing}");
+            assert_eq!(std::fs::read_dir(&directory).test_ok()?.count(), 0);
+
+            symlink(directory.join("gone/owntracks.db"), &database_path).test_ok()?;
+            let dangling = super::execute(&status).test_err()?;
+            assert_eq!(
+                dangling.to_string(),
+                "store execution-mode lock is unavailable"
+            );
+            assert_eq!(std::fs::read_dir(&directory).test_ok()?.count(), 1);
+            std::fs::remove_file(&database_path).test_ok()?;
+
+            crate::mode_profile::bind_test_store(
+                &mut SqliteStore::open(&database).test_ok()?,
+                profile,
+            )
+            .test_ok()?;
+            let migrating =
+                crate::mode_profile::GatewayModeStoreLockV1::exclusive(&database).test_ok()?;
+            let locked = super::execute(&status).test_err()?;
+            assert_eq!(
+                locked.to_string(),
+                "store execution-mode lock is unavailable"
+            );
+            drop(migrating);
+            // A serving Gateway holds the lock shared, as `status` does.
+            let serving =
+                crate::mode_profile::GatewayModeStoreLockV1::shared(&database).test_ok()?;
+            assert_eq!(
+                super::execute(&status).test_ok()?,
+                "OwnTracks status: unpaired\nPolicy version: none"
+            );
+            drop(serving);
+            std::fs::remove_dir_all(directory).test_ok()?;
+        }
         Ok(())
     }
 
