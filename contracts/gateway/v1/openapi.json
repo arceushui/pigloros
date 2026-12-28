@@ -6276,7 +6276,7 @@
             "minimum": 1
           },
           "payload": {
-            "description": "The decoded payload when the canonical CBOR is JSON-compatible; absent otherwise."
+            "description": "The decoded payload when the canonical CBOR is JSON-compatible; absent otherwise. A `society.signal.area_a`, `_b` or `_c` Event of a Fork holds `{dimension, value, subject, object}`: `dimension` is `trust`, `opinion` or `economy`, `value` a JSON number and `subject` and `object` are null. The Event holds no Tick: a Fork commits one per area per Tick, in the order A, B, C, about the room's `society` participant."
           },
           "payload_hex": {
             "type": "string",
@@ -6340,7 +6340,8 @@
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
           },
           "body_entity_id": {
-            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "One of `AuthoringContext.world_bodies`."
           },
           "action_kind": {
             "enum": [
@@ -6366,11 +6367,13 @@
           },
           "catalogue_version": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "The Gateway ships catalogue 1 only; another is `422 approval-rejected`."
           },
           "tick": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "The Gateway records it and neither checks it nor runs a Fork from it."
           }
         }
       },
@@ -7199,7 +7202,8 @@
                 "maxItems": 32,
                 "items": {
                   "$ref": "urn:pigloros:gateway:v1:schema:ulid"
-                }
+                },
+                "description": "Every entity the Principal may act as. `getSession` itself needs one of them in `x-piglor-actor-entity`, so a client gets its first actor id from the operator."
               }
             }
           },
@@ -7238,7 +7242,8 @@
                   "type": "boolean"
                 }
               }
-            }
+            },
+            "description": "The consents the acting entity is a party to. An item does not say its purpose, data categories or whether it permits Forks: a client that must name one as a room's `privacy_export_ref` gets the reference from the operator."
           },
           "contract": {
             "type": "object",
@@ -7332,7 +7337,7 @@
                 }
               }
             },
-            "description": "Plugins already admitted and bundled by the deployment trust policy; a room cannot discover, install or retrieve a Plugin."
+            "description": "Plugins already admitted and bundled by the deployment trust policy; a room cannot discover, install or retrieve a Plugin. The Gateway bundles `gateway-world-actions`, `society-area-a`, `society-area-b` and `society-area-c`, each `0.1.0`; `getAuthoringContext` lists them. A room that a Fork runs names all four."
           },
           "rules": {
             "type": "array",
@@ -8421,7 +8426,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:intervention",
         "type": "object",
         "additionalProperties": false,
-        "description": "One ordered Intervention. `ordinal` is contiguous from 0 within its effective Tick, and a request lists its Interventions in `(effective_tick, ordinal)` order. Only `set` exists. `rationale` defaults to `gateway-intervention`. The Gateway derives the identity, the authority and consent fields, the target schema and the value digest; a client never supplies them. An Intervention cannot target consent, capability, trust, erasure, Timeline identity or audit state: such a target is `422 admission-rejected`.",
+        "description": "One ordered Intervention. `ordinal` is contiguous from 0 within its effective Tick, and a request lists its Interventions in `(effective_tick, ordinal)` order. Only `set` exists. `rationale` defaults to `gateway-intervention`. The Gateway derives the identity, the authority and consent fields, the target schema and the value digest; a client never supplies them. An Intervention cannot target consent, capability, trust, erasure, Timeline identity or audit state: such a target is `422 admission-rejected`. The fields are `signal_a`, `signal_b` and `signal_c`, the values of areas A (trust), B (opinion) and C (economy) of the room's society. `set` makes the area's value `value_micro / 1000000` from `effective_tick` to the horizon, replacing its reaction for good: without one, area A is 0, area B is half of area A's value of the Tick before and area C three quarters of area B's.",
         "required": [
           "ordinal",
           "effective_tick",
@@ -8440,7 +8445,8 @@
           "effective_tick": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 9007199254740991
+            "maximum": 9007199254740991,
+            "description": "One of the Fork's Ticks, 1 to `horizon_ticks`."
           },
           "target_entity_id": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid",
@@ -8458,7 +8464,7 @@
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991,
-            "description": "A value in integer micro-units (10^-6) for deterministic Replay."
+            "description": "A value in integer micro-units (10^-6) for deterministic Replay. The society areas use any value in this range as it is, without a unit and without clamping."
           },
           "rationale": {
             "allOf": [
@@ -8525,7 +8531,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`. The room must name `society-area-a`, `society-area-b` and `society-area-c` `0.1.0` and have exactly one `society` participant, and an Intervention on `signal_a`, `signal_b` or `signal_c` must target it (`422 admission-rejected`); a room whose Plugins are not the four the Gateway ships is `409 incompatible-profile`. The factual Timeline must hold an Event. No Gateway route commits a Tick on it, so every `parent_cut.seq` from 1 to its Logical Head is a Tick boundary and the Fork's Ticks are 1 to `horizon_ticks`.",
         "required": [
           "parent_cut",
           "horizon_ticks",
@@ -8548,7 +8554,8 @@
               "seq": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 9007199254740991
+                "maximum": 9007199254740991,
+                "description": "The `seq` of the latest simulated-action receipt, or any lower one."
               }
             }
           },
@@ -8990,7 +8997,7 @@
             "uniqueItems": true
           }
         },
-        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions, a non-empty `measures`, and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`."
+        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions, a non-empty `measures`, and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`. The room, target and cut rules of `CreateForkRequest` apply to every condition."
       },
       "Ensemble": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",

@@ -1,0 +1,142 @@
+{
+  "name": "events-counterfactual-fork",
+  "operation_id": "listEvents",
+  "request": {
+    "path": {
+      "timeline_id": "01JC0GATEWAYW9F0RKT1ME0001"
+    },
+    "query": {
+      "from_seq": 2
+    },
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "events": [
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT1A0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_a",
+          "seq": 2,
+          "payload": {
+            "dimension": "trust",
+            "value": 0.25,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e6574727573746576616c7565f93400677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT1B0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_b",
+          "seq": 3,
+          "payload": {
+            "dimension": "opinion",
+            "value": 0.0,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e676f70696e696f6e6576616c7565f90000677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT1C0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_c",
+          "seq": 4,
+          "payload": {
+            "dimension": "economy",
+            "value": 0.0,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e6765636f6e6f6d796576616c7565f90000677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT2A0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_a",
+          "seq": 6,
+          "payload": {
+            "dimension": "trust",
+            "value": 0.25,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e6574727573746576616c7565f93400677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT2B0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_b",
+          "seq": 7,
+          "payload": {
+            "dimension": "opinion",
+            "value": 0.125,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e676f70696e696f6e6576616c7565f93000677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT2C0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_c",
+          "seq": 8,
+          "payload": {
+            "dimension": "economy",
+            "value": 0.0,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e6765636f6e6f6d796576616c7565f90000677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT3A0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_a",
+          "seq": 10,
+          "payload": {
+            "dimension": "trust",
+            "value": 0.25,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e6574727573746576616c7565f93400677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT3B0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_b",
+          "seq": 11,
+          "payload": {
+            "dimension": "opinion",
+            "value": 0.125,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e676f70696e696f6e6576616c7565f93000677375626a656374f6666f626a656374f6"
+        },
+        {
+          "id": "01JC0GATEWAYW9AREAEVENT3C0",
+          "entity": "01JC0GATEWAYW90S0C1ETY0001",
+          "event_type": "society.signal.area_c",
+          "seq": 12,
+          "payload": {
+            "dimension": "economy",
+            "value": 0.09375,
+            "subject": null,
+            "object": null
+          },
+          "payload_hex": "a46964696d656e73696f6e6765636f6e6f6d796576616c7565f92e00677375626a656374f6666f626a656374f6"
+        }
+      ],
+      "next_from_seq": null,
+      "next_cursor": null
+    }
+  }
+}

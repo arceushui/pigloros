@@ -96,11 +96,10 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   and `getScenarioRoomRevision`, each under its own grant (`scenario-room.create`, `.derive`,
   `.read`). Every `persona` participant must be an actor the Principal's grant covers, and
   `governance_ref` must be the host's governance record: the optional `governance_record_id` of
-  the Local Principal provisioning document. A room may name only the Plugin of the reviewed host
-  catalogue entry the Gateway ships (`gateway-world-actions` `0.1.0`). The
-  `scenario-room-society` example shows the room a Fork needs, which also names
-  `society-area-a`, `society-area-b` and `society-area-c` `0.1.0`; the Gateway does not ship
-  those Plugins yet and refuses such a room. Each room is one Timeline,
+  the Local Principal provisioning document. A room may name only Plugins of the reviewed host
+  catalogue the Gateway ships: `gateway-world-actions`, `society-area-a`, `society-area-b` and
+  `society-area-c`, each `0.1.0`. The `scenario-room-society` example shows the room a Fork
+  needs, which names all four (see [Society areas](#society-areas)). Each room is one Timeline,
   and the revision's `commit` is its `room.revision.v1` Event. `privacy_export_ref` must name a consent the
   acting Principal holds (the `consent_ref` of its `consent.granted.v1` Event): one it does not
   hold is `403 consent-invalid` and a revoked one `403 revoked`, checked under the operation's
@@ -140,9 +139,11 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every Gateway resource
   reports `unavailable`, except a Decision Preview, which reports the EPF1 it was admitted under,
   and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or
-  uninstall changes neither. The release composition registers the live Gateway action entry only
-  when it was started with `--allow-positive-registration` over an installed live profile;
-  otherwise fresh preview requests fail with `409 incompatible-profile`.
+  uninstall changes neither. The release composition registers the live Gateway action entry and
+  the three society area Plugins only when it was started with `--allow-positive-registration`
+  over an installed live profile; otherwise fresh preview requests fail with
+  `409 incompatible-profile`. If an area Plugin does not register, fresh Decision Preview, Fork and
+  ensemble requests are `409 incompatible-profile` and actions are still admitted.
 - A request body is `application/json` (`content-type: application/json`; any other type is
   `415 invalid-request`).
 - A success body is `application/json`, except `getExportMember`, whose body is the member's
@@ -164,6 +165,111 @@ Every operation has an `operationId` and an `x-pigloros-status`:
     exactly.
 
   These values replay from the Event's canonical CBOR (WAC1, WOB1), never from JSON.
+
+## From start to finish
+
+One actor previews a decision, submits one action, forks the factual Timeline twice and compares
+the two Forks. Every request goes to the loopback listener and names the acting entity in
+`x-piglor-actor-entity`; every `POST` also carries its own `Idempotency-Key`.
+[`examples/`](examples/) holds a golden request and response for each operation.
+
+**What the operator sets up first.** The Local Principal with the actor's entity id and the
+grants of the steps below; a governance record; a recorded World body; the Local erasure
+authority; an installed live profile with `--allow-positive-registration`; and one consent of the
+actor for itself with purpose `operation`, data categories `fork`, `ensemble` and `export`, and
+with Forks and export permitted. The operator hands two ids to the person:
+
+- **The actor id.** No route gives it to a client that lacks it: every protected operation,
+  `GET /v1/session` included, needs the header. The operator takes it from the Principal's
+  `actor_entity_ids`. Once a client has one, `principal.entity_ids` of the Session lists all.
+- **The consent reference** to name in a room (`privacy_export_ref`). `Session.consents` lists the
+  actor's consents with their `state` and `export_permitted`, but not their purpose, their data
+  categories or whether they permit Forks, so a client that holds several cannot choose one.
+
+**The release composition can't run step 7 yet:** it installs no counterfactual admission inputs,
+so `createFork` answers `409 incompatible-profile` (see
+[Forks, ensembles and Replays](#forks-ensembles-and-replays)).
+
+1. `GET /v1/session`. Read `mode_profile.mode` (`local` or `air-gapped`), `grants` and `consents`.
+   The `profile_id` of steps 5 and 7 is `deterministic-local-v1` or
+   `deterministic-air-gapped-v1`. No route lists the installed profiles; one that is not installed
+   is `409 incompatible-profile`.
+2. `GET /v1/authoring-context`. Read `governance_record_id`, `admitted_plugins` and
+   `world_bodies`.
+3. `POST /v1/scenario-rooms` with a `descriptor` like that of the `scenario-room-society` example:
+   the four Plugins of `admitted_plugins`; the actor as a `persona` participant and exactly one
+   `society` participant, whose `entity_id` is a ULID you make and that stands for no person;
+   `intervention_policy` 1; a `max_ticks` at least the horizon of step 7; `rules` and
+   `initial_conditions` may be empty; `governance_ref` from step 2 and `privacy_export_ref` from
+   the operator. Keep the answer's `id`, `revision` and `provenance.digest`.
+4. `POST /v1/preferences` and `POST /v1/option-specs`. Keep `id`, `revision` and `digest` of each.
+5. `POST /v1/decision-previews` with `schema_version` 1, `scenario_room` (the three values of
+   step 3, `digest` being the room's `provenance.digest`), `preference`, `option_spec` and
+   `profile_id`. The `202` receipt's `request_id` is the `preview_id`. Poll
+   `GET /v1/decision-previews/{preview_id}` until `state` is `committed`.
+6. `POST /v1/decision-previews/{preview_id}/actions` with `observed_seq` 0 and a World action
+   (below). The receipt's `timeline_id` is the factual Timeline and its `seq` is 1.
+7. `POST /v1/decision-previews/{preview_id}/forks`:
+
+   ```json
+   {
+     "parent_cut": {"timeline_id": "<step 6 timeline_id>", "seq": 1},
+     "horizon_ticks": 3,
+     "profile_id": "deterministic-local-v1",
+     "label": "Ordinary",
+     "interventions": [
+       {"ordinal": 0, "effective_tick": 1, "target_entity_id": "<society entity_id>",
+        "field": "signal_a", "operation": "set", "value_micro": 250000}
+     ]
+   }
+   ```
+
+   The receipt's `request_id` is the `fork_id`. Poll `GET /v1/forks/{fork_id}` until `state` is
+   `complete` (or `incomplete` or `failed`, with `failure`), then keep its `timeline_id`.
+8. `GET /v1/timelines/{fork timeline_id}/events?from_seq=2`, the cut's `seq` plus 1, for the Events
+   the Fork committed (`events-counterfactual-fork` example). Follow `next_from_seq` while
+   it is not null.
+9. Repeat steps 7 and 8 with `"value_micro": -750000` and another `label` for the adversarial
+   condition, and compare the two Forks Tick by Tick. `createEnsemble` takes both conditions as
+   one request instead (one of them `adversarial`, `measures` empty); it has no result yet.
+10. To finish: `POST /v1/me/exports`, then `GET` the export and its members; only then
+    `POST /v1/me/consent-revocations`, because export members are refused once their consent is
+    revoked; then `POST /v1/me/erasures`.
+
+**The World action** of step 6 is a `SimulatedActionRequest` with `entity_id` the actor,
+`event_type` `world.action.v1`, `capability` `world.action.v1.submit` and this `payload`:
+
+| Member | Value |
+|---|---|
+| `actor_entity_id` | the actor, equal to `entity_id` |
+| `body_entity_id` | one of `world_bodies` of step 2 |
+| `action_kind` | `impulse` or `target_velocity` |
+| `params` | two JSON floats, X and Z in metres per second, such as `[0.5, 0.25]` |
+| `action_scope` | 0 |
+| `catalogue_version` | 1, the only catalogue the Gateway ships; another is `422 approval-rejected` |
+| `tick` | any unsigned integer, such as 1; the Gateway records it and neither checks it nor runs a Fork from it |
+
+## Consent for each step
+
+A request names a consent only twice: a room's `privacy_export_ref` and the `consent_ref` of a
+revocation. Every other check uses consents the host already knows. A consent that does not cover
+a step is `403 consent-invalid`, a revoked one `403 revoked`.
+
+| Step | Grant | Consent that must hold |
+|---|---|---|
+| Session, authoring context | `session.read` | none |
+| Create or derive a room | `scenario-room.create`, `.derive` | `privacy_export_ref` names a consent the acting Principal holds, not revoked |
+| Read a room | `scenario-room.read` | none of its own |
+| Preference and OptionSpec | `preference.*`, `option-spec.*` | none of their own |
+| Preview, create and read | `decision-preview.create`, `.read` | the room's consent, not revoked |
+| Simulated action | `world.action.v1.submit` | the preview's consent, which is the room's, not revoked |
+| Fork or ensemble | `fork.create`, `ensemble.create` | two: the room's consent, which must permit Forks, and a consent with purpose `operation` and data category `fork` or `ensemble`. The actor is the subject of both and owns the factual Timeline |
+| Read a Fork or ensemble, list or project its Fork Timeline | `fork.read`, `ensemble.read`, `timeline.events.read`, `timeline.projection.read` | both consents of the Fork or ensemble, not revoked |
+| Create an export, read a member | `export.create`, `export.member.read` | a consent with purpose `operation`, data category `export` and export permitted, whose subject is the actor |
+| Export status, revocation, erasure | `export.read`, `consent.revoke`, `erasure.request`, `erasure.read` | none: no consent can refuse them |
+
+The operator may also put any other operation under a consent. Such a consent has the operation's
+purpose and, as a data category, its resource, and its revocation then refuses that operation.
 
 ## Preferences and OptionSpecs
 
@@ -521,6 +627,17 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   admission inputs, so every authorized, well-formed, fresh Fork or
   ensemble request to a Gateway with a Local erasure composition is `409 incompatible-profile`,
   and nothing is claimed. Every answer that precedes that step in the admission order is unchanged.
+- **The room.** A Fork or ensemble needs a room revision that names `society-area-a`,
+  `society-area-b` and `society-area-c` `0.1.0` and has exactly one `society` participant, and an
+  Intervention on `signal_a`, `signal_b` or `signal_c` must target that participant: each of these
+  is `422 admission-rejected`. A room whose Plugins are not the four the Gateway ships is
+  `409 incompatible-profile`.
+- **Cut and Ticks.** `parent_cut.timeline_id` is the preview's factual Timeline: the `timeline_id`
+  of a simulated-action receipt, also the preview's `factual_timeline_id`. It must hold an Event,
+  so at least one action comes first. No Gateway route commits a Tick on a factual Timeline, so
+  every `seq` from 1 to its Logical Head is a Tick boundary, the receipt's `seq` of the latest
+  action among them, and a Fork's Ticks are 1 to `horizon_ticks`. An Intervention's
+  `effective_tick` is one of them.
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
   preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
@@ -710,6 +827,41 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   counts against `root_timelines`; a request that cannot open it is a permanent `429`.
   `events_per_timeline` bounds the Events that clients and the host append. A counterfactual Fork
   Timeline is bounded by `horizon_ticks` and the EPF1 budgets instead.
+
+## Society areas
+
+A Fork runs a society of three areas. Each area commits one Event per Tick, about the room's
+`society` participant.
+
+| `field` of an Intervention | Area | Event type | `dimension` | Value while its field is not set |
+|---|---|---|---|---|
+| `signal_a` | A | `society.signal.area_a` | `trust` | 0 |
+| `signal_b` | B | `society.signal.area_b` | `opinion` | half of area A's value of the Tick before, 0 at the first |
+| `signal_c` | C | `society.signal.area_c` | `economy` | three quarters of area B's value of the Tick before, 0 at the first |
+
+- **What a change does.** `set` on a field makes its area's value `value_micro / 1000000` from
+  `effective_tick` to the horizon. It replaces the area's reaction for good: there is no unset,
+  and only a later `set` changes it. The areas that follow react to it one Tick later.
+- **Range.** Any `value_micro` the request allows, negative ones included, is used as it is:
+  nothing is clamped or rescaled. A value is a simulated signal without a unit, not a measurement
+  or a prediction.
+- **What does not change them.** The simulated action, the room's `rules` and
+  `initial_conditions`, the Preference and the OptionSpec have no effect on the area values.
+- **The Events.** A Fork Timeline lists the factual Events through the cut and then, per Tick, one
+  Event of area A, B and C, in that order. An Event holds no Tick number: the n-th group of three
+  after the cut is Tick n. `seq` skips numbers, because some Events are never listed, so count
+  area Events, not `seq`. `payload` is this object, `value` being a JSON number, and `payload_hex`
+  is its canonical CBOR:
+
+  ```json
+  {"dimension": "trust", "value": 0.25, "subject": null, "object": null}
+  ```
+
+  `subject` and `object` are always null.
+
+With `signal_a` set to 250,000 from Tick 1, the values of areas A, B and C are (0.25, 0, 0),
+(0.25, 0.125, 0) and (0.25, 0.125, 0.09375) at Ticks 1, 2 and 3. With -750,000 they are
+(-0.75, 0, 0), (-0.75, -0.375, 0) and (-0.75, -0.375, -0.28125).
 
 ## Erasure
 
@@ -1015,7 +1167,8 @@ a denial is `503 temporarily-unavailable` instead.
 
 A mutation that is retry-safe carries an `Idempotency-Key` header of 1 to 128 visible ASCII
 characters (schema `idempotency-key`); every Draft mutation requires one, and of the served
-routes `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
+routes `POST /v1/scenario-rooms`, `POST /v1/scenario-rooms/{room_id}/revisions`,
+`POST /v1/preferences`, `POST /v1/option-specs`, `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
 `POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews`,
 `POST /v1/decision-previews/{preview_id}/actions`,
 `POST /v1/decision-previews/{preview_id}/forks` and
@@ -1081,10 +1234,10 @@ window is enforced by the Gateway contract checks in CI.
    its EPF1 is installed; a Decision Preview also needs an active live registration and is never
    served under `replay-v1`, and a Fork or ensemble needs that registration and a composed World
    catalogue. The release composition registers the live Gateway action
-   entry and installs a World composition only when it was started with
-   `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision Preview
-   requests return `409 incompatible-profile` in both modes, as does a simulated action that finds
-   no preview or no receipt. A fresh Fork or ensemble request is `409 incompatible-profile`
+   entry and the society area Plugins and installs a World composition only when it was started
+   with `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision
+   Preview requests return `409 incompatible-profile` in both modes, as does a simulated action
+   that finds no preview or no receipt. A fresh Fork or ensemble request is `409 incompatible-profile`
    either way, because the release composition installs no admission inputs for one. An action is
    admitted under the Gateway's live profile, which its request does not name: on a Gateway that
    registered, a fresh `submitAction` or `submitSimulatedAction` is `409 incompatible-profile` while
