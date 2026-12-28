@@ -16,9 +16,10 @@ use std::{
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
 use pos_core::{
-    ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventStore,
-    GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
-    PrincipalRefV1, SeqRange, TimelineId, TimelineMeta,
+    ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventId,
+    EventStore, GeoLocationAdmissionFenceV1, Kind, OwnTracksEnrollmentRequestV1,
+    OwnTracksEnrollmentStore, PersonEventHeaderV1, PrincipalRefV1, SchemaVersion, Seq, SeqRange,
+    TimelineId, TimelineMeta,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -26,7 +27,12 @@ use pos_plugin_geo::{
 };
 use pos_plugin_ledger::TomlLedgerStore;
 use pos_runtime::ErasureExecutionHostV1;
-use pos_store::{sqlite::SqliteStore, StoreConfig};
+use pos_store::{
+    person_seal::{PersonKeyAtV1, PersonSealerV1},
+    person_seal_test_support::TestPersonKeyServiceV1,
+    sqlite::SqliteStore,
+    StoreConfig,
+};
 use serde_json::{json, Value};
 use ulid::Ulid;
 
@@ -184,16 +190,34 @@ fn assert_recorded(path: &str, canary: &str) -> TestResult {
     Ok(())
 }
 
-/// The payload of the location Event on `timeline`, opened by a store.
-fn stored_location(path: &str, timeline: TimelineId) -> TestResult<Vec<u8>> {
-    let mut store = SqliteStore::open(path)?;
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let events = store.read(timeline, SeqRange::all())?;
-    let location = events
-        .iter()
-        .find(|event| event.event_type.as_str() == "geo.location")
-        .ok_or("no location Event")?;
-    Ok(location.payload.as_slice().to_vec())
+/// The payload of the location Event on `timeline`, which `owner` owns. No
+/// generic read shows a geographic Event, so the stored row is opened under the
+/// owner's key.
+fn stored_location(path: &str, timeline: TimelineId, owner: EntityId) -> TestResult<Vec<u8>> {
+    let connection = rusqlite::Connection::open(path)?;
+    let (event, seq, stored): (String, i64, Vec<u8>) = connection.query_row(
+        "SELECT event_id, seq, payload FROM events WHERE event_type = 'geo.location'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_ne!(stored, location_cell()?);
+    let kind = Kind::new("geo.location");
+    let header = PersonEventHeaderV1 {
+        timeline,
+        seq: Seq::from_u64(u64::try_from(seq)?),
+        event: EventId::from_ulid(Ulid::from_string(&event)?),
+        entity: owner,
+        event_type: &kind,
+        schema_version: SchemaVersion::V1,
+    };
+    let owner_key = PersonKeyAtV1 {
+        person: owner,
+        epoch: 1,
+    };
+    let opened = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)))
+        .sqlite_row_key(&connection, Some(owner_key))?
+        .open_event(&header, &stored)?;
+    Ok(opened.to_vec())
 }
 
 /// GET `uri` and require the answer to hold `canary`, which was stored.
@@ -863,7 +887,7 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     let before = commits(&gateway);
     reported(&app, OWNTRACKS_SECRET, report(LOCATION), StatusCode::OK).await?;
     assert_commits(&gateway, "/v1/bridges/owntracks", before);
-    assert_eq!(stored_location(&path, timeline)?, location_cell()?);
+    assert_eq!(stored_location(&path, timeline, entity)?, location_cell()?);
     let [latitude, _] = LOCATION;
     let truncated = format!("{{\"_type\":\"canary-broken-location\",\"lat\":{latitude}");
     reported(&app, OWNTRACKS_SECRET, truncated, StatusCode::BAD_REQUEST).await?;

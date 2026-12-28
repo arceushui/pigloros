@@ -718,16 +718,26 @@ fn a_refused_key_erases_the_rest_and_what_waits_for_it_follows() -> TestResult {
             let receipt = finalized(driver().drive(&mut fixture.host, request)?)?;
             // What waited was redacted, not given up on.
             let mut redacted = 0;
+            let mut payloads = Vec::new();
             for acknowledgement in receipt.acknowledgements() {
-                if matches!(
-                    class_of(acknowledgement.owner)?,
-                    "artifact-store" | "timeline-payload"
-                ) && acknowledgement.outcome == ErasureAcknowledgementOutcomeV1::Acknowledged
+                let class = class_of(acknowledgement.owner)?;
+                if class == "artifact-store"
+                    && acknowledgement.outcome == ErasureAcknowledgementOutcomeV1::Acknowledged
                 {
                     redacted += 1;
+                } else if class == "timeline-payload" {
+                    payloads.push(acknowledgement.outcome);
                 }
             }
-            assert_eq!(redacted, artifacts, "{adapter:?}");
+            // The Timeline payload waited too. On SQLite the recording's rows
+            // are also in a table that a served host never writes, which
+            // counts as content in clear.
+            let payload = match adapter {
+                Adapter::Memory => ErasureAcknowledgementOutcomeV1::Acknowledged,
+                Adapter::Sqlite => ErasureAcknowledgementOutcomeV1::Negative,
+            };
+            assert_eq!(payloads, [payload], "{adapter:?}");
+            assert_eq!(redacted + payloads.len(), artifacts, "{adapter:?}");
         }
     }
     Ok(())

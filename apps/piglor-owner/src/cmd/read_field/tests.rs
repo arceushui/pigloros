@@ -2,9 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use pos_core::{
-    CanonicalBytes, Event, EventDraft, EventId, EventStore, Hash, KeyIdentityV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventEnvelopeV1,
-    TimelineEventVerificationV1,
+    CanonicalBytes, CoreError, Event, EventDraft, EventStore, KeyIdentityV1, KeyRegistryStateV1,
+    KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventVerificationV1,
 };
 use pos_crypto::key_roles::{
     sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
@@ -375,27 +374,6 @@ fn value_event(store: &SqliteStore, subject: EntityId) -> TestResult<Event> {
         .ok_or_else(|| "no value".into())
 }
 
-/// Put `payload` in the Event, sign it as `signing` and check it verifies.
-fn sign_again(
-    event: &mut Event,
-    registry: &mut KeyRegistryStateV1,
-    signing: &SigningKeyMaterial,
-    payload: Vec<u8>,
-) -> TestResult {
-    event.payload_hash = Hash::from_bytes(*blake3::hash(&payload).as_bytes());
-    event.payload = CanonicalBytes::from_vec(payload);
-    let envelope = TimelineEventEnvelopeV1::from_committed_event(event)?;
-    let signature =
-        sign_timeline_event_for_registered_role(registry, signing, &envelope, &event.payload)?;
-    event.signature = Some(signature);
-    let anchor = (envelope.identity(), signing.public_verification_key());
-    assert_eq!(
-        verify_committed_timeline_event_v1(event, Some(registry), Some(anchor)),
-        TimelineEventVerificationV1::Verified
-    );
-    Ok(())
-}
-
 /// Copy the `SQLite` store at `from`, with its write-ahead log, over `to`.
 fn copy_store(from: &std::path::Path, to: &std::path::Path) -> TestResult {
     for suffix in ["", "-wal"] {
@@ -414,10 +392,10 @@ fn copy_store(from: &std::path::Path, to: &std::path::Path) -> TestResult {
 }
 
 /// Append the stored value again as the field's latest record, with its header
-/// epoch set and its Event signed, so that the Event verifies. It goes through
-/// a store, which seals it as it sealed the first one. The store is a copy
-/// written back: an ordinary open of the store itself is refused once a read
-/// has used it.
+/// epoch set, signed as `owner_signing` signs, and check the Event verifies. It
+/// goes through a store, which seals it as it sealed the first one. The store
+/// is a copy written back: an ordinary open of the store itself is refused once
+/// a read has used it.
 fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
     let signing = owner_signing(fixture)?;
     let directory = tempfile::tempdir()?;
@@ -428,13 +406,33 @@ fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult
     copy_store(&original, &copy)?;
     let mut store = open_attached(&copy)?;
     let timeline = owned_timeline(&store, fixture.subject)?;
-    let mut event = value_event(&store, fixture.subject)?;
+    let value = value_event(&store, fixture.subject)?;
     let registry = store.load_key_registry()?.ok_or("registry")?;
-    let payload = with_header_epoch(event.payload.as_slice(), from, to)?;
-    event.id = EventId::new();
-    event.seq = store.get_timeline(timeline)?.ok_or("timeline")?.head.next();
-    sign_again(&mut event, &mut registry.clone(), &signing, payload)?;
-    store.append_signed_authorized(timeline, &registry, &mut |_, _| Ok(event.clone()))?;
+    let identity = value.signature_identity.ok_or("signing identity")?;
+    let payload = with_header_epoch(value.payload.as_slice(), from, to)?;
+    let draft = EventDraft::new(
+        value.entity,
+        value.event_type,
+        CanonicalBytes::from_vec(payload),
+    );
+    let public = signing.public_verification_key();
+    let event = store.append_timeline_signed_authorized(
+        timeline,
+        &registry,
+        draft,
+        identity,
+        signing.material_digest(),
+        public,
+        &mut |authorized, envelope, payload| {
+            sign_timeline_event_for_registered_role(authorized, &signing, envelope, payload)
+                .map_err(|error| CoreError::Storage(error.to_string()))
+        },
+    )?;
+    let anchor = (identity, public);
+    assert_eq!(
+        verify_committed_timeline_event_v1(&event, Some(&registry), Some(anchor)),
+        TimelineEventVerificationV1::Verified
+    );
     drop(store);
     copy_store(&copy, &original)
 }

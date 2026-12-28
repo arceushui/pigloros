@@ -5294,8 +5294,8 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
     // Attempt 0 is admitted and completes after the TPS1 expires.
     let expired = attempted.case_at(after_trust_expiry)?;
     attempted.acknowledged_under(&expired, &acknowledgements)?;
-    // Five executed obligations: the complete receipt issues at 2 + 5.
-    let body = attempted.receipt_body(&receipt_input(obligations, 7, reference(0xee)))?;
+    // Six executed obligations: the complete receipt issues at 2 + 6.
+    let body = attempted.receipt_body(&receipt_input(obligations, 8, reference(0xee)))?;
     let receipt_signed = LocalErasureSignaturePurposeV1::ReceiptBody;
     let signed = signature_record(receipt_signed, body, &erasure_signer(), 1)?;
     let forged = signature_record(receipt_signed, body, &other_root(), 1)?;
@@ -5316,7 +5316,7 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
     let mut sender = host.command_sender()?;
     assert_eq!(
         sender
-            .finalize_erasure_request(request, &receipt_input(obligations, 8, address))
+            .finalize_erasure_request(request, &receipt_input(obligations, 9, address))
             .map(drop),
         Err(ErasureHostErrorV1::Conflict)
     );
@@ -5325,13 +5325,13 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
             sender
                 .finalize_erasure_request(
                     request,
-                    &receipt_input(obligations, 7, signature_address(refused)?)
+                    &receipt_input(obligations, 8, signature_address(refused)?)
                 )
                 .map(drop),
             Err(ErasureHostErrorV1::AuthorizationDenied)
         );
     }
-    let signed_input = receipt_input(obligations, 7, address);
+    let signed_input = receipt_input(obligations, 8, address);
     let previewed = sender.preview_erasure_receipt(request, &signed_input)?;
     let receipt = sender.finalize_erasure_request(request, &signed_input)?;
     // The host previews exactly the receipt finalize commits, byte for byte,
@@ -5344,12 +5344,12 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
     );
     assert_eq!(
         sender
-            .preview_erasure_receipt(request, &receipt_input(obligations, 7, reference(0xee)))
+            .preview_erasure_receipt(request, &receipt_input(obligations, 8, reference(0xee)))
             .map(drop),
         Err(ErasureHostErrorV1::Conflict)
     );
     assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::Complete);
-    assert_eq!(receipt.issue_position(), 7);
+    assert_eq!(receipt.issue_position(), 8);
     assert_eq!(receipt.signature(), address);
     assert_eq!(receipt.trust(), attempted.bundle.reference()?);
     drop(host);
@@ -6134,13 +6134,13 @@ fn recovery_refuses_receipt_evidence_admission_refuses() -> TestResult {
         let obligations = &attempted.obligations;
         let acknowledgements = attempted.owner_results(obligations, |_| None)?;
         attempted.acknowledged(&acknowledgements)?;
-        // Five executed obligations: the complete receipt issues at 2 + 5.
-        let input = receipt_input(obligations, 7, reference(0xee));
+        // Six executed obligations: the complete receipt issues at 2 + 6.
+        let input = receipt_input(obligations, 8, reference(0xee));
         let body = attempted.receipt_body(&input)?;
         let stale = attempted.receipt_body(&restated(input))?;
         assert_ne!(body, stale);
         let signature = attempted.refused_receipt_evidence(body, stale)?[index];
-        let refused = receipt_input(obligations, 7, signature);
+        let refused = receipt_input(obligations, 8, signature);
         assert_eq!(
             attempted
                 .host()?
@@ -6411,23 +6411,21 @@ fn outcomes(
     Ok(outcomes)
 }
 
-/// The outcomes of the store, payload and subject-key owners, with the
-/// local replica's `replica` outcome.
+/// The outcomes of the store, host-record, payload and subject-key owners,
+/// with the local replica's `replica` outcome.
 const fn expected_outcomes(
     replica: Option<ErasureErrorV1>,
-) -> [(&'static str, Option<ErasureErrorV1>); 5] {
+) -> [(&'static str, Option<ErasureErrorV1>); 6] {
     [
         ("client-cache-signal", None),
+        ("host-record", Some(ErasureErrorV1::ArtifactDeletionFailed)),
         ("key-registry", None),
         (
             "local-backup-inventory",
             Some(ErasureErrorV1::BackupInventoryIncomplete),
         ),
         ("local-replica", replica),
-        (
-            "timeline-payload",
-            Some(ErasureErrorV1::ArtifactDeletionFailed),
-        ),
+        ("timeline-payload", None),
     ]
 }
 
@@ -6724,6 +6722,7 @@ fn the_gateway_revision_owner_erases_the_subjects_revisions_before_the_cache_sig
             "key-registry",
             "gateway-revision",
             "timeline-payload",
+            "host-record",
             "client-cache-signal",
             "local-backup-inventory",
             "local-replica",

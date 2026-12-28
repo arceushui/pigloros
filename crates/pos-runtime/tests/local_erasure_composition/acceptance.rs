@@ -212,12 +212,17 @@ fn assert_partition(
     Ok(())
 }
 
-/// Create a root the actor owns after the freeze, and a Fork of it.
+/// After the freeze the actor, a held subject, gets no new owned root. Create
+/// the other actor's root instead, and a Fork of it.
 fn late_lineage(host: &mut ErasureExecutionHostV1) -> TestResult<[TimelineId; 2]> {
     let mut sender = host.command_sender()?;
-    let root = sender.create_owned_timeline("late-root", actor())?;
+    assert_eq!(
+        sender.create_owned_timeline("late-root", actor()).map(drop),
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    let root = sender.create_owned_timeline("late-root", other_actor())?;
     let fork = sender.fork_timeline(root.id(), Seq::ZERO, "late-fork")?;
-    assert_eq!(fork.meta.owner, Some(actor()));
+    assert_eq!(fork.meta.owner, Some(other_actor()));
     Ok([root.id(), fork.id()])
 }
 

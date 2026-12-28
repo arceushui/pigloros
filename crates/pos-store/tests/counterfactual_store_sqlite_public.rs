@@ -864,7 +864,10 @@ fn corrupt_persisted_state_is_rejected_closed() {
     // clear on this unowned Fork.
     let record = |plan: &[u8], graph: &[u8]| {
         let bytes = encode_row_values_v1(&[plan, graph]);
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex = bytes.iter().fold(String::new(), |mut hex, byte| {
+            std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}")).ok();
+            hex
+        });
         format!("X'{hex}'")
     };
     let published = facts();
