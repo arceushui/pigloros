@@ -8,8 +8,8 @@ pub mod epf1_rows;
 
 use epf1_rows::{profile, sealed, DOCUMENT, DOCUMENT_DIGEST};
 use pos_conformance::{
-    hex_digest, host_verified_execution_profile_bytes_v1, load_release_table_v1,
-    release_table_epf1_v1, BundleContractErrorV1, DeploymentScopeV1,
+    draft_execution_profile_bytes_v1, hex_digest, host_verified_execution_profile_bytes_v1,
+    load_release_table_v1, release_table_epf1_v1, BundleContractErrorV1, DeploymentScopeV1,
     ExecutionProfileContractErrorV1, ExecutionProfileRowV1 as Row,
     ExecutionProfileRuleErrorV1 as RuleError, ExecutionProfileV1, ReleaseTableErrorV1 as Error,
     ReleaseTupleV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1, MAX_RELEASE_TABLE_FILE_BYTES_V1,
@@ -282,6 +282,24 @@ fn unknown_pairs_and_an_empty_table_are_refused() -> TestResult {
             release_table_epf1_v1(&[], row.profile_id(), row.scope()),
             None
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_draft_profile_is_refused_in_its_row() -> TestResult {
+    for row in [
+        Row::ReplayLocal,
+        Row::ReplayAirGapped,
+        Row::DeterministicLocal,
+        Row::DeterministicAirGapped,
+    ] {
+        let record = draft_execution_profile_bytes_v1(row.profile_id())?;
+        let name = file_name(row, "epf1");
+        assert_directory_refused(
+            |directory| std::fs::write(directory.join(&name), record).map_err(Into::into),
+            |error| *error == Error::Draft(name.clone()),
+        )?;
     }
     Ok(())
 }

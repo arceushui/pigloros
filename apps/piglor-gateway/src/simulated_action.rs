@@ -36,8 +36,8 @@ use crate::{
     executor::{
         decision_preview::PreviewQuotaV1,
         simulated_action::{
-            commit_simulated_action, lookup_simulated_preview, SimulatedCommitErrorV1,
-            SimulatedCommitV1, SimulatedLimitsV1,
+            commit_simulated_action, lookup_simulated_preview, retry_simulated_action,
+            SimulatedCommitErrorV1, SimulatedCommitV1, SimulatedLimitsV1, SimulatedRequestV1,
         },
         ActionAttemptRequest, ActionCommandError, AuthorizedActionContext,
     },
@@ -89,19 +89,45 @@ pub(crate) trait InstalledActionCatalogueV1: Send + Sync {
     ) -> Result<Option<Arc<PluginRegistry>>, pos_runtime::RuntimeError>;
 }
 
-/// The release catalogue port: no World catalogue is installed (#461).
-pub(crate) struct NoInstalledActionCatalogueV1;
+/// The release catalogue port: the reviewed Gateway World entry, registered
+/// with the installed EPF1 of the asked profile.
+pub(crate) struct ReleaseActionCatalogueV1 {
+    /// Whether this composition may register it; `false` answers no catalogue.
+    pub(crate) registers: bool,
+}
 
-impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
+impl InstalledActionCatalogueV1 for ReleaseActionCatalogueV1 {
     fn world_action_registry(
         &self,
-        _registration_profile_id: &str,
-        _bodies: &[EntityId],
-        _consent: ConsentAuthority,
-        _gate: Arc<dyn ErasureGate>,
+        registration_profile_id: &str,
+        bodies: &[EntityId],
+        consent: ConsentAuthority,
+        gate: Arc<dyn ErasureGate>,
     ) -> Result<Option<Arc<PluginRegistry>>, pos_runtime::RuntimeError> {
-        Ok(None)
+        self.registers
+            .then(|| {
+                crate::bind_action_registry_erasure_gate(
+                    crate::gateway_action_registry_builder(
+                        bodies.iter().copied(),
+                        Some(consent),
+                        registration_profile_id,
+                    ),
+                    gate,
+                )
+            })
+            .transpose()
     }
+}
+
+/// Why a Gateway has no World registry.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorldCatalogueAbsentV1 {
+    /// The catalogue port answered none.
+    #[error("no catalogue is installed")]
+    NotInstalled,
+    /// An installed catalogue refused to bind.
+    #[error("the catalogue did not bind: {0}")]
+    Unbound(pos_runtime::RuntimeError),
 }
 
 /// Whether receipt maintenance lets action admission proceed.
@@ -173,10 +199,10 @@ impl ActionAdmissionReadinessV1 {
 /// The simulated-action state one Gateway holds in memory.
 #[derive(Clone)]
 pub(crate) struct SimulatedActionsV1 {
-    /// The installed World action registry; `None` answers every request
-    /// `409 incompatible-profile` (D4).
-    registry: Option<Arc<PluginRegistry>>,
-    quota: Arc<Mutex<PreviewQuotaV1>>,
+    /// The installed World action registry, or why there is none; without one
+    /// no fresh action is admitted and only an exact retry is answered.
+    pub(crate) registry: Result<Arc<PluginRegistry>, Arc<WorldCatalogueAbsentV1>>,
+    pub(crate) quota: Arc<Mutex<PreviewQuotaV1>>,
     in_flight: InFlightV1,
     /// The clock the commit fence re-authorizes at.
     fence_clock: fn() -> WallTime,
@@ -185,7 +211,7 @@ pub(crate) struct SimulatedActionsV1 {
 impl Default for SimulatedActionsV1 {
     fn default() -> Self {
         Self {
-            registry: None,
+            registry: Err(Arc::new(WorldCatalogueAbsentV1::NotInstalled)),
             quota: Arc::new(Mutex::new(PreviewQuotaV1::with_maximum(
                 MAX_SIMULATED_ACTIONS_PER_MINUTE,
             ))),
@@ -284,7 +310,8 @@ pub enum SimulatedActionErrorV1 {
 /// A fixed refusal of a simulated action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulatedRefusalV1 {
-    /// No World action catalogue is installed for the bound mode.
+    /// No World action catalogue is installed for the bound mode, and the
+    /// request retries no committed action.
     IncompatibleProfile,
     /// Receipt maintenance holds action admission unready.
     AdmissionUnready,
@@ -308,13 +335,16 @@ impl Gateway {
     ///
     /// The action is decided for `world.action.v1.submit` on its preview's
     /// factual Timeline, and the permit of that decision is held until the
-    /// last store command settles. The catalogue gate and the readiness
-    /// latch come before any lookup; the preview must be the actor's own
-    /// `committed` one, and its consent is re-checked before the commit
-    /// command. That command finds an exact retry inside the factual
-    /// Timeline's erasure fence, counts a fresh attempt, opens the factual
-    /// Timeline under its ceilings, and admits the action through the #319
-    /// host admission.
+    /// last store command settles. The readiness latch comes before any
+    /// lookup; the preview must be the actor's own `committed` one, and its
+    /// consent is re-checked before the commit command. That command finds an
+    /// exact retry inside the factual Timeline's erasure fence, counts a
+    /// fresh attempt, opens the factual Timeline under its ceilings, and
+    /// admits the action through the host admission.
+    ///
+    /// Without a World catalogue the command stops after the lookup: it
+    /// answers an exact retry, and any request that finds no preview or no
+    /// receipt is [`SimulatedRefusalV1::IncompatibleProfile`].
     ///
     /// # Errors
     /// The typed refusals of [`SimulatedActionErrorV1`]; a denial is
@@ -332,10 +362,11 @@ impl Gateway {
         let (authority, registry) = self
             .simulated_action_gated(&authorization, &request)
             .await?;
+        let composed = registry.is_some();
         let outcome = self
             .admit_simulated_action(&authorization, authority, registry, request)
             .await;
-        outcome
+        catalogue_answer(composed, outcome)
     }
 
     /// Steps 4 to 5a: the action decision, the installed catalogue, then
@@ -344,7 +375,7 @@ impl Gateway {
         &self,
         authorization: &Arc<GatewayAuthorization>,
         request: &SimulatedActionRequestV1,
-    ) -> Result<(SimulatedPermitV1, Arc<PluginRegistry>), SimulatedActionErrorV1> {
+    ) -> Result<(SimulatedPermitV1, Option<Arc<PluginRegistry>>), SimulatedActionErrorV1> {
         let authority = self.simulated_action_permit(authorization, request).await?;
         let registry = self.simulated_action_gate()?;
         Ok((authority, registry))
@@ -383,15 +414,11 @@ impl Gateway {
         }
     }
 
-    /// Steps 5 and 5a: the installed catalogue, then the readiness latch.
-    fn simulated_action_gate(&self) -> Result<Arc<PluginRegistry>, SimulatedActionErrorV1> {
-        let registry = self
-            .simulated_actions
-            .registry
-            .clone()
-            .ok_or(SimulatedRefusalV1::IncompatibleProfile)?;
+    /// Steps 5 and 5a: the installed catalogue, if any, then the readiness
+    /// latch.
+    fn simulated_action_gate(&self) -> Result<Option<Arc<PluginRegistry>>, SimulatedActionErrorV1> {
         if self.action_readiness.admission_ready() {
-            Ok(registry)
+            Ok(self.simulated_actions.registry.as_ref().ok().cloned())
         } else {
             Err(SimulatedRefusalV1::AdmissionUnready.into())
         }
@@ -402,7 +429,7 @@ impl Gateway {
         &self,
         authorization: &Arc<GatewayAuthorization>,
         (permit, decision): SimulatedPermitV1,
-        registry: Arc<PluginRegistry>,
+        registry: Option<Arc<PluginRegistry>>,
         request: SimulatedActionRequestV1,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1> {
         let principal_id = *decision.principal().principal_id();
@@ -419,10 +446,9 @@ impl Gateway {
             .preview_consent(permit, consent_ref)
             .await
             .map_err(SimulatedActionErrorV1::Gateway)?;
-        let commit = SimulatedCommitV1 {
+        let attempt = SimulatedRequestV1 {
             preview_id: request.preview_id,
             principal_id,
-            registry,
             attempt: ActionAttemptRequest::new(
                 Some(&request.idempotency_key),
                 Some(request.observed_seq),
@@ -434,9 +460,8 @@ impl Gateway {
                 self.bus.clone(),
             )
             .with_clock(self.simulated_actions.fence_clock),
-            limits: self.simulated_limits(),
         };
-        let committed = self.simulated_commit(commit).await;
+        let committed = self.simulated_store_command(attempt, registry).await;
         // Any denial is recorded after the permit is released.
         drop(permit);
         let answer = self.simulated_answer(authorization, committed).await;
@@ -474,11 +499,36 @@ impl Gateway {
         }
     }
 
-    /// Step 10: the commit command on the store worker.
+    /// The one store command of step 10: with a World registry the commit,
+    /// else only the answer of an exact retry.
+    async fn simulated_store_command(
+        &self,
+        attempt: SimulatedRequestV1,
+        registry: Option<Arc<PluginRegistry>>,
+    ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
+        match registry {
+            Some(registry) => self.simulated_commit(attempt, registry).await,
+            None => {
+                self.simulated_command(move |host| retry_simulated_action(host, &attempt))
+                    .await
+            }
+        }
+    }
+
+    /// Step 10: the commit command on the store worker, under the verdict of
+    /// the route's live row.
     async fn simulated_commit(
         &self,
-        commit: SimulatedCommitV1,
+        mut request: SimulatedRequestV1,
+        registry: Arc<PluginRegistry>,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
+        let live_refused = self.simulated_row_refused().await;
+        request.authorized = request.authorized.with_live_refused(live_refused);
+        let commit = SimulatedCommitV1 {
+            request,
+            registry,
+            limits: self.simulated_limits(),
+        };
         let now = Instant::now();
         let committing =
             self.simulated_command(move |host| commit_simulated_action(host, &commit, now));
@@ -542,26 +592,32 @@ impl Gateway {
     /// This Gateway with the World action registry `catalogue` answers for
     /// the bound mode's `registration_profile_id` (ADR-141 §4).
     ///
-    /// It is consulted once, when the Gateway is composed.
-    ///
-    /// # Errors
-    /// [`GatewayError::ActionRegistry`] when an installed catalogue cannot
-    /// be bound, so the composition fails.
+    /// It is consulted once, when the Gateway is composed. A catalogue that
+    /// answers none or cannot be bound never fails the composition.
+    #[must_use]
     pub(crate) fn with_simulated_actions(
         mut self,
         catalogue: &dyn InstalledActionCatalogueV1,
         registration_profile_id: &str,
         bodies: &[EntityId],
         gate: Arc<dyn ErasureGate>,
-    ) -> Result<Self, GatewayError> {
+    ) -> Self {
         let consent = self.consent_authority.clone();
-        catalogue
+        self.simulated_actions.registry = catalogue
             .world_action_registry(registration_profile_id, bodies, consent, gate)
-            .map(|registry| {
-                self.simulated_actions.registry = registry;
-                self
-            })
-            .map_err(GatewayError::ActionRegistry)
+            .map_err(WorldCatalogueAbsentV1::Unbound)
+            .and_then(|registry| registry.ok_or(WorldCatalogueAbsentV1::NotInstalled))
+            .map_err(Arc::new);
+        self
+    }
+
+    /// Whether the World catalogue answered a registry when this Gateway was
+    /// composed.
+    ///
+    /// It never changes [`Self::registration_active`].
+    #[must_use]
+    pub const fn world_composed(&self) -> bool {
+        self.simulated_actions.registry.is_ok()
     }
 
     /// This Gateway with `clock` as the time its commit fence re-authorizes
@@ -572,6 +628,20 @@ impl Gateway {
     pub(crate) const fn with_fence_clock_for_test(mut self, clock: fn() -> WallTime) -> Self {
         self.simulated_actions.fence_clock = clock;
         self
+    }
+}
+
+/// The answer of a Gateway that is `composed` with a World catalogue or not:
+/// without one, an unknown preview answers as a missing receipt does.
+fn catalogue_answer(
+    composed: bool,
+    outcome: Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1>,
+) -> Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1> {
+    match outcome {
+        Err(SimulatedActionErrorV1::Preview(DecisionPreviewErrorV1::NotFound)) if !composed => {
+            Err(SimulatedRefusalV1::IncompatibleProfile.into())
+        }
+        answered => answered,
     }
 }
 

@@ -2670,7 +2670,7 @@ fn write_release_table(out_dir: &Path, tuples: &[ReleaseTupleV1<'_>]) -> io::Res
             std::fs::write(
                 out_dir.join("release_table.rs"),
                 format!(
-                    "const COMPILED_RELEASE_TABLE_V1: &[crate::ReleaseTupleV1<'static>] = &[\n{rows}];\n"
+                    "/// The release table this build compiled in, empty without a build input.\npub const COMPILED_RELEASE_TABLE_V1: &[crate::ReleaseTupleV1<'static>] = &[\n{rows}];\n"
                 ),
             )
         })

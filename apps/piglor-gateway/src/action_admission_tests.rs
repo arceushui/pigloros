@@ -436,10 +436,10 @@ fn missing_plugin_gateway(host: ErasureExecutionHostV1, actor: EntityId) -> Test
         broadcast::channel(EVENT_BUS_CAPACITY).0,
         GatewayLimits::LOCAL_DEFAULT,
         false,
-        Ok(gateway_empty_action_registry(
+        Ok(Arc::new(gateway_empty_action_registry(
             consent_authority.clone(),
             gate,
-        )),
+        ))),
         consent_authority,
         crate::GatewayProtection::Required(Some(Arc::new(crate::test_local_authorization(
             test_authorization_for(actor),
