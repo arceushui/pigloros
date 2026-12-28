@@ -433,10 +433,10 @@ fn the_series_start_at_zero_and_have_no_sum() {
     assert!(!text.contains("_sum"));
     let values = text.lines().filter(|line| !line.starts_with('#'));
     assert!(values.clone().all(|line| line.ends_with(" 0")), "{text}");
-    // Three histograms of 9, 9 and 8 lines, 12 labelled counters, three
-    // plain counters, the time of writing and 16 receipt maintenance
-    // samples, without an age.
-    assert_eq!(values.count(), 58);
+    // Three histograms of 9, 9 and 8 lines, 13 labelled counters, three
+    // plain counters, the time of writing, the unfinished erasures and 16
+    // receipt maintenance samples, without an age.
+    assert_eq!(values.count(), 60);
 }
 
 #[test]
