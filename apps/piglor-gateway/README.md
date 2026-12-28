@@ -151,11 +151,16 @@ The grantable operations are `consent.revoke`, `session.read`, `timeline.create`
 `world.action.v1.submit`, `preference.create`, `preference.read`, `option-spec.create`,
 `option-spec.read`, `scenario-room.create`, `scenario-room.derive`, `scenario-room.read`,
 `decision-preview.create`, `decision-preview.read`, `export.create`, `export.read`,
-`export.member.read`, `fork.create`, `fork.read`, `ensemble.create`, `ensemble.read` and
-`ensemble.result.read`, plus the Principal network
-capability `gateway.network.v1`, which authorizes no operation in v1
-and only makes the Session report `network: capability-granted` in Local mode. Encrypt it like the
-Fork-admission credentials and provision:
+`export.member.read`, `erasure.request`, `erasure.read`, `fork.create`, `fork.read`,
+`ensemble.create`, `ensemble.read`, `ensemble.result.read`, `replay.create` and `replay.read`
+(no route serves the two Replay operations yet, so a grant of either authorizes nothing), plus
+the Principal network capability `gateway.network.v1`, which authorizes no operation in v1
+and only makes the Session report `network: capability-granted` in Local mode.
+
+A Principal's operations can't be changed later: a store holds one Principal, and provisioning a
+different document is refused. List every operation you will need before you provision.
+
+Encrypt the document like the Fork-admission credentials and provision:
 
 ```bash
 systemd-creds encrypt --name=pigloros.local-principal \
