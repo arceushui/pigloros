@@ -387,11 +387,11 @@ fn each_export_grantee_is_one_negative_export_recipient_obligation() -> TestResu
 #[test]
 fn a_closure_that_outgrows_its_bound_commits_scope_invalid_at_freeze() -> TestResult {
     for adapter in ADAPTERS {
-        // The fixture's closure is the store target, the owned root's
-        // payload and the role-0 key: 4,093 more owned roots fill the
-        // 4,096-target bound exactly.
+        // The fixture's closure is the store target, the host record, the
+        // owned root's payload and the role-0 key: 4,092 more owned roots fill
+        // the 4,096-target bound exactly.
         let (mut fixture, roots) =
-            Fixture::new(adapter, |store| owned_roots_on(store, actor(), 4_093))?;
+            Fixture::new(adapter, |store| owned_roots_on(store, actor(), 4_092))?;
         let request = request_of(1)?;
         submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
         assert_eq!(

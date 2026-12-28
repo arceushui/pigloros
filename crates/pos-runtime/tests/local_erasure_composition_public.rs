@@ -3791,7 +3791,7 @@ fn the_closure_bound_is_exact_at_submit_and_freeze() -> TestResult {
     for adapter in ADAPTERS {
         let (mut fixture, roots) =
             Fixture::local(adapter, &GrantShape::standard(), 4_096, |store| {
-                owned_roots_on(store, actor(), 4_095)
+                owned_roots_on(store, actor(), 4_094)
             })?;
         let request = request_of(1)?;
         let eraz1 = authorization(1, fixture.head)?.reference()?;
@@ -4255,17 +4255,17 @@ fn submission_with_keys(
 
 #[test]
 fn the_key_and_backup_bound_is_exact_at_submit() -> TestResult {
-    // No owned Timeline: the store target and one key target per role-0
-    // key, each with a Key and a Backup cell. 4,095 keys fill the 4,096
-    // targets; a 4,096th key is a 4,097th target, and 4,097 identities are
-    // also over the key list's own bound.
+    // No owned Timeline: the store target, the host record and one key target
+    // per role-0 key, each with a Key and a Backup cell. 4,094 keys fill the
+    // 4,096 targets; a 4,095th key is a 4,097th target, and 4,097 identities
+    // are also over the key list's own bound.
     let role_0 = KeyRoleV1::SubjectDataEncryption;
     for adapter in ADAPTERS {
         assert_eq!(
-            submission_with_keys(adapter, &[(role_0, 1..=4_095)])?,
+            submission_with_keys(adapter, &[(role_0, 1..=4_094)])?,
             Ok(ErasureLifecycleV1::Submitted)
         );
-        for last in [4_096, 4_097] {
+        for last in [4_095, 4_096, 4_097] {
             assert_eq!(
                 submission_with_keys(adapter, &[(role_0, 1..=last)])?,
                 Err(LocalErasureSubmitErrorV1::ScopeTooLarge)
@@ -4278,8 +4278,8 @@ fn the_key_and_backup_bound_is_exact_at_submit() -> TestResult {
 #[test]
 fn the_key_list_is_bounded_on_its_own() -> TestResult {
     // One role-0 key and 4,095 role-7 keys of the subject owner: 4,096
-    // identities, a closure of two targets. A 4,097th identity is over the
-    // list's bound, though the closure would still hold two targets.
+    // identities, a closure of three targets. A 4,097th identity is over the
+    // list's bound, though the closure would still hold three targets.
     let role_0 = (KeyRoleV1::SubjectDataEncryption, 1..=1);
     let role_7 = KeyRoleV1::CommunityArtifactEncryption;
     for adapter in ADAPTERS {
