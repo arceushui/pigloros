@@ -100,6 +100,14 @@ fn erase_seal(conn: &Connection, seal_id: [u8; 16]) -> rusqlite::Result<bool> {
     .map(|rows| rows > 0)
 }
 
+/// Take the content of every seal of `subject` in the caller's transaction.
+pub(super) fn erase_subject_seals(conn: &Connection, subject: EntityId) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE gateway_export_seals SET content = NULL WHERE subject = ?1",
+        params![subject.inner().to_bytes()],
+    )
+}
+
 /// Erase `keys` and the content of `seal_ids` in the open transaction.
 fn erase_in_transaction(
     conn: &Connection,

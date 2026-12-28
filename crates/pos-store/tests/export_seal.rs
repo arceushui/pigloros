@@ -521,3 +521,23 @@ fn sqlite_the_seal_table_and_its_index_are_created_and_validated() {
         "SQLite gateway_export_seals table has an incompatible schema"
     );
 }
+
+#[test]
+fn a_lost_person_key_takes_the_content_of_that_persons_seals() {
+    for (name, mut store) in stores() {
+        let (lost, kept) = (EntityId::new(), EntityId::new());
+        give_key(&mut *store, lost);
+        give_key(&mut *store, kept);
+        ok(store.commit_export_seal(draft(1, lost)));
+        ok(store.commit_export_seal(draft(2, kept)));
+
+        ok(store.record_resident_person_key_lost(lost.inner().to_bytes()));
+
+        let erased = ok(store.load_export_seal_of(id(1), lost));
+        assert_eq!(erased, Some(ExportSealStateV1::Erased), "{name}");
+        let other = ok(store.load_export_seal_of(id(2), kept));
+        assert_eq!(other, Some(present(&draft(2, kept))), "{name}");
+        let listed = ok(store.export_seals_of_subject(lost, 1));
+        assert_eq!(listed, [id(1)], "{name}");
+    }
+}

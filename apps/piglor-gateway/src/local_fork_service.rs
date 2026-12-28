@@ -363,19 +363,40 @@ async fn serve_local_fork_admission(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ledger: (LedgerView, LedgerWriteMode),
 ) -> Result<(), ServeError> {
-    let install = |gateway: Gateway| {
-        gateway
-            .with_release_profiles(mode)
-            .with_export_signer(start.export_signer)
-    };
-    let started = open_with_credentials(
+    let started = open_signing(
         start.host,
         (start.credentials.credentials, start.credentials.profile),
         owntracks_owner_key,
         mode,
-        (start.registration, install),
+        (start.registration, start.export_signer),
     )?;
     serve_started(started, mode, shutdown, ledger, start.erasure).await
+}
+
+/// [`open_with_credentials`] with the mode's release profiles and the export
+/// key of this serve, if it has one.
+fn open_signing(
+    host: ErasureExecutionHostV1,
+    managed: (
+        LocalForkAuthenticationCredentialsV1,
+        ForkClassifierProfileV1,
+    ),
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &GatewayModeBindingV1,
+    (registration, signer): (PositiveRegistrationV1, Option<ExportSignerV1>),
+) -> io::Result<(Gateway, LocalForkAdmissionCoordinatorV1)> {
+    let install = |gateway: Gateway| {
+        gateway
+            .with_release_profiles(mode)
+            .with_export_signer(signer)
+    };
+    open_with_credentials(
+        host,
+        managed,
+        owntracks_owner_key,
+        mode,
+        (registration, install),
+    )
 }
 
 /// The world bodies the launch composition is configured with; only an
@@ -2803,6 +2824,40 @@ pub mod tests {
                 ["HTTP/1.1 200 OK", "HTTP/1.1 403 Forbidden"].map(|status| Some(status.to_owned()))
             )
         );
+        Ok(())
+    }
+
+    /// The Gateway the managed serve opens holds the export key of that serve.
+    #[tokio::test]
+    async fn the_managed_gateway_holds_the_export_key_of_its_serve() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        let mode = crate::mode_profile::test_binding_of(
+            GatewayModeProfileIdV1::Local,
+            fork_composition(&world.socket),
+        );
+        let host = open_recovered_erasure_host(
+            StoreConfig::Sqlite {
+                path: world.path()?.to_owned(),
+            },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        let mut host = crate::mode_profile::test_attach_host(host, &mode);
+        let signer = serve_export_signer(&mut host, true, None)?.ok_or("no export key")?;
+        let identity = signer.identity();
+        let (gateway, coordinator) = open_signing(
+            host,
+            current_peer_managed()?,
+            None,
+            &mode,
+            (PositiveRegistrationV1::Refused, Some(signer)),
+        )?;
+        assert_eq!(
+            gateway.export_signer().map(ExportSignerV1::identity),
+            Some(identity)
+        );
+        drop(coordinator);
+        gateway.shutdown().await?;
         Ok(())
     }
 
