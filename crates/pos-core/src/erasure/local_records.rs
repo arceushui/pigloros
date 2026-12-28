@@ -6,12 +6,10 @@
 //! maps, floats, indefinite items, unknown, missing or trailing fields, and
 //! values outside the record's rules are refused.
 //!
-//! The owner-effect records ELAD1, ELCG1 and ELNEG1 are ADR-136 §4a's; ELGR2,
-//! the erasure of revisions and export seals, and ELRP1,
-//! the positive local-replica purge, is a NEW tag by owner decision Q3 on
-//! #1412, and ELXW1, the recipient-export withdrawal, is ADR-138's. An ELO1
-//! owner result binds exactly one of them, or a key tombstone's deletion
-//! receipt, as its `effect_digest`.
+//! The owner-effect records are ELAD1, ELCG1 and ELNEG1; ELGR2, the erasure of
+//! revisions and export seals; ELRP1, the positive local-replica purge; and
+//! ELXW1, the recipient-export withdrawal. An ELO1 owner result binds exactly
+//! one of them, or a key tombstone's deletion receipt, as its `effect_digest`.
 
 use ciborium::value::Value;
 
