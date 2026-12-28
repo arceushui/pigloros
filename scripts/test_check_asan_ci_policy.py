@@ -1156,15 +1156,30 @@ class AsanCiPolicyTests(unittest.TestCase):
         for shard, (_, filterset) in zip(CHECKER.REMAINDER_SHARDS, archives):
             with self.subTest(shard=shard):
                 self.assertTrue(any(self.selects(filterset, name) for name in packages))
-        for name in re.findall(r"package\(([\w-]+)\)", archives[0][1]):
-            self.assertIn(name, packages)
+        third = dict(archives)["asan-remainder-3-tests.tar.zst"]
+        self.assertEqual(
+            {name for name in packages if self.selects(third, name)},
+            {"pos-crypto", "pos-resident-keys"},
+        )
+        for _, filterset in archives:
+            for name in re.findall(r"package\(([\w-]+)\)", filterset):
+                self.assertIn(name, packages)
 
     def test_rejects_overlapping_or_partial_remainder_archives(self) -> None:
         for old, new in (
-            ("not (${first}) & not", "not"),
-            ('"not (${first}) & not package(pos-conformance)"', '"${first}"'),
+            # Dropped complement terms.
+            ("not (${first}) & ", ""),
+            (" & not (${third})", ""),
+            (" & not package(pos-conformance)", ""),
+            # Overlapping archives.
+            ('"not (${first}) & not (${third}) & not package(pos-conformance)"', '"${first}"'),
+            (" | package(pos-crypto)'", " | package(pos-crypto) | package(pos-store)'"),
+            ('archive_remainder remainder-3 "${third}"', 'archive_remainder remainder-3 "${first}"'),
+            # Packages or whole archives left out.
             (" | package(pos-store)'", "'"),
+            (" | package(pos-crypto)'", "'"),
             ('archive_remainder remainder-2 "not', ': "not'),
+            ('archive_remainder remainder-3 "${third}"\n', ""),
         ):
             with self.subTest(old=old):
                 def change(workflow: dict, before: str = old, after: str = new) -> None:
@@ -1174,12 +1189,66 @@ class AsanCiPolicyTests(unittest.TestCase):
 
                 self.assert_rejected(change)
 
-    def test_rejects_both_shards_downloading_one_archive(self) -> None:
+    def test_rejects_every_shard_downloading_one_archive(self) -> None:
         def share_archive(workflow: dict) -> None:
             for step in self.archive_download_steps(workflow):
                 step["with"] = {**step["with"], "name": "asan-nextest-archive-remainder-1"}
 
         self.assert_rejected(share_archive)
+
+    def third_upload_step(self, workflow: dict) -> dict:
+        return next(
+            step
+            for step in workflow["jobs"]["asan-build"]["steps"]
+            if step.get("name") == "Upload ASan remainder-3 archive"
+        )
+
+    def test_rejects_missing_third_archive_upload(self) -> None:
+        self.assert_rejected(
+            lambda workflow: workflow["jobs"]["asan-build"]["steps"].remove(
+                self.third_upload_step(workflow)
+            )
+        )
+
+    def test_rejects_wrong_third_archive_artifact(self) -> None:
+        for key, value in (
+            ("name", "asan-nextest-archive-remainder-2"),
+            ("path", "${{ runner.temp }}/asan-remainder-2-tests.tar.zst"),
+        ):
+            with self.subTest(key=key):
+                self.assert_rejected(
+                    lambda workflow, k=key, v=value: self.third_upload_step(workflow)[
+                        "with"
+                    ].update({k: v})
+                )
+
+    def test_rejects_missing_third_shard(self) -> None:
+        self.assert_rejected(
+            lambda workflow: workflow["jobs"]["asan"]["strategy"]["matrix"][
+                "shard"
+            ].remove("remainder-3")
+        )
+
+    def test_rejects_third_shard_without_its_own_archive(self) -> None:
+        def skip_download(workflow: dict) -> None:
+            download = self.archive_download_steps(workflow)[0]
+            clause = " || matrix.shard == 'remainder-3'"
+            self.assertIn(clause, download["if"])
+            download["if"] = download["if"].replace(clause, "")
+
+        self.assert_rejected(skip_download)
+
+        for old, new in (
+            (' && "${ASAN_SHARD}" != remainder-3', ""),
+            (" | remainder-3)", ")"),
+        ):
+            with self.subTest(old=old):
+                def change(workflow: dict, before: str = old, after: str = new) -> None:
+                    step = self.asan_step(workflow)
+                    self.assertIn(before, step["run"])
+                    step["run"] = step["run"].replace(before, after, 1)
+
+                self.assert_rejected(change)
 
     def test_each_remainder_shard_runs_its_own_whole_archive(self) -> None:
         for shard in CHECKER.REMAINDER_SHARDS:
@@ -1196,7 +1265,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             "bundle-coverage", "bundle-public-1", "bundle-public-2", "moat-proof",
             "conformance-remainder",
         )
-        for shard in (*conformance_only, "remainder-1", "remainder-2"):
+        for shard in (*conformance_only, *CHECKER.REMAINDER_SHARDS):
             with self.subTest(shard=shard, scope="workspace"):
                 calls, _ = self.run_shard(shard, "--workspace", conformance=True)
                 cargo = [call for call in calls if call[0] == "cargo" and "nextest" in call and "run" in call]
