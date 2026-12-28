@@ -70,16 +70,26 @@ async function readSession() {
   return answer;
 }
 
+// Only the newest read counts: an older one that answers late changes nothing. Returns whether
+// this one counted.
 async function readContext() {
+  signed.contextTurn += 1;
+  const turn = signed.contextTurn;
   const answer = await call(signed.person, api.authoringContext());
+  if (turn !== signed.contextTurn) {
+    return false;
+  }
   const read = answer.ok && answer.data !== null;
   signed.context = read ? answer.data : null;
   signed.contextFailure = read ? null : answer;
   noteRedaction(signed.context?.redaction_generation);
+  return true;
 }
 
 async function reloadContext() {
-  await readContext();
+  if (!(await readContext())) {
+    return;
+  }
   show(signed.view);
   const main = at("main");
   (main.querySelector(".context-failure button") ?? main.querySelector("h2")).focus();
@@ -458,6 +468,7 @@ async function signIn(text, remember, status) {
     session: repeating ? null : answer.data,
     context: null,
     contextFailure: null,
+    contextTurn: 0,
     store,
     listeners: [],
     leaving: [],

@@ -199,6 +199,7 @@ fn unread_host_settings_are_said_and_can_be_read_again() -> TestResult {
         [
             Reply::Lost,
             Reply::Lost,
+            Reply::LostLate,
             example("authoring-context-local")?,
         ],
     );
@@ -216,13 +217,22 @@ fn unread_host_settings_are_said_and_can_be_read_again() -> TestResult {
         &format!("t.sees('{unread}', 'Propose a simulated action')"),
     ])?;
     browser.holds("!t.text().includes('names no world body')")?;
-    // A second failure leaves the focus on the button that reads again.
+    // A second failure leaves the focus on the new button that reads again.
+    browser.run(&[
+        "void (window.old = document.querySelector('.context-failure button'))",
+        &format!("t.press(\"{again}\")"),
+        "t.until(() => !window.old.isConnected, 'the view drawn again')",
+    ])?;
+    focus_is_on(browser, again)?;
+    // Pressed twice: the first answer arrives last, and does not undo what the second brought.
     browser.run(&[
         &format!("t.press(\"{again}\")"),
-        &format!("t.until(() => document.activeElement.textContent === \"{again}\", 'the focus')"),
+        "new Promise((done) => setTimeout(done, 200))",
         &format!("t.press(\"{again}\")"),
         &format!("t.until(() => !t.text().includes('{unread}'), 'the settings')"),
+        "new Promise((done) => setTimeout(done, 1500))",
     ])?;
+    browser.holds(&format!("!t.text().includes('{unread}')"))?;
     focus_is_on(browser, "Stage")?;
     browser.run(&[
         "t.click('Author')",

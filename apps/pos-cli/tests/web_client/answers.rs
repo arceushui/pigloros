@@ -1,6 +1,7 @@
-//! The committed client, served by `pos web` against a stand-in Gateway that answers from the
-//! contract's examples, so that a test sees what a real host cannot give yet: a lost answer, a
-//! computed Decision Preview, and the refusals a retry can meet.
+//! The committed client against a stand-in Gateway that answers from the contract's examples.
+//!
+//! `pos web` serves the client, so that a test sees what a real host cannot give yet: a lost
+//! answer, a computed Decision Preview, and the refusals a retry can meet.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -9,6 +10,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
+    time::Duration,
 };
 
 use serde_json::{json, Value};
@@ -38,6 +40,8 @@ pub(super) enum Reply {
     Answer(u16, Value),
     /// The connection closes with no answer.
     Lost,
+    /// The connection closes with no answer after a second, so that a later request overtakes it.
+    LostLate,
     /// The connection stays open and nothing is ever answered.
     Silent,
 }
@@ -130,6 +134,9 @@ fn serve(stream: &TcpStream, state: &State) -> TestResult {
         key,
         body,
     });
+    if matches!(reply, Reply::LostLate) {
+        thread::sleep(Duration::from_secs(1));
+    }
     if matches!(reply, Reply::Silent) {
         loop {
             thread::park();

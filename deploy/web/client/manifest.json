@@ -48,8 +48,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 18070,
-      "blake3": "957998eaeb3e02f4a0c85ee638c0a86802ca11429fdcc3aefbce36d5ecd6f7df"
+      "size": 18368,
+      "blake3": "b487e8371b50408f80a4d0994c0a3386db1efd73b052d6d9d8dce3b1cf5e3b73"
     },
     {
       "path": "dom.js",
