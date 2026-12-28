@@ -557,10 +557,10 @@ mod tests {
         let none = source(None, &directory.path().join("absent-trust.db"));
         let path = store_path(directory.path())?;
         drop(SqliteStore::open(&path)?);
-        rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 2")?;
+        rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 3")?;
         let config = StoreConfig::Sqlite { path: path.clone() };
         let newer =
-            LocalErasureLoadErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { found: 2 });
+            LocalErasureLoadErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { found: 3 });
         for refusal in [
             LocalErasureRecoveryV1::for_config(&config, &none).err(),
             LocalErasureRecoveryV1::for_read_only(&path, &none).err(),
@@ -573,7 +573,7 @@ mod tests {
         );
         assert_eq!(
             newer.to_string(),
-            "the database is newer than this program: its store version is 2"
+            "the database is newer than this program: its store version is 3"
         );
         Ok(())
     }

@@ -21,7 +21,7 @@ mod tests {
         let database = directory.path().join("gateway.db");
         let path = database.to_str().ok_or("non-UTF-8 path")?;
         drop(SqliteStore::open(path)?);
-        rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 2")?;
+        rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 3")?;
         let before = fs::read(&database)?;
         for arguments in [
             &[
@@ -40,7 +40,7 @@ mod tests {
             let printed = String::from_utf8(output.stderr)?;
             assert!(!output.status.success(), "{arguments:?}: {printed}");
             assert!(
-                printed.contains("newer than this program: its store version is 2"),
+                printed.contains("newer than this program: its store version is 3"),
                 "{arguments:?}: {printed}"
             );
             assert!(!printed.contains(path), "{arguments:?}: {printed}");

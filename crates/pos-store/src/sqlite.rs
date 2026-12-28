@@ -21453,7 +21453,7 @@ mod tests {
             let conn = Connection::open(file.path()).test_ok();
             conn.execute("CREATE TABLE events (unexpected_column INTEGER)", [])
                 .test_ok();
-            conn.execute_batch("PRAGMA user_version = 1").test_ok();
+            conn.execute_batch("PRAGMA user_version = 2").test_ok();
         }
 
         let result = SqliteStore::open(file.path().to_str().test_ok());
@@ -21493,7 +21493,7 @@ mod tests {
             {
                 let conn = Connection::open(file.path()).test_ok();
                 conn.execute(schema, []).test_ok();
-                conn.execute_batch("PRAGMA user_version = 1").test_ok();
+                conn.execute_batch("PRAGMA user_version = 2").test_ok();
             }
             let error = SqliteStore::open(file.path().to_str().test_ok())
                 .err()
