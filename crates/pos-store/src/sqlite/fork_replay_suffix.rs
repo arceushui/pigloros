@@ -28,8 +28,10 @@ macro_rules! suffix_probe_sql {
         SELECT events.rowid, typeof(events.seq) = 'integer', events.seq,
             typeof(events.event_id) = 'text', length(CAST(events.event_id AS BLOB)),
             fork_append_operations.rowid,
-            typeof(coalesce(fork_append_operations.sealed, fop1_cbor)) IN ('null', 'blob'),
-            length(coalesce(fork_append_operations.sealed, fop1_cbor))
+            typeof(CASE WHEN fork_append_operations.sealed IS NULL THEN fop1_cbor
+                ELSE fork_append_operations.sealed END) IN ('null', 'blob'),
+            length(CASE WHEN fork_append_operations.sealed IS NULL THEN fop1_cbor
+                ELSE fork_append_operations.sealed END)
         FROM events LEFT JOIN fork_append_operations ON
             fork_append_operations.child_id = events.timeline_id
             AND fork_append_operations.event_id = events.event_id
@@ -43,7 +45,8 @@ macro_rules! suffix_probe_sql {
 pub(super) const FIRST_SUFFIX: &str = suffix_probe_sql!("");
 pub(super) const AFTER_SUFFIX: &str = suffix_probe_sql!(" AND events.seq > ?2");
 pub(super) const SUFFIX_FIELDS: &str = "SELECT events.event_id, events.seq,
-        coalesce(fork_append_operations.sealed, fork_append_operations.fop1_cbor),
+        CASE WHEN fork_append_operations.sealed IS NULL THEN fork_append_operations.fop1_cbor
+            ELSE fork_append_operations.sealed END,
         fork_append_operations.key_person, fork_append_operations.key_epoch,
         fork_append_operations.operation_id
     FROM events LEFT JOIN fork_append_operations ON fork_append_operations.child_id = events.timeline_id
@@ -905,13 +908,11 @@ mod tests {
                     .iter()
                     .map(|(name, ignored)| (name.as_str(), *ignored))
                     .collect();
-                let expected_functions: Vec<_> = [
-                    "typeof", "typeof", "length", "typeof", "coalesce", "length", "coalesce",
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, name)| (name, index == ignored_index))
-                .collect();
+                let expected_functions: Vec<_> = ["typeof", "typeof", "length", "typeof", "length"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| (name, index == ignored_index))
+                    .collect();
                 assert_eq!(actual, expected_functions, "{label}");
                 drop(observed);
                 assert_eq!(failed, Err(Error::CorruptAuthority), "{label}");

@@ -6,7 +6,11 @@ use pos_core::{
     CanonicalBytes, EntityId, ErasureContainmentGateV1, EventStore, OwnTracksEnrollmentRequestV1,
     OwnTracksEnrollmentStore, Timeline, TimelineMeta,
 };
-use pos_store::sqlite::SqliteStore;
+use pos_store::{
+    person_seal::{PersonKeyAtV1, PersonSealerV1},
+    person_seal_test_support::TestPersonKeyServiceV1,
+    sqlite::SqliteStore,
+};
 
 trait TestValueExt<T> {
     fn test_ok(self) -> T;
@@ -164,24 +168,29 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
     let inspection = rusqlite::Connection::open(path).test_ok();
     // The row holds the hash of the sealed payload, and a reader gets the hash
     // of the opened one.
-    let (stored_hash, snapshot_cbor): (Vec<u8>, Vec<u8>) = inspection
+    let (stored_hash, snapshot_cbor, sealed): (Vec<u8>, Vec<u8>, Vec<u8>) = inspection
         .query_row(
-            "SELECT event.payload_hash, snapshot.snapshot_cbor
+            "SELECT event.payload_hash, snapshot.snapshot_cbor, event.sealed
              FROM events AS event
              JOIN geographic_admission_snapshots AS snapshot ON snapshot.event_id = event.event_id
              JOIN geographic_admission_links AS link
                ON link.timeline_id = event.timeline_id AND link.event_id = event.event_id
              WHERE event.timeline_id = ?1 AND event.event_id = ?2",
             [&timeline_id, &event_id_text],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .test_ok();
     let stored_hash = pos_core::Hash::from_bytes(stored_hash.try_into().test_ok());
-    let event_hash = store
-        .read_event_by_id(timeline.id(), event_id)
-        .test_ok()
-        .test_ok()
-        .payload_hash;
+    // No generic read shows a geographic Event, so the row record is opened
+    // under the owner's key.
+    let owner_key = PersonKeyAtV1 {
+        person: entity,
+        epoch: 1,
+    };
+    let event_hash = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)))
+        .sqlite_row_key(&inspection, Some(owner_key))
+        .and_then(|key| key.open_event_hash(timeline.id(), event_seq, &sealed))
+        .test_ok();
     assert_ne!(event_hash, stored_hash);
     let snapshot_hash = pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(snapshot_cbor));
     let evidence = |event_seq, event_payload_hash, expected_snapshot_hash| {

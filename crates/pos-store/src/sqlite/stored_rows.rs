@@ -252,17 +252,21 @@ fn table_has_row(
     let quoted = table.replace('"', "\"\"");
     conn.query_row(TIMELINE_COLUMN_SQL, [table], |row| row.get::<_, String>(0))
         .optional()
-        .and_then(|column| match column {
-            Some(column) => conn.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM \"{quoted}\" WHERE {column} IN (?1, ?2))"),
-                params![timeline.to_string(), timeline.inner().to_bytes().as_slice()],
-                |row| row.get(0),
-            ),
-            None => conn.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM \"{quoted}\")"),
-                [],
-                |row| row.get(0),
-            ),
+        .and_then(|column| {
+            column.map_or_else(
+                || {
+                    let sql = format!("SELECT EXISTS(SELECT 1 FROM \"{quoted}\")");
+                    conn.query_row(&sql, [], |row| row.get(0))
+                },
+                |column| {
+                    let sql = format!(
+                        "SELECT EXISTS(SELECT 1 FROM \"{quoted}\" WHERE {column} IN (?1, ?2))"
+                    );
+                    let id = timeline.inner().to_bytes();
+                    let values = params![timeline.to_string(), id.as_slice()];
+                    conn.query_row(&sql, values, |row| row.get(0))
+                },
+            )
         })
 }
 
