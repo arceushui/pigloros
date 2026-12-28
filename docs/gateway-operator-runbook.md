@@ -125,9 +125,9 @@ piglor-gateway-database check /mnt/backup/gateway/gateway-<UTC time>.db
 **The script doesn't encrypt.** A backup holds people's data, and their actions can be read in it.
 Use an encrypted disk.
 
-The directory needs free space for the database, twice its `-wal` file, and 64 KiB. On the host,
-keep free space of at least twice the database size and 128 KiB: an erasure rewrites the whole
-database, and a restore keeps the old database beside the new one.
+The directory needs free space for the database, its `-shm` file, twice its `-wal` file, and 64 KiB.
+On the host, keep free space of at least twice the database size and 128 KiB: an erasure rewrites
+the whole database, and a restore keeps the old database beside the new one.
 
 ### What is not in a backup
 
@@ -161,7 +161,8 @@ keeps the data only if both programs use the same store version. If they don't, 
 refuses to start and writes nothing, and only a program with the database's store version opens it.
 
 Stop, back up, keep the old program and unit files, and install the new program. The `&&` stops at
-the first command that fails:
+the first command that fails. The new program is put in place by one rename, so an install that is
+cut short leaves the old one for the next run to keep:
 
 ```bash
 systemctl stop piglor-gateway \
@@ -170,7 +171,8 @@ systemctl stop piglor-gateway \
   && rm -rf /root/previous/units && mkdir /root/previous/units \
   && cp -a /etc/systemd/system/piglor-gateway* /etc/systemd/journald@pigloros.conf /root/previous/units/ \
   && sha256sum /root/previous/piglor-gateway \
-  && install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
+  && install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway.new \
+  && mv /usr/bin/piglor-gateway.new /usr/bin/piglor-gateway
 ```
 
 If it stopped part way, don't go on: fix the cause and run it all again. Don't run it again after it
@@ -204,6 +206,14 @@ still starts, restart it and wait for the answer:
 ```bash
 systemctl restart piglor-gateway
 curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+On an Air-Gapped host, run this instead:
+
+```bash
+systemctl restart piglor-gateway
+nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.service)" --net \
+  curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
 `restart` succeeds also when the start check refuses the Gateway. If `/health` doesn't answer, those
@@ -332,7 +342,8 @@ The previous program must be one that puts a store version in the database. An o
 look at it, and doesn't read the resident key file, so it never asks for an erasure again.
 
 Do the steps in this order. First, while the newer program and its units are still in place, record
-the erasures made since it last started:
+the erasures made since it last started (on an Air-Gapped host with the Air-Gapped commands under
+[Restore](#restore)):
 
 ```bash
 systemctl restart piglor-gateway
@@ -346,28 +357,34 @@ by your record sheet. Then disable the unit, so that a reboot starts nothing:
 systemctl disable --now piglor-gateway
 ```
 
-If the upgrade changed unit files, remove the ones that it added and put the old ones back:
+If the upgrade changed unit files, put the old ones back. This also removes every Gateway unit file
+and drop-in that was added since:
 
 ```bash
-cp -a /root/previous/units/piglor-gateway* /etc/systemd/system/
-cp -a /root/previous/units/journald@pigloros.conf /etc/systemd/
-systemctl daemon-reload
+ls /root/previous/units/piglor-gateway.service \
+  && rm -rf /etc/systemd/system/piglor-gateway* \
+  && cp -a /root/previous/units/piglor-gateway* /etc/systemd/system/ \
+  && cp -a /root/previous/units/journald@pigloros.conf /etc/systemd/ \
+  && systemctl daemon-reload
 ```
 
 Then restore while the newer program is still installed, so that the saved copy of the present
-database records the program that served it. Put the previous program back and start:
+database records the program that served it. Put the previous program back and start. For
+`<old digest>`, type the old digest from your [record sheet](#record-sheet). On an Air-Gapped host
+the last line can't reach the Gateway: check health with [its command](#start-stop-is-it-healthy)
+instead.
 
 ```bash
-sha256sum /root/previous/piglor-gateway
-piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db \
+echo '<old digest>  /root/previous/piglor-gateway' | sha256sum -c \
+  && piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db \
   && install -o root -g root -m 0755 /root/previous/piglor-gateway /usr/bin/piglor-gateway \
-  && systemctl enable --now piglor-gateway
-curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
+  && systemctl enable --now piglor-gateway \
+  && curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-The `sha256sum` has to print the old digest on your [record sheet](#record-sheet). If the restore, the
-install or the `enable` fails, don't start the Gateway, whatever the script printed: fix the cause
-and run those three again. The script notes that another program made the backup, which is
+If `sha256sum` doesn't say `OK`, the saved program isn't the old one, and nothing is changed. If the
+restore, the install or the `enable` fails, don't start the Gateway, whatever the script printed: fix
+the cause and run the block again. The script notes that another program made the backup, which is
 expected here.
 
 Then do steps 1 to 5 under [Restore](#restore): erasures and withdrawals are undone here as well. On
