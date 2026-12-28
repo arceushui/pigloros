@@ -4,9 +4,9 @@
 
 use std::num::NonZeroU64;
 
-use pos_core::{EntityId, EventId, EventReadBounds, SeqRange};
+use pos_core::{EntityId, ErasureReferenceV1, EventId, EventReadBounds, SeqRange};
 use pos_plugin_society::{decode_signal, SocietyArea, SOCIETY_AREA_DRIVER_ORDER_V1};
-use pos_runtime::PluginRegistry;
+use pos_runtime::{ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, PluginRegistry};
 
 use super::*;
 use crate::{
@@ -28,6 +28,7 @@ use crate::{
     },
     installed_profiles::tests::{AIR_GAPPED, VERIFIED_CLOSURE},
     launch_composition::tests::{move_of, provision_body, BODY},
+    local_fork_service::tests::ForkTestAuthority,
     local_principal::local_gateway_over,
     mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1},
     simulated_action::{factual_timeline_id, SimulatedActionRequestV1},
@@ -122,14 +123,17 @@ async fn run_claim(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) -> TestResult<
         .ok_or("no member result")?)
 }
 
-/// The host of the store at `directory`, attached to its mode binding.
+/// The host of the store at `directory`, attached to its mode binding, under
+/// an authority that admits Forks, which the closed composition refuses.
 fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExecutionHostV1> {
+    let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
+    let coordinator = ErasureReferenceV1::from_digest([30; 32]);
     let host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store_path(directory)?,
         },
         GatewayHostStoreV1::Standard,
-        &pos_runtime::ErasureCoordinatorCompositionV1::closed(),
+        &ErasureCoordinatorCompositionV1::new(authority, coordinator)?,
     )?;
     Ok(test_attach_host(host, &test_binding(mode.id, [])))
 }
