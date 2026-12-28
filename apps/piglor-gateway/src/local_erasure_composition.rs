@@ -58,7 +58,7 @@ use std::{
     time::Duration,
 };
 
-use pos_core::{LocalErasureBundleV1, OwnerIdV1};
+use pos_core::{ErasureReferenceV1, LocalErasureBundleV1, OwnerIdV1, WallTime};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::composition::{
     compose_local_erasure, LocalErasureLoadInputsV1, LocalErasureTrustCredentialsV1,
@@ -482,8 +482,47 @@ async fn drive(
         let Some(store) = executor.upgrade().filter(StoreExecutor::is_ready) else {
             break;
         };
-        log_wake(&telemetry, wake_once(&store, &driver).await);
+        let (deferred, unfinished) = wake_once(&store, &driver).await;
+        log_wake(&telemetry, deferred);
+        show_unfinished(&telemetry, &store, unfinished).await;
     }
+}
+
+/// Show what a wake left `unfinished`; a wake that could not list the
+/// requests shows nothing new.
+async fn show_unfinished(
+    telemetry: &TelemetryV1,
+    store: &StoreExecutor,
+    unfinished: Option<Vec<ErasureReferenceV1>>,
+) {
+    if let Some(unfinished) = unfinished {
+        let count = unfinished.len();
+        let frozen = store
+            .run_on_host(move |host| earliest_freeze(host, &unfinished))
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        telemetry.erasures(count, frozen, WallTime::now());
+    }
+}
+
+/// The earliest freeze time noted for one of `requests`.
+fn earliest_freeze(
+    host: &mut ErasureExecutionHostV1,
+    requests: &[ErasureReferenceV1],
+) -> Option<WallTime> {
+    host.command_sender()
+        .and_then(|mut sender| {
+            sender.with_resident_key_store(|store| {
+                requests
+                    .iter()
+                    .filter_map(|request| store.resident_freeze_time(*request).ok().flatten())
+                    .min()
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Log the driver's state after a wake that left `deferred` requests; a
@@ -499,16 +538,25 @@ fn log_wake(telemetry: &TelemetryV1, deferred: usize) {
 
 /// One wake of the driver: one step per store command until no request has
 /// one due or a command fails. It returns how many distinct requests had a
-/// step fail and deferred to a later wake.
-async fn wake_once(store: &StoreExecutor, driver: &Arc<LocalErasureDriverV1>) -> usize {
+/// step fail and deferred to a later wake, and the unfinished requests.
+///
+/// Those are the requests deferred by the command that found no step due,
+/// which tried every request: a finished one has nothing due. A wake that
+/// ended on a failed command does not know them.
+async fn wake_once(
+    store: &StoreExecutor,
+    driver: &Arc<LocalErasureDriverV1>,
+) -> (usize, Option<Vec<ErasureReferenceV1>>) {
     let mut deferred = BTreeSet::new();
+    let mut unfinished = None;
     while let Ok(Ok(advanced)) = store.advance_local_erasure(driver).await {
-        deferred.extend(advanced.deferred);
+        deferred.extend(advanced.deferred.iter().copied());
         if advanced.step == LocalErasureStepV1::Idle {
+            unfinished = Some(advanced.deferred);
             break;
         }
     }
-    deferred.len()
+    (deferred.len(), unfinished)
 }
 
 #[cfg(test)]

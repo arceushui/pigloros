@@ -30,8 +30,9 @@ use pos_store::StoreConfig;
 use ulid::Ulid;
 
 use super::{
-    log_wake, resident_source, wake_once, LocalErasureDriverTaskV1, LocalErasureServeErrorV1,
-    LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
+    log_wake, resident_source, show_unfinished, wake_once, LocalErasureDriverTaskV1,
+    LocalErasureServeErrorV1, LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
+    LocalErasureStepV1,
 };
 use crate::authorization::GatewayOperationV1;
 use crate::local_erasure_provision::tests::Fixture;
@@ -47,7 +48,10 @@ use crate::local_principal::{
 };
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::startup::{open_recovered_erasure_host, GatewayHostStoreV1};
-use crate::telemetry::{tests::capture, TelemetryV1};
+use crate::telemetry::{
+    tests::{capture, series},
+    TelemetryV1,
+};
 use crate::world_bodies::{provision_world_bodies_on_host, recorded_world_bodies};
 use crate::Gateway;
 
@@ -652,6 +656,83 @@ fn a_wake_logs_only_a_changed_driver_state() {
     );
 }
 
+/// A driver whose key the store does not register.
+fn foreign_driver() -> Arc<LocalErasureDriverV1> {
+    Arc::new(LocalErasureDriverV1::new(LocalErasureSignerV1::new(
+        SigningKeyMaterial::new(SigningKey::from_bytes(&ROTATED_SEED)),
+        OwnerIdV1::from_static("foreign-signer"),
+        1,
+    )))
+}
+
+/// Wake `driver` once and show in `telemetry` what it left unfinished.
+async fn measured_wake(
+    telemetry: &TelemetryV1,
+    gateway: &Gateway,
+    driver: &Arc<LocalErasureDriverV1>,
+) -> String {
+    let (_, unfinished) = wake_once(&gateway.store, driver).await;
+    show_unfinished(telemetry, &gateway.store, unfinished).await;
+    series(telemetry)
+}
+
+/// The gauges show what a wake left unfinished: two open requests, then one
+/// once the other ends, with an age only while one of them is frozen. A wake
+/// that cannot list the requests changes nothing.
+#[tokio::test]
+async fn the_gauges_show_what_a_wake_left_unfinished() -> TestResult {
+    let Submitted {
+        _world,
+        gateway,
+        started,
+        request,
+    } = submitted()?;
+    let telemetry = TelemetryV1::default();
+    let foreign = foreign_driver();
+    let text = measured_wake(&telemetry, &gateway, &foreign).await;
+    assert!(text.contains("piglor_erasures_unfinished 2\n"), "{text}");
+    assert!(
+        !text.contains("piglor_erasure_oldest_age_seconds"),
+        "{text}"
+    );
+
+    let (driver, _) = started.started.ok_or("a Local start has a driver")?;
+    let driver = Arc::new(driver);
+    let freezing = Arc::clone(&driver);
+    let frozen = gateway
+        .store
+        .run_on_host(move |host| freezing.step(host, request))
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(frozen, Some(Ok(LocalErasureStepV1::Frozen)));
+    let text = measured_wake(&telemetry, &gateway, &foreign).await;
+    assert!(text.contains("piglor_erasures_unfinished 2\n"), "{text}");
+    assert!(
+        text.contains("piglor_erasure_oldest_age_seconds 0\n"),
+        "{text}"
+    );
+
+    gateway
+        .store
+        .run_on_host(move |host| driver.drive(host, request).map(drop))
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .ok_or("the store has a host")??;
+    assert!(receipted(lifecycle(&gateway, request).await?));
+    let text = measured_wake(&telemetry, &gateway, &foreign).await;
+    assert!(text.contains("piglor_erasures_unfinished 1\n"), "{text}");
+    assert!(
+        !text.contains("piglor_erasure_oldest_age_seconds"),
+        "{text}"
+    );
+
+    assert!(gateway.shutdown().await.is_ok());
+    assert_eq!(wake_once(&gateway.store, &foreign).await, (0, None));
+    show_unfinished(&telemetry, &gateway.store, None).await;
+    assert_eq!(series(&telemetry), text);
+    Ok(())
+}
+
 /// A wake takes one step per store command until none is due, and counts
 /// each request whose step failed once. A driver whose key the store does
 /// not register authorizes both requests, then fails their freezes: three
@@ -665,18 +746,15 @@ async fn a_wake_counts_each_deferred_request_once() -> TestResult {
         started,
         request,
     } = submitted()?;
-    let foreign = Arc::new(LocalErasureDriverV1::new(LocalErasureSignerV1::new(
-        SigningKeyMaterial::new(SigningKey::from_bytes(&ROTATED_SEED)),
-        OwnerIdV1::from_static("foreign-signer"),
-        1,
-    )));
-    assert_eq!(wake_once(&gateway.store, &foreign).await, 2);
+    let foreign = foreign_driver();
+    assert_eq!(wake_once(&gateway.store, &foreign).await.0, 2);
     assert_eq!(
         lifecycle(&gateway, request).await?,
         Some(ErasureLifecycleV1::Authorized)
     );
     let (driver, _) = started.started.ok_or("a Local start has a driver")?;
-    assert_eq!(wake_once(&gateway.store, &Arc::new(driver)).await, 0);
+    let (deferred, unfinished) = wake_once(&gateway.store, &Arc::new(driver)).await;
+    assert_eq!((deferred, unfinished), (0, Some(Vec::new())));
     assert!(receipted(lifecycle(&gateway, request).await?));
     assert!(gateway.shutdown().await.is_ok());
     Ok(())
@@ -796,7 +874,7 @@ async fn finish_requests(
     let started = erasure.start(&mut host);
     let gateway = Gateway::new_with_erasure_host(host, None)?;
     let (driver, _) = started.started.ok_or("a Local start has a driver")?;
-    assert_eq!(wake_once(&gateway.store, &Arc::new(driver)).await, 0);
+    assert_eq!(wake_once(&gateway.store, &Arc::new(driver)).await.0, 0);
     let finished = lifecycle(&gateway, request).await?;
     gateway.shutdown().await?;
     drop(gateway);

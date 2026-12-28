@@ -516,6 +516,14 @@ pub(crate) fn freezes(mutation: &PreparedErasureCasV1) -> bool {
         .any(|state| state.state().lifecycle() == ErasureLifecycleV1::AccessFrozen)
 }
 
+/// The time noted for the freeze of `request`.
+pub(crate) fn freeze_time(
+    records: &impl ResidentRecordsV1,
+    request: ErasureReferenceV1,
+) -> Outcome<Option<WallTime>> {
+    load(records, FREEZE_TIME, &request.digest())
+}
+
 /// Note the time of a request's freeze, unless one is noted.
 pub(crate) fn note_freeze(
     records: &mut impl ResidentRecordsV1,
@@ -1009,6 +1017,13 @@ macro_rules! resident_key_store_port {
                 &self,
             ) -> Result<pos_core::WallTime, pos_core::ResidentKeyStoreErrorV1> {
                 self.resident_read(|records, _| crate::resident_keys::highest_time(records))
+            }
+
+            fn resident_freeze_time(
+                &self,
+                request: pos_core::ErasureReferenceV1,
+            ) -> Result<Option<pos_core::WallTime>, pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_read(|records, _| crate::resident_keys::freeze_time(records, request))
             }
 
             fn raise_resident_highest_time(

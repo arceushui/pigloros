@@ -22,6 +22,8 @@ use axum::{
     Router,
 };
 use piglor_ledger::LedgerView;
+#[cfg(target_os = "linux")]
+use pos_core::WallTime;
 use pos_store::{open_store, StoreConfig};
 use tower::ServiceExt;
 
@@ -357,6 +359,11 @@ async fn each_unavailable_answer_is_counted_under_its_reason() -> TestResult {
         ),
         (
             false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(ProblemCodeV1::ErasureRepeatRequired),
+        ),
+        (
+            false,
             StatusCode::CONFLICT,
             Some(ProblemCodeV1::IncompatibleProfile),
         ),
@@ -377,6 +384,7 @@ async fn each_unavailable_answer_is_counted_under_its_reason() -> TestResult {
     let text = series(&telemetry);
     for reason in [
         "erasures-closed",
+        "erasure-repeat",
         "not-installed",
         "too-late",
         "busy",
@@ -387,6 +395,30 @@ async fn each_unavailable_answer_is_counted_under_its_reason() -> TestResult {
         assert!(text.contains(&expected), "{expected}{text}");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_oldest_erasure_has_an_age_in_whole_minutes() {
+    let telemetry = TelemetryV1::default();
+    let text = series(&telemetry);
+    assert!(text.contains("piglor_erasures_unfinished 0\n"));
+    assert!(!text.contains("piglor_erasure_oldest_age_seconds"));
+
+    let frozen = WallTime::from_micros(1_000_000_000);
+    let later = WallTime::from_micros(1_150_000_000);
+    telemetry.erasures(2, Some(frozen), later);
+    let text = series(&telemetry);
+    assert!(text.contains("piglor_erasures_unfinished 2\n"));
+    assert!(text.contains("piglor_erasure_oldest_age_seconds 120\n"));
+    // A request without a freeze time counts but has no age.
+    telemetry.erasures(1, None, later);
+    let text = series(&telemetry);
+    assert!(text.contains("piglor_erasures_unfinished 1\n"));
+    assert!(!text.contains("piglor_erasure_oldest_age_seconds"));
+    // A freeze noted ahead of the clock is no age.
+    telemetry.erasures(1, Some(later), frozen);
+    assert!(series(&telemetry).contains("piglor_erasure_oldest_age_seconds 0\n"));
 }
 
 #[test]

@@ -10,6 +10,8 @@ use std::{
 };
 
 use crate::receipt_maintenance::{PassPhaseV1, PassReportV1, WorkerStateV1};
+#[cfg(target_os = "linux")]
+use pos_core::WallTime;
 
 /// The upper bounds of the time buckets; the last bucket has none.
 const TIME_BOUNDS: [Duration; 7] = [
@@ -28,8 +30,9 @@ const LAG_LE: [&str; 7] = ["0", "1", "10", "100", "1000", "10000", "+Inf"];
 /// The member states, in declaration order.
 const STATES: [&str; 3] = ["complete", "incomplete", "failed"];
 /// The reasons, in the order of [`ReasonV1`].
-const REASONS: [&str; 6] = [
+const REASONS: [&str; 7] = [
     "erasures-closed",
+    "erasure-repeat",
     "not-installed",
     "too-late",
     "busy",
@@ -54,6 +57,7 @@ const FAILURES: [&str; 4] = ["jitter", "lock-wait", "drain", "retry"];
 #[derive(Clone, Copy)]
 pub(super) enum ReasonV1 {
     ErasuresClosed,
+    ErasureRepeat,
     NotInstalled,
     TooLate,
     Busy,
@@ -206,6 +210,33 @@ impl ReceiptMetricsV1 {
     }
 }
 
+/// The unfinished erasures and the age of the oldest, as the driver's last
+/// wake left them.
+#[derive(Default)]
+pub(super) struct ErasureMetricsV1(Mutex<(u64, Option<u64>)>);
+
+impl ErasureMetricsV1 {
+    /// Show `unfinished` erasures, the oldest frozen at `frozen`, as of `now`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn show(&self, unfinished: usize, frozen: Option<WallTime>, now: WallTime) {
+        // Whole minutes, so the age does not give the freeze's time away.
+        let age = frozen.map(|frozen| {
+            let micros = now.as_micros().saturating_sub(frozen.as_micros());
+            Duration::from_micros(micros).as_secs() / 60 * 60
+        });
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (unfinished as u64, age);
+    }
+
+    /// Append the series; without a freeze time there is no age.
+    fn render(&self, text: &mut String) {
+        let (unfinished, age) = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        single(text, ("gauge", "piglor_erasures_unfinished"), unfinished);
+        if let Some(age) = age {
+            single(text, ("gauge", "piglor_erasure_oldest_age_seconds"), age);
+        }
+    }
+}
+
 /// Every counter; all start at zero.
 #[derive(Default)]
 pub(super) struct MetricsV1 {
@@ -215,7 +246,8 @@ pub(super) struct MetricsV1 {
     lag: [AtomicU64; 7],
     pub(super) fork_claims: [AtomicU64; 3],
     pub(super) evaluator_results: [AtomicU64; 3],
-    pub(super) unavailable: [AtomicU64; 6],
+    pub(super) erasures: ErasureMetricsV1,
+    pub(super) unavailable: [AtomicU64; 7],
     pub(super) receipt: ReceiptMetricsV1,
     pub(super) lines_dropped: AtomicU64,
     pub(super) write_failures: AtomicU64,
@@ -265,6 +297,7 @@ impl MetricsV1 {
             &STATES,
             &self.evaluator_results,
         );
+        self.erasures.render(&mut text);
         labelled(
             &mut text,
             ("counter", "piglor_unavailable_total", "reason"),

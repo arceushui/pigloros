@@ -196,13 +196,27 @@ fn unavailable(
     status: StatusCode,
     code: Option<ProblemCodeV1>,
 ) -> Option<ReasonV1> {
-    match (code, status) {
-        (Some(ProblemCodeV1::ErasureAdmissionsClosed), _) => Some(ReasonV1::ErasuresClosed),
-        (Some(ProblemCodeV1::IncompatibleProfile), _) => Some(ReasonV1::NotInstalled),
-        (_, StatusCode::GATEWAY_TIMEOUT) => Some(ReasonV1::TooLate),
-        (_, StatusCode::TOO_MANY_REQUESTS) => Some(ReasonV1::Busy),
-        (_, StatusCode::SERVICE_UNAVAILABLE) if gateway.is_ready() => Some(ReasonV1::Temporary),
-        (_, StatusCode::SERVICE_UNAVAILABLE) => Some(ReasonV1::StoreDown),
+    code.and_then(named_by)
+        .or_else(|| shown_by(gateway, status))
+}
+
+/// The reason a problem code gives by itself.
+const fn named_by(code: ProblemCodeV1) -> Option<ReasonV1> {
+    match code {
+        ProblemCodeV1::ErasureAdmissionsClosed => Some(ReasonV1::ErasuresClosed),
+        ProblemCodeV1::ErasureRepeatRequired => Some(ReasonV1::ErasureRepeat),
+        ProblemCodeV1::IncompatibleProfile => Some(ReasonV1::NotInstalled),
+        _ => None,
+    }
+}
+
+/// The reason the status of an answer shows.
+fn shown_by(gateway: &Gateway, status: StatusCode) -> Option<ReasonV1> {
+    match status {
+        StatusCode::GATEWAY_TIMEOUT => Some(ReasonV1::TooLate),
+        StatusCode::TOO_MANY_REQUESTS => Some(ReasonV1::Busy),
+        StatusCode::SERVICE_UNAVAILABLE if gateway.is_ready() => Some(ReasonV1::Temporary),
+        StatusCode::SERVICE_UNAVAILABLE => Some(ReasonV1::StoreDown),
         _ => None,
     }
 }

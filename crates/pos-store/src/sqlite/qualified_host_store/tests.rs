@@ -613,6 +613,10 @@ fn the_resident_key_notes_and_start_reach_the_store_and_a_busy_hold_refuses() ->
     })?;
     assert_eq!(facts.withdrawn, [withdrawn]);
 
+    // No freeze is noted for a request that the store does not hold.
+    let unknown = pos_core::ErasureReferenceV1::from_digest([7; 32]);
+    assert_eq!(view.resident_freeze_time(unknown), Ok(None));
+
     let refused = fixture.while_busy(|| view.resident_highest_time())?;
     assert_eq!(refused, Err(ResidentKeyStoreErrorV1::Unavailable));
     view.close()?;

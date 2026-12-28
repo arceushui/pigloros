@@ -328,6 +328,7 @@ delegate! {
         exclusive note_resident_key_file(holder: pos_core::ResidentHolderV1, note: &pos_core::ResidentFileNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         shared resident_key_files(holder: pos_core::ResidentHolderV1) -> Result<Vec<pos_core::ResidentNotedFileV1>, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_highest_time() -> Result<WallTime, pos_core::ResidentKeyStoreErrorV1>;
+        shared resident_freeze_time(request: pos_core::ErasureReferenceV1) -> Result<Option<WallTime>, pos_core::ResidentKeyStoreErrorV1>;
         exclusive raise_resident_highest_time(time: WallTime) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive note_resident_withdrawal(withdrawn: &pos_core::ResidentWithdrawnV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive note_resident_erasure_to_repeat(note: &pos_core::ResidentRepeatNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;

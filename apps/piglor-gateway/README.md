@@ -1100,6 +1100,10 @@ the worker's state, the phase and error class of its last pass, the purge calls,
 batches and receipts of every pass, whether more may remain, whether action
 admission is released, and the age of the last good pass in whole minutes.
 
+`piglor_erasures_unfinished` counts the erasures that the last wake of the
+erasure driver left unfinished. While one of them has a freeze time,
+`piglor_erasure_oldest_age_seconds` is the age of the oldest, in whole minutes.
+
 The Local and Air-Gapped serve units keep these lines in a journal of the
 Gateway's own, which `journald@pigloros.conf` bounds to about a week and 64 MiB.
 Read it with `journalctl --namespace=pigloros`, and the metrics, as root, with
