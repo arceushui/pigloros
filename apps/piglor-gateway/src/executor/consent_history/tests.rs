@@ -1,6 +1,6 @@
 use super::*;
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, policy, signer, Ledger, Signer, TestResult, OWNER,
+    grant_payload_by, new_ledger, policy, signer, Ledger, Signer, TestResult, GATEWAY_WRITER,
 };
 use crate::executor::{expire_command, Command, StoreExecutor};
 use pos_core::{
@@ -70,7 +70,7 @@ async fn host_read(
 
 fn seed_grant<S: ConsentSeedingStoreV1>(ledger: &mut Ledger<S>, writer: &Signer) -> TestResult {
     let subject = EntityId::new();
-    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
+    let payload = grant_payload_by(writer, policy(subject, EntityId::new(), 1))?;
     ledger.append(writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
     Ok(())
 }
@@ -101,9 +101,9 @@ fn sqlite_host(
 }
 
 fn memory_grant_ledger() -> TestResult<Ledger<MemoryStore>> {
-    let owner = signer(OWNER, 1);
-    let mut ledger = new_ledger(MemoryStore::new(), &[&owner])?;
-    seed_grant(&mut ledger, &owner)?;
+    let writer = signer(GATEWAY_WRITER, 1);
+    let mut ledger = new_ledger(MemoryStore::new(), &[&writer])?;
+    seed_grant(&mut ledger, &writer)?;
     Ok(ledger)
 }
 
@@ -142,20 +142,20 @@ async fn every_test_store_variant_verifies_a_grant_and_propagates_read_errors() 
 }
 
 #[tokio::test]
-async fn the_erasure_host_verifies_a_grant_of_the_registered_owner() -> TestResult {
-    let read = host_read(OWNER, |timeline| timeline).await?;
+async fn the_erasure_host_verifies_a_grant_of_the_registered_gateway() -> TestResult {
+    let read = host_read(GATEWAY_WRITER, |timeline| timeline).await?;
     let Ok(items) = read else {
         return Err("the history read failed".into());
     };
     assert_eq!(grant_count(&items), 1);
-    let unknown = host_read(OWNER, |_| TimelineId::new()).await?;
+    let unknown = host_read(GATEWAY_WRITER, |_| TimelineId::new()).await?;
     assert!(is_containment_unavailable(&unknown));
     Ok(())
 }
 
 #[tokio::test]
 async fn the_erasure_host_rejects_a_grant_of_another_signer() -> TestResult {
-    let accepted = host_read(OWNER, |timeline| timeline).await?;
+    let accepted = host_read(GATEWAY_WRITER, |timeline| timeline).await?;
     assert!(accepted.is_ok());
     let rejected = host_read("someone-else", |timeline| timeline).await?;
     assert!(is_signature_rejection(&rejected));
@@ -207,10 +207,10 @@ async fn fenced_host_read(
 }
 
 #[tokio::test]
-async fn a_fenced_catch_up_verifies_a_grant_of_the_registered_owner() -> TestResult {
+async fn a_fenced_catch_up_verifies_a_grant_of_the_registered_gateway() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let permit = authority.serving_append_permit()?;
-    let read = fenced_host_read(OWNER, |timeline| timeline, &authority, permit).await?;
+    let read = fenced_host_read(GATEWAY_WRITER, |timeline| timeline, &authority, permit).await?;
     assert!(matches!(read, Ok(Some(items)) if grant_count(&items) == 1));
     Ok(())
 }
@@ -219,7 +219,8 @@ async fn a_fenced_catch_up_verifies_a_grant_of_the_registered_owner() -> TestRes
 async fn a_fenced_catch_up_keeps_the_contained_read_errors() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let permit = authority.serving_append_permit()?;
-    let unknown = fenced_host_read(OWNER, |_| TimelineId::new(), &authority, permit).await?;
+    let unknown =
+        fenced_host_read(GATEWAY_WRITER, |_| TimelineId::new(), &authority, permit).await?;
     assert!(is_containment_unavailable(&unknown.map(|_| Vec::new())));
     let permit = authority.serving_append_permit()?;
     let rejected =
@@ -233,7 +234,7 @@ async fn a_fenced_catch_up_of_a_quarantined_authority_is_refused() -> TestResult
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let permit = authority.serving_append_permit()?;
     authority.quarantine(ConsentQuarantineCauseV1::Unknown);
-    let read = fenced_host_read(OWNER, |timeline| timeline, &authority, permit).await?;
+    let read = fenced_host_read(GATEWAY_WRITER, |timeline| timeline, &authority, permit).await?;
     assert!(matches!(
         read,
         Err(StoreExecutorError::Store(CoreError::ConsentAuthority(
@@ -269,7 +270,7 @@ fn every_snapshot_refusal_maps_to_its_core_error() {
 async fn a_store_bound_to_another_permit_fences_and_quarantines_the_authority() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let foreign = ConsentAuthority::new_with_permit().1;
-    let read = fenced_host_read(OWNER, |timeline| timeline, &authority, foreign).await?;
+    let read = fenced_host_read(GATEWAY_WRITER, |timeline| timeline, &authority, foreign).await?;
     assert!(matches!(
         read,
         Err(StoreExecutorError::Store(CoreError::ConsentAuthority(

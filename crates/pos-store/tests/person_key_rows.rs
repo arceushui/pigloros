@@ -283,6 +283,9 @@ fn a_destruction_takes_both_through_both_states_and_a_replay_changes_nothing() -
         // A key that was destroyed on purpose is not lost.
         let lost = store.record_resident_person_key_lost(KEY);
         assert_eq!(lost, Err(BackwardState), "{name}");
+        // Its person may have rows under a later key.
+        let keyless = store.tombstone_resident_person_revisions(KEY);
+        assert_eq!(keyless, Err(BackwardState), "{name}");
         assert_eq!(snapshot(&*store)?, before, "{name}");
         let gone = listing(1, ResidentPersonRecordStateV1::Destroyed);
         assert_eq!(listed(&*store)?, [gone], "{name}");
@@ -307,6 +310,8 @@ fn a_person_method_takes_only_a_person_key_and_the_others_take_none() -> TestRes
         assert_eq!(finished, Err(NotFound), "{name}");
         let lost = store.record_resident_person_key_lost(KEY);
         assert_eq!(lost, Err(NotFound), "{name}");
+        let keyless = store.tombstone_resident_person_revisions(KEY);
+        assert_eq!(keyless, Err(NotFound), "{name}");
 
         let speech = ResidentKeyAssignmentV1::RoomSpeech { room: entity(50) };
         store.assign_resident_key([3; 16], speech, false, UNREAD)?;
@@ -316,6 +321,8 @@ fn a_person_method_takes_only_a_person_key_and_the_others_take_none() -> TestRes
         assert_eq!(finished, Err(NotPersonKey), "{name}");
         let lost = store.record_resident_person_key_lost([3; 16]);
         assert_eq!(lost, Err(NotPersonKey), "{name}");
+        let keyless = store.tombstone_resident_person_revisions([3; 16]);
+        assert_eq!(keyless, Err(NotPersonKey), "{name}");
         // Only a person key is destroyed for a log entry.
         let reason = ResidentDestructionReasonV1::LogEntry(hash(9));
         let room = store.begin_resident_key_destruction([3; 16], reason);
@@ -496,7 +503,7 @@ type Step = fn(&mut dyn Store) -> Result<(), ResidentKeyStoreErrorV1>;
 const ASSIGN: Step = |store| assigned(store).map(drop);
 const BEGIN: Step = |store| store.begin_resident_person_key_destruction(KEY, logged(hash(9)));
 const FINISH: Step = |store| store.finish_resident_person_key_destruction(KEY);
-const LOST: Step = |store| store.record_resident_person_key_lost(KEY);
+const LOST: Step = |store| store.record_resident_person_key_lost(KEY).map(drop);
 
 const METHODS: [(&str, &[Step], Step); 4] = [
     ("assign", &[], ASSIGN),
@@ -600,6 +607,11 @@ fn a_row_without_a_record_or_an_unreadable_registry_is_refused() -> TestResult {
             Err(refused)
         );
         assert_eq!(store.record_resident_person_key_lost(KEY), Err(refused));
+        assert_eq!(
+            store.tombstone_resident_person_revisions(KEY),
+            Err(refused),
+            "{change}"
+        );
         assert_eq!(store.resident_key(KEY)?, Some(row(1, Active)), "{change}");
         assert_eq!(listed(&store), records, "{change}");
         // A registry that can't be read takes no new key.
@@ -643,5 +655,6 @@ fn a_person_key_row_that_cannot_be_read_is_damage() -> TestResult {
         Err(Damaged)
     );
     assert_eq!(store.record_resident_person_key_lost(KEY), Err(Damaged));
+    assert_eq!(store.tombstone_resident_person_revisions(KEY), Err(Damaged));
     Ok(())
 }

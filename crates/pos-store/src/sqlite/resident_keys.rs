@@ -250,6 +250,35 @@ impl SqliteStore {
         })
     }
 
+    /// Turn every revision of the person that `choose` answers into its
+    /// tombstone in the same transaction, under `secure_delete`, and answer
+    /// how many there were.
+    fn tombstone_person_revisions(
+        &mut self,
+        choose: impl FnOnce(
+            &mut SqliteResidentRecords<'_>,
+            &mut SqliteResidentRegistry<'_>,
+        ) -> Result<Option<EntityId>, ResidentKeyStoreErrorV1>,
+    ) -> Result<usize, ResidentKeyStoreErrorV1> {
+        self.erasing_securely(|store| {
+            store
+                .conn
+                .execute_batch("PRAGMA secure_delete=ON")
+                .or(Err(ResidentKeyStoreErrorV1::Unavailable))
+                .and_then(|()| {
+                    store.resident_person_write(|records, registry, store| {
+                        choose(records, registry).and_then(|person| {
+                            person.map_or(Ok(0), |person| {
+                                store
+                                    .tombstone_subject_revisions(person)
+                                    .map_err(|error| storage_error(&error))
+                            })
+                        })
+                    })
+                })
+        })
+    }
+
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
     }

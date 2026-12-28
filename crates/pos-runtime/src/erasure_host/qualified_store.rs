@@ -1,6 +1,6 @@
 //! The host over the qualified owner-store view, and the managed close.
 
-use super::{ErasureExecutionHostV1, ErasureHostErrorV1};
+use super::{ErasureExecutionHostV1, ErasureHostErrorV1, ErasureReadSenderV1};
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -56,6 +56,9 @@ pub(super) trait QualifiedStorePortV1 {
     /// the store was held by another participant. Reading it clears it.
     fn take_store_busy(&self) -> bool;
 
+    /// Whether this is the view of an installed owner store.
+    fn is_owner_store(&self) -> bool;
+
     /// Close the connection after a clean drain.
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1>;
 }
@@ -66,6 +69,10 @@ impl QualifiedStorePortV1 for SqliteStore {
     }
 
     fn take_store_busy(&self) -> bool {
+        false
+    }
+
+    fn is_owner_store(&self) -> bool {
         false
     }
 
@@ -80,6 +87,10 @@ impl QualifiedStorePortV1 for MemoryStore {
     }
 
     fn take_store_busy(&self) -> bool {
+        false
+    }
+
+    fn is_owner_store(&self) -> bool {
         false
     }
 
@@ -104,6 +115,10 @@ impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
             self.take_store_refusal(),
             Some(StoreRefusalV1::Busy | StoreRefusalV1::WrongSpan)
         )
+    }
+
+    fn is_owner_store(&self) -> bool {
+        true
     }
 
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1> {
@@ -244,6 +259,15 @@ impl ErasureExecutionHostV1 {
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<Self, ErasureHostErrorV1> {
         Self::recover_with_composition(Box::new(store), composition, limits)
+    }
+}
+
+impl ErasureReadSenderV1<'_> {
+    /// Whether the host's store is the view of an installed owner store,
+    /// whose consent grants the owner process signs.
+    #[must_use]
+    pub fn reads_owner_store(&self) -> bool {
+        self.host.store.host_store_ref().is_owner_store()
     }
 }
 

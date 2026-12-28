@@ -1,7 +1,7 @@
 use super::*;
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, plant_fence_row, policy, signer, FenceRow, Signer, FROZEN_ROW,
-    OWNER, UNREADABLE_ROW,
+    grant_payload_by, new_ledger, plant_fence_row, policy, signer, FenceRow, Signer, FROZEN_ROW,
+    GATEWAY_WRITER, UNREADABLE_ROW,
 };
 use crate::executor::revocation_command::{publish_revocation, revoke_on_store};
 use pos_core::{
@@ -81,11 +81,11 @@ fn planted_store(path: &str) -> SqliteStore {
 fn world() -> World {
     let directory = ok(tempfile::tempdir());
     let path = path_in(&directory);
-    let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
-    let mut ledger = ok(new_ledger(planted_store(&path), &[&owner, &gateway]));
+    let (writer, gateway) = (signer(GATEWAY_WRITER, 1), signer(GATEWAY, 1));
+    let mut ledger = ok(new_ledger(planted_store(&path), &[&writer, &gateway]));
     let (subject, grantee) = (EntityId::new(), EntityId::new());
-    let payload = ok(grant_payload(policy(subject, grantee, 1)));
-    ok(ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
+    let payload = ok(grant_payload_by(&writer, policy(subject, grantee, 1)));
+    ok(ledger.append(&writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
     World {
         path,
         _directory: directory,

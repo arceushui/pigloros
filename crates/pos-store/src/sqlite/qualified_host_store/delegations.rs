@@ -322,7 +322,8 @@ delegate! {
         exclusive assign_resident_person_key(key_id: [u8; 16], person: EntityId, material_digest: Hash, highest_time_read: WallTime) -> Result<u64, pos_core::ResidentKeyStoreErrorV1>;
         exclusive begin_resident_person_key_destruction(key_id: [u8; 16], destruction: pos_core::ResidentPersonDestructionV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive finish_resident_person_key_destruction(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
-        exclusive record_resident_person_key_lost(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive record_resident_person_key_lost(key_id: [u8; 16]) -> Result<usize, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive tombstone_resident_person_revisions(key_id: [u8; 16]) -> Result<usize, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_key(key_id: [u8; 16]) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_keys(holder: pos_core::ResidentHolderV1, state: pos_core::ResidentKeyStateV1) -> Result<Vec<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         exclusive note_resident_key_file(holder: pos_core::ResidentHolderV1, note: &pos_core::ResidentFileNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
@@ -334,6 +335,7 @@ delegate! {
         exclusive end_resident_erasure_to_repeat(request: pos_core::ErasureReferenceV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive end_resident_room_retention(room: EntityId) -> Result<pos_core::ResidentRetentionEndV1, pos_core::ResidentKeyStoreErrorV1>;
         exclusive append_resident_grant_ending(timeline: TimelineId, draft: &EventDraft, room: EntityId, cause: pos_core::ResidentEndCauseV1, permit: ConsentAppendPermit, cleanup_scope: AppendDedupScope) -> Result<Vec<Event>, CoreError>;
+        shared resident_stored_erasure(request: pos_core::ErasureReferenceV1) -> Result<Option<pos_core::ResidentStoredErasureV1>, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_start_facts(query: &pos_core::ResidentStartQueryV1) -> Result<pos_core::ResidentStartFactsV1, pos_core::ResidentKeyStoreErrorV1>;
         exclusive apply_resident_start(actions: &pos_core::ResidentStartActionsV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
     }
@@ -356,7 +358,9 @@ delegate! {
     }
     pos_core::GatewayRevisionPortV1 => {
         exclusive commit_gateway_revision(draft: GatewayRevisionDraftV1) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>;
+        exclusive gateway_revision_of_request(draft: &GatewayRevisionDraftV1) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
         shared load_gateway_revision(key: GatewayRevisionKeyV1) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
+        shared load_gateway_revision_of(key: GatewayRevisionKeyV1, subject: EntityId) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
         shared gateway_revisions_of_subject(subject: EntityId, maximum: usize) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>;
         exclusive erase_gateway_revision(permit: GatewayRevisionErasurePermitV1) -> Result<Option<GatewayRevisionTombstoneV1>, GatewayRevisionErrorV1>;
         exclusive erase_gateway_revisions(permits: Vec<GatewayRevisionErasurePermitV1>) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1>;
@@ -387,5 +391,18 @@ delegate! {
     pos_core::CounterfactualDependencyRecordingPortV1 => {
         exclusive commit_counterfactual_invalidation_with_dependencies(command: &CounterfactualInvalidationCommandV1, record: &TickDependencyRecordV1) -> Result<CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1>;
         exclusive append_counterfactual_tick_with_dependencies(fork: TimelineId, expected: &CounterfactualBasisV1, drafts: &PipelineDraftBatchV1, record: &TickDependencyRecordV1) -> Result<CounterfactualTickOutcomeV1, CounterfactualStoreErrorV1>;
+    }
+}
+
+impl pos_core::ConsentGrantAppendPortV1 for QualifiedHostStoreV1 {
+    fn append_consent_grant(
+        &mut self,
+        _grant: &pos_core::ConsentGrantAppendV1<'_>,
+        _build: &mut pos_core::ConsentGrantBuildV1<'_>,
+        _sign: &mut pos_core::ConsentGrantSignV1<'_>,
+    ) -> Result<Event, CoreError> {
+        Err(CoreError::Storage(
+            "an owner signing store takes no consent grant here".to_owned(),
+        ))
     }
 }

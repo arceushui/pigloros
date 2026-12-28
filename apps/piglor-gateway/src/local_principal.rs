@@ -4,8 +4,8 @@
 //! Loopback reachability is the Local trust boundary, and one host-pinned
 //! Principal acts behind it (D1). An operator provisions that Principal once,
 //! offline, with `piglor-gateway provision-local-principal <sqlite-path>`
-//! under its systemd unit (D4). The unit's one credential,
-//! [`LOCAL_PRINCIPAL_CREDENTIAL_NAME`], is a TOML document naming the
+//! under its systemd unit. Its credential
+//! [`LOCAL_PRINCIPAL_CREDENTIAL_NAME`] is a TOML document naming the
 //! Principal, the entities it may act as and its explicit operation grants,
 //! and optionally the consents some of those operations require (#309):
 //!
@@ -40,14 +40,17 @@
 //! `401 unauthenticated`. A store holds at most one Local Principal; a
 //! different document is refused before anything is written.
 //!
-//! A document with a `[consent]` table provisions in two phases. The first
-//! run records the root grant and opens the Principal's one consent Timeline,
-//! [`local_principal_consent_timeline`]. Between the phases the owner process
-//! records one encrypted `consent.granted.v1` Event per consent on that
-//! Timeline; the Gateway never writes a grant. The second run reads and
-//! verifies those grants, requires them to equal the document's clear fields
-//! in count and order and its purposes by their digests, and commits the
-//! consent-bound grants. Until then the Principal holds only the root grant,
+//! A document with a `[consent]` table needs resident keys for its grants.
+//! The run records the root grant and opens the Principal's one consent
+//! Timeline, [`local_principal_consent_timeline`]. With resident keys on it
+//! also appends one `consent.granted.v1` Event per consent, signed by the
+//! Gateway and with its purpose under the subject's person key, and commits
+//! the consent-bound grants. Without them it says that the consents are still
+//! to be recorded, and the same document is run again once they are on. A run
+//! that stopped is finished by another one: grants already recorded must be
+//! the document's first consents. On an installed owner store the owner
+//! process records the grants between two runs instead. Until the
+//! consent-bound grants are committed the Principal holds only the root grant,
 //! so every operation a consent governs is refused.
 //!
 //! A consent governs the granted operations whose purpose is its `purpose`
@@ -68,8 +71,6 @@
 //! authority at startup, so starting with or without it never rewrites a
 //! recorded authority record.
 
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::{io, sync::Arc};
 
 use pos_core::{
@@ -104,7 +105,15 @@ use crate::{
     LocalAuthenticationAdapter, OwnTracksOwnerKey,
 };
 
-/// The one systemd credential `provision-local-principal` reads.
+// Public module reachability keeps the crate-only items of the consent run compatible with both
+// `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod consents;
+#[cfg(target_os = "linux")]
+pub use consents::{provision_local_principal_from_credentials, ProvisionOutcomeV1};
+
+/// The systemd credential of the provisioning document.
 pub const LOCAL_PRINCIPAL_CREDENTIAL_NAME: &str = "pigloros.local-principal";
 /// The largest Local Principal credential accepted.
 pub const MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES: usize = 16 * 1_024;
@@ -896,60 +905,14 @@ where
     })
 }
 
-/// Provision the Local Principal of the systemd credential in
-/// `credential_directory` into the `SQLite` store at `sqlite_path`; an exact
-/// retry succeeds unchanged.
-///
-/// The directory must hold exactly [`LOCAL_PRINCIPAL_CREDENTIAL_NAME`], with
-/// the custody checks of the Fork-authority credentials.
-///
-/// # Errors
-/// Returns an error when the credential is unavailable or invalid, or when
-/// the store cannot be opened or provisioned.
-#[cfg(target_os = "linux")]
-pub fn provision_local_principal_from_credentials(
-    sqlite_path: &str,
-    credential_directory: &Path,
-) -> io::Result<()> {
-    pos_local_erasure_loader::credentials::read_single_credential(
-        credential_directory,
-        LOCAL_PRINCIPAL_CREDENTIAL_NAME,
-        rustix::process::geteuid().as_raw(),
-        MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES,
-    )
-    .map_err(io::Error::other)
-    .and_then(|bytes| {
-        std::str::from_utf8(&bytes)
-            .map_err(io::Error::other)
-            .and_then(|text| LocalPrincipalProvisionV1::from_toml(text).map_err(io::Error::other))
-    })
-    .and_then(|provision| {
-        // An offline writer (ADR-134 §8): under the shared mode lock, attach
-        // the store's binding before writing; it never binds.
-        crate::mode_profile::GatewayModeStoreLockV1::shared(sqlite_path)
-            .map_err(io::Error::other)
-            .and_then(|lock| {
-                let provisioned = crate::startup::open_recovered_erasure_host(
-                    pos_store::StoreConfig::Sqlite {
-                        path: sqlite_path.to_owned(),
-                    },
-                    crate::startup::GatewayHostStoreV1::Standard,
-                    &pos_runtime::ErasureCoordinatorCompositionV1::closed(),
-                )
-                .and_then(|mut host| provision_on_host(&mut host, &provision));
-                drop(lock);
-                provisioned
-            })
-    })
-}
-
 /// Provision `provision` into the store `host` owns, as an offline writer.
 ///
 /// It attaches the offline writer, refuses a Principal its mode does not
 /// allow or a store that holds another Principal, then runs the next phase
 /// of the provisioning (`provision_next_phase`): run it again after
 /// the owner recorded the document's consents to commit the consent-bound
-/// grants.
+/// grants. This is the way of an installed owner store, whose consents the
+/// owner process records.
 ///
 /// Nothing is written before every check passed: the store's recorded root
 /// grant must be this document's.
@@ -959,6 +922,15 @@ pub fn provision_local_principal_from_credentials(
 /// refuses the Principal, it holds another Principal, the owner's grants are
 /// not the document's, or provisioning fails.
 pub fn provision_on_host(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+) -> io::Result<()> {
+    admit_writer(host, provision).and_then(|()| provision_next_phase(host, provision))
+}
+
+/// Attach the offline writer to `host`'s store, and refuse a Principal that
+/// its mode does not allow or a store that holds another one.
+fn admit_writer(
     host: &mut ErasureExecutionHostV1,
     provision: &LocalPrincipalProvisionV1,
 ) -> io::Result<()> {
@@ -973,7 +945,6 @@ pub fn provision_on_host(
                 .map_err(erasure_host_failure)
                 .and_then(|checked| checked.map_err(io::Error::other))
         })
-        .and_then(|()| provision_next_phase(host, provision))
 }
 
 /// ADR-134 §4 and D6: a store bound to a mode without network refuses a
@@ -1791,8 +1762,8 @@ pub(crate) fn provision_erasure_host_timeline(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod owner_seed {
-    //! The owner's signed grants of a provisioned consent document, recorded
-    //! between the two provisioning phases.
+    //! The signed grants of a provisioned consent document, recorded between
+    //! the two provisioning phases.
 
     use super::*;
     use pos_core::{
@@ -1800,7 +1771,7 @@ pub mod owner_seed {
     };
     use pos_store::sqlite::SqliteStore;
 
-    use crate::consent_read::fixtures::{grant_payload, signer, Ledger, Signer, OWNER};
+    use crate::consent_read::fixtures::{grant_payload_by, signer, Ledger, Signer, GATEWAY_WRITER};
 
     pub(crate) type SeedResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1855,9 +1826,9 @@ pub mod owner_seed {
         Ok(store)
     }
 
-    fn ledger_over(mut store: SqliteStore, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+    fn ledger_over(mut store: SqliteStore, writer: &Signer) -> SeedResult<Ledger<SqliteStore>> {
         let mut registry = store.load_key_registry()?.unwrap_or_default();
-        registry.register_key_for_fixture(owner.registration())?;
+        registry.register_key_for_fixture(writer.registration())?;
         store.save_key_registry(&registry)?;
         Ok(Ledger {
             store,
@@ -1866,18 +1837,18 @@ pub mod owner_seed {
         })
     }
 
-    /// The owner's signing key of the store at `path` as a ledger of the
+    /// The signing key of `writer` in the store at `path` as a ledger of the
     /// consent Timeline.
-    pub(crate) fn consent_ledger(path: &str, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
-        ledger_over(offline_store(path)?, owner)
+    pub(crate) fn consent_ledger(path: &str, writer: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+        ledger_over(offline_store(path)?, writer)
     }
 
-    /// Record `policies` as owner-signed grants on the consent Timeline of
-    /// the store at `path`, once: a store whose Timeline holds grants is left
-    /// alone.
+    /// Record `policies` as grants signed by `writer` on the consent Timeline
+    /// of the store at `path`, once: a store whose Timeline holds grants is
+    /// left alone.
     pub(crate) fn seed_grants(
         path: &str,
-        owner: &Signer,
+        writer: &Signer,
         policies: &[ConsentGrantPolicyV1],
     ) -> SeedResult {
         let store = offline_store(path)?;
@@ -1887,11 +1858,11 @@ pub mod owner_seed {
         {
             return Ok(());
         }
-        let mut ledger = ledger_over(store, owner)?;
+        let mut ledger = ledger_over(store, writer)?;
         for policy in policies {
-            let payload = flat(grant_payload(*policy))?;
+            let payload = flat(grant_payload_by(writer, *policy))?;
             flat(ledger.append(
-                owner,
+                writer,
                 policy.subject_id,
                 EVENT_TYPE_CONSENT_GRANTED_V1,
                 payload,
@@ -1908,18 +1879,37 @@ pub mod owner_seed {
         consented_chains(store).map(|chains| chains.len())
     }
 
-    /// Record the documented grants of `provision`, signed by the owner; a
+    /// Record the documented grants of `provision` as `writer` signs them; a
     /// document without consents records none.
-    pub(crate) fn seed_owner_grants(
+    fn seed_documented(
         path: &str,
         provision: &LocalPrincipalProvisionV1,
+        writer: &'static str,
     ) -> io::Result<()> {
         if provision.consent.is_none() {
             return Ok(());
         }
         documented_grants(provision)
-            .and_then(|policies| seed_grants(path, &signer(OWNER, 1), &policies))
+            .and_then(|policies| seed_grants(path, &signer(writer, 1), &policies))
             .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    /// The documented grants as the owner of an installed owner store signs
+    /// them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn seed_owner_grants(
+        path: &str,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> io::Result<()> {
+        seed_documented(path, provision, crate::consent_read::fixtures::OWNER)
+    }
+
+    /// The documented grants as the Gateway of an ordinary store signs them.
+    pub(crate) fn seed_gateway_grants(
+        path: &str,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> io::Result<()> {
+        seed_documented(path, provision, GATEWAY_WRITER)
     }
 }
 
@@ -1945,9 +1935,9 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::{
-        consent_read::fixtures::{grant_payload, signer, Signer, OWNER},
+        consent_read::fixtures::{grant_payload, signer, Signer, GATEWAY_WRITER},
         local_principal::owner_seed::{
-            consent_ledger, documented_grants, flat, seed_grants, seed_owner_grants,
+            consent_ledger, documented_grants, flat, seed_gateway_grants, seed_grants,
         },
         operation::{CreateTimelineOperation, OperationAuthority, ACTOR_ENTITY_HEADER},
         router,
@@ -2116,12 +2106,10 @@ mod tests {
         let path = sqlite_path(&directory)?;
         let mode = bind_local(&path)?;
         provision_local_principal(&mut SqliteStore::open(&path)?, provision)?;
-        let gateway = local_gateway(
-            crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode),
-            None,
-            &mode,
-            crate::PositiveRegistrationV1::Refused,
-        )?;
+        let mut host = crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode);
+        // Without a person key the acting entity can create no revision.
+        host.assign_test_person_key(actor()?)?;
+        let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
         Ok(Served {
             _directory: directory,
             path,
@@ -3660,19 +3648,19 @@ mod tests {
         let actor = format!("\"{ACTOR}\"");
 
         install(&[0xff, 0xfe])?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         install(b"principal_id = ")?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         install(document(&actor, "\"timeline.create\"").as_bytes())?;
         // ADR-134 §8: an offline writer refuses an unbound store and a store
         // `migrate-mode` holds; the first `serve` binds it.
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         crate::mode_profile::bind_test_store(
             &mut SqliteStore::open(path)?,
             crate::mode_profile::GatewayModeProfileIdV1::Local,
         )?;
         let migrating = crate::mode_profile::GatewayModeStoreLockV1::exclusive(path)?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         drop(migrating);
         assert!(load_local_principal(&SqliteStore::open(path)?)?.is_none());
         assert!(provision_local_principal_from_credentials(
@@ -3680,12 +3668,13 @@ mod tests {
                 .path()
                 .to_str()
                 .ok_or("temporary path is not UTF-8")?,
-            &credentials
+            &credentials,
+            None
         )
         .is_err());
-        provision_local_principal_from_credentials(path, &credentials)?;
+        provision_local_principal_from_credentials(path, &credentials, None)?;
         // An exact retry succeeds unchanged.
-        provision_local_principal_from_credentials(path, &credentials)?;
+        provision_local_principal_from_credentials(path, &credentials, None)?;
         assert!(load_local_principal(&SqliteStore::open(path)?)?.is_some());
 
         // The credential bound is 16 KiB, exact: a padded document at the
@@ -3701,9 +3690,9 @@ mod tests {
             Ok(text)
         };
         install(&padded(MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES)?)?;
-        provision_local_principal_from_credentials(path, &credentials)?;
+        provision_local_principal_from_credentials(path, &credentials, None)?;
         install(&padded(MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES + 1)?)?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
 
         // ADR-134 §4: an Air-Gapped store refuses a Principal network grant
         // at provisioning, and records nothing.
@@ -3715,18 +3704,18 @@ mod tests {
         )?;
         install(document(&actor, "\"session.read\", \"gateway.network.v1\"").as_bytes())?;
         assert!(
-            provision_local_principal_from_credentials(air_gapped, &credentials)
+            provision_local_principal_from_credentials(air_gapped, &credentials, None)
                 .is_err_and(|error| error.to_string().contains("gateway.network.v1"))
         );
         assert!(load_local_principal(&SqliteStore::open(air_gapped)?)?.is_none());
         install(document(&actor, "\"session.read\"").as_bytes())?;
-        provision_local_principal_from_credentials(air_gapped, &credentials)?;
+        provision_local_principal_from_credentials(air_gapped, &credentials, None)?;
         assert!(load_local_principal(&SqliteStore::open(air_gapped)?)?.is_some());
 
         install(document(&actor, "\"timeline.events.read\"").as_bytes())?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         std::fs::write(credentials.join("extra"), b"")?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         Ok(())
     }
 
@@ -3800,7 +3789,7 @@ mod tests {
     /// phases, with the owner's grants recorded between them.
     fn provision_consented(path: &str, provision: &LocalPrincipalProvisionV1) -> TestResult {
         provision_on_host(&mut sqlite_host(path)?, provision)?;
-        seed_owner_grants(path, provision)?;
+        seed_gateway_grants(path, provision)?;
         provision_on_host(&mut sqlite_host(path)?, provision)?;
         Ok(())
     }
@@ -4852,7 +4841,7 @@ mod tests {
             Err(crate::GatewayAuthorizationError::Denied(_))
         ));
 
-        seed_owner_grants(&path, &provision)?;
+        seed_gateway_grants(&path, &provision)?;
         for _ in 0..2 {
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
         }
@@ -4875,12 +4864,12 @@ mod tests {
         expected.map_or(Ok(()), |error| Err(error.to_string()))
     }
 
-    /// Append one owner-signed Event of the actor to the consent Timeline of
-    /// the store at `path`.
+    /// Append one Gateway-signed Event of the actor to the consent Timeline
+    /// of the store at `path`.
     fn append_consent_event(path: &str, kind: &str, body: Vec<u8>) -> TestResult {
-        let owner = signer(OWNER, 1);
-        let mut ledger = consent_ledger(path, &owner)?;
-        flat(ledger.append(&owner, actor()?, kind, body))?;
+        let writer = signer(GATEWAY_WRITER, 1);
+        let mut ledger = consent_ledger(path, &writer)?;
+        flat(ledger.append(&writer, actor()?, kind, body))?;
         Ok(())
     }
 
@@ -4932,7 +4921,7 @@ mod tests {
     fn the_second_phase_refuses_grants_that_are_not_the_documents() -> TestResult {
         let provision = consented_provision()?;
         let documented = documented_grants(&provision)?;
-        let owner = || signer(OWNER, 1);
+        let owner = || signer(GATEWAY_WRITER, 1);
         let with = |change: &dyn Fn(&mut Vec<ConsentGrantPolicyV1>)| {
             let mut policies = documented.clone();
             change(&mut policies);
@@ -5018,7 +5007,7 @@ mod tests {
             change(&mut policies);
             policies
         };
-        let owner = || signer(OWNER, 1);
+        let owner = || signer(GATEWAY_WRITER, 1);
         let conflict = Some(LocalPrincipalErrorV1::Conflict);
         for (label, author, policies, expected) in [
             ("the documented grants", owner(), documented.clone(), None),
@@ -5108,7 +5097,7 @@ mod tests {
             bind_local(&path)?;
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
             if seeded {
-                seed_owner_grants(&path, &provision)?;
+                seed_gateway_grants(&path, &provision)?;
             }
             if let Some((kind, body)) = extra {
                 append_consent_event(&path, kind, body)?;
@@ -5137,7 +5126,7 @@ mod tests {
             bind_local(&path)?;
             open_consent_timeline(&mut sqlite_host(&path)?)?;
             if grants {
-                seed_owner_grants(&path, &consented_provision()?)?;
+                seed_gateway_grants(&path, &consented_provision()?)?;
             }
             let committed = provision_next_phase(&mut sqlite_host(&path)?, &provision);
             assert_eq!(refusal(committed), refusal_of(expected), "{label}");
@@ -5168,7 +5157,7 @@ mod tests {
             let path = sqlite_path(&directory)?;
             bind_local(&path)?;
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
-            seed_owner_grants(&path, &provision)?;
+            seed_gateway_grants(&path, &provision)?;
             if undecodable {
                 let body = b"not a grant".to_vec();
                 append_consent_event(&path, EVENT_TYPE_CONSENT_GRANTED_V1, body)?;
@@ -5417,8 +5406,14 @@ mod tests {
         let decodable = items[0].event().clone();
         let mut undecodable = decodable.clone();
         undecodable.payload = CanonicalBytes::from_static(b"not a grant");
-        let history =
-            |event| crate::consent_read::verified_history(vec![event], None, verifier_that_fails);
+        let history = |event| {
+            crate::consent_read::verified_history(
+                vec![event],
+                None,
+                crate::consent_read::GrantSignerV1::Owner,
+                verifier_that_fails,
+            )
+        };
         assert!(matches!(
             history(decodable),
             Err(pos_core::CoreError::Storage(message)) if message == "verifier ran"
@@ -5611,7 +5606,7 @@ mod tests {
         // Each phase binds its own authority persistence to the host it
         // writes through, so every phase and the Gateway open a fresh host.
         provision_next_phase(&mut unbound_host()?, &provision)?;
-        seed_owner_grants(&path, &provision)?;
+        seed_gateway_grants(&path, &provision)?;
         provision_next_phase(&mut unbound_host()?, &provision)?;
         let mut host = unbound_host()?;
         let authorization = host

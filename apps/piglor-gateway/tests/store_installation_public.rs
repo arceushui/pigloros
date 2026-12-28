@@ -22,7 +22,7 @@ mod tests {
     };
     use pos_crypto::key_roles::SigningKeyMaterial;
     use pos_local_erasure_loader::credentials::CredentialErrorV1;
-    use pos_local_erasure_loader::revocation_signer::GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME;
+    use pos_local_erasure_loader::GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME;
     use pos_store::sqlite::SqliteStore;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

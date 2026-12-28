@@ -43,7 +43,7 @@ use crate::local_erasure_signing_fixture::{
 };
 use crate::local_fork_authentication::MANAGED_CREDENTIAL_NAMES;
 use crate::local_principal::{
-    local_gateway, owner_seed::seed_owner_grants, provision_on_host, LocalPrincipalProvisionV1,
+    local_gateway, owner_seed::seed_gateway_grants, provision_on_host, LocalPrincipalProvisionV1,
 };
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::startup::{open_recovered_erasure_host, GatewayHostStoreV1};
@@ -133,6 +133,26 @@ impl World {
                 (RELEASE_TRUST_CREDENTIAL_NAME, release),
             ],
         )
+    }
+
+    /// The credentials that read the bundle, without a signer.
+    pub(crate) const fn trust_credentials(&self) -> [(&'static str, &[u8]); 3] {
+        [
+            (LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, self.bundle.as_slice()),
+            (
+                LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
+                self.signature.as_slice(),
+            ),
+            (
+                RELEASE_TRUST_CREDENTIAL_NAME,
+                self.deployment.release.as_bytes(),
+            ),
+        ]
+    }
+
+    /// The trust state store of this world's deployment.
+    pub(crate) fn trust_state(&self) -> &Path {
+        &self.deployment.state
     }
 
     /// The serve inputs over this world's store and trust state.
@@ -545,7 +565,7 @@ pub(crate) fn erasure_world_provisioned(
     )?;
     provision_on_host(&mut host, provision)?;
     drop(host);
-    seed_owner_grants(&fixture.path, provision)?;
+    seed_gateway_grants(&fixture.path, provision)?;
     let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: fixture.path.clone(),
