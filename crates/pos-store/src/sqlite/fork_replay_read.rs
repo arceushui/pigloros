@@ -63,7 +63,7 @@ impl SqliteStore {
                 let sealed = Self::person_key_at_on(&self.conn, *timeline)
                     .map_err(|_| Error::Read(ReadError::CorruptAuthority))?
                     .is_some();
-                let held = events.len();
+                let before = events.len();
                 while next <= end {
                     let (lengths, next_total) = self.probe_replay_event(
                         &key,
@@ -90,7 +90,7 @@ impl SqliteStore {
                     return Ok(());
                 }
                 context.step(|context| {
-                    let opened = events.after_mut(held);
+                    let opened = events.after_mut(before);
                     Self::open_events_in_place_on(
                         &self.conn,
                         &self.sealer(),
@@ -331,7 +331,7 @@ mod tests {
             let observed = redact_projected_sequence(&mut store.conn)?;
             let failed = store.probe_replay_event(
                 &key,
-                (1, 1),
+                (1, 1, false),
                 bounds,
                 0,
                 &mut LineageReadContextV1::for_events(&mut budget, bounds)?,
@@ -345,7 +345,7 @@ mod tests {
             budget.check_time()?;
             let (lengths, total) = store.probe_replay_event(
                 &key,
-                (1, 1),
+                (1, 1, false),
                 bounds,
                 0,
                 &mut LineageReadContextV1::for_events(&mut budget, bounds)?,

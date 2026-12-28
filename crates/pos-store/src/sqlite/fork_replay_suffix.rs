@@ -1020,6 +1020,7 @@ mod tests {
             ForkAppendOperationV1::from_canonical_cbor(row.2.as_deref().ok_or("fixture FOP1")?)?;
         let scope = SuffixReadV1 {
             store: &store,
+            sealer: store.sealer(),
             child,
             from: crate::fae1_fixture::PARENT_CUT + Shape::Mixed.events() + 1,
             prefix: origin_prefix_with_context(

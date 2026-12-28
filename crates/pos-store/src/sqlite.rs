@@ -2390,7 +2390,7 @@ impl SqliteStore {
         conn: &Connection,
         timeline: TimelineId,
     ) -> Result<Option<PersonKeyAtV1>, CoreError> {
-        let owned = conn
+        let noted = conn
             .query_row(
                 "SELECT owner_id, key_epoch FROM timeline_owners WHERE timeline_id = ?1",
                 params![timeline.to_string()],
@@ -2401,7 +2401,7 @@ impl SqliteStore {
             )
             .optional()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        let Some((owner, epoch)) = owned else {
+        let Some((owner, epoch)) = noted else {
             return Ok(None);
         };
         if Self::is_host_timeline_on(conn, timeline)? {
@@ -3329,7 +3329,7 @@ impl SqliteStore {
         fingerprint: &[u8],
         row: &GeoLocationDedupRow,
     ) -> Result<Vec<u8>, CoreError> {
-        let Some(sealed) = row.sealed.as_deref() else {
+        let Some(record) = row.sealed.as_deref() else {
             return Ok(row.intent.clone().unwrap_or_default());
         };
         let row_key = [PersonKeyColumnV1::Blob(fingerprint)];
@@ -3343,7 +3343,7 @@ impl SqliteStore {
                             table: "geographic_admission_dedup",
                             row_key: &row_key,
                         },
-                        sealed,
+                        record,
                     )
                 })
             })
@@ -3363,7 +3363,8 @@ impl SqliteStore {
             PersonColumnV1::Location,
             request.fingerprint().as_owner_keyed_bytes(),
         )?;
-        let intent = request.intent().as_owner_keyed_bytes().as_slice();
+        let kept = request.intent();
+        let intent = kept.as_owner_keyed_bytes().as_slice();
         let row_key = [PersonKeyColumnV1::Blob(&fingerprint)];
         let record = PersonRecordRefV1 {
             timeline: request.timeline(),
@@ -3371,7 +3372,7 @@ impl SqliteStore {
             row_key: &row_key,
         };
         let at = key.at();
-        let (clear, sealed) = match at {
+        let (clear, stored) = match at {
             None => (Some(intent), None),
             Some(_) => (None, Some(key.seal_one(&record, intent)?)),
         };
@@ -3385,7 +3386,7 @@ impl SqliteStore {
                 clear,
                 event.to_string(),
                 i64::try_from(expires_at.as_micros()).unwrap_or(i64::MAX),
-                sealed,
+                stored,
                 at.map(|at| at.person.to_string()),
                 at.map(|at| u64_as_i64(at.epoch)),
             ],
@@ -6114,16 +6115,16 @@ impl GeoLocationReplayVerifier for SqliteStore {
             event_type: &event_type,
             schema_version: SchemaVersion::V1,
         };
-        Self::open_event_row_on(&self.conn, &self.sealer(), &header, &stored_payload).and_then(
-            |payload| {
-                payload
-                    .filter(|payload| {
-                        self.hasher.hash_payload(payload) == evidence.event_payload_hash()
-                    })
-                    .map(|_| ())
-                    .ok_or(CoreError::GeographicAdmissionValidationFailed)
-            },
-        )
+        let sealer = self.sealer();
+        let opened = Self::open_event_row_on(&self.conn, &sealer, &header, &stored_payload);
+        opened.and_then(|payload| {
+            payload
+                .filter(|payload| {
+                    self.hasher.hash_payload(payload) == evidence.event_payload_hash()
+                })
+                .map(|_| ())
+                .ok_or(CoreError::GeographicAdmissionValidationFailed)
+        })
     }
 }
 
@@ -14827,7 +14828,7 @@ fn persist_classified_append(
     )
     .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)?;
     if let Some(intervention) = provenance.intervention.as_ref() {
-        let (clear, sealed) = columns(
+        let (clear, stored) = columns(
             "fork_intervention_admissions",
             PersonKeyColumnV1::Text(&event_id),
             intervention.to_canonical_cbor(),
@@ -14836,11 +14837,11 @@ fn persist_classified_append(
             "INSERT INTO fork_intervention_admissions
              (event_id, fia1_cbor, sealed, key_person, key_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![event_id, clear, sealed, key_person, key_epoch],
+            params![event_id, clear, stored, key_person, key_epoch],
         )
         .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)?;
     }
-    let (clear, sealed) = columns(
+    let (clear, stored) = columns(
         "fork_append_operations",
         PersonKeyColumnV1::Blob(operation.operation_id.as_bytes()),
         provenance.operation.to_canonical_cbor(),
@@ -14855,7 +14856,7 @@ fn persist_classified_append(
             seq_as_i64(local_seq),
             event_id,
             clear,
-            sealed,
+            stored,
             key_person,
             key_epoch,
         ],
@@ -28138,7 +28139,14 @@ mod coverage_entrypoints {
 
         let mut append_store = tests::new_store();
         ok(append_store.bind_consent_authority(permit));
-        let timeline = ok(append_store.create_timeline("owner-append"));
+        // Only the consent Timeline gets an owner from a consent append.
+        let other = ok(append_store.create_timeline("other"));
+        let timeline = ok(append_store.create_timeline_with_meta(
+            pos_core::timeline::TimelineMeta {
+                id: pos_core::local_principal_consent_timeline(),
+                ..pos_core::timeline::TimelineMeta::root("owner-append")
+            },
+        ));
         let scope = AppendDedupScope::from_keyed_hash([121; 32]);
         let first_revocation = revocation_draft(subject, grantee, 1);
         let committed = ok(append_store.append_unshared_consent_revocation(
@@ -28157,6 +28165,23 @@ mod coverage_entrypoints {
         assert_eq!(
             ok(append_store.pending_append_identity_cleanup()),
             Some(scope)
+        );
+        // A second grant on the consent Timeline is stored.
+        ok(append_store.append_unshared_consent_revocation(
+            timeline.id(),
+            &[revocation_draft(subject, grantee, 2)],
+            permit,
+            scope,
+        ));
+        ok(append_store.append_unshared_consent_revocation(
+            other.id(),
+            &[revocation_draft(subject, grantee, 3)],
+            permit,
+            scope,
+        ));
+        assert_eq!(
+            some(ok(append_store.get_timeline(other.id()))).meta.owner,
+            None
         );
 
         let mut existing_owner = tests::new_store();
@@ -28989,13 +29014,14 @@ mod coverage_entrypoints {
     #[test]
     fn retained_identity_query_and_logical_head_overflow_fail_closed() {
         let mut store = tests::new_store();
+        let sealer = store.sealer();
         let tx = ok(store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate));
         ok(tx.execute_batch("DROP TABLE events"));
         expect_err(SqliteStore::retained_event_matches_draft(
             &tx,
-            &store.sealer(),
+            &sealer,
             store.hasher.as_ref(),
             "missing-event",
             TimelineId::new(),
