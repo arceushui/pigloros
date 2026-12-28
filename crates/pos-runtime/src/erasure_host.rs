@@ -12,6 +12,7 @@ pub use consent_revocation::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
 };
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
+pub use person_data::OpenedDataHoldV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 pub use qualified_store::ErasureHostCloseErrorV1;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ mod local_lifecycle;
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod person_data;
 mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
@@ -230,6 +232,7 @@ impl<T: pos_core::ResidentKeyStorePortV1> ResidentKeyStoreAccessV1 for T {
 trait ErasureHostStore:
     crate::ScheduledAdmissionStoreV1
     + ResidentKeyStoreAccessV1
+    + person_data::PersonDataStoreV1
     + pos_core::GatewayModeBindingPortV1
     + pos_core::GatewayRevisionPortV1
     + pos_core::ExportSealPortV1
@@ -264,6 +267,7 @@ impl<T> ErasureHostStore for T
 where
     T: crate::ScheduledAdmissionStoreV1
         + ResidentKeyStoreAccessV1
+        + person_data::PersonDataStoreV1
         + pos_core::GatewayModeBindingPortV1
         + pos_core::GatewayRevisionPortV1
         + pos_core::ExportSealPortV1
@@ -926,6 +930,27 @@ pub(crate) enum LocalAttemptPreparationV1 {
     Dispatch(Box<ErasureRetryAdmissionV1>),
     /// No attempt is due.
     Idle,
+}
+
+/// What one store command of a dispatched owner command came to.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalOwnerRunV1<R = pos_core::ErasureOwnerResultV1> {
+    /// The command's durable owner result.
+    Ran(R),
+    /// Held back with nothing committed for it: a refused key step, or a
+    /// command that waits for one.
+    Held,
+    /// A paged check read one page and has pages left.
+    Unfinished,
+}
+
+/// An owner step either made its result durable or is held back.
+#[cfg(target_os = "linux")]
+impl<R> From<Option<R>> for LocalOwnerRunV1<R> {
+    fn from(result: Option<R>) -> Self {
+        result.map_or(Self::Held, Self::Ran)
+    }
 }
 
 /// The receipt that closes one active attempt, ready to sign.
@@ -2162,6 +2187,11 @@ pub struct ErasureExecutionHostV1 {
     consent_read_required: bool,
     /// The key file step of a person key's destruction, if the host has one.
     resident_key_file: Option<Arc<dyn pos_core::ResidentKeyFilePortV1>>,
+    /// The Timelines whose opened data a run holds.
+    opened_data: person_data::OpenedDataHoldsV1,
+    /// Where the unfinished `timeline-payload` checks stand.
+    #[cfg(target_os = "linux")]
+    payload_checks: local_owner::timeline_payload::PayloadChecksV1,
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
@@ -2258,6 +2288,9 @@ impl ErasureExecutionHostV1 {
             consent_read_authority: None,
             consent_read_required: false,
             resident_key_file: None,
+            opened_data: person_data::OpenedDataHoldsV1::default(),
+            #[cfg(target_os = "linux")]
+            payload_checks: local_owner::timeline_payload::PayloadChecksV1::new(),
             #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             consent_revocation_signer: None,
             #[cfg(test)]
@@ -2984,6 +3017,36 @@ impl ErasureExecutionHostV1 {
     /// Without it such a key command is refused before it writes anything.
     pub fn bind_resident_key_file(&mut self, key_file: Arc<dyn pos_core::ResidentKeyFilePortV1>) {
         self.resident_key_file = Some(key_file);
+    }
+
+    /// Hand the store the service that holds person keys, or `None` on a
+    /// host without a key file.
+    ///
+    /// A starting host calls this once, before it claims any run, so that the
+    /// store never writes or reads a person's content without the service
+    /// that the host has.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::AdapterFailure`] when the store refuses it.
+    pub fn serve_person_keys(
+        &mut self,
+        service: Option<Arc<dyn pos_core::PersonSealPortV1>>,
+    ) -> Result<(), ErasureHostErrorV1> {
+        self.store
+            .host_store()
+            .hand_person_keys(service)
+            .ok()
+            .ok_or(ErasureHostErrorV1::AdapterFailure)
+    }
+
+    /// Say that a run now holds opened data of `timeline` in memory, until
+    /// the returned value is dropped.
+    ///
+    /// An erasure that takes the Timeline meanwhile records its person key as
+    /// pending and leaves the key in its key file.
+    #[must_use]
+    pub fn hold_opened_data(&self, timeline: TimelineId) -> OpenedDataHoldV1 {
+        self.opened_data.hold(timeline)
     }
 
     /// Bind the independently owned consent authority before Gateway commands
@@ -4448,7 +4511,9 @@ impl ErasureCommandSenderV1<'_> {
     /// existed.
     ///
     /// # Errors
-    /// Returns the payload-free host errors of [`Self::create_timeline`].
+    /// Returns [`ErasureHostErrorV1::Conflict`] from the freeze of an
+    /// erasure of `owner` until their person key is destroyed, else the
+    /// payload-free host errors of [`Self::create_timeline`].
     pub fn create_owned_timeline(
         &mut self,
         name: &str,
@@ -4469,7 +4534,7 @@ impl ErasureCommandSenderV1<'_> {
     ///
     /// # Errors
     /// Returns [`ErasureHostErrorV1::Conflict`] when the store already holds
-    /// `id`, else the payload-free host errors of [`Self::create_timeline`].
+    /// `id`, else the errors of [`Self::create_owned_timeline`].
     pub fn create_owned_root_with_id(
         &mut self,
         id: TimelineId,
@@ -4485,6 +4550,7 @@ impl ErasureCommandSenderV1<'_> {
         });
         self.host
             .ensure_generation(self.generation)
+            .and_then(|()| self.refuse_fenced_owner(owner))
             .and_then(|()| {
                 self.host.apply_unaffected_topology_change(
                     None,
@@ -4523,6 +4589,8 @@ impl ErasureCommandSenderV1<'_> {
     /// topology transition.
     fn create_root(&mut self, meta: TimelineMeta) -> Result<Timeline, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
+        meta.owner
+            .map_or(Ok(()), |owner| self.refuse_fenced_owner(owner))?;
         let candidate = Timeline::new(meta);
         let (timeline, generation) =
             self.host
@@ -4579,6 +4647,7 @@ impl ErasureCommandSenderV1<'_> {
     ) -> Result<Timeline, ErasureHostErrorV1> {
         self.host
             .ensure_generation(self.generation)
+            .and_then(|()| self.refuse_fenced_owner(owner))
             .and_then(|()| {
                 self.host.apply_unaffected_topology_change(
                     None,
@@ -7505,6 +7574,7 @@ mod tests {
         DeliveryIndeterminate,
         DeliveryJournalIndeterminate,
         DeliveryMisreportedOwner,
+        PersonKeys,
         ForkReplayLineageError(pos_store::ForkReplayLineageReadErrorV1),
         ForkReplayLineageCycle,
         ForkReplayLineageSubstitute,
@@ -8395,6 +8465,19 @@ mod tests {
                         meta,
                         expected_registry,
                     )
+            }
+        }
+    }
+
+    impl person_data::PersonDataStoreV1 for FaultStoreV1 {
+        fn hand_person_keys(
+            &mut self,
+            service: Option<Arc<dyn pos_core::PersonSealPortV1>>,
+        ) -> Result<(), CoreError> {
+            if self.fault == FaultModeV1::PersonKeys {
+                Err(CoreError::Storage("no person keys".to_owned()))
+            } else {
+                person_data::PersonDataStoreV1::hand_person_keys(&mut self.inner, service)
             }
         }
     }
@@ -11899,6 +11982,74 @@ mod tests {
         let (request, actor) = fixture_request()?;
         let mut host = rejected_local_host(FaultModeV1::Passthrough, &request)?;
         assert_eq!(commit_revision_of(&mut host, actor)?, Ok(()));
+        Ok(())
+    }
+
+    /// The host hands its store the key service, and says when the store
+    /// refuses it.
+    #[test]
+    fn a_host_hands_its_store_the_key_service() -> Result<(), Box<dyn std::error::Error>> {
+        let served = |fault| -> Result<_, Box<dyn std::error::Error>> {
+            let mut host = ErasureExecutionHostV1::new_closed(Box::new(fault_store(fault)))?;
+            Ok(host.serve_person_keys(None))
+        };
+        assert_eq!(served(FaultModeV1::Passthrough)?, Ok(()));
+        assert_eq!(
+            served(FaultModeV1::PersonKeys)?,
+            Err(ErasureHostErrorV1::AdapterFailure)
+        );
+        Ok(())
+    }
+
+    /// A held Timeline stays held until the returned value is dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_holds_opened_data_until_the_hold_is_dropped() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = fault_store(FaultModeV1::Passthrough);
+        let host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
+        let timeline = TimelineId::new();
+        let hold = host.hold_opened_data(timeline);
+        assert!(host.opened_data.holds_any(&[timeline]));
+        drop(hold);
+        assert!(!host.opened_data.holds_any(&[timeline]));
+        Ok(())
+    }
+
+    /// From a subject's freeze until their person key is destroyed, no new
+    /// Timeline of theirs is created: it would take that key.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_timeline_is_created_for_a_frozen_owner_with_a_person_key(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(true)?;
+        // Without a person key there is nothing a Timeline could take.
+        host.command_sender()?
+            .create_owned_timeline("keyless", actor)?;
+        host.assign_test_person_key(actor)?;
+        let mut sender = host.command_sender()?;
+        assert_eq!(
+            sender.create_owned_timeline("late", actor),
+            Err(ErasureHostErrorV1::Conflict)
+        );
+        assert_eq!(
+            sender.create_owned_root_with_id(TimelineId::new(), "identified", actor),
+            Err(ErasureHostErrorV1::Conflict)
+        );
+        sender.create_timeline("unowned")?;
+        Ok(())
+    }
+
+    /// A host that cannot name the frozen subject creates no owned Timeline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owned_timeline_fails_closed_when_the_fence_cannot_be_read(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(false)?;
+        assert!(host
+            .command_sender()?
+            .create_owned_timeline("unnamed", actor)
+            .is_err());
         Ok(())
     }
 

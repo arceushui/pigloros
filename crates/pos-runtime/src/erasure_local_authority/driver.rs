@@ -26,7 +26,7 @@ use super::{
     LocalErasureExecutorV1, LocalErasureSignerV1, LocalErasureSigningRequestV1,
     LOCAL_ERASURE_MAX_REPREPARE_V1,
 };
-use crate::erasure_host::{LocalAttemptPreparationV1, LocalFreezePreparationV1};
+use crate::erasure_host::{LocalAttemptPreparationV1, LocalFreezePreparationV1, LocalOwnerRunV1};
 use crate::{ErasureCommandSenderV1, ErasureExecutionHostV1};
 
 /// The one durable transition [`LocalErasureDriverV1::step`] committed.
@@ -48,6 +48,9 @@ pub enum LocalErasureStepV1 {
     Acknowledged(Box<ErasureOwnerResultV1>),
     /// The active attempt closed with this receipt under a purpose-2 ELS1.
     Finalized(Box<ErasureReceiptV1>),
+    /// A `timeline-payload` check read one page and has pages left. Nothing
+    /// is committed, and the next call reads the next page.
+    Unfinished,
     /// Nothing is due: the request is complete or rejected, a partial
     /// failure that is not retried automatically, or not held by the host.
     Idle,
@@ -201,7 +204,9 @@ impl LocalErasureDriverV1 {
     /// Commit the one durable transition the first request with one due
     /// needs, in the host's request order, and return it with the
     /// requests passed over before it; the step is
-    /// [`LocalErasureStepV1::Idle`] when no request has one due.
+    /// [`LocalErasureStepV1::Idle`] when no request has one due. A paged check
+    /// commits its result only after its last page, so each earlier call ends
+    /// in [`LocalErasureStepV1::Unfinished`].
     ///
     /// A request whose step fails is passed over and counted in
     /// [`LocalErasureAdvanceV1::deferred`], and it resumes on a later call.
@@ -428,6 +433,7 @@ impl LocalErasureDriverV1 {
         match executed {
             OutboxV1::Ran(result) => self.acknowledged(host, request, result),
             OutboxV1::Empty => self.next_attempt(host, request),
+            OutboxV1::Unfinished => Ok(LocalErasureStepV1::Unfinished),
             OutboxV1::Held => {
                 self.purge_ahead(host, request);
                 Err(ErasureHostErrorV1::AdapterFailure)
@@ -520,18 +526,19 @@ impl LocalErasureDriverV1 {
 }
 
 /// Run `command`, unless `pass` has held it back. A command that is held back
-/// is kept in `pass`: a refused key command, or one that waits for such a key.
+/// is kept in `pass`: a refused or held key command, or one that waits for
+/// such a key.
 fn run_once(
     sender: &mut ErasureCommandSenderV1<'_>,
     command: &ErasureOwnerCommandV1,
     pass: &mut RefusedV1,
-) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+) -> Result<LocalOwnerRunV1, ErasureHostErrorV1> {
     let id = command.destruction.obligation;
     if pass.contains(&id) {
-        return Ok(None);
+        return Ok(LocalOwnerRunV1::Held);
     }
     let outcome = LocalErasureExecutorV1::run(sender, command);
-    if outcome == Ok(None) {
+    if outcome == Ok(LocalOwnerRunV1::Held) {
         pass.insert(id);
     }
     outcome
@@ -546,21 +553,25 @@ enum OutboxV1<R> {
     Ran(R),
     /// Every command is held back: refused, or waiting for one that was.
     Held,
+    /// A command read one page of its check and has pages left.
+    Unfinished,
 }
 
 /// Run the outbox `commands` in order up to the first that makes an owner
-/// result durable, passing over each command that is held back (`run` gives
-/// `None`).
+/// result durable or has pages left to check, passing over each command that
+/// is held back.
 ///
 /// # Errors
 /// That of the first command that fails, after which none runs.
 fn first_result<C, R>(
     commands: &[C],
-    mut run: impl FnMut(&C) -> Result<Option<R>, ErasureHostErrorV1>,
+    mut run: impl FnMut(&C) -> Result<LocalOwnerRunV1<R>, ErasureHostErrorV1>,
 ) -> Result<OutboxV1<R>, ErasureHostErrorV1> {
     for command in commands {
-        if let Some(result) = run(command)? {
-            return Ok(OutboxV1::Ran(result));
+        match run(command)? {
+            LocalOwnerRunV1::Ran(result) => return Ok(OutboxV1::Ran(result)),
+            LocalOwnerRunV1::Unfinished => return Ok(OutboxV1::Unfinished),
+            LocalOwnerRunV1::Held => {}
         }
     }
     Ok(if commands.is_empty() {
@@ -648,7 +659,7 @@ mod tests {
         let mut calls = 0;
         let result = first_result(outcomes, |outcome| {
             calls += 1;
-            *outcome
+            outcome.map(LocalOwnerRunV1::from)
         });
         (result, calls)
     }
@@ -662,6 +673,20 @@ mod tests {
             (Ok(OutboxV1::Ran(3)), 3)
         );
         assert_eq!(ran(&[Ok(None), Ok(None)]), (Ok(OutboxV1::Held), 2));
+    }
+
+    #[test]
+    fn an_unfinished_check_ends_the_step_with_no_result() {
+        let mut calls = 0;
+        let outcome = first_result(&[1, 2, 3], |command| {
+            calls += 1;
+            Ok::<_, ErasureHostErrorV1>(if *command == 1 {
+                LocalOwnerRunV1::<usize>::Held
+            } else {
+                LocalOwnerRunV1::Unfinished
+            })
+        });
+        assert_eq!((outcome, calls), (Ok(OutboxV1::Unfinished), 2));
     }
 
     #[test]
