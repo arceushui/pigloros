@@ -9,7 +9,7 @@ report. The database has an erasure identity and resident keys, without which th
 Gateway stores no Preference; the signer tool, ``sign-conformance-report``, signs
 its erasure bundle. It needs a host that never had a Gateway, systemd 255 and
 Linux 6.4 or newer, and root or passwordless sudo, because the programs run under
-transient systemd units. The Gateway keeps its trust state under
+transient systemd units. The Gateway keeps its trust state and its key file under
 ``/var/lib/pigloros`` whatever database it serves: the drill makes that directory
 and removes it. It backs up and restores with
 ``deploy/systemd/piglor-gateway-database.py``. The prior program must be a build
@@ -379,7 +379,8 @@ def drill_host(database: Path, program: Path):
 
     return tool.Host(
         database=database,
-        key_file=database.parent / "resident-keys.v1",
+        # The program keeps it there, whatever database it serves.
+        key_file=INSTALL_STATE[0] / "resident-keys.v1",
         binary=program,
         euid=lambda: 0,
         become=lambda _user: None,
