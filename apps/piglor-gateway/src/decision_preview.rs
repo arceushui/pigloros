@@ -204,6 +204,19 @@ pub(crate) trait InstalledProfilesV1: Send + Sync {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1>;
 }
 
+/// The installed EPF1 of `profile_id`, when the live row passes the same read
+/// of the trust policy.
+///
+/// It reads the trust state store, so it must not run on the async runtime.
+pub(crate) fn passing_epf1(
+    installed: &dyn InstalledProfilesV1,
+    profile_id: &str,
+) -> Option<InstalledEpf1V1> {
+    installed
+        .installed_epf1(profile_id)
+        .filter(|(_, _, live_passed, ..)| *live_passed)
+}
+
 /// The in-flight requests of each Principal, one counter per operation.
 pub(crate) type InFlightV1 = Arc<Mutex<HashMap<[u8; 16], usize>>>;
 
@@ -407,14 +420,10 @@ impl Gateway {
             .as_ref()
             .filter(|_| self.registration_active())
             .cloned()?;
-        tokio::task::spawn_blocking(move || {
-            installed
-                .installed_epf1(&profile_id)
-                .filter(|(_, _, live_passed, ..)| *live_passed)
-        })
-        .await
-        .ok()
-        .flatten()
+        tokio::task::spawn_blocking(move || passing_epf1(installed.as_ref(), &profile_id))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The commit command of step 12, or the finish of step 6.2.

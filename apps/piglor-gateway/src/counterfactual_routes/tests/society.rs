@@ -4,28 +4,16 @@
 
 use std::num::NonZeroU64;
 
-use pos_core::{
-    ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, EntityId, ErasureArtifactClassV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, EventId, EventReadBounds, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, SeqRange,
-};
+use pos_core::{EntityId, EventId, EventReadBounds, SeqRange};
 use pos_plugin_society::{decode_signal, SocietyArea, SOCIETY_AREA_DRIVER_ORDER_V1};
 use pos_runtime::PluginRegistry;
-use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
 use super::*;
 use crate::{
     decision_preview::tests::served_in,
     executor::{
         counterfactual::{
-            claim_ports::{
-                member::{
-                    ForkRegistryPortV1, ForkRegistryV1, MemberInputsPortV1, MemberInputsV1,
-                    MemberRunSetupV1,
-                },
-                GatewayClaimRunV1, StoredClaimV1,
-            },
+            claim_ports::{GatewayClaimRunV1, StoredClaimV1},
             claim_records::ParentCheckV1,
             claim_run::{
                 ClaimDispatcherV1, ClaimOutcomeV1, ClaimRunPortsV1, ClaimStorePortsV1, HostWorkV1,
@@ -33,18 +21,14 @@ use crate::{
             },
             commit::sources::tests::must,
             member_run::{BackoffV1, MemberPortsV1, SuffixOutcomeV1},
-            member_steps::MemberHostInputsV1,
             rebuild::{HostClaimV1, HostClassificationV1},
             records::{MemberResultV1, MemberStateV1},
         },
         decision_preview::tests::{entity, ACTOR, SOCIETY},
     },
     installed_profiles::tests::{AIR_GAPPED, VERIFIED_CLOSURE},
-    launch_composition::{
-        tests::{move_of, provision_body, BODY},
-        InstalledLaunchV1, LaunchPluginIdsV1,
-    },
-    local_principal::local_gateway_serving,
+    launch_composition::tests::{move_of, provision_body, BODY},
+    local_principal::local_gateway_over,
     mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1},
     simulated_action::{factual_timeline_id, SimulatedActionRequestV1},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
@@ -108,63 +92,6 @@ const AIR_GAPPED_MODE: Mode = Mode {
     strict: Row::DeterministicAirGapped,
 };
 
-/// The installed launch composition as the member run takes it.
-struct Registries(Arc<InstalledLaunchV1>);
-
-impl ForkRegistryPortV1 for Registries {
-    fn fork_registry(
-        &self,
-        claim: ClaimRefV1<'_>,
-        participants: &[RoomParticipantV1],
-    ) -> Option<ForkRegistryV1> {
-        self.0.fork_registry(claim, participants)
-    }
-}
-
-struct Inputs {
-    admitted: AdmittedInputsV1,
-    execution_profile: ExecutionProfileV1,
-    trust_policy: TrustPolicySnapshotV1,
-}
-
-impl MemberInputsPortV1 for Inputs {
-    fn member_inputs(&self, _: ClaimRefV1<'_>, _: u8) -> Option<MemberInputsV1> {
-        Some(MemberInputsV1 {
-            admitted: self.admitted.clone(),
-            host: MemberHostInputsV1 {
-                execution_profile: self.execution_profile.clone(),
-                trust_policy: self.trust_policy.clone(),
-                replay_claim: exact_evaluation(),
-                bounds: DependencyGraphBoundsV1 {
-                    max_nodes: 5_000,
-                    max_edges: 5_000,
-                },
-                evaluator_identity_digest: [0xa2; 32],
-            },
-        })
-    }
-}
-
-fn exact_evaluation() -> ReplayClaimEvaluationV1 {
-    let claim = ErasureReplayClaimV1::Exact;
-    must(ReplayClaimEvaluatorV1::evaluate(
-        claim,
-        &[ArtifactClaimInputV1 {
-            registration: RegisteredArtifactV1::new(
-                ErasureArtifactClassV1::Export,
-                ErasureReferenceV1::from_digest([201; 32]),
-                ArtifactDataClassV1::StructuralAuditMetadata,
-                None,
-                ErasureReferenceV1::from_digest([202; 32]),
-                ArtifactOptionalityV1::Required,
-                ArtifactTransitionRuleV1::PreserveExact,
-            ),
-            current_claim: claim,
-            state: ArtifactStateV1::Retained,
-        }],
-    ))
-}
-
 struct NoPause;
 
 impl BackoffV1 for NoPause {
@@ -213,74 +140,27 @@ struct Town {
     deployment: Deployment,
     mode: Mode,
     gateway: Gateway,
-    launch: Arc<InstalledLaunchV1>,
-    request: PreviewRequestV1,
     preview_id: EventId,
 }
 
-/// The release composition of the store at `directory` under the Plugin ids
-/// `ids`, with the installed launch composition when every entry registered.
+/// The release composition of the store at `directory`.
 fn composed(
     directory: &tempfile::TempDir,
     mode: Mode,
     deployment: &Deployment,
-    ids: LaunchPluginIdsV1,
-) -> TestResult<(Gateway, Option<InstalledLaunchV1>)> {
+) -> TestResult<Gateway> {
     let binding = test_binding(mode.id, []);
     let tuples = deployment.tuples(&Row::ALL);
-    let mut launched = None;
-    let gateway = local_gateway_serving(
+    let install = |gateway: Gateway| {
+        let closure = Some(VERIFIED_CLOSURE);
+        gateway.with_table_profiles(&tuples, &deployment.path(), mode.scope, closure)
+    };
+    Ok(local_gateway_over(
         reopened(directory, mode)?,
         None,
         &binding,
-        |gateway, bodies, gate| {
-            let profile_id = binding.registration_profile_id();
-            let closure = Some(VERIFIED_CLOSURE);
-            let (gateway, installed) = gateway
-                .with_table_profiles(&tuples, &deployment.path(), mode.scope, closure)
-                .composing_serve(
-                    ids,
-                    PositiveRegistrationV1::Allowed,
-                    bodies,
-                    profile_id,
-                    gate,
-                );
-            launched = installed;
-            gateway
-        },
-    )?;
-    Ok((gateway, launched))
-}
-
-/// The room revision `request` names.
-fn room_of(request: &PreviewRequestV1) -> RoomRevisionRefV1 {
-    RoomRevisionRefV1 {
-        room_id: request.scenario_room.id,
-        revision: request.scenario_room.revision.get(),
-        provenance_digest: request.scenario_room.digest,
-    }
-}
-
-/// `gateway` with the admission inputs of the areas its action registry
-/// declares, for the room `request` names.
-async fn admitting_areas(
-    gateway: Gateway,
-    mode: Mode,
-    request: &PreviewRequestV1,
-) -> TestResult<Gateway> {
-    let room = room_of(request);
-    let mut inputs = on_host(&gateway, move |host| Ok(installed_for(host, &room))).await?;
-    mode.strict
-        .profile_id()
-        .clone_into(&mut inputs.bindings.execution_profile.profile_id);
-    inputs.targets = gateway
-        .action_registry
-        .declared_intervention_targets()
-        .into_iter()
-        .map(|target| (target.target_schema_id, target.target_field))
-        .collect();
-    inputs.tick_events = 3;
-    Ok(gateway.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true))
+        (PositiveRegistrationV1::Allowed, install),
+    )?)
 }
 
 impl Town {
@@ -313,9 +193,8 @@ impl Town {
             mode.scope,
             deployment.bytes(mode.live).to_vec(),
         );
-        let ids = LaunchPluginIdsV1::fresh();
-        let (gateway, launched) = composed(&directory, mode, &deployment, ids)?;
-        let launch = Arc::new(launched.ok_or("the launch composition did not register")?);
+        let gateway = composed(&directory, mode, &deployment)?;
+        assert!(gateway.registration_active());
         let permit = preview_permit(&gateway).await?;
         let preview_id = gateway
             .create_decision_preview(permit, "preview", request.clone())
@@ -332,14 +211,11 @@ impl Town {
             .submit_simulated_action(action)
             .await
             .map_err(failed)?;
-        let gateway = admitting_areas(gateway, mode, &request).await?;
         Ok(Self {
             directory,
             deployment,
             mode,
             gateway,
-            launch,
-            request,
             preview_id,
         })
     }
@@ -411,7 +287,7 @@ impl Town {
     /// routes: the Events it committed past the cut must be the published ones.
     async fn published_fork(&self) -> TestResult<Vec<Emitted>> {
         let claim = self.fork("ordinary", 3, &ORDINARY).await?;
-        let result = self.complete(claim, &ORDINARY).await?;
+        let result = self.complete(claim).await?;
         let fork = self.get(&format!("/v1/forks/{claim}")).await?;
         assert_eq!(fork["state"], json!("complete"), "{fork}");
         let timeline = fork["timeline_id"].as_str().ok_or("no timeline_id")?;
@@ -471,56 +347,12 @@ impl Town {
         }))
     }
 
-    /// What the members of a claim with `sets` run under, committing at most
-    /// `budget` Ticks a suffix step.
-    async fn setup(&self, sets: &[Set], budget: u64) -> TestResult<Arc<MemberRunSetupV1>> {
-        let profile_id = self.mode.strict.profile_id().to_owned();
-        let installed = self
-            .gateway
-            .gated_admission(profile_id)
-            .await
-            .ok_or("no gated admission")?;
-        let mut bindings = installed.bindings;
-        bindings.parent_cut_tick = CUT_TICK;
-        let schemas = sets
-            .iter()
-            .map(|(_, field, _)| {
-                SocietyArea::all()
-                    .into_iter()
-                    .find(|area| area.intervention_field() == *field)
-                    .map(SocietyArea::intervention_schema_id)
-                    .ok_or("no area declares the field")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let inputs = Inputs {
-            admitted: AdmittedInputsV1 {
-                bindings,
-                room: room_of(&self.request),
-                mode_profile_digest: [1; 32],
-                profile_digest: installed.profile_digest,
-                schema_ids: vec![schemas],
-            },
-            execution_profile: ExecutionProfileV1::from_canonical_cbor(
-                self.deployment.bytes(self.mode.strict),
-            )?,
-            trust_policy: TrustPolicySnapshotV1::from_canonical_cbor(self.deployment.genesis())?,
-        };
-        Ok(Arc::new(MemberRunSetupV1 {
-            registries: Box::new(Registries(Arc::clone(&self.launch))),
-            inputs: Box::new(inputs),
-            timelines: self.gateway.counterfactual_timelines(),
-            tick_budget: NonZeroU64::new(budget).ok_or("an empty budget")?,
-        }))
-    }
-
-    async fn ports(
-        &self,
-        claim: Ulid,
-        sets: &[Set],
-        budget: u64,
-    ) -> TestResult<GatewayClaimRunV1<'_>> {
+    /// The release ports of a claim, committing at most `budget` Ticks a
+    /// suffix step.
+    async fn ports(&self, claim: Ulid, budget: u64) -> TestResult<GatewayClaimRunV1<'_>> {
         let stored = self.claim(claim).await?;
-        let setup = self.setup(sets, budget).await?;
+        let budget = NonZeroU64::new(budget).ok_or("an empty budget")?;
+        let setup = Arc::new(self.gateway.counterfactual.member_setup(budget));
         Ok(GatewayClaimRunV1::new(
             &self.gateway,
             stored,
@@ -529,8 +361,8 @@ impl Town {
         ))
     }
 
-    async fn complete(&self, claim: Ulid, sets: &[Set]) -> TestResult<MemberResultV1> {
-        let (ports, id) = (self.ports(claim, sets, 8).await?, claim);
+    async fn complete(&self, claim: Ulid) -> TestResult<MemberResultV1> {
+        let (ports, id) = (self.ports(claim, 8).await?, claim);
         let result = run_claim(ports, id).await?;
         assert_eq!(
             result.state,
@@ -569,7 +401,7 @@ impl Town {
     /// Fork, run the member and give its Events.
     async fn run(&self, key: &str, horizon: u64, sets: &[Set]) -> TestResult<Vec<Emitted>> {
         let claim = self.fork(key, horizon, sets).await?;
-        let result = self.complete(claim, sets).await?;
+        let result = self.complete(claim).await?;
         assert_eq!(result.committed_through_tick, Some(CUT_TICK + horizon));
         self.emitted(&result).await
     }
@@ -695,7 +527,7 @@ async fn a_value_set_from_the_fourth_tick_replaces_that_areas_reaction() -> Test
 
 /// Admit the claim's member and commit one Tick of its suffix.
 async fn stop_mid_suffix(town: &Town, claim: Ulid) -> TestResult {
-    let mut ports = town.ports(claim, &ORDINARY, 1).await?;
+    let mut ports = town.ports(claim, 1).await?;
     let mut member = ports.member_ports(0);
     drop(ports);
     must(member.fork_step().await);
@@ -716,7 +548,6 @@ struct Stored {
     directory: tempfile::TempDir,
     deployment: Deployment,
     mode: Mode,
-    request: PreviewRequestV1,
     preview_id: EventId,
 }
 
@@ -729,7 +560,6 @@ impl Town {
             directory: self.directory,
             deployment: self.deployment,
             mode: self.mode,
-            request: self.request,
             preview_id: self.preview_id,
         })
     }
@@ -740,7 +570,7 @@ impl Town {
     /// stopped Gateway.
     async fn stopped_after_fork(self) -> TestResult<(Ulid, Stored)> {
         let claim = self.fork("restart", 3, &ORDINARY).await?;
-        let mut ports = self.ports(claim, &ORDINARY, 1).await?;
+        let mut ports = self.ports(claim, 1).await?;
         let mut member = ports.member_ports(0);
         drop(ports);
         must(member.fork_step().await);
@@ -752,18 +582,12 @@ impl Town {
 
 impl Stored {
     /// A Gateway composed over the store, as after a restart.
-    async fn served(self) -> TestResult<Town> {
-        let ids = LaunchPluginIdsV1::fresh();
-        let (gateway, launched) = composed(&self.directory, self.mode, &self.deployment, ids)?;
-        let launch = Arc::new(launched.ok_or("the launch composition did not register")?);
-        let gateway = admitting_areas(gateway, self.mode, &self.request).await?;
+    fn served(self) -> TestResult<Town> {
         Ok(Town {
-            gateway,
-            launch,
+            gateway: composed(&self.directory, self.mode, &self.deployment)?,
             directory: self.directory,
             deployment: self.deployment,
             mode: self.mode,
-            request: self.request,
             preview_id: self.preview_id,
         })
     }
@@ -782,7 +606,6 @@ impl Stored {
             directory,
             deployment: Deployment::provisioned_with(self.mode.scope, "full-suffix-from-cut")?,
             mode: self.mode,
-            request: self.request.clone(),
             preview_id: self.preview_id,
         })
     }
@@ -791,12 +614,12 @@ impl Stored {
 #[tokio::test]
 async fn a_suffix_stopped_by_a_restart_seals_the_uninterrupted_digest() -> TestResult {
     let (claim, stored) = Town::new(LOCAL_MODE).await?.stopped_after_fork().await?;
-    let straight = stored.copied()?.served().await?;
-    let restarted = stored.served().await?;
-    let uninterrupted = straight.complete(claim, &ORDINARY).await?;
+    let straight = stored.copied()?.served()?;
+    let restarted = stored.served()?;
+    let uninterrupted = straight.complete(claim).await?;
     stop_mid_suffix(&restarted, claim).await?;
-    let restarted = restarted.stopped().await?.served().await?;
-    let resumed = restarted.complete(claim, &ORDINARY).await?;
+    let restarted = restarted.stopped().await?.served()?;
+    let resumed = restarted.complete(claim).await?;
     assert!(resumed.suffix_digest.is_some());
     assert_eq!(resumed.suffix_digest, uninterrupted.suffix_digest);
     assert_eq!(
@@ -829,7 +652,10 @@ async fn the_fork_registry_is_the_installed_composition_whoever_the_society_is()
     };
     let room = [participant(RoomParticipantKindV1::Society)];
     let fork = town
-        .launch
+        .gateway
+        .counterfactual
+        .member_setup(NonZeroU64::MIN)
+        .registries
         .fork_registry(stored.claim_ref(), &room)
         .ok_or("no Fork registry")?;
     assert_eq!(fork.installed, town.gateway.action_registry.composition());

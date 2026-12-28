@@ -12,9 +12,9 @@ use pos_core::{ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1, Seq, Ti
 use pos_runtime::{ErasureExecutionHostV1, PluginComposition};
 
 use super::{
+    admission::InstalledAdmissionV1,
     claim_records::ClaimRefV1,
     claim_run::WriteRefusalV1,
-    commit::AdmittedInputsV1,
     held_member::check_erasure,
     member_run::ForkRefusalV1,
     plan_rebuild::{
@@ -30,7 +30,7 @@ use super::{
 pub struct PreForkInputsV1 {
     /// What the host binds for the member's plan, as [`rebuild_member_plan`]
     /// takes it.
-    pub admitted: AdmittedInputsV1,
+    pub admission: InstalledAdmissionV1,
     /// The composition of the installed registry.
     pub installed: PluginComposition,
     /// The composition of the registry built for the Fork.
@@ -82,11 +82,11 @@ pub fn fork_member(
     inputs: PreForkInputsV1,
 ) -> Result<ForkedMemberV1, ForkRefusalV1> {
     let PreForkInputsV1 {
-        admitted,
+        admission,
         installed,
         built,
     } = inputs;
-    let rebuilt = rebuild_member_plan(host, claim, member, admitted, installed == built)
+    let rebuilt = rebuild_member_plan(host, claim, member, admission, installed == built)
         .map_err(PlanRebuildErrorV1::fork_refusal)?;
     let mut set = timelines.write().unwrap_or_else(PoisonError::into_inner);
     let timeline_id = create_fork(host, claim, member).map_err(ForkRefusalV1::Create)?;
@@ -115,7 +115,7 @@ pub fn resume_fork(
     inputs: PreForkInputsV1,
 ) -> Result<ForkedMemberV1, ResumeRefusalV1> {
     let PreForkInputsV1 {
-        admitted,
+        admission,
         installed,
         built,
     } = inputs;
@@ -124,7 +124,7 @@ pub fn resume_fork(
         .unwrap_or_else(PoisonError::into_inner)
         .insert_member(claim.claim_event_id, member, at.fork);
     let unchanged = installed == built;
-    rebuild_committed_member_plan(host, claim, member, at, admitted, unchanged).map(|rebuilt| {
+    rebuild_committed_member_plan(host, claim, member, at, admission, unchanged).map(|rebuilt| {
         ForkedMemberV1 {
             timeline_id: at.fork,
             rebuilt,

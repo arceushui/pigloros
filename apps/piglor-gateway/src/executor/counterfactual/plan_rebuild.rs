@@ -18,6 +18,7 @@ use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, RoomParticipantV1};
 
 use super::{
+    admission::{member_schemas, InstalledAdmissionV1},
     claim_records::{refusal_of, ClaimRefV1},
     claim_run::WriteRefusalV1,
     commit::{
@@ -128,6 +129,43 @@ fn stored_member(content: &StoredContentV1, member: u8) -> Option<StoredMemberV1
     }
 }
 
+/// The Interventions of every member, in member order.
+fn content_interventions(content: &StoredContentV1) -> Vec<&[InterventionRequestV1]> {
+    match content {
+        StoredContentV1::Fork(fork) => vec![&fork.request.interventions],
+        StoredContentV1::Ensemble(ensemble) => ensemble
+            .request
+            .forks
+            .iter()
+            .map(|fork| fork.interventions.as_slice())
+            .collect(),
+    }
+}
+
+/// What the commit's derivation takes, from what is installed now and what the
+/// claim fixes; `None` when a field is not declared by exactly one Driver.
+fn inputs_now(
+    record: &ClaimRecordV1,
+    content: &StoredContentV1,
+    replay_claim: RequestedClaimV1,
+    sources: &CommitSourcesV1,
+    installed: InstalledAdmissionV1,
+) -> Option<AdmittedInputsV1> {
+    let members = content_interventions(content);
+    member_schemas(&members, &installed.targets)
+        .ok()
+        .map(|schema_ids| AdmittedInputsV1 {
+            bindings: PlanBindingsV1 {
+                replay_claim: replay_claim_of(replay_claim),
+                ..sources.bind(&record.parent_cut, installed.bindings)
+            },
+            room: record.scenario_room.clone(),
+            mode_profile_digest: record.mode_profile_digest,
+            profile_digest: installed.profile_digest,
+            schema_ids,
+        })
+}
+
 /// Whether an ensemble declares the adversarial member it needs; a Fork needs
 /// none.
 fn declares_adversarial(content: &StoredContentV1) -> bool {
@@ -146,34 +184,29 @@ fn declares_adversarial(content: &StoredContentV1) -> bool {
 fn derived_plan(
     claim: ClaimRefV1<'_>,
     member: u8,
-    stored: StoredMemberV1<'_>,
+    (content, stored): (&StoredContentV1, StoredMemberV1<'_>),
     pinned: PinnedAuthorityV1,
     sources: &CommitSourcesV1,
-    installed: AdmittedInputsV1,
+    installed: InstalledAdmissionV1,
 ) -> Option<CounterfactualPlanV1> {
     let record = claim.record;
-    let inputs = AdmittedInputsV1 {
-        bindings: PlanBindingsV1 {
-            replay_claim: replay_claim_of(stored.replay_claim),
-            ..sources.bind(&record.parent_cut, installed.bindings)
-        },
-        ..installed
-    };
-    let planner = MemberPlanner {
-        consent_refs: &record.consent_refs,
-        pinned,
-        inputs: &inputs,
-        entity: claim.entity,
-        request_digest: stored.request_digest,
-        horizon: horizon_of(record.horizon_ticks),
-    };
-    planner.member_plan(member, stored.interventions).ok()
+    inputs_now(record, content, stored.replay_claim, sources, installed).and_then(|inputs| {
+        let planner = MemberPlanner {
+            consent_refs: &record.consent_refs,
+            pinned,
+            inputs: &inputs,
+            entity: claim.entity,
+            request_digest: stored.request_digest,
+            horizon: horizon_of(record.horizon_ticks),
+        };
+        planner.member_plan(member, stored.interventions).ok()
+    })
 }
 
 /// Whether the composition, execution profile and trust policy all still match.
 fn profile_unchanged(
     record: &ClaimRecordV1,
-    installed: &AdmittedInputsV1,
+    installed: &InstalledAdmissionV1,
     room_composition: [u8; 32],
     composition_unchanged: bool,
 ) -> bool {
@@ -189,7 +222,7 @@ fn checked_member(
     member: u8,
     content: &StoredContentV1,
     sources: CommitSourcesV1,
-    installed: AdmittedInputsV1,
+    installed: InstalledAdmissionV1,
     composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, FailureAnswerV1> {
     let record = claim.record;
@@ -208,7 +241,8 @@ fn checked_member(
                 stored.consent_epoch,
                 stored.consent_decision_digest,
             );
-            derived_plan(claim, member, stored, pinned.clone(), &sources, installed)
+            let content = (content, stored);
+            derived_plan(claim, member, content, pinned.clone(), &sources, installed)
                 .filter(|plan| plan.plan_digest == stored.plan_digest)
                 .map(|plan| (plan, pinned))
         });
@@ -291,8 +325,8 @@ fn parent_cut_tick(
 }
 
 /// `installed` with the cut Tick `cut_tick`.
-fn at_cut(installed: AdmittedInputsV1, cut_tick: u64) -> AdmittedInputsV1 {
-    AdmittedInputsV1 {
+fn at_cut(installed: InstalledAdmissionV1, cut_tick: u64) -> InstalledAdmissionV1 {
+    InstalledAdmissionV1 {
         bindings: PlanBindingsV1 {
             parent_cut_tick: cut_tick,
             ..installed.bindings
@@ -307,8 +341,8 @@ fn at_cut(installed: AdmittedInputsV1, cut_tick: u64) -> AdmittedInputsV1 {
 /// `installed` holds what the host binds now. Of its bindings, the room values,
 /// parent Timeline, cut sequence, cut digest, cut Tick and requested claim are
 /// replaced by the values the claim fixes, and `plan_id` and
-/// `exogenous_descriptors` are derived for the member. Its `room` and
-/// `mode_profile_digest` are not read.
+/// `exogenous_descriptors` are derived for the member. Each Intervention's
+/// schema is taken from its targets, as at the commit.
 ///
 /// `composition_unchanged` says whether the installed registry's structural
 /// `composition()` equals that of the registry built for the Fork.
@@ -323,7 +357,7 @@ pub fn rebuild_member_plan(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
     member: u8,
-    installed: AdmittedInputsV1,
+    installed: InstalledAdmissionV1,
     composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, PlanRebuildErrorV1> {
     let record = claim.record;
@@ -472,7 +506,7 @@ pub fn rebuild_committed_member_plan(
     claim: ClaimRefV1<'_>,
     member: u8,
     at: ForkGenerationV1,
-    installed: AdmittedInputsV1,
+    installed: InstalledAdmissionV1,
     composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, ResumeRefusalV1> {
     committed_rebuild(host, claim, member, at, installed, composition_unchanged)
@@ -485,7 +519,7 @@ fn committed_rebuild(
     claim: ClaimRefV1<'_>,
     member: u8,
     at: ForkGenerationV1,
-    installed: AdmittedInputsV1,
+    installed: InstalledAdmissionV1,
     composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, ResumeRefusalV1> {
     let record = claim.record;

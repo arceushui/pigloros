@@ -51,14 +51,14 @@ pub mod route;
 /// What the host composition has installed for new counterfactual requests.
 ///
 /// It gives what the Plugin composition fixes; the profile gate replaces what
-/// the installed EPF1 fixes. The release composition installs nothing, so
-/// every fresh request is `409 incompatible-profile`.
+/// the installed EPF1 fixes. A composition that did not register installs
+/// nothing, so every fresh request is `409 incompatible-profile`.
 pub(crate) trait AdmissionInputsPortV1: Send + Sync {
     /// The installed inputs of the profile `profile_id`, if any.
     fn installed(&self, profile_id: &str) -> Option<InstalledAdmissionV1>;
 }
 
-/// The release port: nothing is installed.
+/// The port of a composition that did not register: nothing is installed.
 pub(crate) struct NoAdmissionInputsV1;
 
 impl AdmissionInputsPortV1 for NoAdmissionInputsV1 {
@@ -72,7 +72,7 @@ impl AdmissionInputsPortV1 for NoAdmissionInputsV1 {
 /// Those are the EPF1's plan values, its raw digest and the trust policy the
 /// read saw. `None` for a row without plan values, which no Fork is served
 /// under, and for a classification bundle other than the Gateway's own.
-fn bound_to_gate(
+pub(crate) fn bound_to_gate(
     inputs: InstalledAdmissionV1,
     (_, profile_digest, _, snapshot, values): InstalledEpf1V1,
 ) -> Option<InstalledAdmissionV1> {

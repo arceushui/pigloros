@@ -29,7 +29,9 @@ use crate::{
     executor::counterfactual::{
         admission::InstalledAdmissionV1,
         claim_ports::{
-            member::{MemberRunSetupV1, UninstalledMemberPortsV1},
+            member::{
+                ForkRegistryPortV1, MemberInputsPortV1, MemberRunSetupV1, UninstalledMemberPortsV1,
+            },
             store::GatewayClaimStoreV1,
             GatewayClaimRunV1, StoredClaimV1,
         },
@@ -50,6 +52,8 @@ use crate::{
     Gateway, GatewayAuthorization,
 };
 
+mod release;
+
 /// The most Ticks one suffix step commits, kept well inside the shutdown deadline.
 const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(15);
 
@@ -68,6 +72,10 @@ pub(crate) struct CounterfactualStateV1 {
     composed: Arc<AtomicBool>,
     /// What the host has installed for new requests.
     installed: Arc<dyn AdmissionInputsPortV1>,
+    /// Builds each Fork's registry.
+    registries: Arc<dyn ForkRegistryPortV1>,
+    /// Supplies each member's host inputs.
+    member_inputs: Arc<dyn MemberInputsPortV1>,
 }
 
 impl Default for CounterfactualStateV1 {
@@ -80,6 +88,8 @@ impl Default for CounterfactualStateV1 {
             wake: Arc::default(),
             composed: Arc::default(),
             installed: Arc::new(NoAdmissionInputsV1),
+            registries: Arc::new(UninstalledMemberPortsV1),
+            member_inputs: Arc::new(UninstalledMemberPortsV1),
         }
     }
 }
@@ -100,6 +110,17 @@ impl Drop for CounterfactualSlotV1 {
 }
 
 impl CounterfactualStateV1 {
+    /// What the members of every claim run under, committing at most
+    /// `tick_budget` Ticks in one suffix step.
+    pub(crate) fn member_setup(&self, tick_budget: NonZeroU64) -> MemberRunSetupV1 {
+        MemberRunSetupV1 {
+            registries: Arc::clone(&self.registries),
+            inputs: Arc::clone(&self.member_inputs),
+            timelines: Arc::clone(&self.timelines),
+            tick_budget,
+        }
+    }
+
     /// Whether `timeline` is a counterfactual Timeline, or the results root of
     /// an actor the session may act as. A poisoned set hides every Timeline.
     pub(crate) fn hides(
@@ -437,12 +458,7 @@ struct WorkerV1 {
 
 impl WorkerV1 {
     fn new(gateway: &Gateway, local: bool, stale: Arc<GatewayModeStaleSignalV1>) -> Self {
-        let setup = MemberRunSetupV1 {
-            registries: Box::new(UninstalledMemberPortsV1),
-            inputs: Box::new(UninstalledMemberPortsV1),
-            timelines: Arc::clone(&gateway.counterfactual.timelines),
-            tick_budget: SUFFIX_TICK_BUDGET,
-        };
+        let setup = gateway.counterfactual.member_setup(SUFFIX_TICK_BUDGET);
         Self {
             gateway: gateway.clone(),
             local,
