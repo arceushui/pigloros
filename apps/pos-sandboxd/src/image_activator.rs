@@ -263,6 +263,8 @@ fn mount_image_call() -> Call<Value> {
             "allowInteractiveAuthentication": false,
         },
     }))
+    // Without this zlink reads the reply without room for descriptors.
+    .set_return_fds(true)
 }
 
 /// zlink's typed outcome of the one call: only its descriptors are used.
@@ -271,8 +273,7 @@ type MountImageOutcome = zlink::Result<(
     Vec<OwnedFd>,
 )>;
 
-// zlink tries the error envelope before the successful reply. Requiring the
-// Varlink `error` discriminator keeps successful parameters out of this type.
+// zlink reads this only from a reply that has a Varlink `error` member.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "error")]
 enum MountImageFailure {
