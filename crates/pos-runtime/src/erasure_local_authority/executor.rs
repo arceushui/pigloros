@@ -11,6 +11,7 @@ use pos_core::{
     ErasureOwnerResultV1, ErasureReferenceV1,
 };
 
+use crate::erasure_host::LocalOwnerRunV1;
 use crate::{ErasureCommandSenderV1, ErasureExecutionHostV1};
 
 /// The single-host erasure executor of one store.
@@ -73,7 +74,7 @@ impl LocalErasureExecutorV1 {
     pub(super) fn run(
         sender: &mut ErasureCommandSenderV1<'_>,
         command: &ErasureOwnerCommandV1,
-    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+    ) -> Result<LocalOwnerRunV1, ErasureHostErrorV1> {
         sender.execute_local_owner(command)
     }
 
@@ -83,8 +84,25 @@ impl LocalErasureExecutorV1 {
         sender: &mut ErasureCommandSenderV1<'_>,
         command: &ErasureOwnerCommandV1,
     ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
-        Self::run(sender, command)
-            .and_then(|result| result.ok_or(ErasureHostErrorV1::AdapterFailure))
+        until_finished(|| Self::run(sender, command))
+    }
+}
+
+/// Give `run` store commands until the owner command has its result, which a
+/// paged check needs more than one for.
+///
+/// # Errors
+/// That of a failed store command, and [`ErasureHostErrorV1::AdapterFailure`]
+/// for a command that is held back.
+fn until_finished<R>(
+    mut run: impl FnMut() -> Result<LocalOwnerRunV1<R>, ErasureHostErrorV1>,
+) -> Result<R, ErasureHostErrorV1> {
+    loop {
+        match run()? {
+            LocalOwnerRunV1::Ran(result) => return Ok(result),
+            LocalOwnerRunV1::Held => return Err(ErasureHostErrorV1::AdapterFailure),
+            LocalOwnerRunV1::Unfinished => {}
+        }
     }
 }
 
@@ -112,5 +130,33 @@ impl ErasureAuthorityExecutionV1 for LocalErasureExecutorV1 {
             .command_sender()
             .and_then(|mut sender| Self::run_to_result(&mut sender, command))
             .map_err(execution_error)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    /// Run [`until_finished`] over store commands that give `outcomes`.
+    fn finished(
+        outcomes: &[Result<LocalOwnerRunV1<usize>, ErasureHostErrorV1>],
+    ) -> Result<usize, ErasureHostErrorV1> {
+        let mut outcomes = outcomes.iter().copied();
+        until_finished(|| outcomes.next().unwrap_or(Err(ErasureHostErrorV1::Conflict)))
+    }
+
+    #[test]
+    fn an_owner_command_runs_until_its_result() {
+        let unfinished = Ok(LocalOwnerRunV1::Unfinished);
+        assert_eq!(
+            finished(&[unfinished, unfinished, Ok(LocalOwnerRunV1::Ran(3))]),
+            Ok(3)
+        );
+        assert_eq!(
+            finished(&[unfinished, Ok(LocalOwnerRunV1::Held)]),
+            Err(ErasureHostErrorV1::AdapterFailure)
+        );
+        assert_eq!(finished(&[unfinished]), Err(ErasureHostErrorV1::Conflict));
     }
 }

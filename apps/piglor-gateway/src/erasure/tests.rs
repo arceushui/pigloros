@@ -825,11 +825,12 @@ async fn created_timeline(served: &Served, actor: EntityId, name: &str) -> TestR
 }
 
 /// The acknowledgements of a partial failure whose closure is the store
-/// target's cache signal and replica and one Timeline payload: three are
-/// required, the cache signal is positive and the payload is not.
+/// target's cache signal and replica, the host record and one Timeline
+/// payload: four are required, the cache signal is positive and the payload
+/// is not.
 fn assert_cache_signal_alone_positive(last: &Value) -> TestResult {
     let acknowledgements = &last["acknowledgements"];
-    assert_eq!(acknowledgements["required"], 3);
+    assert_eq!(acknowledgements["required"], 4);
     let classes = acknowledgements["classes"]
         .as_array()
         .ok_or("no classes")?
@@ -842,9 +843,10 @@ fn assert_cache_signal_alone_positive(last: &Value) -> TestResult {
         })
         .collect::<Vec<_>>();
     assert_eq!(classes[0], ("client-cache-signal".to_owned(), 1));
-    assert_eq!(classes[1].0, "local-replica");
-    assert_eq!(classes[2], ("timeline-payload".to_owned(), 0));
-    assert_eq!(classes.len(), 3);
+    assert_eq!(classes[1], ("host-record".to_owned(), 0));
+    assert_eq!(classes[2].0, "local-replica");
+    assert_eq!(classes[3], ("timeline-payload".to_owned(), 0));
+    assert_eq!(classes.len(), 4);
     Ok(())
 }
 
@@ -1328,9 +1330,12 @@ async fn closed_admissions_refuse_new_erasures_and_finish_admitted_ones() -> Tes
     let id = erasure_id(actor, "erasure-1")?.to_string();
     served.first_projection(actor, &id).await?;
     let observed = served.receipted(actor, &id).await?;
-    // The actor owns no Timeline, so every target of its closure is one a
-    // Local owner destroys and the request completes.
-    assert_eq!(observed.last().ok_or("no projection")?["state"], "complete");
+    // The actor owns no Timeline, so the host record is the one target of
+    // its closure that stays.
+    assert_eq!(
+        observed.last().ok_or("no projection")?["state"],
+        "partial-failure"
+    );
     // The subject is released, and the record still refuses.
     let refused = served
         .request(actor, "erasure-2", "consented-shared-data")

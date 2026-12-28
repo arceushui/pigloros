@@ -57,11 +57,11 @@ pub type LocalErasureClassificationRowV1 = (
 const ARD1_ROWS: usize = 7 * 2 * 3;
 
 /// The rows of the other sources: `client-cache-signal` and `local-replica`
-/// for both data classes (four), `timeline-payload` for private data (one),
-/// `gateway-revision` for private data (one), and `export-recipient` for
-/// consented exports (one). A literal, since `2 * 2` and `2 + 2` are the
-/// same count; the table's array length checks it.
-const SOURCE_ROWS: usize = 7;
+/// for both data classes (four), `timeline-payload`, `host-record` and
+/// `gateway-revision` for private data (three), and `export-recipient` for
+/// consented exports (one). A literal, since `4 + 3 + 1` says no more than
+/// the sum; the table's array length checks it.
+const SOURCE_ROWS: usize = 8;
 
 /// The number of ELP1 classification rows.
 pub const LOCAL_ERASURE_CLASSIFICATION_COUNT_V1: usize = ARD1_ROWS + SOURCE_ROWS;
@@ -72,13 +72,15 @@ const _: () = assert!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1 <= 256);
 /// D1-a to D5 of 2026-11-16 on #1403).
 ///
 /// A target is an obligation only when its exact row is here. Non-ARD1
-/// Timeline obligations carry `TimelineReplay`, `export-recipient` and
-/// `gateway-revision` carry `Export`, and a role-7 Key or Backup row carries
-/// the class of the artifact that depends on the key.
+/// Timeline obligations and `host-record` carry `TimelineReplay`,
+/// `export-recipient` and `gateway-revision` carry `Export`, and a role-7
+/// Key or Backup row carries the class of the artifact that depends on the
+/// key.
 pub const LOCAL_ERASURE_CLASSIFICATION_V1: [LocalErasureClassificationRowV1;
     LOCAL_ERASURE_CLASSIFICATION_COUNT_V1] = [
     (TimelineReplay, Private, Artifact, "artifact-store"),
     (TimelineReplay, Private, Artifact, "client-cache-signal"),
+    (TimelineReplay, Private, Artifact, "host-record"),
     (TimelineReplay, Private, Artifact, "timeline-payload"),
     (TimelineReplay, Private, Key, "key-registry"),
     (TimelineReplay, Private, Replica, "local-replica"),
@@ -144,8 +146,8 @@ pub const LOCAL_ERASURE_POLICY_REFERENCE_V1: ErasureReferenceV1 =
     ErasureReferenceV1::from_digest(POLICY_DIGEST);
 
 const POLICY_DIGEST: [u8; 32] = [
-    0xbf, 0x18, 0x37, 0xa0, 0x67, 0x59, 0x58, 0x79, 0x5d, 0xf9, 0xe4, 0xbf, 0xd1, 0xdd, 0x97, 0x26,
-    0x25, 0x48, 0x18, 0x33, 0x1c, 0x1f, 0xb6, 0xb1, 0xfa, 0xe6, 0x64, 0xdb, 0xc1, 0x19, 0x50, 0x18,
+    0xfe, 0x93, 0xf3, 0x19, 0x01, 0xca, 0x70, 0x38, 0xc8, 0x93, 0x9d, 0xb1, 0x5b, 0xdc, 0x6f, 0xa5,
+    0x2c, 0x26, 0x2c, 0x11, 0x0e, 0xc8, 0xb6, 0x4f, 0x2e, 0xc5, 0xd8, 0xcf, 0xb1, 0x7a, 0x19, 0x7e,
 ];
 
 /// The ELP1 this binary serves.

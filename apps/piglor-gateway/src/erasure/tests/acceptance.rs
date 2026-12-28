@@ -516,7 +516,7 @@ async fn a_revoked_consent_still_admits_an_erasure_that_spares_the_host_timeline
     let observed = served.receipted(actor, &id).await?;
     assert_monotonic(&observed)?;
     let last = observed.last().ok_or("no projection")?;
-    assert_eq!(last["acknowledgements"]["required"], 3);
+    assert_eq!(last["acknowledgements"]["required"], 4);
     assert_eq!(payload_class(last)?["required"], 1);
     let after = served
         .send("GET", "/v1/session", actor, None, None)
