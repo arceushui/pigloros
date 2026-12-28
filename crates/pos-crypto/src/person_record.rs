@@ -282,33 +282,45 @@ fn read_head(
 fn read_revision(
     reader: &mut Reader<'_, PersonRecordErrorV1>,
 ) -> Result<PersonRowKeyV1, PersonRecordErrorV1> {
-    reader.at(6);
-    // No family is an export seal's kind.
-    let family = match reader.unsigned()? {
-        kind if kind == u64::from(EXPORT_SEAL_PERSON_ROW_KIND_V1) => None,
-        kind => Some(
-            u8::try_from(kind)
-                .ok()
-                .and_then(|code| GatewayRevisionKindV1::from_code(code).ok())
-                .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 6 })?,
-        ),
-    };
+    let family = read_family(reader)?;
     reader.at(7);
     let resource_id = nonzero_id::<PersonRecordErrorV1>(reader.bytes()?, 7)?;
     reader.at(8);
-    let revision = NonZeroU64::new(reader.unsigned()?)
-        .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 8 })?;
-    match family {
-        Some(family) => Ok(PersonRowKeyV1::Revision(GatewayRevisionKeyV1::new(
-            family,
-            resource_id,
-            revision,
-        ))),
-        // A seal has one revision.
-        None => (revision == NonZeroU64::MIN)
-            .then_some(PersonRowKeyV1::ExportSeal(resource_id))
-            .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 8 }),
+    NonZeroU64::new(reader.unsigned()?)
+        .and_then(|revision| row_key(family, resource_id, revision))
+        .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 8 })
+}
+
+/// The revision family that element 6 names, none for an export seal's kind.
+fn read_family(
+    reader: &mut Reader<'_, PersonRecordErrorV1>,
+) -> Result<Option<GatewayRevisionKindV1>, PersonRecordErrorV1> {
+    reader.at(6);
+    let kind = reader.unsigned()?;
+    if kind == u64::from(EXPORT_SEAL_PERSON_ROW_KIND_V1) {
+        return Ok(None);
     }
+    u8::try_from(kind)
+        .ok()
+        .and_then(|code| GatewayRevisionKindV1::from_code(code).ok())
+        .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 6 })
+        .map(Some)
+}
+
+/// The row key of `family`, `resource_id` and `revision`. No family is an
+/// export seal, which has one revision.
+fn row_key(
+    family: Option<GatewayRevisionKindV1>,
+    resource_id: [u8; 16],
+    revision: NonZeroU64,
+) -> Option<PersonRowKeyV1> {
+    family.map_or_else(
+        || (revision == NonZeroU64::MIN).then_some(PersonRowKeyV1::ExportSeal(resource_id)),
+        |family| {
+            let key = GatewayRevisionKeyV1::new(family, resource_id, revision);
+            Some(PersonRowKeyV1::Revision(key))
+        },
+    )
 }
 
 /// The HKDF `info` of one record: each part with its length in front.

@@ -1668,18 +1668,21 @@ impl LocalRecordV1 for LocalErasureGatewayRevisionsV1 {
     }
 
     fn validate(&self) -> Result<(), ErasureErrorV1> {
-        require(
-            counted(
-                self.key_count,
-                crate::GATEWAY_REVISION_ERASURE_MAX_V1,
-                self.keys_digest,
-            ) && counted(
-                self.seal_count,
-                crate::EXPORT_SEALS_PER_SUBJECT_MAX_V1,
-                self.seals_digest,
-            ) && (self.key_count, self.seal_count) != (0, 0),
-        )
+        require(consistent(self))
     }
+}
+
+/// Whether both sets of `record` are consistent and not both empty.
+fn consistent(record: &LocalErasureGatewayRevisionsV1) -> bool {
+    counted(
+        record.key_count,
+        crate::GATEWAY_REVISION_ERASURE_MAX_V1,
+        record.keys_digest,
+    ) && counted(
+        record.seal_count,
+        crate::EXPORT_SEALS_PER_SUBJECT_MAX_V1,
+        record.seals_digest,
+    ) && (record.key_count, record.seal_count) != (0, 0)
 }
 
 local_record_api!(LocalErasureGatewayRevisionsV1);

@@ -1471,12 +1471,17 @@ fn erased_all(
     answer: Result<ErasedSubjectContentV1, ExportSealErrorV1>,
 ) -> Result<bool, ErasureHostErrorV1> {
     match answer {
-        Ok(erased) => Ok(!(erased.revisions.is_empty() && erased.seals.is_empty())
-            && erased.revisions.iter().all(Option::is_some)
-            && erased.seals.iter().all(|held| *held)),
+        Ok(erased) => Ok(names_everything(&erased)),
         Err(ExportSealErrorV1::InvalidRecord) => Ok(false),
         Err(_) => Err(ErasureHostErrorV1::AdapterFailure),
     }
+}
+
+/// Whether `erased` names at least one revision or seal and held each one.
+fn names_everything(erased: &ErasedSubjectContentV1) -> bool {
+    !(erased.revisions.is_empty() && erased.seals.is_empty())
+        && erased.revisions.iter().all(Option::is_some)
+        && erased.seals.iter().all(|held| *held)
 }
 
 /// Whether every revision key and seal of `evidence` is erased in the store.
