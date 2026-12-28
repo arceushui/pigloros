@@ -123,4 +123,23 @@ impl ErasureExecutionHostV1 {
                 ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
             )
     }
+
+    /// Destroy `person`'s test key.
+    ///
+    /// The key waits for its destruction first, as in an erasure. No row under
+    /// it is removed.
+    ///
+    /// # Errors
+    /// Returns the store's refusal.
+    pub fn destroy_test_person_key(
+        &mut self,
+        person: EntityId,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.pend_test_person_key(person).and_then(|()| {
+            self.store
+                .host_store()
+                .resident_key_store()
+                .finish_resident_person_key_destruction(person.inner().to_bytes())
+        })
+    }
 }

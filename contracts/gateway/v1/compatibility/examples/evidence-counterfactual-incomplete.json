@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-unauthorized",
+  "name": "evidence-counterfactual-incomplete",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -12,14 +12,14 @@
   },
   "request_valid": true,
   "response": {
-    "status": 403,
+    "status": 409,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:unauthorized",
-      "title": "Unauthorized",
-      "status": 403,
-      "detail": "the operation is not granted",
+      "type": "urn:pigloros:gateway:v1:problem:counterfactual-incomplete",
+      "title": "Counterfactual incomplete",
+      "status": 409,
+      "detail": "no Fork completed",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "unauthorized",
+      "code": "counterfactual-incomplete",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

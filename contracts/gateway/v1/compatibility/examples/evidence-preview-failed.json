@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-preview-not-ready",
+  "name": "evidence-preview-failed",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -14,11 +14,11 @@
       "type": "urn:pigloros:gateway:v1:problem:preview-not-ready",
       "title": "Preview not ready",
       "status": 409,
-      "detail": "the preview has not committed",
+      "detail": "the preview failed",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
       "code": "preview-not-ready",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": true
+      "retryable": false
     }
   }
 }

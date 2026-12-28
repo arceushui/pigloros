@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-calibration-unavailable",
+  "name": "evidence-insufficient-calibration",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -328,8 +328,9 @@
         "status": "unavailable"
       },
       "calibration": {
-        "status": "unavailable",
-        "reason": "no-resolved-predictions"
+        "status": "insufficient-evidence",
+        "minimum_samples": 30,
+        "observed_samples": 0
       },
       "claims": {
         "replay_claim": "exact",
