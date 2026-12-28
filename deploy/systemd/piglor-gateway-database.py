@@ -7,6 +7,9 @@ resident key file or a credential. ``restore`` never starts the Gateway.
 
 The files of the database are only read, without following links, until a copy
 of them is whole and synced. SQLite opens private copies alone.
+
+While a restore changes them, the database is a link that leads nowhere: the
+Gateway and its commands refuse it, and SQLite can't open or create it.
 """
 
 from __future__ import annotations
@@ -44,6 +47,12 @@ SIDE_FILES = ("-wal", "-shm", "-journal")
 DATA_FILES = ("-wal", "-journal")
 # A side file as it was before SQLite took it into a saved copy.
 FOUND = ".found"
+# The first part of the link that stands for the database during a restore.
+MARKER = "restore-interrupted"
+MARKER_SUFFIX = ".marker.partial"
+REPLACED = r"replaced-[0-9TZ.]+?(?:\.damaged)?\.db"
+# What belongs to a saved copy beside its database file, which completes it.
+SET_MEMBER = re.compile(rf"({REPLACED})(\.manifest\.json|(\.found)?-(wal|shm|journal))")
 MANIFEST_ROOM = 1 << 16
 SERVE_UNIT = "piglor-gateway.service"
 
@@ -58,7 +67,13 @@ class Damaged(Refused):
 
 def systemctl(*arguments: str) -> str:
     """The output of one ``systemctl`` command."""
-    done = subprocess.run(["systemctl", *arguments], capture_output=True, text=True)
+    # Run as root, so nothing of the caller's environment picks the program.
+    done = subprocess.run(
+        ["/usr/bin/systemctl", *arguments],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin"},
+    )
     if done.returncode != 0:
         raise Refused(f"systemctl {arguments[0]} failed: {done.stderr.strip()}")
     return done.stdout
@@ -248,8 +263,21 @@ def state_database(host: Host) -> Path:
     return Path(os.path.realpath(host.database.parent)) / host.database.name
 
 
-def require_plain(database: Path) -> None:
-    for suffix in ("", *SIDE_FILES):
+def marker_of(database: Path) -> list[str] | None:
+    """What an interrupted restore left in place of ``database``, if one did.
+
+    The saved copy and its digest, then the backup and its digest.
+    """
+    if not database.is_symlink():
+        return None
+    first, *parts = os.readlink(database).split("/")
+    if first != MARKER or len(parts) != 4 or not re.fullmatch(REPLACED, parts[0]):
+        raise Refused(f"{database} is a symbolic link")
+    return parts
+
+
+def require_plain(database: Path, suffixes: tuple[str, ...] = ("", *SIDE_FILES)) -> None:
+    for suffix in suffixes:
         plain_size(beside(database, suffix))
 
 
@@ -287,6 +315,14 @@ def clear_partials(directory: Path) -> None:
     for suffix in ("", *SIDE_FILES, *found):
         remove(beside(partial, suffix))
     remove(directory / PARTIAL_MANIFEST)
+
+
+def clear_unfinished_sets(directory: Path) -> None:
+    """Remove the files of a ``replaced-*`` set that never got its database."""
+    for path in directory.glob("replaced-*"):
+        member = SET_MEMBER.fullmatch(path.name)
+        if member and not os.path.lexists(directory / member[1]):
+            remove(path)
 
 
 def sqlite_uri(path: Path, query: str) -> str:
@@ -413,7 +449,12 @@ def publish(host: Host, copy: Path, saved: Path, binding: dict | None, source: d
         "saved_from": source,
     }
     write_manifest(saved, manifest)
-    move(copy, saved)
+    try:
+        move(copy, saved)
+    except OSError:
+        if not saved.exists():
+            remove(beside(saved, MANIFEST_SUFFIX))
+        raise
 
 
 def read_plain(path: Path) -> str | None:
@@ -461,6 +502,8 @@ def back_up(host: Host, directory: Path) -> Path:
     require_stopped(host)
     host.become(host.user)
     database = state_database(host)
+    if marker_of(database) is not None:
+        raise Refused(f"a restore of {database} was interrupted: run restore again first")
     require_plain(database)
     if plain_size(database) is None:
         raise Refused(f"there is no database {database}")
@@ -485,23 +528,26 @@ def back_up(host: Host, directory: Path) -> Path:
     return saved
 
 
-def save_files(database: Path, copy: Path, saved: Path) -> None:
+def save_files(database: Path, copy: Path, saved: Path, present: dict[str, str]) -> None:
     """Save every file of a damaged database as it is."""
-    source = stage(database, copy, ("", *SIDE_FILES))
-    write_manifest(saved, {"format": FILES_FORMAT, "version": 1, "saved_from": source})
-    # The database goes last: its name says that the set is complete.
+    files = stage(database, copy, ("", *SIDE_FILES))
+    manifest = {"format": FILES_FORMAT, "version": 1, "saved_from": present, "files": files}
+    write_manifest(saved, manifest)
+    # The database goes last: with it the set is complete.
     for suffix in (*SIDE_FILES, ""):
-        if suffix in source:
+        if suffix in files:
             move(beside(copy, suffix), beside(saved, suffix))
 
 
-def save_present(host: Host, database: Path) -> Path:
+def save_present(host: Host, database: Path, present: dict[str, str]) -> Path:
     """Save the database that a restore is about to replace, in its directory."""
     directory = database.parent
     copy = directory / PARTIAL_COPY
     name = f"replaced-{timestamp()}"
     try:
-        source = stage(database, copy, ("", *DATA_FILES))
+        copied = stage(database, copy, ("", *DATA_FILES))
+        if any(copied.get(suffix) != digest for suffix, digest in present.items()):
+            raise Refused(f"{database} changed while it was copied")
         try:
             binding = consolidate(copy)
         except Damaged as damage:
@@ -511,38 +557,66 @@ def save_present(host: Host, database: Path) -> Path:
             )
             clear_partials(directory)
             saved = directory / f"{name}.damaged.db"
-            save_files(database, copy, saved)
+            save_files(database, copy, saved, present)
         else:
             saved = directory / f"{name}.db"
             # SQLite drops what it can't use of a side file, so keep each as it was.
-            for suffix in DATA_FILES:
-                if plain_size(beside(database, suffix)):
+            for suffix in present:
+                if suffix:
                     found = beside(copy, FOUND + suffix)
                     copy_plain(beside(database, suffix), found)
                     move(found, beside(saved, FOUND + suffix))
-            publish(host, copy, saved, binding, source)
+            publish(host, copy, saved, binding, present)
     finally:
         clear_partials(directory)
+        clear_unfinished_sets(directory)
     return saved
 
 
+def whole_copy(saved: Path) -> dict | None:
+    """The manifest of a ``replaced-*`` copy whose files are all as it says."""
+    try:
+        manifest = json.loads(read_plain(beside(saved, MANIFEST_SUFFIX)) or "")
+        if manifest["format"] == FILES_FORMAT:
+            files = manifest["files"]
+        else:
+            files = {"": manifest["sha256"]}
+        whole = "" in files and all(
+            digest_of(beside(saved, suffix)) == digest for suffix, digest in files.items()
+        )
+    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return manifest if whole else None
+
+
 def find_saved(database: Path, present: dict[str, str]) -> Path | None:
-    """The oldest whole ``replaced-*`` copy made from what ``present`` digests."""
+    """A whole ``replaced-*`` copy made from exactly what ``present`` digests."""
     for saved in sorted(database.parent.glob("replaced-*.db")):
-        try:
-            manifest = json.loads(read_plain(beside(saved, MANIFEST_SUFFIX)) or "")
-            source = manifest["saved_from"]
-            if any(source.get(suffix) != digest for suffix, digest in present.items()):
-                continue
-            if manifest["format"] == FILES_FORMAT:
-                whole = all(digest_of(beside(saved, s)) == d for s, d in source.items())
-            else:
-                whole = digest_of(saved) == manifest["sha256"]
-        except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError):
-            continue
-        if whole:
+        manifest = whole_copy(saved)
+        if manifest and manifest.get("saved_from") == present:
             return saved
     return None
+
+
+def marked_copy(database: Path, marker: list[str]) -> Path:
+    """The saved copy a marker names, if it is still what it was."""
+    name, digest = marker[:2]
+    saved = database.parent / name
+    if whole_copy(saved) is None or digest_of(saved) != digest:
+        raise Refused(
+            f"{saved}, which holds the database from before, is missing or changed. To restore "
+            f"without it, remove {database} and its side files by hand"
+        )
+    return saved
+
+
+def place_marker(database: Path, saved: Path, backup: Path, manifest: dict) -> None:
+    """Put a link that leads nowhere in place of ``database``, in one step."""
+    parts = (MARKER, saved.name, digest_of(saved), backup.name, manifest["sha256"])
+    partial = beside(database, MARKER_SUFFIX)
+    remove(partial)
+    os.symlink("/".join(parts), partial)
+    move(partial, database)
 
 
 def require_key_file(host: Host, without_resident_keys: bool) -> None:
@@ -560,37 +634,49 @@ def require_key_file(host: Host, without_resident_keys: bool) -> None:
 def put_in_place(host: Host, backup: Path, manifest: dict, database: Path) -> Path | None:
     """Replace ``database`` by ``backup``; returns where the old one is saved.
 
-    After a stop at any point the old database is whole, or the new one is, or a
-    whole ``replaced-*`` copy of the old one exists; running the restore again
-    finishes it.
+    At every point the database is the old one with its side files, a link that
+    leads nowhere beside a whole ``replaced-*`` copy, or the new one. Running
+    the restore again finishes it.
     """
     directory = database.parent
     restoring = beside(database, RESTORING_SUFFIX)
     remove(restoring)
     clear_partials(directory)
-    present = data_digests(database)
-    if present and "" not in present:
-        files = ", ".join(str(beside(database, suffix)) for suffix in present)
-        raise Refused(f"there is no database {database}, but there is {files}: move it away")
-    if present == {"": manifest["sha256"]}:
-        print("The database already is this backup: nothing to replace.")
-        sync_directory(directory)
-        return None
-    saved = find_saved(database, present) if present else None
     needed = manifest["size"] + MANIFEST_ROOM
-    if present and saved is None:
-        needed += space_for_copy(database, 2)
-    require_space(host, directory, needed)
-    if saved is not None:
-        print(f"An earlier run already saved this database as {saved}.")
+    marker = marker_of(database)
+    # A copy that a marker names is checked before anything of a set is removed.
+    saved = marked_copy(database, marker) if marker else None
+    clear_unfinished_sets(directory)
+    present = {}
+    if marker is not None:
         sync_directory(directory)
-    elif present:
-        saved = save_present(host, database)
+        print(f"A restore of {marker[2]!r} was interrupted. It is finished now.")
+    else:
+        present = data_digests(database)
+        if present and "" not in present:
+            files = ", ".join(str(beside(database, suffix)) for suffix in present)
+            raise Refused(f"there is no database {database}, but there is {files}: move it away")
+        if present == {"": manifest["sha256"]}:
+            print("The database already is this backup: nothing to replace.")
+            for suffix in SIDE_FILES:
+                remove(beside(database, suffix))
+            sync_directory(directory)
+            return None
+        saved = find_saved(database, present) if present else None
+        if present and saved is None:
+            needed += space_for_copy(database, 2)
+    require_space(host, directory, needed)
+    if present and saved is None:
+        saved = save_present(host, database, present)
     host.reached("saved")
     try:
         if copy_plain(backup, restoring) != manifest["sha256"]:
             raise Refused(f"the copy of {backup} doesn't match its digest")
         host.reached("copied")
+        if present:
+            sync_directory(directory)
+            place_marker(database, saved, backup, manifest)
+        host.reached("marked")
         # A side file left beside another database would damage it.
         for suffix in SIDE_FILES:
             remove(beside(database, suffix))
@@ -601,6 +687,7 @@ def put_in_place(host: Host, backup: Path, manifest: dict, database: Path) -> Pa
         sync_directory(directory)
     finally:
         remove(restoring)
+        remove(beside(database, MARKER_SUFFIX))
     return saved
 
 
@@ -612,26 +699,29 @@ def restore(host: Host, backup: Path, without_resident_keys: bool) -> Path | Non
     host.become(host.user)
     require_key_file(host, without_resident_keys)
     database = state_database(host)
-    require_plain(database)
+    require_plain(database, SIDE_FILES if marker_of(database) else ("", *SIDE_FILES))
     with store_lock(database):
         manifest = check_backup(backup)
         mode = manifest["mode_profile"]["id"]
         if mode != profile:
             raise Refused(f"the backup is of {mode} and {SERVE_UNIT} serves {profile}")
         saved = put_in_place(host, backup, manifest, database)
-    report_restore(host, backup, manifest, saved)
+    report_restore(host, backup, manifest, database)
     return saved
 
 
-def report_restore(host: Host, backup: Path, manifest: dict, saved: Path | None) -> None:
+def report_restore(host: Host, backup: Path, manifest: dict, database: Path) -> None:
     print(f"Restored {backup}, made {manifest['created']}. The Gateway is still stopped.")
     if manifest["gateway_sha256"] != sha256(host.binary):
         print(
             "Note: another program than the installed one made this backup. Never open a "
             "database with a program older than the one that last served it."
         )
-    if saved is not None:
-        print(f"The database from before is {saved}. It can bring erased people back.")
+    earlier = sorted(database.parent.glob("replaced-*.db"))
+    if earlier:
+        print("Copies of earlier databases, which can bring erased people back:")
+        for saved in earlier:
+            print(f"  {saved}")
     print(
         "Every erasure and consent withdrawal made after the backup is undone, and\n"
         "nothing notices it, with or without resident keys.\n"

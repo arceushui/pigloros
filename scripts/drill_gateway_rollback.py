@@ -70,9 +70,10 @@ class DrillError(Exception):
 def gateway_units(run: Callable, command: str, *options: str) -> str:
     """What one ``systemctl`` listing says about Gateway units; refuses if it failed."""
     done = run(
-        ["systemctl", command, "--no-legend", *options, "piglor-gateway*"],
+        ["/usr/bin/systemctl", command, "--no-legend", *options, "piglor-gateway*"],
         capture_output=True,
         text=True,
+        env={"PATH": "/usr/bin:/bin"},
     )
     found, complaint = done.stdout.strip(), done.stderr.strip()
     # list-unit-files exits 1, silently, when nothing matches.

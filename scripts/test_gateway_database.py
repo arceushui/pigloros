@@ -421,7 +421,7 @@ class Restore(Installed):
 
     def test_a_stop_after_any_step_keeps_the_old_rows_and_a_second_run_finishes(self) -> None:
         backup = self.backup()
-        for step in ("saved", "copied", "cleared", "renamed"):
+        for step in ("saved", "copied", "marked", "cleared", "renamed"):
             with self.subTest(step):
                 # One row in the database file itself, so that it differs from the backup.
                 with open_store(self.database) as store, store:
@@ -434,13 +434,11 @@ class Restore(Installed):
                 self.assertEqual(rows(saved), present)
                 if step in ("saved", "copied"):
                     self.assertEqual(rows(self.database), present)
-                if step == "renamed":
+                elif step == "renamed":
                     self.assertEqual(rows(self.database), ["kept"])
-                output = self.passes("restore", backup)
-                if step == "renamed":
-                    self.assertIn("already is this backup", output)
                 else:
-                    self.assertIn(f"already saved this database as {saved}", output)
+                    self.assert_unopenable()
+                self.assertIn(str(saved), self.passes("restore", backup))
                 self.assertEqual(rows(self.database), ["kept"])
                 self.assertEqual(len(set(self.state.glob("replaced-*.db")) - earlier), 1)
                 self.assert_no_leftovers()
@@ -452,18 +450,139 @@ class Restore(Installed):
 
         self.assertEqual(forked(lambda: self.run_tool("restore", backup, reached=reached)[0]), 7)
 
-    def assert_no_leftovers(self) -> None:
-        for pattern in (".gateway-backup.*", "*.restoring"):
-            self.assertEqual(list(self.state.glob(pattern)), [], pattern)
+    def assert_unopenable(self) -> None:
+        """SQLite, opening the database as the Gateway does, fails and makes nothing."""
+        before = sorted(self.state.iterdir())
+        with self.assertRaises(sqlite3.Error):
+            with open_store(self.database) as store:
+                store.execute("PRAGMA journal_mode=WAL")
+        self.assertEqual(sorted(self.state.iterdir()), before)
+        self.assertTrue(self.database.is_symlink())
 
-    def test_a_second_run_needs_no_room_for_another_copy(self) -> None:
+    def assert_no_leftovers(self) -> None:
+        self.assertFalse(self.database.is_symlink())
+        for pattern in (".gateway-backup.*", "*.restoring", "*.marker.partial"):
+            self.assertEqual(list(self.state.glob(pattern)), [], pattern)
+        for suffix in tool.SIDE_FILES:
+            self.assertFalse(tool.beside(self.database, suffix).exists(), suffix)
+
+    def take(self) -> Path:
+        """One more backup."""
+        earlier = set(self.backups.glob("gateway-*.db"))
+        self.passes("back-up", self.backups)
+        (backup,) = set(self.backups.glob("gateway-*.db")) - earlier
+        return backup
+
+    def add_row(self, row: str) -> None:
+        with open_store(self.database) as store, store:
+            store.execute("INSERT INTO notes VALUES (?)", (row,))
+
+    def test_every_database_that_a_restore_replaces_is_saved(self) -> None:
+        first = self.take()
+        self.add_row("b")
+        second = self.take()
+        self.add_row("c")
+        third = self.take()
+
+        def restore(backup: Path) -> None:
+            old = rows(self.database)
+            self.passes("restore", backup)
+            self.assertIn(old, [rows(path) for path in self.state.glob("replaced-*.db")])
+
+        restore(first)
+        add_row_and_crash(self.database, "written")
+        restore(second)
+        restore(first)
+        restore(third)
+
+    def test_a_second_run_with_another_backup_finishes_the_first(self) -> None:
         backup = self.backup_then_more()
-        self.stop_after("saved", backup)
-        room = backup.stat().st_size + tool.MANIFEST_ROOM
-        self.passes("restore", backup, free_bytes=lambda _directory: room)
-        self.assertEqual(rows(self.database), ["kept"])
-        # With the backup already in place there is nothing left to copy.
-        self.passes("restore", backup, free_bytes=lambda _directory: 0)
+        other = self.take()
+        self.add_row("latest")
+        self.stop_after("marked", backup)
+        output = self.passes("restore", other)
+        self.assertIn(f"A restore of '{backup.name}' was interrupted", output)
+        self.assertEqual(rows(self.database), ["kept", "later"])
+        (saved,) = self.state.glob("replaced-*.db")
+        self.assertEqual(rows(saved), ["kept", "later", "latest"])
+
+    def test_the_saved_copy_can_be_put_back_after_a_stop(self) -> None:
+        backup = self.backup_then_more()
+        self.stop_after("cleared", backup)
+        (saved,) = self.state.glob("replaced-*.db")
+        self.passes("restore", saved)
+        self.assertEqual(rows(self.database), ["kept", "later"])
+        self.assert_no_leftovers()
+
+    def test_back_up_refuses_an_interrupted_restore(self) -> None:
+        backup = self.backup_then_more()
+        self.stop_after("marked", backup)
+        self.refused("run restore again", "back-up", self.backups)
+
+    def test_a_marker_is_not_trusted(self) -> None:
+        backup = self.backup_then_more()
+        self.stop_after("marked", backup)
+        (saved,) = self.state.glob("replaced-*.db")
+        target = os.readlink(self.database)
+        digest = tool.digest_of(saved)
+        # What the stopped run left half done; a second run removes it first.
+        tool.beside(self.database, tool.RESTORING_SUFFIX).unlink()
+
+        def relink(to: str) -> None:
+            self.database.unlink()
+            self.database.symlink_to(to)
+
+        for wrong in (
+            "elsewhere",
+            target.replace(saved.name, "gateway.db"),
+            target.replace(saved.name, ".."),
+            target.replace("restore-interrupted", "another"),
+            target + "/more",
+        ):
+            with self.subTest(wrong):
+                relink(wrong)
+                self.refused("is a symbolic link", "restore", backup)
+        relink(target.replace(digest, "0" * 64))
+        self.refused("missing or changed", "restore", backup)
+        relink(target)
+        saved.write_bytes(saved.read_bytes() + b"x")
+        self.refused("missing or changed", "restore", backup)
+        saved.unlink()
+        self.refused("missing or changed", "restore", backup)
+
+    def test_an_already_restored_database_is_cleaned_up_and_the_copies_named(self) -> None:
+        backup = self.backup_then_more()
+        self.passes("restore", backup)
+        (saved,) = self.state.glob("replaced-*.db")
+        for suffix in tool.SIDE_FILES:
+            tool.beside(self.database, suffix).touch()
+        output = self.passes("restore", backup)
+        self.assertIn("already is this backup", output)
+        self.assertIn(str(saved), output)
+        self.assert_no_leftovers()
+
+    def test_only_the_files_of_an_unfinished_set_are_removed(self) -> None:
+        backup = self.backup_then_more()
+        unfinished = self.state / "replaced-20260101T000000.000000Z.db"
+        damaged = self.state / "replaced-20260102T000000.000000Z.damaged.db"
+        removed = [
+            tool.beside(unfinished, tool.MANIFEST_SUFFIX),
+            tool.beside(unfinished, ".found-wal"),
+            tool.beside(damaged, "-wal"),
+            tool.beside(damaged, tool.MANIFEST_SUFFIX),
+        ]
+        complete = self.state / "replaced-20260103T000000.000000Z.db"
+        kept = [
+            complete,
+            tool.beside(complete, tool.MANIFEST_SUFFIX),
+            tool.beside(complete, ".found-wal"),
+            tool.beside(unfinished, ".gz"),
+        ]
+        for path in (*removed, *kept):
+            path.write_bytes(b"part")
+        self.passes("restore", backup)
+        self.assertEqual([path for path in removed if path.exists()], [])
+        self.assertEqual([path.read_bytes() for path in kept], [b"part"] * len(kept))
 
     def test_an_earlier_copy_that_changed_is_kept_and_not_reused(self) -> None:
         backup = self.backup_then_more()
@@ -530,7 +649,7 @@ class Restore(Installed):
         self.assertEqual(forked(run), 3)
         self.assertEqual((self.database.read_bytes(), wal.read_bytes()), before)
         self.assertEqual(list(self.state.glob("replaced-*")), [])
-        self.assert_no_leftovers()
+        self.assertEqual(list(self.state.glob(".gateway-backup.*")), [])
 
     def test_a_database_that_changes_while_it_is_copied_is_refused(self) -> None:
         backup = self.backup()
@@ -560,38 +679,65 @@ class Restore(Installed):
 class Faults(Installed):
     """A full disk, and a power cut, at each call that writes."""
 
+    # The rows before a restore, and those of the backup.
+    OLD = ["closed", "kept", "later"]
+    NEW = ["kept"]
+
     def fresh(self) -> Path:
-        """A stopped Gateway with a row in its WAL, and a backup from before that row."""
+        """A backup, then a row in the database file and one in its WAL alone."""
         for directory in (self.state, self.backups):
             shutil.rmtree(directory)
             directory.mkdir()
         make_database(self.database, "kept")
         self.lock.touch()
         self.key_file.write_bytes(SECRET)
-        return self.backup_then_more()
+        backup = self.backup()
+        with open_store(self.database) as store, store:
+            store.execute("INSERT INTO notes VALUES ('closed')")
+        add_row_and_crash(self.database, "later")
+        return backup
 
     def uses(self, name: str, command: str, argument: Path) -> int:
         with failing(name, 0, disk_full) as calls:
             self.passes(command, argument)
         return calls[0]
 
-    def assert_old_rows_are_safe(self) -> None:
-        if rows(self.database) != ["kept", "later"]:
-            saved = [rows(path) for path in self.state.glob("replaced-*.db")]
-            self.assertIn(["kept", "later"], saved)
+    def copies(self) -> list[list[str]]:
+        return [rows(path) for path in self.state.glob("replaced-*.db")]
+
+    def assert_old_or_new_or_unopenable(self) -> None:
+        if self.database.is_symlink():
+            before = sorted(self.state.iterdir())
+            with self.assertRaises(sqlite3.Error):
+                with open_store(self.database) as store:
+                    store.execute("PRAGMA journal_mode=WAL")
+            self.assertEqual(sorted(self.state.iterdir()), before)
+        else:
+            present = rows(self.database)
+            self.assertIn(present, (self.OLD, self.NEW))
+            if present == self.OLD:
+                return
+        self.assertIn(self.OLD, self.copies())
 
     def assert_a_second_run_finishes(self, backup: Path) -> None:
         self.passes("restore", backup)
-        self.assertEqual(rows(self.database), ["kept"])
-        saved = [rows(path) for path in self.state.glob("replaced-*.db")]
-        self.assertIn(["kept", "later"], saved)
-        for pattern in (".gateway-backup.*", "*.restoring"):
-            self.assertEqual(list(self.state.glob(pattern)), [], pattern)
+        self.assertFalse(self.database.is_symlink())
+        for suffix in (*tool.SIDE_FILES, tool.RESTORING_SUFFIX, tool.MARKER_SUFFIX):
+            self.assertFalse(tool.beside(self.database, suffix).exists(), suffix)
+        self.assertEqual(rows(self.database), self.NEW)
+        self.assertIn(self.OLD, self.copies())
+        self.assertEqual(list(self.state.glob(".gateway-backup.*")), [])
+        self.assert_no_unfinished_set()
+
+    def assert_no_unfinished_set(self) -> None:
+        for path in self.state.glob("replaced-*"):
+            database = path.name[: path.name.index(".db") + 3]
+            self.assertTrue((self.state / database).exists(), path.name)
 
     def test_a_full_disk_in_a_restore(self) -> None:
-        for name in ("write", "fsync", "replace"):
+        for name in ("write", "fsync", "replace", "symlink"):
             count = self.uses(name, "restore", self.fresh())
-            self.assertGreater(count, 1, name)
+            self.assertGreaterEqual(count, 1, name)
             for at in range(1, count + 1):
                 with self.subTest(name=name, at=at):
                     backup = self.fresh()
@@ -600,11 +746,12 @@ class Faults(Installed):
                     self.assertEqual(status, 1, output)
                     self.assertIn("No space left", output)
                     self.assertEqual(list(self.state.glob(".gateway-backup.*")), [])
-                    self.assert_old_rows_are_safe()
+                    self.assert_no_unfinished_set()
+                    self.assert_old_or_new_or_unopenable()
                     self.assert_a_second_run_finishes(backup)
 
     def test_a_power_cut_in_a_restore(self) -> None:
-        for name in ("write", "fsync", "replace", "unlink"):
+        for name in ("write", "fsync", "replace", "symlink", "unlink"):
             count = self.uses(name, "restore", self.fresh())
             for at in range(1, count + 1):
                 with self.subTest(name=name, at=at):
@@ -612,7 +759,7 @@ class Faults(Installed):
                     with failing(name, at, lambda: os._exit(7)):
                         code = forked(lambda: self.run_tool("restore", backup)[0])
                     self.assertEqual(code, 7)
-                    self.assert_old_rows_are_safe()
+                    self.assert_old_or_new_or_unopenable()
                     self.assert_a_second_run_finishes(backup)
 
     def test_a_stop_while_saving_a_damaged_database(self) -> None:
@@ -631,7 +778,7 @@ class Faults(Installed):
                     self.assertEqual(tool.beside(saved, suffix).read_bytes(), content, suffix)
             return len(sets)
 
-        for name in ("write", "fsync", "replace", "unlink"):
+        for name in ("write", "fsync", "replace", "symlink", "unlink"):
             backup = spoil()
             count = self.uses(name, "restore", backup)
             for at in range(1, count + 1):
@@ -640,8 +787,12 @@ class Faults(Installed):
                     with failing(name, at, lambda: os._exit(7)):
                         code = forked(lambda: self.run_tool("restore", backup)[0])
                     self.assertEqual(code, 7)
-                    if contents(self.database) != damaged[""]:
-                        whole_sets()
+                    if contents(self.database) == damaged[""]:
+                        for suffix, content in damaged.items():
+                            old = tool.beside(self.database, suffix)
+                            self.assertEqual(contents(old), content, suffix)
+                    else:
+                        self.assertGreaterEqual(whole_sets(), 1)
                     self.passes("restore", backup)
                     self.assertGreaterEqual(whole_sets(), 1)
                     self.assertEqual(rows(self.database), ["kept"])
@@ -753,6 +904,17 @@ class InstalledHost(unittest.TestCase):
         self.assertIs(host.euid, os.geteuid)
         self.assertIs(host.become, tool.become)
         self.assertIs(host.systemctl, tool.systemctl)
+
+    def test_systemctl_takes_nothing_from_the_caller(self) -> None:
+        done = subprocess.CompletedProcess([], 0, "answer", "")
+        with mock.patch.object(tool.subprocess, "run", return_value=done) as run:
+            self.assertEqual(tool.systemctl("show", "unit"), "answer")
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/systemctl", "show", "unit"])
+        self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin"})
+        done.returncode = 1
+        with mock.patch.object(tool.subprocess, "run", return_value=done):
+            with self.assertRaises(tool.Refused):
+                tool.systemctl("show")
 
     def test_becoming_the_user_gives_up_every_group_first(self) -> None:
         calls = mock.Mock()

@@ -65,7 +65,7 @@ The reason is in the journal, mostly on a line that starts with `Error:`.
 | The journal says | What to do |
 |---|---|
 | `store is bound to another execution mode` | The unit's `--profile` doesn't fit this database. Check that you installed the right unit and put back the right database. An older program also says this on some newer databases: [roll back](#roll-back). Changing the mode on purpose is [`migrate-mode`](../apps/piglor-gateway/README.md#execution-mode) |
-| `store execution-mode lock is unavailable` | Another command holds the database, for example a backup or a restore. Wait for it, then start |
+| `store execution-mode lock is unavailable` | Run `ls -l /var/lib/pigloros/gateway.db`. A link to `restore-interrupted/...`: [a restore was interrupted](#an-interrupted-restore). Otherwise another command holds the database, for example a backup or a restore. Wait for it, then start |
 | `erasure host recovery failed` | The database couldn't be opened. Check that the erasure drop-in is installed if the database holds erasure requests, and that the database is from this program or an older one. Otherwise [restore](#restore) |
 | `local erasure bundle ...` or `erasure trust anchor was rotated` | [Local erasure authority](../apps/piglor-gateway/README.md#local-erasure-authority) |
 | `authority record is unreadable or conflicts` | [Restore](#restore) |
@@ -165,7 +165,8 @@ manifest. A `-wal` or `-journal` file with something in it is also kept as it wa
 it is, with `.damaged.db` in the name. The script never starts the Gateway.
 
 A restore needs free space for the present database, the backup and 1 MiB; a `-wal` file left by a
-crash counts three times. If the present database already is the backup, nothing is replaced.
+crash counts three times. If the present database already is the backup, only its side files are
+removed. At the end the script names every `replaced-*.db` copy.
 
 It refuses, and leaves the database as it was, when:
 
@@ -177,10 +178,6 @@ It refuses, and leaves the database as it was, when:
 - there is no resident key file. If this host never had resident keys, or they are lost for good,
   add `--without-resident-keys`;
 - a file that it would read is a symbolic link, has a second name or isn't an ordinary file.
-
-If a restore is interrupted, **don't start the Gateway**: the database may lack its `-wal` file.
-Run the same command again. It uses the copy that is already saved and needs no room for a second
-one. The oldest `replaced-*.db` file is the one from before.
 
 Then:
 
@@ -205,6 +202,31 @@ Then:
   runs it as a new one.
 
 There is nothing to rebuild by hand: reads are worked out from the Events each time.
+
+### An interrupted restore
+
+While the script changes the files, `gateway.db` is a link that leads nowhere, so that nothing can
+use a half restored database. If the script stops then, for example at a power cut, the link stays:
+
+- the Gateway and its provisioning commands refuse to start with
+  `store execution-mode lock is unavailable`;
+- resident key commands say that there is no database at that path;
+- `ls -l /var/lib/pigloros/gateway.db` shows
+  `-> restore-interrupted/<saved copy>/<its digest>/<backup>/<its digest>`;
+- `back-up` refuses.
+
+Don't remove the link or make a file in its place. Run `restore` again:
+
+- with the same backup, or another one, to finish;
+- with `/var/lib/pigloros/<saved copy>`, to get the database from before back. A `.damaged.db` copy
+  can't be restored by the script.
+
+The script checks the saved copy first. If it says that the copy is missing or changed, move
+`gateway.db` and any of its `-wal`, `-shm` and `-journal` files out of `/var/lib/pigloros`, then run
+`restore` again.
+
+A restore that stops before it makes the link leaves the old database as it was: run it again, or
+start the Gateway.
 
 ## Roll back
 
@@ -239,8 +261,8 @@ python3 scripts/drill_gateway_rollback.py <previous program> <new program>
 ```
 
 It prints one JSON report: each step with `pass`, `fail` or `skipped`, the writes that a rollback
-loses (only if every step passed), and whether the previous program opens the upgraded database (for information only). If
-`same-program` is `true`, it showed nothing about a rollback.
+loses (only if every step passed), and whether the previous program opens the upgraded database (for
+information only). If `same-program` is `true`, it showed nothing about a rollback.
 
 ## Lost host
 
