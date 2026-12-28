@@ -25,7 +25,7 @@ use pos_conformance::{
     DRAFT_TRUST_POLICY_OPERATOR_KEY_V1,
 };
 use pos_core::{
-    CanonicalBytes, EntityId, Event, EventId, EventStore, Hash, Kind, SchemaVersion, Seq, SeqRange,
+    CanonicalBytes, EntityId, Event, EventId, Hash, Kind, SchemaVersion, Seq, SeqRange,
     StateRegistry, TimelineId, WallTime,
 };
 use pos_experiment::profile_recomputation::RECOMPUTED_TIMELINE_ID_V1;
@@ -209,7 +209,8 @@ fn verdict(
         scheduler_digest: [14; 32],
         budget_digest: [15; 32],
     };
-    let manifest_digest = *blake3::hash(&pos_crypto::canonical::encode(&manifest)?).as_bytes();
+    let encoded = pos_crypto::canonical::encode(&manifest)?;
+    let manifest_digest = *blake3::hash(encoded.as_slice()).as_bytes();
     let request = ReproVerificationRequestV1 {
         request_digest: [1; 32],
         manifest_digest,

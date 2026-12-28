@@ -165,7 +165,8 @@ async fn run_of(
             events: recomputed(&lab, fork).await,
         });
     }
-    lab.close().await.map(|()| run)
+    lab.close().await?;
+    Ok(run)
 }
 
 async fn assert_modes_agree(request: fn(&str) -> CommitRequestV1, members: u8) -> TestResult {
