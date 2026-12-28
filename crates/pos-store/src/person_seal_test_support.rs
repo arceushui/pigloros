@@ -9,6 +9,8 @@
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
+use std::sync::Arc;
+
 use pos_core::{
     person_key_of_row_v1, EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1,
     PersonKeyRefV1, PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1,
@@ -34,6 +36,12 @@ const KEY_ID_CONTEXT: &str = "PiglorOS.TestPersonKeyId.v1";
 /// the key of the asked epoch, or of the first, is.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TestPersonKeyServiceV1;
+
+/// The person-key service that a new store starts with in this build.
+#[must_use]
+pub fn initial_person_keys() -> Option<Arc<dyn PersonSealPortV1>> {
+    Some(Arc::new(TestPersonKeyServiceV1))
+}
 
 fn derived(context: &str, person: EntityId, epoch: u64) -> [u8; 32] {
     let named = [

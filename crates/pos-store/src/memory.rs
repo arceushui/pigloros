@@ -837,7 +837,6 @@ impl MemoryStore {
     #[must_use]
     fn with_default_components(hasher: Box<dyn Hasher>) -> Self {
         let erasure_gate = Some(Arc::new(ErasureContainmentGateV1::new_fail_closed()));
-        let erasure_gate_bound = false;
 
         Self {
             composition_fallback:
@@ -863,7 +862,7 @@ impl MemoryStore {
             // A store is not allowed to make protected operations available
             // before the composition root supplies the host-owned gate.
             erasure_gate,
-            erasure_gate_bound,
+            erasure_gate_bound: false,
             erasure_inventory_generation: None,
             erasure_topology_requires_permit: false,
             erasure_topology_store_binding: None,

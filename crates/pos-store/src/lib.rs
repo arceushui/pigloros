@@ -253,13 +253,8 @@ pub use pos_core::{
 const COUNTERFACTUAL_SEAL: pos_core::CounterfactualAdapterSealV1 =
     pos_core::CounterfactualAdapterSealV1::for_adapter();
 
-/// The person-key service a new store starts with.
 #[cfg(any(test, feature = "test-support"))]
-fn initial_person_keys() -> Option<std::sync::Arc<dyn pos_core::PersonSealPortV1>> {
-    Some(std::sync::Arc::new(
-        person_seal_test_support::TestPersonKeyServiceV1,
-    ))
-}
+use person_seal_test_support::initial_person_keys;
 
 /// A new store of a shipped build holds no person-key service.
 #[cfg(not(any(test, feature = "test-support")))]

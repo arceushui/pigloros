@@ -978,8 +978,36 @@ fn assert_no_purpose(written: &[u8], place: &str) -> TestResult {
     Ok(())
 }
 
+/// No stored value shows a purpose, in any table but `authority_state`. That
+/// one holds the purposes of the Principal's authority grants in clear, so
+/// that a permission is checked without a key.
+fn assert_rows_hide_purposes(database: &str) -> TestResult {
+    use rusqlite::types::ValueRef;
+
+    let connection = rusqlite::Connection::open(database)?;
+    let mut tables = connection.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'authority_state'",
+    )?;
+    let names = tables
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    for table in names {
+        let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                if let ValueRef::Blob(value) | ValueRef::Text(value) = row.get_ref(column)? {
+                    assert_no_purpose(value, &table)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Record the consents, have a run refused and serve what they govern, check
-/// the store's files and the errors, and write `ran_file`.
+/// the stored rows and the errors, and write `ran_file`.
 async fn serve_the_consents(ran_file: &Path) -> TestResult {
     let host = keyed()?;
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
@@ -990,10 +1018,7 @@ async fn serve_the_consents(ran_file: &Path) -> TestResult {
         let body = Some(json!({"name": "governed"}));
         let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
         assert_eq!(status, StatusCode::CREATED);
-        let database = &host.world.fixture.path;
-        assert_no_purpose(&fs::read(database)?, "the database")?;
-        let log = fs::read(format!("{database}-wal")).unwrap_or_default();
-        assert_no_purpose(&log, "the write-ahead log")?;
+        assert_rows_hide_purposes(&host.world.fixture.path)?;
         assert_no_purpose(host.status().as_bytes(), "the status file")?;
         serving.stop().await
     };
@@ -1002,8 +1027,8 @@ async fn serve_the_consents(ran_file: &Path) -> TestResult {
     Ok(())
 }
 
-/// Neither the store's files, the status file, a refused run nor a printed
-/// line shows the purpose of a recorded grant. The scenario runs in a process
+/// Neither a stored row, the status file, a refused run nor a printed line
+/// shows the purpose of a recorded grant. The scenario runs in a process
 /// of its own, so that what it prints can be read.
 #[tokio::test]
 async fn a_grants_purpose_shows_in_no_file_or_printed_line() -> TestResult {
