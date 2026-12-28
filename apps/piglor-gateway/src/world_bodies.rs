@@ -19,9 +19,10 @@
 //! publishes a new inventory generation even when it exists, so every run
 //! invalidates the outstanding Event cursors.
 //!
-//! `serve` reads the latest record at start-up (`recorded_world_bodies`): a
-//! store with no record has no bodies, and a record that does not decode to
-//! its own canonical bytes refuses start-up.
+//! `serve` reads the latest record at start-up (`recorded_world_bodies`) and
+//! per-request for `GET /v1/authoring-context`: a store with no record has no
+//! bodies, and a record that does not decode to its own canonical bytes fails
+//! closed.
 
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -173,12 +174,30 @@ fn recorded_events(host: &mut ErasureExecutionHostV1) -> Result<Vec<Event>, Eras
     }
 }
 
-/// The bodies of the last of `events`, none when there is no Event.
-fn latest_bodies(events: &[Event]) -> Result<Vec<EntityId>, WorldBodiesErrorV1> {
+/// The Events of the `world-bodies` Timeline read through an already-fenced
+/// host read sender; a store that does not record it holds none.
+pub(crate) fn recorded_events_on_sender(
+    reads: &mut pos_runtime::ErasureReadSenderV1<'_>,
+) -> Result<Vec<Event>, ErasureHostErrorV1> {
+    let timeline = world_bodies_timeline();
+    reads.timelines().and_then(|timelines| {
+        if timelines.iter().any(|recorded| recorded.id() == timeline) {
+            reads.read_bounded(timeline, SeqRange::all(), read_bounds())
+        } else {
+            Ok(Vec::new())
+        }
+    })
+}
+
+/// The Logical Head sequence and bodies of the last of `events`, `(0, [])`
+/// when there is no Event.
+pub(crate) fn latest_bodies_with_head(
+    events: &[Event],
+) -> Result<(u64, Vec<EntityId>), WorldBodiesErrorV1> {
     match events.last() {
-        None => Ok(Vec::new()),
+        None => Ok((0, Vec::new())),
         Some(event) if event.event_type.as_str() == WORLD_BODIES_EVENT_TYPE_V1 => {
-            decode_world_bodies(event.payload.as_slice())
+            decode_world_bodies(event.payload.as_slice()).map(|bodies| (event.seq.as_u64(), bodies))
         }
         Some(_) => Err(WorldBodiesErrorV1::Record),
     }
@@ -195,7 +214,8 @@ pub(crate) fn recorded_world_bodies(
 ) -> io::Result<Vec<EntityId>> {
     recorded_events(host)
         .map_err(erasure_host_failure)
-        .and_then(|events| latest_bodies(&events).map_err(io::Error::other))
+        .and_then(|events| latest_bodies_with_head(&events).map_err(io::Error::other))
+        .map(|(_, bodies)| bodies)
 }
 
 /// Open the `world-bodies` Timeline and append the record of `bodies` to it

@@ -674,7 +674,7 @@ pub struct ClaimRecordV1 {
     pub horizon_ticks: u16,
     /// The execution profile identifier.
     pub profile_id: String,
-    /// The execution profile digest.
+    /// The raw digest of the installed EPF1.
     pub profile_digest: [u8; 32],
     /// The trust policy digest.
     pub trust_policy_digest: [u8; 32],
