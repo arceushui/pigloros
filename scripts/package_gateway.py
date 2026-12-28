@@ -35,7 +35,7 @@ import tempfile
 from pathlib import Path
 
 from generate_pmf1_golden_vectors import blake3
-from package_web import NOTICE_FILES, SEGMENT, PackageError, copy, digest_list, sbom
+from package_web import NOTICE_FILES, PackageError, copy, digest_list, sbom
 
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = "piglor-gateway"
@@ -66,8 +66,13 @@ EVALUATOR_FILES = (
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_FILES = 2048
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_PATH_BYTES = 255
 FORMAT_VERSION = 1
-VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+MODE_PROFILE = "gateway-mode-air-gapped-v1"
+NUMBER = r"(0|[1-9][0-9]{0,8})"
+VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}")
+# One part of a path the manifest may list.
+SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def files_below(folder: Path, left_out: tuple[str, ...] = ()) -> list[str]:
@@ -148,11 +153,18 @@ def member(path: Path) -> dict:
     return {"blake3": blake3(data).hex(), "size": len(data)}
 
 
+def listable(name: str) -> bool:
+    """Whether the manifest may list the path `name`."""
+    return len(name) <= MAX_PATH_BYTES and name != MANIFEST and all(
+        SEGMENT.fullmatch(part) and part not in (".", "..") for part in name.split("/")
+    )
+
+
 def write_manifest(closure: Path, version: str) -> None:
     """Write the SBOM of the closure's members, then the manifest that lists them all."""
     names = files_below(closure)
     for name in names:
-        if not all(SEGMENT.fullmatch(segment) for segment in name.split("/")):
+        if not listable(name):
             raise PackageError(f"the manifest may not list {name!r}")
     members = {name: member(closure / name) for name in names}
     bill = closure / CLOSURE_SBOM
@@ -165,6 +177,7 @@ def write_manifest(closure: Path, version: str) -> None:
         "bundle_version": version,
         "files": [{"path": path, **members[path]} for path in sorted(members)],
         "format_version": FORMAT_VERSION,
+        "mode_profile_id": MODE_PROFILE,
     }
     text = json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
     if len(members) > MAX_FILES:

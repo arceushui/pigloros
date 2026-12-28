@@ -113,6 +113,7 @@ class PackageGatewayTest(unittest.TestCase):
         canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
         self.assertEqual(text, canonical.encode("ascii"))
         self.assertEqual(manifest["format_version"], 1)
+        self.assertEqual(manifest["mode_profile_id"], "gateway-mode-air-gapped-v1")
         self.assertEqual(manifest["bundle_version"], "0.4.0")
         paths = [file["path"] for file in manifest["files"]]
         self.assertEqual(
@@ -219,6 +220,18 @@ class PackageGatewayTest(unittest.TestCase):
         self.write(self.root / "fixtures/conformance/inputs/a b.json", "")
         self.refused("the manifest may not list 'fixtures/inputs/a b.json'")
 
+    def test_a_tilde_is_not_a_listable_character(self) -> None:
+        self.write(self.root / "fixtures/conformance/inputs/a~b.json", "")
+        self.refused("the manifest may not list 'fixtures/inputs/a~b.json'")
+
+    def test_a_listed_path_has_at_most_255_bytes(self) -> None:
+        for length, listed in ((255, True), (256, False)):
+            with self.subTest(length=length):
+                name = f"fixtures/{'d' * 100}/{'e' * 100}/{'f' * (length - 211)}"
+                self.assertEqual(package_gateway.listable(name), listed)
+        self.assertFalse(package_gateway.listable("manifest.json"))
+        self.assertFalse(package_gateway.listable("a/../b"))
+
     def test_a_missing_source_folder_is_refused(self) -> None:
         self.notices = self.scratch / "nowhere"
         self.evaluator = self.scratch / "nowhere"
@@ -233,7 +246,7 @@ class PackageGatewayTest(unittest.TestCase):
         self.refused("the evaluator package misses provenance.json")
 
     def test_a_bundle_version_has_three_numbers(self) -> None:
-        for version in ("1.0", "01.0.0", "1.0.0-rc.1"):
+        for version in ("1.0", "01.0.0", "1.0.0-rc.1", "1000000000.0.0"):
             with self.subTest(version=version):
                 code, errors = self.run_packager("--bundle-version", version)
                 self.assertEqual(code, 1)
