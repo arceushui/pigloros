@@ -7976,7 +7976,7 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         let positive = positives.contains(&(row.target, row.transition.owner));
         let expected = match (class, positive) {
             ("key-registry", true) => ErasureReplayClaimV1::UnverifiableArtifactsMissing,
-            ("gateway-revision", true) => ErasureReplayClaimV1::StructuralOnly,
+            ("gateway-revision" | "timeline-payload", true) => ErasureReplayClaimV1::StructuralOnly,
             ("client-cache-signal" | "artifact-store" | "managed-report", true) => {
                 ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews
             }
@@ -7985,10 +7985,12 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         assert_eq!(row.transition.from, ErasureReplayClaimV1::Exact, "{class}");
         assert_eq!(row.transition.to, expected, "{class}");
         weakest = weakest.weakened_to(expected);
-        let disclosure = if matches!(
+        // A positive payload check leaves nothing to disclose.
+        let disclosed = matches!(
             class,
-            "local-backup-inventory" | "timeline-payload" | "gateway-revision"
-        ) {
+            "host-record" | "local-backup-inventory" | "gateway-revision"
+        ) || (class == "timeline-payload" && !positive);
+        let disclosure = if disclosed {
             pos_core::LocalErasureDisclosureV1 {
                 ack_class: class.to_owned(),
                 policy: LOCAL_ERASURE_POLICY_REFERENCE_V1,

@@ -969,3 +969,69 @@ fn a_host_without_a_submission_authority_cannot_tell_a_running_erasure() -> Test
     );
     Ok(())
 }
+
+/// The driver content with the actor's person key.
+fn person_keyed(store: &mut dyn SeedStore) -> TestResult {
+    driver_timelines(&mut *store)?;
+    let read = store.resident_highest_time()?;
+    store.assign_resident_person_key(PERSON_KEY, actor(), MATERIAL, read)?;
+    Ok(())
+}
+
+/// Once every row of the actor's Timeline is sealed and their key is
+/// destroyed, its payload is erased, and the receipt is signed over that. A
+/// Timeline with more bytes than one store command reads takes more than one.
+#[test]
+fn sealed_payload_is_erased_once_the_person_key_is_destroyed() -> TestResult {
+    const LARGEST: usize = 262_144;
+    let request = request_of(1)?;
+    for adapter in ADAPTERS {
+        // One store command reads at most 8 MiB of stored rows.
+        for (events, unfinished) in [(2, 0), (40, 1)] {
+            let (mut fixture, ()) = Fixture::open(
+                adapter,
+                &GrantShape::standard(),
+                (driver_case()?, 4_096),
+                person_keyed,
+            )?;
+            let draft = pos_core::EventDraft::new(
+                actor(),
+                pos_core::Kind::new("subject.note.v1"),
+                CanonicalBytes::from_vec(vec![7; LARGEST]),
+            );
+            for _ in 0..events {
+                fixture.host.command_sender()?.append_bounded(
+                    memory_owned_timeline(),
+                    std::slice::from_ref(&draft),
+                    events,
+                )?;
+            }
+            fixture.host.bind_resident_key_file(key_file(|_| Ok(())));
+            submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+            let driver = driver();
+            let mut paused = 0;
+            let receipt = loop {
+                match driver.step(&mut fixture.host, request)? {
+                    LocalErasureStepV1::Finalized(receipt) => break *receipt,
+                    LocalErasureStepV1::Unfinished => paused += 1,
+                    LocalErasureStepV1::Idle => return Err("no receipt".into()),
+                    _ => {}
+                }
+            };
+            assert_eq!(paused, unfinished, "{adapter:?}");
+            let mut payload = Vec::new();
+            for acknowledgement in receipt.acknowledgements() {
+                if class_of(acknowledgement.owner)? == "timeline-payload" {
+                    payload.push(acknowledgement.outcome);
+                }
+            }
+            assert_eq!(
+                payload,
+                [ErasureAcknowledgementOutcomeV1::Acknowledged],
+                "{adapter:?}"
+            );
+            assert_evaluated_rows(&receipt)?;
+        }
+    }
+    Ok(())
+}
