@@ -8,6 +8,7 @@ use std::{
 };
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
+use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
     ReplayClaimV1, TrustPolicySnapshotV1,
@@ -28,6 +29,9 @@ use pos_runtime::{
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
 use super::*;
+
+mod parity;
+
 use crate::counterfactual_service::{
     start,
     tests::{results_of, until_marked},
@@ -72,6 +76,7 @@ use crate::executor::counterfactual::{
 
 /// The claim's acting entity, which is also the room's participant.
 const ENTITY: u128 = 0x52;
+const LOCAL_PROFILE: &str = "deterministic-local-v1";
 const EVENT: &str = "agent.run.alpha";
 const FIELD: &str = "velocity";
 const WAIT: Duration = Duration::from_secs(30);
@@ -186,8 +191,8 @@ impl ForkRegistryPortV1 for TestRegistries {
     }
 }
 
-fn execution_profile() -> ExecutionProfileV1 {
-    let bytes = must(draft_execution_profile_bytes_v1("deterministic-local-v1"));
+fn execution_profile(profile_id: &str) -> ExecutionProfileV1 {
+    let bytes = must(draft_execution_profile_bytes_v1(profile_id));
     must(ExecutionProfileV1::from_canonical_cbor(&bytes))
 }
 
@@ -216,18 +221,23 @@ fn exact_evaluation() -> ReplayClaimEvaluationV1 {
     ))
 }
 
-/// The bindings an admission checks against the host's real records.
+/// The Local bindings an admission checks against the host's real records.
 fn real_bindings(admitted: &mut AdmittedInputsV1) {
+    bind_profile(admitted, LOCAL_PROFILE);
+}
+
+/// [`real_bindings`] under the profile `profile_id`.
+fn bind_profile(admitted: &mut AdmittedInputsV1, profile_id: &str) {
     let bindings = &mut admitted.bindings;
     bindings.parent_cut_tick = 0;
     bindings.execution_profile = must(PlanExecutionProfileRefV1::from_execution_profile_v1(
-        &execution_profile(),
+        &execution_profile(profile_id),
     ));
     bindings.trust_policy = must(PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(
         &trust_policy(),
     ));
     bindings.classification_bundle_digest = *factual_classification_bundle_digest().as_bytes();
-    admitted.schema_ids = vec![vec![factual_event_schema_id(EVENT)]];
+    admitted.schema_ids = vec![vec![factual_event_schema_id(EVENT)]; 2];
 }
 
 struct TestInputs(AdmittedInputsV1);
@@ -237,7 +247,9 @@ impl MemberInputsPortV1 for TestInputs {
         Some(MemberInputsV1 {
             admitted: self.0.clone(),
             host: MemberHostInputsV1 {
-                execution_profile: execution_profile(),
+                execution_profile: execution_profile(
+                    &self.0.bindings.execution_profile.profile_id,
+                ),
                 trust_policy: trust_policy(),
                 replay_claim: exact_evaluation(),
                 bounds: DependencyGraphBoundsV1 {
@@ -317,12 +329,17 @@ fn participant(id: u128, kind: RoomParticipantKindV1) -> RoomParticipantV1 {
 
 /// One claim of `request` naming `consent_refs`, committed over `sources`,
 /// with the inputs its member is admitted under.
-fn committed_claim(sources: Sources, consent_refs: ConsentRefsV1) -> (Fixture, AdmittedInputsV1) {
+fn committed_claim(
+    sources: Sources,
+    request: CommitRequestV1,
+    bindings: Change,
+    consent_refs: ConsentRefsV1,
+) -> (Fixture, AdmittedInputsV1) {
     let mut admitted = installed(&sources);
-    real_bindings(&mut admitted);
+    bindings(&mut admitted);
     let claim = ReplayClaimV1::Exact;
-    let changes: &[Change] = &[real_bindings];
-    let fixture = Fixture::consenting(sources, request(), claim, changes, consent_refs);
+    let changes: &[Change] = &[bindings];
+    let fixture = Fixture::consenting(sources, request, claim, changes, consent_refs);
     (fixture, admitted)
 }
 
@@ -375,7 +392,7 @@ async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
     let mode =
         crate::mode_profile::test_binding(crate::mode_profile::GatewayModeProfileIdV1::Local, []);
     sources.host = crate::mode_profile::test_attach_host(fork_host(store), &mode);
-    let (fixture, admitted) = committed_claim(sources, consent_refs);
+    let (fixture, admitted) = committed_claim(sources, request(), real_bindings, consent_refs);
     let Fixture {
         sources,
         committed,
@@ -403,12 +420,18 @@ async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
 fn memory_lab() -> TestResult<Lab> {
     let participants = vec![participant(ENTITY, RoomParticipantKindV1::Persona)];
     let sources = Sources::of(fork_host(StoreConfig::Memory), participants);
+    pinned_lab(sources, request(), real_bindings)
+}
+
+/// A lab whose Gateway pins the consents of its one claim of `request` over
+/// `sources`.
+fn pinned_lab(sources: Sources, request: CommitRequestV1, bindings: Change) -> TestResult<Lab> {
     // The consents `pinned_consented` holds.
     let consent_refs = ConsentRefsV1 {
         room: Ulid::from(21_u128),
         grant: Ulid::from(22_u128),
     };
-    let (fixture, admitted) = committed_claim(sources, consent_refs);
+    let (fixture, admitted) = committed_claim(sources, request, bindings, consent_refs);
     let Fixture {
         sources,
         committed,
@@ -582,9 +605,14 @@ async fn admit(member: &mut GatewayMemberPortsV1<'_>) -> DryRun {
 
 /// Resume the committed member on fresh ports and seal its result.
 async fn resume(lab: &Lab) -> [u8; 32] {
+    sealed(lab, 0).await.result_digest
+}
+
+/// The result of the committed member `index`, resumed on fresh ports.
+async fn sealed(lab: &Lab, index: u8) -> CounterfactualResultV1 {
     let mut ports = lab.ports(Script::default());
-    must(ports.held_member(0).await);
-    let mut member = ports.member_ports(0);
+    must(ports.held_member(index).await);
+    let mut member = ports.member_ports(index);
     drop(ports);
     must(member.rebuild_step().await);
     assert!(!member.input_erased().await);
@@ -595,11 +623,11 @@ async fn resume(lab: &Lab) -> [u8; 32] {
     }
     must(member.verify_recorded_graph().await);
     drop(member);
-    let digest = match outcome {
-        SuffixOutcomeV1::Completed(result) => Some(result.result_digest),
+    let result = match outcome {
+        SuffixOutcomeV1::Completed(result) => Some(result),
         _ => None,
     };
-    must(digest.ok_or("the suffix did not complete"))
+    must(result.ok_or("the suffix did not complete"))
 }
 
 /// The rebuild finds the member's Fork by its receipt and hides it, and the
