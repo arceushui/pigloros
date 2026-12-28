@@ -125,13 +125,14 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   added. `plugin_composition_hash` depends on the host's bundled Plugins and cannot be recomputed
   by a client. This `provenance.digest` is what
   `createDecisionPreview` binds as `scenario_room.digest`.
-- `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and
-  its raw EPF1 `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every
-  Gateway resource reports `unavailable`, except a Decision Preview, which reports the EPF1 it was
-  admitted under, and its preview evidence, which reports that of the preview or ensemble while it
-  is installed. The release composition registers the live Gateway action entry only when it was
-  started with `--allow-positive-registration` over an installed live profile; otherwise fresh
-  preview requests fail with `409 incompatible-profile`.
+- `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and its raw EPF1
+  `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every Gateway resource
+  reports `unavailable`, except a Decision Preview, a Fork and an ensemble, which report the EPF1
+  they were admitted under; a later revocation or uninstall changes none of them. Preview evidence
+  reports that of the preview or ensemble only while it is installed. The release composition
+  registers the live Gateway action entry only when it was started with
+  `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests
+  fail with `409 incompatible-profile`.
 - A request body is `application/json` (`content-type: application/json`; any other type is
   `415 invalid-request`).
 - A success body is `application/json`, except `getExportMember`, whose body is the member's
@@ -641,9 +642,13 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
   stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
-  an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
-  tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
-  with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
+  an installed EPF1 (strict tier). The recorded tier of the mode's recording profile is not served
+  yet, `replay-v1` folds committed history only and every `live-*` profile is refused, all with
+  `409 incompatible-profile`. A fresh Fork or ensemble also needs an active live
+  registration and a composed World catalogue, and one read of the current trust policy must
+  accept both its profile and the mode's live profile; anything else is
+  `409 incompatible-profile`. The plan binds the EPF1 values and the trust policy of that read.
+  An exact retry depends on none of this. A Replay pairs `recorded-replay` with
   `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
   `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
 - **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
@@ -1066,16 +1071,18 @@ window is enforced by the Gateway contract checks in CI.
    schema rule: an `installed` `execution_profile.profile_id` is
    always in the servable set of the resource's `mode_profile.mode`, while the schema keeps the
    identifier open so a later family stays within v1. A profile in the set is served only once
-   its EPF1 is installed, and a Decision Preview also needs an active live registration and is
-   never served under `replay-v1`. The release composition registers the live Gateway action
+   its EPF1 is installed; a Decision Preview also needs an active live registration and is never
+   served under `replay-v1`, and a Fork or ensemble needs that registration and a composed World
+   catalogue. The release composition registers the live Gateway action
    entry and installs a World composition only when it was started with
    `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision Preview
    requests return `409 incompatible-profile` in both modes, as does a simulated action that finds
    no preview or no receipt. A fresh Fork or ensemble request is `409 incompatible-profile`
-   either way. An action is admitted under the Gateway's live profile, which its request does not
-   name: on a Gateway that registered, a fresh `submitAction` or `submitSimulatedAction` is
-   `409 incompatible-profile` while the current trust policy refuses that profile, and an exact
-   retry of an accepted action still answers its stored result.
+   either way, because the release composition installs no admission inputs for one. An action is
+   admitted under the Gateway's live profile, which its request does not name: on a Gateway that
+   registered, a fresh `submitAction` or `submitSimulatedAction` is `409 incompatible-profile` while
+   the current trust policy refuses that profile, and an exact retry of an accepted action still
+   answers its stored result.
 4. **Unknown members are handled as each schema declares.** An open request object (no
    `additionalProperties: false`) ignores unknown members; a closed one rejects them. A
    schema-less value such as `EventView.payload` is preserved verbatim. Response schemas are

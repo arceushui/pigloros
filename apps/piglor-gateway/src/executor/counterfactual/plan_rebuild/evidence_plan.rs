@@ -169,6 +169,7 @@ pub(crate) fn evidence_member_plan(
             },
             room: record.scenario_room.clone(),
             mode_profile_digest: record.mode_profile_digest,
+            profile_digest: record.profile_digest,
             schema_ids: Vec::new(),
         };
         let planner = MemberPlanner {

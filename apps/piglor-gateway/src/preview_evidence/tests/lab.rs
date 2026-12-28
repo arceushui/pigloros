@@ -37,7 +37,7 @@ use crate::{
     decision_preview::{
         test_seam::seam_snapshot,
         tests::{permit, send, store_path, OTHER_ACTOR},
-        InstalledEpf1V1, InstalledProfilesV1,
+        GatePlanValuesV1, InstalledEpf1V1, InstalledProfilesV1,
     },
     executor::{
         counterfactual::{
@@ -162,7 +162,10 @@ impl InstalledProfilesV1 for Profiles {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
         seam_snapshot()
             .filter(|_| profile_id == self.0)
-            .map(|snapshot| (self.0.to_owned(), [1; 32], true, snapshot))
+            .map(|snapshot| {
+                let values = GatePlanValuesV1::default();
+                (self.0.to_owned(), [1; 32], true, snapshot, values)
+            })
     }
 }
 
@@ -233,6 +236,7 @@ impl MemberInputsPortV1 for SocietyInputs {
                 },
                 room: claim.record.scenario_room.clone(),
                 mode_profile_digest: claim.record.mode_profile_digest,
+                profile_digest: claim.record.profile_digest,
                 schema_ids: [self.assignments, 1]
                     .map(|count| vec![AREA_A_INTERVENTION_SCHEMA_ID; usize::from(count)])
                     .to_vec(),

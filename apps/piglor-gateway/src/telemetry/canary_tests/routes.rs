@@ -33,7 +33,7 @@ use ulid::Ulid;
 use super::{app_of, id, post, preference, send, signal, TestResult, ACTOR, PRINCIPAL, TRANSCRIPT};
 use crate::{
     authorization::test_authorization_for,
-    counterfactual_routes::tests::Installed,
+    counterfactual_routes::tests::serving_forks,
     decision_preview::{
         route::tests::body_of,
         tests::{on_host, seam, seed, served_granting, store_path, Served, OTHER_ACTOR},
@@ -684,10 +684,7 @@ async fn fork_canaries(
         Ok((parent, installed_for(host, &room)))
     })
     .await?;
-    let gateway = served
-        .gateway
-        .clone()
-        .with_admission_inputs_for_test(Arc::new(Installed(installed)), true);
+    let gateway = serving_forks(&served.gateway, installed)?;
     let app = app_of(&gateway);
     let item = |value_micro: i64| {
         json!({

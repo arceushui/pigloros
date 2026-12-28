@@ -189,6 +189,11 @@ impl Deployment {
             .map_or(&[], |(_, bytes)| bytes.as_slice())
     }
 
+    /// The exact bytes of the provisioned trust policy.
+    pub(crate) fn genesis(&self) -> &[u8] {
+        &self.genesis
+    }
+
     pub(crate) fn digest(&self, row: Row) -> [u8; 32] {
         *blake3::hash(self.bytes(row)).as_bytes()
     }
@@ -306,7 +311,7 @@ fn answer(
     now: SystemTime,
 ) -> Option<([u8; 32], bool)> {
     port.installed_at(profile_id, now)
-        .map(|(_, digest, live, _)| (digest, live))
+        .map(|(_, digest, live, ..)| (digest, live))
 }
 
 fn at(seconds: u64) -> SystemTime {
@@ -454,7 +459,7 @@ fn a_local_deployment_installs_the_rows_of_its_scope() -> TestResult {
     ] {
         assert_eq!(answer(&port, profile_id, now), None, "{profile_id}");
     }
-    let (profile_id, _, _, snapshot) = port
+    let (profile_id, _, _, snapshot, _) = port
         .installed_epf1("replay-v1")
         .ok_or("replay-v1 is not installed")?;
     assert_eq!((profile_id.as_str(), snapshot.epoch), ("replay-v1", 1));
@@ -745,8 +750,15 @@ struct LiveRefused;
 
 impl InstalledProfilesV1 for LiveRefused {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
-        seam_snapshot()
-            .map(|snapshot| (profile_id.to_owned(), SEAM_PROFILE_DIGEST, false, snapshot))
+        seam_snapshot().map(|snapshot| {
+            (
+                profile_id.to_owned(),
+                SEAM_PROFILE_DIGEST,
+                false,
+                snapshot,
+                None,
+            )
+        })
     }
 }
 

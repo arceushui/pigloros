@@ -103,7 +103,7 @@ impl LiveRowV1 {
         !tokio::task::spawn_blocking(move || {
             self.installed
                 .installed_epf1(&self.profile_id)
-                .is_some_and(|(_, _, live_passed, _)| live_passed)
+                .is_some_and(|(_, _, live_passed, ..)| live_passed)
         })
         .await
         .unwrap_or_default()

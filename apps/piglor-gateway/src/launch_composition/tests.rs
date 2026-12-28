@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
+use pos_conformance::hex_digest;
 use pos_core::{world_bodies_timeline, EventId, ProposedAction, TimelineId};
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, PreviewRequestV1};
 use pos_store::StoreConfig;
@@ -12,13 +13,29 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    decision_preview::tests::{on_host, permit, seed, send, served_with, store_path},
-    executor::decision_preview::tests::{actor, PRINCIPAL},
+    counterfactual_routes::{
+        tests::{permit_of, Installed},
+        CounterfactualReceiptV1,
+    },
+    decision_preview::tests::{
+        on_host, permit, seed, send, served_granting, served_with, store_path, Served,
+    },
+    executor::{
+        counterfactual::{
+            admission::tests::{ensemble_of, fork_of, installed_for, record_factual},
+            commit::CommitRequestV1,
+            records::{ConditionV1, RoomRevisionRefV1},
+        },
+        decision_preview::tests::{actor, PRINCIPAL},
+    },
     installed_profiles::tests::{
         raise_minimum, remove_minimum, replace_signing_root, revoke_digest, revoke_signing_key,
         Change, Deployment, Row, LOCAL,
     },
-    local_principal::{local_gateway_over, local_gateway_serving, local_gateway_with_catalogue},
+    local_principal::{
+        local_gateway_over, local_gateway_serving, local_gateway_with_catalogue,
+        LocalConsentGrantDraftV1,
+    },
     mode_profile::{test_attach_host, test_binding, test_bound_host, GatewayModeProfileIdV1},
     router,
     simulated_action::{
@@ -34,6 +51,8 @@ use crate::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const LIVE: &str = "live-local-v1";
+
+const STRICT: &str = "deterministic-local-v1";
 
 const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
 
@@ -111,10 +130,17 @@ async fn provisioned() -> TestResult<(tempfile::TempDir, PreviewRequestV1)> {
         (&ReleaseActionCatalogueV1 { registers: false }, &[]),
     )
     .await?;
-    let request = seed(&served).await?;
-    served.gateway.shutdown().await?;
+    let request = committed_room(&served).await?;
     drop(served);
     Ok((directory, request))
+}
+
+/// A preview request over a room committed on `served`, whose Gateway is
+/// then shut down.
+async fn committed_room(served: &Served) -> TestResult<PreviewRequestV1> {
+    let request = seed(served).await?;
+    served.gateway.shutdown().await?;
+    Ok(request)
 }
 
 fn reopened(directory: &tempfile::TempDir) -> TestResult<ErasureExecutionHostV1> {
@@ -172,8 +198,19 @@ async fn live_preview(
     key: &str,
     request: &PreviewRequestV1,
 ) -> TestResult<Result<[u8; 32], String>> {
+    preview_under(gateway, LIVE, key, request).await
+}
+
+/// The profile digest of one Decision Preview under `profile_id`, or its
+/// refusal.
+async fn preview_under(
+    gateway: &Gateway,
+    profile_id: &str,
+    key: &str,
+    request: &PreviewRequestV1,
+) -> TestResult<Result<[u8; 32], String>> {
     let request = PreviewRequestV1 {
-        profile_id: LIVE.to_owned(),
+        profile_id: profile_id.to_owned(),
         ..request.clone()
     };
     let answered = {
@@ -1017,5 +1054,217 @@ fn launch_entries_register_in_order_and_stop_at_the_first_refusal() -> TestResul
         assert!(refusal.starts_with("area did not register: "), "{refusal}");
         assert_eq!(registry.composition().plugins.len(), registered);
     }
+    Ok(())
+}
+
+/// The answer of one `createFork` or `createEnsemble` of `request` under
+/// `key`.
+async fn forked(
+    gateway: &Gateway,
+    key: &str,
+    request: &CommitRequestV1,
+) -> TestResult<Result<CounterfactualReceiptV1, String>> {
+    let operation = match request {
+        CommitRequestV1::Fork(_) => GatewayOperationV1::CREATE_FORK,
+        CommitRequestV1::Ensemble(_) => GatewayOperationV1::CREATE_ENSEMBLE,
+    };
+    let answered = {
+        let permit = permit_of(gateway, operation).await?;
+        gateway
+            .create_counterfactual(permit, key, request.clone())
+            .await
+    };
+    Ok(answered.map_err(|error| format!("{error:?}")))
+}
+
+/// A composed Gateway with the admission inputs of the Fork and ensemble of
+/// one committed strict preview.
+struct Forkable {
+    deployment: Deployment,
+    directory: tempfile::TempDir,
+    gateway: Gateway,
+    preview: PreviewRequestV1,
+    fork: CommitRequestV1,
+    ensemble: CommitRequestV1,
+}
+
+impl Forkable {
+    async fn compose() -> TestResult<Self> {
+        let deployment = Deployment::provisioned(LOCAL)?;
+        let grant = LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
+            export_permitted: true,
+            fork_permitted: true,
+        };
+        let operations = [
+            GatewayOperationV1::CREATE_FORK,
+            GatewayOperationV1::READ_FORK,
+            GatewayOperationV1::CREATE_ENSEMBLE,
+            GatewayOperationV1::READ_ENSEMBLE,
+        ];
+        let directory = tempfile::tempdir()?;
+        let served = served_granting(
+            &directory,
+            &operations,
+            (&ReleaseActionCatalogueV1 { registers: false }, &[]),
+            None,
+            grant,
+        )
+        .await?;
+        let preview = PreviewRequestV1 {
+            profile_id: STRICT.to_owned(),
+            ..committed_room(&served).await?
+        };
+        drop(served);
+        provision_body(&mut reopened(&directory)?)?;
+        install_host_epf1(&deployment);
+        let release = composed(
+            &directory,
+            PositiveRegistrationV1::Allowed,
+            &deployment,
+            &Row::ALL,
+        )?;
+        let receipt = {
+            let permit = permit(&release).await?;
+            release
+                .create_decision_preview(permit, "preview", preview.clone())
+                .await
+        };
+        let preview_id = receipt
+            .map_err(|error| format!("{error:?}"))?
+            .preview_id
+            .inner();
+        let room = RoomRevisionRefV1 {
+            room_id: preview.scenario_room.id,
+            revision: preview.scenario_room.revision.get(),
+            provenance_digest: preview.scenario_room.digest,
+        };
+        let (parent, inputs) = on_host(&release, move |host| {
+            let parent = record_factual(host, preview_id);
+            Ok((parent, installed_for(host, &room)))
+        })
+        .await?;
+        let pair = [ConditionV1::Ordinary, ConditionV1::Adversarial];
+        Ok(Self {
+            deployment,
+            directory,
+            gateway: release.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true),
+            preview,
+            fork: fork_of(preview_id, parent),
+            ensemble: ensemble_of(preview_id, parent, pair),
+        })
+    }
+}
+
+#[tokio::test]
+async fn every_refusal_of_the_live_row_stops_fresh_forks_ensembles_and_strict_previews(
+) -> TestResult {
+    for refusal in Refusal::ALL {
+        let Forkable {
+            deployment,
+            directory,
+            gateway,
+            preview,
+            fork,
+            ensemble,
+        } = Forkable::compose().await?;
+        let first_fork = Box::pin(forked(&gateway, "f-1", &fork)).await?;
+        let first_ensemble = Box::pin(forked(&gateway, "e-1", &ensemble)).await?;
+        let first_preview = preview_under(&gateway, STRICT, "p-1", &preview).await?;
+        assert!(first_fork.is_ok(), "{first_fork:?}");
+        assert!(first_ensemble.is_ok(), "{first_ensemble:?}");
+        assert_eq!(
+            first_preview,
+            Ok(deployment.digest(Row::DeterministicLocal))
+        );
+
+        refusal.apply(&deployment)?;
+        let refused = Err("IncompatibleProfile".to_owned());
+        assert_eq!(Box::pin(forked(&gateway, "f-2", &fork)).await?, refused);
+        assert_eq!(Box::pin(forked(&gateway, "e-2", &ensemble)).await?, refused);
+        assert_eq!(
+            preview_under(&gateway, STRICT, "p-2", &preview).await?,
+            incompatible()
+        );
+        // Exact retries answer as before.
+        assert_eq!(Box::pin(forked(&gateway, "f-1", &fork)).await?, first_fork);
+        assert_eq!(
+            Box::pin(forked(&gateway, "e-1", &ensemble)).await?,
+            first_ensemble
+        );
+        assert_eq!(
+            preview_under(&gateway, STRICT, "p-1", &preview).await?,
+            first_preview
+        );
+        // The composition's result is not read again.
+        assert!(gateway.registration_active());
+        gateway.shutdown().await?;
+        drop((gateway, directory));
+    }
+    Ok(())
+}
+
+/// The `200` body of the counterfactual resource at `uri`.
+async fn resource_of(gateway: &Gateway, uri: &str) -> TestResult<Value> {
+    let (status, body) = send(&app_of(gateway), "GET", uri, None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body)
+}
+
+#[tokio::test]
+async fn a_revoked_strict_row_stops_fresh_forks_and_keeps_every_read() -> TestResult {
+    let Forkable {
+        deployment,
+        directory,
+        gateway,
+        preview,
+        fork,
+        ensemble,
+    } = Forkable::compose().await?;
+    let digest = deployment.digest(Row::DeterministicLocal);
+    let forked_id = Box::pin(forked(&gateway, "f-1", &fork))
+        .await??
+        .claim_event_id;
+    let ensemble_id = Box::pin(forked(&gateway, "e-1", &ensemble))
+        .await??
+        .claim_event_id;
+    let installed = json!({
+        "profile_kind": "epf1",
+        "state": "installed",
+        "profile_id": STRICT,
+        "profile_digest": hex_digest(&digest),
+    });
+    let mut admitted = Vec::new();
+    for uri in [
+        format!("/v1/forks/{forked_id}"),
+        format!("/v1/ensembles/{ensemble_id}"),
+    ] {
+        let body = resource_of(&gateway, &uri).await?;
+        assert_eq!(body["execution_profile"], installed, "{uri}");
+        admitted.push((uri, body));
+    }
+
+    // Only the row a fresh Fork asks for is revoked.
+    deployment.advance(|successor| revoke_digest(successor, digest))?;
+    assert_eq!(
+        Box::pin(forked(&gateway, "f-2", &fork)).await?,
+        Err("IncompatibleProfile".to_owned())
+    );
+    assert_eq!(
+        live_preview(&gateway, "p-live", &preview).await?,
+        Ok(deployment.digest(Row::LiveLocal))
+    );
+    // The same Gateway with no strict row installed.
+    let tuples = deployment.tuples(&[Row::LiveLocal]);
+    let uninstalled = gateway
+        .clone()
+        .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
+    for (uri, body) in &admitted {
+        assert_eq!(resource_of(&gateway, uri).await?, *body, "{uri}");
+        assert_eq!(resource_of(&uninstalled, uri).await?, *body, "{uri}");
+    }
+    gateway.shutdown().await?;
+    drop((gateway, uninstalled, directory));
     Ok(())
 }

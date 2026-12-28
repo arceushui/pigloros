@@ -613,7 +613,7 @@ impl Gateway {
         off_runtime(move || {
             let installed = port
                 .and_then(|port| port.installed_epf1(&profile_id))
-                .is_some_and(|(_, current, _, _)| current == digest);
+                .is_some_and(|(_, current, ..)| current == digest);
             Ok(ProfileCheckV1 {
                 installed,
                 checkable: installed,
