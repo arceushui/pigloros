@@ -1,6 +1,9 @@
 //! Ready keys, keys kept out of the copy, assigning, lending and the backup.
 
-use pos_core::{KeyIdentityV1, KeyRoleV1, Kind, Seq};
+use pos_core::{
+    GatewayRevisionKeyV1, KeyIdentityV1, KeyRoleV1, Kind, PersonRowKeyV1, Seq,
+    MAX_EXPORT_SEAL_BYTES,
+};
 use pos_crypto::resident::key_file::{ResidentCopyNoteV1, ResidentLogEntryV1};
 
 use super::*;
@@ -398,6 +401,16 @@ fn one_person_data_key_seals_and_opens_a_persons_row() -> TestResult {
         elsewhere.err(),
         Some(PersonRecordErrorV1::AuthenticationFailed)
     );
+    // The largest export seal goes through the lent key as a revision does.
+    let seal = PersonRowKeyV1::ExportSeal([8; 16]);
+    let content = vec![6; MAX_EXPORT_SEAL_BYTES];
+    let sealed = holder.with_keys(&[key_id], |keys| {
+        keys.seal_person_row(person(), 1, seal, &content)
+    })??;
+    let opened = holder.with_keys(&[key_id], |keys| {
+        keys.open_person_row(person(), 1, seal, sealed.as_bytes())
+    })??;
+    assert_eq!(opened.as_slice(), content.as_slice());
     let refused = PersonRecordErrorV1::ContextMismatch { ordinal: 3 };
     for lent in [vec![room_key], vec![key_id, other]] {
         let sealed = holder.with_keys(&lent, |keys| {

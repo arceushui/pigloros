@@ -20,6 +20,10 @@ macro_rules! output_stderr {
     }};
 }
 
+#[cfg(target_os = "linux")]
+use piglor_gateway::export_signer::local_signing_gateway;
+use piglor_gateway::export_signer::provision_export_signer;
+use piglor_gateway::export_signer::serve_export_signer;
 use piglor_gateway::local_erasure_composition::{
     LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
 };
@@ -32,7 +36,6 @@ use piglor_gateway::local_fork_service::{
     provision_local_fork_admission_authority, serve_managed_local_fork_admission,
     ManagedLocalForkAdmissionV1,
 };
-use piglor_gateway::local_principal::local_gateway;
 #[cfg(target_os = "linux")]
 use piglor_gateway::local_principal::{
     provision_local_principal_from_credentials, ProvisionOutcomeV1,
@@ -109,6 +112,8 @@ const PROVISION_TRUST_STATE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-trust-state-provision.service";
 const RESET_TRUST_CLOCK_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-trust-clock-reset.service";
+const EXPORT_SIGNER_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-export-signer-provision.service";
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
 #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -131,9 +136,9 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--allow-positive-registration] [--resident-second-place <directory>]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -296,7 +301,8 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
         Some(
             command @ ("provision-local-fork-authority"
             | "provision-local-principal"
-            | "provision-world-bodies"),
+            | "provision-world-bodies"
+            | "provision-export-signer"),
         ) => provision_command(command, args, credential_directory),
         Some(
             command @ ("provision-local-erasure"
@@ -455,6 +461,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     );
     output_stderr!("  provision-local-principal is available only to its installed systemd unit");
     output_stderr!("  provision-world-bodies is available only to its installed systemd unit");
+    output_stderr!("  provision-export-signer is available only to its installed systemd unit");
     output_stderr!("  provision-local-erasure is available only to its installed systemd unit");
     output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
     output_stderr!("  provision-trust-state is available only to its installed systemd unit");
@@ -653,9 +660,10 @@ fn migrate_store_mode(
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
-/// <sqlite-path> [--resident-second-place <directory>]` and
-/// `provision-world-bodies <sqlite-path>`: one-shot provisioning, only under
-/// each command's systemd unit.
+/// <sqlite-path> [--resident-second-place <directory>]`,
+/// `provision-world-bodies <sqlite-path>` and `provision-export-signer
+/// <sqlite-path>`: one-shot provisioning, only under each command's systemd
+/// unit.
 fn provision_command(
     command: &str,
     args: &[String],
@@ -743,9 +751,22 @@ fn unit_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
         "provision-world-bodies" => (WORLD_BODIES_CREDENTIAL_DIRECTORY, |path, directory, _| {
             provision_world_bodies_from_credentials(path, directory)
         }),
-        _ => (PROVISION_CREDENTIAL_DIRECTORY, |path, directory, _| {
+        _ => export_signer_or_fork_provisioner(command),
+    }
+}
+
+/// The unit directory and provisioner of `provision-export-signer`, which
+/// prints the public key line, else of `provision-local-fork-authority`.
+#[cfg(target_os = "linux")]
+fn export_signer_or_fork_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
+    if command == "provision-export-signer" {
+        (EXPORT_SIGNER_CREDENTIAL_DIRECTORY, |path, directory, _| {
+            provision_export_signer(path, directory).map(|line| output_stdout!("{line}"))
+        })
+    } else {
+        (PROVISION_CREDENTIAL_DIRECTORY, |path, directory, _| {
             provision_local_fork_admission_authority(path, directory)
-        }),
+        })
     }
 }
 
@@ -763,6 +784,10 @@ fn provision_store(
         .and_then(|directory| provision(sqlite_path, &directory, second_place).map_err(Into::into))
 }
 
+/// Whether `serve` was given `--require-export-signer`.
+#[derive(Clone, Copy, Debug, Default)]
+struct ExportSignerFlag(bool);
+
 #[derive(Debug)]
 struct ServeArgs {
     addr: SocketAddr,
@@ -770,6 +795,7 @@ struct ServeArgs {
     owntracks_owner_key: Option<PathBuf>,
     require_local_fork_authority: bool,
     require_local_erasure: bool,
+    require_export_signer: ExportSignerFlag,
     owner_store: bool,
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
@@ -781,6 +807,7 @@ impl ServeArgs {
         [
             self.require_local_fork_authority,
             self.require_local_erasure,
+            self.require_export_signer.0,
             self.owner_store,
         ]
         .contains(&true)
@@ -793,6 +820,7 @@ struct ServeFlags {
     owner_key: Option<PathBuf>,
     require_local_fork_authority: bool,
     require_local_erasure: bool,
+    require_export_signer: ExportSignerFlag,
     owner_store: bool,
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
@@ -823,20 +851,31 @@ fn boolean_serve_flag<'a>(
             &mut flags.require_local_erasure,
             "Local erasure option may be specified once",
         )),
-        _ => owner_store_flag(flags, arg),
+        _ => export_signer_or_owner_store_flag(flags, arg),
     }
 }
 
-/// The `--owner-store` flag, which every build recognizes and only a build that
-/// composes the owner store accepts.
-fn owner_store_flag<'a>(
+/// The `--require-export-signer` flag, or the `--owner-store` flag, which
+/// every build recognizes and only a build that composes the owner store
+/// accepts.
+fn export_signer_or_owner_store_flag<'a>(
     flags: &'a mut ServeFlags,
     arg: &str,
 ) -> Option<(&'a mut bool, &'static str)> {
-    (arg == "--owner-store").then_some((
-        &mut flags.owner_store,
-        "Owner store option may be specified once",
-    ))
+    [
+        (
+            "--require-export-signer",
+            &mut flags.require_export_signer.0,
+            "Export signer option may be specified once",
+        ),
+        (
+            "--owner-store",
+            &mut flags.owner_store,
+            "Owner store option may be specified once",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, flag, repeated)| (name == arg).then_some((flag, repeated)))
 }
 
 /// A `serve` option that takes a path, with the errors of its repetition and
@@ -911,6 +950,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         owner_key: None,
         require_local_fork_authority: false,
         require_local_erasure: false,
+        require_export_signer: ExportSignerFlag::default(),
         owner_store: false,
         registration: PositiveRegistrationV1::Refused,
         resident_second_place: None,
@@ -945,6 +985,10 @@ fn sqlite_requirement(flags: &ServeFlags) -> Option<&'static str> {
         (
             flags.require_local_erasure,
             "Local erasure requires an SQLite path",
+        ),
+        (
+            flags.require_export_signer.0,
+            "--require-export-signer requires an SQLite path",
         ),
     ]
     .into_iter()
@@ -988,6 +1032,14 @@ fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static 
         .filter(|_| !has_sqlite_path)
         .or_else(|| owner_store_refusal(flags, has_sqlite_path, OWNER_STORE_COMPILED))
         .or_else(|| second_place_refusal(flags))
+        .or_else(|| export_signer_refusal(flags))
+}
+
+/// The error of `--require-export-signer` given with the owner store, which
+/// loads no export key.
+fn export_signer_refusal(flags: &ServeFlags) -> Option<&'static str> {
+    (flags.owner_store && flags.require_export_signer.0)
+        .then_some("--require-export-signer cannot be combined with --owner-store")
 }
 
 /// The error of a second place named for a serve that can't hold resident
@@ -1016,6 +1068,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         owntracks_owner_key: flags.owner_key,
         require_local_fork_authority: flags.require_local_fork_authority,
         require_local_erasure: flags.require_local_erasure,
+        require_export_signer: flags.require_export_signer,
         owner_store: flags.owner_store,
         registration: flags.registration,
         resident_second_place: flags.resident_second_place,
@@ -1266,8 +1319,8 @@ async fn serve_owner_store(
 /// Serve the Fork-admission deployment when it requires the Local Fork
 /// authority (parsing already required its `SQLite` store), else the HTTP
 /// Gateway alone. `credentials` is the validated serve unit directory, given
-/// exactly when the serve requires the Local Fork authority or the Local
-/// erasure authority.
+/// exactly when the serve requires the Local Fork authority, the Local
+/// erasure authority or the export signer.
 async fn serve_locked(
     request: &ServeRequest,
     composition: GatewayServeCompositionV1,
@@ -1293,9 +1346,14 @@ async fn serve_locked(
         #[cfg(not(target_os = "linux"))]
         Some(_) => Err("fork admission requires Linux Unix peer credentials".into()),
         None => {
+            let export_signer = credentials.filter(|_| request.args.require_export_signer.0);
             serve_http(
                 request,
-                (composition, local_erasure_inputs(request, credentials)),
+                (
+                    composition,
+                    local_erasure_inputs(request, credentials),
+                    export_signer,
+                ),
                 owner_key,
                 shutdown,
                 environment,
@@ -1320,13 +1378,13 @@ const fn host_store(owner_key: Option<&OwnTracksOwnerKey>) -> GatewayHostStoreV1
 }
 
 /// The Local erasure inputs of a plain HTTP serve: present exactly when it
-/// requires the Local erasure authority, the only reason a plain HTTP serve
-/// has a credential directory (parsing already required its `SQLite`
-/// store).
+/// requires the Local erasure authority (parsing already required its
+/// `SQLite` store).
 fn local_erasure_inputs<'a>(
     request: &'a ServeRequest,
     credentials: Option<&'a Path>,
 ) -> Option<LocalErasureServeInputsV1<'a>> {
+    let credentials = credentials.filter(|_| request.args.require_local_erasure);
     request.args.sqlite_path.as_deref().zip(credentials).map(
         |(sqlite_path, credential_directory)| LocalErasureServeInputsV1 {
             sqlite_path,
@@ -1376,15 +1434,16 @@ fn open_bound_host(
 /// refuses startup, never falling back to the closed one (D9 on #1413).
 async fn serve_http(
     request: &ServeRequest,
-    (composition, erasure): (
+    (composition, erasure, export_signer): (
         GatewayServeCompositionV1,
         Option<LocalErasureServeInputsV1<'_>>,
+        Option<&Path>,
     ),
     owner_key: Option<&OwnTracksOwnerKey>,
     shutdown: impl Future<Output = ()> + Send + 'static,
     environment: LedgerEnvironment,
 ) -> Result<(), RunError> {
-    let (host, mode, erasure) = LocalErasureServeV1::for_serve(erasure)
+    let (mut host, mode, erasure) = LocalErasureServeV1::for_serve(erasure)
         .map_err(RunError::from)
         .and_then(|erasure| {
             #[cfg(target_os = "linux")]
@@ -1392,10 +1451,23 @@ async fn serve_http(
                 erasure.naming_second_place(request.args.resident_second_place.as_deref());
             open_bound_host(request, composition, owner_key, erasure)
         })?;
-    let (ledger_view, ledger_write) = load_ledger_with_environment(environment)?;
-    // D1 on #302: every protected route requires the Local Principal the
-    // store records; an unprovisioned store answers them `401`.
-    let gateway = local_gateway(host, owner_key, &mode, request.args.registration)?;
+    let in_memory = request.args.sqlite_path.is_none();
+    let (gateway, (ledger_view, ledger_write)) =
+        serve_export_signer(&mut host, in_memory, export_signer)
+            .map_err(RunError::from)
+            .and_then(|export_signer| {
+                load_ledger_with_environment(environment)
+                    .map_err(RunError::from)
+                    .and_then(|ledger| {
+                        // Every protected route requires the Local Principal
+                        // the store records; an unprovisioned store answers
+                        // them `401`.
+                        let signing = (request.args.registration, export_signer);
+                        local_signing_gateway(host, owner_key, &mode, signing)
+                            .map(|gateway| (gateway, ledger))
+                            .map_err(RunError::from)
+                    })
+            })?;
     serve_gateway(
         gateway,
         &mode,
@@ -1436,6 +1508,7 @@ async fn serve_fork_admission(
                 .then_some(Path::new(DEPLOYMENT_TRUST_STATE_PATH)),
             registration: request.args.registration,
             resident_second_place: request.args.resident_second_place.as_deref(),
+            require_export_signer: request.args.require_export_signer.0,
         },
         shutdown,
     )
@@ -1758,6 +1831,7 @@ mod tests {
             owner_key: None,
             require_local_fork_authority: false,
             require_local_erasure: false,
+            require_export_signer: ExportSignerFlag::default(),
             owner_store: true,
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
@@ -2326,6 +2400,10 @@ mod tests {
                 "provision-local-fork-authority",
                 "/run/credentials/piglor-gateway-fork-admission-provision.service",
             ),
+            (
+                "provision-export-signer",
+                "/run/credentials/piglor-gateway-export-signer-provision.service",
+            ),
         ] {
             assert_eq!(unit_provisioner(command).0, directory);
         }
@@ -2337,6 +2415,7 @@ mod tests {
             "provision-local-fork-authority <sqlite-path>",
             "provision-local-principal <sqlite-path>",
             "provision-world-bodies <sqlite-path>",
+            "provision-export-signer <sqlite-path>",
             "provision-local-erasure <sqlite-path>",
             "advance-trust-policy <absolute-tps1-path>",
             "provision-trust-state <absolute-tps1-path>",
@@ -3920,6 +3999,7 @@ fn local_request(
             owntracks_owner_key: owner_key.map(Path::to_path_buf),
             require_local_fork_authority: false,
             require_local_erasure: false,
+            require_export_signer: ExportSignerFlag::default(),
             owner_store: false,
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
@@ -3955,4 +4035,111 @@ async fn serve_with_owntracks(
         LedgerEnvironment::default(),
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod export_signer_tests {
+    use super::*;
+    use rand::RngExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// A protected credential directory holding a new export signer seed.
+    fn credentials() -> std::io::Result<tempfile::TempDir> {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let mut seed = [0_u8; 32];
+        rand::rng().fill(&mut seed);
+        let path = directory
+            .path()
+            .join(pos_local_erasure_loader::GATEWAY_EXPORT_SIGNER_CREDENTIAL_NAME);
+        std::fs::write(&path, seed)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn the_export_signer_flag_needs_sqlite_and_is_given_once() -> TestResult {
+        let flags =
+            |rest: &[&str]| -> Vec<String> { rest.iter().map(ToString::to_string).collect() };
+        let refused = |rest: &[&str]| {
+            parse_serve_args(&flags(rest))
+                .err()
+                .map(|error| error.to_string())
+        };
+        let flag = "--require-export-signer";
+        assert_eq!(
+            refused(&[flag]).as_deref(),
+            Some("--require-export-signer requires an SQLite path")
+        );
+        assert_eq!(
+            refused(&["127.0.0.1:0", "gateway.db", flag, flag]).as_deref(),
+            Some("Export signer option may be specified once")
+        );
+        let parsed = parse_serve_args(&flags(&["127.0.0.1:0", "gateway.db", flag]))?;
+        assert!(parsed.require_export_signer.0);
+        assert!(!parsed.require_local_erasure);
+        assert!(parsed.uses_credentials());
+
+        let mut owner = parse_serve_flags(&flags(&[flag, "--owner-store"]))?;
+        assert_eq!(
+            export_signer_refusal(&owner),
+            Some("--require-export-signer cannot be combined with --owner-store")
+        );
+        owner.owner_store = false;
+        assert_eq!(export_signer_refusal(&owner), None);
+
+        let mut request = local_request("127.0.0.1:0".parse()?, Some("gateway.db"), None);
+        request.args.require_export_signer.0 = true;
+        let directory = Path::new(GATEWAY_CREDENTIAL_DIRECTORY);
+        assert!(local_erasure_inputs(&request, Some(directory)).is_none());
+        request.args.require_local_erasure = true;
+        assert!(local_erasure_inputs(&request, Some(directory)).is_some());
+        Ok(())
+    }
+
+    /// The unit's provisioner registers the key of its credential, and only
+    /// that key then starts the Gateway.
+    #[tokio::test]
+    async fn serve_requires_the_key_that_provision_export_signer_registered() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("gateway.db");
+        let sqlite_path = database.to_str().ok_or("temporary path is not UTF-8")?;
+        let addr: SocketAddr = "127.0.0.1:0".parse()?;
+        serve(addr, Some(sqlite_path), async {}).await?;
+        let (held, other) = (credentials()?, credentials()?);
+        let mut request = local_request(addr, Some(sqlite_path), None);
+        request.args.require_export_signer.0 = true;
+        let start = |credentials: &Path| {
+            let credentials = credentials.to_path_buf();
+            let request = &request;
+            async move {
+                serve_request(
+                    request,
+                    Some(&credentials),
+                    async {},
+                    LedgerEnvironment::default(),
+                )
+                .await
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+            }
+        };
+        assert!(start(held.path())
+            .await
+            .contains("no active export signing key"));
+        let (_, provision) = unit_provisioner("provision-export-signer");
+        provision(sqlite_path, held.path(), None)?;
+        assert_eq!(start(held.path()).await, "");
+        assert!(start(other.path())
+            .await
+            .contains("not the store's active export signing key"));
+        assert!(provision(sqlite_path, directory.path(), None).is_err());
+        Ok(())
+    }
 }

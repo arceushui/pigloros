@@ -70,6 +70,7 @@ The reason is in the journal, mostly on a line that starts with `Error:`.
 | `store execution-mode lock is unavailable` | Run `ls -l /var/lib/pigloros/gateway.db`. A link to `restore-interrupted/...`: [a restore was interrupted](#an-interrupted-restore). Otherwise another command holds the database, for example a backup or a restore. Wait for it, then start |
 | `erasure host recovery failed` | The database couldn't be opened. Check that the erasure drop-in is installed if the database holds erasure requests. Otherwise [restore](#restore) |
 | `local erasure bundle ...` or `erasure trust anchor was rotated` | [Local erasure authority](../apps/piglor-gateway/README.md#local-erasure-authority) |
+| `no active export signing key`, `not the store's active export signing key`, `the export signer credential ...`, or the unit can't load `pigloros.gateway-export-signer` | Make the seed if the host has none, and register it with `piglor-gateway-export-signer-provision.service` ([export signing key](../apps/piglor-gateway/README.md#export-signing-key)). Then start |
 | `authority record is unreadable or conflicts` | [Restore](#restore) |
 | `air-gapped-no-route refused` | The unit was changed. Install the shipped Air-Gapped unit again |
 | `the database is newer than this program`, or `the database was not made by this version of the program` | Nothing was written, and this release can't convert the database. Install the program that made it, or [restore](#restore) a backup that this program made |
@@ -256,7 +257,10 @@ Then:
    [A start that is refused](#a-start-that-is-refused). If the signer of the erasure bundle was
    changed after the backup, the bundle may not match: provision and sign it again
    ([how](../apps/piglor-gateway/README.md#local-erasure-authority)). A database from before Local
-   erasure was provisioned needs the same.
+   erasure was provisioned needs the same. If the export signing key was first registered or
+   replaced after the backup, start `piglor-gateway-export-signer-provision.service` before the
+   Gateway. It registers the host's seed again. Give whoever checks your exports the line that it
+   prints if it differs from the one that they have.
 2. **Repeat every erasure made after the backup.** The restore has undone them: only what was
    sealed under a destroyed person key stays unreadable. For each one on
    your record sheet, the person asks for the erasure again through their client, whether or not
@@ -421,8 +425,8 @@ Switch the old host off for good. You need, from off the host: the newest backup
 the program, your documents and TPS1 files, and what the
 [resident keys guide](resident-keys-operator-guide.md#what-to-keep-and-where) lists.
 
-Gone with the host, and to be made again: the encrypted credentials, the erasure signer, the trust
-state and the resident key file.
+Gone with the host, and to be made again: the encrypted credentials, the erasure signer, the export
+signing key, the trust state and the resident key file.
 
 1. Set the new host up as in
    [Installing on a host](../apps/piglor-gateway/README.md#installing-on-a-host): program, units,
@@ -442,7 +446,9 @@ state and the resident key file.
 5. Make a new erasure signer and run `provision-local-erasure` with a higher `--signer-epoch`
    ([how](../apps/piglor-gateway/README.md#local-erasure-authority)); sign and install the bundle
    and the drop-in. The README also says what to do when this is refused because an erasure was
-   still running.
+   still running. The drop-in also needs a new
+   [export signing key](../apps/piglor-gateway/README.md#export-signing-key): make and register it,
+   and give its new public key line to whoever checks your exports.
 6. Resident keys: follow the [guide](resident-keys-operator-guide.md#a-restore). Without a copy of
    the key file, [start again](resident-keys-operator-guide.md#starting-again): every Preference and
    OptionSpec whose key is lost reads `410 deleted` from then on, and the command says how many.

@@ -7,7 +7,8 @@ use std::num::NonZeroU64;
 use ciborium::Value;
 use pos_core::{
     CorrelationId, EntityId, EventId, GatewayRevisionKeyV1, GatewayRevisionKindV1, KeyIdentityV1,
-    KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1, TimelineId, WallTime,
+    KeyRoleV1, Kind, PersonRowKeyV1, Seq, TimelineEventEnvelopeInputV1, TimelineId, WallTime,
+    MAX_EXPORT_SEAL_BYTES, MAX_EXPORT_SEAL_ROW_BYTES,
 };
 use ulid::Ulid;
 
@@ -89,6 +90,15 @@ const OPTION_RECORD: &str = "
     01020304050607080250a0a1a2a3a4a5a6a7a8a9aaabacadaeaf1903e85820606162
     636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f5556499491
     e50a776eb2b04d19da5ee291fcfaf457f5";
+
+/// An export seal's row: the same person, epoch, salt and plaintext as the
+/// Preference row, with kind 3, the seal id `b0..bf` and revision 1.
+const SEAL_RECORD: &str = "
+    8b44505256310178287375626a6563743a3030303130323033303430353036303730
+    38303930613062306330643065306650000102030405060708090a0b0c0d0e0f0001
+    0350b0b1b2b3b4b5b6b7b8b9babbbcbdbebf015820606162636465666768696a6b6c
+    6d6e6f707172737475767778797a7b7c7d7e7f55b5351a6c0267a19cfbb1043476af
+    a15d38bd1a84a1";
 
 fn hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text
@@ -320,7 +330,7 @@ fn rows_match_the_check_values() -> TestResult {
         assert_eq!(read, sealed);
         assert_eq!(read.person_id(), person());
         assert_eq!(read.epoch(), epoch);
-        assert_eq!(read.revision(), revision);
+        assert_eq!(read.revision(), revision.into());
         assert_eq!(read.decrypt(key, revision)?.as_slice(), b"hello");
     }
     Ok(())
@@ -701,7 +711,7 @@ fn a_row_that_breaks_a_rule_is_not_read() -> TestResult {
         (4, uint(1), invalid(4)),
         (5, uint(0), invalid(5)),
         (6, uint(0), invalid(6)),
-        (6, uint(3), invalid(6)),
+        (6, uint(4), invalid(6)),
         (6, uint(257), invalid(6)),
         (7, zeros(16), invalid(7)),
         (7, uint(1), encoding(7)),
@@ -770,6 +780,121 @@ fn a_row_is_at_most_256_kib() -> TestResult {
         let read = PersonRowV1::from_bytes(&vec![0; length]);
         assert_eq!(read.map(|_| ()), refusal);
     }
+    Ok(())
+}
+
+fn export_seal() -> PersonRowKeyV1 {
+    PersonRowKeyV1::ExportSeal(run(0xb0))
+}
+
+#[test]
+fn an_export_seal_row_matches_its_check_value() -> TestResult {
+    let material = material()?;
+    let key = person_key(&material);
+    let sealed = PersonRowV1::encrypt_with_salt(key, export_seal(), &salt(), b"hello")?;
+    assert_eq!(sealed.as_bytes(), hex(SEAL_RECORD));
+    let read = PersonRowV1::from_bytes(&hex(SEAL_RECORD))?;
+    assert_eq!(read, sealed);
+    assert_eq!(read.person_id(), person());
+    assert_eq!(read.epoch(), 1);
+    assert_eq!(read.revision(), export_seal());
+    assert_eq!(read.decrypt(key, export_seal())?.as_slice(), b"hello");
+
+    let original = hex(SEAL_RECORD);
+    for index in 0..original.len() {
+        for change in 1..=u8::MAX {
+            let mut changed = original.clone();
+            changed[index] ^= change;
+            let opened = PersonRowV1::from_bytes(&changed)
+                .and_then(|row| row.decrypt(key, export_seal()).map(|_| ()));
+            assert!(opened.is_err(), "byte {index} xor {change}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_export_seal_opens_only_in_its_own_context() -> TestResult {
+    let material = material()?;
+    let key = person_key(&material);
+    let row = PersonRowV1::from_bytes(&hex(SEAL_RECORD))?;
+    let open = |key: PersonKeyV1<'_>, named: PersonRowKeyV1| row.decrypt(key, named).map(|_| ());
+    let same_id = revision(GatewayRevisionKindV1::Preference, 0xb0, 1);
+    let other_id = PersonRowKeyV1::ExportSeal(run(0xb1));
+    let other = EntityId::from_ulid(Ulid::from_bytes(run(1)));
+    let other_person = PersonKeyV1 {
+        person: other,
+        ..key
+    };
+    assert_eq!(open(key, export_seal()), Ok(()));
+    assert_eq!(open(key, same_id.into()), mismatch(6));
+    assert_eq!(open(key, other_id), mismatch(7));
+    assert_eq!(open(other_person, export_seal()), mismatch(3));
+    assert_eq!(
+        open(PersonKeyV1 { epoch: 2, ..key }, export_seal()),
+        mismatch(5)
+    );
+    let preference_row = PersonRowV1::from_bytes(&hex(PREFERENCE_RECORD))?;
+    let as_seal = PersonRowKeyV1::ExportSeal(run(0x90));
+    assert_eq!(
+        preference_row.decrypt(key, as_seal).map(|_| ()),
+        mismatch(6)
+    );
+
+    // Rewritten to name the other context, only authentication refuses it.
+    let owner = Value::Text(subject_owner_id(other)?);
+    let renamed = replaced(
+        &changed(SEAL_RECORD, 2, owner)?,
+        3,
+        Value::Bytes(other.inner().to_bytes().to_vec()),
+    )?;
+    let moved = Value::Bytes(run::<16>(0xb1).to_vec());
+    for (bytes, key, named) in [
+        (renamed, other_person, export_seal()),
+        (changed(SEAL_RECORD, 6, uint(1))?, key, same_id.into()),
+        (changed(SEAL_RECORD, 7, moved)?, key, other_id),
+        (changed(PREFERENCE_RECORD, 6, uint(3))?, key, as_seal),
+    ] {
+        let row = PersonRowV1::from_bytes(&bytes)?;
+        assert_eq!(row.decrypt(key, named).map(|_| ()), AUTHENTICATION);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_export_seal_row_that_breaks_a_rule_is_not_read_or_sealed() -> TestResult {
+    let read = |bytes: &[u8]| PersonRowV1::from_bytes(bytes).map(|_| ());
+    assert_eq!(read(&changed(SEAL_RECORD, 7, zeros(16))?), invalid(7));
+    assert_eq!(read(&changed(SEAL_RECORD, 8, uint(0))?), invalid(8));
+    assert_eq!(read(&changed(SEAL_RECORD, 8, uint(2))?), invalid(8));
+    let material = material()?;
+    let zero = PersonRowKeyV1::ExportSeal([0; 16]);
+    let sealed = PersonRowV1::encrypt(person_key(&material), zero, b"x");
+    assert_eq!(sealed.map(|_| ()), invalid(7));
+    Ok(())
+}
+
+#[test]
+fn an_export_seal_row_is_at_most_4_mib() -> TestResult {
+    let material = material()?;
+    let key = person_key(&material);
+    let seal = |length| PersonRowV1::encrypt(key, export_seal(), &vec![0; length]);
+    let overhead = seal(65_536)?.as_bytes().len() - 65_536;
+    // The host's bound on a seal leaves room for its row.
+    assert!(overhead <= MAX_EXPORT_SEAL_ROW_BYTES - MAX_EXPORT_SEAL_BYTES);
+    let largest = MAX_EXPORT_SEAL_ROW_BYTES - overhead;
+    let sealed = seal(largest)?;
+    assert_eq!(sealed.as_bytes().len(), MAX_EXPORT_SEAL_ROW_BYTES);
+    let read = PersonRowV1::from_bytes(sealed.as_bytes())?;
+    assert_eq!(read.decrypt(key, export_seal())?.len(), largest);
+    assert_eq!(seal(largest + 1).map(|_| ()), exceeded(11));
+    let mut over = sealed.as_bytes().to_vec();
+    over.push(0);
+    assert_eq!(PersonRowV1::from_bytes(&over).map(|_| ()), exceeded(11));
+    // A row that names a revision keeps the revision's bound.
+    let above = seal(MAX_PERSON_ROW_BYTES)?;
+    let renamed = replaced(above.as_bytes(), 6, uint(1))?;
+    assert_eq!(PersonRowV1::from_bytes(&renamed).map(|_| ()), exceeded(11));
     Ok(())
 }
 

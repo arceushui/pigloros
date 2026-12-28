@@ -175,6 +175,7 @@ pub mod erasure_fence_reconcile;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod erasure_fence_rows;
 mod erasure_fence_writers;
+mod export_seal;
 mod fork_attribution_authority_import;
 mod fork_attribution_issuer_policy;
 mod fork_code_two_read;

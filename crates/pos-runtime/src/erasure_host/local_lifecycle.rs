@@ -27,7 +27,7 @@ use super::{
 };
 
 /// The record tags handled by the startup sweep.
-const SWEPT_TAGS: [&str; 7] = ["ELS1", "ELO1", "ELAD1", "ELCG1", "ELNEG1", "ELRP1", "ELGR1"];
+const SWEPT_TAGS: [&str; 7] = ["ELS1", "ELO1", "ELAD1", "ELCG1", "ELNEG1", "ELRP1", "ELGR2"];
 
 /// The most objects one startup sweep reads and deletes per tag.
 const SWEEP_MAX: usize = 4_096;
@@ -337,7 +337,7 @@ impl ErasureCommandSenderV1<'_> {
     /// The startup sweep of unreferenced erasure objects, or `None` when it
     /// was skipped.
     ///
-    /// It deletes at most 4,096 ELS1, ELO1, ELAD1, ELCG1, ELNEG1, ELRP1 and ELGR1
+    /// It deletes at most 4,096 ELS1, ELO1, ELAD1, ELCG1, ELNEG1, ELRP1 and ELGR2
     /// objects and keeps:
     /// - the purpose-2 ELS1 each receipt of every installed request names
     ///   as its signature;
