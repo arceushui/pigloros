@@ -237,6 +237,7 @@ mod plugin_trust_registry_schema;
 pub mod qualified_host_store;
 mod registry_durability;
 mod resident_keys;
+mod store_version;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -2391,7 +2392,8 @@ impl SqliteStore {
     }
 
     fn finish_open(&mut self, initialize_schema: bool, read_only: bool) -> Result<(), CoreError> {
-        self.prepare_schema(initialize_schema, read_only)?;
+        store_version::require_store_version(&self.conn)
+            .and_then(|()| self.prepare_schema(initialize_schema, read_only))?;
         self.validate_event_signature_schema()?;
         self.validate_event_sequence_invariant()?;
         // WAL initialization may advance this connection's data_version. The
@@ -2405,7 +2407,7 @@ impl SqliteStore {
         self.should_initialize_schema(initialize)
             .and_then(|should_initialize| {
                 if should_initialize {
-                    self.init_schema()
+                    self.create_store()
                 } else {
                     self.validate_erasure_schema()
                 }
@@ -2566,9 +2568,7 @@ impl SqliteStore {
     fn init_schema(&self) -> Result<(), CoreError> {
         self.conn
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             CREATE TABLE IF NOT EXISTS timelines (
+                "CREATE TABLE IF NOT EXISTS timelines (
                  id          TEXT PRIMARY KEY,
                  name        TEXT,
                  mode        TEXT NOT NULL,
@@ -21438,6 +21438,7 @@ mod tests {
             let conn = Connection::open(file.path()).test_ok();
             conn.execute("CREATE TABLE events (unexpected_column INTEGER)", [])
                 .test_ok();
+            conn.execute_batch("PRAGMA user_version = 1").test_ok();
         }
 
         let result = SqliteStore::open(file.path().to_str().test_ok());
@@ -21477,6 +21478,7 @@ mod tests {
             {
                 let conn = Connection::open(file.path()).test_ok();
                 conn.execute(schema, []).test_ok();
+                conn.execute_batch("PRAGMA user_version = 1").test_ok();
             }
             let error = SqliteStore::open(file.path().to_str().test_ok())
                 .err()

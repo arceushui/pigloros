@@ -16,6 +16,17 @@ pub enum ConsentAppendRefusalV1 {
     CommitRolledBack,
 }
 
+/// Why a database of another store version was refused before anything was written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum StoreVersionRefusalV1 {
+    #[error("the database is newer than this program: its store version is {found}")]
+    Newer { found: i64 },
+    #[error(
+        "the database was not made by this version of the program: its store version is {found}"
+    )]
+    NotThisVersion { found: i64 },
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("timeline not found: {0}")]
@@ -111,6 +122,10 @@ pub enum CoreError {
     /// refused before its operation began. Nothing was read or written.
     #[error("protected store busy")]
     StoreBusy,
+
+    /// The database has another store version. Nothing was written.
+    #[error(transparent)]
+    StoreVersion(#[from] StoreVersionRefusalV1),
 }
 
 #[cfg(test)]

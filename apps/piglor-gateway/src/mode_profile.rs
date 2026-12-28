@@ -153,6 +153,9 @@ pub enum GatewayModeErrorV1 {
          omits it"
     )]
     PrincipalNetworkRefused,
+    /// The database has another store version.
+    #[error(transparent)]
+    StoreVersion(#[from] pos_core::StoreVersionRefusalV1),
 }
 
 /// The closed set of compiled Gateway execution-mode profile identifiers.
@@ -1074,6 +1077,8 @@ pub(crate) const fn refuse_air_gapped(
 /// The non-blocking advisory lock on `<sqlite-path>.gateway-mode.lock`
 /// (ADR-134 §8): `serve` and every offline writer hold it shared for their
 /// lifetime; `migrate-mode` holds it exclusive. Neither waits.
+///
+/// Taking it refuses a database of another store version.
 #[derive(Debug)]
 pub struct GatewayModeStoreLockV1 {
     _file: std::fs::File,
@@ -1128,6 +1133,12 @@ impl GatewayModeStoreLockV1 {
                     locked.ok().map(|()| Self { _file: file })
                 })
                 .ok_or(GatewayModeErrorV1::StoreLockUnavailable)
+        })
+        .and_then(|lock| {
+            // Commands take this lock before the store, so they report the refusal.
+            pos_store::sqlite::SqliteStore::refuse_other_store_version(sqlite_path)
+                .map(|()| lock)
+                .map_err(GatewayModeErrorV1::from)
         })
     }
 }

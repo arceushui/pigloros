@@ -744,6 +744,7 @@ fn sqlite_read_only_open_rejects_missing_signature_or_origin_columns(
             .ok_or("temporary database path is not UTF-8")?;
         let connection = rusqlite::Connection::open(path)?;
         connection.execute_batch(schema)?;
+        connection.execute_batch("PRAGMA user_version = 1")?;
         drop(connection);
         assert!(matches!(
             SqliteStore::open_read_only(path),

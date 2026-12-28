@@ -1341,7 +1341,7 @@ mod tests {
                 "{repair}"
             );
         }
-        closed(installed_repaired("PRAGMA user_version = 0")?.open()?)?;
+        closed(installed_repaired("PRAGMA application_id = 0")?.open()?)?;
         Ok(())
     }
 

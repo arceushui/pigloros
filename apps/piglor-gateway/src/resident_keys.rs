@@ -103,6 +103,8 @@ pub enum ResidentCommandErrorV1 {
     NoDatabase,
     #[error("The database can't be used. Check that it is the Gateway's database, that it isn't damaged and that the Gateway is stopped, then run this again.")]
     Database,
+    #[error(transparent)]
+    StoreVersion(pos_core::StoreVersionRefusalV1),
     #[error("Refused, nothing was changed: the second place is {source_found}, mounted at {mount_point_found}, which isn't what you gave. Check that the right disk is mounted, then run this again with what show-second-place prints.")]
     PlaceDiffers {
         source_found: String,
@@ -199,6 +201,7 @@ impl ResidentCommandErrorV1 {
                 other,
                 Self::NoDatabase
                     | Self::Database
+                    | Self::StoreVersion(_)
                     | Self::NoTerminal
                     | Self::Terminal(_)
                     | Self::CopyFile(_)

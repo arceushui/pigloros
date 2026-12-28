@@ -40,7 +40,7 @@ type Refusal = OwnerStoreCompositionErrorV1;
 const MAIN: &str = "store.db";
 const CHILD: &str = ".pigloros-store-namespace-v1";
 const KEPT: &str = "store.db.kept";
-const NO_SETUP: &str = "PRAGMA user_version = 0";
+const NO_SETUP: &str = "PRAGMA application_id = 0";
 const LEASE_HELD: Refusal = Refusal::Lease(GatewayConsentLeaseErrorV1::LeaseHeld);
 const UNAVAILABLE: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Unavailable);
 const QUARANTINED: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Quarantined);
