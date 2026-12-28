@@ -2740,3 +2740,178 @@ async fn a_served_revision_shows_in_no_file_or_printed_line() -> TestResult {
     }
     Ok(())
 }
+
+/// No refusal of a Preference create or read gives its content back.
+#[tokio::test]
+async fn an_error_answer_holds_no_content() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let weight = |value: Value| json!({"dimension": "quokka", "weight_micro": value});
+        let create = |weights: Vec<Value>| Some(json!({"schema_version": 1, "weights": weights}));
+        let refused = [
+            // The key of the first request, with other content.
+            ("first", create(vec![weight(json!(7))])),
+            ("twice", create(vec![weight(json!(5)), weight(json!(5))])),
+            ("text", create(vec![weight(json!("quokka"))])),
+        ];
+        for (key, body) in refused {
+            let (status, problem) =
+                call_under(&serving.app, "POST", "/v1/preferences", body, key).await?;
+            assert!(status.is_client_error(), "{key}: {status}");
+            assert!(!problem.to_string().contains("quokka"), "{problem}");
+        }
+
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::GONE);
+        assert!(!problem.to_string().contains("quokka"), "{problem}");
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// The digest of `value` under `domain`, as someone who knows the contract
+/// computes it.
+fn guessed(domain: &str, value: Vec<ciborium::Value>) -> TestResult<[u8; 32]> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&ciborium::Value::Array(value), &mut bytes)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&bytes);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Whether the database or its write-ahead log holds `digest`, as bytes or as
+/// hex text.
+fn stores_digest(host: &Host, digest: [u8; 32]) -> TestResult<bool> {
+    let database = &host.world.fixture.path;
+    let written = [
+        fs::read(database)?,
+        fs::read(format!("{database}-wal")).unwrap_or_default(),
+    ];
+    let hex = blake3::Hash::from_bytes(digest).to_hex();
+    Ok(written
+        .iter()
+        .any(|bytes| shows(bytes, &digest) || shows(bytes, hex.as_bytes())))
+}
+
+/// Someone who guesses a Preference's content, and knows all else about its
+/// revision but the blind, finds none of the digests of that guess in the
+/// store, before the erasure or after it.
+#[tokio::test]
+async fn a_guess_without_the_blind_matches_no_stored_digest() -> TestResult {
+    use ciborium::Value as Cbor;
+
+    let host = Host::new()?;
+    let subject = actor()?.to_string();
+    let stopped = {
+        let serving = host.serve()?;
+        let created = serving.created_preference("first").await?;
+        let blind = blake3::Hash::from_hex(created["blind"].as_str().ok_or("no blind")?)?;
+        let id = created["id"].as_str().ok_or("no revision id")?;
+        let schema = "urn:pigloros:gateway:v1:schema:preference-revision";
+        let entries = Cbor::Array(vec![Cbor::Array(vec![
+            Cbor::Text("quokka".into()),
+            Cbor::Integer(5.into()),
+        ])]);
+        let content = vec![
+            Cbor::Text(schema.into()),
+            Cbor::Integer(1.into()),
+            Cbor::Text(id.into()),
+            Cbor::Integer(1.into()),
+            Cbor::Null,
+            Cbor::Text(subject.clone()),
+            entries.clone(),
+        ];
+        let request = vec![
+            Cbor::Text(schema.into()),
+            Cbor::Integer(1.into()),
+            Cbor::Null,
+            Cbor::Text(subject.clone()),
+            entries,
+        ];
+        let with_blind = |mut parts: Vec<Cbor>| {
+            parts.push(Cbor::Bytes(blind.as_bytes().to_vec()));
+            parts
+        };
+
+        // With the blind the guess is exact, and the search finds it.
+        let revision = "PiglorOS.GatewayPreferenceRevision.v2";
+        let digest = guessed(revision, with_blind(content.clone()))?;
+        let shown = blake3::Hash::from_bytes(digest).to_hex();
+        assert_eq!(created["digest"].as_str(), Some(shown.as_str()));
+        let asked = guessed(
+            "PiglorOS.GatewayRevisionRequest.v2",
+            with_blind(request.clone()),
+        )?;
+        assert!(stores_digest(&host, digest)?);
+        assert!(stores_digest(&host, asked)?);
+
+        let guesses = [
+            guessed("PiglorOS.GatewayPreferenceRevision.v1", content.clone())?,
+            guessed(revision, content)?,
+            guessed("PiglorOS.GatewayRevisionRequest.v1", request.clone())?,
+            guessed("PiglorOS.GatewayRevisionRequest.v2", request)?,
+        ];
+        for guess in guesses {
+            assert!(!stores_digest(&host, guess)?);
+        }
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        for guess in guesses {
+            assert!(!stores_digest(&host, guess)?);
+        }
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A key that waits to be destroyed, while no erasure holds its person's
+/// subject, isn't replaced: the write answers a retryable 503.
+#[tokio::test]
+async fn a_pending_key_of_an_unheld_subject_answers_a_write_with_503() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let key_id = serving.person_key(actor()?).await?;
+        // An erasure holds the subject before it begins to destroy a key, so
+        // the step is made here without one.
+        let logged = Hash::from_bytes([9; 32]);
+        in_executor(&serving.gateway.store, move |rows| {
+            let destruction = ResidentPersonDestructionV1::LogEntry(logged);
+            rows.begin_resident_person_key_destruction(key_id, destruction)
+        })
+        .await
+        .ok_or("not begun")?;
+
+        let (status, problem) = serving.create_preference_under("second").await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("temporarily-unavailable")
+            )
+        );
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::DestructionPending)
+        );
+        let revisions: i64 = rusqlite::Connection::open(&host.world.fixture.path)?.query_row(
+            "SELECT COUNT(*) FROM gateway_revisions",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(revisions, 1);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}

@@ -945,3 +945,116 @@ async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() 
     stopped?;
     Ok(())
 }
+
+/// Set only in the child of
+/// [`a_grants_purpose_shows_in_no_file_or_printed_line`], to the file that it
+/// writes once it has run.
+const RAN_FILE: &str = "PIGLOROS_TEST_PURPOSE_RAN";
+
+/// Each form in which the purpose field of a grant of [`BOTH`] could show in
+/// clear: its bytes, their hex and their `Debug` list.
+fn purpose_forms() -> TestResult<Vec<Vec<u8>>> {
+    use std::fmt::Write as _;
+
+    let mut forms = Vec::new();
+    for purpose in PURPOSES {
+        let plaintext = consent_purpose_plaintext(purpose)?;
+        let hex = plaintext.iter().fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").ok();
+            hex
+        });
+        let listed = format!("{plaintext:?}");
+        forms.push(listed.trim_matches(['[', ']']).as_bytes().to_vec());
+        forms.push(hex.into_bytes());
+        forms.push(plaintext);
+    }
+    Ok(forms)
+}
+
+fn assert_no_purpose(written: &[u8], place: &str) -> TestResult {
+    for form in purpose_forms()? {
+        assert!(!shows(written, &form), "{place} shows {form:?}");
+    }
+    Ok(())
+}
+
+/// Record the consents, have a run refused and serve what they govern, check
+/// the store's files and the errors, and write `ran_file`.
+async fn serve_the_consents(ran_file: &Path) -> TestResult {
+    let host = keyed()?;
+    assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    let why = refusal(run_with(&host, &document(&[WRITING_WITHOUT_EXPORT]), &[])?)?;
+    assert_no_purpose(why.as_bytes(), "the refused run")?;
+    let stopped = {
+        let serving = host.serve()?;
+        let body = Some(json!({"name": "governed"}));
+        let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let database = &host.world.fixture.path;
+        assert_no_purpose(&fs::read(database)?, "the database")?;
+        let log = fs::read(format!("{database}-wal")).unwrap_or_default();
+        assert_no_purpose(&log, "the write-ahead log")?;
+        assert_no_purpose(host.status().as_bytes(), "the status file")?;
+        serving.stop().await
+    };
+    stopped?;
+    fs::write(ran_file, "ran")?;
+    Ok(())
+}
+
+/// Neither the store's files, the status file, a refused run nor a printed
+/// line shows the purpose of a recorded grant. The scenario runs in a process
+/// of its own, so that what it prints can be read.
+#[tokio::test]
+async fn a_grants_purpose_shows_in_no_file_or_printed_line() -> TestResult {
+    if let Some(ran_file) = std::env::var_os(RAN_FILE) {
+        return serve_the_consents(Path::new(&ran_file)).await;
+    }
+    let directory = private(None)?;
+    let ran_file = directory.path().join("ran");
+    let test =
+        "resident_service::tests::consents::a_grants_purpose_shows_in_no_file_or_printed_line";
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(RAN_FILE, &ran_file)
+        .output()?;
+    let printed = [output.stdout, output.stderr].concat();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&printed)
+    );
+    // The child ran the scenario, or it wrote nothing.
+    assert_eq!(fs::read_to_string(&ran_file)?, "ran");
+    assert_no_purpose(&printed, "a printed line")
+}
+
+/// After the key file is lost and the host starts again without it, an old
+/// revision answers 410 and the recorded permissions still work.
+#[tokio::test]
+async fn permissions_work_after_starting_again_without_the_old_file() -> TestResult {
+    let host = keyed()?;
+    assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    let uri = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        stop(&host, serving).await.map(|()| uri)
+    };
+    let uri = uri?;
+    fs::remove_file(host.key_file_path())?;
+    let report = host.report(&["start-again-without-old-file", &host.world.fixture.path])?;
+    assert!(report.contains("erased now: 1."), "{report}");
+
+    let stopped = {
+        let serving = host.serve()?;
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
+        let (_, session) = call(&serving.app, "GET", "/v1/session", None).await?;
+        assert_eq!(session["consents"].as_array().map(Vec::len), Some(2));
+        let body = Some(json!({"name": "governed"}));
+        let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
