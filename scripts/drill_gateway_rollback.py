@@ -4,7 +4,7 @@
     drill_gateway_rollback.py <prior program> <new program> [--work <directory>]
 
 It works on a database of its own, in an empty directory, and prints one JSON
-report. It needs a host with no Gateway installed, systemd 255 and Linux 6.4 or
+report. It needs a host that never had a Gateway, systemd 255 and Linux 6.4 or
 newer, and root or passwordless sudo, because the Local Principal is provisioned
 under a transient systemd unit. It backs up and restores with
 ``deploy/systemd/piglor-gateway-database.py``.
@@ -29,11 +29,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REAL_STATE = (
-    Path("/var/lib/pigloros"),
-    Path("/var/lib/pigloros-owner-store"),
-    Path("/var/lib/private"),
-)
+INSTALL_STATE = (Path("/var/lib/pigloros"), Path("/var/lib/pigloros-owner-store"))
+REAL_STATE = (*INSTALL_STATE, Path("/var/lib/private"))
 PROFILE = "gateway-mode-local-v1"
 PRINCIPAL_UNIT = "piglor-gateway-local-principal-provision"
 ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
@@ -70,22 +67,39 @@ class DrillError(Exception):
     """A refusal or a failed step."""
 
 
-def installed_units() -> str:
-    """The Gateway unit files of this host, one a line."""
-    done = subprocess.run(
-        ["systemctl", "list-unit-files", "--no-legend", "piglor-gateway*"],
+def gateway_units(run: Callable, command: str, *options: str) -> str:
+    """What one ``systemctl`` listing says about Gateway units; refuses if it failed."""
+    done = run(
+        ["systemctl", command, "--no-legend", *options, "piglor-gateway*"],
         capture_output=True,
         text=True,
     )
-    return done.stdout.strip()
+    found, complaint = done.stdout.strip(), done.stderr.strip()
+    # list-unit-files exits 1, silently, when nothing matches.
+    nothing = command == "list-unit-files" and done.returncode == 1 and not (found or complaint)
+    if done.returncode != 0 and not nothing:
+        raise DrillError(f"systemctl {command} failed, so the host can't be checked: {complaint}")
+    return found
 
 
-def require_throwaway(work: Path | None, units: str) -> None:
-    """Refuse a host or a directory that could hold a real install."""
-    if units:
-        raise DrillError("this host has a Gateway installed: use a throwaway host")
-    if work is None:
-        return
+def require_bare_host(run: Callable = subprocess.run, state: tuple = INSTALL_STATE) -> None:
+    """Refuse a host that has, or may have, a Gateway."""
+    installed = gateway_units(run, "list-unit-files")
+    loaded = gateway_units(run, "list-units", "--all", "--plain")
+    if installed or loaded:
+        raise DrillError("this host has a Gateway unit: use a throwaway host")
+    for path in state:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise DrillError(f"{path} can't be checked: {error}") from None
+        raise DrillError(f"{path} exists: use a throwaway host")
+
+
+def require_throwaway(work: Path) -> None:
+    """Refuse a directory that could hold a real install."""
     resolved = work.resolve()
     if any(resolved == real or real in resolved.parents for real in REAL_STATE):
         raise DrillError(f"{work} belongs to a real install")
@@ -287,14 +301,14 @@ class Rehearsal:
             gone = client.answers(self.added)
             status, body = client.request("GET", "/v2/session")
         refused = (status, json.loads(body).get("code")) == (400, "unsupported-version")
-        lost = all(answer["status"] != 200 for answer in gone.values())
+        lost = all(answer["status"] == 404 for answer in gone.values())
         answers = {**seen, **gone, "/v2/session": {"status": status}}
         return seen == self.before and lost and refused, {"answers": answers}
 
     def prior_on_upgraded(self) -> str:
         """For information: whether the prior program opens the newer database."""
         copy = self.work / "upgraded-run/gateway.db"
-        tool.copy_file(self.upgraded, copy)
+        tool.copy_plain(self.upgraded, copy)
         opened = False
         try:
             with serving(self.prior, copy, self.log):
@@ -323,7 +337,7 @@ STEPS = (
 
 
 def rehearse(prior: Path, new: Path, work: Path, provision: Callable) -> dict:
-    """Run every step; after one that couldn't finish, the rest are skipped."""
+    """Run every step; after one that didn't pass, the rest are skipped and nothing is claimed."""
     rehearsal = Rehearsal(prior, new, work, provision)
     steps = []
     stopped = False
@@ -339,6 +353,7 @@ def rehearse(prior: Path, new: Path, work: Path, provision: Callable) -> dict:
             stopped = True
         else:
             step.update(result="pass" if passed else "fail", **seen)
+            stopped = not passed
     upgraded = "skipped" if stopped else rehearsal.prior_on_upgraded()
     programs = {"prior": tool.sha256(prior), "new": tool.sha256(new)}
     return {
@@ -359,7 +374,7 @@ def rehearse(prior: Path, new: Path, work: Path, provision: Callable) -> dict:
 def main(
     argv: list[str] | None = None,
     provision: Callable = provision_under_systemd,
-    units: Callable[[], str] = installed_units,
+    bare_host: Callable[[], None] = require_bare_host,
 ) -> int:
     parser = argparse.ArgumentParser(description="Rehearse a rollback by restore.")
     parser.add_argument("prior", type=Path)
@@ -371,7 +386,9 @@ def main(
         for program in (prior, new):
             if not program.is_file():
                 raise DrillError(f"there is no program {program}")
-        require_throwaway(arguments.work, units())
+        bare_host()
+        if arguments.work is not None:
+            require_throwaway(arguments.work)
         work = arguments.work or Path(tempfile.mkdtemp(prefix="gateway-rollback-drill-"))
         print(f"working in {work.resolve()}", file=sys.stderr)
         report = rehearse(prior, new, work.resolve(), provision)

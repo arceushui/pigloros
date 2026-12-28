@@ -4,6 +4,9 @@
 ``back-up`` and ``restore`` run as root with the Gateway stopped and do all file
 work as the service user. They take the database and nothing else: never the
 resident key file or a credential. ``restore`` never starts the Gateway.
+
+The files of the database are only read, without following links, until a copy
+of them is whole and synced. SQLite opens private copies alone.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -19,19 +23,28 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote
 
 FORMAT = "pigloros-gateway-backup"
+# The manifest of a damaged database, saved file by file.
+FILES_FORMAT = "pigloros-gateway-saved-files"
 MANIFEST_SUFFIX = ".manifest.json"
 PARTIAL_COPY = ".gateway-backup.partial"
 PARTIAL_MANIFEST = ".gateway-backup.manifest.partial"
 RESTORING_SUFFIX = ".restoring"
 SIDE_FILES = ("-wal", "-shm", "-journal")
+# The side files that can hold data; ``-shm`` is only an index.
+DATA_FILES = ("-wal", "-journal")
+# A side file as it was before SQLite took it into a saved copy.
+FOUND = ".found"
+MANIFEST_ROOM = 1 << 16
 SERVE_UNIT = "piglor-gateway.service"
 
 
@@ -52,12 +65,18 @@ def systemctl(*arguments: str) -> str:
 
 
 def become(user: str) -> None:
-    """Give up root for good and go on as ``user``."""
-    entry = pwd.getpwnam(user)
+    """Give up root for good and go on as ``user``, with an environment of its own."""
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        raise Refused(f"there is no user {user}") from None
     os.setgroups([])
     os.setgid(entry.pw_gid)
     os.setuid(entry.pw_uid)
     os.umask(0o077)
+    # TMPDIR and SQLITE_TMPDIR would say where SQLite puts its temporary files.
+    os.environ.clear()
+    os.environ.update(HOME=entry.pw_dir, LOGNAME=user, PATH="/usr/bin:/bin", USER=user)
 
 
 def free_bytes(directory: Path) -> int:
@@ -90,14 +109,15 @@ def require_stopped(host: Host) -> None:
     listing = host.systemctl(
         "list-units", "--all", "--plain", "--no-legend", "--full", "piglor-gateway*.service"
     )
-    running = [
-        fields[0]
-        for fields in (line.split() for line in listing.splitlines())
-        if fields[2] not in ("inactive", "failed")
-    ]
+    running = []
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            raise Refused(f"can't tell what runs: systemctl answered {line!r}")
+        if fields[2] not in ("inactive", "failed"):
+            running.append(fields[0])
     if running:
         raise Refused(f"stop these first: {', '.join(running)}")
-
 
 def serve_profile(host: Host) -> str:
     """The execution-mode profile the installed serve unit names."""
@@ -112,13 +132,136 @@ def beside(path: Path, suffix: str) -> Path:
     return path.with_name(path.name + suffix)
 
 
-def remove_database(path: Path) -> None:
+def remove(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def open_plain(path: Path, flags: int = os.O_RDONLY) -> int | None:
+    """Open an ordinary file that has one name; ``None`` if there is none.
+
+    A link could make a copy, or a write, reach the resident key file.
+    """
+    try:
+        descriptor = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        raise Refused(f"{path} is a symbolic link") from None
+    found = os.fstat(descriptor)
+    if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+        os.close(descriptor)
+        raise Refused(f"{path} isn't an ordinary file with one name")
+    return descriptor
+
+
+def plain_size(path: Path) -> int | None:
+    descriptor = open_plain(path)
+    if descriptor is None:
+        return None
+    try:
+        return os.fstat(descriptor).st_size
+    finally:
+        os.close(descriptor)
+
+
+def blocks(reader: BinaryIO) -> Iterator[bytes]:
+    while block := reader.read(1 << 20):
+        yield block
+
+
+def digest_of(path: Path) -> str | None:
+    """The SHA-256 of an ordinary file; ``None`` if there is none."""
+    descriptor = open_plain(path)
+    if descriptor is None:
+        return None
+    digest = hashlib.sha256()
+    with os.fdopen(descriptor, "rb") as reader:
+        for block in blocks(reader):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sha256(path: Path) -> str:
+    """The SHA-256 of a program, which may be reached through a link."""
+    digest = hashlib.sha256()
+    with path.open("rb") as reader:
+        for block in blocks(reader):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_new(path: Path, content: Iterable[bytes]) -> str:
+    """Make ``path`` anew, mode 0600, and sync it; returns the digest of ``content``."""
+    remove(path)
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    digest = hashlib.sha256()
+    try:
+        for block in content:
+            digest.update(block)
+            left = memoryview(block)
+            while left:
+                left = left[os.write(descriptor, left) :]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return digest.hexdigest()
+
+
+def copy_plain(source: Path, target: Path) -> str | None:
+    """Copy a file, if there is one, and read the copy back; returns its digest."""
+    descriptor = open_plain(source)
+    if descriptor is None:
+        return None
+    with os.fdopen(descriptor, "rb") as reader:
+        digest = write_new(target, blocks(reader))
+    if digest_of(target) != digest:
+        raise Refused(f"{target} doesn't read back as it was written")
+    return digest
+
+
+def sync_file(path: Path) -> None:
+    descriptor = open_plain(path)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def move(source: Path, target: Path) -> None:
+    os.replace(source, target)
+    sync_directory(target.parent)
+
+
+def state_database(host: Host) -> Path:
+    """The database's path, resolved as the Gateway does except for its own name."""
+    return Path(os.path.realpath(host.database.parent)) / host.database.name
+
+
+def require_plain(database: Path) -> None:
     for suffix in ("", *SIDE_FILES):
-        beside(path, suffix).unlink(missing_ok=True)
+        plain_size(beside(database, suffix))
 
 
-def size_of(path: Path) -> int:
-    return path.stat().st_size if path.is_file() else 0
+def data_digests(database: Path) -> dict[str, str]:
+    """The digests of the files that hold data: the database and side files with content."""
+    digests = {}
+    for suffix in ("", *DATA_FILES):
+        path = beside(database, suffix)
+        size = plain_size(path)
+        if size is not None and (size or not suffix):
+            digests[suffix] = digest_of(path)
+    return digests
 
 
 def require_space(host: Host, directory: Path, needed: int) -> None:
@@ -127,35 +270,23 @@ def require_space(host: Host, directory: Path, needed: int) -> None:
         raise Refused(f"{directory} has {free} bytes free and needs {needed}")
 
 
-def sync(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+def space_for_copy(database: Path, more_copies: int) -> int:
+    """The room a copy of ``database`` takes; its data side files are held more than once."""
+
+    def size(suffix: str) -> int:
+        return plain_size(beside(database, suffix)) or 0
+
+    data = sum(size(suffix) for suffix in DATA_FILES)
+    return size("") + size("-shm") + (1 + more_copies) * data + MANIFEST_ROOM
 
 
-def sha256(path: Path) -> str:
-    with path.open("rb") as source:
-        digest = hashlib.sha256()
-        while block := source.read(1 << 20):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def write_private(path: Path, write: Callable) -> None:
-    """Make ``path`` anew, mode 0600, fill it with ``write`` and sync it."""
-    path.unlink(missing_ok=True)
-    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(descriptor, "wb") as target:
-        write(target)
-        target.flush()
-        os.fsync(target.fileno())
-
-
-def copy_file(source: Path, target: Path) -> None:
-    with source.open("rb") as reader:
-        write_private(target, lambda writer: shutil.copyfileobj(reader, writer))
+def clear_partials(directory: Path) -> None:
+    """Remove what a run that stopped left half written."""
+    partial = directory / PARTIAL_COPY
+    found = (FOUND + suffix for suffix in DATA_FILES)
+    for suffix in ("", *SIDE_FILES, *found):
+        remove(beside(partial, suffix))
+    remove(directory / PARTIAL_MANIFEST)
 
 
 def sqlite_uri(path: Path, query: str) -> str:
@@ -170,12 +301,11 @@ def store_lock(database: Path) -> Iterator[None]:
     the next start.
     """
     path = beside(database, ".gateway-mode.lock")
-    try:
-        descriptor = os.open(path, os.O_RDWR)
-    except FileNotFoundError:
+    descriptor = open_plain(path, os.O_RDWR)
+    if descriptor is None:
         raise Refused(
             f"there is no lock file {path}: start the Gateway once, stop it and try again"
-        ) from None
+        )
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -186,86 +316,124 @@ def store_lock(database: Path) -> Iterator[None]:
         os.close(descriptor)
 
 
+@contextlib.contextmanager
+def damage_of(path: Path) -> Iterator[None]:
+    """Report SQLite's "corrupt" and "not a database" as :class:`Damaged`.
+
+    Everything else, a full disk and an I/O error among it, stays an error.
+    """
+    try:
+        yield
+    except sqlite3.DatabaseError as error:
+        # sqlite3 raises the class itself for those two and a subclass for the rest.
+        if type(error) is not sqlite3.DatabaseError:
+            raise
+        raise Damaged(f"{path} can't be read: {error}") from None
+
+
 def inspect(path: Path) -> dict | None:
     """Check a database that is one file and return its mode binding."""
-    try:
-        with contextlib.closing(
-            sqlite3.connect(sqlite_uri(path, "immutable=1"), uri=True)
-        ) as store:
-            integrity = store.execute("PRAGMA integrity_check").fetchall()
-            orphans = store.execute("PRAGMA foreign_key_check").fetchall()
-            if integrity != [("ok",)] or orphans:
-                raise Damaged(f"{path} fails its integrity checks")
-            bound = store.execute(
-                "SELECT 1 FROM sqlite_master WHERE name = 'gateway_mode_binding'"
-            ).fetchone()
-            row = bound and store.execute(
-                "SELECT profile_id, profile_digest, binding_epoch "
-                "FROM gateway_mode_binding WHERE singleton = 1"
-            ).fetchone()
-    except sqlite3.DatabaseError as error:
-        raise Damaged(f"{path} can't be read: {error}") from None
-    return {"id": row[0], "digest": row[1].hex(), "binding_epoch": row[2]} if row else None
+    with damage_of(path), contextlib.closing(
+        sqlite3.connect(sqlite_uri(path, "immutable=1"), uri=True)
+    ) as store:
+        integrity = store.execute("PRAGMA integrity_check").fetchall()
+        orphans = store.execute("PRAGMA foreign_key_check").fetchall()
+        if integrity != [("ok",)] or orphans:
+            raise Damaged(f"{path} fails its integrity checks")
+        bound = store.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'gateway_mode_binding'"
+        ).fetchone()
+        row = bound and store.execute(
+            "SELECT profile_id, profile_digest, binding_epoch "
+            "FROM gateway_mode_binding WHERE singleton = 1"
+        ).fetchone()
+    if not row:
+        return None
+    profile, digest, epoch = row
+    if not (isinstance(profile, str) and isinstance(digest, bytes) and isinstance(epoch, int)):
+        raise Damaged(f"{path} has an execution mode that can't be read")
+    return {"id": profile, "digest": digest.hex(), "binding_epoch": epoch}
+
+
+def consolidate(copy: Path) -> dict | None:
+    """Move what the side files of a private copy hold into it, then inspect it."""
+    data = [plain_size(beside(copy, suffix)) for suffix in DATA_FILES]
+    # SQLite would drop the side files of an empty database.
+    if plain_size(copy) == 0 and any(data):
+        raise Damaged(f"{copy} is empty and has side files")
+    with damage_of(copy), contextlib.closing(
+        sqlite3.connect(sqlite_uri(copy, "mode=rw"), uri=True, timeout=0)
+    ) as store:
+        store.execute("PRAGMA synchronous = FULL")
+        store.execute("PRAGMA schema_version").fetchone()
+        busy, logged, moved = store.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy or logged != moved:
+            raise Refused(f"the side files of {copy} couldn't all be moved into it")
+    for suffix in SIDE_FILES:
+        remove(beside(copy, suffix))
+    return inspect(copy)
+
+
+def stage(database: Path, staging: Path, suffixes: tuple[str, ...]) -> dict[str, str]:
+    """Copy the files of ``database`` that exist beside ``staging``; returns their digests."""
+    copied = {}
+    for suffix in suffixes:
+        digest = copy_plain(beside(database, suffix), beside(staging, suffix))
+        if digest is not None:
+            copied[suffix] = digest
+    for suffix in suffixes:
+        if digest_of(beside(database, suffix)) != copied.get(suffix):
+            raise Refused(f"{beside(database, suffix)} changed while it was copied")
+    return copied
 
 
 def timestamp() -> str:
     return f"{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%S.%fZ}"
 
 
-def save_database(
-    host: Host, database: Path, directory: Path, stem: str, *, require_binding: bool
-) -> Path:
-    """Copy ``database``, with what its WAL holds, to ``directory``."""
-    partial = directory / PARTIAL_COPY
-    partial_manifest = directory / PARTIAL_MANIFEST
-    try:
-        remove_database(partial)
-        write_private(partial, lambda _target: None)
-        try:
-            with contextlib.closing(
-                sqlite3.connect(sqlite_uri(database, "mode=rw"), uri=True)
-            ) as source, contextlib.closing(sqlite3.connect(partial)) as target:
-                source.backup(target)
-        except sqlite3.DatabaseError as error:
-            raise Damaged(f"{database} can't be copied: {error}") from None
-        try:
-            binding = inspect(partial)
-        except Damaged:
-            raise Damaged(f"{database} is damaged: its copy fails the checks") from None
-        if binding is None and require_binding:
-            raise Refused(f"{database} has no execution mode: no Gateway has served it")
-        saved = directory / f"{stem}-{timestamp()}.db"
-        manifest = {
-            "format": FORMAT,
-            "version": 1,
-            "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "size": partial.stat().st_size,
-            "sha256": sha256(partial),
-            "gateway_sha256": sha256(host.binary),
-            "mode_profile": binding,
-        }
-        text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-        write_private(partial_manifest, lambda writer: writer.write(text.encode()))
-        sync(partial)
-        # The manifest goes first, so no backup is ever without one.
-        os.replace(partial_manifest, beside(saved, MANIFEST_SUFFIX))
-        os.replace(partial, saved)
-        sync(directory)
-    finally:
-        remove_database(partial)
-        partial_manifest.unlink(missing_ok=True)
-    return saved
+def write_manifest(saved: Path, manifest: dict) -> None:
+    """Put the manifest of ``saved`` in place, which goes before the file itself."""
+    partial = saved.parent / PARTIAL_MANIFEST
+    text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    write_new(partial, [text.encode()])
+    move(partial, beside(saved, MANIFEST_SUFFIX))
+
+
+def publish(host: Host, copy: Path, saved: Path, binding: dict | None, source: dict) -> None:
+    """Give a checked copy its name, with its manifest."""
+    sync_file(copy)
+    manifest = {
+        "format": FORMAT,
+        "version": 1,
+        "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "size": plain_size(copy),
+        "sha256": digest_of(copy),
+        "gateway_sha256": sha256(host.binary),
+        "mode_profile": binding,
+        "saved_from": source,
+    }
+    write_manifest(saved, manifest)
+    move(copy, saved)
+
+
+def read_plain(path: Path) -> str | None:
+    descriptor = open_plain(path)
+    if descriptor is None:
+        return None
+    with os.fdopen(descriptor, encoding="utf-8") as reader:
+        return reader.read()
 
 
 def read_manifest(backup: Path) -> dict:
     path = beside(backup, MANIFEST_SUFFIX)
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        text = read_plain(path)
+        if text is None:
+            raise Refused(f"there is no manifest {path}")
+        manifest = json.loads(text)
         known = (manifest["format"], manifest["version"]) == (FORMAT, 1)
         for name in ("created", "size", "sha256", "gateway_sha256", "mode_profile"):
             manifest[name]
-    except FileNotFoundError:
-        raise Refused(f"there is no manifest {path}") from None
     except (ValueError, KeyError, TypeError):
         known = False
     if not known:
@@ -275,10 +443,11 @@ def read_manifest(backup: Path) -> dict:
 
 def check_backup(backup: Path) -> dict:
     """The manifest of a backup that matches it and is whole."""
-    if not backup.is_file():
+    size = plain_size(backup)
+    if size is None:
         raise Refused(f"there is no backup {backup}")
     manifest = read_manifest(backup)
-    if (backup.stat().st_size, sha256(backup)) != (manifest["size"], manifest["sha256"]):
+    if (size, digest_of(backup)) != (manifest["size"], manifest["sha256"]):
         raise Refused(f"{backup} doesn't match the size and digest in its manifest")
     binding = inspect(backup)
     if binding is None or binding != manifest["mode_profile"]:
@@ -291,95 +460,147 @@ def back_up(host: Host, directory: Path) -> Path:
     require_root(host)
     require_stopped(host)
     host.become(host.user)
-    database = Path(os.path.realpath(host.database))
-    if not database.is_file():
+    database = state_database(host)
+    require_plain(database)
+    if plain_size(database) is None:
         raise Refused(f"there is no database {database}")
     if not directory.is_dir():
         raise Refused(f"there is no directory {directory}")
     with store_lock(database):
-        remove_database(directory / PARTIAL_COPY)
-        require_space(host, directory, size_of(database) + size_of(beside(database, "-wal")))
-        return save_database(host, database, directory, "gateway", require_binding=True)
-
-
-def save_present(host: Host, database: Path) -> Path:
-    """Save the database that a restore is about to replace.
-
-    A damaged one is copied as it is, with its WAL.
-    """
-    try:
-        return save_database(host, database, database.parent, "replaced", require_binding=False)
-    except Damaged as damage:
-        print(f"warning: {damage}: saving its files as they are", file=sys.stderr)
-    saved = database.parent / f"replaced-{timestamp()}.damaged.db"
-    for suffix in ("-wal", ""):
-        source = beside(database, suffix)
-        if source.is_file():
-            copy_file(source, beside(saved, suffix))
-    sync(database.parent)
+        copy = directory / PARTIAL_COPY
+        clear_partials(directory)
+        require_space(host, directory, space_for_copy(database, 1))
+        try:
+            source = stage(database, copy, ("", *DATA_FILES))
+            try:
+                binding = consolidate(copy)
+            except Damaged as damage:
+                raise Damaged(f"{database} is damaged: {damage}") from None
+            if binding is None:
+                raise Refused(f"{database} has no execution mode: no Gateway has served it")
+            saved = directory / f"gateway-{timestamp()}.db"
+            publish(host, copy, saved, binding, source)
+        finally:
+            clear_partials(directory)
     return saved
 
 
-def settle(database: Path) -> None:
-    """Move the WAL into the database, so that removing it loses nothing."""
-    # A damaged database has been saved as it is and is about to be replaced.
-    with contextlib.suppress(sqlite3.DatabaseError):
-        with contextlib.closing(
-            sqlite3.connect(sqlite_uri(database, "mode=rw"), uri=True)
-        ) as store:
-            store.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+def save_files(database: Path, copy: Path, saved: Path) -> None:
+    """Save every file of a damaged database as it is."""
+    source = stage(database, copy, ("", *SIDE_FILES))
+    write_manifest(saved, {"format": FILES_FORMAT, "version": 1, "saved_from": source})
+    # The database goes last: its name says that the set is complete.
+    for suffix in (*SIDE_FILES, ""):
+        if suffix in source:
+            move(beside(copy, suffix), beside(saved, suffix))
+
+
+def save_present(host: Host, database: Path) -> Path:
+    """Save the database that a restore is about to replace, in its directory."""
+    directory = database.parent
+    copy = directory / PARTIAL_COPY
+    name = f"replaced-{timestamp()}"
+    try:
+        source = stage(database, copy, ("", *DATA_FILES))
+        try:
+            binding = consolidate(copy)
+        except Damaged as damage:
+            print(
+                f"warning: {database} is damaged ({damage}): saving its files as they are",
+                file=sys.stderr,
+            )
+            clear_partials(directory)
+            saved = directory / f"{name}.damaged.db"
+            save_files(database, copy, saved)
+        else:
+            saved = directory / f"{name}.db"
+            # SQLite drops what it can't use of a side file, so keep each as it was.
+            for suffix in DATA_FILES:
+                if plain_size(beside(database, suffix)):
+                    found = beside(copy, FOUND + suffix)
+                    copy_plain(beside(database, suffix), found)
+                    move(found, beside(saved, FOUND + suffix))
+            publish(host, copy, saved, binding, source)
+    finally:
+        clear_partials(directory)
+    return saved
+
+
+def find_saved(database: Path, present: dict[str, str]) -> Path | None:
+    """The oldest whole ``replaced-*`` copy made from what ``present`` digests."""
+    for saved in sorted(database.parent.glob("replaced-*.db")):
+        try:
+            manifest = json.loads(read_plain(beside(saved, MANIFEST_SUFFIX)) or "")
+            source = manifest["saved_from"]
+            if any(source.get(suffix) != digest for suffix, digest in present.items()):
+                continue
+            if manifest["format"] == FILES_FORMAT:
+                whole = all(digest_of(beside(saved, s)) == d for s, d in source.items())
+            else:
+                whole = digest_of(saved) == manifest["sha256"]
+        except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if whole:
+            return saved
+    return None
 
 
 def require_key_file(host: Host, without_resident_keys: bool) -> None:
-    if host.key_file.is_file():
+    if plain_size(host.key_file) is not None:
         return
     if not without_resident_keys:
         raise Refused(
-            f"there is no resident key file {host.key_file}. If this host has none, add "
-            "--without-resident-keys: nothing then notices that a restore brings erased "
-            "people back"
+            f"there is no resident key file {host.key_file}, and a restore can't make it "
+            "again. If this host never had resident keys, or they are lost for good, add "
+            "--without-resident-keys"
         )
-    print(
-        "warning: restoring without a resident key file: nothing notices that erased "
-        "people come back",
-        file=sys.stderr,
-    )
+    print("warning: restoring without a resident key file", file=sys.stderr)
 
 
 def put_in_place(host: Host, backup: Path, manifest: dict, database: Path) -> Path | None:
-    """Replace ``database`` by ``backup``; returns where the old one went.
+    """Replace ``database`` by ``backup``; returns where the old one is saved.
 
-    A stop after any step leaves the old or the new database whole, and
-    running the restore again finishes it.
+    After a stop at any point the old database is whole, or the new one is, or a
+    whole ``replaced-*`` copy of the old one exists; running the restore again
+    finishes it.
     """
+    directory = database.parent
     restoring = beside(database, RESTORING_SUFFIX)
-    remove_database(restoring)
-    remove_database(database.parent / PARTIAL_COPY)
-    present = database.is_file()
-    needed = manifest["size"]
-    if present:
-        # The saved copy, and what the checkpoint may add to the database.
-        needed += size_of(database) + 2 * size_of(beside(database, "-wal"))
-    require_space(host, database.parent, needed)
-    saved = save_present(host, database) if present else None
+    remove(restoring)
+    clear_partials(directory)
+    present = data_digests(database)
+    if present and "" not in present:
+        files = ", ".join(str(beside(database, suffix)) for suffix in present)
+        raise Refused(f"there is no database {database}, but there is {files}: move it away")
+    if present == {"": manifest["sha256"]}:
+        print("The database already is this backup: nothing to replace.")
+        sync_directory(directory)
+        return None
+    saved = find_saved(database, present) if present else None
+    needed = manifest["size"] + MANIFEST_ROOM
+    if present and saved is None:
+        needed += space_for_copy(database, 2)
+    require_space(host, directory, needed)
+    if saved is not None:
+        print(f"An earlier run already saved this database as {saved}.")
+        sync_directory(directory)
+    elif present:
+        saved = save_present(host, database)
     host.reached("saved")
     try:
-        copy_file(backup, restoring)
-        if sha256(restoring) != manifest["sha256"]:
+        if copy_plain(backup, restoring) != manifest["sha256"]:
             raise Refused(f"the copy of {backup} doesn't match its digest")
         host.reached("copied")
-        if present:
-            settle(database)
-        # A WAL left beside another database would damage it.
+        # A side file left beside another database would damage it.
         for suffix in SIDE_FILES:
-            beside(database, suffix).unlink(missing_ok=True)
-        sync(database.parent)
+            remove(beside(database, suffix))
+        sync_directory(directory)
         host.reached("cleared")
         os.replace(restoring, database)
         host.reached("renamed")
-        sync(database.parent)
+        sync_directory(directory)
     finally:
-        restoring.unlink(missing_ok=True)
+        remove(restoring)
     return saved
 
 
@@ -390,7 +611,8 @@ def restore(host: Host, backup: Path, without_resident_keys: bool) -> Path | Non
     profile = serve_profile(host)
     host.become(host.user)
     require_key_file(host, without_resident_keys)
-    database = Path(os.path.realpath(host.database))
+    database = state_database(host)
+    require_plain(database)
     with store_lock(database):
         manifest = check_backup(backup)
         mode = manifest["mode_profile"]["id"]
@@ -411,7 +633,8 @@ def report_restore(host: Host, backup: Path, manifest: dict, saved: Path | None)
     if saved is not None:
         print(f"The database from before is {saved}. It can bring erased people back.")
     print(
-        "Every erasure and consent withdrawal made after the backup is undone.\n"
+        "Every erasure and consent withdrawal made after the backup is undone, and\n"
+        "nothing notices it, with or without resident keys.\n"
         "Next: systemctl start piglor-gateway, check /health, then follow\n"
         "'Restore' in the operator runbook."
     )

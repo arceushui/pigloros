@@ -109,8 +109,9 @@ piglor-gateway-database check /mnt/backup/gateway/gateway-<UTC time>.db
 **The script doesn't encrypt.** A backup holds people's data, and their actions can be read in it.
 Use an encrypted disk.
 
-The directory needs free space for the database and its `-wal` file. On the host, keep free space
-of at least twice the database size: an erasure rewrites the whole database.
+The directory needs free space for the database, twice its `-wal` file, and 1 MiB. On the host,
+keep free space of at least twice the database size and 1 MiB: an erasure rewrites the whole
+database, and a restore keeps the old database beside the new one.
 
 ### What is not in a backup
 
@@ -158,22 +159,28 @@ piglor-gateway-database check /mnt/backup/gateway/gateway-<UTC time>.db
 piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db
 ```
 
-The script first saves the present database as `/var/lib/pigloros/replaced-<UTC time>.db`. If that
-database is damaged, its files are saved as they are, with `.damaged.db` in the name. The script
-never starts the Gateway.
+The script first saves the present database as `/var/lib/pigloros/replaced-<UTC time>.db`, with a
+manifest. A `-wal` or `-journal` file with something in it is also kept as it was, as
+`...db.found-wal` or `...db.found-journal`. If the database is damaged, every file of it is saved as
+it is, with `.damaged.db` in the name. The script never starts the Gateway.
 
-It refuses, and changes nothing, when:
+A restore needs free space for the present database, the backup and 1 MiB; a `-wal` file left by a
+crash counts three times. If the present database already is the backup, nothing is replaced.
+
+It refuses, and leaves the database as it was, when:
 
 - the Gateway or one of its units runs;
 - the backup doesn't match its manifest or fails the database checks;
 - the backup is of another mode than the installed unit serves;
 - there isn't enough free space;
 - the Gateway has never been started on this host, so there is no lock file;
-- there is no resident key file. If this host never had resident keys, add
-  `--without-resident-keys`.
+- there is no resident key file. If this host never had resident keys, or they are lost for good,
+  add `--without-resident-keys`;
+- a file that it would read is a symbolic link, has a second name or isn't an ordinary file.
 
-If a restore is interrupted, run the same command again. The oldest `replaced-*` file is the one
-from before.
+If a restore is interrupted, **don't start the Gateway**: the database may lack its `-wal` file.
+Run the same command again. It uses the copy that is already saved and needs no room for a second
+one. The oldest `replaced-*.db` file is the one from before.
 
 Then:
 
@@ -222,16 +229,17 @@ here too. A host with Local Fork admission has further limits
 
 ### Rehearse it first
 
-The drill runs both programs on a throwaway database. Use a throwaway host **with no Gateway
-installed**: systemd 255 or newer on Linux 6.4 or newer, `sudo` without a password, and a copy of
-this repository.
+The drill runs both programs on a throwaway database. Use a throwaway host **that never had a
+Gateway**: no `piglor-gateway` unit, no `/var/lib/pigloros` and no `/var/lib/pigloros-owner-store`.
+It needs systemd 255 or newer on Linux 6.4 or newer, `sudo` without a password, and a copy of this
+repository.
 
 ```bash
 python3 scripts/drill_gateway_rollback.py <previous program> <new program>
 ```
 
 It prints one JSON report: each step with `pass`, `fail` or `skipped`, the writes that a rollback
-loses, and whether the previous program opens the upgraded database (for information only). If
+loses (only if every step passed), and whether the previous program opens the upgraded database (for information only). If
 `same-program` is `true`, it showed nothing about a rollback.
 
 ## Lost host
