@@ -455,9 +455,13 @@ class Rehearsal:
     def prior_on_upgraded(self) -> str:
         """For information: whether the prior program opens the newer database."""
         # In place of the restored one: the key file stays beside it and is never copied.
-        with contextlib.redirect_stdout(sys.stderr):
-            host = drill_host(self.database, self.prior)
-            tool.restore(host, self.upgraded, without_resident_keys=False)
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                host = drill_host(self.database, self.prior)
+                tool.restore(host, self.upgraded, without_resident_keys=False)
+        except FAILURES as error:
+            print(f"the upgraded database wasn't put back: {error}", file=sys.stderr)
+            return "not tried"
         opened = False
         try:
             with self.serving(self.prior):

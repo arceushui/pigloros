@@ -52,6 +52,8 @@ ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0001"
 # A name that only the content of a Preference holds.
 SEALED_WORD = "sealed-drill-dimension"
+# A name of a Timeline, which the database holds in clear.
+CLEAR_WORD = "clear-drill-timeline"
 PRINCIPAL = f"""\
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
@@ -590,11 +592,14 @@ def sealed_preferences(gateway: Gateway) -> None:
     gateway.stop()
     keys("switch-on", DATABASE)
     gateway.start()
+    gateway.timeline(CLEAR_WORD)
     path = gateway.preference("sealed")
-    gateway.events(path)
+    check(SEALED_WORD.encode() in gateway.events(path), "the Preference doesn't hold the word")
     gateway.stop()
     backup = back_up()
     content = root("cat", backup, capture_output=True).stdout
+    # Without this, a search that can't see clear text would pass the next check.
+    check(CLEAR_WORD.encode() in content, "the backup's clear text isn't found")
     check(SEALED_WORD.encode() not in content, "the backup holds the content in clear")
     gateway.start()
     gateway.final(gateway.erase("sealed"))
