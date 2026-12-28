@@ -404,7 +404,7 @@ class Restore(Installed):
         self.key_file.unlink()
         self.refused("--without-resident-keys", "restore", backup)
         output = self.passes("restore", "--without-resident-keys", backup)
-        self.assertIn("nothing notices", output)
+        self.assertIn("asks for some of the erasures again, not for all", output)
         self.assertEqual(rows(self.database), ["kept"])
 
     def test_the_service_user_does_the_file_work(self) -> None:

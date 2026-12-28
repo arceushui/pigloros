@@ -109,10 +109,9 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   rotation is not supported, so keep the Local mode, or provision a new store whose Principal
   omits the capability.
 
-- **One lock per store.** `serve` and the offline writers (`owntracks pair|rotate|revoke`,
-  `provision-local-fork-authority`, `provision-local-principal`, `provision-world-bodies`,
-  `provision-local-erasure`) hold a
-  shared non-blocking lock on
+- **One lock per store.** `serve`, `owntracks status` and the offline writers
+  (`owntracks pair|rotate|revoke`, `provision-local-fork-authority`, `provision-local-principal`,
+  `provision-world-bodies`, `provision-local-erasure`) hold a shared non-blocking lock on
   `<sqlite-path>.gateway-mode.lock`; `migrate-mode`, `erasure-admissions close|open` and, in `test-support` builds only,
   `install-owner-store <sqlite-path>` (which installs the owner coordination child of an existing
   WAL store and never creates the main file) hold it exclusively. `install-owner-store` runs only
@@ -658,8 +657,8 @@ non-loopback listener is spectator-only.
 
 This sets up one Gateway, Local or Air-Gapped, from a new machine. Run the commands as root. The
 host needs systemd 255 or newer on Linux 6.4 or newer, a TPM2 (`systemd-creds has-tpm2`; a virtual
-TPM counts) and `curl`. Build the binary on Linux, on a distribution release no newer than the
-host's:
+TPM counts), `curl` and, for database backups, `python3` with its `sqlite3` module. Build the
+binary on Linux, on a distribution release no newer than the host's:
 
 ```bash
 cargo build --locked --release --bin piglor-gateway   # target/release/piglor-gateway
@@ -686,6 +685,15 @@ install -o root -g root -m 0644 journald@pigloros.conf /etc/systemd/
 ```
 
 The last line bounds the Gateway's own [journal](#logs-and-metrics).
+
+Install the database backup script too:
+
+```bash
+install -o root -g root -m 0755 piglor-gateway-database.py /usr/local/sbin/piglor-gateway-database
+```
+
+[The operator runbook](../../docs/gateway-operator-runbook.md) says how to back up, restore, upgrade
+and roll back with it.
 
 Then install one serve unit. A host has the Local or the Air-Gapped one, never both, and never the
 [owner store](#owner-store-deployment) set. For a Local host:

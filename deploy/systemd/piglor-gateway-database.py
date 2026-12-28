@@ -627,9 +627,9 @@ def require_key_file(host: Host, without_resident_keys: bool) -> None:
         return
     if not without_resident_keys:
         raise Refused(
-            f"there is no resident key file {host.key_file}, and a restore can't make it "
-            "again. If this host never had resident keys, or they are lost for good, add "
-            "--without-resident-keys"
+            f"there is no resident key file {host.key_file}, and this restore can't make "
+            "it. If this host never had resident keys, or you restore them or start them "
+            "again afterwards, add --without-resident-keys"
         )
     print("warning: restoring without a resident key file", file=sys.stderr)
 
@@ -727,8 +727,8 @@ def report_restore(host: Host, backup: Path, manifest: dict, database: Path) -> 
         for saved in earlier:
             print(f"  {saved}")
     print(
-        "Every erasure and consent withdrawal made after the backup is undone, and\n"
-        "nothing notices it, with or without resident keys.\n"
+        "Every erasure and consent withdrawal made after the backup is undone. With\n"
+        "resident keys the Gateway asks for some of the erasures again, not for all.\n"
         "Next: systemctl start piglor-gateway, check /health, then follow\n"
         "'Restore' in the operator runbook."
     )

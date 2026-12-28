@@ -11,8 +11,8 @@ them.
 ## What you need
 
 - A host set up as the README says: systemd 255 or newer on Linux 6.4 or newer, a TPM2 and `curl`.
-- `python3` with its `sqlite3` module (SQLite 3.37 or newer), for backups. The README's list
-  doesn't name it. On an Air-Gapped host, install it before the host is cut off.
+- `python3` with its `sqlite3` module (SQLite 3.37 or newer), for backups. On an Air-Gapped host,
+  install it before the host is cut off.
 - Root on the host.
 - A disk that isn't the host's own, for backups.
 
@@ -70,10 +70,21 @@ The reason is in the journal, mostly on a line that starts with `Error:`.
 | `local erasure bundle ...` or `erasure trust anchor was rotated` | [Local erasure authority](../apps/piglor-gateway/README.md#local-erasure-authority) |
 | `authority record is unreadable or conflicts` | [Restore](#restore) |
 | `air-gapped-no-route refused` | The unit was changed. Install the shipped Air-Gapped unit again |
+| `the database is newer than this program`, or `the database was not made by this version of the program` | Nothing was written. Install the program that made the database, or [restore](#restore) a backup that this program made |
 
-A resident key command that refuses is in the guide, under
-[When something goes wrong](resident-keys-operator-guide.md#when-something-goes-wrong). The running
-Gateway doesn't read the key file, so keys never stop a start.
+On a host with [resident keys](resident-keys-operator-guide.md), the key file can stop a start too.
+Nothing is changed then.
+
+| The journal says | What to do |
+|---|---|
+| `a host with resident keys serves only with --require-local-erasure` | The erasure drop-in is missing: [serving](../apps/piglor-gateway/README.md#serving-with-the-local-erasure-authority) |
+| `the resident key credential is refused`, or `there is a resident key file, but the unit has no credential for it` | [A credential that doesn't open](resident-keys-operator-guide.md#a-credential-that-doesnt-open) |
+| `the resident key file is lost or old` | The database notes a key file that isn't there, or a newer one. [Restore it, or start again](resident-keys-operator-guide.md#when-something-goes-wrong) |
+| `the database is too old to know what to delete` | Put a newer database back: a newer backup, or a `replaced-*` copy. Nothing else clears this |
+| `handed-out resident keys have no row` | Put the right database back. `confirm-database` accepts this one and destroys those keys for good |
+| `active resident keys are lost`, or another message about the key file or resident keys | The message names the next step; see [When something goes wrong](resident-keys-operator-guide.md#when-something-goes-wrong) |
+
+A resident key command that refuses is in the guide, under the same heading.
 
 ## Back up
 
@@ -81,7 +92,8 @@ Make a backup:
 
 - after the install;
 - before every upgrade;
-- after an erasure has its receipt;
+- after an erasure has its receipt. On a host with resident keys, the start after this backup also
+  writes the erasure into the key file ([why it matters](#restore));
 - after [starting again](resident-keys-operator-guide.md#starting-again) with new keys;
 - on a schedule that you choose. Everything after the last backup can be lost.
 
@@ -147,6 +159,10 @@ install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
 systemctl start piglor-gateway
 ```
 
+If the start says `the database was not made by this version of the program`, this release can't
+take the database over. Nothing was written: install `/root/previous/piglor-gateway` again and
+start.
+
 If the release changes unit files, install them and run `systemctl daemon-reload` before the start.
 Then check health. Write the old digest and the backup's name on the [record sheet](#record-sheet).
 `piglor-gateway version` can print the same text for two different builds, so go by the digest.
@@ -154,6 +170,10 @@ Then check health. Write the old digest and the backup's name on the [record she
 ## Restore
 
 A restore replaces the whole database. **Everything written after the backup is lost.**
+
+First, if there was an erasure since the Gateway last started, and it still starts, restart it:
+`systemctl restart piglor-gateway`. On a host with resident keys, a start writes the
+erasures into the key file, and the Gateway asks again only for what is written there.
 
 ```bash
 systemctl stop piglor-gateway
@@ -179,8 +199,9 @@ It refuses, and leaves the database as it was, when:
 - the backup is of another mode than the installed unit serves;
 - there isn't enough free space;
 - the Gateway has never been started on this host, so there is no lock file;
-- there is no resident key file. If this host never had resident keys, or they are lost for good,
-  add `--without-resident-keys`;
+- there is no resident key file. Add `--without-resident-keys` only if this host never had resident
+  keys, or you restore them or start them again afterwards, as on a [lost host](#lost-host). If the
+  restored database notes a key file, the Gateway doesn't start until there is one;
 - a file that it would read is a symbolic link, has a second name or isn't an ordinary file.
 
 Then:
@@ -190,14 +211,36 @@ Then:
    changed after the backup, the bundle may not match: provision and sign it again
    ([how](../apps/piglor-gateway/README.md#local-erasure-authority)). A database from before Local
    erasure was provisioned needs the same.
-2. **Every erasure made after the backup is undone, and nothing warns you.** This is so with and
-   without a resident key file. For each one on your record sheet, the person asks for the erasure
-   again through their client. Wait for the receipt. On a single host an erasure ends in
-   `partial-failure`, which is its normal receipt.
+2. **Repeat every erasure made after the backup.** The restore has undone them all. For each one on
+   your record sheet, the person asks for the erasure again through their client, whether or not
+   the Gateway asks. Wait for the receipt. On a single host an erasure ends in `partial-failure`,
+   which is its normal receipt.
 3. **Every consent withdrawn after the backup is given again.** The person withdraws it again.
 4. Make a new backup.
 5. [Destroy](#destroy-old-backups) the backups that still hold erased data, and the `replaced-*`
    files.
+
+### Which erasures the Gateway asks for
+
+**With a resident key file**, the Gateway writes the erased person into the key file when it
+destroys a key of theirs, or else at its next start. If such an erasure is missing from the restored
+database:
+
+- every route but `/health` and the erasure routes answers `503` `erasure-repeat-required`, and the
+  Fork-admission socket answers `authority-unavailable`. `/health` stays healthy;
+- this lasts until the person has asked again and has the receipt. The routes then open without a
+  restart;
+- `piglor-gateway-resident-keys status` says how many erasures are still to be repeated, and how
+  many of those nobody on this host can ask for. The latter close nothing. If it says that new
+  erasure requests are refused, mend that first.
+
+**It asks for nothing, and serves the erased data again without any warning:**
+
+- on a host without a resident key file;
+- for an erasure of a person who had no key, if the Gateway hasn't started since. This is why the
+  restart above comes first.
+
+So go by your record sheet, never by the Gateway alone.
 
 ### What else a restore loses
 
@@ -240,8 +283,11 @@ Rolling back means: restore the backup made before the upgrade **and** put the p
 back.
 
 **Never open a database with a program older than the one that last served it.** The database holds
-no version number. An older program may refuse it, or may open it without complaint and read it
-wrongly. That it starts proves nothing.
+a store version, and a program refuses a database with another one. That doesn't catch everything: a
+change that keeps the number goes unnoticed. That an older program starts proves nothing.
+
+The previous program must be one that puts a store version in the database. An older one doesn't
+look at it, and doesn't read the resident key file, so it never asks for an erasure again.
 
 Restore first, while the newer program is still installed: the saved copy of the present database
 then records the program that served it. Disable the unit, so that a reboot starts nothing:
@@ -259,8 +305,8 @@ last three commands fails, don't start the Gateway, whatever the script printed:
 run all three again. The script notes that another program made the backup, which is expected here.
 
 If the upgrade changed unit files, put the old ones back and run `systemctl daemon-reload` before
-the restore. Then do all the steps under [Restore](#restore): erasures and withdrawals are undone
-here too. A host with Local Fork admission has further limits
+the restore. Do all of [Restore](#restore) too, also the restart before it: erasures and
+withdrawals are undone here as well. A host with Local Fork admission has further limits
 ([README](../apps/piglor-gateway/README.md#fork-classifier-profile-fcp1)).
 
 ### Rehearse it first
@@ -313,6 +359,10 @@ journalctl --namespace=pigloros -u piglor-gateway.service --since yesterday
 cat /run/pigloros/gateway.metrics.v1
 ```
 
+On a host with resident keys, also run `piglor-gateway-resident-keys status`
+([what it says](resident-keys-operator-guide.md#the-status)). A key that an erasure can't delete is
+[handled in the guide](resident-keys-operator-guide.md#a-key-that-cant-be-deleted).
+
 The metrics file is rewritten every 60 seconds; read it as root. Its counters start at zero with
 each start.
 
@@ -323,6 +373,7 @@ report it. `state=deferred` means that work was put off and is tried again; repo
 
 | Signal | What to do |
 |---|---|
+| Requests answer `503` `erasure-repeat-required` | An older database was put back: [which erasures the Gateway asks for](#which-erasures-the-gateway-asks-for) |
 | Metrics file missing, or `piglor_written_timestamp_seconds` more than about 2 minutes old | Is the service running? Then look for `task=metrics-file` in the journal |
 | `piglor_unavailable_total` `store-down` | Restart. If it stays, check the disk and the database, then [restore](#restore) |
 | `piglor_unavailable_total` `temporary`, `busy`, `too-late` | A few are normal. If they rise, look at load, disk and a running erasure: it stops all other requests while it rewrites the database |
@@ -361,7 +412,7 @@ Keep this off the host.
 |---|---|---|
 | | Program installed | its `sha256sum` |
 | | Backup made | file name; `check` passed |
-| | Erasure asked | who, so that it can be asked again after a restore |
+| | Erasure asked | who and which scope, so that it can be asked again after a restore |
 | | Consent withdrawn | who and which, for the same reason |
 | | Upgrade | old digest, new digest, backup name |
 | | Restore or rollback | backup used; erasures and withdrawals repeated; files destroyed |
