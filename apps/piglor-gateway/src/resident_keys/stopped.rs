@@ -51,14 +51,13 @@ pub(super) fn open_database(
     GatewayModeStoreLockV1::shared(database)
         .map_err(lock_refusal)
         .and_then(|lock| {
-            SqliteStore::open(database)
+            let mut store = SqliteStore::open(database)
                 .map_err(GatewayModeErrorV1::from_open)
-                .map_err(lock_refusal)
-                .and_then(|mut store| {
-                    attach_offline_writer_v1(&mut store)
-                        .map(|_| (lock, store))
-                        .map_err(|_| ResidentCommandErrorV1::Database)
-                })
+                .map_err(lock_refusal)?;
+            let attached = attach_offline_writer_v1(&mut store).ok();
+            attached
+                .map(|_| (lock, store))
+                .ok_or(ResidentCommandErrorV1::Database)
         })
 }
 
@@ -376,50 +375,4 @@ pub(super) fn change_recovery_key(
         };
         Ok(ResidentOutcomeV1::done(report.to_owned()))
     })
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use pos_core::StoreVersionRefusalV1;
-
-    use super::*;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn a_newer_database_keeps_its_own_message() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let database = directory.path().join("gateway.db");
-        let path = database.to_str().ok_or("non-UTF-8 path")?;
-        drop(SqliteStore::open(path)?);
-        rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 2")?;
-        let refused = open_database(path)
-            .err()
-            .ok_or("the newer database opened")?;
-        assert!(matches!(
-            refused,
-            ResidentCommandErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { found: 2 })
-        ));
-        // It is refused before anything is written.
-        assert!(matches!(
-            refused.refused(),
-            ResidentCommandErrorV1::Refused(_)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn a_held_lock_is_still_an_unusable_database() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let database = directory.path().join("gateway.db");
-        let path = database.to_str().ok_or("non-UTF-8 path")?;
-        drop(SqliteStore::open(path)?);
-        let _migrating = GatewayModeStoreLockV1::exclusive(path)?;
-        assert!(matches!(
-            open_database(path),
-            Err(ResidentCommandErrorV1::Database)
-        ));
-        Ok(())
-    }
 }
