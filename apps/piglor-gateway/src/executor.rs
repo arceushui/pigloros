@@ -3751,6 +3751,31 @@ fn execute_create_command(
 }
 
 #[inline(never)]
+/// The error of a refused page read of `timeline`.
+///
+/// The read fence cannot vouch for a Timeline the store does not record, so
+/// that one is answered as not found rather than as unreadable state. The
+/// callers authorize the read before it, and every other refusal stands.
+fn page_refusal(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    error: consent_read::FencedReadErrorV1,
+) -> StoreExecutorError {
+    let refusal = consent_read::executor_error(error);
+    let unvouched = matches!(
+        refusal,
+        StoreExecutorError::Store(CoreError::ErasureContainmentUnavailable)
+    );
+    let recorded = host
+        .command_sender()
+        .and_then(|mut commands| commands.records_timeline(timeline));
+    if unvouched && recorded == Ok(false) {
+        StoreExecutorError::Store(CoreError::TimelineNotFound(timeline))
+    } else {
+        refusal
+    }
+}
+
 fn execute_read_page_command(
     state: &mut ExecutorState,
     timeline: TimelineId,
@@ -3768,7 +3793,7 @@ fn execute_read_page_command(
                 events,
                 generation: Some(generation),
             })
-            .map_err(consent_read::executor_error),
+            .map_err(|error| page_refusal(host, timeline, error)),
         #[cfg(test)]
         ExecutorStore::Generic(store) => store
             .read_bounded(timeline, range, bounds)

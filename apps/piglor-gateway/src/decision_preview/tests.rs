@@ -12,7 +12,7 @@ use pos_core::{
     decision_previews_timeline,
     store::{EventReadBounds, SeqRange},
     AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
-    PrincipalRefV1,
+    PrincipalRefV1, TimelineId,
 };
 use pos_runtime::ErasureCoordinatorCompositionV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -351,6 +351,29 @@ pub(crate) fn seam(gateway: &Gateway) -> Gateway {
         .clone()
         .with_installed_profiles_for_test(Arc::new(SeamInstalledProfilesV1))
         .with_registration_for_test(true)
+}
+
+/// A Timeline the store does not record is not found: it is not answered as a
+/// host that cannot vouch for its state.
+#[tokio::test]
+async fn the_events_of_an_unknown_timeline_are_not_found() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let catalogue = (
+        &crate::simulated_action::ReleaseActionCatalogueV1 { registers: false }
+            as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[] as &[EntityId],
+    );
+    let served = served_with(&directory, &[GatewayOperationV1::READ_EVENTS], catalogue).await?;
+    let uri = format!("/v1/timelines/{}/events", TimelineId::new().inner());
+    let (status, answer) = send(&served.app, "GET", &uri, None, None).await?;
+    assert_eq!(
+        (status, &answer["code"]),
+        (StatusCode::NOT_FOUND, &json!("not-found-or-unavailable")),
+        "{answer}"
+    );
+    served.gateway.shutdown().await?;
+    drop(served);
+    Ok(())
 }
 
 #[tokio::test]
