@@ -529,14 +529,18 @@ fn a_lost_person_key_takes_the_content_of_that_persons_seals() {
         give_key(&mut *store, lost);
         give_key(&mut *store, kept);
         ok(store.commit_export_seal(draft(1, lost)));
-        ok(store.commit_export_seal(draft(2, kept)));
+        // Sealing twice gives different bytes, so the kept seal is read
+        // from the draft that is stored.
+        let second = draft(2, kept);
+        let stored = present(&second);
+        ok(store.commit_export_seal(second));
 
         ok(store.record_resident_person_key_lost(lost.inner().to_bytes()));
 
         let erased = ok(store.load_export_seal_of(id(1), lost));
         assert_eq!(erased, Some(ExportSealStateV1::Erased), "{name}");
         let other = ok(store.load_export_seal_of(id(2), kept));
-        assert_eq!(other, Some(present(&draft(2, kept))), "{name}");
+        assert_eq!(other, Some(stored), "{name}");
         let listed = ok(store.export_seals_of_subject(lost, 1));
         assert_eq!(listed, [id(1)], "{name}");
     }

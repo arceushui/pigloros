@@ -1452,18 +1452,22 @@ async fn serve_http(
             open_bound_host(request, composition, owner_key, erasure)
         })?;
     let in_memory = request.args.sqlite_path.is_none();
-    let (export_signer, (ledger_view, ledger_write)) =
+    let (gateway, (ledger_view, ledger_write)) =
         serve_export_signer(&mut host, in_memory, export_signer)
             .map_err(RunError::from)
             .and_then(|export_signer| {
                 load_ledger_with_environment(environment)
-                    .map(|ledger| (export_signer, ledger))
                     .map_err(RunError::from)
+                    .and_then(|ledger| {
+                        // Every protected route requires the Local Principal
+                        // the store records; an unprovisioned store answers
+                        // them `401`.
+                        let signing = (request.args.registration, export_signer);
+                        local_signing_gateway(host, owner_key, &mode, signing)
+                            .map(|gateway| (gateway, ledger))
+                            .map_err(RunError::from)
+                    })
             })?;
-    // D1 on #302: every protected route requires the Local Principal the
-    // store records; an unprovisioned store answers them `401`.
-    let signing = (request.args.registration, export_signer);
-    let gateway = local_signing_gateway(host, owner_key, &mode, signing)?;
     serve_gateway(
         gateway,
         &mode,
