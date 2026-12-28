@@ -57,6 +57,7 @@ LEFT_OUT_JOBS = (
     "asan build (nextest archive)",
     "asan shard (remainder-1)",
     "asan shard (remainder-2)",
+    "asan shard (remainder-3)",
     "asan shard (conformance-remainder)",
     "asan shard (bundle-coverage)",
     "asan shard (bundle-public-1)",
