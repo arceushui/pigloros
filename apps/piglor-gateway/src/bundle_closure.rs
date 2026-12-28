@@ -1,6 +1,6 @@
-//! The Air-Gapped bundle closure: a folder whose `manifest.json` lists every
-//! other file in it, and the check that the folder is exactly that.
+//! The Air-Gapped bundle closure and its check.
 //!
+//! A closure is a folder whose `manifest.json` lists every other file in it.
 //! The check keeps digests only. It opens the folder once, and everything
 //! below it from that open folder, one path part at a time, without following
 //! a link and without waiting for a writer of a named pipe.

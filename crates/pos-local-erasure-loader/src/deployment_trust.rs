@@ -2,7 +2,7 @@
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
-use pos_conformance::is_test_trust_key_v1;
+use pos_core::test_trust_keys::is_test_trust_key_v1;
 #[cfg(target_os = "linux")]
 use pos_store::trust_policy_registry::{
     CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1,
@@ -195,8 +195,8 @@ mod tests {
     #[test]
     fn the_release_trust_never_names_a_public_test_key() {
         let digest = "fe".repeat(32);
-        assert_eq!(pos_conformance::TEST_TRUST_KEYS_V1.len(), 7);
-        for key in pos_conformance::TEST_TRUST_KEYS_V1 {
+        assert_eq!(pos_core::test_trust_keys::TEST_TRUST_KEYS_V1.len(), 7);
+        for key in pos_core::test_trust_keys::TEST_TRUST_KEYS_V1 {
             assert_eq!(
                 release_trust_from_credential(document(key, &digest).as_bytes()).err(),
                 Some(DeploymentTrustErrorV1::ReleaseTrustInvalid),

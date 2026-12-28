@@ -80,6 +80,7 @@ pub mod retention;
 pub mod staged_install;
 pub mod state;
 pub mod store;
+pub mod test_trust_keys;
 pub mod timeline;
 pub mod timeline_envelope;
 pub mod trusted_clock;

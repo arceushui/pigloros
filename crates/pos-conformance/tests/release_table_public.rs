@@ -9,14 +9,14 @@ pub mod epf1_rows;
 use epf1_rows::{profile, sealed, DOCUMENT, DOCUMENT_DIGEST};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, hex_digest, host_verified_execution_profile_bytes_v1,
-    is_test_trust_key_v1, load_release_table_v1, release_table_epf1_v1,
-    shared_primitives::decode_hex_digest, BundleContractErrorV1, DeploymentScopeV1,
-    ExecutionProfileContractErrorV1, ExecutionProfileRowV1 as Row,
-    ExecutionProfileRuleErrorV1 as RuleError, ExecutionProfileV1, ReleaseTableErrorV1 as Error,
-    ReleaseTupleV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1, DRAFT_TRUST_POLICY_OPERATOR_KEY_V1,
-    MAX_RELEASE_TABLE_FILE_BYTES_V1, MAX_RELEASE_TABLE_MANIFEST_BYTES_V1, RELEASE_TABLE_DIR_ENV_V1,
-    RELEASE_TABLE_MANIFEST_V1, TEST_TRUST_KEYS_V1,
+    load_release_table_v1, release_table_epf1_v1, shared_primitives::decode_hex_digest,
+    BundleContractErrorV1, DeploymentScopeV1, ExecutionProfileContractErrorV1,
+    ExecutionProfileRowV1 as Row, ExecutionProfileRuleErrorV1 as RuleError, ExecutionProfileV1,
+    ReleaseTableErrorV1 as Error, ReleaseTupleV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1,
+    DRAFT_TRUST_POLICY_OPERATOR_KEY_V1, MAX_RELEASE_TABLE_FILE_BYTES_V1,
+    MAX_RELEASE_TABLE_MANIFEST_BYTES_V1, RELEASE_TABLE_DIR_ENV_V1, RELEASE_TABLE_MANIFEST_V1,
 };
+use pos_core::test_trust_keys::{is_test_trust_key_v1, TEST_TRUST_KEYS_V1};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
