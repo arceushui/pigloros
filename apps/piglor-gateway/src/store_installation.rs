@@ -13,7 +13,7 @@ use std::path::Path;
 use pos_core::{CoreError, EventStore, KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::credentials::{open_exact_credentials, CredentialErrorV1};
-use pos_local_erasure_loader::revocation_signer::{
+use pos_local_erasure_loader::{
     GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME, GATEWAY_REVOCATION_SIGNER_SEED_BYTES,
 };
 pub use pos_store::owner_store_installation::OwnerStoreInstallationV1;

@@ -17,8 +17,8 @@ use pos_local_erasure_loader::{
     credentials::{open_exact_credentials, CredentialErrorV1, ExactCredentialsV1},
     revocation_signer::{
         load_registered_gateway_revocation_signer, GatewayRevocationSignerLoadErrorV1,
-        GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
     },
+    GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
 };
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, GatewayRevocationSignerV1,

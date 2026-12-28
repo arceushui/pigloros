@@ -136,8 +136,9 @@ it; there is no credential scheme on the v1 routes. A protected request
 names the entity it acts as in the `x-piglor-actor-entity` header, and the Principal's grant must
 cover that entity and the operation. The Principal is provisioned once, explicitly, by the one-shot
 [systemd unit](../../deploy/systemd/piglor-gateway-local-principal-provision.service) while the
-Gateway is stopped; nothing is provisioned implicitly. Its one credential,
-`pigloros.local-principal`, is a TOML document:
+Gateway is stopped; nothing is provisioned implicitly. Its credential
+`pigloros.local-principal` is a TOML document, and a document with [consents](#consents) needs more
+credentials in a later run:
 
 ```toml
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
@@ -201,27 +202,67 @@ fork_permitted = false
 ```
 
 `fork_permitted` is optional and defaults to `false`: a consent permits Forks of the Timelines it
-governs only when the document sets it to `true`, and the owner's recorded grant must carry the same
-value or the second phase is refused like any other policy mismatch. A store provisioned before the
-field existed has every consent unforkable, and its provisioning digest is unchanged.
+governs only when the document sets it to `true`, and a recorded grant must carry the same value or
+the run is refused like any other policy mismatch. A store provisioned before the field existed has
+every consent unforkable, and its provisioning digest is unchanged.
 
 A consent governs the granted operations whose purpose is its `purpose` (`operation`, `read` or
 `action`) and whose resource is one of its `data_categories`; every operation is governed by at
 most one consent, and at least one operation by none. No consent governs `session.read`,
 `consent.revoke` or `gateway.network.v1`: the owner's exempt set keeps reading the Session
 available, revoking must stay possible after any revocation, and the network capability
-authorizes no data operation. A document with consents provisions in two phases. The first run
-of `provision-local-principal` records the root grant and opens the Principal's consent Timeline,
-a root Timeline under a fixed identity that no client can create, read or append; until the
-second phase, every operation a consent governs is refused. Between the phases the owner process
-records one encrypted, owner-signed `consent.granted.v1` Event per consent on that Timeline: the
-Gateway never writes a grant. The second run reads and verifies those grants, requires them to be
-the document's consents in count and order, with its export permissions and the digests of its
-purposes, and gives each consent its own consent-bound grant of exactly the operations it
-governs. All consents of one Principal share one subject and one grantee, the subject of its one
-consent Timeline. Provisioning checks before it writes anything: a store that holds another
-Principal, or grants that are not the document's, refuses the document. An exact retry of either
-phase records nothing.
+authorizes no data operation. All consents of one Principal share one subject and one grantee, the
+subject of its one consent Timeline.
+
+Each consent is recorded as one `consent.granted.v1` Event on that Timeline, a root Timeline under a
+fixed identity that no client can create, read or append. `provision-local-principal` signs it under
+the Gateway's identity `piglor-gateway` and encrypts its purpose under the subject's person key, so
+it needs [resident keys](#resident-keys). Neither `serve` nor an HTTP route writes a grant. The
+command then gives each consent its own consent-bound grant of exactly the operations it governs.
+Until those are committed, every operation a consent governs is refused.
+
+With keys on, one run does all of it. A new host runs the command twice, with the same document:
+
+1. Start the Gateway once, so that it creates and binds the store, and stop it.
+2. Run `provision-local-principal`. Without a key file it records the root grant, opens the consent
+   Timeline, says that the consent grants are still to be recorded and exits with 0.
+3. Run `provision-trust-state` and `provision-local-erasure`, and sign the erasure bundle, as
+   [Local erasure authority](#local-erasure-authority) says.
+4. Serve with `--require-local-erasure`, which shows that this setup is complete, and stop the
+   Gateway.
+5. Switch resident keys on (see [Resident key commands](#resident-key-commands)).
+6. Make the Gateway's signing key, an Ed25519 seed, as an encrypted credential:
+
+   ```bash
+   head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
+     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+   ```
+
+7. Start `piglor-gateway-local-principal-provision.service` again, and then the Gateway.
+
+[Installing on a host](#installing-on-a-host) has the commands.
+
+The unit loads the document by its path, and by name from the credential store
+`pigloros.gateway-revocation-signer`, `pigloros.resident-keys`, `pigloros.local-erasure-bundle`,
+`pigloros.local-erasure-bundle-signature` and `pigloros.release-trust`, so it runs whether or not
+they exist yet. A store with an erasure identity needs the last three: between
+`provision-local-erasure` and the installed signed bundle the command is refused. It opens such a
+store through the Local erasure recovery, so it also runs after an erasure has finished.
+
+Before it records a grant, the command opens the key file under the lock that the running Gateway
+holds, and runs the start check of `serve`. It is refused while the Gateway runs, where a start would
+be, while an erasure is running, and while one that this Principal can ask for has to be repeated. It
+registers the signing identity if the store has none, and never replaces its key. When a backup is
+set up and no key that a confirmed copy holds is left, it is refused too: start the Gateway until it
+has confirmed a copy, stop it and run the command again. With a second place, give the command the
+same `--resident-second-place <directory>` as `serve`, in a drop-in that replaces `ExecStart` and
+names the directory in `ReadWritePaths=`.
+
+A run that stopped is finished by another one: the grants already recorded must be the document's
+first consents, and it goes on with the next. Anything else, such as another document or a store
+that holds another Principal, is refused and nothing is written for it. An exact retry records
+nothing. On an [owner store](#owner-store-deployment) the owner process records the grants instead,
+signed by `piglor-owner`, and no command commits their consent-bound grants on an installed store.
 
 `POST /v1/me/consent-revocations` revokes one consent the Session lists, named by its
 `consent_ref`, under the `consent.revoke` grant. The host appends its `consent.revoked.v1` Event
@@ -291,9 +332,9 @@ record at start-up, scanning at most 10,000 Events: a store with no record has n
 record that is not the canonical encoding of its bodies refuses start-up. The body list is part of
 the Gateway's configuration identity, so a rotation changes it.
 
-**Credentials.** Unlike `provision-local-principal`, the command opens the store as the key-less
-roots do: under the shared mode lock and through the Local erasure recovery, so it also works on a
-store that holds active or finished erasure requests. The credential directory
+**Credentials.** The command opens the store as the key-less roots do: under the shared mode lock
+and through the Local erasure recovery, so it also works on a store that holds active or finished
+erasure requests. The credential directory
 `/run/credentials/piglor-gateway-world-bodies-provision.service` must hold exactly the credentials
 the store requires, and the shipped unit loads only `pigloros.world-bodies`, which is what a store
 without an erasure store identity needs. Once `provision-local-erasure` has recorded the identity,
@@ -590,7 +631,8 @@ and finishes what an interrupted run left. A start that the check refuses change
 what to do. While it serves, it keeps ready keys, writes and confirms the backup copy, drops old
 entries of the deletion log and writes the status that `resident-keys status` prints.
 
-The key of a person protects their [Preferences and OptionSpecs](#preferences-and-optionspecs), and
+The key of a person protects their [Preferences and OptionSpecs](#preferences-and-optionspecs) and
+the purposes of their [consents](#consents), and
 `getErasure` answers `deletion_final`: `true` once the erasure has its receipt and a confirmed copy of
 the key file, or the key file while no copy is begun, holds its entry of the deletion log. An erasure
 that deleted no key gets that entry at the next start.
@@ -634,7 +676,8 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 
 **Rollout.** On a store bound by a first `serve`:
 
-1. `provision-local-principal` (the Local Principal);
+1. `provision-local-principal` (the Local Principal); with [consents](#consents), it runs again
+   once resident keys are on;
 2. `provision-local-fork-authority`, when the deployment admits Local Forks;
 3. `provision-trust-state`, when the host has no trust state store yet (see
    [First provisioning](#first-provisioning));
@@ -643,11 +686,13 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 5. install the four credentials above as encrypted credentials of the serve unit and the erasure
    drop-in.
 
-[Installing on a host](#installing-on-a-host) has the commands. The provisioning commands keep the
-closed erasure authority, so they must all run before the first erasure request: a store that holds
-one refuses them. A serve that requires the Local erasure authority refuses to start without the
-trust state store and the four credentials. A store that holds erasure requests also refuses the
-closed composition if the flag is removed.
+[Installing on a host](#installing-on-a-host) has the commands. `provision-local-principal` opens
+a store with an erasure identity through the Local erasure recovery, so it also runs after erasure
+requests. So does a re-run of `provision-local-erasure` on a store that already has its Erasure
+Host Timeline. The other provisioning commands keep the closed erasure authority, so they must run
+before the first erasure request: a store that holds one refuses them. A serve that requires the
+Local erasure authority refuses to start without the trust state store and the four credentials. A
+store that holds erasure requests also refuses the closed composition if the flag is removed.
 
 ### Separate deterministic experiment host
 
@@ -749,7 +794,9 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
 
 1. **Local Principal.** Write `local-principal.toml` as in [Local Principal](#local-principal).
    List every operation you need: a store's Principal cannot be changed later. Without a
-   `[consent]` table one run provisions it. An Air-Gapped document must not hold
+   `[consent]` table one run provisions it. With one, this run says that the consent grants are
+   still to be recorded; a second run records them once
+   [resident keys are on](#switch-on-resident-keys). An Air-Gapped document must not hold
    `gateway.network.v1`.
 
    ```bash
@@ -847,14 +894,28 @@ Check `/health` as after the [first start](#first-start). Later changes of the T
 ### Switch on resident keys
 
 Do this once the Gateway serves under Local erasure: from then on a start without
-`--require-local-erasure` is refused. Stop the Gateway, switch the keys on with the shipped script,
-which runs `switch-on`, one of the [resident key commands](#resident-key-commands), and start it
-again:
+`--require-local-erasure` is refused. Stop the Gateway and switch the keys on with the shipped
+script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
 
 ```bash
 systemctl stop piglor-gateway.service
 install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
 piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
+```
+
+If the Local Principal document has a `[consent]` table, record its [consents](#consents) now,
+while the Gateway is still stopped. Make the Gateway's signing key, which goes straight into the
+encrypted credential, and start the principal provisioning unit again:
+
+```bash
+head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
+  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+systemctl start piglor-gateway-local-principal-provision.service
+```
+
+Then start the Gateway:
+
+```bash
 systemctl start piglor-gateway.service
 ```
 

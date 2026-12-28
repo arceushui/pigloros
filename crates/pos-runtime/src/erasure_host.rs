@@ -1,5 +1,6 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod consent_grants;
 mod consent_revocation;
 mod consent_snapshot;
 mod consent_snapshot_sender;
@@ -246,6 +247,7 @@ trait ErasureHostStore:
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
     + consent_revocation::ConsentRevocationJournalPortV1
+    + pos_core::ConsentGrantAppendPortV1
     + qualified_store::QualifiedStorePortV1
     + CounterfactualHostPortsV1
 {
@@ -278,6 +280,7 @@ where
         + fence_ready::ErasureFenceReadyPortV1
         + consent_snapshot::ConsentSnapshotPortV1
         + consent_revocation::ConsentRevocationJournalPortV1
+        + pos_core::ConsentGrantAppendPortV1
         + qualified_store::QualifiedStorePortV1
         + CounterfactualHostPortsV1,
 {
@@ -8431,6 +8434,22 @@ mod tests {
         }
     }
 
+    impl pos_core::ConsentGrantAppendPortV1 for FaultStoreV1 {
+        fn append_consent_grant(
+            &mut self,
+            grant: &pos_core::ConsentGrantAppendV1<'_>,
+            build: &mut pos_core::ConsentGrantBuildV1<'_>,
+            sign: &mut pos_core::ConsentGrantSignV1<'_>,
+        ) -> Result<Event, CoreError> {
+            pos_core::ConsentGrantAppendPortV1::append_consent_grant(
+                &mut self.inner,
+                grant,
+                build,
+                sign,
+            )
+        }
+    }
+
     impl super::qualified_store::QualifiedStorePortV1 for FaultStoreV1 {
         fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
             match self.currency.probe.load(Ordering::SeqCst) {
@@ -8442,6 +8461,10 @@ mod tests {
 
         fn take_store_busy(&self) -> bool {
             self.fault == FaultModeV1::StoreBusy || self.currency.busy.load(Ordering::SeqCst)
+        }
+
+        fn is_owner_store(&self) -> bool {
+            false
         }
 
         fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
@@ -13608,11 +13631,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sqlite_host_is_not_the_view_of_an_owner_store() {
+        let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+        let mut host = test_ok(ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::SqliteInMemory,
+            limits,
+        ));
+        assert!(host
+            .read_sender()
+            .is_ok_and(|sender| !sender.reads_owner_store()));
+    }
+
+    #[test]
     fn read_sender_exposes_generation_bound_events_and_metadata() {
         let limits = ErasureRecoveryLimitsV1::new(4, 4, 4)
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
         let mut host = ErasureExecutionHostV1::open_verified_empty(StoreConfig::Memory, limits)
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        assert!(host
+            .read_sender()
+            .is_ok_and(|sender| !sender.reads_owner_store()));
         let timeline = host
             .command_sender()
             .and_then(|mut sender| {

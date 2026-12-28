@@ -2,10 +2,13 @@ use ciborium::Value;
 use pos_core::{ConsentGrantPolicyV1, EntityId};
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
-    ConsentGrantErrorV1, ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE,
-    MAX_CONSENT_GRANT_BYTES,
+    ConsentGrantErrorV1, ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
+    CONSENT_GRANTED_V1_EVENT_TYPE, MAX_CONSENT_GRANT_BYTES,
 };
-use pos_crypto::subject_ciphertext::{SubjectCiphertextErrorV1, SubjectCiphertextV1};
+use pos_crypto::person_record::PersonRecordErrorV1;
+use pos_crypto::subject_ciphertext::{
+    SubjectCiphertextErrorV1, SubjectCiphertextV1, SubjectCiphertextV2,
+};
 use ulid::Ulid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -18,6 +21,17 @@ const CIPHERTEXT: &str = concat!(
     "2029912e16e26659a32c9cbe72ad2faee631968da84ca4b992240d8542ed0876c9",
     "4c00000000000000000000000155ce7d381b6e03fcbcf76cc067b39356cdf25044",
     "a214",
+);
+/// The same context and field as [`CIPHERTEXT`] in the `SDC2` layout, which
+/// has a salt where `SDC1` has a counter.
+const PERSON_CIPHERTEXT: &str = concat!(
+    "9044534443320278287375626a6563743a3030303130323033303430353036303730",
+    "38303930613062306330643065306650000102030405060708090a0b0c0d0e0f0001",
+    "0150202122232425262728292a2b2c2d2e2f0150303132333435363738393a3b3c3d",
+    "3e3f72636f6e73656e742e6772616e7465642e76310167707572706f736558202991",
+    "2e16e26659a32c9cbe72ad2faee631968da84ca4b992240d8542ed0876c958206061",
+    "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f55ce7d38",
+    "1b6e03fcbcf76cc067b39356cdf25044a214",
 );
 const HEADER: &str = concat!(
     "8c44434756310150000102030405060708090a0b0c0d0e0f50101112131415161718",
@@ -53,6 +67,22 @@ fn inner() -> TestResult<Vec<Value>> {
     Ok(ciborium::de::from_reader(hex(CIPHERTEXT)?.as_slice())?)
 }
 
+fn owner(ciphertext: &[u8]) -> TestResult<ConsentPurposeCiphertextV1> {
+    let ciphertext = SubjectCiphertextV1::from_bytes(ciphertext)?;
+    Ok(ConsentPurposeCiphertextV1::Owner(ciphertext))
+}
+
+fn person(ciphertext: &[u8]) -> TestResult<ConsentPurposeCiphertextV1> {
+    let ciphertext = SubjectCiphertextV2::from_bytes(ciphertext)?;
+    Ok(ConsentPurposeCiphertextV1::Person(ciphertext))
+}
+
+fn person_inner() -> TestResult<Vec<Value>> {
+    Ok(ciborium::de::from_reader(
+        hex(PERSON_CIPHERTEXT)?.as_slice(),
+    )?)
+}
+
 const fn policy() -> ConsentGrantPolicyV1 {
     ConsentGrantPolicyV1 {
         subject_id: EntityId::from_ulid(Ulid::from_bytes([
@@ -76,12 +106,13 @@ const fn policy() -> ConsentGrantPolicyV1 {
 fn accepted_vector_preserves_all_clear_policy_without_keys() -> TestResult {
     let policy = policy();
     let ciphertext = SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?;
-    let payload = ConsentGrantPayloadV1::new(policy, ciphertext.clone())?;
+    let purpose = ConsentPurposeCiphertextV1::Owner(ciphertext.clone());
+    let payload = ConsentGrantPayloadV1::new(policy, purpose.clone())?;
     assert_eq!(payload.as_bytes(), encode(&outer()?)?);
     assert_eq!(payload.public_header(), hex(HEADER)?);
     assert_eq!(consent_policy_public_header(&policy)?, hex(HEADER)?);
     assert_eq!(payload.policy(), &policy);
-    assert_eq!(payload.encrypted_purpose(), &ciphertext);
+    assert_eq!(payload.encrypted_purpose(), &purpose);
     assert_eq!(ciphertext.event_type(), CONSENT_GRANTED_V1_EVENT_TYPE);
     assert_eq!(
         ConsentGrantPayloadV1::from_bytes(payload.as_bytes())?,
@@ -89,6 +120,80 @@ fn accepted_vector_preserves_all_clear_policy_without_keys() -> TestResult {
     );
     assert_eq!(payload.clone(), payload);
     assert!(!format!("{payload:?}").is_empty());
+    Ok(())
+}
+
+#[test]
+fn accepted_vector_carries_the_person_key_purpose_form() -> TestResult {
+    let policy = policy();
+    let purpose = person(&hex(PERSON_CIPHERTEXT)?)?;
+    let payload = ConsentGrantPayloadV1::new(policy, purpose.clone())?;
+    let mut values = outer()?;
+    values[5] = Value::Bytes(hex(PERSON_CIPHERTEXT)?);
+    assert_eq!(payload.as_bytes(), encode(&values)?);
+    assert_eq!(payload.public_header(), hex(HEADER)?);
+    assert_eq!(payload.encrypted_purpose(), &purpose);
+    assert_eq!(
+        ConsentGrantPayloadV1::from_bytes(payload.as_bytes())?,
+        payload
+    );
+    let ciphertext = SubjectCiphertextV2::from_bytes(&hex(PERSON_CIPHERTEXT)?)?;
+    let owner = SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?;
+    assert_eq!(ciphertext.subject_id(), owner.subject_id());
+    assert_eq!(ciphertext.epoch(), owner.epoch());
+    assert_eq!(ciphertext.key_use(), owner.key_use());
+    assert_eq!(ciphertext.origin_timeline_id(), owner.origin_timeline_id());
+    assert_eq!(ciphertext.origin_logical_seq(), owner.origin_logical_seq());
+    assert_eq!(ciphertext.event_id(), owner.event_id());
+    assert_eq!(ciphertext.event_type(), CONSENT_GRANTED_V1_EVENT_TYPE);
+    assert_eq!(ciphertext.schema_version(), 1);
+    assert_eq!(ciphertext.field_tag(), "purpose");
+    assert_eq!(ciphertext.ciphertext_and_tag(), owner.ciphertext_and_tag());
+    Ok(())
+}
+
+#[test]
+fn rejects_the_same_substitutions_of_the_person_key_purpose_form() -> TestResult {
+    for (index, value) in [
+        (6, Value::Integer(0.into())),
+        (8, Value::Integer(2.into())),
+        (10, Value::Text("subject.data.v1".into())),
+        (11, Value::Integer(2.into())),
+        (12, Value::Text("other".into())),
+        (15, Value::Bytes(vec![0; 16])),
+    ] {
+        let mut values = person_inner()?;
+        values[index] = value;
+        assert_eq!(
+            ConsentGrantPayloadV1::new(policy(), person(&encode(&values)?)?),
+            Err(ConsentGrantErrorV1::InvalidPolicy),
+            "field {index}"
+        );
+    }
+    let bad_subject = ConsentGrantPolicyV1 {
+        subject_id: policy().grantee_id,
+        ..policy()
+    };
+    assert_eq!(
+        ConsentGrantPayloadV1::new(bad_subject, person(&hex(PERSON_CIPHERTEXT)?)?),
+        Err(ConsentGrantErrorV1::InvalidPolicy)
+    );
+    let mut values = person_inner()?;
+    values[15] = Value::Bytes(vec![0; 128 + 2 + 16 + 1]);
+    assert_eq!(
+        ConsentGrantPayloadV1::new(policy(), person(&encode(&values)?)?),
+        Err(ConsentGrantErrorV1::BoundsExceeded)
+    );
+    let mut truncated = outer()?;
+    let mut nested = hex(PERSON_CIPHERTEXT)?;
+    nested.pop();
+    truncated[5] = Value::Bytes(nested);
+    assert!(matches!(
+        ConsentGrantPayloadV1::from_bytes(&encode(&truncated)?),
+        Err(ConsentGrantErrorV1::PersonCiphertext(
+            PersonRecordErrorV1::InvalidEncoding { .. }
+        ))
+    ));
     Ok(())
 }
 
@@ -181,7 +286,7 @@ fn rejects_every_invalid_clear_policy_and_numeric_overflow() -> TestResult {
             Err(ConsentGrantErrorV1::InvalidPolicy)
         );
         assert_eq!(
-            ConsentGrantPayloadV1::new(bad, SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?),
+            ConsentGrantPayloadV1::new(bad, owner(&hex(CIPHERTEXT)?)?),
             Err(ConsentGrantErrorV1::InvalidPolicy)
         );
     }
@@ -199,7 +304,7 @@ fn rejects_nested_subject_sequence_use_type_schema_and_tag_substitution() -> Tes
     ] {
         let mut values = inner()?;
         values[index] = value;
-        let nested = SubjectCiphertextV1::from_bytes(&encode(&values)?)?;
+        let nested = owner(&encode(&values)?)?;
         assert_eq!(
             ConsentGrantPayloadV1::new(policy(), nested),
             Err(ConsentGrantErrorV1::InvalidPolicy)
@@ -210,10 +315,7 @@ fn rejects_nested_subject_sequence_use_type_schema_and_tag_substitution() -> Tes
         ..policy()
     };
     assert_eq!(
-        ConsentGrantPayloadV1::new(
-            bad_subject,
-            SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?
-        ),
+        ConsentGrantPayloadV1::new(bad_subject, owner(&hex(CIPHERTEXT)?)?),
         Err(ConsentGrantErrorV1::InvalidPolicy)
     );
     let mut values = outer()?;
@@ -265,10 +367,7 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
     let mut values = inner()?;
     values[15] = Value::Bytes(vec![0; 16]);
     assert_eq!(
-        ConsentGrantPayloadV1::new(
-            policy(),
-            SubjectCiphertextV1::from_bytes(&encode(&values)?)?
-        ),
+        ConsentGrantPayloadV1::new(policy(), owner(&encode(&values)?)?),
         Err(ConsentGrantErrorV1::InvalidPolicy)
     );
     let mut tag_only_grant = outer()?;
@@ -278,29 +377,20 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
         Err(ConsentGrantErrorV1::InvalidPolicy)
     );
     values[15] = Value::Bytes(vec![0; 1 + 16]);
-    let minimum = ConsentGrantPayloadV1::new(
-        policy(),
-        SubjectCiphertextV1::from_bytes(&encode(&values)?)?,
-    )?;
+    let minimum = ConsentGrantPayloadV1::new(policy(), owner(&encode(&values)?)?)?;
     assert_eq!(
         ConsentGrantPayloadV1::from_bytes(minimum.as_bytes())?,
         minimum
     );
     values[15] = Value::Bytes(vec![0; 128 + 2 + 16]);
-    let maximum = ConsentGrantPayloadV1::new(
-        policy(),
-        SubjectCiphertextV1::from_bytes(&encode(&values)?)?,
-    )?;
+    let maximum = ConsentGrantPayloadV1::new(policy(), owner(&encode(&values)?)?)?;
     assert_eq!(
         ConsentGrantPayloadV1::from_bytes(maximum.as_bytes())?,
         maximum
     );
     values[15] = Value::Bytes(vec![0; 128 + 2 + 16 + 1]);
     assert_eq!(
-        ConsentGrantPayloadV1::new(
-            policy(),
-            SubjectCiphertextV1::from_bytes(&encode(&values)?)?
-        ),
+        ConsentGrantPayloadV1::new(policy(), owner(&encode(&values)?)?),
         Err(ConsentGrantErrorV1::BoundsExceeded)
     );
     let mut padded_grant = encode(&outer()?)?;
@@ -334,6 +424,7 @@ fn errors_are_closed_and_disclose_no_purpose() {
         ConsentGrantErrorV1::InvalidPolicy,
         ConsentGrantErrorV1::BoundsExceeded,
         ConsentGrantErrorV1::Ciphertext(SubjectCiphertextErrorV1::InvalidEncoding { ordinal: 0 }),
+        ConsentGrantErrorV1::PersonCiphertext(PersonRecordErrorV1::AuthenticationFailed),
     ] {
         assert!(!error.to_string().is_empty());
         assert!(!error.to_string().contains("demo"));

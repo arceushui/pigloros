@@ -106,6 +106,8 @@ macro_rules! eventually {
     }};
 }
 
+mod consents;
+
 fn private(parent: Option<&str>) -> TestResult<TempDir> {
     let directory = match parent {
         Some(parent) => tempfile::tempdir_in(parent)?,
@@ -175,6 +177,11 @@ impl Host {
             host.command_sender()?
                 .create_owned_timeline("owned", actor()?)?;
         }
+        Self::over(world)
+    }
+
+    /// A host over `world` whose resident keys are still switched off.
+    fn over(world: World) -> TestResult<Self> {
         let host = Self {
             world,
             state: private(None)?,

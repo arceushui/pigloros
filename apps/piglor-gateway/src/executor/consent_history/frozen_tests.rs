@@ -1,6 +1,6 @@
 use super::*;
 use crate::consent_read::fixtures::{
-    open_frozen_host, FenceRow, TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
+    open_frozen_host, FenceRow, TestResult, FROZEN_ROW, GATEWAY_WRITER, UNREADABLE_ROW,
 };
 use crate::executor::StoreExecutor;
 use pos_core::ConsentAuthority;
@@ -9,7 +9,7 @@ fn frozen_executor_host(
     row: Option<FenceRow>,
 ) -> TestResult<(ErasureExecutionHostV1, TimelineId, tempfile::TempDir)> {
     let (directory, path) = sqlite_target()?;
-    let timeline = sqlite_timeline(&path, OWNER)?;
+    let timeline = sqlite_timeline(&path, GATEWAY_WRITER)?;
     let host = open_frozen_host(path, timeline, row)?;
     Ok((host, timeline, directory))
 }

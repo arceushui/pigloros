@@ -10,18 +10,19 @@ use std::time::Duration;
 use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthority, ConsentAuthorityErrorV1,
-    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentLeaseGenerationV1,
-    ConsentQuarantineCauseV1, CoreError, EntityId, ErasureErrorV1,
-    ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
+    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentGrantAppendPortV1,
+    ConsentGrantAppendV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, CoreError, EntityId,
+    ErasureErrorV1, ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
     ErasureProtectedEffectIntervalV1, ErasureVerifiedEmptyInventoryQueryV1,
     ErasureVerifiedInventoryQueryV1, EventDraft, EventId, EventStore, GatewayModeBindingHostV1,
-    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, Kind,
-    PublicKey, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
-    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonErasurePortV1,
-    ResidentRepeatNoteV1, ResidentStartActionsV1, ResidentStartQueryV1, ResidentWithdrawnV1,
-    TimelineId, WallTime, ERASURE_MAX_INVENTORY_REQUESTS,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRegistryStateV1,
+    KeyRoleV1, Kind, PublicKey, ResidentDestructionReasonV1, ResidentEndCauseV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ResidentPersonErasurePortV1, ResidentRepeatNoteV1, ResidentStartActionsV1,
+    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    ERASURE_MAX_INVENTORY_REQUESTS,
 };
 
 use super::{
@@ -187,6 +188,31 @@ fn backoff() -> Vec<Duration> {
 
 fn authority() -> ConsentAuthority {
     ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+}
+
+#[test]
+fn an_owner_signing_store_takes_no_consent_grant_through_the_view() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let registry = KeyRegistryStateV1::new();
+    let grant = ConsentGrantAppendV1 {
+        timeline: planted_timeline(),
+        expected_registry: &registry,
+        signer: KeyIdentityV1::new("piglor-gateway", KeyRoleV1::TimelineIntegritySigning, 1),
+        grantor: EntityId::new(),
+        person_key_epoch: 1,
+    };
+    let unreached = || CoreError::Storage("unreached".to_owned());
+    let refused = view.append_consent_grant(&grant, &mut |_| Err(unreached()), &mut |_, _, _| {
+        Err(unreached())
+    });
+    assert!(matches!(
+        refused,
+        Err(CoreError::Storage(message)) if message.contains("owner signing store")
+    ));
+    assert!(view.list_timelines()?.is_empty());
+    view.close()?;
+    Ok(())
 }
 
 #[test]

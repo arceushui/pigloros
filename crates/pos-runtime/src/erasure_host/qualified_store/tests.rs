@@ -204,6 +204,7 @@ fn a_host_over_the_view_serves_its_seams_and_closes() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     {
         let mut sender = host.read_sender()?;
+        assert!(sender.reads_owner_store());
         let seen = sender.read_in_consent_snapshot(&authority, &mut no_sleep, |store| {
             store.list_timelines().map(|rows| rows.len())
         });

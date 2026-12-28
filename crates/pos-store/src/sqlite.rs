@@ -154,6 +154,7 @@ mod composition_fallback_registry_rows;
 mod composition_fallback_registry_schema;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_authority_fence;
+mod consent_grant_append;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_checks;
 pub mod consent_revocation_coordinator;

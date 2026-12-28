@@ -23,7 +23,8 @@ use std::time::SystemTime;
 
 use pos_core::{
     EntityId, GatewayRevisionKeyV1, Hash, ResidentFileNoteV1, ResidentHolderV1,
-    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRoleV1, WallTime,
+    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRoleV1, TimelineEventEnvelopeInputV1,
+    WallTime,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1, PersonRowV1};
 use pos_crypto::resident::key_file::{
@@ -39,6 +40,8 @@ use pos_crypto::resident::record::{
     ResidentRecordContextV1, SealedResidentRecordV1,
 };
 use pos_crypto::resident::ResidentErrorV1;
+use pos_crypto::subject_ciphertext::SubjectCiphertextV2;
+use pos_crypto::subject_key::SubjectKeyUseV1;
 use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
@@ -194,6 +197,8 @@ pub struct ResidentStartDoneV1 {
     pub record: Option<ResidentKeyErrorV1>,
 }
 
+const CONSENT_PURPOSE_FIELD: &str = "purpose";
+
 /// Keys that are marked as handed out, lent to seal and open records. They
 /// can't be taken out.
 pub struct ResidentLentKeys {
@@ -269,6 +274,56 @@ impl ResidentLentKeys {
     ) -> std::result::Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
         self.person_key(person, epoch)
             .and_then(|key| PersonRowV1::from_bytes(row).and_then(|row| row.decrypt(key, revision)))
+    }
+
+    /// Encrypts the purpose of a consent grant that `event` records, under
+    /// the person key of its entity at `epoch`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`SubjectCiphertextV2::encrypt`].
+    pub fn seal_consent_purpose(
+        &self,
+        epoch: u64,
+        event: &TimelineEventEnvelopeInputV1,
+        public_header: &[u8],
+        purpose: &[u8],
+    ) -> std::result::Result<SubjectCiphertextV2, PersonRecordErrorV1> {
+        self.person_key(event.entity_id, epoch).and_then(|key| {
+            SubjectCiphertextV2::encrypt(
+                key,
+                SubjectKeyUseV1::Bootstrap,
+                event,
+                public_header,
+                CONSENT_PURPOSE_FIELD,
+                purpose,
+            )
+        })
+    }
+
+    /// Opens the purpose of the consent grant that `event` records.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`SubjectCiphertextV2::decrypt`].
+    pub fn open_consent_purpose(
+        &self,
+        sealed: &SubjectCiphertextV2,
+        event: &TimelineEventEnvelopeInputV1,
+        public_header: &[u8],
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
+        self.person_key(event.entity_id, sealed.epoch())
+            .and_then(|key| {
+                sealed.decrypt(
+                    key,
+                    SubjectKeyUseV1::Bootstrap,
+                    event,
+                    public_header,
+                    CONSENT_PURPOSE_FIELD,
+                )
+            })
     }
 
     fn person_key(

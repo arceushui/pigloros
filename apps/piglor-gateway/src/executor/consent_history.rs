@@ -5,7 +5,7 @@ use super::{
     host_error_to_core, send_store_result, ExecutorState, ExecutorStore, StoreExecutorError,
     WorkerCommandV1,
 };
-use crate::consent_read::{verified_history, ConsentHistoryItem};
+use crate::consent_read::{verified_history, ConsentHistoryItem, GrantSignerV1};
 use pos_core::{
     store::{EventReadBounds, EventStore, SeqRange},
     ConsentAuthority, CoreError, ErasureHostErrorV1, Seq, TimelineId,
@@ -47,11 +47,12 @@ impl WorkerCommandV1 for ConsentHistoryCommand {
             }
             #[cfg(test)]
             ExecutorStore::Generic(store) => {
-                store_history(store.as_mut(), timeline, bounds, identity).map(Some)
+                store_history(store.as_mut(), TEST_SIGNER, timeline, bounds, identity).map(Some)
             }
             #[cfg(test)]
             ExecutorStore::Gateway(store) => {
-                store_history(store.event_store(), timeline, bounds, identity).map(Some)
+                let store = store.event_store();
+                store_history(store, TEST_SIGNER, timeline, bounds, identity).map(Some)
             }
         };
         send_store_result(reply, history);
@@ -63,6 +64,19 @@ impl WorkerCommandV1 for ConsentHistoryCommand {
 }
 
 const HISTORY_RANGE: SeqRange = SeqRange::from_seq(Seq::from_u64(1));
+
+/// The stores without a host are ordinary stores.
+#[cfg(test)]
+const TEST_SIGNER: GrantSignerV1 = GrantSignerV1::Gateway;
+
+/// Who signs the consent grants of the store behind `sender`.
+fn grant_signer(sender: &ErasureReadSenderV1<'_>) -> GrantSignerV1 {
+    if sender.reads_owner_store() {
+        GrantSignerV1::Owner
+    } else {
+        GrantSignerV1::Gateway
+    }
+}
 
 pub(super) fn host_history(
     host: &mut ErasureExecutionHostV1,
@@ -133,9 +147,10 @@ fn snapshot_history(
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
+    let signer = grant_signer(sender);
     sender
         .read_in_consent_snapshot(authority, &mut std::thread::sleep, |store| {
-            store_history(store, timeline, bounds, |error| contained(&error))
+            store_history(store, signer, timeline, bounds, |error| contained(&error))
         })
         .map_err(snapshot_error_to_core)
 }
@@ -153,6 +168,7 @@ fn sender_history(
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
+    let signer = grant_signer(sender);
     sender
         .read_bounded(timeline, HISTORY_RANGE, bounds)
         .map_err(host_error_to_core)
@@ -161,16 +177,22 @@ fn sender_history(
             registry.map(|registry| (events, registry))
         })
         .and_then(|(events, registry)| {
-            verified_history(events, registry.as_ref(), |range, events, anchors| {
-                sender
-                    .verify_signed_timeline_range(timeline, range, events, anchors, None)
-                    .map_err(host_error_to_core)
-            })
+            verified_history(
+                events,
+                registry.as_ref(),
+                signer,
+                |range, events, anchors| {
+                    sender
+                        .verify_signed_timeline_range(timeline, range, events, anchors, None)
+                        .map_err(host_error_to_core)
+                },
+            )
         })
 }
 
 fn store_history(
     store: &dyn EventStore,
+    signer: GrantSignerV1,
     timeline: TimelineId,
     bounds: EventReadBounds,
     map: impl Fn(CoreError) -> CoreError + Copy,
@@ -180,9 +202,14 @@ fn store_history(
         .and_then(|events| store.load_key_registry().map(|registry| (events, registry)))
         .map_err(map)
         .and_then(|(events, registry)| {
-            verified_history(events, registry.as_ref(), |range, events, anchors| {
-                verify_signed_timeline_range_v1(store, timeline, range, events, anchors, None)
-                    .map_err(map)
-            })
+            verified_history(
+                events,
+                registry.as_ref(),
+                signer,
+                |range, events, anchors| {
+                    verify_signed_timeline_range_v1(store, timeline, range, events, anchors, None)
+                        .map_err(map)
+                },
+            )
         })
 }
