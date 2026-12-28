@@ -6,13 +6,13 @@
 
 use pos_core::{
     deletion_receipt, ensure_resident_id_v1, CoreError, EntityId, ErasureReferenceV1, EventStore,
-    ExportSealDraftV1, ExportSealErrorV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1, GatewayRevisionStateV1, Hash,
-    KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PersonRowKeyV1, ResidentDestructionReasonV1,
-    ResidentErasureIdentityV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentPersonDestructionV1,
-    ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
-    ResidentPersonRecordV1, WallTime,
+    ExportSealDraftV1, ExportSealErrorV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1,
+    GatewayRevisionStateV1, Hash, KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PersonRowKeyV1,
+    ResidentDestructionReasonV1, ResidentErasureIdentityV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentPersonDestructionV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_lost_key_authorization;

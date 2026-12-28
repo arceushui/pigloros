@@ -524,7 +524,11 @@ fn the_export_seal_port_reaches_the_store_and_a_busy_hold_refuses_it() -> TestRe
     let seal_id = [4; 16];
     let row = PersonRowV1::encrypt(person_key, PersonRowKeyV1::ExportSeal(seal_id), b"words")?;
     let content = row.as_bytes().to_vec();
-    view.commit_export_seal(ExportSealDraftV1::try_new(seal_id, person, content.clone())?)?;
+    view.commit_export_seal(ExportSealDraftV1::try_new(
+        seal_id,
+        person,
+        content.clone(),
+    )?)?;
     let present = ExportSealStateV1::Present(content.into());
     assert_eq!(view.load_export_seal_of(seal_id, person), Ok(Some(present)));
     assert_eq!(view.export_seals_of_subject(person, 1), Ok(vec![seal_id]));

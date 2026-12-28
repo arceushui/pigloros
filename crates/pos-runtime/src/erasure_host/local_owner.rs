@@ -40,21 +40,20 @@ use pos_core::{
     deletion_receipt, local_erasure_export_seals_v1, local_erasure_gateway_revision_keys_v1,
     local_erasure_gateway_revisions_target_v1, local_erasure_key_digest_v1,
     local_erasure_owner_ref_v1, local_erasure_subject_v1, EntityId, ErasedSubjectContentV1,
-    ErasureArtifactClassV1,
-    ErasureDestructionCommandV1, ErasureErrorV1, ErasureHostErrorV1, ErasureInventoryCategoryV1,
-    ErasureObligationInputV1, ErasureObligationV1, ErasureOwnerCommandV1, ErasureOwnerResultV1,
-    ErasurePersistencePortV1, ErasureProtectedOperationV1, ErasureRecordedAttemptReadV1,
-    ErasureRecordedProgressV1, ErasureRecordedScopeReadV1, ErasureRecoveryLimitsV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, ErasureRequestV1, ErasureRequiredTargetV1,
-    ErasureRetryAdmissionV1, ErasureScopeCommitmentV1, ErasureScopeExtensionV1, EventStore,
-    ExportSealErasureHostV1, ExportSealErrorV1, ExportSealStateV1, GatewayRevisionErasureHostV1, GatewayRevisionErrorV1, GatewayRevisionKeyV1,
-    GatewayRevisionStateV1, Hash, KeyDestructionRequestV1,
-    KeyIdentityV1, KeyRegistryStateV1, LocalErasureArtifactDispositionV1,
-    LocalErasureAuthorizationV1, LocalErasureCacheGenerationV1, LocalErasureGatewayRevisionsV1,
-    LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureRedactionV1,
-    LocalErasureReplicaPurgeV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
-    PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1, TimelineId, EXPORT_SEALS_PER_SUBJECT_MAX_V1,
-    GATEWAY_REVISION_ERASURE_MAX_V1,
+    ErasureArtifactClassV1, ErasureDestructionCommandV1, ErasureErrorV1, ErasureHostErrorV1,
+    ErasureInventoryCategoryV1, ErasureObligationInputV1, ErasureObligationV1,
+    ErasureOwnerCommandV1, ErasureOwnerResultV1, ErasurePersistencePortV1,
+    ErasureProtectedOperationV1, ErasureRecordedAttemptReadV1, ErasureRecordedProgressV1,
+    ErasureRecordedScopeReadV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    ErasureRequestV1, ErasureRequiredTargetV1, ErasureRetryAdmissionV1, ErasureScopeCommitmentV1,
+    ErasureScopeExtensionV1, EventStore, ExportSealErasureHostV1, ExportSealErrorV1,
+    ExportSealStateV1, GatewayRevisionErasureHostV1, GatewayRevisionErrorV1, GatewayRevisionKeyV1,
+    GatewayRevisionStateV1, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1,
+    LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1, LocalErasureCacheGenerationV1,
+    LocalErasureGatewayRevisionsV1, LocalErasureNegativeResultV1, LocalErasureOwnerResultV1,
+    LocalErasureRedactionV1, LocalErasureReplicaPurgeV1, LocalOwnerEffectV1,
+    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1, TimelineId,
+    EXPORT_SEALS_PER_SUBJECT_MAX_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
 use super::{
@@ -1419,9 +1418,7 @@ fn erased_revisions(
         .and_then(|found| found.ok_or(ErasureHostErrorV1::Conflict))
         .and_then(|(actor, subject)| {
             subject_content(store, actor)
-                .and_then(|content| {
-                    erase_content(store, &content).map(|erased| (content, erased))
-                })
+                .and_then(|content| erase_content(store, &content).map(|erased| (content, erased)))
                 .and_then(|(content, erased)| {
                     if erased {
                         revision_record(command.request, subject, &content)
@@ -2037,9 +2034,8 @@ mod tests {
     #[test]
     fn a_store_answer_is_usable_up_to_the_bound_and_not_when_refused() {
         let invalid = GatewayRevisionErrorV1::InvalidRecord;
-        let answer = |entries: Result<Vec<u8>, GatewayRevisionErrorV1>| {
-            usable(entries, 2, &invalid)
-        };
+        let answer =
+            |entries: Result<Vec<u8>, GatewayRevisionErrorV1>| usable(entries, 2, &invalid);
         assert_eq!(answer(Ok(Vec::new())), Ok(Some(Vec::new())));
         assert_eq!(answer(Ok(vec![1, 2])), Ok(Some(vec![1, 2])));
         assert_eq!(answer(Ok(vec![1, 2, 3])), Ok(None));
@@ -2051,8 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn an_erasure_answer_is_erased_only_with_every_revision_and_seal(
-    ) -> Result<(), &'static str> {
+    fn an_erasure_answer_is_erased_only_with_every_revision_and_seal() -> Result<(), &'static str> {
         let tombstone = |revision| {
             key(revision).map(|key| {
                 GatewayRevisionTombstoneV1::new(
@@ -2062,9 +2057,7 @@ mod tests {
                 )
             })
         };
-        let answer = |revisions, seals| {
-            erased_all(Ok(ErasedSubjectContentV1 { revisions, seals }))
-        };
+        let answer = |revisions, seals| erased_all(Ok(ErasedSubjectContentV1 { revisions, seals }));
         let both = vec![Some(tombstone(1)?), Some(tombstone(2)?)];
         assert_eq!(answer(Vec::new(), Vec::new()), Ok(false));
         assert_eq!(answer(vec![None], Vec::new()), Ok(false));
@@ -2077,10 +2070,7 @@ mod tests {
             answer(vec![Some(tombstone(1)?), None], vec![true]),
             Ok(false)
         );
-        assert_eq!(
-            erased_all(Err(ExportSealErrorV1::InvalidRecord)),
-            Ok(false)
-        );
+        assert_eq!(erased_all(Err(ExportSealErrorV1::InvalidRecord)), Ok(false));
         assert_eq!(
             erased_all(Err(ExportSealErrorV1::Unavailable)),
             Err(ErasureHostErrorV1::AdapterFailure)

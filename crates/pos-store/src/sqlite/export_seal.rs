@@ -148,7 +148,9 @@ fn read_subject_seals(
 
 impl ExportSealPortV1 for SqliteStore {
     fn commit_export_seal(&mut self, draft: ExportSealDraftV1) -> Result<(), ExportSealErrorV1> {
-        settle(durable_transaction(&self.conn, "", |conn| admit(conn, &draft)))
+        settle(durable_transaction(&self.conn, "", |conn| {
+            admit(conn, &draft)
+        }))
     }
 
     fn load_export_seal_of(

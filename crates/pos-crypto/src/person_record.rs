@@ -212,7 +212,9 @@ impl PersonRowV1 {
         // is copied before the bound is checked.
         let bound = head
             .as_ref()
-            .map_or(MAX_PERSON_ROW_BYTES, |(_, _, revision)| row_bound(*revision));
+            .map_or(MAX_PERSON_ROW_BYTES, |(_, _, revision)| {
+                row_bound(*revision)
+            });
         if bytes.len() > bound {
             return Err(PersonRecordErrorV1::BoundsExceeded {
                 ordinal: ROW_DOCUMENT,
@@ -254,12 +256,7 @@ impl PersonRowV1 {
 }
 
 /// The array head and the ten elements that a row authenticates.
-fn row_fields(
-    person: &[u8; 16],
-    epoch: u64,
-    revision: PersonRowKeyV1,
-    salt: &[u8; 32],
-) -> Vec<u8> {
+fn row_fields(person: &[u8; 16], epoch: u64, revision: PersonRowKeyV1, salt: &[u8; 32]) -> Vec<u8> {
     let mut output = vec![0x8a];
     write_owner(&mut output, ROW_MAGIC, ROW_VERSION, person, epoch);
     subject_cbor::unsigned(&mut output, u64::from(revision.kind_code()));

@@ -818,8 +818,7 @@ fn an_export_seal_opens_only_in_its_own_context() -> TestResult {
     let material = material()?;
     let key = person_key(&material);
     let row = PersonRowV1::from_bytes(&hex(SEAL_RECORD))?;
-    let open =
-        |key: PersonKeyV1<'_>, named: PersonRowKeyV1| row.decrypt(key, named).map(|_| ());
+    let open = |key: PersonKeyV1<'_>, named: PersonRowKeyV1| row.decrypt(key, named).map(|_| ());
     let same_id = revision(GatewayRevisionKindV1::Preference, 0xb0, 1);
     let other_id = PersonRowKeyV1::ExportSeal(run(0xb1));
     let other = EntityId::from_ulid(Ulid::from_bytes(run(1)));

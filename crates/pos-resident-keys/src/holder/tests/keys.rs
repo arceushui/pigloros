@@ -1,7 +1,8 @@
 //! Ready keys, keys kept out of the copy, assigning, lending and the backup.
 
 use pos_core::{
-    GatewayRevisionKeyV1, KeyIdentityV1, KeyRoleV1, Kind, PersonRowKeyV1, Seq, MAX_EXPORT_SEAL_BYTES,
+    GatewayRevisionKeyV1, KeyIdentityV1, KeyRoleV1, Kind, PersonRowKeyV1, Seq,
+    MAX_EXPORT_SEAL_BYTES,
 };
 use pos_crypto::resident::key_file::{ResidentCopyNoteV1, ResidentLogEntryV1};
 

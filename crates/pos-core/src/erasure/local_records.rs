@@ -19,8 +19,7 @@ use super::{
     array, bytes32, decode_limited, digest, domain_digest, encode_limited, evidence::string,
     header, optional_bytes32, optional_digest, strictly_increasing, text, uint, unsigned,
     ArtifactDataClassV1, ErasureArtifactClassV1, ErasureErrorV1, ErasureInventoryCategoryV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, ErasureScopeV1,
-    ERASURE_MAX_OBLIGATIONS_PER_CATEGORY,
+    ErasureReferenceV1, ErasureReplayClaimV1, ErasureScopeV1, ERASURE_MAX_OBLIGATIONS_PER_CATEGORY,
 };
 use crate::ids::{EntityId, TimelineId};
 

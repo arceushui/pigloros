@@ -477,10 +477,7 @@ fn sqlite_a_store_that_cannot_be_read_is_unavailable() {
         store.commit_export_seal(draft(1, subject)),
         Err(UNAVAILABLE)
     );
-    assert_eq!(
-        store.load_export_seal_of(id(1), subject),
-        Err(UNAVAILABLE)
-    );
+    assert_eq!(store.load_export_seal_of(id(1), subject), Err(UNAVAILABLE));
     assert_eq!(store.export_seals_of_subject(subject, 8), Err(UNAVAILABLE));
     assert_eq!(
         store.erase_subject_content(Vec::new(), vec![permit(1)]),
