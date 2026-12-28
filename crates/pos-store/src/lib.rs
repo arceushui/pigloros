@@ -136,6 +136,8 @@ pub mod owner_store_interlock;
 pub mod owner_store_mode_lock;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_store_pre_screen;
+#[cfg(any(test, feature = "test-support"))]
+pub mod person_seal_test_support;
 #[cfg(target_os = "linux")]
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]

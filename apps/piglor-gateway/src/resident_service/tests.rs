@@ -19,13 +19,14 @@ use axum::{
 use piglor_ledger::LedgerView;
 use pos_core::{
     EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, ResidentDestructionReasonV1,
-    ResidentEndCauseV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1 as _,
-    ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
-    ResidentKeyStorePortV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1,
-    TimelineId, WallTime,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, PersonKeyColumnV1, PersonKeyRefV1,
+    PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1, PersonTickRefV1, PersonTickRowRefV1,
+    PersonTickTableV1, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentNotedFileV1,
+    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1,
+    ResidentPersonRowKeyV1, ResidentRoleV1, TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_log_entry_authorization;
@@ -680,6 +681,85 @@ impl Serving {
         self.gateway.shutdown().await?;
         Ok(())
     }
+}
+
+/// The key service of a served host lends the key of an active row. Two writes
+/// of the same row, such as one after a rolled back attempt, never share a
+/// salt.
+#[tokio::test]
+async fn each_write_under_a_lent_person_key_has_its_own_salt() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let person = actor()?;
+        let key_id = serving.person_key(person).await?;
+        let row = in_executor(&serving.gateway.store, move |rows| {
+            rows.resident_key(key_id)
+        })
+        .await
+        .flatten()
+        .ok_or("no key row")?;
+        assert_salted_writes(serving.keys()?.as_ref(), person, &row)?;
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+fn assert_salted_writes(
+    service: &dyn PersonSealPortV1,
+    person: EntityId,
+    row: &ResidentKeyRowV1,
+) -> TestResult {
+    let key = service.person_key(person, None, Some(row))?;
+    assert_eq!((key.key_id, key.person), (row.key_id, person));
+    assert_eq!(
+        service.person_key(person, Some(key.epoch), None),
+        Err(PersonSealErrorV1::KeyNotActive)
+    );
+    let unknown = PersonKeyRefV1 {
+        key_id: [0x5a; 16],
+        ..key
+    };
+    assert_eq!(
+        service.lend(&unknown).err(),
+        Some(PersonSealErrorV1::Unavailable)
+    );
+
+    let session = service.lend(&key)?;
+    let timeline = TimelineId::new();
+    let tick = PersonTickRefV1 {
+        timeline,
+        generation: 1,
+        tick: 3,
+    };
+    let row_key = [PersonKeyColumnV1::Integer(3)];
+    let node = PersonTickRowRefV1 {
+        table: PersonTickTableV1::Nodes,
+        row_key: &row_key,
+        position: 0,
+    };
+    let mut rolled_back = session.seal_tick(&tick)?;
+    rolled_back.seal(&node, b"first")?;
+    let mut written = session.seal_tick(&tick)?;
+    let sealed = written.seal(&node, b"second")?;
+    assert_ne!(written.salt(), rolled_back.salt());
+    let reader = session.open_tick(&tick, &written.salt())?;
+    assert_eq!(reader.open(&node, &sealed)?.as_slice(), b"second");
+
+    let record = PersonRecordRefV1 {
+        timeline,
+        table: "counterfactual_forks",
+        row_key: &row_key,
+    };
+    let first = session.seal_record(&record, b"digests")?;
+    let updated = session.seal_record(&record, b"digests")?;
+    assert_ne!(updated, first);
+    assert_eq!(
+        session.open_record(&record, &updated)?.as_slice(),
+        b"digests"
+    );
+    Ok(())
 }
 
 /// A served host keeps ready keys, writes and confirms its copy, gives each

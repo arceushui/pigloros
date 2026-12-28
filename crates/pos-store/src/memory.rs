@@ -80,10 +80,10 @@ use pos_core::{
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerLinkAncestorV1, ManifestOwnerLinkCutIdentityV1,
     ManifestOwnerLinkReadPortV1, ManifestOwnerLinkSnapshotV1, OwnerConsentPermitV1, OwnerIdV1,
-    PersistedAuthorityV1, PreparedArtifactRegistrationBatchV1, PreparedErasureCasV1,
-    PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1, PreparedLocalCutOwnerCommitV1,
-    PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
-    PublicKey, ReproManifestRootV1, Signature, StoredErasureManifestV1,
+    PersistedAuthorityV1, PersonSealPortV1, PreparedArtifactRegistrationBatchV1,
+    PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
+    PreparedLocalCutOwnerCommitV1, PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1,
+    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, Signature, StoredErasureManifestV1,
     ERASURE_MAX_INVENTORY_REQUESTS, ERASURE_MAX_RECOVERY_ERRORS, GEOGRAPHIC_EVENT_TYPE,
 };
 
@@ -266,6 +266,8 @@ pub struct MemoryStore {
     geographic_cell_snapshots: HashMap<AdmissionSnapshotId, AdmissionEntitlementSnapshotV1>,
     /// Immutable `geo.cell` Event-to-snapshot links.
     geographic_cell_links: HashMap<(TimelineId, EventId), GeographicCellLink>,
+    /// The service that holds person keys, none on a host without a key file.
+    person_keys: Option<Arc<dyn PersonSealPortV1>>,
     /// Trusted Gateway authority bound to this adapter's protected append port.
     consent_permits: crate::ConsentPermitBinding,
     /// Host-owned erasure containment gate for protected Timeline operations.
@@ -773,6 +775,28 @@ impl MemoryStore {
         Self::default()
     }
 
+    /// Set the service that holds person keys, or with none remove it.
+    ///
+    /// A shipped build starts without one.
+    pub fn set_person_keys(&mut self, service: Option<Arc<dyn PersonSealPortV1>>) {
+        self.person_keys = service;
+    }
+
+    /// The service that holds person keys, none without one.
+    #[must_use]
+    pub fn person_keys(&self) -> Option<&Arc<dyn PersonSealPortV1>> {
+        self.person_keys.as_ref()
+    }
+
+    /// Start as a host without a key file does: the store of a test build
+    /// starts with the test key service.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn without_person_keys_for_test(mut self) -> Self {
+        self.person_keys = None;
+        self
+    }
+
     /// Remove the containment gate. Protected operations then fail closed until
     /// a host binds its authoritative gate.
     #[must_use]
@@ -834,6 +858,12 @@ impl MemoryStore {
             geographic_cell_dedup: HashMap::new(),
             geographic_cell_snapshots: HashMap::new(),
             geographic_cell_links: HashMap::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            person_keys: Some(Arc::new(
+                crate::person_seal_test_support::TestPersonKeyServiceV1,
+            )),
+            #[cfg(not(any(test, feature = "test-support")))]
+            person_keys: None,
             consent_permits: crate::ConsentPermitBinding::default(),
             // A store is not allowed to make protected operations available
             // before the composition root supplies the host-owned gate.

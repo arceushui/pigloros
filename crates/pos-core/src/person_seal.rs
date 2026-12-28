@@ -91,13 +91,21 @@ pub struct PersonEventHeaderV1<'a> {
     pub schema_version: SchemaVersion,
 }
 
+/// One column of a row's primary key, as the store holds it.
+#[derive(Clone, Copy, Debug)]
+pub enum PersonKeyColumnV1<'a> {
+    Integer(i64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+
 /// Which row one row record belongs to.
 #[derive(Clone, Copy, Debug)]
 pub struct PersonRecordRefV1<'a> {
     pub timeline: TimelineId,
     pub table: &'a str,
-    /// The canonical CBOR array of the row's primary key as stored.
-    pub row_key: &'a [u8],
+    /// The primary-key columns in the order of the schema.
+    pub row_key: &'a [PersonKeyColumnV1<'a>],
 }
 
 /// A group of digest columns in which equal digests are stored as equal bytes.
@@ -130,8 +138,8 @@ pub enum PersonTickTableV1 {
 #[derive(Clone, Copy, Debug)]
 pub struct PersonTickRowRefV1<'a> {
     pub table: PersonTickTableV1,
-    /// The canonical CBOR array of the row's primary key as stored.
-    pub row_key: &'a [u8],
+    /// The primary-key columns in the order of the schema.
+    pub row_key: &'a [PersonKeyColumnV1<'a>],
     /// The row's place in the record, counted in the order of its table.
     pub position: u64,
 }
@@ -242,7 +250,7 @@ pub trait PersonSealSessionV1 {
     fn seal_tick(
         &self,
         tick: &PersonTickRefV1,
-    ) -> Result<Box<dyn PersonTickSealerV1>, PersonSealErrorV1>;
+    ) -> Result<Box<dyn PersonTickWriterV1>, PersonSealErrorV1>;
 
     /// Begin to open the rows of one Tick's record under its stored salt.
     ///
@@ -252,11 +260,11 @@ pub trait PersonSealSessionV1 {
         &self,
         tick: &PersonTickRefV1,
         salt: &[u8; 32],
-    ) -> Result<Box<dyn PersonTickOpenerV1>, PersonSealErrorV1>;
+    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1>;
 }
 
 /// The rows of one Tick's record that are being written.
-pub trait PersonTickSealerV1 {
+pub trait PersonTickWriterV1 {
     /// The salt to store with the record.
     fn salt(&self) -> [u8; 32];
 
@@ -273,7 +281,7 @@ pub trait PersonTickSealerV1 {
 }
 
 /// The rows of one Tick's record that are being read.
-pub trait PersonTickOpenerV1 {
+pub trait PersonTickReaderV1 {
     /// Open one row.
     ///
     /// # Errors

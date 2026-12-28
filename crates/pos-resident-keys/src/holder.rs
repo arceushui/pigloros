@@ -10,6 +10,7 @@ mod place;
 mod recovery;
 mod restore;
 mod restore_record;
+mod session;
 mod standing;
 mod unknown;
 
@@ -22,8 +23,9 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use pos_core::{
-    EntityId, Hash, PersonRowKeyV1, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentRoleV1, TimelineEventEnvelopeInputV1, WallTime,
+    EntityId, Hash, PersonRowKeyV1, PersonSealSessionV1, ResidentFileNoteV1, ResidentHolderV1,
+    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRoleV1, TimelineEventEnvelopeInputV1,
+    WallTime,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1, PersonRowV1};
 use pos_crypto::resident::key_file::{
@@ -61,6 +63,7 @@ use leave::Leave;
 pub use place::ResidentPlaceMountV1;
 pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
 pub use restore_record::ResidentRestoreNoteV1;
+use session::ResidentPersonSessionV1;
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -325,6 +328,23 @@ impl ResidentLentKeys {
                     CONSENT_PURPOSE_FIELD,
                 )
             })
+    }
+
+    /// Lends the person data key of `person` at `epoch` to one store command,
+    /// which drops the session when it ends.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key.
+    pub fn person_session(
+        &self,
+        person: EntityId,
+        epoch: u64,
+    ) -> std::result::Result<Box<dyn PersonSealSessionV1>, PersonRecordErrorV1> {
+        self.person_key(person, epoch).map(|key| {
+            let session = ResidentPersonSessionV1::new(key.key.clone(), person, epoch);
+            Box::new(session) as Box<dyn PersonSealSessionV1>
+        })
     }
 
     fn person_key(

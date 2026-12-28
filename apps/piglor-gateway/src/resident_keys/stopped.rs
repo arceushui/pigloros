@@ -17,6 +17,7 @@ use pos_store::sqlite::SqliteStore;
 use super::credentials::{file_key, FileKey};
 use super::status_file::{
     read_resident_status_file, resident_status_text, resident_utc_text, ResidentTpmBindingV1,
+    NO_PROVEN_BACKUP,
 };
 use super::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, RESIDENT_EARLIER_RUN_EXIT_CODE,
@@ -226,7 +227,11 @@ pub(super) fn switch_on(
         // A starting again may leave a file like a new one, but not a
         // database that assigns no key.
         let switched_on = !facts.assigns && there.as_ref().is_ok_and(is_switched_on);
-        return Ok(finished(&run, switched_on));
+        let mut outcome = finished(&run, switched_on);
+        if switched_on {
+            outcome.report = format!("{}\n{NO_PROVEN_BACKUP}", outcome.report);
+        }
+        return Ok(outcome);
     }
     // A file that is there is refused by the writing of a new one instead.
     if facts.noted && no_file {
@@ -241,7 +246,7 @@ pub(super) fn switch_on(
     })?;
     let facts = holder.facts();
     Ok(ResidentOutcomeV1::done(format!(
-        "Resident keys are switched on: the key file is written under the new file key.\nKey file: id {}, number {}.\n{PUT_CREDENTIAL_IN_PLACE}",
+        "Resident keys are switched on: the key file is written under the new file key.\nKey file: id {}, number {}.\n{PUT_CREDENTIAL_IN_PLACE}\n{NO_PROVEN_BACKUP}",
         file_id_text(facts.file_id),
         facts.number,
     )))
@@ -313,7 +318,7 @@ pub(super) fn set_up_backup(
         let checking_key = checking_key_text(holder.set_up_backup(recovery, noted)?);
         match add_place(holder, noted, now) {
             Ok(()) => Ok(ResidentOutcomeV1::done(format!(
-                "The backup is set up and the second place is ready.\nChecking key: {checking_key}\nKeep the checking key with the recovery key, away from the database backup.\nNext: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths. Then start the Gateway, which writes the copy there. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+                "The backup is set up and the second place is ready.\nChecking key: {checking_key}\nKeep the checking key with the recovery key, away from the database backup.\nNext: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths. Then start the Gateway, which writes the copy there. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code.\n{NO_PROVEN_BACKUP}"
             ))),
             Err(cause) => Err(ResidentCommandErrorV1::SetUpWithoutPlace {
                 checking_key,
@@ -333,7 +338,7 @@ pub(super) fn add_second_place(
     change(host, database, Some(second_place), |holder, noted| {
         confirm_mount(&config(host, Some(database), Some(second_place)), mount)?;
         add_place(holder, noted, now)?;
-        Ok(ResidentOutcomeV1::done("The second place is ready. Copies hold a new check code, which isn't entered yet.\nNext: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths. Then start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.".to_owned()))
+        Ok(ResidentOutcomeV1::done(format!("The second place is ready. Copies hold a new check code, which isn't entered yet.\nNext: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths. Then start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.\n{NO_PROVEN_BACKUP}")))
     })
 }
 
@@ -358,10 +363,10 @@ pub(super) fn change_recovery_key(
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     change(host, database, None, |holder, noted| {
         let report = if holder.change_recovery_key(recovery, noted)? {
-            "The recovery key is changed. Copies from now on are sealed to it and hold a new check code, which isn't entered yet.\nKeep the old private key until a new copy is proven, then destroy it.\nNext: start the Gateway, which writes a new copy. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+            format!("The recovery key is changed. Copies from now on are sealed to it and hold a new check code, which isn't entered yet.\nKeep the old private key until a new copy is proven, then destroy it.\nNext: start the Gateway, which writes a new copy. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.\n{NO_PROVEN_BACKUP}")
         } else {
-            "That is the present recovery key. Nothing was changed."
+            "That is the present recovery key. Nothing was changed.".to_owned()
         };
-        Ok(ResidentOutcomeV1::done(report.to_owned()))
+        Ok(ResidentOutcomeV1::done(report))
     })
 }
