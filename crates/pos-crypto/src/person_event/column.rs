@@ -47,7 +47,7 @@ impl PersonColumnV1 {
         }
     }
 
-    fn timeline(self) -> Option<[u8; 16]> {
+    const fn timeline(self) -> Option<[u8; 16]> {
         match self {
             Self::Node(timeline) | Self::Artifact(timeline) => Some(timeline.inner().to_bytes()),
             Self::Location => None,
