@@ -747,10 +747,10 @@ fn the_tick_row_vectors_seal_and_open() -> TestResult {
     assert_eq!(node, hex(NODE_ROW));
     assert_eq!(edge, hex(EDGE_ROW));
     let opener = PersonTickOpenerV1::new(person_key(&key), tick(), &sealer.salt())?;
-    let opened = opener.open_row(nodes, &row_key, 0, &node)?;
-    assert_eq!(opened.as_slice(), VALUES);
-    let opened = opener.open_row(edges, &row_key, 300, &edge)?;
-    assert_eq!(opened.as_slice(), VALUES);
+    let plain = opener.open_row(nodes, &row_key, 0, &node)?;
+    assert_eq!(plain.as_slice(), VALUES);
+    let plain = opener.open_row(edges, &row_key, 300, &edge)?;
+    assert_eq!(plain.as_slice(), VALUES);
     Ok(())
 }
 
@@ -791,10 +791,10 @@ fn a_tick_row_opens_only_at_its_own_place() -> TestResult {
     let other = resident(0x12)?;
     let own_key = row_key();
     let next_key = SealedRowKeyV1::new(&[SealedRowKeyColumnV1::Integer(1)]);
-    let mut sealer = PersonTickSealerV1::new(person_key(&key), tick())?;
-    let salt = sealer.salt();
+    let mut writer = PersonTickSealerV1::new(person_key(&key), tick())?;
+    let salt = writer.salt();
     let nodes = PersonTickTableV1::Nodes;
-    let sealed = sealer.seal_row(nodes, &own_key, 3, VALUES)?;
+    let sealed = writer.seal_row(nodes, &own_key, 3, VALUES)?;
     let opener = PersonTickOpenerV1::new(person_key(&key), tick(), &salt)?;
     let refused = Err(Refusal::AuthenticationFailed);
     for changed in every_changed_byte(&sealed) {

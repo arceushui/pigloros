@@ -56,10 +56,10 @@ impl SealedRowKeyV1 {
 
 fn integer(output: &mut Vec<u8>, value: i64) {
     // CBOR writes a negative number n as the unsigned number -1 - n.
-    u64::try_from(value).map_or_else(
-        |_| subject_cbor::head(output, 1, value.unsigned_abs() - 1),
-        |value| subject_cbor::unsigned(output, value),
-    );
+    match u64::try_from(value) {
+        Ok(value) => subject_cbor::unsigned(output, value),
+        Err(_) => subject_cbor::head(output, 1, value.unsigned_abs() - 1),
+    }
 }
 
 /// The row that a record belongs to.
@@ -73,7 +73,7 @@ pub struct PersonRowPlaceV1<'a> {
 /// `PVL1`: the encrypted columns of one row, under a salt of one write.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersonRowRecordV1 {
-    salt: [u8; 32],
+    pub(super) salt: [u8; 32],
     ciphertext_start: usize,
     bytes: Vec<u8>,
 }

@@ -178,12 +178,12 @@ fn rows(
     for tick in 0..ticks {
         let here = count / ticks + usize::from(tick < longer);
         let tick = u64::try_from(tick)?;
-        let mut sealer = PersonTickSealerV1::new(person.key(), person.tick(tick))?;
+        let mut writer = PersonTickSealerV1::new(person.key(), person.tick(tick))?;
         for position in 0..u64::try_from(here)? {
             let value = digest(u64::try_from(rows.len())?);
             let digest = seal_person_column(person.key(), person.column(), &value)?;
             let row_key = row_key(&timeline, table, tick, position, &digest)?;
-            let sealed = sealer.seal_row(table, &row_key, position, &plaintext)?;
+            let sealed = writer.seal_row(table, &row_key, position, &plaintext)?;
             rows.push(Row {
                 tick,
                 position,
@@ -191,7 +191,7 @@ fn rows(
                 sealed,
             });
         }
-        salts.push(sealer.salt());
+        salts.push(writer.salt());
     }
     Ok(Rows {
         table,
