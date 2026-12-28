@@ -152,7 +152,7 @@ struct Row {
 /// The sealed node or edge rows of a graph, in the order of its Ticks.
 struct Rows {
     table: PersonTickTableV1,
-    rows: Vec<Row>,
+    entries: Vec<Row>,
     salts: Vec<[u8; 32]>,
     bytes: usize,
 }
@@ -195,7 +195,7 @@ fn rows(
     }
     Ok(Rows {
         table,
-        rows,
+        entries: rows,
         salts,
         bytes: count * values,
     })
@@ -324,19 +324,23 @@ impl Check {
     }
 
     fn open_node_command(&self, person: &Person) -> Outcome<()> {
-        open_rows(person, &self.nodes, &self.nodes.rows[..self.node_command])
+        open_rows(
+            person,
+            &self.nodes,
+            &self.nodes.entries[..self.node_command],
+        )
     }
 
     fn open_edge_command(&self, person: &Person) -> Outcome<()> {
-        open_rows(person, &self.edges, &self.edges.rows[..CHECK_ROWS])
+        open_rows(person, &self.edges, &self.edges.entries[..CHECK_ROWS])
     }
 
     fn open_whole(&self, person: &Person) -> Outcome<()> {
-        for command in self.nodes.rows.chunks(self.node_command) {
+        for command in self.nodes.entries.chunks(self.node_command) {
             open_rows(person, &self.nodes, command)?;
         }
         let mut left = FORK_EDGES;
-        for command in self.edges.rows.chunks(CHECK_ROWS).cycle() {
+        for command in self.edges.entries.chunks(CHECK_ROWS).cycle() {
             let count = left.min(command.len());
             open_rows(person, &self.edges, &command[..count])?;
             left -= count;
@@ -354,7 +358,7 @@ struct Report {
 }
 
 impl Report {
-    fn line(&mut self, line: &str) -> Outcome<()> {
+    fn line(&self, line: &str) -> Outcome<()> {
         writeln!(self.out.lock(), "{line}")?;
         Ok(())
     }
@@ -464,7 +468,7 @@ fn fork_cases(report: &mut Report, person: &Person) -> Outcome<Rows> {
             Some(Duration::from_millis(limit)),
             || {
                 open_history(person, &events)?;
-                open_rows(person, &nodes, &nodes.rows)
+                open_rows(person, &nodes, &nodes.entries)
             },
         )?;
     }
@@ -577,8 +581,8 @@ fn other_reports(report: &mut Report, person: &Person) -> Outcome<()> {
         None,
         || {
             open_history(person, &events)?;
-            open_rows(person, &nodes, &nodes.rows)?;
-            open_rows(person, &edges, &edges.rows)
+            open_rows(person, &nodes, &nodes.entries)?;
+            open_rows(person, &edges, &edges.entries)
         },
     )
 }
