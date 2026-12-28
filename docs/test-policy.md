@@ -243,8 +243,8 @@ outside `pos-conformance` between `remainder-1`, `remainder-2` and
 `remainder-3`, and the fourth holds the filtered `pos-conformance` binaries;
 five conformance shards download it. Every shard runs without compiling. The
 `bundle-coverage` and two `bundle-public` shards run the `pos-conformance`
-bundle integration targets independently. The `moat-proof` shard runs the slow moat integration target
-independently. The separate `conformance-remainder` shard runs every other
+bundle integration targets independently. The `moat-proof` shard runs the slow
+moat integration target independently. The separate `conformance-remainder` shard runs every other
 `pos-conformance` target by excluding only the three targets assigned to the
 dedicated bundle and moat shards. Newly added conformance targets therefore
 join the remainder automatically rather than requiring an allowlist update.
