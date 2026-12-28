@@ -297,6 +297,15 @@ fn node_row_key<'a>(
     ]
 }
 
+/// An edge row's key: its consumer's, then its sealed source digest.
+fn edge_row_key<'a>(
+    consumer: [PersonKeyColumnV1<'a>; 6],
+    source: &'a [u8],
+) -> [PersonKeyColumnV1<'a>; 7] {
+    let source = PersonKeyColumnV1::Blob(source);
+    std::array::from_fn(|column| consumer.get(column).copied().unwrap_or(source))
+}
+
 /// Run `use_row` on the record reference of the fold head of one Tick.
 fn with_fold_head_row<T>(
     timeline: TimelineId,
@@ -390,7 +399,7 @@ fn sealed_record(
             let consumer = edge.consumer();
             key.seal_column(column, edge.source_digest().as_bytes())
                 .and_then(|source| {
-                    let [a, b, c, d, e, f] = node_row_key(
+                    let key_of_consumer = node_row_key(
                         &timeline,
                         generation,
                         consumer.tick(),
@@ -398,7 +407,7 @@ fn sealed_record(
                         consumer.owner_id(),
                         consumer.output_ordinal(),
                     );
-                    let row_key = [a, b, c, d, e, f, PersonKeyColumnV1::Blob(&source)];
+                    let row_key = edge_row_key(key_of_consumer, &source);
                     let row = PersonTickRowRefV1 {
                         table: PersonTickTableV1::Edges,
                         row_key: &row_key,
@@ -693,7 +702,7 @@ impl OpenerV1<'_> {
     fn edge(&self, key: &EdgeKeyV1, row: &SealedEdgeV1) -> Staged<DependencyEdgeRecordV1> {
         let owner = self.sealed.owner;
         let timeline = owner.to_string();
-        let [a, b, c, d, e, f] = node_row_key(
+        let of_consumer = node_row_key(
             &timeline,
             self.sealed.generation,
             key.tick,
@@ -701,7 +710,7 @@ impl OpenerV1<'_> {
             &key.owner_id,
             key.output_ordinal,
         );
-        let row_key = [a, b, c, d, e, f, PersonKeyColumnV1::Blob(&row.source)];
+        let row_key = edge_row_key(of_consumer, &row.source);
         let values = self.values::<2>(PersonTickTableV1::Edges, &row_key, key.place, &row.sealed);
         let edge = values.and_then(|[consumer, bytes]| {
             stored_digest(consumer).and_then(|consumer| {
