@@ -342,7 +342,10 @@ mod tests {
                     &store.conn,
                     child
                 )?);
-                assert!(super::super::sqlite_fork_suffix_rows(&store.conn, child).is_err());
+                assert!(
+                    super::super::sqlite_fork_suffix_rows(&store.conn, &store.sealer(), child)
+                        .is_err()
+                );
                 assert_eq!(
                     read(&store.conn, child, 32, 78)?.0,
                     Err(Error::CorruptAuthority)
@@ -373,7 +376,10 @@ mod tests {
             for replacement in [pos_core::EventId::new().to_string(), root.clone()] {
                 store.conn.execute_batch("SAVEPOINT orphan_fault")?;
                 store.conn.execute(&format!("UPDATE {table} SET event_id = ?1 WHERE rowid = (SELECT min(rowid) FROM {table})"), [&replacement])?;
-                assert!(super::super::sqlite_fork_suffix_rows(&store.conn, child).is_err());
+                assert!(
+                    super::super::sqlite_fork_suffix_rows(&store.conn, &store.sealer(), child)
+                        .is_err()
+                );
                 assert_eq!(
                     read(&store.conn, child, 128, 4096)?.0,
                     Err(Error::CorruptAuthority)

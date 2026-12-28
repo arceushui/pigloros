@@ -14,7 +14,7 @@ use super::{
     fork_replay_row::{selected_field_with_context, SelectedRowV1},
     fork_segment_length, BoundedForkSegment, Hasher,
 };
-use crate::fork_replay::NativeReadContextV1;
+use crate::{fork_replay::NativeReadContextV1, person_seal::PersonSealerV1};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -535,6 +535,8 @@ pub(super) fn origin_prefix_with_context(
 /// while it validates provenance in the same already-held snapshot.
 pub(super) fn classified_event_with_context<'event>(
     conn: &Connection,
+    sealer: &PersonSealerV1,
+    hasher: &dyn Hasher,
     operation: &ForkAppendOperationV1,
     carrier: &'event mut Option<Event>,
     context: &mut NativeReadContextV1<'_, '_>,
@@ -571,6 +573,16 @@ pub(super) fn classified_event_with_context<'event>(
                             carrier,
                             context,
                         )
+                    })
+                    .and_then(|event| {
+                        // The protected read takes stored bytes; open them
+                        // under the key that the row names.
+                        let child = input.child_timeline_id;
+                        super::SqliteStore::event_row_key_on(conn, child, event.0.seq)
+                            .and_then(|at| sealer.sqlite_row_key(conn, at))
+                            .and_then(|key| key.open_stored(hasher, child, event.0))
+                            .map(|()| event)
+                            .map_err(|_| Error::CorruptAuthority)
                     })
                     .and_then(|event| {
                         prefix

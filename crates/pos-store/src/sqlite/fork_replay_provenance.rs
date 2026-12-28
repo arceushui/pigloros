@@ -1,12 +1,14 @@
 //! Actual selected EOR1/FIA1 getters and their existing capped decoders.
 
 use pos_core::{
-    EventId, EventOriginRecordV1, ForkInterventionAdmissionV1, MAX_EVENT_ORIGIN_RECORD_BYTES_V1,
-    MAX_FORK_INTERVENTION_ADMISSION_BYTES_V1,
+    EventId, EventOriginRecordV1, ForkInterventionAdmissionV1, TimelineId,
+    MAX_EVENT_ORIGIN_RECORD_BYTES_V1, MAX_FORK_INTERVENTION_ADMISSION_BYTES_V1,
 };
 use rusqlite::Connection;
 
 use super::fork_replay_row::{selected_field_with_context, SelectedRowV1};
+use super::{open_fork_intervention, StoredForkRowV1};
+use crate::person_seal::{PersonSealerV1, SEALED_RECORD_ROOM};
 use crate::{fork_replay::NativeReadContextV1, ForkEventAuthorityErrorV1 as Error};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -16,6 +18,9 @@ enum ProvenanceRecordV1 {
     Origin,
     Intervention,
 }
+
+/// The stored bytes of one record, with the key that its row names.
+type StoredBytesV1 = (Vec<u8>, Option<String>, Option<i64>);
 
 struct ProvenanceSelectionV1<'key> {
     maximum: usize,
@@ -32,7 +37,7 @@ impl ProvenanceRecordV1 {
                 blob: SelectedRowV1::EventOriginBlob(key),
             },
             Self::Intervention => ProvenanceSelectionV1 {
-                maximum: MAX_FORK_INTERVENTION_ADMISSION_BYTES_V1,
+                maximum: MAX_FORK_INTERVENTION_ADMISSION_BYTES_V1 + SEALED_RECORD_ROOM,
                 probe: SelectedRowV1::InterventionProbe(key),
                 blob: SelectedRowV1::InterventionBlob(key),
             },
@@ -54,7 +59,7 @@ fn stored_record(
     event: EventId,
     record: ProvenanceRecordV1,
     context: &mut NativeReadContextV1<'_, '_>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<StoredBytesV1>> {
     context
         .bytes(ulid::ULID_LEN)
         .map_err(|_| Error::CorruptAuthority)
@@ -96,12 +101,23 @@ fn stored_record(
                                     conn,
                                     selection.blob,
                                     context,
-                                    |row, _| decode_provenance_blob(row),
+                                    |row, _| {
+                                        decode_provenance_blob(row).and_then(|bytes| {
+                                            row.get(1)
+                                                .and_then(|person| {
+                                                    row.get(2)
+                                                        .map(|epoch| (bytes, person, epoch))
+                                                })
+                                                .map_err(|_| {
+                                                    pos_core::ForkAdmissionErrorV1::StorageIndeterminate
+                                                })
+                                        })
+                                    },
                                 )
                             })
                             .and_then(|bytes| {
                                 bytes
-                                    .filter(|bytes| bytes.len() == length)
+                                    .filter(|bytes| bytes.0.len() == length)
                                     .map(Some)
                                     .ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority)
                             })
@@ -119,7 +135,7 @@ pub(super) fn event_origin_with_context(
 ) -> Result<EventOriginRecordV1> {
     stored_record(conn, event, ProvenanceRecordV1::Origin, context)
         .and_then(|bytes| bytes.ok_or(Error::CorruptAuthority))
-        .and_then(|bytes| {
+        .and_then(|(bytes, _, _)| {
             // EOR1's borrowed fixed-field decoder owns no nested String/Vec.
             // This separate Vec is its exact canonical equality buffer.
             context
@@ -140,10 +156,27 @@ pub(super) fn event_origin_with_context(
 
 pub(super) fn intervention_with_context(
     conn: &Connection,
+    sealer: &PersonSealerV1,
+    child: TimelineId,
     event: EventId,
     context: &mut NativeReadContextV1<'_, '_>,
 ) -> Result<Option<ForkInterventionAdmissionV1>> {
-    stored_record(conn, event, ProvenanceRecordV1::Intervention, context).and_then(|bytes| {
+    let opened =
+        stored_record(conn, event, ProvenanceRecordV1::Intervention, context).and_then(|stored| {
+            stored
+                .map(|(record, key_person, key_epoch)| {
+                    let row = StoredForkRowV1 {
+                        record,
+                        key_person,
+                        key_epoch,
+                        child: child.to_string(),
+                    };
+                    open_fork_intervention(conn, sealer, &event.to_string(), row)
+                        .map_err(|_| Error::CorruptAuthority)
+                })
+                .transpose()
+        });
+    opened.and_then(|bytes| {
         bytes
             .map(|bytes| {
                 // FIA1 has the same fixed-field decode ownership, with its own
@@ -331,6 +364,8 @@ mod tests {
         Ok(
             super::super::sqlite_validate_classified_records_with_context(
                 &store.conn,
+                &store.sealer(),
+                &pos_crypto::chain::Blake3Hasher,
                 operation,
                 &closure.classifier().ok_or("fixture classifier")?.table,
                 origin(closure),
@@ -422,7 +457,10 @@ mod tests {
             .append_operations()
             .get(1)
             .ok_or("second operation")?;
-        let expected = super::super::sqlite_classified_event(&store.conn, operation)?;
+        let sealer = store.sealer();
+        let hasher = pos_crypto::chain::Blake3Hasher;
+        let expected =
+            super::super::sqlite_classified_event(&store.conn, &sealer, &hasher, operation)?;
         // This existing lookup reads fork_seq, not ancestry/name/head, and only
         // this exact Event. These impossible-state faults belong to broader
         // graph validation, which is deliberately not claimed by this witness.
@@ -435,7 +473,7 @@ mod tests {
             [operation.input().child_timeline_id.to_string()],
         )?;
         assert_eq!(
-            super::super::sqlite_classified_event(&store.conn, operation)?,
+            super::super::sqlite_classified_event(&store.conn, &sealer, &hasher, operation)?,
             expected
         );
         let bytes = 2 * ulid::ULID_LEN + raw_event_cost(&expected);
@@ -446,6 +484,8 @@ mod tests {
         let mut event_carrier = None;
         let actual = super::super::fork_replay_event::classified_event_with_context(
             &store.conn,
+            &sealer,
+            &hasher,
             operation,
             &mut event_carrier,
             &mut NativeReadContextV1::protected(&mut budget),
@@ -538,14 +578,19 @@ mod tests {
         ] {
             store.conn.execute_batch("SAVEPOINT classified_fault")?;
             store.conn.execute(mutation, [&key])?;
-            assert!(super::super::sqlite_classified_event(&store.conn, operation).is_err());
+            let sealer = store.sealer();
+            let hasher = pos_crypto::chain::Blake3Hasher;
+            assert!(
+                super::super::sqlite_classified_event(&store.conn, &sealer, &hasher, operation)
+                    .is_err()
+            );
             let mut clock = ScriptedGuardMonotonicSourceV1::new([Duration::ZERO]);
             let start = clock.mark();
             let limits = ForkReplayReadLimitsV1::new(1, 1, 16, 16_384, 1_000_000)?;
             let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
             let mut event_carrier = None;
             assert_eq!(super::super::fork_replay_event::classified_event_with_context(
-                &store.conn, operation, &mut event_carrier, &mut NativeReadContextV1::protected(&mut budget)).err(), Some(Error::CorruptAuthority));
+                &store.conn, &sealer, &hasher, operation, &mut event_carrier, &mut NativeReadContextV1::protected(&mut budget)).err(), Some(Error::CorruptAuthority));
             store.conn.execute_batch("ROLLBACK TO classified_fault; RELEASE classified_fault")?;
         }
         Ok(())

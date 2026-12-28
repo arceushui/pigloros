@@ -141,7 +141,10 @@ impl SqliteStore {
             self.lineage_freshness(gate, context)?;
             let mut result = Err(Error::ContainmentUnavailable);
             let fenced = gate.with_fence(timeline, ErasureProtectedOperationV1::Read, &mut || {
-                result = effect(context);
+                result = self
+                    .require_history_keys(timeline)
+                    .map_err(|error| crate::fork_replay::key_error(&error))
+                    .and_then(|()| effect(context));
             });
             // A latched refusal stops semantic work. Otherwise completion F
             // still executes after a native None/error or a gate denial.
