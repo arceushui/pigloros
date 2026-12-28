@@ -37,7 +37,7 @@ use crate::{
             rebuild::{HostClaimV1, HostClassificationV1},
             records::{MemberResultV1, MemberStateV1},
         },
-        decision_preview::tests::{entity, ACTOR, SOCIETY},
+        decision_preview::tests::{actor, entity, ACTOR, SOCIETY},
     },
     installed_profiles::tests::{AIR_GAPPED, VERIFIED_CLOSURE},
     launch_composition::{
@@ -201,13 +201,16 @@ async fn run_claim(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) -> TestResult<
 fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExecutionHostV1> {
     let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
     let coordinator = ErasureReferenceV1::from_digest([30; 32]);
-    let host = open_recovered_erasure_host(
+    let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store_path(directory)?,
         },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::new(authority, coordinator)?,
     )?;
+    // The stored revisions are person rows, which a host opens only with a
+    // key file.
+    host.assign_test_person_key(actor()?)?;
     Ok(test_attach_host(host, &test_binding(mode.id, [])))
 }
 
