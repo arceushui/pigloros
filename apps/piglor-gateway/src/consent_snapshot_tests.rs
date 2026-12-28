@@ -1,5 +1,7 @@
 //! The consent catch-up reads inside the authority's fenced snapshot.
 
+use std::sync::Arc;
+
 use pos_core::{
     store::EventReadBounds, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
     ConsentAuthorityStateV1, ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
@@ -133,7 +135,10 @@ fn gateway_over(host: ErasureExecutionHostV1, authority: ConsentAuthority) -> Te
         broadcast::channel(EVENT_BUS_CAPACITY).0,
         GatewayLimits::LOCAL_DEFAULT,
         false,
-        Ok(gateway_empty_action_registry(authority.clone(), gate)),
+        Ok(Arc::new(gateway_empty_action_registry(
+            authority.clone(),
+            gate,
+        ))),
         authority,
         GatewayProtection::Unprotected,
     )?)

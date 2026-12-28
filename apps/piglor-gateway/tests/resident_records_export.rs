@@ -230,7 +230,12 @@ async fn no_answer_or_error_shows_a_resident_record() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = marked_store(directory.path())?;
     let (second, mode) = host(&path)?;
-    let gateway = local_gateway(second, None, &mode)?;
+    let gateway = local_gateway(
+        second,
+        None,
+        &mode,
+        piglor_gateway::PositiveRegistrationV1::Refused,
+    )?;
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: piglor_ledger::LedgerView::default(),

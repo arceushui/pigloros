@@ -693,7 +693,12 @@ async fn a_restarted_gateway_answers_the_same_receipt_bytes() -> TestResult {
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
-    let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
+    let gateway = local_gateway(
+        test_attach_host(host, &binding),
+        None,
+        &binding,
+        crate::PositiveRegistrationV1::Refused,
+    )?;
     let retried = post_preview(&app_of(gateway.clone()), "k-1", &body).await?;
     assert_eq!(
         (retried.status, retried.bytes),

@@ -216,7 +216,7 @@ async fn valid_credentials_compose_the_local_erasure_authority() -> TestResult {
     let started = erasure.start(&mut host);
     assert_eq!(started.sweep(), Some(LocalErasureSweepV1::Swept(0)));
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(host, None, &mode)?;
+    let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     let trigger = driver.trigger().ok_or("a Local driver has a trigger")?;
     driver.stop().await;
@@ -483,7 +483,7 @@ async fn a_skipped_startup_sweep_does_not_fail_startup() -> TestResult {
     let started = erasure.start(&mut host);
     assert_eq!(started.sweep(), Some(LocalErasureSweepV1::Skipped));
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(host, None, &mode)?;
+    let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     driver.stop().await;
     assert!(gateway.shutdown().await.is_ok());

@@ -270,8 +270,8 @@ pub(super) async fn stop_served(served: &Served) {
     must(served.gateway.shutdown().await);
 }
 
-/// The acting Gateway's seam catalogue answers for `profile`, and the
-/// release port does not.
+/// The acting Gateway's seam catalogue answers for `profile`, and a release
+/// port that may not register does not.
 fn assert_catalogues_answer(profile: &str, gate: &Arc<dyn ErasureGate>) {
     let bodies = [must(entity(BODY))];
     let seam_registry = SeamActionCatalogueV1.world_action_registry(
@@ -281,7 +281,7 @@ fn assert_catalogues_answer(profile: &str, gate: &Arc<dyn ErasureGate>) {
         Arc::clone(gate),
     );
     assert!(must(seam_registry).is_some(), "{profile}");
-    let release = NoInstalledActionCatalogueV1.world_action_registry(
+    let release = ReleaseActionCatalogueV1 { registers: false }.world_action_registry(
         profile,
         &bodies,
         ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
@@ -290,7 +290,7 @@ fn assert_catalogues_answer(profile: &str, gate: &Arc<dyn ErasureGate>) {
     assert!(must(release).is_none(), "{profile}");
 }
 
-/// ADR-141 D4 and P11: the release port installs no catalogue, and the seam
+/// A release port that may not register installs no catalogue, and the seam
 /// registers the reviewed entry under each mode's live profile.
 #[test]
 fn the_catalogue_port_answers_per_mode_profile() {
@@ -308,28 +308,59 @@ fn the_catalogue_port_answers_per_mode_profile() {
     }
 }
 
-/// ADR-141 §4: a catalogue that cannot be bound fails the composition.
+/// A catalogue that cannot be bound leaves the composition and its routes
+/// serving, with no World composed.
 #[tokio::test]
-async fn an_unbound_catalogue_fails_the_composition() {
+async fn an_unbound_catalogue_leaves_the_gateway_serving() {
     let directory = must(tempfile::tempdir());
-    let unbound = served_with(&directory, &ACTING, (&UnboundActionCatalogueV1, &[]))
-        .await
-        .is_err();
-    assert!(unbound);
-}
-
-/// ADR-141 D4: without an installed catalogue an authorized action is
-/// `409 incompatible-profile` and opens nothing, and the gate comes before
-/// the readiness latch.
-#[tokio::test]
-async fn the_release_catalogue_refuses_every_authorized_action() {
-    let directory = must(tempfile::tempdir());
-    let served = must(served_with(&directory, &ACTING, (&NoInstalledActionCatalogueV1, &[])).await);
+    let served = must(served_with(&directory, &ACTING, (&UnboundActionCatalogueV1, &[])).await);
+    assert!(!served.gateway.world_composed());
     let preview_id = preview_must(&served, "p-1").await;
-    served.gateway.action_readiness.set_ready(false);
     let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert_eq!(refusal, "Refused(IncompatibleProfile)");
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// Without an installed catalogue an authorized action that finds no preview
+/// or no receipt is `409 incompatible-profile` and opens nothing; every other
+/// refusal keeps its own answer, and the readiness latch comes first.
+#[tokio::test]
+async fn the_release_catalogue_admits_no_fresh_action() {
+    let directory = must(tempfile::tempdir());
+    let served = must(
+        served_with(
+            &directory,
+            &ACTING,
+            (&ReleaseActionCatalogueV1 { registers: false }, &[]),
+        )
+        .await,
+    );
+    let preview_id = preview_must(&served, "p-1").await;
+    // An unknown preview, an absent factual Timeline and a stale observation
+    // of it.
+    for (preview, attempt) in [
+        (EventId::new(), (1, 0)),
+        (preview_id, (1, 0)),
+        (preview_id, (1, 5)),
+    ] {
+        let refusal = refusal_on(&served.gateway, preview, "a-1", attempt).await;
+        assert_eq!(refusal, "Refused(IncompatibleProfile)");
+    }
     assert!(factual_must(&served.gateway, preview_id).await.is_none());
+
+    let slots = take_all_slots(&served);
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "Refused(InFlightLimit)");
+    drop(slots);
+
+    misshapen_factual(&served.gateway, preview_id, "other", must(actor())).await;
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "Preview(Internal)");
+
+    served.gateway.action_readiness.set_ready(false);
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "Refused(AdmissionUnready)");
     stop_served(&served).await;
     drop(served);
 }
@@ -365,7 +396,14 @@ async fn an_ungranted_action_is_denied_before_the_gate() {
 #[tokio::test]
 async fn an_ungranted_action_is_denied_before_the_release_gate() {
     let directory = must(tempfile::tempdir());
-    let released = must(served_with(&directory, &[], (&NoInstalledActionCatalogueV1, &[])).await);
+    let released = must(
+        served_with(
+            &directory,
+            &[],
+            (&ReleaseActionCatalogueV1 { registers: false }, &[]),
+        )
+        .await,
+    );
     let preview_id = preview_must(&released, "p-1").await;
     let denied = submit_on(&released.gateway, preview_id, "a-1", (1, 0)).await;
     assert_authorization_denied(&denied);
