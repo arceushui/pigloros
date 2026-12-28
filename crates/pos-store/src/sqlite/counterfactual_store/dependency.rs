@@ -202,10 +202,10 @@ use pos_core::{
     DependencyNodeRecordV1, DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1,
     DependencyPagedRowV1, DependencyReadScopeV1, ErasureProtectedOperationV1, Event, FactualCutV1,
     FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, Hash, Kind, PersonColumnV1, PersonKeyColumnV1, PersonRecordRefV1,
-    PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1, PipelineAdmissionBasisV1,
-    PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
-    Seq, SeqRange, TickDependencyRecordV1, TimelineId,
+    FactualPrefixReadPortV1, Hash, Hasher, Kind, PersonColumnV1, PersonKeyColumnV1,
+    PersonRecordRefV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
+    PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
 };
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 
@@ -2722,6 +2722,9 @@ fn install_factual_tick(
 /// the commit's transaction.
 struct SqlitePrefixV1<'a> {
     read: SealedReadV1<'a>,
+    /// What opens the Events of the Timeline's history.
+    sealer: PersonSealerV1,
+    hasher: &'a dyn Hasher,
     timeline: TimelineId,
     /// The Timeline's ancestry, oldest first and its own set last.
     path: Vec<SegmentV1>,
@@ -2733,7 +2736,13 @@ impl TickPrefixV1 for SqlitePrefixV1<'_> {
     }
 
     fn events_in(&self, range: SeqRange) -> Result<Vec<Event>, CoreError> {
-        SqliteStore::read_unchecked_on(self.read.conn, self.timeline, range)
+        SqliteStore::read_opened_on(
+            self.read.conn,
+            &self.sealer,
+            self.hasher,
+            self.timeline,
+            range,
+        )
     }
 
     fn any_bound(&self, seqs: &[Seq]) -> Result<bool, CoreError> {
@@ -2786,6 +2795,8 @@ impl SqliteStore {
         path_of(&self.conn, timeline, chain).and_then(|path| {
             let prefix = SqlitePrefixV1 {
                 read: SealedReadV1::new(&self.conn, self.sealer()),
+                sealer: self.sealer(),
+                hasher: self.hasher.as_ref(),
                 timeline,
                 path,
             };

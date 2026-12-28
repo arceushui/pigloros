@@ -7,6 +7,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -20,13 +21,13 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
     GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, PersonKeyColumnV1, PersonKeyRefV1,
-    PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1, PersonTickRefV1, PersonTickRowRefV1,
-    PersonTickTableV1, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentNotedFileV1,
-    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1,
-    ResidentPersonRowKeyV1, ResidentRoleV1, TimelineId, WallTime,
+    PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PersonTickRefV1,
+    PersonTickRowRefV1, PersonTickTableV1, ResidentDestructionReasonV1, ResidentEndCauseV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1, TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_log_entry_authorization;
@@ -737,7 +738,7 @@ fn assert_salted_writes(
         Some(PersonSealErrorV1::Unavailable)
     );
 
-    let session = service.lend(&key)?;
+    let session: Rc<dyn PersonSealSessionV1> = Rc::from(service.lend(&key)?);
     let timeline = TimelineId::new();
     let tick = PersonTickRefV1 {
         timeline,
@@ -755,7 +756,7 @@ fn assert_salted_writes(
     let mut written = session.seal_tick(&tick)?;
     let sealed = written.seal(&node, b"second")?;
     assert_ne!(written.salt(), rolled_back.salt());
-    let reader = session.open_tick(&tick, &written.salt())?;
+    let reader = Rc::clone(&session).open_tick(&tick, &written.salt())?;
     assert_eq!(reader.open(&node, &sealed)?.as_slice(), b"second");
 
     let record = PersonRecordRefV1 {

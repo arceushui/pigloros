@@ -6,6 +6,7 @@ use pos_core::store::{
     SeqRange,
 };
 use pos_core::{
+    CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     ErasureContainmentGateV1, EventDraft, EventId, EventStore, Kind, PersonKeyColumnV1,
     PersonKeyRefV1, PersonTickTableV1, ResidentKeyStorePortV1, ResidentPersonDestructionV1,
     SchemaVersion, ServedPersonKeysPortV1, TimelineMeta, WallTime,
@@ -150,6 +151,12 @@ fn a_ticks_rows_open_under_the_salt_that_sealed_them() -> TestResult {
     assert_eq!(reader.open(&row, &stored)?.as_slice(), VALUES);
     assert!(reader.open(&row, VALUES).is_err());
     assert!(key.open_tick(&tick, None).is_err());
+    // The Tick's key is derived when the record is opened, not for each row.
+    let nil = PersonTickRefV1 {
+        timeline: TimelineId::from_ulid(ulid::Ulid::nil()),
+        ..tick
+    };
+    assert!(key.open_tick(&nil, Some(salt.as_slice())).is_err());
     Ok(())
 }
 
@@ -404,6 +411,56 @@ fn a_destroyed_key_answers_as_erased_and_leaves_its_root_out() -> TestResult {
         assert_eq!(store.read(kept, SeqRange::all())?.len(), 1);
     }
     Ok(())
+}
+
+/// A key that is pending or destroyed answers as an erased Timeline does, and
+/// never as corrupt state.
+fn counterfactual_rows_read_as_erased<S>(mut store: S) -> TestResult
+where
+    S: SealingStoreV1 + CounterfactualStorePortV1,
+{
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let person = EntityId::new();
+    let unread = WallTime::from_micros(0);
+    store.assign_resident_person_key([1; 16], person, Hash::from_bytes([1; 32]), unread)?;
+    let (root, _) = owned_root(&mut store, person)?;
+    let fork = store.fork(root, Seq::from_u64(1), "child")?.id();
+    let facts = CounterfactualFactsV1 {
+        plan_digest: Hash::from_bytes([5; 32]),
+        dependency_graph_digest: Hash::from_bytes([3; 32]),
+        trust_epoch: 0,
+        revocation_epoch: 0,
+        erasure_epoch: 0,
+    };
+    store.publish_counterfactual_facts(fork, facts)?;
+    assert!(store.current_counterfactual_basis(fork).is_ok());
+    store.begin_resident_person_key_destruction(
+        [1; 16],
+        ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([9; 32])),
+    )?;
+    let erased = Some(CounterfactualStoreErrorV1::StorageFailure);
+    for finished in [false, true] {
+        if finished {
+            store.finish_resident_person_key_destruction([1; 16])?;
+        }
+        assert_eq!(store.current_counterfactual_basis(fork).err(), erased);
+        assert_eq!(
+            store.publish_counterfactual_facts(fork, facts).err(),
+            erased
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_counterfactual_rows_under_a_destroyed_key_read_as_erased() -> TestResult {
+    counterfactual_rows_read_as_erased(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_counterfactual_rows_under_a_destroyed_key_read_as_erased() -> TestResult {
+    counterfactual_rows_read_as_erased(SqliteStore::open_in_memory()?)
 }
 
 #[test]

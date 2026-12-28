@@ -156,13 +156,20 @@ impl MemoryStore {
     ) -> Result<(Vec<Event>, Option<std::num::NonZeroU64>), CoreError> {
         self.logical_prefix(timeline).and_then(|prefix| {
             let state = self.state(timeline);
-            state
+            let mut events: Vec<Event> = state
                 .events
                 .iter()
                 .skip_while(|event| event.seq.as_u64() < record.first_local_seq)
                 .take(record.event_count)
-                .map(|event| Self::logical_event(prefix, event.clone()))
-                .collect::<Result<Vec<_>, _>>()
+                .cloned()
+                .collect();
+            self.open_events(timeline, &mut events)
+                .and_then(|()| {
+                    events
+                        .into_iter()
+                        .map(|event| Self::logical_event(prefix, event))
+                        .collect::<Result<Vec<_>, _>>()
+                })
                 .map(|events| (events, commit_epoch_in_state(state, record.first_local_seq)))
         })
     }
@@ -268,6 +275,7 @@ impl MemoryStore {
         let first_local_seq = staged.timeline.head.next().as_u64();
         let hasher = self.hasher.as_ref();
         let mode = self.mode_binding.append_mode();
+        let key = self.timeline_key(timeline)?;
         basis
             .batch()
             .drafts()
@@ -279,6 +287,7 @@ impl MemoryStore {
                     hasher,
                     self.key_registry.as_ref(),
                     mode,
+                    &key,
                 )
             })
             .collect::<Result<Vec<_>, _>>()

@@ -9,6 +9,7 @@
 //! at the longest.
 
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -253,15 +254,17 @@ pub trait PersonSealSessionV1 {
         tick: &PersonTickRefV1,
     ) -> Result<Box<dyn PersonTickWriterV1 + '_>, PersonSealErrorV1>;
 
-    /// Begin to open the rows of one Tick's record under its stored salt.
+    /// Begin to open the rows of one Tick's record under its stored salt. The
+    /// reader keeps the session alive, so what it derives here once for all
+    /// rows of the record lives no longer than the session.
     ///
     /// # Errors
     /// Returns [`PersonSealErrorV1`].
     fn open_tick(
-        &self,
+        self: Rc<Self>,
         tick: &PersonTickRefV1,
         salt: &[u8; 32],
-    ) -> Result<Box<dyn PersonTickReaderV1 + '_>, PersonSealErrorV1>;
+    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1>;
 }
 
 /// The rows of one Tick's record that are being written.

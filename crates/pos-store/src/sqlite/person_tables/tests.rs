@@ -20,7 +20,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const ENCRYPTED: &[(&str, &str)] = &[
     (
         "counterfactual_artifacts",
-        "fork_id artifact_digest generation artifact_bytes sealed key_person key_epoch",
+        "fork_id artifact_digest generation sealed key_person key_epoch",
     ),
     (
         "counterfactual_dependency_commit_ranges",
@@ -28,7 +28,7 @@ const ENCRYPTED: &[(&str, &str)] = &[
     ),
     (
         "counterfactual_dependency_edges",
-        "timeline_id generation tick scheduler_position owner_id output_ordinal source_digest consumer_schema_id consumer_digest edge_bytes sealed record_tick record_position",
+        "timeline_id generation tick scheduler_position owner_id output_ordinal source_digest consumer_schema_id sealed record_tick record_position",
     ),
     (
         "counterfactual_dependency_event_nodes",
@@ -36,11 +36,11 @@ const ENCRYPTED: &[(&str, &str)] = &[
     ),
     (
         "counterfactual_dependency_fold_heads",
-        "timeline_id tick scanned_through head_artifact_digest sealed key_person key_epoch",
+        "timeline_id tick scanned_through sealed key_person key_epoch",
     ),
     (
         "counterfactual_dependency_nodes",
-        "timeline_id generation tick scheduler_position owner_id output_ordinal schema_id artifact_digest class origin input_digests provenance_digest sealed record_tick record_position",
+        "timeline_id generation tick scheduler_position owner_id output_ordinal schema_id artifact_digest class origin sealed record_tick record_position",
     ),
     (
         "counterfactual_dependency_records",
@@ -48,11 +48,11 @@ const ENCRYPTED: &[(&str, &str)] = &[
     ),
     (
         "counterfactual_forks",
-        "fork_id generation plan_digest dependency_graph_digest trust_epoch revocation_epoch erasure_epoch sealed key_person key_epoch",
+        "fork_id generation trust_epoch revocation_epoch erasure_epoch sealed key_person key_epoch",
     ),
     (
         "counterfactual_generations",
-        "fork_id generation frontier_digest frontier_bytes invalidation_digest invalidation_bytes first_tick first_tick_head plan_digest dependency_graph_digest trust_epoch revocation_epoch erasure_epoch declared_observation_digest sealed key_person key_epoch",
+        "fork_id generation first_tick first_tick_head trust_epoch revocation_epoch erasure_epoch sealed key_person key_epoch",
     ),
     (
         "counterfactual_quarantine",
@@ -84,7 +84,7 @@ const ENCRYPTED: &[(&str, &str)] = &[
     ),
     (
         "pipeline_admission_receipts",
-        "dedup_key timeline_id scope_key attempt_id basis_digest draft_batch_digest first_local_seq event_count expires_at sealed key_person key_epoch",
+        "dedup_key timeline_id scope_key first_local_seq event_count expires_at sealed key_person key_epoch",
     ),
     (
         "resident_records",

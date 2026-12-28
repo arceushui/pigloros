@@ -400,6 +400,15 @@ impl SqliteStore {
             u64::MAX,
         )
         .and_then(|events| {
+            Self::open_own_events_on(
+                &self.conn,
+                &self.sealer(),
+                self.hasher.as_ref(),
+                timeline,
+                events,
+            )
+        })
+        .and_then(|events| {
             events
                 .into_iter()
                 .map(|event| Self::logical_event(prefix, event))

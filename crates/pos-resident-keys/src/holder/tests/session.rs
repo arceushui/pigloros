@@ -1,5 +1,7 @@
 //! A lent person key: what it seals, opens and refuses.
 
+use std::rc::Rc;
+
 use pos_core::{
     EventId, Kind, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
     PersonSealErrorV1, PersonSealSessionV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
@@ -48,13 +50,14 @@ type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// The sessions of two person data keys of `person()`.
 fn sessions(
     holder: &mut ResidentKeyHolder,
-) -> Fallible<(Box<dyn PersonSealSessionV1>, Box<dyn PersonSealSessionV1>)> {
+) -> Fallible<(Rc<dyn PersonSealSessionV1>, Rc<dyn PersonSealSessionV1>)> {
     let first = handed_out(holder, ResidentRoleV1::PersonData)?;
     let second = handed_out(holder, ResidentRoleV1::PersonData)?;
     let lent = |holder: &ResidentKeyHolder, key_id| {
         holder.with_keys(&[key_id], |keys| keys.person_session(person(), 1))
     };
-    Ok((lent(holder, first)??, lent(holder, second)??))
+    let (first, second) = (lent(holder, first)??, lent(holder, second)??);
+    Ok((Rc::from(first), Rc::from(second)))
 }
 
 fn holder(state: &TempDir) -> Fallible<ResidentKeyHolder> {
@@ -128,7 +131,7 @@ fn a_session_opens_what_it_sealed_and_each_write_has_its_own_salt() -> TestResul
         Some(PersonSealErrorV1::Refused)
     );
     assert_ne!(session.seal_tick(&tick())?.salt(), writer.salt());
-    let reader = session.open_tick(&tick(), &writer.salt())?;
+    let reader = Rc::clone(&session).open_tick(&tick(), &writer.salt())?;
     assert_eq!(reader.open(&node, &sealed_node)?.as_slice(), b"node");
     assert_eq!(reader.open(&edge, &sealed_edge)?.as_slice(), b"edge");
     assert_eq!(
@@ -176,6 +179,9 @@ fn a_session_refuses_what_another_key_sealed() -> TestResult {
         ..tick()
     };
     assert_eq!(session.seal_tick(&zero).err(), refused);
-    assert_eq!(session.open_tick(&zero, &[7; 32]).err(), refused);
+    assert_eq!(
+        Rc::clone(&session).open_tick(&zero, &[7; 32]).err(),
+        refused
+    );
     Ok(())
 }

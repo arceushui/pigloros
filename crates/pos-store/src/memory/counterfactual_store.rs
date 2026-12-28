@@ -535,6 +535,8 @@ struct ForkEntriesV1<'s> {
     key_registry: Option<&'s pos_core::KeyRegistryStateV1>,
     /// The Gateway mode-binding epochs each staged append compares.
     mode: super::gateway_mode_binding::MemoryModeAppendV1,
+    /// What the Fork's rows are sealed under.
+    key: PersonStoreKeyV1,
 }
 
 impl ForkEntriesV1<'_> {
@@ -561,6 +563,7 @@ impl ForkEntriesV1<'_> {
                     self.hasher,
                     self.key_registry,
                     self.mode,
+                    &self.key,
                 )
                 .map(drop)
             })
@@ -738,6 +741,8 @@ impl MemoryStore {
     ) -> Result<ForkEntriesV1<'_>, CounterfactualStoreErrorV1> {
         self.ensure_visible_fork(fork)?;
         let mode = self.mode_binding.append_mode();
+        let key = timeline_key(self, fork)
+            .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))?;
         let Self {
             ref mut timelines,
             ref mut counterfactual_forks,
@@ -762,6 +767,7 @@ impl MemoryStore {
                 hasher,
                 key_registry: key_registry.as_ref(),
                 mode,
+                key,
             })
             .ok_or(CounterfactualStoreErrorV1::ForkNotFound)
     }
@@ -792,8 +798,6 @@ impl MemoryStore {
                 conflict,
             ));
         }
-        let key = timeline_key(self, fork)
-            .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error));
         let mut entries = self.fork_entries(fork)?;
         let tick = step(&entries, command.first_tick_drafts())?;
         // The receipt is built and sealed before anything is installed, so
@@ -801,11 +805,9 @@ impl MemoryStore {
         command
             .committed_receipt(&COUNTERFACTUAL_SEAL, tick.head)
             .and_then(|receipt| {
-                key.and_then(|key| {
-                    SealedGenerationV1::seal(&key, command, &receipt.record())
-                        .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))
-                })
-                .map(|sealed| (receipt, sealed))
+                SealedGenerationV1::seal(&entries.key, command, &receipt.record())
+                    .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))
+                    .map(|sealed| (receipt, sealed))
             })
             .map(|(receipt, sealed)| {
                 entries.install_tick(tick);

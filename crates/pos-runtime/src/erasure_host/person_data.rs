@@ -12,20 +12,9 @@ use pos_core::{
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_store::sqlite::qualified_host_store::QualifiedHostStoreV1;
-use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
-
-/// What one page of the stored rows of a Timeline holds.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-pub(super) struct StoredRowsPageV1 {
-    /// Where the next page starts, none after the last.
-    pub(super) next: Option<Vec<u8>>,
-    /// Whether a row of the page holds content in clear, or a table that isn't
-    /// written for a person has a row of the Timeline.
-    pub(super) clear: bool,
-    /// The person and epoch of each key that a sealed row of the page names.
-    pub(super) keys: Vec<(EntityId, u64)>,
-}
+use pos_store::StoredRowsPageV1;
+use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
 /// A host store that holds what people sealed under their own keys.
 pub(super) trait PersonDataStoreV1 {
@@ -37,23 +26,16 @@ pub(super) trait PersonDataStoreV1 {
     ) -> Result<(), CoreError>;
 
     /// Read the stored form of one page of the rows of `timeline`, from where
-    /// `_after` says, of at most `_max_rows` rows or `_max_bytes` bytes and at
-    /// least one row. No store shows its stored rows yet, so every Timeline
-    /// reads as holding clear content, and no erasure claims it is gone.
+    /// `after` says, of at most `max_rows` rows or `max_bytes` bytes and at
+    /// least one row. It takes no key.
     #[cfg(target_os = "linux")]
     fn stored_rows_page(
         &self,
-        _timeline: TimelineId,
-        _after: Option<&[u8]>,
-        _max_rows: usize,
-        _max_bytes: usize,
-    ) -> Result<StoredRowsPageV1, CoreError> {
-        Ok(StoredRowsPageV1 {
-            next: None,
-            clear: true,
-            keys: Vec::new(),
-        })
-    }
+        timeline: TimelineId,
+        after: Option<&[u8]>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<StoredRowsPageV1, CoreError>;
 }
 
 impl PersonDataStoreV1 for SqliteStore {
@@ -63,6 +45,17 @@ impl PersonDataStoreV1 for SqliteStore {
     ) -> Result<(), CoreError> {
         self.serve_person_keys(service)
     }
+
+    #[cfg(target_os = "linux")]
+    fn stored_rows_page(
+        &self,
+        timeline: TimelineId,
+        after: Option<&[u8]>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<StoredRowsPageV1, CoreError> {
+        self.stored_rows_page(timeline, after, max_rows, max_bytes)
+    }
 }
 
 impl PersonDataStoreV1 for MemoryStore {
@@ -71,6 +64,17 @@ impl PersonDataStoreV1 for MemoryStore {
         service: Option<Arc<dyn PersonSealPortV1>>,
     ) -> Result<(), CoreError> {
         self.serve_person_keys(service)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stored_rows_page(
+        &self,
+        timeline: TimelineId,
+        after: Option<&[u8]>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<StoredRowsPageV1, CoreError> {
+        self.stored_rows_page(timeline, after, max_rows, max_bytes)
     }
 }
 
@@ -86,6 +90,17 @@ impl PersonDataStoreV1 for QualifiedHostStoreV1 {
                 "the owner store view takes no person key service".to_owned(),
             ))
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stored_rows_page(
+        &self,
+        timeline: TimelineId,
+        after: Option<&[u8]>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<StoredRowsPageV1, CoreError> {
+        self.stored_rows_page(timeline, after, max_rows, max_bytes)
     }
 }
 
@@ -196,6 +211,8 @@ impl Drop for OpenedDataHoldV1 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use pos_core::{CanonicalBytes, EventDraft, EventStore as _, Kind};
     use pos_core::{Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -260,11 +277,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_store_shows_no_stored_rows_yet() -> Result<(), CoreError> {
-        let page = MemoryStore::new().stored_rows_page(TimelineId::new(), None, 1, 1)?;
+    fn a_host_store_shows_its_stored_rows() -> Result<(), CoreError> {
+        let mut store = MemoryStore::new();
+        let timeline = store.create_timeline("clear")?;
+        let draft = EventDraft::new(
+            EntityId::new(),
+            Kind::new("test.event"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        store.append(timeline.id(), &[draft])?;
+        let page = PersonDataStoreV1::stored_rows_page(&store, timeline.id(), None, 1, 1)?;
         assert_eq!(page.next, None);
         assert!(page.clear);
         assert!(page.keys.is_empty());
+        // A Timeline with no row holds nothing in clear.
+        let empty = PersonDataStoreV1::stored_rows_page(&store, TimelineId::new(), None, 1, 1)?;
+        assert!(!empty.clear);
         Ok(())
     }
 

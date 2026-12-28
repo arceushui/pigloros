@@ -15,8 +15,8 @@ use std::sync::Arc;
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, Event, EventReadBounds, Hash, Hasher, PersonColumnV1,
     PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1,
-    PersonSealSessionV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickWriterV1, ResidentKeyRowV1,
-    Seq, TimelineId,
+    PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1, PersonTickRowRefV1,
+    PersonTickWriterV1, ResidentKeyRowV1, Seq, TimelineId,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::Connection;
@@ -623,14 +623,15 @@ impl PersonStoreKeyV1 {
         salt: Option<&[u8]>,
     ) -> Result<PersonStoreTickOpenerV1, CoreError> {
         let Some(held) = self.held.as_ref() else {
-            return Ok(PersonStoreTickOpenerV1 { record: None });
+            return Ok(PersonStoreTickOpenerV1 { reader: None });
         };
-        stored_digest(salt.unwrap_or_default()).map(|salt| PersonStoreTickOpenerV1 {
-            record: Some(OpenedRecordV1 {
-                session: Rc::clone(&held.session),
-                tick: *tick,
-                salt: *salt.as_bytes(),
-            }),
+        stored_digest(salt.unwrap_or_default()).and_then(|salt| {
+            Rc::clone(&held.session)
+                .open_tick(tick, salt.as_bytes())
+                .map(|reader| PersonStoreTickOpenerV1 {
+                    reader: Some(reader),
+                })
+                .map_err(person_seal_error)
         })
     }
 }
@@ -666,14 +667,7 @@ impl PersonStoreTickSealerV1<'_> {
 
 /// The rows of one Tick's record that are being read.
 pub struct PersonStoreTickOpenerV1 {
-    record: Option<OpenedRecordV1>,
-}
-
-/// The key, the record and the salt that its rows are sealed under.
-struct OpenedRecordV1 {
-    session: Rc<dyn PersonSealSessionV1>,
-    tick: PersonTickRefV1,
-    salt: [u8; 32],
+    reader: Option<Box<dyn PersonTickReaderV1>>,
 }
 
 impl PersonStoreTickOpenerV1 {
@@ -686,15 +680,9 @@ impl PersonStoreTickOpenerV1 {
         row: &PersonTickRowRefV1<'_>,
         stored: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        self.record.as_ref().map_or_else(
+        self.reader.as_ref().map_or_else(
             || Ok(Zeroizing::new(stored.to_vec())),
-            |record| {
-                record
-                    .session
-                    .open_tick(&record.tick, &record.salt)
-                    .and_then(|reader| reader.open(row, stored))
-                    .map_err(person_seal_error)
-            },
+            |reader| reader.open(row, stored).map_err(person_seal_error),
         )
     }
 }
