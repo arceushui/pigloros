@@ -6373,7 +6373,7 @@
           "tick": {
             "type": "integer",
             "minimum": 0,
-            "description": "The Gateway records it and neither checks it nor runs a Fork from it."
+            "description": "The Gateway records it and does not check it and does not number Ticks by it."
           }
         }
       },
@@ -8446,7 +8446,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991,
-            "description": "One of the Fork's Ticks, 1 to `horizon_ticks`."
+            "description": "One of the Fork's Ticks: c + 1 to c + `horizon_ticks`, c being the cut Tick (see `CreateForkRequest`)."
           },
           "target_entity_id": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid",
@@ -8531,7 +8531,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`. The room must name `society-area-a`, `society-area-b` and `society-area-c` `0.1.0` and have exactly one `society` participant, and an Intervention on `signal_a`, `signal_b` or `signal_c` must target it (`422 admission-rejected`); a room whose Plugins are not the four the Gateway ships is `409 incompatible-profile`. The factual Timeline must hold an Event. No Gateway route commits a Tick on it, so every `parent_cut.seq` from 1 to its Logical Head is a Tick boundary and the Fork's Ticks are 1 to `horizon_ticks`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`. The room must name `society-area-a`, `society-area-b` and `society-area-c` `0.1.0` and have exactly one `society` participant, and an Intervention on `signal_a`, `signal_b` or `signal_c` must target it (`422 admission-rejected`); a room whose Plugins are not the four the Gateway ships is `409 incompatible-profile`. The factual Timeline must hold an Event. Each World action admitted on it is one Tick of it and nothing else is, so every `parent_cut.seq` from 1 to its Logical Head is a Tick boundary. With c the number of `world.action.v1` Events up to `parent_cut.seq` (1 after the first simulated action), the Fork's Ticks are c + 1 to c + `horizon_ticks`, and c + `horizon_ticks` may not exceed the room's `max_ticks`.",
         "required": [
           "parent_cut",
           "horizon_ticks",

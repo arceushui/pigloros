@@ -199,7 +199,7 @@ so `createFork` answers `409 incompatible-profile` (see
 3. `POST /v1/scenario-rooms` with a `descriptor` like that of the `scenario-room-society` example:
    the four Plugins of `admitted_plugins`; the actor as a `persona` participant and exactly one
    `society` participant, whose `entity_id` is a ULID you make and that stands for no person;
-   `intervention_policy` 1; a `max_ticks` at least the horizon of step 7; `rules` and
+   `intervention_policy` 1; a `max_ticks` at least 1 plus the horizon of step 7; `rules` and
    `initial_conditions` may be empty; `governance_ref` from step 2 and `privacy_export_ref` from
    the operator. Keep the answer's `id`, `revision` and `provenance.digest`.
 4. `POST /v1/preferences` and `POST /v1/option-specs`. Keep `id`, `revision` and `digest` of each.
@@ -209,7 +209,8 @@ so `createFork` answers `409 incompatible-profile` (see
    `GET /v1/decision-previews/{preview_id}` until `state` is `committed`.
 6. `POST /v1/decision-previews/{preview_id}/actions` with `observed_seq` 0 and a World action
    (below). The receipt's `timeline_id` is the factual Timeline and its `seq` is 1.
-7. `POST /v1/decision-previews/{preview_id}/forks`:
+7. `POST /v1/decision-previews/{preview_id}/forks`. The one action is one Tick of the factual
+   Timeline, so the Fork's three Ticks are 2, 3 and 4:
 
    ```json
    {
@@ -218,7 +219,7 @@ so `createFork` answers `409 incompatible-profile` (see
      "profile_id": "deterministic-local-v1",
      "label": "Ordinary",
      "interventions": [
-       {"ordinal": 0, "effective_tick": 1, "target_entity_id": "<society entity_id>",
+       {"ordinal": 0, "effective_tick": 2, "target_entity_id": "<society entity_id>",
         "field": "signal_a", "operation": "set", "value_micro": 250000}
      ]
    }
@@ -247,7 +248,7 @@ so `createFork` answers `409 incompatible-profile` (see
 | `params` | two JSON floats, X and Z in metres per second, such as `[0.5, 0.25]` |
 | `action_scope` | 0 |
 | `catalogue_version` | 1, the only catalogue the Gateway ships; another is `422 approval-rejected` |
-| `tick` | any unsigned integer, such as 1; the Gateway records it and neither checks it nor runs a Fork from it |
+| `tick` | any unsigned integer, such as 1; the Gateway records it, does not check it and does not number Ticks by it |
 
 ## Consent for each step
 
@@ -633,11 +634,13 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   is `422 admission-rejected`. A room whose Plugins are not the four the Gateway ships is
   `409 incompatible-profile`.
 - **Cut and Ticks.** `parent_cut.timeline_id` is the preview's factual Timeline: the `timeline_id`
-  of a simulated-action receipt, also the preview's `factual_timeline_id`. It must hold an Event,
-  so at least one action comes first. No Gateway route commits a Tick on a factual Timeline, so
-  every `seq` from 1 to its Logical Head is a Tick boundary, the receipt's `seq` of the latest
-  action among them, and a Fork's Ticks are 1 to `horizon_ticks`. An Intervention's
-  `effective_tick` is one of them.
+  of a simulated-action receipt, also the preview's `factual_timeline_id`. It must hold an Event.
+  Each World action admitted on it is one Tick of it, whatever its payload's `tick` says, and
+  nothing else is. So every `seq` from 1 to its Logical Head is a Tick boundary, the receipt's
+  `seq` of the latest action among them, and the cut Tick is c, the number of `world.action.v1`
+  Events up to `parent_cut.seq`: 1 after the first simulated action. A Fork's Ticks are c + 1 to
+  c + `horizon_ticks`. An Intervention's `effective_tick` is one of them, c + `horizon_ticks` may
+  not exceed the room's `max_ticks`, and `recomputed_through_tick` uses the same numbers.
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
   preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
@@ -836,8 +839,8 @@ A Fork runs a society of three areas. Each area commits one Event per Tick, abou
 | `field` of an Intervention | Area | Event type | `dimension` | Value while its field is not set |
 |---|---|---|---|---|
 | `signal_a` | A | `society.signal.area_a` | `trust` | 0 |
-| `signal_b` | B | `society.signal.area_b` | `opinion` | half of area A's value of the Tick before, 0 at the first |
-| `signal_c` | C | `society.signal.area_c` | `economy` | three quarters of area B's value of the Tick before, 0 at the first |
+| `signal_b` | B | `society.signal.area_b` | `opinion` | half of area A's value of the Tick before, 0 at the Fork's first Tick |
+| `signal_c` | C | `society.signal.area_c` | `economy` | three quarters of area B's value of the Tick before, 0 at the Fork's first Tick |
 
 - **What a change does.** `set` on a field makes its area's value `value_micro / 1000000` from
   `effective_tick` to the horizon. It replaces the area's reaction for good: there is no unset,
@@ -849,7 +852,7 @@ A Fork runs a society of three areas. Each area commits one Event per Tick, abou
   `initial_conditions`, the Preference and the OptionSpec have no effect on the area values.
 - **The Events.** A Fork Timeline lists the factual Events through the cut and then, per Tick, one
   Event of area A, B and C, in that order. An Event holds no Tick number: the n-th group of three
-  after the cut is Tick n. `seq` skips numbers, because some Events are never listed, so count
+  after the cut is the Fork's n-th Tick, c + n (see *Cut and Ticks*). `seq` skips numbers, because some Events are never listed, so count
   area Events, not `seq`. `payload` is this object, `value` being a JSON number, and `payload_hex`
   is its canonical CBOR:
 
@@ -859,8 +862,9 @@ A Fork runs a society of three areas. Each area commits one Event per Tick, abou
 
   `subject` and `object` are always null.
 
-With `signal_a` set to 250,000 from Tick 1, the values of areas A, B and C are (0.25, 0, 0),
-(0.25, 0.125, 0) and (0.25, 0.125, 0.09375) at Ticks 1, 2 and 3. With -750,000 they are
+With `signal_a` set to 250,000 from the Fork's first Tick, the values of areas A, B and C are
+(0.25, 0, 0), (0.25, 0.125, 0) and (0.25, 0.125, 0.09375) at its first three Ticks. With -750,000
+they are
 (-0.75, 0, 0), (-0.75, -0.375, 0) and (-0.75, -0.375, -0.28125).
 
 ## Erasure
