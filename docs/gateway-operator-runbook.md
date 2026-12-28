@@ -68,7 +68,7 @@ The reason is in the journal, mostly on a line that starts with `Error:`.
 |---|---|
 | `store is bound to another execution mode` | The unit's `--profile` doesn't fit this database. Check that you installed the right unit and put back the right database. An older program also says this on some newer databases: [roll back](#roll-back). Changing the mode on purpose is [`migrate-mode`](../apps/piglor-gateway/README.md#execution-mode) |
 | `store execution-mode lock is unavailable` | Run `ls -l /var/lib/pigloros/gateway.db`. A link to `restore-interrupted/...`: [a restore was interrupted](#an-interrupted-restore). Otherwise another command holds the database, for example a backup or a restore. Wait for it, then start |
-| `erasure host recovery failed` | The database couldn't be opened. Check that the erasure drop-in is installed if the database holds erasure requests, and that the database is from this program or an older one. Otherwise [restore](#restore) |
+| `erasure host recovery failed` | The database couldn't be opened. Check that the erasure drop-in is installed if the database holds erasure requests. Otherwise [restore](#restore) |
 | `local erasure bundle ...` or `erasure trust anchor was rotated` | [Local erasure authority](../apps/piglor-gateway/README.md#local-erasure-authority) |
 | `authority record is unreadable or conflicts` | [Restore](#restore) |
 | `air-gapped-no-route refused` | The unit was changed. Install the shipped Air-Gapped unit again |

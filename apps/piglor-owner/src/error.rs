@@ -215,8 +215,13 @@ const fn root_refusal(error: OwnerRootErrorV1) -> CliError {
 const fn version_or_identity_refusal(error: OwnerRootErrorV1) -> CliError {
     match error {
         OwnerRootErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { .. }) => CliError::StoreNewer,
-        OwnerRootErrorV1::StoreVersion(_) => CliError::StoreNotThisVersion,
-        _ => CliError::SigningIdentityRefused,
+        OwnerRootErrorV1::StoreVersion(StoreVersionRefusalV1::NotThisVersion { .. }) => {
+            CliError::StoreNotThisVersion
+        }
+        OwnerRootErrorV1::SigningIdentityRefused
+        | OwnerRootErrorV1::StoreLockUnavailable
+        | OwnerRootErrorV1::ErasureFenceUnreadable
+        | OwnerRootErrorV1::InterfaceUnavailable => CliError::SigningIdentityRefused,
     }
 }
 

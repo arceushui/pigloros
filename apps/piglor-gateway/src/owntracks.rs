@@ -898,6 +898,21 @@ mod tests {
         Ok(())
     }
 
+    /// The store lock refuses another version first, so the open reports one
+    /// only when the lock missed it.
+    #[test]
+    fn a_failed_enrollment_open_keeps_a_version_refusal() {
+        let refusal = pos_core::StoreVersionRefusalV1::Newer { found: 3 };
+        assert_eq!(
+            super::enrollment_open_error(pos_core::CoreError::from(refusal)),
+            super::OwnTracksCommandError::ModeBinding(refusal.into())
+        );
+        assert_eq!(
+            super::enrollment_open_error(pos_core::CoreError::StoreBusy),
+            super::OwnTracksCommandError::EnrollmentStateUnavailable
+        );
+    }
+
     /// ADR-134 §8: `pair`, `rotate` and `revoke` are offline writers. They
     /// refuse an unbound store and a store `migrate-mode` holds, and an
     /// Air-Gapped store refuses `pair` and `rotate` but allows `revoke`.

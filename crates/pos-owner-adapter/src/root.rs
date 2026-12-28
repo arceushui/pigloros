@@ -317,7 +317,11 @@ const fn report(error: OwnerStoreCompositionErrorV1) -> OwnerRootErrorV1 {
 const fn version_or_interface_report(error: OwnerStoreBindingErrorV1) -> OwnerRootErrorV1 {
     match error {
         OwnerStoreBindingErrorV1::StoreVersion(refusal) => OwnerRootErrorV1::StoreVersion(refusal),
-        _ => OwnerRootErrorV1::InterfaceUnavailable,
+        OwnerStoreBindingErrorV1::Admission(_)
+        | OwnerStoreBindingErrorV1::ModeBinding(_)
+        | OwnerStoreBindingErrorV1::Unavailable
+        | OwnerStoreBindingErrorV1::IdentityMismatch
+        | OwnerStoreBindingErrorV1::Quarantined => OwnerRootErrorV1::InterfaceUnavailable,
     }
 }
 
