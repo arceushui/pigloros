@@ -1028,7 +1028,9 @@ fn the_handle_owns_the_verified_listeners_and_its_host() -> TestResult {
     let authorization = crate::authorization::test_authorization_for(pos_core::EntityId::new());
     assert!(matches!(
         mode.bind_host_authorization(&mut memory_host()?, authorization),
-        Err(crate::GatewayError::Store(pos_core::CoreError::ModeBindingStale))
+        Err(crate::GatewayError::Store(
+            pos_core::CoreError::ModeBindingStale
+        ))
     ));
     assert_eq!(
         mode.verify_host(&mut memory_host()?),
