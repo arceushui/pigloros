@@ -125,15 +125,18 @@ use pos_core::{
     CounterfactualGenerationRecordV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     CounterfactualTickOutcomeV1, ErasureProtectedOperationV1, EventOriginRecordV1,
-    ForkAppendOperationV1, ForkClassifiedEventV1, ForkGenerationV1, PipelineDraftBatchV1,
-    StoredCounterfactualArtifactV1,
+    ForkAppendOperationV1, ForkClassifiedEventV1, ForkGenerationV1, PersonColumnV1,
+    PersonKeyColumnV1, PersonRecordRefV1, PipelineDraftBatchV1, StoredCounterfactualArtifactV1,
 };
 
 use super::{MemoryStore, TimelineState};
+use crate::person_seal::PersonStoreKeyV1;
 use crate::COUNTERFACTUAL_SEAL;
+use sealed::{stored_digest, then_staged, timeline_key, SealedValuesV1, Staged};
 
 mod classified;
 mod dependency;
+pub(super) mod sealed;
 
 pub(super) use dependency::DependencyRowsV1;
 
@@ -155,24 +158,270 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The tables whose rows this module seals, as `SQLite` names them.
+const FORKS_TABLE_NAME: &str = "counterfactual_forks";
+const GENERATIONS_TABLE_NAME: &str = "counterfactual_generations";
+const ARTIFACTS_TABLE_NAME: &str = "counterfactual_artifacts";
+
 /// Retained bytes of one artifact digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ArtifactBytesV1 {
-    bytes: Vec<u8>,
+    bytes: SealedValuesV1,
     /// Latest generation that wrote these bytes.
     written_generation: u64,
+}
+
+/// The published facts of a Fork: the plan and graph digests sealed, and the
+/// epochs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SealedFactsV1 {
+    digests: SealedValuesV1,
+    trust_epoch: u64,
+    revocation_epoch: u64,
+    erasure_epoch: u64,
+}
+
+impl SealedFactsV1 {
+    fn seal(
+        key: &PersonStoreKeyV1,
+        fork: TimelineId,
+        facts: &CounterfactualFactsV1,
+    ) -> Result<Self, CoreError> {
+        let id = fork.to_string();
+        let row_key = [PersonKeyColumnV1::Text(&id)];
+        let record = PersonRecordRefV1 {
+            timeline: fork,
+            table: FORKS_TABLE_NAME,
+            row_key: &row_key,
+        };
+        let values: [&[u8]; 2] = [
+            facts.plan_digest.as_bytes(),
+            facts.dependency_graph_digest.as_bytes(),
+        ];
+        SealedValuesV1::seal(key, &record, &values).map(|digests| Self {
+            digests,
+            trust_epoch: facts.trust_epoch,
+            revocation_epoch: facts.revocation_epoch,
+            erasure_epoch: facts.erasure_epoch,
+        })
+    }
+
+    fn open(&self, store: &MemoryStore, fork: TimelineId) -> Staged<CounterfactualFactsV1> {
+        let id = fork.to_string();
+        let row_key = [PersonKeyColumnV1::Text(&id)];
+        let record = PersonRecordRefV1 {
+            timeline: fork,
+            table: FORKS_TABLE_NAME,
+            row_key: &row_key,
+        };
+        then_staged(self.digests.open::<2>(store, &record), |[plan, graph]| {
+            Ok(stored_digest(plan).and_then(|plan_digest| {
+                stored_digest(graph).map(|dependency_graph_digest| CounterfactualFactsV1 {
+                    plan_digest,
+                    dependency_graph_digest,
+                    trust_epoch: self.trust_epoch,
+                    revocation_epoch: self.revocation_epoch,
+                    erasure_epoch: self.erasure_epoch,
+                })
+            }))
+        })
+    }
+}
+
+/// The receipt record of one committed generation: its digests sealed, and
+/// what an admission reads in clear.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SealedReceiptV1 {
+    digests: SealedValuesV1,
+    first_tick: u64,
+    first_tick_head: Seq,
+    trust_epoch: u64,
+    revocation_epoch: u64,
+    erasure_epoch: u64,
+}
+
+impl SealedReceiptV1 {
+    fn seal(
+        key: &PersonStoreKeyV1,
+        fork: TimelineId,
+        record: &CounterfactualGenerationRecordV1,
+    ) -> Result<Self, CoreError> {
+        let id = fork.to_string();
+        let row_key = [
+            PersonKeyColumnV1::Text(&id),
+            PersonKeyColumnV1::Integer(stored_generation(record.generation.generation)),
+        ];
+        let row = PersonRecordRefV1 {
+            timeline: fork,
+            table: GENERATIONS_TABLE_NAME,
+            row_key: &row_key,
+        };
+        let values: [&[u8]; 5] = [
+            record.frontier_digest.as_bytes(),
+            record.invalidation_digest.as_bytes(),
+            record.facts.plan_digest.as_bytes(),
+            record.facts.dependency_graph_digest.as_bytes(),
+            record.declared_observation_digest.as_bytes(),
+        ];
+        SealedValuesV1::seal(key, &row, &values).map(|digests| Self {
+            digests,
+            first_tick: record.first_tick,
+            first_tick_head: record.first_tick_head,
+            trust_epoch: record.facts.trust_epoch,
+            revocation_epoch: record.facts.revocation_epoch,
+            erasure_epoch: record.facts.erasure_epoch,
+        })
+    }
+
+    fn open(
+        &self,
+        store: &MemoryStore,
+        at: ForkGenerationV1,
+    ) -> Staged<CounterfactualGenerationRecordV1> {
+        let id = at.fork.to_string();
+        let row_key = [
+            PersonKeyColumnV1::Text(&id),
+            PersonKeyColumnV1::Integer(stored_generation(at.generation)),
+        ];
+        let row = PersonRecordRefV1 {
+            timeline: at.fork,
+            table: GENERATIONS_TABLE_NAME,
+            row_key: &row_key,
+        };
+        then_staged(self.digests.open::<5>(store, &row), |values| {
+            let [frontier, invalidation, plan, graph, observation] = values.map(stored_digest);
+            Ok(frontier.and_then(|frontier_digest| {
+                let facts = plan.and_then(|plan_digest| {
+                    graph.map(|dependency_graph_digest| CounterfactualFactsV1 {
+                        plan_digest,
+                        dependency_graph_digest,
+                        trust_epoch: self.trust_epoch,
+                        revocation_epoch: self.revocation_epoch,
+                        erasure_epoch: self.erasure_epoch,
+                    })
+                });
+                invalidation.and_then(|invalidation_digest| {
+                    facts.and_then(|facts| {
+                        observation.map(|declared_observation_digest| {
+                            CounterfactualGenerationRecordV1 {
+                                generation: at,
+                                frontier_digest,
+                                invalidation_digest,
+                                first_tick: self.first_tick,
+                                first_tick_head: self.first_tick_head,
+                                facts,
+                                declared_observation_digest,
+                            }
+                        })
+                    })
+                })
+            }))
+        })
+    }
+}
+
+/// A generation number as a row key column.
+// The saturation is never reached: a generation grows by one per invalidation.
+fn stored_generation(generation: u64) -> i64 {
+    i64::try_from(generation).unwrap_or(i64::MAX)
+}
+
+/// The row of one artifact's bytes.
+fn with_artifact_row<T>(
+    fork: TimelineId,
+    stored: &[u8],
+    written_generation: u64,
+    use_row: impl FnOnce(&PersonRecordRefV1<'_>) -> T,
+) -> T {
+    let id = fork.to_string();
+    let row_key = [
+        PersonKeyColumnV1::Text(&id),
+        PersonKeyColumnV1::Blob(stored),
+        PersonKeyColumnV1::Integer(stored_generation(written_generation)),
+    ];
+    use_row(&PersonRecordRefV1 {
+        timeline: fork,
+        table: ARTIFACTS_TABLE_NAME,
+        row_key: &row_key,
+    })
+}
+
+/// The sealed rows of one generation, ready to install without a further
+/// fallible step.
+struct SealedGenerationV1 {
+    generation: u64,
+    receipt: SealedReceiptV1,
+    /// The sealed `RCF1` and `SIV1` digests and bytes.
+    artifacts: Vec<(Vec<u8>, ArtifactBytesV1)>,
+    /// The sealed digests the generation quarantines.
+    quarantined: Vec<Vec<u8>>,
+    through: u64,
+}
+
+impl SealedGenerationV1 {
+    fn seal(
+        key: &PersonStoreKeyV1,
+        command: &CounterfactualInvalidationCommandV1,
+        record: &CounterfactualGenerationRecordV1,
+    ) -> Result<Self, CoreError> {
+        let fork = command.fork();
+        let generation = command.new_generation().generation;
+        let column = PersonColumnV1::Artifact(fork);
+        let artifacts = [
+            (command.frontier().digest(), command.frontier().as_bytes()),
+            (
+                command.invalidation().digest(),
+                command.invalidation().as_bytes(),
+            ),
+        ]
+        .iter()
+        .map(|(digest, bytes)| {
+            key.seal_column(column, digest.as_bytes())
+                .and_then(|stored| {
+                    with_artifact_row(fork, &stored, generation, |row| {
+                        SealedValuesV1::seal(key, row, &[bytes])
+                    })
+                    .map(|sealed| {
+                        let artifact = ArtifactBytesV1 {
+                            bytes: sealed,
+                            written_generation: generation,
+                        };
+                        (stored, artifact)
+                    })
+                })
+        })
+        .collect::<Result<Vec<_>, CoreError>>();
+        let quarantined = command
+            .invalid_artifacts()
+            .iter()
+            .chain(command.evictions())
+            .map(|digest| key.seal_column(column, digest.as_bytes()))
+            .collect::<Result<Vec<_>, CoreError>>();
+        SealedReceiptV1::seal(key, fork, record).and_then(|receipt| {
+            artifacts.and_then(|artifacts| {
+                quarantined.map(|quarantined| Self {
+                    generation,
+                    receipt,
+                    artifacts,
+                    quarantined,
+                    through: command.quarantines_through(),
+                })
+            })
+        })
+    }
 }
 
 /// Committed counterfactual state of one Fork.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CounterfactualForkStateV1 {
-    facts: CounterfactualFactsV1,
+    facts: SealedFactsV1,
     generation: u64,
-    artifacts: BTreeMap<Hash, ArtifactBytesV1>,
-    /// Latest generation each digest was quarantined through.
-    quarantined: BTreeMap<Hash, u64>,
+    /// Retained bytes by sealed artifact digest.
+    artifacts: BTreeMap<Vec<u8>, ArtifactBytesV1>,
+    /// Latest generation each sealed digest was quarantined through.
+    quarantined: BTreeMap<Vec<u8>, u64>,
     /// Receipt record of every committed generation, keyed by generation.
-    receipts: BTreeMap<u64, CounterfactualGenerationRecordV1>,
+    receipts: BTreeMap<u64, SealedReceiptV1>,
     /// Provisional dependency rows of the one generation that has a record.
     /// Only the current generation's set is readable, so a dependency write
     /// replaces a set of any other generation.
@@ -180,7 +429,7 @@ pub(super) struct CounterfactualForkStateV1 {
 }
 
 impl CounterfactualForkStateV1 {
-    const fn new(facts: CounterfactualFactsV1, generation: u64) -> Self {
+    const fn new(facts: SealedFactsV1, generation: u64) -> Self {
         Self {
             facts,
             generation,
@@ -192,64 +441,81 @@ impl CounterfactualForkStateV1 {
     }
 
     /// The persisted basis every write is rechecked against.
-    const fn basis(&self, fork_logical_head: Seq) -> CounterfactualBasisV1 {
-        CounterfactualBasisV1 {
-            fork_logical_head,
-            generation: self.generation,
-            facts: self.facts,
-        }
+    fn basis(
+        &self,
+        store: &MemoryStore,
+        fork: TimelineId,
+        fork_logical_head: Seq,
+    ) -> Staged<CounterfactualBasisV1> {
+        then_staged(self.facts.open(store, fork), |facts| {
+            Ok(Ok(CounterfactualBasisV1 {
+                fork_logical_head,
+                generation: self.generation,
+                facts,
+            }))
+        })
     }
 
     /// This store's view of one artifact digest, for
     /// [`ForkGenerationV1::resolve_read`].
-    fn stored(&self, digest: Hash) -> StoredCounterfactualArtifactV1 {
-        self.artifacts
-            .get(&digest)
-            .map_or(StoredCounterfactualArtifactV1::Absent, |artifact| {
-                StoredCounterfactualArtifactV1::Stored {
-                    bytes: artifact.bytes.clone(),
-                    written_generation: artifact.written_generation,
-                    quarantined_through: self.quarantined.get(&digest).copied(),
-                }
+    fn stored(
+        &self,
+        store: &MemoryStore,
+        fork: TimelineId,
+        digest: Hash,
+    ) -> Staged<StoredCounterfactualArtifactV1> {
+        let column = PersonColumnV1::Artifact(fork);
+        timeline_key(store, fork)
+            .and_then(|key| key.seal_column(column, digest.as_bytes()))
+            .and_then(|stored| {
+                self.artifacts.get(&stored).map_or(
+                    Ok(Ok(StoredCounterfactualArtifactV1::Absent)),
+                    |artifact| {
+                        let written_generation = artifact.written_generation;
+                        let opened = with_artifact_row(fork, &stored, written_generation, |row| {
+                            artifact.bytes.open::<1>(store, row)
+                        });
+                        then_staged(opened, |[bytes]| {
+                            Ok(Ok(StoredCounterfactualArtifactV1::Stored {
+                                bytes,
+                                written_generation,
+                                quarantined_through: self.quarantined.get(&stored).copied(),
+                            }))
+                        })
+                    },
+                )
             })
     }
 
-    /// Apply the command's whole generation in place. Infallible, so it runs
-    /// only after every fallible step of the commit succeeded.
+    /// The receipt record of a committed generation.
+    fn receipt(
+        &self,
+        store: &MemoryStore,
+        at: ForkGenerationV1,
+    ) -> Staged<Option<CounterfactualGenerationRecordV1>> {
+        self.receipts
+            .get(&at.generation)
+            .map_or(Ok(Ok(None)), |receipt| {
+                then_staged(receipt.open(store, at), |record| Ok(Ok(Some(record))))
+            })
+    }
+
+    /// Apply a whole sealed generation in place. Infallible, so it runs only
+    /// after every fallible step of the commit succeeded.
     ///
     /// Generations only increase, so overwriting keeps the latest writing and
     /// quarantining generation per digest.
-    fn advance(
-        &mut self,
-        command: &CounterfactualInvalidationCommandV1,
-        record: CounterfactualGenerationRecordV1,
-    ) {
-        let generation = command.new_generation().generation;
-        let through = command.quarantines_through();
-        self.generation = generation;
+    fn advance(&mut self, sealed: SealedGenerationV1) {
+        let through = sealed.through;
+        self.generation = sealed.generation;
         self.quarantined.extend(
-            command
-                .invalid_artifacts()
-                .iter()
-                .chain(command.evictions())
-                .map(|digest| (*digest, through)),
+            sealed
+                .quarantined
+                .into_iter()
+                .map(|digest| (digest, through)),
         );
-        for (digest, bytes) in [
-            (command.frontier().digest(), command.frontier().as_bytes()),
-            (
-                command.invalidation().digest(),
-                command.invalidation().as_bytes(),
-            ),
-        ] {
-            self.artifacts.insert(
-                digest,
-                ArtifactBytesV1 {
-                    bytes: bytes.to_vec(),
-                    written_generation: generation,
-                },
-            );
-        }
-        self.receipts.insert(generation, record);
+        self.artifacts.extend(sealed.artifacts);
+        self.receipts.insert(sealed.generation, sealed.receipt);
     }
 }
 
@@ -272,12 +538,6 @@ struct ForkEntriesV1<'s> {
 }
 
 impl ForkEntriesV1<'_> {
-    /// The Fork's committed head, generation, and published facts.
-    fn persisted_basis(&self) -> CounterfactualBasisV1 {
-        self.counterfactual
-            .basis(committed_logical_head(self.timeline))
-    }
-
     /// Stage one Tick's Events on a scratch copy of the Fork head that holds
     /// none of its committed Events. Nothing is installed, so a failure
     /// leaves no partial state. The caller has already run its append guard.
@@ -511,33 +771,45 @@ impl MemoryStore {
         &self,
         fork: TimelineId,
     ) -> Result<CounterfactualBasisV1, CounterfactualStoreErrorV1> {
-        self.counterfactual_fork(fork)
-            .map(|state| state.basis(committed_logical_head(self.state(fork))))
+        self.counterfactual_fork(fork).and_then(|state| {
+            let head = committed_logical_head(self.state(fork));
+            fenced_result(state.basis(self, fork, head))
+        })
     }
 
     /// Recheck the persisted basis, stage the first Tick through the caller's
-    /// staging `step`, build the receipt, and only then install the Tick and
-    /// the generation.
+    /// staging `step`, build the receipt, seal the generation, and only then
+    /// install the Tick and the generation.
     fn commit_visible_counterfactual<E: From<CounterfactualStoreErrorV1>>(
         &mut self,
         command: &CounterfactualInvalidationCommandV1,
         step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
     ) -> Result<CounterfactualInvalidationOutcomeV1, E> {
-        let mut entries = self.fork_entries(command.fork())?;
-        let persisted = entries.persisted_basis();
+        let fork = command.fork();
+        let persisted = self.persisted_counterfactual_basis(fork)?;
         if let Some(conflict) = command.expected_basis().first_conflict(&persisted) {
             return Ok(CounterfactualInvalidationOutcomeV1::InvalidationConflict(
                 conflict,
             ));
         }
+        let key = timeline_key(self, fork)
+            .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error));
+        let mut entries = self.fork_entries(fork)?;
         let tick = step(&entries, command.first_tick_drafts())?;
-        // The receipt is built before anything is installed, so even its
-        // `CorruptState` rejection commits nothing.
+        // The receipt is built and sealed before anything is installed, so
+        // even its `CorruptState` rejection commits nothing.
         command
             .committed_receipt(&COUNTERFACTUAL_SEAL, tick.head)
-            .map(|receipt| {
+            .and_then(|receipt| {
+                key.and_then(|key| {
+                    SealedGenerationV1::seal(&key, command, &receipt.record())
+                        .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))
+                })
+                .map(|sealed| (receipt, sealed))
+            })
+            .map(|(receipt, sealed)| {
                 entries.install_tick(tick);
-                entries.counterfactual.advance(command, receipt.record());
+                entries.counterfactual.advance(sealed);
                 CounterfactualInvalidationOutcomeV1::Committed(Box::new(receipt))
             })
             .map_err(E::from)
@@ -552,11 +824,11 @@ impl MemoryStore {
         drafts: &PipelineDraftBatchV1,
         step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
     ) -> Result<CounterfactualTickOutcomeV1, E> {
-        let mut entries = self.fork_entries(fork)?;
-        let persisted = entries.persisted_basis();
+        let persisted = self.persisted_counterfactual_basis(fork)?;
         if let Some(conflict) = expected.first_conflict(&persisted) {
             return Ok(CounterfactualTickOutcomeV1::Stale(conflict));
         }
+        let mut entries = self.fork_entries(fork)?;
         let tick = step(&entries, drafts)?;
         // The outcome is built before the Tick is installed, so even its
         // `CorruptState` rejection commits nothing.
@@ -573,22 +845,28 @@ impl CounterfactualStorePortV1 for MemoryStore {
         fork: TimelineId,
         facts: CounterfactualFactsV1,
     ) -> Result<ForkGenerationV1, CounterfactualStoreErrorV1> {
-        self.ensure_visible_fork(fork).map(|()| {
-            let floor = self
-                .counterfactual_generation_floors
-                .get(&fork)
-                .copied()
-                .unwrap_or_default();
-            let state = self
-                .counterfactual_forks
-                .entry(fork)
-                .or_insert_with(|| CounterfactualForkStateV1::new(facts, floor));
-            state.facts = facts;
-            ForkGenerationV1 {
-                fork,
-                generation: state.generation,
-            }
-        })
+        self.ensure_visible_fork(fork)
+            .and_then(|()| {
+                timeline_key(self, fork)
+                    .and_then(|key| SealedFactsV1::seal(&key, fork, &facts))
+                    .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))
+            })
+            .map(|sealed| {
+                let floor = self
+                    .counterfactual_generation_floors
+                    .get(&fork)
+                    .copied()
+                    .unwrap_or_default();
+                let state = self
+                    .counterfactual_forks
+                    .entry(fork)
+                    .or_insert_with(|| CounterfactualForkStateV1::new(sealed.clone(), floor));
+                state.facts = sealed;
+                ForkGenerationV1 {
+                    fork,
+                    generation: state.generation,
+                }
+            })
     }
 
     fn commit_counterfactual_invalidation(
@@ -651,9 +929,10 @@ impl CounterfactualStorePortV1 for MemoryStore {
     ) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1> {
         let fork = at.fork;
         let read = self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
-            Ok(store
-                .counterfactual_fork(fork)
-                .map(|state| state.receipts.get(&at.generation).copied()))
+            store.counterfactual_fork(fork).map_or_else(
+                |rejected| Ok(Err(rejected)),
+                |state| state.receipt(store, at),
+            )
         });
         fenced_result(read).and_then(|record| {
             record
@@ -684,9 +963,15 @@ impl CounterfactualStorePortV1 for MemoryStore {
     ) -> Result<Option<Vec<u8>>, CounterfactualStoreErrorV1> {
         let fork = at.fork;
         let read = self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
-            Ok(store
-                .counterfactual_fork(fork)
-                .and_then(|state| at.resolve_read(state.generation, state.stored(artifact_digest))))
+            store.counterfactual_fork(fork).map_or_else(
+                |rejected| Ok(Err(rejected)),
+                |state| {
+                    let stored = state.stored(store, fork, artifact_digest);
+                    then_staged(stored, |stored| {
+                        Ok(at.resolve_read(state.generation, stored))
+                    })
+                },
+            )
         });
         fenced_result(read)
     }
