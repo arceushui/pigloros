@@ -1177,7 +1177,7 @@ pub(in crate::community) fn minted_sources(
 }
 
 /// The check folds the chain over the stored bytes, so it passes where those
-/// are sealed, and it refuses a row that differs.
+/// are sealed, and it refuses a row whose payload hash differs.
 #[test]
 fn an_owned_history_is_checked_over_its_stored_bytes() -> Fallible<()> {
     static SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
@@ -1185,7 +1185,7 @@ fn an_owned_history_is_checked_over_its_stored_bytes() -> Fallible<()> {
     let meta = TimelineMeta::root_owned("root", EntityId::new());
     let (domain, root, stored) = history_over(history_store_of(meta, 2)?)?;
     let mut changed = stored.clone();
-    changed[1].payload = CanonicalBytes::from_vec(vec![9]);
+    changed[1].payload_hash = Hash::from_bytes([9; 32]);
     with_minted_profile(catalogue.digest(), |profile| {
         for (events, accepted) in [(&stored, true), (&changed, false)] {
             let prepared = prepare_community_observation_v1(
