@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pos_core::{
     geo_admission::{
         GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
