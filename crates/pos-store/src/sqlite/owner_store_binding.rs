@@ -1428,15 +1428,15 @@ mod tests {
 
     #[test]
     fn a_failed_check_or_validation_refuses_after_closing_the_connection() -> TestResult {
-        for fixture in [installed_foreign()?, installed_utf16()?] {
-            assert_eq!(
-                fixture.open().err(),
-                Some(OwnerStoreBindingErrorV1::Unavailable)
-            );
-            assert_eq!(
-                fixture.open().err(),
-                Some(OwnerStoreBindingErrorV1::Unavailable)
-            );
+        let foreign = OwnerStoreBindingErrorV1::StoreVersion(
+            pos_core::StoreVersionRefusalV1::NotThisVersion { found: 0 },
+        );
+        for (fixture, refused) in [
+            (installed_foreign()?, foreign),
+            (installed_utf16()?, OwnerStoreBindingErrorV1::Unavailable),
+        ] {
+            assert_eq!(fixture.open().err(), Some(refused));
+            assert_eq!(fixture.open().err(), Some(refused));
         }
         Ok(())
     }
