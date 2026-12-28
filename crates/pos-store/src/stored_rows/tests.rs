@@ -138,6 +138,50 @@ mod sqlite {
         Ok(())
     }
 
+    /// A rowid can change between two pages, as when the database is rebuilt,
+    /// so a page resumes after the primary key of the last row it read.
+    #[test]
+    fn a_page_resumes_by_primary_key_when_rowids_change() -> TestResult {
+        let file = FileStoreV1::new(3)?;
+        let owned = file.owned.to_string();
+        file.other.execute(
+            "UPDATE events SET payload = x'00' WHERE timeline_id = ?1 AND seq = 3",
+            [&owned],
+        )?;
+        let first = file.store.stored_rows_page(file.owned, None, 1, 1 << 20)?;
+        assert!(!first.clear);
+        file.other.execute(
+            "UPDATE events SET rowid = -rowid WHERE timeline_id = ?1 AND seq = 3",
+            [&owned],
+        )?;
+        let mut pages = vec![first];
+        while let Some(next) = pages.last().and_then(|page| page.next.clone()) {
+            let page = file
+                .store
+                .stored_rows_page(file.owned, Some(&next), 1, 1 << 20)?;
+            pages.push(page);
+        }
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages.iter().filter(|page| page.clear).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_resumes_within_a_table_keyed_by_bytes() -> TestResult {
+        let file = FileStoreV1::new(1)?;
+        file.other.execute(DEDUP_ROW_SQL, [])?;
+        file.other.execute(
+            "INSERT INTO geographic_admission_dedup
+             (fingerprint, timeline_id, event_id, expires_at, sealed, key_person, key_epoch)
+             SELECT ?1, timeline_id, event_id, 0, sealed, key_person, key_epoch
+             FROM geographic_admission_dedup",
+            [[1_u8; 48].as_slice()],
+        )?;
+        let by_row = pages(|after| file.store.stored_rows_page(file.owned, after, 1, 1 << 20))?;
+        sealed_pages(&by_row, 3, file.person);
+        Ok(())
+    }
+
     /// The columns of a duplicate row of a sealed Timeline, made from the row
     /// record of its Event.
     const DEDUP_ROW_SQL: &str = "INSERT INTO geographic_admission_dedup

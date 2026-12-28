@@ -6,7 +6,7 @@
 
 use pos_core::{CoreError, TimelineId};
 use pos_crypto::person_event::PersonRowRecordV1;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 
 use super::{parse_entity_id, person_tables, SqliteStore};
 use crate::stored_rows::{cursor_error, StoredRowsFillV1, StoredRowsPageV1};
@@ -17,18 +17,19 @@ const FIXED_COLUMN_BYTES: usize = 48;
 /// The rows that one listed table holds of a Timeline.
 struct SealedRowsV1 {
     table: &'static str,
-    /// Selects, of the rows of Timeline `?1` with a rowid above `?2`: the rowid,
-    /// the sealed payload, the row record, the column of fixed length, whether a
-    /// column is in clear or missing, and the key columns.
-    sql: &'static str,
+    /// Selects of a row: the sealed payload, the row record, the column of
+    /// fixed length, whether a column is in clear or missing, and the key
+    /// columns.
+    columns: &'static str,
+    /// Holds for the rows of Timeline `?1`.
+    of_timeline: &'static str,
 }
 
 macro_rules! sealed_rows {
     ($table:literal, $of_timeline:literal, $event:literal, $record:literal, $fixed:literal, $clear:literal) => {
         SealedRowsV1 {
             table: $table,
-            sql: concat!(
-                "SELECT rowid, ",
+            columns: concat!(
                 $event,
                 ", ",
                 $record,
@@ -36,12 +37,9 @@ macro_rules! sealed_rows {
                 $fixed,
                 ", key_person IS NULL OR key_epoch IS NULL",
                 $clear,
-                ", key_person, key_epoch FROM ",
-                $table,
-                " WHERE ",
-                $of_timeline,
-                " AND rowid > ?2 ORDER BY rowid"
+                ", key_person, key_epoch"
             ),
+            of_timeline: $of_timeline,
         }
     };
 }
@@ -148,7 +146,6 @@ const SEALED_ROWS: &[SealedRowsV1] = &[
 
 /// The raw columns of one row of [`SEALED_ROWS`].
 type StoredRowV1 = (
-    i64,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
@@ -157,30 +154,102 @@ type StoredRowV1 = (
     Option<i64>,
 );
 
+/// The number of columns of a [`StoredRowV1`], after which a page's query
+/// selects the row's primary key.
+const ROW_COLUMNS: usize = 6;
+
+/// The primary key columns of a table, in key order. Pages resume by them,
+/// since a rowid can change under a reader.
+const KEY_COLUMNS_SQL: &str = "SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk";
+
+/// The kinds of a primary key value in a cursor.
+const INTEGER_KEY: u8 = 0;
+const TEXT_KEY: u8 = 1;
+const BLOB_KEY: u8 = 2;
+/// The kind of a value that no primary key holds.
+const UNUSABLE_KEY: u8 = u8::MAX;
+
 /// The columns that name the Timeline of a row of a table that isn't written at
 /// launch.
 const TIMELINE_COLUMN_SQL: &str = "SELECT name FROM pragma_table_info(?1)
      WHERE name IN ('timeline_id', 'child_id', 'root_timeline_id')";
 
-/// Where a page starts: the place of a table in [`SEALED_ROWS`] and the last
-/// rowid read of it.
-fn page_start(after: Option<&[u8]>) -> Result<(usize, i64), CoreError> {
-    after.map_or(Ok((0, i64::MIN)), |cursor| {
+/// Where a page starts: the place of a table in [`SEALED_ROWS`] and the primary
+/// key of the last row read of it, none before its first row.
+type PageStartV1 = (usize, Option<Vec<Value>>);
+
+fn decode_key(mut bytes: &[u8]) -> Option<Vec<Value>> {
+    let mut key = Vec::new();
+    while let Some((&kind, rest)) = bytes.split_first() {
+        let (length, rest) = rest.split_first_chunk::<4>()?;
+        let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+        let value = rest.get(..length)?.to_vec();
+        bytes = rest.get(length..)?;
+        key.push(match kind {
+            INTEGER_KEY => Value::Integer(i64::from_be_bytes(value.try_into().ok()?)),
+            TEXT_KEY => Value::Text(String::from_utf8(value).ok()?),
+            BLOB_KEY => Value::Blob(value),
+            _ => return None,
+        });
+    }
+    Some(key)
+}
+
+fn page_start(after: Option<&[u8]>) -> Result<PageStartV1, CoreError> {
+    after.map_or(Ok((0, None)), |cursor| {
         cursor
             .split_first()
-            .and_then(|(table, rowid)| {
-                <[u8; 8]>::try_from(rowid)
-                    .ok()
-                    .map(|rowid| (usize::from(*table), i64::from_be_bytes(rowid)))
+            .and_then(|(table, key)| {
+                decode_key(key).map(|key| {
+                    let key = (!key.is_empty()).then_some(key);
+                    (usize::from(*table), key)
+                })
             })
             .ok_or_else(cursor_error)
     })
 }
 
-fn page_cursor(table: usize, rowid: i64) -> Vec<u8> {
+fn page_cursor(table: usize, after: Option<&[Value]>) -> Vec<u8> {
     let mut cursor = vec![u8::try_from(table).unwrap_or(u8::MAX)];
-    cursor.extend_from_slice(&rowid.to_be_bytes());
+    for value in after.into_iter().flatten() {
+        let (kind, bytes) = match value {
+            Value::Integer(integer) => (INTEGER_KEY, integer.to_be_bytes().to_vec()),
+            Value::Text(text) => (TEXT_KEY, text.as_bytes().to_vec()),
+            Value::Blob(blob) => (BLOB_KEY, blob.clone()),
+            Value::Null | Value::Real(_) => (UNUSABLE_KEY, Vec::new()),
+        };
+        cursor.push(kind);
+        let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        cursor.extend_from_slice(&length.to_be_bytes());
+        cursor.extend_from_slice(&bytes);
+    }
     cursor
+}
+
+/// Selects the rows of `source` in the order of its primary key `key`, from
+/// the first or from after the key bound at `?2` onwards.
+fn page_sql(source: &SealedRowsV1, key: &[String], resumed: bool) -> String {
+    let order = key.join(", ");
+    let marks = (2..)
+        .take(key.len())
+        .map(|place| format!("?{place}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let resume = if resumed {
+        format!(" AND ({order}) > ({marks})")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {}, {order} FROM {} WHERE {}{resume} ORDER BY {order}",
+        source.columns, source.table, source.of_timeline
+    )
+}
+
+fn key_columns(conn: &Connection, table: &str) -> Result<Vec<String>, rusqlite::Error> {
+    conn.prepare(KEY_COLUMNS_SQL)?
+        .query_map([table], |row| row.get(0))?
+        .collect()
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
@@ -193,7 +262,7 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error>
 
 /// Note what one row holds.
 fn note_row(fill: &mut StoredRowsFillV1, row: StoredRowV1) {
-    let (_, event, record, fixed, clear, person, epoch) = row;
+    let (event, record, fixed, clear, person, epoch) = row;
     fill.note_clear(
         clear
             || record.is_some_and(|record| PersonRowRecordV1::from_bytes(&record).is_err())
@@ -215,30 +284,37 @@ fn note_row(fill: &mut StoredRowsFillV1, row: StoredRowV1) {
 fn fill_page(
     conn: &Connection,
     timeline: TimelineId,
-    start: (usize, i64),
+    start: PageStartV1,
     fill: &mut StoredRowsFillV1,
 ) -> Result<Option<Vec<u8>>, rusqlite::Error> {
     let (mut table, mut after) = start;
     while let Some(source) = SEALED_ROWS.get(table) {
         if table_exists(conn, source.table)? {
-            let mut statement = conn.prepare(source.sql)?;
-            let mut rows = statement.query(params![timeline.to_string(), after])?;
+            let key = key_columns(conn, source.table)?;
+            let mut statement = conn.prepare(&page_sql(source, &key, after.is_some()))?;
+            let timeline = Value::Text(timeline.to_string());
+            let bound = std::iter::once(timeline).chain(after.clone().into_iter().flatten());
+            let mut rows = statement.query(params_from_iter(bound))?;
             while let Some(row) = rows.next()? {
-                let row = StoredRowV1::try_from(row)?;
-                let size = [&row.1, &row.2, &row.3]
+                let stored = StoredRowV1::try_from(row)?;
+                let size = [&stored.0, &stored.1, &stored.2]
                     .into_iter()
                     .flatten()
                     .map(Vec::len)
                     .sum();
                 if !fill.takes(size) {
-                    return Ok(Some(page_cursor(table, after)));
+                    return Ok(Some(page_cursor(table, after.as_deref())));
                 }
-                after = row.0;
-                note_row(fill, row);
+                after = (ROW_COLUMNS..)
+                    .take(key.len())
+                    .map(|column| row.get(column))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)?;
+                note_row(fill, stored);
             }
         }
         table += 1;
-        after = i64::MIN;
+        after = None;
     }
     Ok(None)
 }
