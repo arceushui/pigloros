@@ -13,12 +13,13 @@ use pos_core::{
     CounterfactualFactsV1, CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualTickOutcomeV1,
     DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
-    EntityId, ErasureAdmissionsStateV1, ErasureCasOutcomeV1, ErasureContainmentGateV1,
+    EntityId, ErasedSubjectContentV1, ErasureAdmissionsStateV1, ErasureCasOutcomeV1, ErasureContainmentGateV1,
     ErasureErrorV1, ErasureForkRecoveryV1, ErasureInventoryPersistencePortV1,
     ErasurePersistenceInventorySnapshotV1, ErasureProtectedEffectDispositionV1,
     ErasureProtectedEffectIntervalV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureStateV1,
     ErasureTopologyTransitionPermitV1, ErasureVerifiedInventoryV1, Event, EventDraft, EventId,
-    EventReadBounds, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1,
+    EventReadBounds, ExportSealDraftV1, ExportSealErasurePermitV1, ExportSealErrorV1,
+    ExportSealStateV1, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1,
     FactualOwnerIdV1, ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1,
     ForkAdmissionInitializeChallengeV1, ForkAdmissionOpenChallengeV1,
     ForkAdmissionOperationResultV1, ForkAdmissionRecordV1, ForkAdmissionRecoveryProofV1,
@@ -355,6 +356,12 @@ delegate! {
         shared committed_generation_receipt(at: ForkGenerationV1) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1>;
         shared last_committed_tick(at: ForkGenerationV1) -> Result<Option<u64>, CounterfactualStoreErrorV1>;
         shared read_generation_artifact(at: ForkGenerationV1, artifact_digest: Hash) -> Result<Option<Vec<u8>>, CounterfactualStoreErrorV1>;
+    }
+    pos_core::ExportSealPortV1 => {
+        exclusive commit_export_seal(draft: ExportSealDraftV1) -> Result<(), ExportSealErrorV1>;
+        shared load_export_seal_of(seal_id: [u8; 16], subject: EntityId) -> Result<Option<ExportSealStateV1>, ExportSealErrorV1>;
+        shared export_seals_of_subject(subject: EntityId, maximum: usize) -> Result<Vec<[u8; 16]>, ExportSealErrorV1>;
+        exclusive erase_subject_content(revisions: Vec<GatewayRevisionErasurePermitV1>, seals: Vec<ExportSealErasurePermitV1>) -> Result<ErasedSubjectContentV1, ExportSealErrorV1>;
     }
     pos_core::GatewayRevisionPortV1 => {
         exclusive commit_gateway_revision(draft: GatewayRevisionDraftV1) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>;

@@ -64,7 +64,7 @@ impl MemoryGatewayRevisionsV1 {
 
     /// Replace the stored revision `key` with its tombstone and clear the
     /// request digest its idempotency record kept.
-    fn erase(&mut self, key: GatewayRevisionKeyV1) -> Option<GatewayRevisionTombstoneV1> {
+    pub(super) fn erase(&mut self, key: GatewayRevisionKeyV1) -> Option<GatewayRevisionTombstoneV1> {
         let tombstone = self.states.get(&key).map(|state| *state.tombstone());
         if let Some(tombstone) = tombstone {
             self.states

@@ -129,6 +129,7 @@ mod consent_grant_append;
 mod counterfactual_store;
 #[cfg(target_os = "linux")]
 mod erasure_budget;
+mod export_seal;
 mod fork_attribution_authority_import;
 mod fork_attribution_issuer_policy;
 mod fork_code_two_read;
@@ -417,6 +418,8 @@ pub struct MemoryStore {
     mode_binding: gateway_mode_binding::MemoryGatewayModeStateV1,
     /// Gateway-managed Preference and `OptionSpec` revisions (#304).
     gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1,
+    /// The export seals of subjects' exports.
+    export_seals: export_seal::MemoryExportSealsV1,
     /// The operator's Local erasure admissions record (#1408).
     erasure_admissions: pos_core::ErasureAdmissionsStateV1,
     /// Host-owned records about resident keys.
@@ -908,6 +911,7 @@ impl MemoryStore {
             erasure_fork_recovery_proofs: BTreeMap::new(),
             mode_binding: gateway_mode_binding::MemoryGatewayModeStateV1::default(),
             gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1::default(),
+            export_seals: export_seal::MemoryExportSealsV1::default(),
             erasure_admissions: pos_core::ErasureAdmissionsStateV1::Open,
             resident_records: resident_keys::MemoryResidentRecordsV1::default(),
             hasher,
