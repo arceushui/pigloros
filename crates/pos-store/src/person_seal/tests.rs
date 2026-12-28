@@ -129,6 +129,31 @@ fn a_named_key_needs_the_service() -> TestResult {
 }
 
 #[test]
+fn a_ticks_rows_open_under_the_salt_that_sealed_them() -> TestResult {
+    let sealer = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)));
+    let key = sealer.memory_row_key(&MemoryStore::new(), Some(named()))?;
+    let tick = PersonTickRefV1 {
+        timeline: TimelineId::new(),
+        generation: 1,
+        tick: 2,
+    };
+    let row = PersonTickRowRefV1 {
+        table: PersonTickTableV1::Nodes,
+        row_key: &[PersonKeyRefV1::Integer(1)],
+        position: 0,
+    };
+    let mut writer = key.seal_tick(&tick)?;
+    let salt = writer.salt().ok_or("a sealed record has a salt")?;
+    let stored = writer.seal(&row, VALUES)?;
+    assert_ne!(stored, VALUES);
+    let reader = key.open_tick(&tick, Some(salt.as_slice()))?;
+    assert_eq!(reader.open(&row, &stored)?.as_slice(), VALUES);
+    assert!(reader.open(&row, VALUES).is_err());
+    assert!(key.open_tick(&tick, None).is_err());
+    Ok(())
+}
+
+#[test]
 fn a_key_service_error_keeps_its_meaning() {
     assert!(matches!(
         person_seal_error(PersonSealErrorV1::KeyNotActive),

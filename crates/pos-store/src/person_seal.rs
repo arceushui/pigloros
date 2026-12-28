@@ -9,13 +9,14 @@
 //! The values of a row record and of a Tick's row are the CBOR array of the
 //! row's encrypted columns, in the order of the schema.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, Event, EventReadBounds, Hash, Hasher, PersonColumnV1,
     PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1,
-    PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1, PersonTickRowRefV1,
-    PersonTickWriterV1, ResidentKeyRowV1, Seq, TimelineId,
+    PersonSealSessionV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickWriterV1, ResidentKeyRowV1,
+    Seq, TimelineId,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::Connection;
@@ -223,7 +224,10 @@ impl PersonSealerV1 {
             .person_key(at.person, Some(at.epoch), row.as_ref())
             .and_then(|key| service.lend(&key))
             .map(|session| PersonStoreKeyV1 {
-                held: Some(HeldKeyV1 { at, session }),
+                held: Some(HeldKeyV1 {
+                    at,
+                    session: Rc::from(session),
+                }),
             })
             .map_err(person_seal_error)
     }
@@ -241,7 +245,7 @@ fn person_seal_error(error: PersonSealErrorV1) -> CoreError {
 /// A person key that one store command holds.
 struct HeldKeyV1 {
     at: PersonKeyAtV1,
-    session: Box<dyn PersonSealSessionV1>,
+    session: Rc<dyn PersonSealSessionV1>,
 }
 
 /// The key of one Timeline or row, for one store command.
@@ -617,17 +621,16 @@ impl PersonStoreKeyV1 {
         &self,
         tick: &PersonTickRefV1,
         salt: Option<&[u8]>,
-    ) -> Result<PersonStoreTickOpenerV1<'_>, CoreError> {
+    ) -> Result<PersonStoreTickOpenerV1, CoreError> {
         let Some(held) = self.held.as_ref() else {
-            return Ok(PersonStoreTickOpenerV1 { reader: None });
+            return Ok(PersonStoreTickOpenerV1 { record: None });
         };
-        stored_digest(salt.unwrap_or_default()).and_then(|salt| {
-            held.session
-                .open_tick(tick, salt.as_bytes())
-                .map(|reader| PersonStoreTickOpenerV1 {
-                    reader: Some(reader),
-                })
-                .map_err(person_seal_error)
+        stored_digest(salt.unwrap_or_default()).map(|salt| PersonStoreTickOpenerV1 {
+            record: Some(OpenedRecordV1 {
+                session: Rc::clone(&held.session),
+                tick: *tick,
+                salt: *salt.as_bytes(),
+            }),
         })
     }
 }
@@ -662,11 +665,18 @@ impl PersonStoreTickSealerV1<'_> {
 }
 
 /// The rows of one Tick's record that are being read.
-pub struct PersonStoreTickOpenerV1<'key> {
-    reader: Option<Box<dyn PersonTickReaderV1 + 'key>>,
+pub struct PersonStoreTickOpenerV1 {
+    record: Option<OpenedRecordV1>,
 }
 
-impl PersonStoreTickOpenerV1<'_> {
+/// The key, the record and the salt that its rows are sealed under.
+struct OpenedRecordV1 {
+    session: Rc<dyn PersonSealSessionV1>,
+    tick: PersonTickRefV1,
+    salt: [u8; 32],
+}
+
+impl PersonStoreTickOpenerV1 {
     /// Open one row.
     ///
     /// # Errors
@@ -676,9 +686,15 @@ impl PersonStoreTickOpenerV1<'_> {
         row: &PersonTickRowRefV1<'_>,
         stored: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        self.reader.as_ref().map_or_else(
+        self.record.as_ref().map_or_else(
             || Ok(Zeroizing::new(stored.to_vec())),
-            |reader| reader.open(row, stored).map_err(person_seal_error),
+            |record| {
+                record
+                    .session
+                    .open_tick(&record.tick, &record.salt)
+                    .and_then(|reader| reader.open(row, stored))
+                    .map_err(person_seal_error)
+            },
         )
     }
 }
