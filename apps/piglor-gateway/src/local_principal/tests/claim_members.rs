@@ -1122,6 +1122,13 @@ fn area_bindings(admitted: &mut AdmittedInputsV1) {
     admitted.schema_ids = vec![vec![SocietyArea::A.intervention_schema_id()]];
 }
 
+/// A Gateway over `host` whose Principal consents as [`pinned_consented`] does.
+fn consented_gateway(host: ErasureExecutionHostV1) -> TestResult<Gateway> {
+    let mut gateway = Gateway::unprotected_for_harness(host)?;
+    gateway.authorization = Some(Arc::new(pinned_consented()));
+    Ok(gateway)
+}
+
 /// The release launch composition runs a member on a `Memory` store, which
 /// serves no route that needs a provisioned Principal.
 #[tokio::test]
@@ -1147,8 +1154,6 @@ async fn the_launch_composition_runs_the_society_areas_over_memory() -> TestResu
         entity: claim_entity,
     } = fixture;
     let gate = sources.host.containment_gate();
-    let mut gateway = Gateway::unprotected_for_harness(sources.host)?;
-    gateway.authorization = Some(Arc::new(pinned_consented()));
     let deployment = Deployment::provisioned(LOCAL).map_err(|error| error.to_string())?;
     let live = Row::LiveLocal;
     pos_runtime::install_test_host_execution_profile_v1(
@@ -1157,7 +1162,7 @@ async fn the_launch_composition_runs_the_society_areas_over_memory() -> TestResu
         deployment.bytes(live).to_vec(),
     );
     let tuples = deployment.tuples(&Row::ALL);
-    let (gateway, launched) = gateway
+    let (gateway, launched) = consented_gateway(sources.host)?
         .with_table_profiles(&tuples, &deployment.path(), LOCAL, None)
         .composing_serve(
             LaunchPluginIdsV1::fresh(),
@@ -1179,8 +1184,11 @@ async fn the_launch_composition_runs_the_society_areas_over_memory() -> TestResu
         tick_budget: NonZeroU64::MIN,
     });
     let claim_event_id = claim.claim_event_id;
-    let ports = GatewayClaimRunV1::new(&gateway, claim, ParentCheckV1::Skip, setup);
-    let result = assert_marked_complete(ports, claim_event_id).await;
+    let result = assert_marked_complete(
+        GatewayClaimRunV1::new(&gateway, claim, ParentCheckV1::Skip, setup),
+        claim_event_id,
+    )
+    .await;
     let fork = TimelineId::from_ulid(result.timeline_id.ok_or("no Fork")?);
     let events = gateway
         .store

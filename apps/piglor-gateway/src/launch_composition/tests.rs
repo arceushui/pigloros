@@ -1298,6 +1298,12 @@ fn composed_with(
     )?)
 }
 
+/// `gateway` with the admission inputs a Fork of `room` would use.
+async fn admitting(gateway: Gateway, room: RoomRevisionRefV1) -> TestResult<Gateway> {
+    let inputs = on_host(&gateway, move |host| Ok(installed_for(host, &room))).await?;
+    Ok(gateway.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true))
+}
+
 #[tokio::test]
 async fn an_area_that_does_not_register_stops_forks_and_previews_but_not_actions() -> TestResult {
     let Forkable {
@@ -1313,7 +1319,12 @@ async fn an_area_that_does_not_register_stops_forks_and_previews_but_not_actions
     // The second area takes the first one's id, so it cannot register.
     let mut ids = LaunchPluginIdsV1::fresh();
     ids.areas[1] = ids.areas[0];
-    let broken = composed_with(&directory, &deployment, ids)?;
+    let room = RoomRevisionRefV1 {
+        room_id: preview.scenario_room.id,
+        revision: preview.scenario_room.revision.get(),
+        provenance_digest: preview.scenario_room.digest,
+    };
+    let broken = admitting(composed_with(&directory, &deployment, ids)?, room).await?;
     assert!(!broken.registration_active());
     let report = report_of(&broken)?;
     assert!(
@@ -1321,13 +1332,6 @@ async fn an_area_that_does_not_register_stops_forks_and_previews_but_not_actions
         "{report}"
     );
     assert_eq!(broken.action_registry.composition().plugins.len(), 2);
-    let room = RoomRevisionRefV1 {
-        room_id: preview.scenario_room.id,
-        revision: preview.scenario_room.revision.get(),
-        provenance_digest: preview.scenario_room.digest,
-    };
-    let inputs = on_host(&broken, move |host| Ok(installed_for(host, &room))).await?;
-    let broken = broken.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true);
 
     let refused = Err("IncompatibleProfile".to_owned());
     assert_eq!(Box::pin(forked(&broken, "f-1", &fork)).await?, refused);

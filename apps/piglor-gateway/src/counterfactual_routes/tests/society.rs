@@ -530,8 +530,7 @@ impl Town {
     }
 
     async fn complete(&self, claim: Ulid, sets: &[Set]) -> TestResult<MemberResultV1> {
-        let ports = self.ports(claim, sets, 8).await?;
-        let result = run_claim(ports, claim).await?;
+        let result = run_claim(self.ports(claim, sets, 8).await?, claim).await?;
         assert_eq!(
             result.state,
             MemberStateV1::Complete,
@@ -655,6 +654,9 @@ async fn ordinary_and_adversarial_forks_move_the_areas_alike_in_both_modes() -> 
     Ok(())
 }
 
+/// A Fork's name, its two sets and the values of its fourth and fifth Ticks.
+type Replaced = (&'static str, [Set; 2], [[f64; 3]; 2]);
+
 #[tokio::test]
 async fn a_value_set_from_the_fourth_tick_replaces_that_areas_reaction() -> TestResult {
     let town = Town::new(LOCAL_MODE).await?;
@@ -663,7 +665,7 @@ async fn a_value_set_from_the_fourth_tick_replaces_that_areas_reaction() -> Test
         [0.25, 0.125, 0.0],
         [0.25, 0.125, 0.093_75],
     ];
-    let cases: [(&str, [Set; 2], [[f64; 3]; 2]); 2] = [
+    let cases: [Replaced; 2] = [
         (
             "b",
             [(1, "signal_a", 250_000), (4, "signal_b", -750_000)],
@@ -732,6 +734,21 @@ impl Town {
     }
 }
 
+impl Town {
+    /// An admitted Fork of [`ORDINARY`] whose Fork Timeline exists, on a
+    /// stopped Gateway.
+    async fn stopped_after_fork(self) -> TestResult<(Ulid, Stored)> {
+        let claim = self.fork("restart", 3, &ORDINARY).await?;
+        let mut ports = self.ports(claim, &ORDINARY, 1).await?;
+        let mut member = ports.member_ports(0);
+        drop(ports);
+        must(member.fork_step().await);
+        drop(member);
+        let stored = self.stopped().await?;
+        Ok((claim, stored))
+    }
+}
+
 impl Stored {
     /// A Gateway composed over the store, as after a restart.
     async fn served(self) -> TestResult<Town> {
@@ -772,16 +789,7 @@ impl Stored {
 
 #[tokio::test]
 async fn a_suffix_stopped_by_a_restart_seals_the_uninterrupted_digest() -> TestResult {
-    let town = Town::new(LOCAL_MODE).await?;
-    let claim = town.fork("restart", 3, &ORDINARY).await?;
-    {
-        let mut ports = town.ports(claim, &ORDINARY, 1).await?;
-        let mut member = ports.member_ports(0);
-        drop(ports);
-        must(member.fork_step().await);
-        drop(member);
-    }
-    let stored = town.stopped().await?;
+    let (claim, stored) = Town::new(LOCAL_MODE).await?.stopped_after_fork().await?;
     let straight = stored.copied()?.served().await?;
     let restarted = stored.served().await?;
     let uninterrupted = straight.complete(claim, &ORDINARY).await?;
