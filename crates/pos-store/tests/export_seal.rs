@@ -112,7 +112,7 @@ fn permit(number: usize) -> ExportSealErasurePermitV1 {
     ExportSealErasureHostV1::new().authorize_erasure(id(number))
 }
 
-fn revision_key(resource: u8) -> GatewayRevisionKeyV1 {
+const fn revision_key(resource: u8) -> GatewayRevisionKeyV1 {
     GatewayRevisionKeyV1::new(
         GatewayRevisionKindV1::Preference,
         [resource; 16],
