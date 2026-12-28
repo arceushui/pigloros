@@ -3192,7 +3192,7 @@ mod tests {
         for (table, assignment) in [
             ("nodes", "record_tick = 9"),
             ("nodes", "record_position = -1"),
-            ("nodes", "artifact_digest = X'00'"),
+            ("nodes", "artifact_digest = X'00' WHERE owner_id = 'a'"),
             ("nodes", "sealed = X'00'"),
             ("edges", "record_tick = 9"),
             ("edges", "record_position = -1"),
