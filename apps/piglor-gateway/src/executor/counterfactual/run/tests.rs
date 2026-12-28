@@ -1976,3 +1976,14 @@ fn a_driver_that_reads_a_stored_wall_time_ends_the_member_incomplete() -> TestRe
     );
     Ok(())
 }
+
+#[test]
+fn the_read_view_passes_the_edge_count_through() {
+    let failed = CounterfactualStoreErrorV1::StorageFailure;
+    let store = FailingReads(failed);
+    let scope = pos_core::DependencyReadScopeV1::ParentPrefix {
+        timeline: TimelineId::new(),
+        through_tick: 1,
+    };
+    assert_eq!(ReadView(&store).count_dependency_edges(scope), Err(failed));
+}

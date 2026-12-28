@@ -768,3 +768,22 @@ impl CounterfactualInterventionAuthorityV1 for HostAuthorityV1 {
         InterventionDecisionV1::Authorized
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prefix_reads_pass_the_edge_count_through() {
+        let store = MemoryStore::default();
+        let scope = pos_core::DependencyReadScopeV1::ParentPrefix {
+            timeline: TimelineId::new(),
+            through_tick: 1,
+        };
+        assert_eq!(
+            PrefixReadsV1(&store).count_dependency_edges(scope),
+            store.count_dependency_edges(scope)
+        );
+    }
+}
