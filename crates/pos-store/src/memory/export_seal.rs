@@ -42,7 +42,7 @@ impl MemoryExportSealsV1 {
 impl ExportSealPortV1 for MemoryStore {
     fn commit_export_seal(&mut self, draft: ExportSealDraftV1) -> Result<(), ExportSealErrorV1> {
         let registry = self.key_registry.clone().unwrap_or_default();
-        let seals = &mut self.export_seals;
+        let seals = &mut self.gateway_revisions.seals;
         let absent = if seals.seals.contains_key(&draft.seal_id()) {
             Err(ExportSealErrorV1::SealExists)
         } else {
@@ -68,7 +68,8 @@ impl ExportSealPortV1 for MemoryStore {
         subject: EntityId,
     ) -> Result<Option<ExportSealStateV1>, ExportSealErrorV1> {
         Ok(self
-            .export_seals
+            .gateway_revisions
+            .seals
             .seals
             .get(&seal_id)
             .filter(|(holder, _)| *holder == subject)
@@ -81,7 +82,8 @@ impl ExportSealPortV1 for MemoryStore {
         maximum: usize,
     ) -> Result<Vec<[u8; 16]>, ExportSealErrorV1> {
         Ok(self
-            .export_seals
+            .gateway_revisions
+            .seals
             .subject_ids(subject)
             .take(maximum.saturating_add(1))
             .collect())
@@ -102,7 +104,7 @@ impl ExportSealPortV1 for MemoryStore {
                     .collect(),
                 seals: ids
                     .into_iter()
-                    .map(|seal_id| self.export_seals.erase(seal_id))
+                    .map(|seal_id| self.gateway_revisions.seals.erase(seal_id))
                     .collect(),
             })
     }

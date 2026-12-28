@@ -6522,28 +6522,7 @@ impl Attempted {
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
             }
             "gateway-revision" => {
-                let keys = pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(
-                    &self.store.sqlite()?,
-                    actor(),
-                    4_096,
-                )?;
-                let seals = pos_core::ExportSealPortV1::export_seals_of_subject(
-                    &self.store.sqlite()?,
-                    actor(),
-                    4_096,
-                )?;
-                let record = pos_core::LocalErasureGatewayRevisionsV1 {
-                    request: self.request,
-                    subject: local_erasure_subject_v1(principal_ref()?, actor())?,
-                    key_count: keys.len() as u64,
-                    keys_digest: (!keys.is_empty())
-                        .then(|| pos_core::local_erasure_gateway_revision_keys_v1(&keys))
-                        .transpose()?,
-                    seal_count: seals.len() as u64,
-                    seals_digest: (!seals.is_empty())
-                        .then(|| pos_core::local_erasure_export_seals_v1(&seals))
-                        .transpose()?,
-                };
+                let record = self.revision_result()?;
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
             }
@@ -6569,6 +6548,26 @@ impl Attempted {
             }
         }
         Ok(())
+    }
+
+    /// The ELGR2 of the revision keys and seal IDs the actor holds.
+    fn revision_result(&self) -> TestResult<pos_core::LocalErasureGatewayRevisionsV1> {
+        let sqlite = self.store.sqlite()?;
+        let keys =
+            pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(&sqlite, actor(), 4_096)?;
+        let seals = pos_core::ExportSealPortV1::export_seals_of_subject(&sqlite, actor(), 4_096)?;
+        Ok(pos_core::LocalErasureGatewayRevisionsV1 {
+            request: self.request,
+            subject: local_erasure_subject_v1(principal_ref()?, actor())?,
+            key_count: keys.len() as u64,
+            keys_digest: (!keys.is_empty())
+                .then(|| pos_core::local_erasure_gateway_revision_keys_v1(&keys))
+                .transpose()?,
+            seal_count: seals.len() as u64,
+            seals_digest: (!seals.is_empty())
+                .then(|| pos_core::local_erasure_export_seals_v1(&seals))
+                .transpose()?,
+        })
     }
 }
 
