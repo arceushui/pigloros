@@ -243,7 +243,7 @@ fn home(telemetry: &TelemetryV1) -> TestResult<Home> {
     )?;
     let mut host = test_attach_host(opened, &binding);
     let started = erasure.start(&mut host);
-    let mut gateway = local_gateway(host, None, &binding)?;
+    let mut gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
     gateway.telemetry = telemetry.clone();
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     Ok(Home {

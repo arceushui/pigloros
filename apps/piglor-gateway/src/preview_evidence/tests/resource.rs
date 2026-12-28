@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     counterfactual_routes::tests::Installed,
-    decision_preview::InstalledProfilesV1,
+    decision_preview::{InstalledEpf1V1, InstalledProfilesV1},
     executor::{counterfactual::admission::InstalledAdmissionV1, decision_preview::tests::ACTOR},
     mode_profile::GatewayModeProfileIdV1,
     operation::ACTOR_ENTITY_HEADER,
@@ -578,11 +578,11 @@ async fn another_admitted_composition_withholds_the_knowledge() -> TestResult {
     Ok(())
 }
 
-/// No EPF1 is installed.
+/// The port's answer once the trust policy no longer admits the EPF1.
 struct Uninstalled;
 
 impl InstalledProfilesV1 for Uninstalled {
-    fn installed_epf1(&self, _: &str) -> Option<(String, [u8; 32])> {
+    fn installed_epf1(&self, _: &str) -> Option<InstalledEpf1V1> {
         None
     }
 }
@@ -590,17 +590,20 @@ impl InstalledProfilesV1 for Uninstalled {
 #[tokio::test]
 async fn a_preview_whose_profile_is_not_installed_is_an_incompatible_profile() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
-    let app = lab.changed(|gateway| {
+    let revoked = lab.changed(|gateway| {
         let profiles = Arc::new(Uninstalled);
         *gateway = gateway.clone().with_installed_profiles_for_test(profiles);
     });
-    let answer = read_on(&app, &lab.alone()).await?;
-    assert_eq!(answer["claims"]["replay_claim"], "incompatible-profile");
-    assert_eq!(
-        answer["execution_profile"],
-        json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
-    );
-    assert_eq!(answer["availability"]["withheld"], json!([]));
+    let portless = lab.changed(|gateway| gateway.decision_previews.installed = None);
+    for app in [revoked, portless] {
+        let answer = read_on(&app, &lab.alone()).await?;
+        assert_eq!(answer["claims"]["replay_claim"], "incompatible-profile");
+        assert_eq!(
+            answer["execution_profile"],
+            json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
+        );
+        assert_eq!(answer["availability"]["withheld"], json!([]));
+    }
     drop(lab);
     Ok(())
 }

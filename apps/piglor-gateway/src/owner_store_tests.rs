@@ -71,12 +71,15 @@ fn the_owner_store_flag_needs_an_sqlite_path_and_is_given_once() -> TestResult {
 
 #[test]
 fn the_owner_store_flag_refuses_every_other_store_composition() -> TestResult {
-    let combined =
-        "--owner-store cannot be combined with OwnTracks ingress, Fork admission or Local erasure";
+    let combined = concat!(
+        "--owner-store cannot be combined with OwnTracks ingress, Fork admission, ",
+        "Local erasure or positive registration"
+    );
     for other in [
         &["--owntracks-owner-key", "/private/owner.key"][..],
         &["--require-local-fork-authority"][..],
         &["--require-local-erasure"][..],
+        &["--allow-positive-registration"][..],
     ] {
         let mut items = vec!["--owner-store", "127.0.0.1:0", "/private/gateway.db"];
         items.extend_from_slice(other);

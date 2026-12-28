@@ -1258,7 +1258,9 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ActionAuthorizationUnavailable | GatewayError::AuthorizationUnavailable => {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
-        GatewayError::IngressConflict => (Code::IdempotencyConflict, StatusCode::CONFLICT, false),
+        GatewayError::IngressConflict | GatewayError::IncompatibleProfile => {
+            conflict_problem(error)
+        }
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
         }
@@ -1284,6 +1286,17 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         ),
         other => bound_problem(other),
     }
+}
+
+/// A request the current state of the Gateway refuses: a key another request
+/// holds, or a live profile the current trust policy refuses.
+const fn conflict_problem(error: &GatewayError) -> ProblemShape {
+    let code = if matches!(error, GatewayError::IncompatibleProfile) {
+        ProblemCodeV1::IncompatibleProfile
+    } else {
+        ProblemCodeV1::IdempotencyConflict
+    };
+    (code, StatusCode::CONFLICT, false)
 }
 
 const fn refusal_problem(error: &GatewayError) -> ProblemShape {
@@ -2721,7 +2734,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 19] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 20] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2765,6 +2778,11 @@ osf_link = \"https://osf.io/example\"\n";
                 false,
             ),
             (GatewayError::IngressConflict, "idempotency-conflict", false),
+            (
+                GatewayError::IncompatibleProfile,
+                "incompatible-profile",
+                false,
+            ),
             (GatewayError::StaleEventCursor, "append-conflict", false),
             (
                 GatewayError::ResourceUnavailable,
@@ -3634,6 +3652,7 @@ osf_link = \"https://osf.io/example\"\n";
                     simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
                     action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(
                     ),
+                    registration: crate::launch_composition::LaunchRegistrationV1::default(),
                     counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
                     telemetry: crate::telemetry::TelemetryV1::default(),
                 },

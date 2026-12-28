@@ -35,8 +35,9 @@ use ulid::Ulid;
 use crate::{
     counterfactual_routes::tests::Installed,
     decision_preview::{
+        test_seam::seam_snapshot,
         tests::{permit, send, store_path, OTHER_ACTOR},
-        InstalledProfilesV1,
+        InstalledEpf1V1, InstalledProfilesV1,
     },
     executor::{
         counterfactual::{
@@ -81,7 +82,7 @@ use crate::{
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     router,
-    simulated_action::{InstalledActionCatalogueV1, NoInstalledActionCatalogueV1},
+    simulated_action::{InstalledActionCatalogueV1, ReleaseActionCatalogueV1},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     AppState, Gateway, GatewayOperationV1, LedgerWriteMode,
 };
@@ -158,8 +159,10 @@ pub(super) fn profile_of(mode: GatewayModeProfileIdV1) -> &'static str {
 struct Profiles(&'static str);
 
 impl InstalledProfilesV1 for Profiles {
-    fn installed_epf1(&self, profile_id: &str) -> Option<(String, [u8; 32])> {
-        (profile_id == self.0).then(|| (self.0.to_owned(), [1; 32]))
+    fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
+        seam_snapshot()
+            .filter(|_| profile_id == self.0)
+            .map(|snapshot| (self.0.to_owned(), [1; 32], true, snapshot))
     }
 }
 
@@ -367,7 +370,7 @@ fn gateway_on(
 ) -> TestResult<Gateway> {
     let binding = test_binding(mode, []);
     let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) =
-        (&NoInstalledActionCatalogueV1, &[]);
+        (&ReleaseActionCatalogueV1 { registers: false }, &[]);
     Ok(local_gateway_with_catalogue(
         test_attach_host(forking, &binding),
         None,
@@ -708,7 +711,8 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
     let (consent, request) = society_request(&gateway, society, profile).await?;
     let seamed = gateway
         .clone()
-        .with_installed_profiles_for_test(Arc::new(Profiles(profile)));
+        .with_installed_profiles_for_test(Arc::new(Profiles(profile)))
+        .with_registration_for_test(true);
     let preview_id = preview_of(&seamed, "preview", request.clone()).await?;
     let room = RoomRevisionRefV1 {
         room_id: request.scenario_room.id,

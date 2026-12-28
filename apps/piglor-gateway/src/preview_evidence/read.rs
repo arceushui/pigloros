@@ -548,13 +548,13 @@ impl Gateway {
         // Nothing is fenced from here until the checks are made again.
         drop(permit);
         let room = self.bound_room(&view).await?;
-        let part = match &ensemble {
+        let (profile, read) = match &ensemble {
             Some(ensemble) => {
                 let society = society_of(&room);
                 let part = self.forks_part(ensemble, covered, request, society, &settings);
-                Some(Box::pin(part).await?)
+                Box::pin(part).await?
             }
-            None => None,
+            None => (self.preview_profile(&view).await?, None),
         };
 
         let operation = GatewayOperationV1::READ_PREVIEW_EVIDENCE;
@@ -572,15 +572,11 @@ impl Gateway {
         pins.still(&now)?;
         let covered = self.covers_forks(&permit, ensemble.as_ref());
         drop(permit);
-        let (profile, read) = part.map_or_else(
-            || {
-                let profile = self.preview_profile(&view);
-                (profile, ForksReadV1::preview_only(&view))
-            },
-            |(profile, read)| {
+        let read = request.ensemble_id.map_or_else(
+            || ForksReadV1::preview_only(&view),
+            |_| {
                 let read = read.filter(|_| covered);
-                let read = read.unwrap_or_else(|| ForksReadV1::withholding("unauthorized"));
-                (profile, read)
+                read.unwrap_or_else(|| ForksReadV1::withholding("unauthorized"))
             },
         );
         let answer = AnswerV1 {
@@ -606,16 +602,24 @@ impl Gateway {
 
     /// What the installed profiles say of a read without an ensemble, which
     /// lists nothing to check beyond the preview's EPF1.
-    fn preview_profile(&self, preview: &DecisionPreviewV1) -> ProfileCheckV1 {
-        let claim = &preview.claim;
-        let profile = &claim.request.profile_id;
-        let installed = self
-            .decision_previews
-            .is_installed(profile, claim.profile_digest);
-        ProfileCheckV1 {
-            installed,
-            checkable: installed,
-        }
+    async fn preview_profile(
+        &self,
+        preview: &DecisionPreviewV1,
+    ) -> Result<ProfileCheckV1, EvidenceErrorV1> {
+        let port = self.decision_previews.installed.clone();
+        let profile_id = preview.claim.request.profile_id.clone();
+        let digest = preview.claim.profile_digest;
+        // The port reads the trust state store.
+        off_runtime(move || {
+            let installed = port
+                .and_then(|port| port.installed_epf1(&profile_id))
+                .is_some_and(|(_, current, _, _)| current == digest);
+            Ok(ProfileCheckV1 {
+                installed,
+                checkable: installed,
+            })
+        })
+        .await
     }
 
     /// What the Forks of `ensemble` give one read: what the installation says
