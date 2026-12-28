@@ -1,21 +1,22 @@
 use ciborium::value::Value;
 use pos_core::{
     local_erasure_bundle_signing_message_v1, local_erasure_coordinator_v1,
-    local_erasure_gateway_revision_keys_v1, local_erasure_gateway_revisions_target_v1,
-    local_erasure_owner_ref_v1, local_erasure_signature_message_v1, local_erasure_signer_key_id_v1,
-    ArtifactDataClassV1, EntityId, ErasureArtifactClassV1, ErasureErrorV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, ErasureRetainedObjectV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
-    LocalErasureAdmissionV1, LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1,
-    LocalErasureBundleSignatureV1, LocalErasureBundleV1, LocalErasureCacheGenerationV1,
-    LocalErasureClassificationV1, LocalErasureDisclosureV1, LocalErasureExecutionBindingV1,
-    LocalErasureGatewayRevisionsV1, LocalErasureIdempotencyV1, LocalErasureLineageRuleV1,
-    LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureOwnerRowV1,
-    LocalErasurePolicyV1, LocalErasureRecipientExportWithdrawalV1, LocalErasureRedactionV1,
-    LocalErasureRejectionV1, LocalErasureReplicaPurgeV1, LocalErasureSelectorV1,
-    LocalErasureSignaturePurposeV1, LocalErasureSignatureV1, LocalErasureSignerIdentityV1,
-    LocalErasureTrustAnchorV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1, OwnerIdV1,
-    PreparedLocalOwnerEffectV1, RecipientExportWithdrawalBindingV1, TimelineId,
-    ERASURE_RETAINED_OBJECT_MAX_BYTES_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
+    local_erasure_export_seals_v1, local_erasure_gateway_revision_keys_v1,
+    local_erasure_gateway_revisions_target_v1, local_erasure_owner_ref_v1,
+    local_erasure_signature_message_v1, local_erasure_signer_key_id_v1, ArtifactDataClassV1,
+    EntityId, ErasureArtifactClassV1, ErasureErrorV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    ErasureRetainedObjectV1, GatewayRevisionKeyV1, GatewayRevisionKindV1, LocalErasureAdmissionV1,
+    LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1, LocalErasureBundleSignatureV1,
+    LocalErasureBundleV1, LocalErasureCacheGenerationV1, LocalErasureClassificationV1,
+    LocalErasureDisclosureV1, LocalErasureExecutionBindingV1, LocalErasureGatewayRevisionsV1,
+    LocalErasureIdempotencyV1, LocalErasureLineageRuleV1, LocalErasureNegativeResultV1,
+    LocalErasureOwnerResultV1, LocalErasureOwnerRowV1, LocalErasurePolicyV1,
+    LocalErasureRecipientExportWithdrawalV1, LocalErasureRedactionV1, LocalErasureRejectionV1,
+    LocalErasureReplicaPurgeV1, LocalErasureSelectorV1, LocalErasureSignaturePurposeV1,
+    LocalErasureSignatureV1, LocalErasureSignerIdentityV1, LocalErasureTrustAnchorV1,
+    LocalOwnerEffectV1, LocalOwnerResultBindingV1, OwnerIdV1, PreparedLocalOwnerEffectV1,
+    RecipientExportWithdrawalBindingV1, TimelineId, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1,
+    EXPORT_SEALS_PER_SUBJECT_MAX_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
     LOCAL_ERASURE_ATTEMPT_WINDOW_V1, LOCAL_ERASURE_MAX_QUOTA_ATTEMPTS_V1,
     LOCAL_ERASURE_MAX_REQUEST_RESERVE_V1, LOCAL_OWNER_EFFECT_MAX_BYTES_V1,
 };
@@ -1576,8 +1577,22 @@ const GATEWAY_REVISIONS: LocalErasureGatewayRevisionsV1 = LocalErasureGatewayRev
     request: reference(60),
     subject: reference(61),
     key_count: 3,
-    keys_digest: reference(62),
+    keys_digest: Some(reference(62)),
+    seal_count: 2,
+    seals_digest: Some(reference(63)),
 };
+
+/// [`GATEWAY_REVISIONS`] with `key_count` keys and `seal_count` seals, each
+/// with a digest exactly when it names something.
+fn erased_counts(key_count: u64, seal_count: u64) -> LocalErasureGatewayRevisionsV1 {
+    LocalErasureGatewayRevisionsV1 {
+        key_count,
+        keys_digest: (key_count > 0).then(|| reference(62)),
+        seal_count,
+        seals_digest: (seal_count > 0).then(|| reference(63)),
+        ..GATEWAY_REVISIONS
+    }
+}
 
 fn withdrawal() -> Result<LocalErasureRecipientExportWithdrawalV1, Box<dyn std::error::Error>> {
     Ok(LocalErasureRecipientExportWithdrawalV1 {
@@ -1650,12 +1665,11 @@ fn owner_effect_records_round_trip_and_refuse_corruption() -> TestResult {
             LocalErasureNegativeResultV1::reference,
         )?;
     }
-    for key_count in [1, 3, GATEWAY_REVISION_ERASURE_MAX_V1 as u64] {
+    let most_keys = GATEWAY_REVISION_ERASURE_MAX_V1 as u64;
+    let most_seals = EXPORT_SEALS_PER_SUBJECT_MAX_V1 as u64;
+    for (key_count, seal_count) in [(1, 0), (0, 1), (3, 2), (most_keys, most_seals)] {
         assert_codec(
-            &LocalErasureGatewayRevisionsV1 {
-                key_count,
-                ..GATEWAY_REVISIONS
-            },
+            &erased_counts(key_count, seal_count),
             LocalErasureGatewayRevisionsV1::to_canonical_cbor,
             LocalErasureGatewayRevisionsV1::from_canonical_cbor,
             LocalErasureGatewayRevisionsV1::reference,
@@ -1676,54 +1690,111 @@ fn owner_effect_records_round_trip_and_refuse_corruption() -> TestResult {
 }
 
 #[test]
-fn a_revision_erasure_counts_one_to_the_maximum_number_of_keys() {
-    for key_count in [0, GATEWAY_REVISION_ERASURE_MAX_V1 as u64 + 1, u64::MAX] {
-        let record = LocalErasureGatewayRevisionsV1 {
-            key_count,
+fn an_erasure_result_counts_something_within_each_maximum() {
+    let most_keys = GATEWAY_REVISION_ERASURE_MAX_V1 as u64;
+    let most_seals = EXPORT_SEALS_PER_SUBJECT_MAX_V1 as u64;
+    let refused = [
+        erased_counts(0, 0),
+        erased_counts(most_keys + 1, 0),
+        erased_counts(u64::MAX, 1),
+        erased_counts(0, most_seals + 1),
+        erased_counts(1, u64::MAX),
+        // A digest is null exactly when its count is zero.
+        LocalErasureGatewayRevisionsV1 {
+            keys_digest: None,
             ..GATEWAY_REVISIONS
-        };
+        },
+        LocalErasureGatewayRevisionsV1 {
+            key_count: 0,
+            ..GATEWAY_REVISIONS
+        },
+        LocalErasureGatewayRevisionsV1 {
+            seals_digest: None,
+            ..GATEWAY_REVISIONS
+        },
+        LocalErasureGatewayRevisionsV1 {
+            seal_count: 0,
+            ..GATEWAY_REVISIONS
+        },
+    ];
+    for record in refused {
         assert_eq!(
             record.to_canonical_cbor(),
             Err(ErasureErrorV1::ScopeInvalid),
-            "{key_count}"
+            "{record:?}"
         );
         assert_eq!(record.reference(), Err(ErasureErrorV1::ScopeInvalid));
     }
 }
 
 #[test]
-fn a_revision_erasure_decodes_only_its_exact_canonical_bytes() -> TestResult {
+fn an_erasure_result_decodes_only_its_exact_canonical_bytes() -> TestResult {
+    let decode = LocalErasureGatewayRevisionsV1::from_canonical_cbor;
     let bytes = GATEWAY_REVISIONS.to_canonical_cbor()?;
     let value: Value = ciborium::from_reader(bytes.as_slice())?;
-    for index in [0, 1, 2, 3, 4, 5] {
+    for index in [0, 1, 2, 3, 4, 5, 6, 7] {
         let Value::Array(items) = &value else {
             return Err("not an array".into());
         };
         let mut shortened = items.clone();
         shortened.remove(index);
         assert!(
-            LocalErasureGatewayRevisionsV1::from_canonical_cbor(&encode(&Value::Array(shortened))?)
-                .is_err(),
+            decode(&encode(&Value::Array(shortened))?).is_err(),
             "{index}"
         );
     }
-    assert_eq!(
-        LocalErasureGatewayRevisionsV1::from_canonical_cbor(&with_code(&value, 4, 0)?),
-        Err(ErasureErrorV1::ScopeInvalid)
-    );
-    assert_eq!(
-        LocalErasureGatewayRevisionsV1::from_canonical_cbor(&with_code(
-            &value,
-            4,
-            GATEWAY_REVISION_ERASURE_MAX_V1 as u64 + 1
-        )?),
-        Err(ErasureErrorV1::ScopeInvalid)
-    );
-    assert_eq!(
-        LocalErasureGatewayRevisionsV1::from_canonical_cbor(&with_code(&value, 4, 5)?)?.key_count,
-        5
-    );
+    // Any changed byte is refused or reads as another record.
+    for index in 0..bytes.len() {
+        let mut changed = bytes.clone();
+        changed[index] ^= 1;
+        assert_ne!(decode(&changed).ok(), Some(GATEWAY_REVISIONS), "{index}");
+    }
+    for index in [4, 6] {
+        assert_eq!(
+            decode(&with_code(&value, index, 0)?),
+            Err(ErasureErrorV1::ScopeInvalid)
+        );
+        assert_eq!(
+            decode(&with_code(&value, index, 4_097)?),
+            Err(ErasureErrorV1::ScopeInvalid)
+        );
+    }
+    assert_eq!(decode(&with_code(&value, 4, 5)?)?.key_count, 5);
+    assert_eq!(decode(&with_code(&value, 6, 5)?)?.seal_count, 5);
+    // The record that ELGR2 replaced is refused.
+    let replaced = Cbor::default()
+        .record("ELGR1", 4)
+        .bytes(&[60; 32])
+        .bytes(&[61; 32])
+        .uint(3)
+        .bytes(&[62; 32])
+        .0;
+    assert!(decode(&replaced).is_err());
     Ok(())
+}
+
+#[test]
+fn the_export_seals_digest_matches_its_hand_built_vector() -> TestResult {
+    let ids = [[9; 16], [1; 16]];
+    let set = Cbor::default().array(2).bytes(&[1; 16]).bytes(&[9; 16]).0;
+    let mut input = b"ELGSK1\0".to_vec();
+    input.extend_from_slice(&set);
+    let expected = ErasureReferenceV1::from_digest(*blake3::hash(&input).as_bytes());
+    assert_eq!(local_erasure_export_seals_v1(&ids)?, expected);
+    assert_ne!(local_erasure_export_seals_v1(&ids[..1])?, expected);
+    Ok(())
+}
+
+#[test]
+fn the_export_seals_digest_takes_one_to_the_maximum_number_of_distinct_ids() {
+    let invalid = Err(ErasureErrorV1::ScopeInvalid);
+    assert_eq!(local_erasure_export_seals_v1(&[]), invalid);
+    assert_eq!(local_erasure_export_seals_v1(&[[1; 16], [1; 16]]), invalid);
+    let ids: Vec<[u8; 16]> = (0..=EXPORT_SEALS_PER_SUBJECT_MAX_V1 as u128)
+        .map(u128::to_be_bytes)
+        .collect();
+    assert!(local_erasure_export_seals_v1(&ids[..EXPORT_SEALS_PER_SUBJECT_MAX_V1]).is_ok());
+    assert_eq!(local_erasure_export_seals_v1(&ids), invalid);
 }
 
 fn revision_key(kind: GatewayRevisionKindV1, resource: u8, revision: u64) -> GatewayRevisionKeyV1 {
@@ -2011,14 +2082,32 @@ fn owner_effect_records_match_hand_written_golden_vectors() -> TestResult {
     )?;
     assert_golden(
         &GATEWAY_REVISIONS,
-        "ELGR1",
+        "ELGR2",
         &Cbor::default()
-            .record("ELGR1", 4)
+            .record("ELGR2", 6)
             .bytes(&[60; 32])
             .bytes(&[61; 32])
             .uint(3)
             .bytes(&[62; 32])
+            .uint(2)
+            .bytes(&[63; 32])
             .0,
+        LocalErasureGatewayRevisionsV1::to_canonical_cbor,
+        LocalErasureGatewayRevisionsV1::from_canonical_cbor,
+        LocalErasureGatewayRevisionsV1::reference,
+    )?;
+    let mut seals_only = Cbor::default()
+        .record("ELGR2", 6)
+        .bytes(&[60; 32])
+        .bytes(&[61; 32])
+        .uint(0)
+        .0;
+    seals_only.push(0xf6);
+    let seals_only = Cbor(seals_only).uint(2).bytes(&[63; 32]).0;
+    assert_golden(
+        &erased_counts(0, 2),
+        "ELGR2",
+        &seals_only,
         LocalErasureGatewayRevisionsV1::to_canonical_cbor,
         LocalErasureGatewayRevisionsV1::from_canonical_cbor,
         LocalErasureGatewayRevisionsV1::reference,
@@ -2074,12 +2163,12 @@ fn each_owner_effect_retains_only_its_own_record() -> TestResult {
     let elcg1 = cache_generation(7).to_canonical_cbor()?;
     let elneg1 = negative(ErasureErrorV1::BackupInventoryIncomplete).to_canonical_cbor()?;
     let elrp1 = REPLICA_PURGE.to_canonical_cbor()?;
-    let elgr1 = GATEWAY_REVISIONS.to_canonical_cbor()?;
+    let elgr2 = GATEWAY_REVISIONS.to_canonical_cbor()?;
     for (effect, record, tag) in [
         (
-            LocalOwnerEffectV1::GatewayRevisionErasure(elgr1.clone()),
-            &elgr1,
-            "ELGR1",
+            LocalOwnerEffectV1::GatewayRevisionErasure(elgr2.clone()),
+            &elgr2,
+            "ELGR2",
         ),
         (
             LocalOwnerEffectV1::ArtifactDisposition(elad1.clone()),
@@ -2138,7 +2227,7 @@ fn each_owner_effect_retains_only_its_own_record() -> TestResult {
     // A record under another variant's tag is refused.
     for effect in [
         LocalOwnerEffectV1::GatewayRevisionErasure(elrp1.clone()),
-        LocalOwnerEffectV1::ReplicaPurge(elgr1),
+        LocalOwnerEffectV1::ReplicaPurge(elgr2),
         LocalOwnerEffectV1::ReplicaPurge(elneg1),
         LocalOwnerEffectV1::Negative(elrp1.clone()),
         LocalOwnerEffectV1::CacheGeneration(elrp1),

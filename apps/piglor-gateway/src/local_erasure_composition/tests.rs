@@ -274,6 +274,23 @@ async fn without_the_flag_the_composition_stays_closed() -> TestResult {
     Ok(())
 }
 
+/// The export signer credential may sit beside the four erasure credentials.
+#[test]
+fn the_export_signer_credential_may_share_the_serve_directory() -> TestResult {
+    let world = World::new()?;
+    let seed = [9; 32];
+    let beside = world.credentials(
+        "beside",
+        &SIGNER_SEED,
+        &[(
+            pos_local_erasure_loader::GATEWAY_EXPORT_SIGNER_CREDENTIAL_NAME,
+            seed.as_slice(),
+        )],
+    )?;
+    assert_eq!(refused(world.inputs(&beside)), None);
+    Ok(())
+}
+
 /// The status of the resident keys says how long the bundle holds.
 #[test]
 fn the_resident_keys_take_the_bundles_expiry() -> TestResult {

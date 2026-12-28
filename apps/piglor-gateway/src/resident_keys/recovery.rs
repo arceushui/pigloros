@@ -94,7 +94,7 @@ fn gone_person_keys(
 /// Its rows are recorded as lost and the revisions that no key opens now become
 /// tombstones; the answer is how many those were. A person key that the new log
 /// names, or that waits to be destroyed, keeps its row and its record for the
-/// next start, and only its revisions go.
+/// next start, and only its revisions and the content of its export seals go.
 fn record_lost(
     store: &mut SqliteStore,
     holder: &ResidentKeyHolder,
