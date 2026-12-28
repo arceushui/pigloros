@@ -4,17 +4,21 @@
 Usage: check_gateway_restore_systemd.py <piglor-gateway> <sign-conformance-report>
 
 It rehearses a rollback on the bare runner, then installs the shipped Local and
-Air-Gapped units in turn and shows what a restore does to an erasure. It removes
-every Gateway file of the host, so it runs only on a throwaway CI runner with
-passwordless sudo.
+Air-Gapped units in turn and shows what a restore does to an erasure. Where the
+operator runbook gives commands for what it does, it runs the runbook's own. It
+removes every Gateway file of the host, so it runs only on a throwaway CI runner
+with passwordless sudo.
 """
 
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 
 from check_resident_keys_systemd import (
@@ -37,6 +41,11 @@ from check_resident_keys_systemd import (
 DATABASE_TOOL = "/usr/local/sbin/piglor-gateway-database"
 UNIT = "piglor-gateway.service"
 BACKUPS = "/mnt/drill-backup"
+COPIES = "/mnt/drill-copied"
+PREVIOUS = "/root/previous"
+RUNBOOK = ROOT / "docs/gateway-operator-runbook.md"
+HEALTH = "## Start, stop, is it healthy"
+ERASURE_LINE = "route=/v1/me/erasures status=202"
 ADDRESS = "http://127.0.0.1:8080"
 ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 PRINCIPAL = f"""\
@@ -75,6 +84,31 @@ def said(*command: str) -> str:
     return done.stdout.strip()
 
 
+def runbook_blocks(heading: str, count: int) -> list[str]:
+    """The ``bash`` blocks of the runbook under ``heading``, in order."""
+    body = RUNBOOK.read_text("utf-8").split(f"\n{heading}\n", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"^ *```bash\n(.*?)\n *```$", body, re.MULTILINE | re.DOTALL)
+    check(len(blocks) == count, f"{heading} has {len(blocks)} blocks, not {count}")
+    return [textwrap.dedent(block) for block in blocks]
+
+
+def run_block(
+    block: str, *, work: str = "/", saved: str = "", backups: str = BACKUPS, code: int = 0
+) -> str:
+    """Runs a block of the runbook as root, in ``work``, with this run's backup."""
+    if saved:
+        block = block.replace("/mnt/backup/gateway/gateway-<UTC time>.db", saved)
+    block = block.replace("/mnt/backup/gateway", backups)
+    check("<UTC time>" not in block, f"no backup to name in:\n{block}")
+    done = subprocess.run(
+        ["sudo", "bash", "-c", block], cwd=work, capture_output=True, text=True, timeout=TIMEOUT
+    )
+    output = done.stdout + done.stderr
+    print(f"$ {block}\n{output}[exit {done.returncode}]", flush=True)
+    check(done.returncode == code, f"the block exited {done.returncode}, not {code}")
+    return output
+
+
 def reset_host() -> None:
     """Removes every Gateway unit, file and credential, also of earlier steps."""
     check(os.environ.get("CI") == "true", "this drill runs only on a CI runner")
@@ -84,7 +118,8 @@ def reset_host() -> None:
     gone = (
         f"{UNITS}/piglor-gateway*", f"{CREDENTIALS}/pigloros.*", STATE, BACKUPS,
         "/etc/pigloros", "/run/pigloros", "/etc/systemd/journald@pigloros.conf",
-        BINARY, SCRIPT, DATABASE_TOOL,
+        f"{UNITS}/multi-user.target.wants/piglor-gateway*", BINARY, SCRIPT, DATABASE_TOOL,
+        COPIES, PREVIOUS,
     )
     root("bash", "-c", f"rm -rf {' '.join(gone)}")
     root("systemctl", "daemon-reload")
@@ -207,6 +242,10 @@ class Gateway:
         found = self.call("GET", path)
         print(f"a Timeline the restore removed: {found}", flush=True)
         check(found is not None and found[0] in (404, 503), f"{path} is still there")
+        if found[0] == 503:
+            # Any other 503 would say nothing about the Timeline.
+            code = json.loads(found[1])["code"]
+            check(code == "temporarily-unavailable", f"{path} is {code}")
 
     def request_erasure(self, key: str) -> str:
         body = {"scope": "private-subject-data", "impact_acknowledged": True}
@@ -293,6 +332,8 @@ def set_up(gateway: Gateway, signer_tool: str, work: str) -> None:
         outside = subprocess.run(["curl", "--silent", "--max-time", "5", f"{ADDRESS}/health"],
                                  capture_output=True, timeout=TIMEOUT)
         check(outside.returncode != 0, "the Air-Gapped Gateway answers the host's network")
+        for block in (runbook_blocks(HEALTH, 4)[2], runbook_blocks("## What to watch", 3)[1]):
+            check('"ok":true' in run_block(block), "the runbook didn't reach the Gateway")
 
 
 def crash_leaves_a_whole_backup(gateway: Gateway, events: str) -> tuple[str, bytes]:
@@ -321,7 +362,7 @@ def without_resident_keys(gateway: Gateway, events: str) -> None:
     gateway.stop()
     refused = database_tool("restore", backup, code=1)
     check("there is no resident key file" in refused, "restored without a key file")
-    database_tool("restore", "--without-resident-keys", backup)
+    restore_as_on_a_lost_host(backup)
     gateway.start()
     check(gateway.events(events) == before, "the erased data didn't come back as it was")
     gateway.answer(200, "GET", "/v1/session")
@@ -329,7 +370,47 @@ def without_resident_keys(gateway: Gateway, events: str) -> None:
     gateway.stop()
 
 
-def with_resident_keys(gateway: Gateway, events: str) -> str:
+def restore_as_on_a_lost_host(backup: str) -> None:
+    """A backup that was copied by hand is root's until the runbook's step."""
+    root("install", "-d", "-m", "0700", COPIES)
+    root("cp", backup, f"{backup}.manifest.json", COPIES)
+    copied = f"{COPIES}/{pathlib.Path(backup).name}"
+    refused = database_tool("restore", "--without-resident-keys", copied, code=1)
+    check("Permission denied" in refused, "the copy was refused for another reason")
+    (block,) = runbook_blocks("## Lost host", 1)
+    run_block(block, saved=copied, backups=COPIES)
+
+
+def upgrade(gateway: Gateway, binary: str) -> str:
+    """The runbook's upgrade, to the same program; returns the backup it made."""
+    chain, start = runbook_blocks("## Upgrade", 2)
+    with tempfile.TemporaryDirectory() as work:
+        shutil.copy(binary, pathlib.Path(work) / "piglor-gateway")
+        # A backup that fails stops the chain before anything is kept or installed.
+        run_block(chain, work=work, backups="/mnt/absent", code=1)
+        check(not exists(PREVIOUS), "the chain went on after a failed backup")
+        output = run_block(chain, work=work)
+    saved = [line for line in output.splitlines() if line.startswith("Saved ")]
+    check(len(saved) == 1, "the upgrade made no backup")
+    check(exists(f"{PREVIOUS}/units/{UNIT}.d/local-erasure.conf"), "the drop-in wasn't saved")
+    said("systemctl", "reset-failed", UNIT)
+    run_block(start)
+    gateway.answer(200, "GET", "/v1/session")
+    return saved[0].removeprefix("Saved ")
+
+
+def roll_back(gateway: Gateway, saved: str) -> None:
+    """The runbook's rollback, in its order, from the running Gateway."""
+    record, disable, units, restore = runbook_blocks("## Roll back", 5)[:4]
+    said("systemctl", "reset-failed", UNIT)
+    for block in (record, disable, units):
+        run_block(block)
+    check(not exists(f"{UNITS}/{UNIT}.d/{UNIT}.d"), "the old units were put in the wrong place")
+    run_block(restore, saved=saved)
+    check(shown(UNIT, "UnitFileState") == "enabled", "the unit wasn't enabled again")
+
+
+def with_resident_keys(gateway: Gateway, events: str, binary: str) -> str:
     """What a key file makes the Gateway ask for again; returns the last backup."""
     keys("switch-on", DATABASE)
     check(exists(KEY_FILE), "no key file")
@@ -350,14 +431,22 @@ def with_resident_keys(gateway: Gateway, events: str) -> str:
     gateway.answer(200, "GET", "/v1/session")
     check(to_repeat() == "0", "an unrecorded erasure was asked for")
 
-    gateway.erase("recorded")
-    gateway.stop()
-    # This start writes the erasure into the key file.
-    gateway.start()
-    gateway.erased(events)
-    gateway.stop()
-    database_tool("restore", backup)
-    gateway.start()
+    if gateway.mode == "local":
+        # The rollback's own restart writes the erasure into the key file.
+        saved = upgrade(gateway, binary)
+        gateway.erase("recorded")
+        line = run_block(runbook_blocks("## What to watch", 3)[2])
+        check(ERASURE_LINE in line, "the runbook doesn't find the erasure in the journal")
+        roll_back(gateway, saved)
+    else:
+        gateway.erase("recorded")
+        gateway.stop()
+        # This start writes the erasure into the key file.
+        gateway.start()
+        gateway.erased(events)
+        gateway.stop()
+        database_tool("restore", backup)
+        gateway.start()
     gateway.repeating(events)
     check(to_repeat() == "1", "status doesn't count the erasure to repeat")
     # It stays closed over a restart.
@@ -436,7 +525,7 @@ def run_mode(mode: str, gateway_binary: str, signer_tool: str) -> None:
     events = gateway.timeline("kept")
     status_beside_the_gateway(gateway, events)
     without_resident_keys(gateway, events)
-    backup = with_resident_keys(gateway, events)
+    backup = with_resident_keys(gateway, events, gateway_binary)
     interrupted_restore(gateway, events, backup)
 
 
