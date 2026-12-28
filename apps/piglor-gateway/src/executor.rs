@@ -936,6 +936,16 @@ const fn host_containment_unavailable() -> CoreError {
     CoreError::ErasureContainmentUnavailable
 }
 
+/// The store error of a refused Timeline creation. `Conflict` is an erasure
+/// that holds the owner, which is temporary.
+fn owned_creation_error(error: ErasureHostErrorV1) -> CoreError {
+    if error == ErasureHostErrorV1::Conflict {
+        host_containment_unavailable()
+    } else {
+        host_error_to_core(error)
+    }
+}
+
 fn host_command_rejected() -> CoreError {
     CoreError::Storage("erasure host command rejected".to_owned())
 }
@@ -3728,7 +3738,7 @@ fn execute_create_command(
 ) {
     send_store_result(
         reply,
-        state.store.execute(
+        state.store.execute_mapped(
             |host| {
                 // Both arms borrow `sender` mutably, so this cannot be one
                 // `map_or_else` with two closures.
@@ -3746,6 +3756,7 @@ fn execute_create_command(
                     store.create_timeline(name)
                 }
             },
+            owned_creation_error,
         ),
     );
 }

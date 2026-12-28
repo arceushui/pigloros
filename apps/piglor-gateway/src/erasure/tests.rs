@@ -19,11 +19,12 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     local_erasure_id_v1, local_erasure_request_v1, EntityId, ErasureInventoryPersistencePortV1,
     ErasureLifecycleV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    ErasureScopeV1, LocalErasureAdmissionV1, LocalErasureBundleV1,
+    ErasureScopeV1, Hash, LocalErasureAdmissionV1, LocalErasureBundleV1,
     ERASURE_RETAINED_OBJECT_MAX_BYTES_V1,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, LocalErasureSubmitErrorV1, LOCAL_ERASURE_POLICY_REFERENCE_V1,
+    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, LocalErasureSubmitErrorV1,
+    LOCAL_ERASURE_POLICY_REFERENCE_V1,
 };
 use pos_store::sqlite::SqliteStore;
 use pos_store::StoreConfig;
@@ -806,6 +807,60 @@ async fn a_closed_gateway_serves_no_erasure() -> TestResult {
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     served.gateway.shutdown().await?;
     drop(served);
+    Ok(())
+}
+
+/// From the freeze of an erasure until the person key is destroyed, creating a
+/// Timeline for that person is temporarily unavailable. Another person's is
+/// not. The host has no key file, so the key is never destroyed here.
+#[tokio::test]
+async fn a_held_actor_cannot_create_a_timeline_until_the_key_is_gone() -> TestResult {
+    let mode = ServeMode::Local;
+    let world = mode.world(&SERVED)?;
+    let (actor, other) = (actor()?, other_actor()?);
+    let mut host = world.host(&ErasureCoordinatorCompositionV1::closed())?;
+    host.command_sender()?
+        .assign_resident_person_key([9; 16], actor, Hash::from_bytes([2; 32]))?;
+    drop(host);
+    let (served, driver) = Served::over(world, mode, compiled())?;
+    created_timeline(&served, actor, "before").await?;
+    assert_eq!(
+        served
+            .request(actor, "erasure-1", "private-subject-data")
+            .await?
+            .status,
+        StatusCode::ACCEPTED
+    );
+    let id = erasure_id(actor, "erasure-1")?.to_string();
+    let deadline = tokio::time::Instant::now() + DRIVE_DEADLINE;
+    loop {
+        let body = served.first_projection(actor, &id).await?;
+        if !matches!(body["state"].as_str(), Some("submitted" | "authorized")) {
+            assert!(!has_receipt(&body), "{body}");
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!("the erasure never froze: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let body = json!({ "name": "held" });
+    let refused = served
+        .send("POST", "/v1/timelines", actor, None, Some(body.clone()))
+        .await?;
+    assert_eq!(
+        refused.problem()?,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily-unavailable".to_owned(),
+            true
+        )
+    );
+    let created = served
+        .send("POST", "/v1/timelines", other, None, Some(body))
+        .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    served.stop(driver).await?;
     Ok(())
 }
 

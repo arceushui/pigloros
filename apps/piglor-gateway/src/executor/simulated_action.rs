@@ -54,9 +54,9 @@ use super::{
     action_admission::{action_attempt_id, action_attempt_key},
     admit_host_action, committed_receipt_action,
     decision_preview::{is_claim, owned_claim, preview_is_committed, scan, PreviewQuotaV1},
-    host_action_error, reauthorize_action, with_host_action_fence, ActionAttemptRequest,
-    ActionCommandContext, ActionCommandError, AuthorizedActionContext, StoreExecutorError,
-    UnadmittedActionV1,
+    host_action_error, owned_creation_error, reauthorize_action, with_host_action_fence,
+    ActionAttemptRequest, ActionCommandContext, ActionCommandError, AuthorizedActionContext,
+    StoreExecutorError, UnadmittedActionV1,
 };
 
 /// The most Events one backwards chunk of the last-action scan reads.
@@ -557,7 +557,11 @@ fn open_factual(
             )
         })
         .map(drop)
-        .map_err(commit_host_error)
+        .map_err(|error| {
+            SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
+                owned_creation_error(error),
+            )))
+        })
 }
 
 /// The factual Timelines the store records for the previews of
