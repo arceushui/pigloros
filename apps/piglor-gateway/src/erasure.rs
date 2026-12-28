@@ -20,6 +20,11 @@
 //! store has committed, 0 before the first, which never decreases. Every
 //! response carries `Cache-Control: no-store` (see `http::finish`).
 //!
+//! A Gateway with resident keys also answers `deletion_final`: true once the
+//! erasure has its receipt, its entry in the deletion log is held by a
+//! confirmed copy, or by the key file that stands in for one, and no entry of
+//! the erasure still waits for a copy.
+//!
 //! Both operations are consent-exempt. A Gateway without a Local erasure
 //! composition answers `requestErasure` `503` and `getErasure` `404` (D9).
 //! The `idempotency_key_digest` is BLAKE3 of the key bytes (D6), and the
@@ -211,6 +216,34 @@ fn erasure_resource(projection: &LocalErasureProjectionV1) -> Option<Value> {
     })
 }
 
+/// `body` with `deletion_final` of `request`'s erasure, which only a Gateway
+/// with resident keys answers.
+async fn with_finality(gateway: &Gateway, request: ErasureReferenceV1, body: Value) -> Value {
+    #[cfg(target_os = "linux")]
+    {
+        let mut body = body;
+        if let Some(deletion_final) = gateway.deletion_final(request).await {
+            body["deletion_final"] = Value::Bool(deletion_final);
+        }
+        body
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Only Linux holds resident keys.
+        let _ = (gateway, request);
+        body
+    }
+}
+
+/// The answer to one projected erasure.
+async fn projected_answer(gateway: &Gateway, projection: &LocalErasureProjectionV1) -> Response {
+    let Some(body) = erasure_resource(projection) else {
+        return ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response();
+    };
+    let body = with_finality(gateway, projection.state.request(), body).await;
+    (StatusCode::OK, Json(body)).into_response()
+}
+
 /// The answer to a refused submission.
 fn submit_refusal(error: LocalErasureSubmitErrorV1) -> ProblemV1 {
     match error {
@@ -347,7 +380,7 @@ pub(crate) async fn request(
         scope,
         idempotency_key_digest,
     };
-    match submit_holding(gateway.clone(), permit, request).await {
+    match submit_unlogged(gateway, permit, request).await {
         Ok(Ok(admitted)) => {
             gateway.wake_local_erasure();
             (
@@ -359,6 +392,21 @@ pub(crate) async fn request(
         Ok(Err(refusal)) => submit_refusal(refusal).into_response(),
         Err(error) => not_run(error),
     }
+}
+
+/// Submit `request`, unless the resident keys' deletion log has its erasure
+/// with another class, which a database older than the log can't know.
+async fn submit_unlogged(
+    gateway: &Gateway,
+    permit: GatewayOperationPermitV1,
+    request: LocalErasureRequestV1,
+) -> Result<Result<LocalErasureAdmittedV1, LocalErasureSubmitErrorV1>, StoreExecutorError> {
+    #[cfg(target_os = "linux")]
+    if gateway.logged_with_another_class(&request).await {
+        let conflict = pos_core::ErasureHostErrorV1::Conflict;
+        return Ok(Err(LocalErasureSubmitErrorV1::Host(conflict)));
+    }
+    submit_holding(gateway.clone(), permit, request).await
 }
 
 /// Submit `request` on its own task, which owns `permit` until the
@@ -410,10 +458,7 @@ pub(crate) async fn read(
         .await;
     drop(permit);
     match projected {
-        Ok(Ok(Some(projection))) => erasure_resource(&projection).map_or_else(
-            || ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response(),
-            |body| (StatusCode::OK, Json(body)).into_response(),
-        ),
+        Ok(Ok(Some(projection))) => projected_answer(gateway, &projection).await,
         Ok(Ok(None)) => not_found(),
         Ok(Err(_)) => ProblemV1::new(
             ProblemCodeV1::TemporarilyUnavailable,

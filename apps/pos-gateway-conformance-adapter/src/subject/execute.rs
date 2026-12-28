@@ -33,7 +33,7 @@ use tower::ServiceExt;
 use ulid::Ulid;
 
 use super::erasure_fixture::{hold_subject, local_erasure};
-use super::owner_fixture::record_owner_grants;
+use super::grant_fixture::record_consent_grants;
 use super::payload::{
     CaptureV2, CompositionV2, ExchangeV2, MethodV2, RouteV2, RouterV2, SubCaseV2, CONSENT_SLOT,
 };
@@ -370,8 +370,8 @@ type FixtureDocument = (
 );
 
 /// Provision the fixture Local Principal of `composition` into `store`. Only its document is
-/// fixture data. A document with consents provisions in two phases, the fixture owner recording
-/// its consents between them.
+/// fixture data. A document with consents provisions in two phases, its consent grants recorded
+/// between them.
 fn provision_store(store: &ScratchStore, composition: CompositionV2) -> Option<()> {
     fixture_principal()
         .zip(entity(ACTOR_ENTITY_ID))
@@ -390,7 +390,7 @@ fn provision_store(store: &ScratchStore, composition: CompositionV2) -> Option<(
         .and_then(|(provision, consent)| {
             provision_phase(store, &provision).and_then(|()| {
                 consent.map_or(Some(()), |consent| {
-                    record_owner_grants(&store.path_text(), &consent)
+                    record_consent_grants(&store.path_text(), &consent)
                         .and_then(|()| provision_phase(store, &provision))
                 })
             })
@@ -627,7 +627,7 @@ mod tests {
         bind_mode, compose, entity, fixture_principal, provision_phase, store_host, ScratchStore,
     };
     use crate::subject::payload::CompositionV2;
-    use crate::subject::{owner_fixture::record_owner_grants, ACTOR_ENTITY_ID};
+    use crate::subject::{grant_fixture::record_consent_grants, ACTOR_ENTITY_ID};
     use piglor_gateway::local_principal::{
         LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     };
@@ -726,7 +726,7 @@ mod tests {
         Ok(())
     }
 
-    /// The fixture owner records each grant with the Fork permission its draft names, into a
+    /// The fixture records each grant with the Fork permission its draft names, into a
     /// store provisioned as `serve` provisions it.
     #[test]
     fn recorded_grants_carry_the_draft_fork_permission() -> TestResult {
@@ -765,7 +765,7 @@ mod tests {
         bind_mode(&mut host, GatewayModeProfileIdV1::Local).ok_or("the mode binding")?;
         drop(host);
         provision_phase(&store, &provision).ok_or("the first phase")?;
-        record_owner_grants(&store.path_text(), &consent).ok_or("the owner grants record")?;
+        record_consent_grants(&store.path_text(), &consent).ok_or("the grants record")?;
         let mut reader = SqliteStore::open(&store.path_text())?;
         reader.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let recorded = reader

@@ -65,11 +65,12 @@ pub enum ProblemCodeV1 {
     ErasureAdmissionsClosed,
     OriginRefused,
     PreviewNotReady,
+    ErasureRepeatRequired,
 }
 
 impl ProblemCodeV1 {
     /// Every code, in registry order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::IncompatibleProfile,
@@ -98,6 +99,7 @@ impl ProblemCodeV1 {
         Self::ErasureAdmissionsClosed,
         Self::OriginRefused,
         Self::PreviewNotReady,
+        Self::ErasureRepeatRequired,
     ];
 
     /// The stable wire code.
@@ -113,7 +115,7 @@ impl ProblemCodeV1 {
     }
 
     /// The wire code and `title` of each code, in declaration order.
-    const NAMES: [(&'static str, &'static str); 28] = [
+    const NAMES: [(&'static str, &'static str); 29] = [
         ("invalid-request", "Invalid request"),
         ("unsupported-version", "Unsupported version"),
         ("incompatible-profile", "Incompatible profile"),
@@ -142,6 +144,7 @@ impl ProblemCodeV1 {
         ("erasure-admissions-closed", "Erasure admissions closed"),
         ("origin-refused", "Origin refused"),
         ("preview-not-ready", "Preview not ready"),
+        ("erasure-repeat-required", "Erasure repeat required"),
     ];
 }
 

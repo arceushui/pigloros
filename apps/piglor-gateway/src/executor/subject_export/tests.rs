@@ -8,11 +8,11 @@ use pos_core::{
     geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
     store::{import_timeline_with_id, TimelineExport},
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash,
-    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnTracksEnrollmentRequestV1,
-    OwnTracksEnrollmentStore, PublicKey, Signature, TimelineEventEnvelopeInputV1,
-    TimelineEventEnvelopeV1, WallTime,
+    EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionBlindV1,
+    GatewayRevisionKindV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1,
+    GeoLocationAdmissionFenceV1, Hash, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1,
+    KeyRoleV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, PublicKey, Signature,
+    TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, WallTime,
 };
 use pos_crypto::{
     key_roles::{
@@ -1360,6 +1360,7 @@ fn canonical_content(kind: GatewayRevisionKindV1, id: Ulid, subject: EntityId) -
             None::<u64>,
             subject.to_string(),
             vec![("quiet".to_owned(), 500_000_i64)],
+            GatewayRevisionBlindV1::new([7; 32]),
         )),
         GatewayRevisionKindV1::OptionSpec => encoded(&(
             OptionSpecFamily::SCHEMA_ID,
@@ -1375,6 +1376,7 @@ fn canonical_content(kind: GatewayRevisionKindV1, id: Ulid, subject: EntityId) -
                 Some(1_i64),
                 Some((5_i64, -5_i64)),
             )],
+            GatewayRevisionBlindV1::new([7; 32]),
         )),
     }
 }
@@ -1771,12 +1773,27 @@ impl GatewayRevisionPortV1 for StubRevisionsV1 {
         Err(GatewayRevisionErrorV1::Unavailable)
     }
 
+    fn gateway_revision_of_request(
+        &mut self,
+        _draft: &pos_core::GatewayRevisionDraftV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
+    }
+
     fn load_gateway_revision(
         &self,
         _key: GatewayRevisionKeyV1,
     ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
         self.loads.set(self.loads.get() + 1);
         self.state.clone()
+    }
+
+    fn load_gateway_revision_of(
+        &self,
+        _key: GatewayRevisionKeyV1,
+        _subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
     }
 
     fn gateway_revisions_of_subject(
@@ -2113,7 +2130,7 @@ fn a_pinned_revision_is_rebuilt_from_its_current_state() {
         .must();
     let canonical = canonical_content(GatewayRevisionKindV1::Preference, reference.id, actor);
     assert_eq!(
-        (content.content, content.mode.binding_epoch().get()),
+        (content.content.to_vec(), content.mode.binding_epoch().get()),
         (canonical, 1)
     );
     erase(&mut host, GatewayRevisionKindV1::Preference, &reference).must();

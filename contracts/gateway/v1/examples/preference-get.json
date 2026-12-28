@@ -19,7 +19,7 @@
       "id": "01JC0GATEWAYW9PREF0000001A",
       "revision": 1,
       "provenance": {
-        "digest": "936a5e2a9d04fe2d747e3593dc39c284b059226d0294c15bafc967b269754e60",
+        "digest": "a73ec3c40d62985d23f228ee21f328a8be710acc9f3f16fd1afb2152674f6cec",
         "origin": "principal-authored"
       },
       "mode_profile": {
@@ -50,7 +50,8 @@
         }
       ],
       "parent_revision": null,
-      "digest": "f14145c6e48b82b1d711a305bcdf9c1bfc5308c55052e056627bdbf136c770bf"
+      "digest": "baa914a059828a661276075c9a8ec40834d3e15c05f1e71f63eba88b4fae8fba",
+      "blind": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
     }
   }
 }

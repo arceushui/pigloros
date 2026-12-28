@@ -8,8 +8,8 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    GatewayModeProfileRefV1, GatewayRevisionErasureHostV1, GatewayRevisionTombstoneV1,
-    PrincipalRefV1,
+    GatewayModeProfileRefV1, GatewayRevisionBlindV1, GatewayRevisionErasureHostV1,
+    GatewayRevisionTombstoneV1, PrincipalRefV1,
 };
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -75,7 +75,9 @@ fn store_path(directory: &tempfile::TempDir) -> TestResult<String> {
         .to_owned())
 }
 
-fn compose(path: &str) -> TestResult<Gateway> {
+/// The production composition of the store at `path`, with a person key of a
+/// test key file for each of `keyed`.
+fn compose_with(path: &str, keyed: &[&str]) -> TestResult<Gateway> {
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
     let host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
@@ -84,11 +86,15 @@ fn compose(path: &str) -> TestResult<Gateway> {
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
-    Ok(local_gateway(
-        test_attach_host(host, &binding),
-        None,
-        &binding,
-    )?)
+    let mut host = test_attach_host(host, &binding);
+    for subject in keyed {
+        host.assign_test_person_key(entity(subject)?)?;
+    }
+    Ok(local_gateway(host, None, &binding)?)
+}
+
+fn compose(path: &str) -> TestResult<Gateway> {
+    compose_with(path, &[SUBJECT, OTHER])
 }
 
 fn app_of(gateway: &Gateway) -> Router {
@@ -100,6 +106,14 @@ fn app_of(gateway: &Gateway) -> Router {
 }
 
 fn served(operations: impl IntoIterator<Item = GatewayOperationV1>) -> TestResult<Served> {
+    served_with(operations, &[SUBJECT, OTHER])
+}
+
+/// [`served`] with a person key for each of `keyed` only.
+fn served_with(
+    operations: impl IntoIterator<Item = GatewayOperationV1>,
+    keyed: &[&str],
+) -> TestResult<Served> {
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
     bind_test_store(
@@ -113,7 +127,7 @@ fn served(operations: impl IntoIterator<Item = GatewayOperationV1>) -> TestResul
         operations,
     )?;
     provision_local_principal(&mut SqliteStore::open(&path)?, &provision)?;
-    let gateway = compose(&path)?;
+    let gateway = compose_with(&path, keyed)?;
     Ok(Served {
         app: app_of(&gateway),
         directory,
@@ -216,9 +230,18 @@ async fn finish(served: Served) -> TestResult {
     Ok(())
 }
 
+/// The blind a served revision shows.
+fn blind_of(revision: &Value) -> TestResult<GatewayRevisionBlindV1> {
+    let text = revision["blind"].as_str().ok_or("a blind")?;
+    Ok(GatewayRevisionBlindV1::new(
+        *blake3::Hash::from_hex(text)?.as_bytes(),
+    ))
+}
+
 /// The served body of `example`'s request equals its golden response once
-/// the server-chosen `id` and the digests bound to it are replaced, and the
-/// golden digests are the documented recomputation of the golden content.
+/// the server-chosen `id` and `blind` and the digests bound to them are
+/// replaced, and the golden digests are the documented recomputation of the
+/// golden content.
 async fn assert_golden_create<F: GatewayRevisionFamilyV1>(
     served: &Served,
     collection: &str,
@@ -234,8 +257,10 @@ async fn assert_golden_create<F: GatewayRevisionFamilyV1>(
     .await?;
     assert_eq!(status, StatusCode::CREATED);
     let expected_body = &golden["response"]["body"];
+    assert_ne!(blind_of(&body)?, blind_of(expected_body)?);
     let mut normalized = body;
     normalized["id"] = expected_body["id"].clone();
+    normalized["blind"] = expected_body["blind"].clone();
     normalized["digest"] = expected_body["digest"].clone();
     normalized["provenance"]["digest"] = expected_body["provenance"]["digest"].clone();
     assert_eq!(&normalized, expected_body);
@@ -243,7 +268,14 @@ async fn assert_golden_create<F: GatewayRevisionFamilyV1>(
     let id = Ulid::from_string(expected_body["id"].as_str().ok_or("golden id")?)?;
     let request: F::Request = serde_json::from_value(golden["request"]["body"].clone())?;
     let (entries, _) = F::admit(request).map_err(|problem| format!("{problem:?}"))?;
-    let content = content_bytes::<F>(id, NonZeroU64::MIN, None, entity(SUBJECT)?, entries);
+    let content = content_bytes::<F>(
+        id,
+        NonZeroU64::MIN,
+        None,
+        entity(SUBJECT)?,
+        &entries,
+        blind_of(expected_body)?,
+    );
     let digest = domain_digest(F::DIGEST_DOMAIN, &content);
     assert_eq!(json!(hex(digest)), expected_body["digest"]);
     let record = GatewayRevisionRecordV1::new(
@@ -872,12 +904,13 @@ async fn a_stored_revision_this_gateway_cannot_trust_fails_closed() -> TestResul
     };
     let mut uris = Vec::new();
     for (index, sql) in [
-        // Content that is not canonical CBOR.
-        "UPDATE gateway_revisions SET content = x'ff' WHERE revision = 1 AND content = ?",
+        // Content that is not a person row.
+        "UPDATE gateway_revisions SET content = x'ff' WHERE revision = 1 AND resource_id = ?",
         // A canonical mode profile this Gateway does not know.
-        "UPDATE gateway_revisions SET mode_profile_id = 'gateway-mode-other-v1' WHERE content = ?",
+        "UPDATE gateway_revisions SET mode_profile_id = 'gateway-mode-other-v1' \
+         WHERE resource_id = ?",
         // A mode profile reference that is not canonical.
-        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE content = ?",
+        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE resource_id = ?",
     ]
     .into_iter()
     .enumerate()
@@ -887,15 +920,8 @@ async fn a_stored_revision_this_gateway_cannot_trust_fails_closed() -> TestResul
         let (status, created) = post(&served, PREFERENCES, SUBJECT, &key, &body(weight)).await?;
         assert_eq!(status, StatusCode::CREATED);
         let id = Ulid::from_string(created["id"].as_str().ok_or("created id")?)?;
-        let content = content_bytes::<PreferenceFamily>(
-            id,
-            NonZeroU64::MIN,
-            None,
-            entity(SUBJECT)?,
-            vec![WeightV1("nature".to_owned(), weight)],
-        );
         let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
-        assert_eq!(connection.execute(sql, [content])?, 1, "{sql}");
+        assert_eq!(connection.execute(sql, [id.to_bytes()])?, 1, "{sql}");
         uris.push(revision_uri(PREFERENCES, &created));
     }
     for uri in &uris {
@@ -919,6 +945,111 @@ async fn a_stored_revision_this_gateway_cannot_trust_fails_closed() -> TestResul
         )
     );
     finish(served).await
+}
+
+/// The stored content of the revision of the resource `id`.
+fn content_of(served: &Served, id: [u8; 16]) -> TestResult<Vec<u8>> {
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    Ok(connection.query_row(
+        "SELECT content FROM gateway_revisions WHERE resource_id = ?",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Overwrite the stored content of the revision of the resource `id`.
+fn put_content(served: &Served, id: [u8; 16], content: &[u8]) -> TestResult {
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    let changed = connection.execute(
+        "UPDATE gateway_revisions SET content = ?1 WHERE resource_id = ?2",
+        rusqlite::params![content, id],
+    )?;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+/// The resource id and read path of a new Preference of [`SUBJECT`] under
+/// `key` that weighs `dimension`.
+async fn created_row(
+    served: &Served,
+    key: &str,
+    dimension: &str,
+) -> TestResult<([u8; 16], String)> {
+    let body = preference(json!([{"dimension": dimension, "weight_micro": 5}]));
+    let (status, created) = post(served, PREFERENCES, SUBJECT, key, &body).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = Ulid::from_string(created["id"].as_str().ok_or("created id")?)?;
+    Ok((id.to_bytes(), revision_uri(PREFERENCES, &created)))
+}
+
+/// A row's content opens only as the row it was written as: two rows with
+/// their contents swapped, and one with a byte changed, are `500` with none of
+/// the text.
+#[tokio::test]
+async fn swapped_or_altered_row_content_is_never_served() -> TestResult {
+    let served = served(ALL_REVISION_OPERATIONS)?;
+    let dimensions = ["quokka_habitat", "numbat_range", "bilby_burrow"];
+    let (first, first_uri) = created_row(&served, "one", dimensions[0]).await?;
+    let (second, second_uri) = created_row(&served, "two", dimensions[1]).await?;
+    let (third, third_uri) = created_row(&served, "three", dimensions[2]).await?;
+    let first_content = content_of(&served, first)?;
+    put_content(&served, first, &content_of(&served, second)?)?;
+    put_content(&served, second, &first_content)?;
+    let mut altered = content_of(&served, third)?;
+    *altered.last_mut().ok_or("empty content")? ^= 1;
+    put_content(&served, third, &altered)?;
+    for uri in [first_uri, second_uri, third_uri] {
+        let (status, problem) = get(&served, &uri, SUBJECT).await?;
+        assert_eq!(
+            (status, code(&problem)),
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal-safe-failure"),
+            "{uri}"
+        );
+        let shown = problem.to_string();
+        for dimension in dimensions {
+            assert!(!shown.contains(dimension), "{shown}");
+        }
+    }
+    finish(served).await
+}
+
+/// The statuses of reading `uri` as its subject and as another actor.
+async fn statuses(app: &Router, uri: &str) -> TestResult<(StatusCode, StatusCode)> {
+    let (own, _) = send(app, "GET", uri, Some(SUBJECT), None, None).await?;
+    let (other, _) = send(app, "GET", uri, Some(OTHER), None, None).await?;
+    Ok((own, other))
+}
+
+/// Another actor gets `404` for a revision that its subject can't open: a
+/// damaged one, and any one when the Gateway has no key file.
+#[tokio::test]
+async fn another_actor_reads_no_revision_that_cannot_be_opened() -> TestResult {
+    let served = served(ALL_REVISION_OPERATIONS)?;
+    let (_, sound) = created_row(&served, "sound", "nature").await?;
+    let (id, damaged) = created_row(&served, "damaged", "nature").await?;
+    put_content(&served, id, &[0xff])?;
+    assert_eq!(
+        statuses(&served.app, &damaged).await?,
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND)
+    );
+
+    // The same store, served without a key file.
+    served.gateway.shutdown().await?;
+    let gateway = compose_with(&store_path(&served.directory)?, &[])?;
+    let app = app_of(&gateway);
+    assert_eq!(
+        statuses(&app, &sound).await?,
+        (StatusCode::SERVICE_UNAVAILABLE, StatusCode::NOT_FOUND)
+    );
+    assert_eq!(
+        statuses(&app, &damaged).await?,
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND)
+    );
+    gateway.shutdown().await?;
+    drop(app);
+    drop(gateway);
+    drop(served);
+    Ok(())
 }
 
 /// Copy the first stored revision to 4,094 more resources of its subject.
@@ -1104,4 +1235,89 @@ fn a_frozen_subject_is_refused_as_deleted_and_not_retryable() -> TestResult {
         ("deleted", json!(false))
     );
     Ok(())
+}
+
+/// Every byte of the store's files.
+fn stored_bytes(served: &Served) -> TestResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for entry in std::fs::read_dir(served.directory.path())? {
+        bytes.extend(std::fs::read(entry?.path())?);
+    }
+    Ok(bytes)
+}
+
+fn holds(bytes: &[u8], wanted: &[u8]) -> bool {
+    bytes.windows(wanted.len()).any(|window| window == wanted)
+}
+
+#[tokio::test]
+async fn the_store_keeps_no_revision_content_or_blind_in_the_clear() -> TestResult {
+    let served = served(ALL_REVISION_OPERATIONS)?;
+    let body = preference(json!([{"dimension": "quokka_habitat", "weight_micro": 5}]));
+    let options = option_spec(json!([
+        {"key": "coast", "label": "Visit the numbats", "tags": ["quokka_habitat"]},
+        option("city"),
+    ]));
+    for (collection, body) in [(PREFERENCES, body), (OPTION_SPECS, options)] {
+        let (status, first) = post(&served, collection, SUBJECT, "clear-1", &body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, second) = post(&served, collection, SUBJECT, "clear-2", &body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        // Equal contents have their own blinds, so their digests differ.
+        assert_ne!(blind_of(&first)?, blind_of(&second)?);
+        assert_ne!(first["digest"], second["digest"]);
+        let stored = stored_bytes(&served)?;
+        for revision in [&first, &second] {
+            let blind = blind_of(revision)?.into_array();
+            assert!(!holds(&stored, &blind));
+        }
+        for text in ["quokka_habitat", "numbats"] {
+            assert!(!holds(&stored, text.as_bytes()), "{text}");
+        }
+    }
+    // A request digest covers its blind too, so no stored one matches a guess.
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    let distinct: i64 = connection.query_row(
+        "SELECT COUNT(DISTINCT request_digest) FROM gateway_revision_requests",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(distinct, 4);
+    drop(connection);
+    finish(served).await
+}
+
+/// Without a key file nothing is stored and the rest works.
+#[tokio::test]
+async fn a_create_without_a_key_file_is_refused_and_stores_nothing() -> TestResult {
+    let served = served_with(ALL_REVISION_OPERATIONS, &[])?;
+    for (collection, body) in [
+        (
+            PREFERENCES,
+            preference(json!([{"dimension": "nature", "weight_micro": 1}])),
+        ),
+        (OPTION_SPECS, two_options()),
+    ] {
+        // The same key is refused again: the first refusal recorded nothing.
+        for _ in 0..2 {
+            let (status, problem) = post(&served, collection, SUBJECT, "keyless", &body).await?;
+            assert_eq!(
+                (status, code(&problem), problem["retryable"].clone()),
+                (StatusCode::CONFLICT, "incompatible-profile", json!(false))
+            );
+        }
+    }
+    let unknown = format!("{PREFERENCES}/{}/revisions/1", EntityId::new().inner());
+    let (status, problem) = get(&served, &unknown, SUBJECT).await?;
+    assert_eq!(
+        (status, code(&problem)),
+        (StatusCode::NOT_FOUND, "not-found-or-unavailable")
+    );
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    let rows: i64 = connection.query_row("SELECT COUNT(*) FROM gateway_revisions", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(rows, 0);
+    drop(connection);
+    finish(served).await
 }

@@ -1,7 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
 #![cfg(test)]
 use super::*;
-use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, Signer, OWNER};
+use crate::consent_read::fixtures::{
+    grant_payload, grant_payload_by, new_ledger, policy, signer, Signer, GATEWAY_WRITER, OWNER,
+};
 use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
 use crate::profile_authority::leased_consent_authority;
 use pos_core::{
@@ -55,11 +57,11 @@ fn world() -> World {
     let path = store_path(&directory);
     let store = ok(SqliteStore::open(&path));
     ok(store.plant_consent_lease_generation_for_test(LEASE));
-    let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
-    let mut ledger = ok(new_ledger(store, &[&owner, &gateway]));
+    let (writer, gateway) = (signer(GATEWAY_WRITER, 1), signer(GATEWAY, 1));
+    let mut ledger = ok(new_ledger(store, &[&writer, &gateway]));
     let (subject, grantee) = (EntityId::new(), EntityId::new());
-    let payload = ok(grant_payload(policy(subject, grantee, 1)));
-    ok(ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
+    let payload = ok(grant_payload_by(&writer, policy(subject, grantee, 1)));
+    ok(ledger.append(&writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
     World {
         path,
         _directory: directory,
@@ -178,13 +180,13 @@ fn three_grants() -> (World, ConsentRevocationRequestV1, ConsentGrantPolicyV1) {
     let path = store_path(&directory);
     let store = ok(SqliteStore::open(&path));
     ok(store.plant_consent_lease_generation_for_test(LEASE));
-    let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
-    let mut ledger = ok(new_ledger(store, &[&owner, &gateway]));
+    let (writer, gateway) = (signer(GATEWAY_WRITER, 1), signer(GATEWAY, 1));
+    let mut ledger = ok(new_ledger(store, &[&writer, &gateway]));
     let [first, second, third] = [1, 2, 3].map(|grant_seq| {
         let granted = policy(EntityId::new(), EntityId::new(), grant_seq);
-        let payload = ok(grant_payload(granted));
+        let payload = ok(grant_payload_by(&writer, granted));
         ok(ledger.append(
-            &owner,
+            &writer,
             granted.subject_id,
             EVENT_TYPE_CONSENT_GRANTED_V1,
             payload,

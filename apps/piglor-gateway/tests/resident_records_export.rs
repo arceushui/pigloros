@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::TcpStream,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
 };
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
@@ -100,8 +100,8 @@ fn assert_shows_no_mark(output: &[u8]) {
     );
 }
 
-/// Write marked rows and notes to the store, and marked files beside it, and
-/// return the errors that the port answers along the way.
+/// Write marked rows to the store, and marked files beside it, and return the
+/// errors that the port answers along the way.
 fn write_resident_records(directory: &std::path::Path, path: &str) -> TestResult<Vec<String>> {
     for name in ["resident-keys.v1", "resident-keys.v1.copy"] {
         std::fs::write(directory.join(name), [0x5A; 64])?;
@@ -112,21 +112,6 @@ fn write_resident_records(directory: &std::path::Path, path: &str) -> TestResult
     let assignment = ResidentKeyAssignmentV1::PersonSpeech { room, person };
     let read = store.resident_highest_time()?;
     store.assign_resident_key([0xA1; 16], assignment, false, read)?;
-    store.note_resident_key_file(
-        ResidentHolderV1::Gateway,
-        &ResidentFileNoteV1 {
-            file: ResidentNotedFileV1 {
-                file_id: [0xD4; 16],
-                number: std::num::NonZeroU64::new(MARKED_NUMBER),
-            },
-            logged_erasures: vec![ResidentLoggedErasureV1 {
-                request: ErasureReferenceV1::from_digest([0xE5; 32]),
-                person,
-                time: WallTime::from_micros(MARKED_NUMBER),
-            }],
-            logged_grants: Vec::new(),
-        },
-    )?;
     store.note_resident_withdrawal(&ResidentWithdrawnV1 {
         room,
         person,
@@ -149,6 +134,33 @@ fn write_resident_records(directory: &std::path::Path, path: &str) -> TestResult
         errors.push(format!("{error} {error:?}"));
     }
     Ok(errors)
+}
+
+/// Note a marked key file in the store. A host with a noted key file is served
+/// only with Local erasure.
+fn note_marked_file(path: &str) -> TestResult {
+    SqliteStore::open(path)?.note_resident_key_file(
+        ResidentHolderV1::Gateway,
+        &ResidentFileNoteV1 {
+            file: ResidentNotedFileV1 {
+                file_id: [0xD4; 16],
+                number: std::num::NonZeroU64::new(MARKED_NUMBER),
+            },
+            logged_erasures: vec![ResidentLoggedErasureV1 {
+                request: ErasureReferenceV1::from_digest([0xE5; 32]),
+                person: entity(0xC3),
+                time: WallTime::from_micros(MARKED_NUMBER),
+            }],
+            logged_grants: Vec::new(),
+        },
+    )?;
+    Ok(())
+}
+
+/// [`host`] of a store that has noted a marked key file.
+fn noted_host(path: &str) -> TestResult<(ErasureExecutionHostV1, GatewayModeBindingV1)> {
+    note_marked_file(path)?;
+    host(path)
 }
 
 fn host(path: &str) -> TestResult<(ErasureExecutionHostV1, GatewayModeBindingV1)> {
@@ -229,7 +241,7 @@ fn marked_store(directory: &std::path::Path) -> TestResult<String> {
 async fn no_answer_or_error_shows_a_resident_record() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = marked_store(directory.path())?;
-    let (second, mode) = host(&path)?;
+    let (second, mode) = noted_host(&path)?;
     let gateway = local_gateway(second, None, &mode)?;
     let app = router(AppState {
         gateway: gateway.clone(),
@@ -275,20 +287,66 @@ fn exchange(address: &str, method: &str, uri: &str, body: &str) -> TestResult<Ve
     Ok(answer)
 }
 
+/// The built Gateway serving `path`, and the standard error it prints.
+#[cfg(target_os = "linux")]
+fn serve_binary(path: &str) -> TestResult<(Serving, BufReader<ChildStderr>)> {
+    let mut serving = Serving(
+        Command::new(env!("CARGO_BIN_EXE_piglor-gateway"))
+            .args(["serve", "--profile", "gateway-mode-local-v1", "127.0.0.1:0"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let stderr = BufReader::new(serving.0.stderr.take().ok_or("no standard error")?);
+    Ok((serving, stderr))
+}
+
+/// Read what is left of the Gateway's output into `printed`, wait for it to
+/// end and check that no line it printed shows a marked value.
+#[cfg(target_os = "linux")]
+fn ended(
+    serving: &mut Serving,
+    stderr: &mut BufReader<ChildStderr>,
+    printed: &mut String,
+) -> TestResult<ExitStatus> {
+    stderr.read_to_string(printed)?;
+    let mut stdout = Vec::new();
+    serving
+        .0
+        .stdout
+        .take()
+        .ok_or("no standard output")?
+        .read_to_end(&mut stdout)?;
+    let status = serving.0.wait()?;
+    assert_shows_no_mark(printed.as_bytes());
+    assert_shows_no_mark(&stdout);
+    Ok(status)
+}
+
+/// With a noted key file the Gateway refuses to serve without Local erasure,
+/// which it prints too.
+#[cfg(target_os = "linux")]
+fn refused_once_noted(path: &str) -> TestResult {
+    note_marked_file(path)?;
+    let (mut serving, mut stderr) = serve_binary(path)?;
+    let mut refusal = String::new();
+    while !refusal.contains("listening on") && stderr.read_line(&mut refusal)? != 0 {}
+    assert!(
+        refusal.contains("serves only with --require-local-erasure"),
+        "{refusal}"
+    );
+    let status = ended(&mut serving, &mut stderr, &mut refusal)?;
+    assert!(!status.success(), "{status}: {refusal}");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn no_printed_line_of_the_served_gateway_shows_a_resident_record() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = marked_store(directory.path())?;
-    let mut serving = Serving(
-        Command::new(env!("CARGO_BIN_EXE_piglor-gateway"))
-            .args(["serve", "--profile", "gateway-mode-local-v1", "127.0.0.1:0"])
-            .arg(&path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let mut stderr = BufReader::new(serving.0.stderr.take().ok_or("no standard error")?);
+    let (mut serving, mut stderr) = serve_binary(&path)?;
     let mut printed = String::new();
     let address = loop {
         let from = printed.len();
@@ -310,17 +368,7 @@ fn no_printed_line_of_the_served_gateway_shows_a_resident_record() -> TestResult
         assert_shows_no_mark(&shown);
     }
     kill_process(Pid::from_child(&serving.0), Signal::TERM)?;
-    stderr.read_to_string(&mut printed)?;
-    let mut stdout = Vec::new();
-    serving
-        .0
-        .stdout
-        .take()
-        .ok_or("no standard output")?
-        .read_to_end(&mut stdout)?;
-    let status = serving.0.wait()?;
+    let status = ended(&mut serving, &mut stderr, &mut printed)?;
     assert!(status.success(), "{status}: {printed}");
-    assert_shows_no_mark(printed.as_bytes());
-    assert_shows_no_mark(&stdout);
-    Ok(())
+    refused_once_noted(&path)
 }

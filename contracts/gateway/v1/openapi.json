@@ -1639,7 +1639,7 @@
         "tags": [
           "preference"
         ],
-        "description": "Create revision 1 of a subject-scoped Preference or, with `parent`, the next revision of one. The Local Principal's grant must cover `preference.create` for the acting entity, which becomes the revision's subject. The revision is immutable and stored with its idempotency record and its execution-mode binding in one commit.",
+        "description": "Create revision 1 of a subject-scoped Preference or, with `parent`, the next revision of one. The Local Principal's grant must cover `preference.create` for the acting entity, which becomes the revision's subject. The revision is immutable and stored with its idempotency record and its execution-mode binding in one commit. Its content is stored encrypted under the subject's person key, which the subject's first create assigns.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -1756,7 +1756,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` (the key was used for another request) or `append-conflict` (`parent` is no longer the head).",
+            "description": "`idempotency-conflict` (the key was used for another request), `append-conflict` (`parent` is no longer the head) or `incompatible-profile`: the Gateway holds no resident keys, so it has no key to encrypt the content under. Nothing is stored.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1771,7 +1771,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: an exact retry of a request whose revision its subject erased.",
+            "description": "`deleted`: an exact retry of a request whose revision its subject erased, or whose person key is no longer active.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1822,7 +1822,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, the host cannot read the subject's erasure state, or it cannot vouch for its revocation state or record the denial evidence.",
+            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, no person key can be given or used now (as while an earlier one of the subject waits to be destroyed), the host cannot read the subject's erasure state, or it cannot vouch for its revocation state or record the denial evidence.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1947,7 +1947,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: the subject erased this revision; answered only to its subject.",
+            "description": "`deleted`: the subject erased this revision, or its person key is no longer active, as from the moment an erasure of the subject makes it pending; answered only to its subject.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1983,7 +1983,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, or the host cannot vouch for its revocation state or record the denial evidence.",
+            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable or its content cannot be decrypted now, or the host cannot vouch for its revocation state or record the denial evidence.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2013,7 +2013,7 @@
         "tags": [
           "option-spec"
         ],
-        "description": "Create revision 1 of a subject-scoped OptionSpec or, with `parent`, the next revision of one. The Local Principal's grant must cover `option-spec.create` for the acting entity, which becomes the revision's subject. The revision is immutable and stored with its idempotency record and its execution-mode binding in one commit.",
+        "description": "Create revision 1 of a subject-scoped OptionSpec or, with `parent`, the next revision of one. The Local Principal's grant must cover `option-spec.create` for the acting entity, which becomes the revision's subject. The revision is immutable and stored with its idempotency record and its execution-mode binding in one commit. Its content is stored encrypted under the subject's person key, which the subject's first create assigns.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -2130,7 +2130,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` (the key was used for another request) or `append-conflict` (`parent` is no longer the head).",
+            "description": "`idempotency-conflict` (the key was used for another request), `append-conflict` (`parent` is no longer the head) or `incompatible-profile`: the Gateway holds no resident keys, so it has no key to encrypt the content under. Nothing is stored.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2145,7 +2145,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: an exact retry of a request whose revision its subject erased.",
+            "description": "`deleted`: an exact retry of a request whose revision its subject erased, or whose person key is no longer active.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2196,7 +2196,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, the host cannot read the subject's erasure state, or it cannot vouch for its revocation state or record the denial evidence.",
+            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, no person key can be given or used now (as while an earlier one of the subject waits to be destroyed), the host cannot read the subject's erasure state, or it cannot vouch for its revocation state or record the denial evidence.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2321,7 +2321,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: the subject erased this revision; answered only to its subject.",
+            "description": "`deleted`: the subject erased this revision, or its person key is no longer active, as from the moment an erasure of the subject makes it pending; answered only to its subject.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2357,7 +2357,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, or the host cannot vouch for its revocation state or record the denial evidence.",
+            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable or its content cannot be decrypted now, or the host cannot vouch for its revocation state or record the denial evidence.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4958,7 +4958,7 @@
         "tags": [
           "erasure"
         ],
-        "description": "Request the erasure of the acting subject's own data in one destruction-eligible scope class, under the `erasure.request` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the root Timelines the actor created and their Forks. The operation is consent-exempt. A malformed body, a body whose `impact_acknowledged` is not `true` and a missing or malformed `Idempotency-Key` are `400 invalid-request` before the authority decision; after the decision a scope class the deployment always retains is `400 erasure-scope-retained`. The `202` admission receipt names the erasure (`request_id` = `operation_id` = the `erasure_id`, derived from the Principal, the actor and the key), the BLAKE3 digest of the key, and binds the policy, the trust bundle and the execution-mode profile of the submission; an exact retry answers the same receipt bytes, also after a restart, a bundle rotation or a mode migration. The receipt never claims that anything was erased: `getErasure` reports the progress. A Gateway without a Local erasure composition answers `503`, and while the operator has closed erasure admissions a fresh request is `503 erasure-admissions-closed`.",
+        "description": "Request the erasure of the acting subject's own data in one destruction-eligible scope class, under the `erasure.request` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the root Timelines the actor created and their Forks. The operation is consent-exempt. A malformed body, a body whose `impact_acknowledged` is not `true` and a missing or malformed `Idempotency-Key` are `400 invalid-request` before the authority decision; after the decision a scope class the deployment always retains is `400 erasure-scope-retained`. The `202` admission receipt names the erasure (`request_id` = `operation_id` = the `erasure_id`, derived from the Principal, the actor and the key), the BLAKE3 digest of the key, and binds the policy, the trust bundle and the execution-mode profile of the submission; an exact retry answers the same receipt bytes, also after a restart, a bundle rotation or a mode migration. The receipt never claims that anything was erased: `getErasure` reports the progress. A Gateway without a Local erasure composition answers `503`, and while the operator has closed erasure admissions a fresh request is `503 erasure-admissions-closed`. The erasure leaves the actor's Events in Timelines the actor did not create, the actor's Forks of other subjects' Timelines, imported Timelines, Events by others about the actor and the host's consent and authority records. On a host with resident keys, the erased person's id also goes into the key file's deletion log: with the deletion of a key of the person, or else at the next start of the Gateway that finds room for it, and until then putting back an older database does not ask for the erasure again. It stays there until 365 days after a confirmed copy first held it, longer while the database has not noted that copy, and counted anew after a restore.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5938,7 +5938,8 @@
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
               "origin-refused",
-              "preview-not-ready"
+              "preview-not-ready",
+              "erasure-repeat-required"
             ]
           },
           "schema_id": {
@@ -7615,7 +7616,7 @@
       "PreferenceRevision": {
         "$id": "urn:pigloros:gateway:v1:schema:preference-revision",
         "type": "object",
-        "description": "One immutable subject-scoped Preference revision, answered only to its subject: any other caller gets the same `404 not-found-or-unavailable` as for an unknown revision. A revision its subject erased answers `410 deleted` to that subject from a payload-free tombstone and `404 not-found-or-unavailable` to everyone else; no erased value is reconstructed. `provenance.origin` is `principal-authored`, and `mode_profile` is the binding the producing commit recorded. `provenance.digest` is BLAKE3 of `PiglorOS.GatewayRevisionProvenance.v1`, a 0x00 byte and the deterministic CBOR array `[origin, principal_id, subject_entity_id, mode_profile_id, mode_profile_digest, binding_epoch, digest]` (text, ULIDs and lower-case hex digests, `binding_epoch` an unsigned integer): the authoring Principal (`Session.principal.principal_id`) and the execution-mode binding the producing commit recorded.",
+        "description": "One immutable subject-scoped Preference revision, answered only to its subject: any other caller gets the same `404 not-found-or-unavailable` as for an unknown revision. A revision its subject erased answers `410 deleted` to that subject from a payload-free tombstone and `404 not-found-or-unavailable` to everyone else; no erased value is reconstructed. The store keeps the content encrypted under the subject's person key; a revision whose key is no longer active, as from the moment an erasure of the subject makes it pending, answers like an erased one. `provenance.origin` is `principal-authored`, and `mode_profile` is the binding the producing commit recorded. `provenance.digest` is BLAKE3 of `PiglorOS.GatewayRevisionProvenance.v1`, a 0x00 byte and the deterministic CBOR array `[origin, principal_id, subject_entity_id, mode_profile_id, mode_profile_digest, binding_epoch, digest]` (text, ULIDs and lower-case hex digests, `binding_epoch` an unsigned integer): the authoring Principal (`Session.principal.principal_id`) and the execution-mode binding the producing commit recorded.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -7681,7 +7682,14 @@
           },
           "digest": {
             "$ref": "urn:pigloros:gateway:v1:schema:digest",
-            "description": "BLAKE3 of the ASCII domain tag `PiglorOS.GatewayPreferenceRevision.v1` followed by a 0x00 byte and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, weights]` (IDs as canonical ULID text, `parent_revision` null for revision 1), where each weight is `[dimension, weight_micro]`, ordered by `dimension`. A `revision-ref` names a revision by its `id`, `revision` and this digest."
+            "description": "BLAKE3 of the ASCII domain tag `PiglorOS.GatewayPreferenceRevision.v2` followed by a 0x00 byte and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, weights, blind]` (IDs as canonical ULID text, `parent_revision` null for revision 1, `blind` the 32 bytes of the member `blind` as a byte string). A revision shown without `blind` keeps the earlier rule: the tag ends in `.v1` and the array has no `blind`. In the array, each weight is `[dimension, weight_micro]`, ordered by `dimension`. A `revision-ref` names a revision by its `id`, `revision` and this digest."
+          },
+          "blind": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "32 random bytes of the revision in lower-case hex, the last element of its canonical bytes, so that its `digest` says nothing about a guessed content. Every revision this Gateway makes has it."
           }
         },
         "unevaluatedProperties": false
@@ -7767,7 +7775,7 @@
       "OptionSpecRevision": {
         "$id": "urn:pigloros:gateway:v1:schema:option-spec-revision",
         "type": "object",
-        "description": "One immutable subject-scoped OptionSpec revision, answered only to its subject: any other caller gets the same `404 not-found-or-unavailable` as for an unknown revision. A revision its subject erased answers `410 deleted` to that subject from a payload-free tombstone and `404 not-found-or-unavailable` to everyone else; no erased value is reconstructed. `provenance.origin` is `principal-authored`, and `mode_profile` is the binding the producing commit recorded. `provenance.digest` is BLAKE3 of `PiglorOS.GatewayRevisionProvenance.v1`, a 0x00 byte and the deterministic CBOR array `[origin, principal_id, subject_entity_id, mode_profile_id, mode_profile_digest, binding_epoch, digest]` (text, ULIDs and lower-case hex digests, `binding_epoch` an unsigned integer): the authoring Principal (`Session.principal.principal_id`) and the execution-mode binding the producing commit recorded.",
+        "description": "One immutable subject-scoped OptionSpec revision, answered only to its subject: any other caller gets the same `404 not-found-or-unavailable` as for an unknown revision. A revision its subject erased answers `410 deleted` to that subject from a payload-free tombstone and `404 not-found-or-unavailable` to everyone else; no erased value is reconstructed. The store keeps the content encrypted under the subject's person key; a revision whose key is no longer active, as from the moment an erasure of the subject makes it pending, answers like an erased one. `provenance.origin` is `principal-authored`, and `mode_profile` is the binding the producing commit recorded. `provenance.digest` is BLAKE3 of `PiglorOS.GatewayRevisionProvenance.v1`, a 0x00 byte and the deterministic CBOR array `[origin, principal_id, subject_entity_id, mode_profile_id, mode_profile_digest, binding_epoch, digest]` (text, ULIDs and lower-case hex digests, `binding_epoch` an unsigned integer): the authoring Principal (`Session.principal.principal_id`) and the execution-mode binding the producing commit recorded.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -7867,7 +7875,14 @@
           },
           "digest": {
             "$ref": "urn:pigloros:gateway:v1:schema:digest",
-            "description": "BLAKE3 of the ASCII domain tag `PiglorOS.GatewayOptionSpecRevision.v1` followed by a 0x00 byte and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, options]` (IDs as canonical ULID text, `parent_revision` null for revision 1), where each option is `[key, label, tags, lean_hint_micro, coordinates]` in revision order, with `tags` in byte order, `lean_hint_micro` null when absent and `coordinates` the array `[x_micro, z_micro]` or null. A `revision-ref` names a revision by its `id`, `revision` and this digest."
+            "description": "BLAKE3 of the ASCII domain tag `PiglorOS.GatewayOptionSpecRevision.v2` followed by a 0x00 byte and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, options, blind]` (IDs as canonical ULID text, `parent_revision` null for revision 1, `blind` the 32 bytes of the member `blind` as a byte string). A revision shown without `blind` keeps the earlier rule: the tag ends in `.v1` and the array has no `blind`. In the array, each option is `[key, label, tags, lean_hint_micro, coordinates]` in revision order, with `tags` in byte order, `lean_hint_micro` null when absent and `coordinates` the array `[x_micro, z_micro]` or null. A `revision-ref` names a revision by its `id`, `revision` and this digest."
+          },
+          "blind": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "32 random bytes of the revision in lower-case hex, the last element of its canonical bytes, so that its `digest` says nothing about a guessed content. Every revision this Gateway makes has it."
           }
         },
         "unevaluatedProperties": false
@@ -10519,7 +10534,7 @@
       "Erasure": {
         "$id": "urn:pigloros:gateway:v1:schema:erasure",
         "type": "object",
-        "description": "The authenticated subject's own erasure. `state` is the lifecycle of its verified ERS1 head; `generation` is the head's ERS1 ordinal times 2^16 plus the acknowledgements committed in the active attempt; every attempt closes with a new ERS1 state, so it never decreases; `provenance.digest` is the raw ERS1 state digest; `redaction_generation` is the store-wide count of committed client-cache redaction generations, which never decreases; `mode_profile` is the execution-mode binding the erasure was submitted under. `acknowledgements.required` counts the frozen obligations (0 before the access freeze) and `positive` the positive acknowledgements of the effective inventory, also per acknowledgement class in `classes`. The erasure lifecycle is monotonic, a `complete` erasure has as many positive acknowledgements as required, destroyed values are never reconstructed and the ReplayClaim never strengthens: these are runtime obligations that a single document cannot show, not schema rules.",
+        "description": "The authenticated subject's own erasure. `state` is the lifecycle of its verified ERS1 head; `generation` is the head's ERS1 ordinal times 2^16 plus the acknowledgements committed in the active attempt; every attempt closes with a new ERS1 state, so it never decreases; `provenance.digest` is the raw ERS1 state digest; `redaction_generation` is the store-wide count of committed client-cache redaction generations, which never decreases; `mode_profile` is the execution-mode binding the erasure was submitted under. A Gateway with resident keys also answers `deletion_final`. `acknowledgements.required` counts the frozen obligations (0 before the access freeze) and `positive` the positive acknowledgements of the effective inventory, also per acknowledgement class in `classes`. The erasure lifecycle is monotonic, a `complete` erasure has as many positive acknowledgements as required, destroyed values are never reconstructed and the ReplayClaim never strengthens: these are runtime obligations that a single document cannot show, not schema rules.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10639,6 +10654,10 @@
             "minimum": 0,
             "maximum": 9007199254740991,
             "description": "The store-wide count of committed client-cache redaction generations across all subjects and erasures. It never decreases and starts at zero. A Gateway with a Local erasure composition includes it. Clients compare it with the last value they saw and re-read before trusting a cached copy when it increases."
+          },
+          "deletion_final": {
+            "type": "boolean",
+            "description": "Whether the deletion is final: the erasure has its first receipt and is logged in the key file's deletion log, and every entry of it there is held by a confirmed copy of the key file, or by the key file standing in until the first copy is begun. Only a Gateway with resident keys answers it. An erasure that deleted no key of the person has its entry only after the next start of the Gateway that finds room for it, and reads false until then."
           }
         },
         "unevaluatedProperties": false

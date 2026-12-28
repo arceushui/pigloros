@@ -33,9 +33,12 @@ use pos_core::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::num::NonZeroU64;
 
+use crate::resident_keys::person::ensure_sealed_revision;
+
 use super::{
     gateway_mode_binding::{read_binding, sql_integer, SqlEpochV1},
-    normalize_schema_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+    normalize_schema_sql, sqlite_load_key_registry, SqliteSchemaColumn, SqliteSchemaTable,
+    SqliteStore,
 };
 
 /// One subject index: its name, its table and its idempotent `CREATE`
@@ -464,6 +467,18 @@ fn insert_within_limit(
     })
 }
 
+/// Refuses content that isn't a row of `draft` under an active person key,
+/// as the registry of the open transaction holds it.
+fn sealed_under(
+    conn: &Connection,
+    draft: &GatewayRevisionDraftV1,
+    parent: Option<&GatewayRevisionStateV1>,
+) -> Result<(), GatewayRevisionErrorV1> {
+    sqlite_load_key_registry(conn)
+        .or(Err(GatewayRevisionErrorV1::Unavailable))
+        .and_then(|registry| ensure_sealed_revision(&registry.unwrap_or_default(), draft, parent))
+}
+
 /// Admit a fresh request under the persisted binding and record it.
 fn admit(
     conn: &Connection,
@@ -481,6 +496,7 @@ fn admit(
                     read_head(conn, draft).and_then(|head| {
                         match parent.and_then(|parent| {
                             admit_gateway_revision_v1(draft, parent.as_ref(), head)
+                                .and_then(|()| sealed_under(conn, draft, parent.as_ref()))
                         }) {
                             Ok(()) => insert_within_limit(conn, draft, mode),
                             Err(error) => Ok(Err(error)),
@@ -686,20 +702,14 @@ impl SqliteStore {
         })
     }
 
-    /// Erase `keys` in one `BEGIN IMMEDIATE` transaction under
-    /// `secure_delete`, then restore the connection's setting and truncate
-    /// the write-ahead log.
-    fn erase_revision_keys(
-        &self,
-        keys: &[GatewayRevisionKeyV1],
-    ) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1> {
+    /// Run `erase`, which turns `secure_delete` on, then truncate the
+    /// write-ahead log and restore the connection's setting.
+    pub(super) fn erasing_securely<T>(&mut self, erase: impl FnOnce(&mut Self) -> T) -> T {
         let previous = self
             .conn
             .query_row("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
             .unwrap_or(0);
-        let erased = revision_transaction(&self.conn, "PRAGMA secure_delete=ON", |conn| {
-            erase_all_in_transaction(conn, keys)
-        });
+        let erased = erase(self);
         drop(
             self.conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())),
@@ -709,6 +719,49 @@ impl SqliteStore {
                 .execute_batch(&format!("PRAGMA secure_delete={previous}")),
         );
         erased
+    }
+
+    /// Erase `keys` in one `BEGIN IMMEDIATE` transaction under
+    /// `secure_delete`, then restore the connection's setting and truncate
+    /// the write-ahead log.
+    fn erase_revision_keys(
+        &mut self,
+        keys: &[GatewayRevisionKeyV1],
+    ) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1> {
+        self.erasing_securely(|store| {
+            revision_transaction(&store.conn, "PRAGMA secure_delete=ON", |conn| {
+                erase_all_in_transaction(conn, keys)
+            })
+        })
+    }
+
+    /// Turn every stored revision of `subject` into its tombstone inside the
+    /// caller's transaction, and answer how many there were.
+    pub(super) fn tombstone_subject_revisions(&self, subject: EntityId) -> rusqlite::Result<usize> {
+        let subject = subject.inner().to_bytes();
+        self.conn
+            .execute(
+                "INSERT INTO gateway_revision_tombstones
+                 (kind, resource_id, revision, subject, digest)
+                 SELECT kind, resource_id, revision, subject, digest
+                 FROM gateway_revisions WHERE subject = ?1",
+                params![subject],
+            )
+            .and_then(|_| {
+                self.conn.execute(
+                    "UPDATE gateway_revision_requests SET request_digest = ?2
+                     WHERE (kind, resource_id, revision) IN
+                         (SELECT kind, resource_id, revision
+                          FROM gateway_revisions WHERE subject = ?1)",
+                    params![subject, ERASED_GATEWAY_REVISION_REQUEST_DIGEST],
+                )
+            })
+            .and_then(|_| {
+                self.conn.execute(
+                    "DELETE FROM gateway_revisions WHERE subject = ?1",
+                    params![subject],
+                )
+            })
     }
 }
 
@@ -723,11 +776,37 @@ impl GatewayRevisionPortV1 for SqliteStore {
         })
     }
 
+    fn gateway_revision_of_request(
+        &mut self,
+        draft: &GatewayRevisionDraftV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        settle(read_request(&self.conn, draft).and_then(|stored| {
+            stored.map_or(Ok(Ok(None)), |(resource_id, revision, _)| {
+                let kind = draft.idempotency().kind();
+                let key = GatewayRevisionKeyV1::new(kind, resource_id, revision.0);
+                read_state(&self.conn, key).map(|state| {
+                    state.and_then(|state| {
+                        state.ok_or(GatewayRevisionErrorV1::InvalidRecord).map(Some)
+                    })
+                })
+            })
+        }))
+    }
+
     fn load_gateway_revision(
         &self,
         key: GatewayRevisionKeyV1,
     ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
         settle(read_state(&self.conn, key))
+    }
+
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        self.load_gateway_revision(key)
+            .map(|state| state.filter(|state| state.tombstone().subject() == subject))
     }
 
     fn gateway_revisions_of_subject(
@@ -777,6 +856,19 @@ mod tests {
             &mut store,
             pos_core::GatewayModeBindingHostV1::new().authorize_bind(profile),
         ));
+        let subject = EntityId::new();
+        let read = ok(pos_core::ResidentKeyStorePortV1::resident_highest_time(
+            &store,
+        ));
+        let epoch = ok(
+            pos_core::ResidentKeyStorePortV1::assign_resident_person_key(
+                &mut store,
+                [8; 16],
+                subject,
+                pos_core::Hash::from_bytes([8; 32]),
+                read,
+            ),
+        );
         let draft = ok(GatewayRevisionDraftV1::try_new(
             pos_core::GatewayRevisionIdempotencyV1::new(
                 [1; 16],
@@ -786,11 +878,24 @@ mod tests {
             ),
             [4; 16],
             None,
-            EntityId::new(),
+            subject,
             [5; 32],
             vec![6],
         ));
         let key = draft.key();
+        let material = ok(pos_crypto::resident::keys::ResidentKeyV1::new(
+            [8; 16], [9; 32],
+        ));
+        let row = ok(pos_crypto::person_record::PersonRowV1::encrypt(
+            pos_crypto::person_record::PersonKeyV1 {
+                key: &material,
+                person: subject,
+                epoch,
+            },
+            key,
+            draft.content(),
+        ));
+        let draft = ok(draft.with_content(row.as_bytes().to_vec()));
         ok(store.commit_gateway_revision(draft));
         let setting = |store: &SqliteStore| {
             ok(store

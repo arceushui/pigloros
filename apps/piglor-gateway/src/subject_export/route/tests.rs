@@ -35,7 +35,7 @@ use crate::{
         ExportLimitsV1,
     },
     local_principal::{
-        local_gateway, owner_seed::seed_owner_grants, provision_on_host, LocalConsentDraftV1,
+        local_gateway, owner_seed::seed_gateway_grants, provision_on_host, LocalConsentDraftV1,
         LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
     mode_profile::{
@@ -220,7 +220,7 @@ async fn served_over(
     };
     let standard = || host(GatewayHostStoreV1::Standard);
     provision_on_host(&mut standard().must(), provision).must();
-    seed_owner_grants(&path, provision).must();
+    seed_gateway_grants(&path, provision).must();
     provision_on_host(&mut standard().must(), provision).must();
     prepare(&path);
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);

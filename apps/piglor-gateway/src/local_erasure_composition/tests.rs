@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use pos_core::{
-    EntityId, ErasureLifecycleV1, ErasureReferenceV1, ErasureScopeV1, OwnerIdV1, PrincipalRefV1,
+    EntityId, ErasureLifecycleV1, ErasureReferenceV1, ErasureScopeV1, LocalErasureBundleV1,
+    OwnerIdV1, PrincipalRefV1,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::deployment_trust::{
@@ -29,7 +30,7 @@ use pos_store::StoreConfig;
 use ulid::Ulid;
 
 use super::{
-    log_wake, wake_once, LocalErasureDriverTaskV1, LocalErasureServeErrorV1,
+    log_wake, resident_source, wake_once, LocalErasureDriverTaskV1, LocalErasureServeErrorV1,
     LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
 };
 use crate::authorization::GatewayOperationV1;
@@ -42,7 +43,7 @@ use crate::local_erasure_signing_fixture::{
 };
 use crate::local_fork_authentication::MANAGED_CREDENTIAL_NAMES;
 use crate::local_principal::{
-    local_gateway, owner_seed::seed_owner_grants, provision_on_host, LocalPrincipalProvisionV1,
+    local_gateway, owner_seed::seed_gateway_grants, provision_on_host, LocalPrincipalProvisionV1,
 };
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::startup::{open_recovered_erasure_host, GatewayHostStoreV1};
@@ -132,6 +133,26 @@ impl World {
                 (RELEASE_TRUST_CREDENTIAL_NAME, release),
             ],
         )
+    }
+
+    /// The credentials that read the bundle, without a signer.
+    pub(crate) const fn trust_credentials(&self) -> [(&'static str, &[u8]); 3] {
+        [
+            (LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, self.bundle.as_slice()),
+            (
+                LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
+                self.signature.as_slice(),
+            ),
+            (
+                RELEASE_TRUST_CREDENTIAL_NAME,
+                self.deployment.release.as_bytes(),
+            ),
+        ]
+    }
+
+    /// The trust state store of this world's deployment.
+    pub(crate) fn trust_state(&self) -> &Path {
+        &self.deployment.state
     }
 
     /// The serve inputs over this world's store and trust state.
@@ -250,6 +271,21 @@ async fn without_the_flag_the_composition_stays_closed() -> TestResult {
     driver.stop().await;
     assert!(gateway.shutdown().await.is_ok());
     drop(gateway);
+    Ok(())
+}
+
+/// The status of the resident keys says how long the bundle holds.
+#[test]
+fn the_resident_keys_take_the_bundles_expiry() -> TestResult {
+    let world = World::new()?;
+    let mut bundle = LocalErasureBundleV1::from_canonical_cbor(&world.bundle)?;
+    bundle.expiry = 1_900_000_000;
+    let inputs = world.inputs(Path::new("/credentials"));
+    let source = resident_source(&inputs, &bundle.to_canonical_cbor()?);
+    assert_eq!(source.bundle_expiry, 1_900_000_000);
+    assert_eq!(source.credential_directory, Path::new("/credentials"));
+    assert_eq!(source.second_place, None);
+    assert_eq!(resident_source(&inputs, b"no bundle").bundle_expiry, 0);
     Ok(())
 }
 
@@ -529,7 +565,7 @@ pub(crate) fn erasure_world_provisioned(
     )?;
     provision_on_host(&mut host, provision)?;
     drop(host);
-    seed_owner_grants(&fixture.path, provision)?;
+    seed_gateway_grants(&fixture.path, provision)?;
     let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: fixture.path.clone(),

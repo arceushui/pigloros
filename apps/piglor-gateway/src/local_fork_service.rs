@@ -19,6 +19,7 @@ use pos_store::{
     ForkEventPermitIssuerV1, StoreConfig,
 };
 
+use crate::resident_keys::served_credential_name;
 use crate::{
     executor::ForkAdmissionSlotV1,
     local_erasure_composition::{
@@ -102,6 +103,8 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     /// credentials share the validated directory; `None` composes the
     /// closed erasure authority.
     pub local_erasure_trust_state: Option<&'a Path>,
+    /// The directory that the resident keys' copy goes to, if one is named.
+    pub resident_second_place: Option<&'a Path>,
 }
 
 /// Read the managed Fork-admission credentials and select the erasure
@@ -116,8 +119,13 @@ fn managed_credentials_and_erasure(
     } else {
         &[]
     };
+    let alongside: Vec<&str> = alongside
+        .iter()
+        .copied()
+        .chain(served_credential_name(deployment.credential_directory))
+        .collect();
     let credentials =
-        load_local_fork_admission_credentials(deployment.credential_directory, alongside)?;
+        load_local_fork_admission_credentials(deployment.credential_directory, &alongside)?;
     let erasure =
         LocalErasureServeV1::for_serve(deployment.local_erasure_trust_state.map(|trust_state| {
             LocalErasureServeInputsV1 {
@@ -126,7 +134,8 @@ fn managed_credentials_and_erasure(
                 trust_state,
                 with_fork_authority: true,
             }
-        }))?;
+        }))?
+        .naming_second_place(deployment.resident_second_place);
     Ok((credentials, erasure))
 }
 
@@ -158,8 +167,17 @@ pub async fn serve_managed_local_fork_admission(
         erasure.composition(),
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
-    let erasure = erasure.start(&mut host);
-    let ledger = deployment.ledger.load(&piglor_ledger::today_utc())?;
+    let (erasure, ledger) = erasure
+        .hold_resident_keys(&mut host)
+        .map_err(ServeError::from)
+        .map(|erasure| erasure.start(&mut host))
+        .and_then(|erasure| {
+            deployment
+                .ledger
+                .load(&piglor_ledger::today_utc())
+                .map(|ledger| (erasure, ledger))
+                .map_err(ServeError::from)
+        })?;
     serve_local_fork_admission(
         LocalForkAdmissionStartV1 {
             host,
@@ -380,7 +398,8 @@ fn open_with_credentials(
         mode.stale_signal(),
         gateway.host_timelines(),
         gateway.counterfactual_timelines(),
-    );
+    )
+    .gated_by(gateway.repeat_gate());
     Ok((gateway, coordinator))
 }
 
@@ -450,15 +469,18 @@ async fn serve_started(
     let socket_path = mode
         .fork_admission_socket()
         .ok_or_else(|| io::Error::other("the bound composition has no Fork-admission socket"));
+    let sinks = start_sinks(&gateway);
+    // The driver binds what the listener's repeat gate reads, so it starts
+    // first.
+    let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let listener = match socket_path.and_then(|path| start_listener(coordinator, path)) {
         Ok(listener) => listener,
         Err(error) => {
             worker.stop().await;
+            driver.stop().await;
             return stop_after_bind_failure(&gateway, error).await;
         }
     };
-    let sinks = start_sinks(&gateway);
-    let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(tcp.local_addr().unwrap_or(addr));
     let serve_result = axum::serve(tcp, app)
@@ -631,6 +653,7 @@ pub mod tests {
             MAX_CLASSIFIER_PROFILE_BYTES,
         },
         local_fork_coordinator::LocalForkDeliveryJournalV1,
+        resident_service::ResidentPathsV1,
     };
     use axum::{
         body::Body,
@@ -914,6 +937,41 @@ pub mod tests {
         provision_bound_store(sqlite_path, &current_peer_credentials()?)
     }
 
+    /// The host of `deployment`, bound to its mode, with `erasure` holding
+    /// the resident keys at `resident_paths`. Without them it holds none:
+    /// the keys of the default paths are the host's own.
+    fn bound_managed_host(
+        deployment: ManagedLocalForkAdmissionV1<'_>,
+        mut erasure: LocalErasureServeV1,
+        resident_paths: Option<ResidentPathsV1>,
+        limits: pos_core::ErasureRecoveryLimitsV1,
+    ) -> io::Result<(
+        ErasureExecutionHostV1,
+        GatewayModeBindingV1,
+        LocalErasureServeV1,
+    )> {
+        let held = resident_paths.is_some();
+        if let Some((source, paths)) = erasure.resident.as_mut().zip(resident_paths) {
+            source.paths = paths;
+        }
+        let mut host = ErasureExecutionHostV1::open_with_authority(
+            StoreConfig::Sqlite {
+                path: deployment.sqlite_path.to_owned(),
+            },
+            erasure.composition(),
+            limits,
+        )
+        .map_err(crate::startup::erasure_host_failure)?;
+        let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)
+            .map_err(io::Error::other)?;
+        if held {
+            erasure = erasure
+                .hold_resident_keys(&mut host)
+                .map_err(io::Error::other)?;
+        }
+        Ok((host, mode, erasure))
+    }
+
     /// The managed serve with `--require-local-erasure` of the store at
     /// `sqlite_path`, up to its TCP bind, over a host recovered with
     /// `limits`.
@@ -929,7 +987,7 @@ pub mod tests {
     pub(crate) fn start_managed_for_test(
         sqlite_path: &str,
         (credential_directory, trust_state): (&Path, &Path),
-        socket: &Path,
+        (socket, resident_paths): (&Path, Option<ResidentPathsV1>),
         limits: pos_core::ErasureRecoveryLimitsV1,
     ) -> io::Result<(Gateway, LocalForkAdmissionListenerV1, LocalErasureStartV1)> {
         let deployment = ManagedLocalForkAdmissionV1 {
@@ -940,19 +998,12 @@ pub mod tests {
             owntracks_owner_key: None,
             ledger: LedgerConfig::new(None, false),
             local_erasure_trust_state: Some(trust_state),
+            resident_second_place: None,
         };
         let (LocalForkAdmissionCredentialsV1 { profile, .. }, erasure) =
             managed_credentials_and_erasure(&deployment).map_err(io::Error::other)?;
-        let mut host = ErasureExecutionHostV1::open_with_authority(
-            StoreConfig::Sqlite {
-                path: sqlite_path.to_owned(),
-            },
-            erasure.composition(),
-            limits,
-        )
-        .map_err(crate::startup::erasure_host_failure)?;
-        let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)
-            .map_err(io::Error::other)?;
+        let (mut host, mode, erasure) =
+            bound_managed_host(deployment, erasure, resident_paths, limits)?;
         let erasure = erasure.start(&mut host);
         let (gateway, coordinator) =
             open_with_credentials(host, (current_peer_credentials()?, profile), None, &mode)?;
@@ -2459,6 +2510,7 @@ pub mod tests {
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: None,
+                resident_second_place: None,
             },
             shutdown,
         )
@@ -2972,6 +3024,38 @@ pub mod tests {
         }
     }
 
+    /// A Ledger source that can't be read refuses the serve before the socket
+    /// is bound.
+    #[tokio::test]
+    async fn serve_refuses_a_ledger_source_that_cannot_be_read() -> TestResult {
+        let world = unprovisioned_world()?;
+        let credentials = protected_credential_directory(world.runtime.path())?;
+        protected_credentials(&credentials, [7; 32], [8; 32])?;
+        bind_world(&world)?;
+        provision_local_fork_admission_authority(world.path()?, &credentials)?;
+        install_profile(&credentials, &profile_bytes(&[7])?)?;
+        let ledger = world.runtime.path().join("no-ledger");
+        let refused = serve_managed_local_fork_admission(
+            ManagedLocalForkAdmissionV1 {
+                sqlite_path: world.path()?,
+                credential_directory: &credentials,
+                profile: GatewayModeProfileIdV1::Local,
+                composition: fork_composition(&world.socket),
+                owntracks_owner_key: None,
+                ledger: LedgerConfig::new(Some(ledger), false),
+                local_erasure_trust_state: None,
+                resident_second_place: None,
+            },
+            async {},
+        )
+        .await
+        .err()
+        .ok_or("served without its ledger")?;
+        assert!(refused.is::<pos_plugin_ledger::LedgerError>(), "{refused}");
+        assert!(!world.socket.exists());
+        Ok(())
+    }
+
     /// The managed serve sequence of `main` with `--require-local-erasure`,
     /// on the test world's paths.
     async fn serve_with_local_erasure_for_test(
@@ -2988,6 +3072,7 @@ pub mod tests {
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: Some(trust_state),
+                resident_second_place: None,
             },
             async {},
         )

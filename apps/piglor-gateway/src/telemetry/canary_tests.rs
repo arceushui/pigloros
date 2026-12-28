@@ -64,11 +64,13 @@ fn served(directory: &tempfile::TempDir, mode: GatewayModeProfileIdV1) -> TestRe
     )?;
     provision_local_principal(&mut SqliteStore::open(&path)?, &provision)?;
     let binding = test_binding(mode, []);
-    let host = open_recovered_erasure_host(
+    let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite { path },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
+    // A Preference is encrypted under its actor's person key.
+    host.assign_test_person_key(EntityId::from_ulid(id(ACTOR)?))?;
     Ok(local_gateway(
         test_attach_host(host, &binding),
         None,
@@ -158,7 +160,8 @@ async fn paired_run(
     let signals = format!("/v1/timelines/{TIMELINE}/signals");
     post(&app, "/v1/timelines", secret, &json!({"name": secret})).await?;
     post(&app, &signals, secret, &signal(secret)).await?;
-    post(&app, "/v1/preferences", secret, &preference(secret)).await?;
+    let (status, _) = post(&app, "/v1/preferences", secret, &preference(secret)).await?;
+    assert_eq!(status, StatusCode::CREATED);
     let truncated = format!("{{\"name\":\"{secret}");
     send(&app, ("POST", "/v1/timelines"), &[], truncated).await?;
     let secrets = [("authorization", secret)];

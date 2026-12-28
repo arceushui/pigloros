@@ -10,7 +10,7 @@ use pos_store::{sqlite::SqliteStore, StoreConfig};
 use tokio::sync::broadcast;
 
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, policy, signer, Ledger, Signer, TestResult, OWNER,
+    grant_payload_by, new_ledger, policy, signer, Ledger, Signer, TestResult, GATEWAY_WRITER,
 };
 use crate::executor::{self, StoreExecutorError};
 use crate::{
@@ -40,14 +40,14 @@ fn temp_store_path() -> TestResult<(tempfile::TempDir, String)> {
 }
 
 fn seeded_ledger(path: &str) -> TestResult<(Ledger<SqliteStore>, Signer)> {
-    let writer = signer(OWNER, 1);
+    let writer = signer(GATEWAY_WRITER, 1);
     let ledger = new_ledger(SqliteStore::open(path)?, &[&writer])?;
     Ok((ledger, writer))
 }
 
 fn append_grant(ledger: &mut Ledger<SqliteStore>, writer: &Signer) -> TestResult<EntityId> {
     let subject = EntityId::new();
-    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
+    let payload = grant_payload_by(writer, policy(subject, EntityId::new(), 1))?;
     ledger.append(writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
     Ok(subject)
 }

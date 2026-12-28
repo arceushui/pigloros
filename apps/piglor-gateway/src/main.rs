@@ -34,7 +34,9 @@ use piglor_gateway::local_fork_service::{
 };
 use piglor_gateway::local_principal::local_gateway;
 #[cfg(target_os = "linux")]
-use piglor_gateway::local_principal::provision_local_principal_from_credentials;
+use piglor_gateway::local_principal::{
+    provision_local_principal_from_credentials, ProvisionOutcomeV1,
+};
 use piglor_gateway::mode_profile::{
     bind_gateway_mode_v1, migrate_gateway_mode_v1, verify_gateway_serve_composition_v1,
     GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayNetworkGrantV1,
@@ -57,6 +59,8 @@ use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1,
     ResidentOutcomeV1, ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
+#[cfg(target_os = "linux")]
+use piglor_gateway::resident_service::{prepare_resident_serve, ResidentPathsV1};
 #[cfg(target_os = "linux")]
 use piglor_gateway::startup::bind_with_counterfactual_worker;
 use piglor_gateway::startup::{
@@ -126,9 +130,9 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--resident-second-place <directory>]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -648,8 +652,9 @@ fn migrate_store_mode(
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
-/// <sqlite-path>` and `provision-world-bodies <sqlite-path>`: one-shot
-/// provisioning, only under each command's systemd unit.
+/// <sqlite-path> [--resident-second-place <directory>]` and
+/// `provision-world-bodies <sqlite-path>`: one-shot provisioning, only under
+/// each command's systemd unit.
 fn provision_command(
     command: &str,
     args: &[String],
@@ -660,10 +665,9 @@ fn provision_command(
         let Some(sqlite_path) = args.get(2) else {
             return Err(format!("{command} requires an SQLite path").into());
         };
-        if args.len() != 3 {
-            return Err(format!("{command} accepts exactly an SQLite path").into());
-        }
-        provision_store(command, sqlite_path, credential_directory)
+        second_place_argument(command, &args[3..]).and_then(|second_place| {
+            provision_store(command, sqlite_path, second_place, credential_directory)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -672,27 +676,75 @@ fn provision_command(
     }
 }
 
-/// Provisions the store at a `SQLite` path from a credential directory.
+/// The second place that `provision-local-principal` may name after the store
+/// path. The other commands take the store path alone.
 #[cfg(target_os = "linux")]
-type StoreProvisioner = fn(&str, &Path) -> std::io::Result<()>;
+fn second_place_argument<'a>(
+    command: &str,
+    rest: &'a [String],
+) -> Result<Option<&'a Path>, RunError> {
+    match rest {
+        [] => Ok(None),
+        [flag, directory]
+            if command == "provision-local-principal" && flag == "--resident-second-place" =>
+        {
+            Ok(Some(Path::new(directory)))
+        }
+        _ => Err(format!(
+            "{command} accepts exactly an SQLite path; only provision-local-principal takes one \
+             --resident-second-place <directory> after it"
+        )
+        .into()),
+    }
+}
+
+/// What `provision-local-principal` says while consent grants are missing.
+#[cfg(target_os = "linux")]
+const CONSENTS_WAITING: &str = "piglor-gateway: the consent grants are still to be recorded: set \
+     up Local erasure, switch resident keys on, then run this command again with the same document; \
+     on an owner store the owner process records them instead";
+
+/// Provision the Local Principal and say what is still to be recorded.
+#[cfg(target_os = "linux")]
+fn provision_principal(
+    sqlite_path: &str,
+    credential_directory: &Path,
+    second_place: Option<&Path>,
+) -> std::io::Result<()> {
+    provision_local_principal_from_credentials(sqlite_path, credential_directory, second_place)
+        .and_then(|outcome| announce_provision(&mut std::io::stdout().lock(), outcome))
+}
+
+#[cfg(target_os = "linux")]
+fn announce_provision(
+    out: &mut dyn std::io::Write,
+    outcome: ProvisionOutcomeV1,
+) -> std::io::Result<()> {
+    match outcome {
+        ProvisionOutcomeV1::Done => Ok(()),
+        ProvisionOutcomeV1::ConsentsWaiting => {
+            std::io::Write::write_all(out, format!("{CONSENTS_WAITING}\n").as_bytes())
+        }
+    }
+}
+
+/// Provisions the store at a `SQLite` path from a credential directory, with
+/// the second place of the resident keys if the command names one.
+#[cfg(target_os = "linux")]
+type StoreProvisioner = fn(&str, &Path, Option<&Path>) -> std::io::Result<()>;
 
 /// The credential directory of the systemd unit of the provisioning
 /// `command`, and the function that provisions a store from it.
 #[cfg(target_os = "linux")]
 fn unit_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
     match command {
-        "provision-local-principal" => (
-            LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
-            provision_local_principal_from_credentials,
-        ),
-        "provision-world-bodies" => (
-            WORLD_BODIES_CREDENTIAL_DIRECTORY,
-            provision_world_bodies_from_credentials,
-        ),
-        _ => (
-            PROVISION_CREDENTIAL_DIRECTORY,
-            provision_local_fork_admission_authority,
-        ),
+        "provision-local-principal" => (LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY, provision_principal),
+        "provision-world-bodies" => (WORLD_BODIES_CREDENTIAL_DIRECTORY, |path, directory, _| {
+            provision_world_bodies_from_credentials(path, directory)
+        }),
+        _ => (PROVISION_CREDENTIAL_DIRECTORY, |path, directory, _| {
+            provision_local_fork_admission_authority(path, directory)
+        }),
     }
 }
 
@@ -702,11 +754,12 @@ fn unit_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
 fn provision_store(
     command: &str,
     sqlite_path: &str,
+    second_place: Option<&Path>,
     credential_directory: Option<OsString>,
 ) -> Result<(), RunError> {
     let (unit_directory, provision) = unit_provisioner(command);
     credential_directory_from(credential_directory, unit_directory)
-        .and_then(|directory| provision(sqlite_path, &directory).map_err(Into::into))
+        .and_then(|directory| provision(sqlite_path, &directory, second_place).map_err(Into::into))
 }
 
 #[derive(Debug)]
@@ -717,6 +770,7 @@ struct ServeArgs {
     require_local_fork_authority: bool,
     require_local_erasure: bool,
     owner_store: bool,
+    resident_second_place: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -738,6 +792,7 @@ struct ServeFlags {
     require_local_fork_authority: bool,
     require_local_erasure: bool,
     owner_store: bool,
+    resident_second_place: Option<PathBuf>,
 }
 
 /// The boolean `serve` flag `arg` names in `flags`, with the error of its
@@ -771,6 +826,39 @@ fn owner_store_flag<'a>(
     ))
 }
 
+/// A `serve` option that takes a path, with the errors of its repetition and
+/// of its missing path.
+type PathServeFlag<'a> = (&'a mut Option<PathBuf>, &'static str, &'static str);
+
+/// The `serve` option `arg` names in `flags` that takes a path.
+fn path_serve_flag<'a>(flags: &'a mut ServeFlags, arg: &str) -> Option<PathServeFlag<'a>> {
+    match arg {
+        "--owntracks-owner-key" => Some((
+            &mut flags.owner_key,
+            "OwnTracks owner key option may be specified once",
+            "OwnTracks owner key path is required",
+        )),
+        "--resident-second-place" => Some((
+            &mut flags.resident_second_place,
+            "Resident second place option may be specified once",
+            "Resident second place path is required",
+        )),
+        _ => None,
+    }
+}
+
+/// Set a `serve` option that takes a path and may be given once.
+fn set_serve_path_once(
+    (slot, repeated, missing): PathServeFlag<'_>,
+    path: Option<&String>,
+) -> Result<(), RunError> {
+    if slot.is_some() {
+        return Err(repeated.into());
+    }
+    path.map(|path| *slot = Some(PathBuf::from(path)))
+        .ok_or_else(|| missing.into())
+}
+
 /// Set a boolean `serve` flag that may be given once.
 fn set_serve_flag_once(flag: &mut bool, repeated: &'static str) -> Result<(), RunError> {
     if *flag {
@@ -788,17 +876,12 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         require_local_fork_authority: false,
         require_local_erasure: false,
         owner_store: false,
+        resident_second_place: None,
     };
     let mut index = 0;
     while index < args.len() {
-        if args[index] == "--owntracks-owner-key" {
-            if flags.owner_key.is_some() {
-                return Err("OwnTracks owner key option may be specified once".into());
-            }
-            let Some(path) = args.get(index + 1) else {
-                return Err("OwnTracks owner key path is required".into());
-            };
-            flags.owner_key = Some(PathBuf::from(path));
+        if let Some(option) = path_serve_flag(&mut flags, &args[index]) {
+            set_serve_path_once(option, args.get(index + 1))?;
             index += 2;
         } else if let Some((flag, repeated)) = boolean_serve_flag(&mut flags, &args[index]) {
             set_serve_flag_once(flag, repeated)?;
@@ -865,6 +948,14 @@ fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static 
     sqlite_requirement(flags)
         .filter(|_| !has_sqlite_path)
         .or_else(|| owner_store_refusal(flags, has_sqlite_path, OWNER_STORE_COMPILED))
+        .or_else(|| second_place_refusal(flags))
+}
+
+/// The error of a second place named for a serve that can't hold resident
+/// keys.
+fn second_place_refusal(flags: &ServeFlags) -> Option<&'static str> {
+    (flags.resident_second_place.is_some() && !flags.require_local_erasure)
+        .then_some("--resident-second-place requires --require-local-erasure")
 }
 
 fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
@@ -887,6 +978,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         require_local_fork_authority: flags.require_local_fork_authority,
         require_local_erasure: flags.require_local_erasure,
         owner_store: flags.owner_store,
+        resident_second_place: flags.resident_second_place,
     })
 }
 
@@ -1064,11 +1156,23 @@ async fn serve_sibling_store(
         .as_deref()
         .map(GatewayModeStoreLockV1::shared)
         .transpose()?;
-    let owner_key = composition
-        .owntracks_owner_key
-        .as_deref()
-        .map(OwnTracksOwnerKey::load)
-        .transpose()?;
+    #[cfg(target_os = "linux")]
+    let prepared = prepare_resident_serve(
+        &ResidentPathsV1::default(),
+        request.args.sqlite_path.as_deref(),
+        request.args.require_local_erasure,
+    )
+    .map_err(RunError::from);
+    #[cfg(not(target_os = "linux"))]
+    let prepared = Ok::<(), RunError>(());
+    let owner_key = prepared.and_then(|()| {
+        composition
+            .owntracks_owner_key
+            .as_deref()
+            .map(OwnTracksOwnerKey::load)
+            .transpose()
+            .map_err(RunError::from)
+    })?;
     let served = serve_locked(
         request,
         composition,
@@ -1215,8 +1319,16 @@ fn open_bound_host(
         erasure.composition(),
     )?;
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
-    let erasure = erasure.start(&mut host);
-    Ok((host, mode, erasure))
+    #[cfg(target_os = "linux")]
+    let held = erasure
+        .hold_resident_keys(&mut host)
+        .map_err(RunError::from);
+    #[cfg(not(target_os = "linux"))]
+    let held = Ok::<_, RunError>(erasure);
+    held.map(|erasure| {
+        let erasure = erasure.start(&mut host);
+        (host, mode, erasure)
+    })
 }
 
 /// ADR-136 §4a: the erasure authority is composed under the store lock and
@@ -1234,7 +1346,12 @@ async fn serve_http(
 ) -> Result<(), RunError> {
     let (host, mode, erasure) = LocalErasureServeV1::for_serve(erasure)
         .map_err(RunError::from)
-        .and_then(|erasure| open_bound_host(request, composition, owner_key, erasure))?;
+        .and_then(|erasure| {
+            #[cfg(target_os = "linux")]
+            let erasure =
+                erasure.naming_second_place(request.args.resident_second_place.as_deref());
+            open_bound_host(request, composition, owner_key, erasure)
+        })?;
     let (ledger_view, ledger_write) = load_ledger_with_environment(environment)?;
     // D1 on #302: every protected route requires the Local Principal the
     // store records; an unprovisioned store answers them `401`.
@@ -1277,6 +1394,7 @@ async fn serve_fork_admission(
                 .args
                 .require_local_erasure
                 .then_some(Path::new(DEPLOYMENT_TRUST_STATE_PATH)),
+            resident_second_place: request.args.resident_second_place.as_deref(),
         },
         shutdown,
     )
@@ -1600,6 +1718,7 @@ mod tests {
             require_local_fork_authority: false,
             require_local_erasure: false,
             owner_store: true,
+            resident_second_place: None,
         };
         assert_eq!(
             owner_store_refusal(&flags, true, false),
@@ -1984,6 +2103,29 @@ mod tests {
         let extra = run(&extra, None).test_err()?;
         assert!(extra.to_string().contains("exactly an SQLite path"));
 
+        let option = "--resident-second-place";
+        let with = |rest: &[&str]| {
+            let mut args = command();
+            args.push(database.display().to_string());
+            args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+            args
+        };
+        for refused in [
+            &[option][..],
+            &[option, "/mnt/keys", option, "/mnt/keys"][..],
+            &["--other", "/mnt/keys"][..],
+        ] {
+            let refused = run(&with(refused), None).test_err()?;
+            assert!(refused.to_string().contains("exactly an SQLite path"));
+        }
+        let named = run(&with(&[option, "/mnt/keys"]), None).test_err()?;
+        assert!(named.to_string().contains("CREDENTIALS_DIRECTORY"));
+        // Only `provision-local-principal` takes the option.
+        let mut world_bodies = with(&[option, "/mnt/keys"]);
+        world_bodies[1] = "provision-world-bodies".to_owned();
+        let world_bodies = run(&world_bodies, None).test_err()?;
+        assert!(world_bodies.to_string().contains("exactly an SQLite path"));
+
         let mut args = command();
         args.push(database.display().to_string());
         let direct = run(&args, None).test_err()?;
@@ -2063,6 +2205,21 @@ mod tests {
             Some(WORLD_BODIES_CREDENTIAL_DIRECTORY),
         )?;
         assert!(!unavailable.contains("does not match"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_principal_command_says_when_consents_are_still_to_be_recorded(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut out = Vec::new();
+        announce_provision(&mut out, ProvisionOutcomeV1::Done)?;
+        assert!(out.is_empty());
+        announce_provision(&mut out, ProvisionOutcomeV1::ConsentsWaiting)?;
+        assert_eq!(out, format!("{CONSENTS_WAITING}\n").into_bytes());
+        let directory = tempfile::tempdir().test_ok()?;
+        let database = directory.path().join("gateway.db").display().to_string();
+        assert!(provision_principal(&database, &directory.path().join("none"), None).is_err());
         Ok(())
     }
 
@@ -2338,6 +2495,58 @@ mod tests {
         .test_err()?;
         assert!(error.to_string().contains("CREDENTIALS_DIRECTORY"));
         assert!(!database.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_second_place_option_needs_a_path_local_erasure_and_is_given_once(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let arguments = |rest: &[&str]| -> Vec<String> {
+            ["--require-local-erasure", "127.0.0.1:0", "gateway.db"]
+                .iter()
+                .chain(rest)
+                .copied()
+                .map(str::to_owned)
+                .collect()
+        };
+        let named = parse_serve_args(&arguments(&["--resident-second-place", "/mnt/keys"]))?;
+        assert_eq!(
+            named.resident_second_place,
+            Some(PathBuf::from("/mnt/keys"))
+        );
+        assert_eq!(
+            parse_serve_args(&arguments(&[]))?.resident_second_place,
+            None
+        );
+        for (rest, said) in [
+            (
+                &["--resident-second-place"][..],
+                "Resident second place path is required",
+            ),
+            (
+                &[
+                    "--resident-second-place",
+                    "/a",
+                    "--resident-second-place",
+                    "/b",
+                ][..],
+                "Resident second place option may be specified once",
+            ),
+        ] {
+            let refused = parse_serve_args(&arguments(rest)).test_err()?;
+            assert_eq!(refused.to_string(), said);
+        }
+        let without = parse_serve_args(&[
+            "127.0.0.1:0".to_owned(),
+            "gateway.db".to_owned(),
+            "--resident-second-place".to_owned(),
+            "/a".to_owned(),
+        ])
+        .test_err()?;
+        assert_eq!(
+            without.to_string(),
+            "--resident-second-place requires --require-local-erasure"
+        );
         Ok(())
     }
 
@@ -3622,6 +3831,7 @@ fn local_request(
             require_local_fork_authority: false,
             require_local_erasure: false,
             owner_store: false,
+            resident_second_place: None,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,
