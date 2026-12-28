@@ -1,0 +1,199 @@
+//! What a page of stored rows says about a Timeline.
+
+use std::sync::Arc;
+
+use pos_core::{
+    CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventStore, Kind, TimelineId,
+    TimelineMeta,
+};
+
+use super::*;
+use crate::memory::MemoryStore;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// An owned root of `person` with `events` Events, and one of nobody.
+fn owned_and_clear(
+    store: &mut dyn EventStore,
+    person: EntityId,
+    events: usize,
+) -> Result<(TimelineId, TimelineId), CoreError> {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let meta = TimelineMeta::root_owned("owned", person);
+    let owned = store.create_timeline_with_meta(meta)?.id();
+    let clear = store.create_timeline("clear")?.id();
+    let draft = EventDraft::new(
+        EntityId::new(),
+        Kind::new("note.kept"),
+        CanonicalBytes::from_vec(b"secret".to_vec()),
+    );
+    for _ in 0..events {
+        store.append(owned, std::slice::from_ref(&draft))?;
+    }
+    store.append(clear, &[draft])?;
+    Ok((owned, clear))
+}
+
+/// Every page of a Timeline, read with the given limits.
+fn pages(
+    read: impl Fn(Option<&[u8]>) -> Result<StoredRowsPageV1, CoreError>,
+) -> Result<Vec<StoredRowsPageV1>, CoreError> {
+    let mut pages = vec![read(None)?];
+    while let Some(next) = pages.last().and_then(|page| page.next.clone()) {
+        pages.push(read(Some(&next))?);
+    }
+    Ok(pages)
+}
+
+fn sealed_pages(pages: &[StoredRowsPageV1], count: usize, person: EntityId) {
+    assert_eq!(pages.len(), count);
+    for page in pages {
+        assert!(!page.clear);
+        assert_eq!(page.keys, [(person, 1)]);
+    }
+}
+
+#[test]
+fn the_memory_store_pages_the_events_of_a_timeline() -> TestResult {
+    let person = EntityId::new();
+    let mut store = MemoryStore::new();
+    let (owned, clear) = owned_and_clear(&mut store, person, 3)?;
+    let whole = pages(|after| store.stored_rows_page(owned, after, 8, 1 << 20))?;
+    sealed_pages(&whole, 1, person);
+    let by_row = pages(|after| store.stored_rows_page(owned, after, 1, 1 << 20))?;
+    sealed_pages(&by_row, 3, person);
+    let by_bytes = pages(|after| store.stored_rows_page(owned, after, 8, 0))?;
+    sealed_pages(&by_bytes, 3, person);
+    let open = store.stored_rows_page(clear, None, 8, 1 << 20)?;
+    assert!(open.clear);
+    assert!(open.keys.is_empty());
+    let none = store.stored_rows_page(TimelineId::new(), None, 8, 1 << 20)?;
+    assert_eq!((none.clear, none.next, none.keys.len()), (false, None, 0));
+    assert!(store
+        .stored_rows_page(owned, Some(&[1, 2]), 8, 1 << 20)
+        .is_err());
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use rusqlite::Connection;
+
+    use super::*;
+    use crate::sqlite::SqliteStore;
+
+    /// A file store with an owned Timeline, and another connection to it.
+    struct FileStoreV1 {
+        store: SqliteStore,
+        other: Connection,
+        owned: TimelineId,
+        clear: TimelineId,
+        person: EntityId,
+        _directory: tempfile::TempDir,
+    }
+
+    impl FileStoreV1 {
+        fn new(events: usize) -> Result<Self, Box<dyn std::error::Error>> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("rows.db");
+            let text = path.to_str().ok_or("path")?;
+            let mut store = SqliteStore::open(text)?;
+            let person = EntityId::new();
+            let (owned, clear) = owned_and_clear(&mut store, person, events)?;
+            let other = Connection::open(text)?;
+            other.execute_batch("PRAGMA foreign_keys = OFF")?;
+            Ok(Self {
+                store,
+                other,
+                owned,
+                clear,
+                person,
+                _directory: directory,
+            })
+        }
+
+        fn page(&self, timeline: TimelineId) -> Result<StoredRowsPageV1, CoreError> {
+            self.store.stored_rows_page(timeline, None, 8, 1 << 20)
+        }
+    }
+
+    #[test]
+    fn the_sqlite_store_pages_the_rows_of_a_timeline() -> TestResult {
+        let file = FileStoreV1::new(3)?;
+        let read = |after: Option<&[u8]>, rows, bytes| {
+            file.store.stored_rows_page(file.owned, after, rows, bytes)
+        };
+        sealed_pages(&pages(|after| read(after, 8, 1 << 20))?, 1, file.person);
+        sealed_pages(&pages(|after| read(after, 1, 1 << 20))?, 3, file.person);
+        sealed_pages(&pages(|after| read(after, 8, 0))?, 3, file.person);
+        let open = file.page(file.clear)?;
+        assert!(open.clear);
+        assert!(open.keys.is_empty());
+        for cursor in [&[][..], &[0, 1]] {
+            assert!(read(Some(cursor), 8, 1 << 20).is_err());
+        }
+        file.other
+            .execute("UPDATE events SET payload = x'00'", [])?;
+        assert!(file.page(file.owned)?.clear);
+        Ok(())
+    }
+
+    /// The columns of a duplicate row of a sealed Timeline, made from the row
+    /// record of its Event.
+    const DEDUP_ROW_SQL: &str = "INSERT INTO geographic_admission_dedup
+        (fingerprint, timeline_id, intent, event_id, expires_at, sealed, key_person, key_epoch)
+        SELECT zeroblob(48), timeline_id, NULL, event_id, 0, sealed, key_person, key_epoch
+        FROM events WHERE sealed IS NOT NULL";
+
+    #[test]
+    fn a_column_in_clear_or_missing_counts_as_clear() -> TestResult {
+        let file = FileStoreV1::new(1)?;
+        file.other.execute(DEDUP_ROW_SQL, [])?;
+        sealed_pages(&[file.page(file.owned)?], 1, file.person);
+        for change in [
+            "fingerprint = zeroblob(32)",
+            "sealed = x'00'",
+            "sealed = NULL",
+            "intent = zeroblob(32)",
+            "key_person = NULL",
+            "key_epoch = NULL",
+            "key_person = 'nobody'",
+            "key_epoch = -1",
+        ] {
+            file.other
+                .execute("DELETE FROM geographic_admission_dedup", [])?;
+            file.other.execute(DEDUP_ROW_SQL, [])?;
+            file.other.execute(
+                &format!("UPDATE geographic_admission_dedup SET {change}"),
+                [],
+            )?;
+            assert!(file.page(file.owned)?.clear, "{change}");
+        }
+        file.other
+            .execute_batch("ALTER TABLE geographic_admission_dedup DROP COLUMN sealed")?;
+        assert!(file.page(file.owned).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_of_a_table_that_is_not_written_counts_as_clear() -> TestResult {
+        let file = FileStoreV1::new(1)?;
+        let registered = "INSERT INTO artifact_registration_timelines
+            (timeline_id, registration_address) VALUES (?1, zeroblob(32))";
+        let other = TimelineId::new().inner().to_bytes();
+        file.other.execute(registered, [other.as_slice()])?;
+        assert!(!file.page(file.owned)?.clear);
+        let owned = file.owned.inner().to_bytes();
+        file.other.execute(registered, [owned.as_slice()])?;
+        assert!(file.page(file.owned)?.clear);
+        file.other
+            .execute("DELETE FROM artifact_registration_timelines", [])?;
+        assert!(!file.page(file.owned)?.clear);
+        file.other.execute(
+            "INSERT INTO world_key_evidence VALUES (zeroblob(32), x'02')",
+            [],
+        )?;
+        assert!(file.page(file.owned)?.clear);
+        Ok(())
+    }
+}

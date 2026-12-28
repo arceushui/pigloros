@@ -146,6 +146,8 @@ pub mod person_seal_test_support;
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
 pub mod protected_sqlite_namespace;
+mod stored_rows;
+pub use stored_rows::StoredRowsPageV1;
 // Public module reachability keeps the crate-only items of the resident key
 // rules compatible with both visibility lints.
 #[doc(hidden)]

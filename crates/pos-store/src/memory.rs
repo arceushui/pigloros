@@ -146,6 +146,7 @@ mod pipeline_admission;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry;
 mod resident_keys;
+mod stored_rows;
 
 #[cfg(test)]
 thread_local! {

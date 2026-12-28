@@ -27,7 +27,7 @@ const UNUSED_NAMES: [&str; 5] = [
     "world_key_evidence",
 ];
 
-fn is_unused(table: &str) -> bool {
+pub(super) fn is_unused(table: &str) -> bool {
     UNUSED_NAMES.contains(&table)
         || UNUSED_PREFIXES
             .iter()
