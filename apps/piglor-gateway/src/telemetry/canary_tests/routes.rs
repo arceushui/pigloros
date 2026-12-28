@@ -18,7 +18,7 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventStore,
     GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
-    PrincipalRefV1, TimelineMeta,
+    PrincipalRefV1, SeqRange, TimelineMeta,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -163,13 +163,24 @@ fn assert_named(path: &str, canary: &str) -> TestResult {
 
 /// Check that an Event of the store at `path` holds `canary`.
 fn assert_recorded(path: &str, canary: &str) -> TestResult {
-    let connection = rusqlite::Connection::open(path)?;
-    let recorded: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM events WHERE instr(payload, ?1) > 0",
-        [canary.as_bytes()],
-        |row| row.get(0),
-    )?;
-    assert!(recorded > 0, "{canary}");
+    // The Events of an owned Timeline are sealed, so they are read through a
+    // store, which opens them.
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let mut recorded = false;
+    for timeline in store.list_timelines()? {
+        recorded |= store
+            .read(timeline.id(), SeqRange::all())?
+            .iter()
+            .any(|event| {
+                event
+                    .payload
+                    .as_slice()
+                    .windows(canary.len())
+                    .any(|window| window == canary.as_bytes())
+            });
+    }
+    assert!(recorded, "{canary}");
     Ok(())
 }
 

@@ -212,7 +212,7 @@ impl Drop for OpenedDataHoldV1 {
 mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
-    use pos_core::{CanonicalBytes, EventDraft, EventStore as _, Kind};
+    use pos_core::{CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventStore as _, Kind};
     use pos_core::{Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -279,6 +279,7 @@ mod tests {
     #[test]
     fn a_host_store_shows_its_stored_rows() -> Result<(), CoreError> {
         let mut store = MemoryStore::new();
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let timeline = store.create_timeline("clear")?;
         let draft = EventDraft::new(
             EntityId::new(),

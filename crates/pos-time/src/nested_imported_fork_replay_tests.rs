@@ -292,15 +292,52 @@ fn import_spec(index: usize, destroyed: bool) -> Fallible<Spec> {
     })
 }
 
+/// Create the destination parent of an owned world with the identities of the
+/// source's Events. Its sealed bytes and chain are its own, so this goes
+/// through the store's own import, not the copy between stores.
+fn seed_owned_destination<S: Port>(store: &mut S, world: &World) -> Fallible<()> {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    store.save_key_registry(&world.registry)?;
+    let export = world.root_export()?;
+    store.import_committed(export.timeline.meta, &export.events)?;
+    Ok(())
+}
+
+/// The child Timelines and publication heads of `required`.
+fn coordinates(required: &[ForkReplayRequirementV1]) -> Vec<(TimelineId, Seq)> {
+    required
+        .iter()
+        .map(|requirement| {
+            (
+                requirement.child_timeline_id(),
+                requirement.publication_logical_head(),
+            )
+        })
+        .collect()
+}
+
 fn populate<S: Port>(
     store: &mut S,
     world: &World,
     destroyed: bool,
 ) -> Fallible<Vec<ForkReplayRequirementV1>> {
-    world.seed_destination(store)?;
+    if world.owner.is_some() {
+        seed_owned_destination(store, world)?;
+    } else {
+        world.seed_destination(store)?;
+    }
     let mut required = Vec::new();
     for (index, child) in world.children.iter().enumerate() {
-        let built = world.build(&import_spec(index, destroyed)?)?;
+        // A store seals an owned parent under a chain of its own, so the
+        // import names the chain of this destination.
+        let parent_hash = match world.owner {
+            Some(_) => Some(store.chain_hash_at(child.parent, Seq::from_u64(child.parent_cut))?),
+            None => None,
+        };
+        let built = world.build(&Spec {
+            parent_hash,
+            ..import_spec(index, destroyed)?
+        })?;
         pin_policy(store, &built.policy)?;
         store.import_verified(&ForkAttributionAuthorityImportRequestV1 {
             envelope_bytes: &built.bytes,
@@ -715,18 +752,33 @@ fn hidden_common_root_cases(depth: usize, destroyed: bool) -> Fallible<()> {
     );
     let keeper = SqliteStore::open(&uri)?;
     let mut sqlite = SqliteStore::open(&uri)?;
-    assert_eq!(populate(&mut sqlite, &world, destroyed)?, required);
-    drop(sqlite);
-    late_common_root_sqlite(&uri, false, &world, &verifier, &composition)?;
+    late_hidden_common_root_cases(&mut sqlite, &uri, false, &world, destroyed, &required)?;
     drop(keeper);
 
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("nested-hidden.sqlite");
     let path = path.to_str().ok_or("utf-8 path")?;
     let mut sqlite = SqliteStore::open(path)?;
-    assert_eq!(populate(&mut sqlite, &world, destroyed)?, required);
-    drop(sqlite);
-    late_common_root_sqlite(path, true, &world, &verifier, &composition)
+    late_hidden_common_root_cases(&mut sqlite, path, true, &world, destroyed, &required)
+}
+
+/// Populate the `SQLite` store at `path` and run the late hidden-member cases
+/// under the requirements of its own imports, which name the same Forks as
+/// `memory` but bind this store's chain.
+fn late_hidden_common_root_cases(
+    store: &mut SqliteStore,
+    path: &str,
+    read_only: bool,
+    world: &World,
+    destroyed: bool,
+    memory: &[ForkReplayRequirementV1],
+) -> Fallible<()> {
+    let required = populate(store, world, destroyed)?;
+    assert_eq!(coordinates(&required), coordinates(memory));
+    let verifier = verifier(world, &required)?;
+    let composition =
+        ErasureCoordinatorCompositionV1::closed().with_world_replay_verifier(verifier.clone());
+    late_common_root_sqlite(path, read_only, world, &verifier, &composition)
 }
 
 #[test]

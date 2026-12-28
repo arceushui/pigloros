@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use pos_core::{
-    CanonicalBytes, Event, EventDraft, EventStore, Hash, KeyIdentityV1, KeyRegistryStateV1,
-    KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventEnvelopeV1,
+    CanonicalBytes, Event, EventDraft, EventId, EventStore, Hash, KeyIdentityV1,
+    KeyRegistryStateV1, KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventEnvelopeV1,
     TimelineEventVerificationV1,
 };
 use pos_crypto::key_roles::{
@@ -366,20 +366,6 @@ fn owner_signing(fixture: &Installed) -> Result<SigningKeyMaterial, CliError> {
     })
 }
 
-/// An ordinary handle on a copy of the store, which the installed namespace
-/// does not protect, with the directory that holds it.
-fn copied_store(fixture: &Installed) -> TestResult<(SqliteStore, tempfile::TempDir)> {
-    let directory = tempfile::tempdir()?;
-    let source = fixture.store_path();
-    let name = source.file_name().ok_or("name")?.to_string_lossy();
-    [name.to_string(), format!("{name}-wal")]
-        .iter()
-        .map(|file| (source.with_file_name(file), directory.path().join(file)))
-        .filter(|(from, _)| from.exists())
-        .try_for_each(|(from, to)| fs::copy(from, to).map(drop))?;
-    open_attached(&directory.path().join(name.as_ref())).map(|store| (store, directory))
-}
-
 fn value_event(store: &SqliteStore, subject: EntityId) -> TestResult<Event> {
     let timeline = owned_timeline(store, subject)?;
     store
@@ -387,14 +373,6 @@ fn value_event(store: &SqliteStore, subject: EntityId) -> TestResult<Event> {
         .into_iter()
         .find(|event| event.event_type == Kind::new(SUBJECT_DATA_EVENT_TYPE))
         .ok_or_else(|| "no value".into())
-}
-
-/// The one stored value and the registry that verifies it.
-fn stored_value(fixture: &Installed) -> TestResult<(Event, KeyRegistryStateV1)> {
-    let (store, _copy) = copied_store(fixture)?;
-    let event = value_event(&store, fixture.subject)?;
-    let registry = store.load_key_registry()?.ok_or("registry")?;
-    Ok((event, registry))
 }
 
 /// Put `payload` in the Event, sign it as `signing` and check it verifies.
@@ -418,28 +396,21 @@ fn sign_again(
     Ok(())
 }
 
-fn overwrite_value(fixture: &Installed, event: &Event) -> TestResult {
-    let signature = event.signature.ok_or("signature")?;
-    rusqlite::Connection::open(fixture.store_path())?.execute(
-        "UPDATE events SET payload = ?1, payload_hash = ?2, signature = ?3 WHERE event_type = ?4",
-        rusqlite::params![
-            event.payload.as_slice(),
-            event.payload_hash.as_bytes().as_slice(),
-            signature.as_bytes().as_slice(),
-            SUBJECT_DATA_EVENT_TYPE
-        ],
-    )?;
-    Ok(())
-}
-
-/// Set the header epoch of the one stored value and sign its Event again, so
-/// that the Event still verifies.
+/// Append the stored value again as the field's latest record, with its header
+/// epoch set and its Event signed, so that the Event verifies. It goes through
+/// the store, which seals it as it sealed the first one.
 fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
     let signing = owner_signing(fixture)?;
-    let (mut event, mut registry) = stored_value(fixture)?;
+    let mut store = open_attached(&fixture.store_path())?;
+    let timeline = owned_timeline(&store, fixture.subject)?;
+    let mut event = value_event(&store, fixture.subject)?;
+    let registry = store.load_key_registry()?.ok_or("registry")?;
     let payload = with_header_epoch(event.payload.as_slice(), from, to)?;
-    sign_again(&mut event, &mut registry, &signing, payload)?;
-    overwrite_value(fixture, &event)
+    event.id = EventId::new();
+    event.seq = store.get_timeline(timeline)?.ok_or("timeline")?.head.next();
+    sign_again(&mut event, &mut registry.clone(), &signing, payload)?;
+    store.append_signed_authorized(timeline, &registry, &mut |_, _| Ok(event.clone()))?;
+    Ok(())
 }
 
 #[test]

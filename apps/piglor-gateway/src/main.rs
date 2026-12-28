@@ -2868,6 +2868,7 @@ mod tests {
         use piglor_gateway::local_principal::{
             provision_local_principal, LocalPrincipalProvisionV1,
         };
+        use pos_core::EventStore as _;
         let directory = tempfile::tempdir().test_ok()?;
         let database = directory.path().join("gateway.db");
         let path = database
@@ -2891,12 +2892,17 @@ mod tests {
         );
         let responses = serve_http_requests_on(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            Some(path),
+            Some(path.clone()),
             &[admitted.as_str(), CREATE_TIMELINE_REQUEST],
         )
         .await?;
-        assert!(responses[0].starts_with("HTTP/1.1 201 Created"));
+        // The host has no key file. The principal is admitted, and the store
+        // then refuses a Timeline it would own, which stores nothing.
+        assert!(responses[0].starts_with("HTTP/1.1 500"), "{}", responses[0]);
+        assert!(responses[0].contains("internal-safe-failure"));
         assert!(responses[1].starts_with("HTTP/1.1 401 Unauthorized"));
+        let stored = pos_store::sqlite::SqliteStore::open(&path)?.list_timelines()?;
+        assert!(stored.iter().all(|held| held.meta.owner != Some(actor)));
         Ok(())
     }
 
@@ -3862,6 +3868,7 @@ mod erasure_gate_coverage_tests {
     #[tokio::test]
     async fn a_cross_process_migration_stops_the_serving_gateway(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use pos_core::EventStore as _;
         use pos_core::GatewayModeBindingPortV1 as _;
         use std::time::Duration;
         const AIR_GAPPED_DIGEST: &str =
@@ -3911,13 +3918,9 @@ mod erasure_gate_coverage_tests {
             exchange(addr, "POST", "/v1/timelines", actor, r#"{"name":"stale"}"#)
         })
         .await??;
-        assert!(created.starts_with("HTTP/1.1 201"), "{created}");
-        let timeline = serde_json::from_str::<serde_json::Value>(
-            created.split("\r\n\r\n").nth(1).ok_or("no body")?,
-        )?["id"]
-            .as_str()
-            .ok_or("no Timeline id")?
-            .to_owned();
+        // The host has no key file, so it serves the request and the store
+        // refuses a Timeline that the principal would own.
+        assert!(created.starts_with("HTTP/1.1 500"), "{created}");
 
         let mut other_process = pos_store::sqlite::SqliteStore::open(&path)?;
         let local = other_process
@@ -3928,6 +3931,15 @@ mod erasure_gate_coverage_tests {
         });
         let air_gapped =
             pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-air-gapped-v1", digest)?;
+        // The principal's Timeline, written by a process that has a key for it.
+        other_process.attach_mode_binding(local.profile())?;
+        other_process.bind_erasure_gate(std::sync::Arc::new(
+            pos_core::ErasureContainmentGateV1::new_test_open(),
+        ))?;
+        let timeline = other_process
+            .create_timeline_with_meta(pos_core::TimelineMeta::root_owned("stale", actor))?
+            .id()
+            .to_string();
         other_process.migrate_mode(
             pos_core::GatewayModeBindingHostV1::new()
                 .authorize_migration(local.profile().clone(), air_gapped)?,

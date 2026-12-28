@@ -6,7 +6,6 @@ use std::{cell::Cell, fmt::Debug, io::Write};
 
 use pos_core::{
     geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
-    store::{import_timeline_with_id, TimelineExport},
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionBlindV1,
     GatewayRevisionKindV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1,
@@ -3758,12 +3757,9 @@ fn import_root<S: EventStore>(
         .must()
         .ok_or("the scratch Timeline exists")
         .must();
-    let export = TimelineExport {
-        timeline,
-        events: appended.clone(),
-        parent_fork_hash: None,
-    };
-    import_timeline_with_id(store, export).must();
+    // An owned Timeline is not copied between stores with its ids, so this is
+    // the store's own import.
+    store.import_committed(timeline.meta, &appended).must();
     appended
 }
 

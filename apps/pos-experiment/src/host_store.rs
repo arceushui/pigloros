@@ -1124,8 +1124,10 @@ mod host_store_tests {
     fn seed_fold_head(path: &std::path::Path, timeline: TimelineId) -> rusqlite::Result<()> {
         let zero = "0".repeat(64);
         let table = "counterfactual_dependency_fold_heads";
-        let columns = "(timeline_id, tick, scanned_through, head_artifact_digest)";
-        let sql = format!("INSERT INTO {table} {columns} VALUES ('{timeline}', 1, 1, X'{zero}');");
+        let columns = "(timeline_id, tick, scanned_through, sealed)";
+        // The Timeline has no owner, so the record holds the digest as it is.
+        let head = format!("815820{zero}");
+        let sql = format!("INSERT INTO {table} {columns} VALUES ('{timeline}', 1, 1, X'{head}');");
         rusqlite::Connection::open(path)?.execute_batch(&sql)
     }
 

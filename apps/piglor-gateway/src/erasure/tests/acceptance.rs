@@ -73,7 +73,15 @@ fn seed(path: &str) -> TestResult<Seeded> {
         .create_timeline_with_meta(TimelineMeta::root("unowned"))?
         .id();
     let mut import = |owner: Option<EntityId>| -> TestResult<TimelineId> {
-        let imported = import_timeline_with_id(&mut store, export_of(owner)?)?;
+        let export = export_of(owner)?;
+        // An owned Timeline is not copied between stores with its ids, so the
+        // store's own import takes it.
+        let imported = if owner.is_some() {
+            assert!(import_timeline_with_id(&mut store, export.clone()).is_err());
+            store.import_committed(export.timeline.meta, &export.events)?
+        } else {
+            import_timeline_with_id(&mut store, export)?
+        };
         assert_eq!(imported.meta.owner, owner);
         Ok(imported.id())
     };
