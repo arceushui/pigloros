@@ -31,7 +31,7 @@ use super::{
     values_failure, EvidenceErrorV1, EvidenceSettingsV1,
 };
 use crate::{
-    counterfactual_routes::{acting, CounterfactualErrorV1},
+    counterfactual_routes::{acting, bound_to_gate, CounterfactualErrorV1},
     decision_preview::{route::availability_json, DecisionPreviewStateV1, DecisionPreviewV1},
     executor::{
         counterfactual::{
@@ -554,7 +554,7 @@ impl Gateway {
                 let part = self.forks_part(ensemble, covered, request, society, &settings);
                 Box::pin(part).await?
             }
-            None => (self.preview_profile(&view).await?, None),
+            None => (self.preview_profile(&view).await, None),
         };
 
         let operation = GatewayOperationV1::READ_PREVIEW_EVIDENCE;
@@ -602,24 +602,16 @@ impl Gateway {
 
     /// What the installed profiles say of a read without an ensemble, which
     /// lists nothing to check beyond the preview's EPF1.
-    async fn preview_profile(
-        &self,
-        preview: &DecisionPreviewV1,
-    ) -> Result<ProfileCheckV1, EvidenceErrorV1> {
-        let port = self.decision_previews.installed.clone();
-        let profile_id = preview.claim.request.profile_id.clone();
-        let digest = preview.claim.profile_digest;
-        // The port reads the trust state store.
-        off_runtime(move || {
-            let installed = port
-                .and_then(|port| port.installed_epf1(&profile_id))
-                .is_some_and(|(_, current, ..)| current == digest);
-            Ok(ProfileCheckV1 {
-                installed,
-                checkable: installed,
-            })
-        })
-        .await
+    async fn preview_profile(&self, preview: &DecisionPreviewV1) -> ProfileCheckV1 {
+        let claim = &preview.claim;
+        let installed = self
+            .trusted_profile(claim.request.profile_id.clone())
+            .await
+            .is_some_and(|(_, digest, ..)| digest == claim.profile_digest);
+        ProfileCheckV1 {
+            installed,
+            checkable: installed,
+        }
     }
 
     /// What the Forks of `ensemble` give one read: what the installation says
@@ -853,19 +845,18 @@ impl Gateway {
         ensemble: &EnsembleEvidenceReadV1,
     ) -> Result<(ProfileCheckV1, Option<CheckedV1>), EvidenceErrorV1> {
         let claim = &ensemble.view.resource.claim;
-        let installed = self
-            .counterfactual
-            .installed(&claim.profile_id)
-            .filter(|installed| {
-                installed.bindings.execution_profile.profile_digest == claim.profile_digest
-            });
-        let epf1 = installed.is_some();
-        let checked = match installed {
-            Some(installed) => self.checked_forks(ensemble, installed).await?,
+        // The claim's EPF1 is installed while the trust policy admits it.
+        let trusted = self
+            .trusted_admission(claim.profile_id.clone())
+            .await
+            .filter(|(_, (_, digest, ..))| *digest == claim.profile_digest);
+        let installed = trusted.is_some();
+        let checked = match trusted.and_then(|(inputs, read)| bound_to_gate(inputs, read)) {
+            Some(bound) => self.checked_forks(ensemble, bound).await?,
             None => None,
         };
         let profile = ProfileCheckV1 {
-            installed: epf1,
+            installed,
             checkable: checked.is_some(),
         };
         Ok((profile, checked))

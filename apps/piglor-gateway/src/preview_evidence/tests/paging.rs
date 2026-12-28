@@ -20,7 +20,7 @@ use super::{
         LabV1, PlanV1, TestResult,
     },
     refusals::{changed_between_commands, gated_after},
-    resource::installed_app,
+    resource::read_app,
 };
 
 #[tokio::test]
@@ -219,9 +219,7 @@ async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResul
 #[tokio::test]
 async fn an_unchecked_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
-    let mut other = lab.installed.clone();
-    other.bindings.execution_profile.profile_digest = [0x55; 32];
-    let app = installed_app(&lab, other);
+    let app = read_app(&lab, |read| read.1 = [0x55; 32]);
     let first = read_on(&app, &lab.uri()).await?;
     commit_again(&lab, &first, 1).await?;
     let answer = refusal_on(&app, &lab.uri()).await?;

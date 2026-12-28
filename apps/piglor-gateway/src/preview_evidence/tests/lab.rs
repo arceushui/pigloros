@@ -35,7 +35,6 @@ use ulid::Ulid;
 use crate::{
     counterfactual_routes::tests::Installed,
     decision_preview::{
-        test_seam::seam_snapshot,
         tests::{permit, send, store_path, OTHER_ACTOR},
         GatePlanValuesV1, InstalledEpf1V1, InstalledProfilesV1,
     },
@@ -74,6 +73,7 @@ use crate::{
         },
         decision_preview::tests::{actor, committed_room, entity, seeded, PRINCIPAL},
     },
+    installed_profiles::ProfilePlanValuesV1,
     local_principal::{
         local_gateway_with_catalogue,
         owner_seed::{memory_owner_grants, seed_owner_grants},
@@ -82,7 +82,7 @@ use crate::{
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     router,
-    simulated_action::{InstalledActionCatalogueV1, ReleaseActionCatalogueV1},
+    simulated_action::{test_seam::SeamActionCatalogueV1, InstalledActionCatalogueV1},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     AppState, Gateway, GatewayOperationV1, LedgerWriteMode,
 };
@@ -155,18 +155,35 @@ pub(super) fn profile_of(mode: GatewayModeProfileIdV1) -> &'static str {
     }
 }
 
-/// The preview's installed-profile port of one profile.
-struct Profiles(&'static str);
+/// The installed-profile port that answers one read for its profile.
+pub(super) struct Profiles(pub(super) InstalledEpf1V1);
 
 impl InstalledProfilesV1 for Profiles {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
-        seam_snapshot()
-            .filter(|_| profile_id == self.0)
-            .map(|snapshot| {
-                let values = GatePlanValuesV1::default();
-                (self.0.to_owned(), [1; 32], true, snapshot, values)
-            })
+        Some(self.0.clone()).filter(|(id, ..)| id == profile_id)
     }
+}
+
+/// The read that admits `profile`: the raw digest `1`, a passed live row, the
+/// Draft trust policy and the plan `values`.
+fn admitting(profile: &str, values: GatePlanValuesV1) -> InstalledEpf1V1 {
+    (profile.to_owned(), [1; 32], true, trust_policy(), values)
+}
+
+/// The read that admits the EPF1 whose plan values `installed` binds.
+pub(super) fn trusted_read(installed: &InstalledAdmissionV1) -> InstalledEpf1V1 {
+    let bindings = installed.bindings.clone();
+    let profile = bindings.execution_profile.profile_id.clone();
+    let values = ProfilePlanValuesV1 {
+        execution_profile: bindings.execution_profile,
+        classification_bundle_digest: bindings.classification_bundle_digest,
+        unknown_edge_policy: bindings.unknown_edge_policy,
+        scheduler_digest: bindings.scheduler_digest,
+        numeric_profile_digest: bindings.numeric_profile_digest,
+        budget_digest: bindings.budget_digest,
+        failure_policy_digest: bindings.failure_policy_digest,
+    };
+    admitting(&profile, Some(values))
 }
 
 /// The three area Plugins and Drivers, which emit onto `society`.
@@ -373,8 +390,7 @@ fn gateway_on(
     mode: GatewayModeProfileIdV1,
 ) -> TestResult<Gateway> {
     let binding = test_binding(mode, []);
-    let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) =
-        (&ReleaseActionCatalogueV1 { registers: false }, &[]);
+    let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) = (&SeamActionCatalogueV1, &[]);
     Ok(local_gateway_with_catalogue(
         test_attach_host(forking, &binding),
         None,
@@ -514,10 +530,14 @@ pub(super) struct LabV1 {
     mode: GatewayModeProfileIdV1,
 }
 
-/// `gateway` with the installed composition and area registry it reads with.
+/// `gateway` with the installed composition, EPF1 and area registry it reads
+/// with.
 fn read_gateway(gateway: Gateway, installed: &InstalledAdmissionV1, society: EntityId) -> Gateway {
     let port = Arc::new(Installed(installed.clone()));
-    let mut gateway = gateway.with_admission_inputs_for_test(port, true);
+    let profiles = Arc::new(Profiles(trusted_read(installed)));
+    let mut gateway = gateway
+        .with_installed_profiles_for_test(profiles)
+        .with_admission_inputs_for_test(port, true);
     gateway.counterfactual.evidence.registry = Some(Arc::new(society_registry(society)));
     gateway
 }
@@ -715,7 +735,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
     let (consent, request) = society_request(&gateway, society, profile).await?;
     let seamed = gateway
         .clone()
-        .with_installed_profiles_for_test(Arc::new(Profiles(profile)))
+        .with_installed_profiles_for_test(Arc::new(Profiles(admitting(profile, None))))
         .with_registration_for_test(true);
     let preview_id = preview_of(&seamed, "preview", request.clone()).await?;
     let room = RoomRevisionRefV1 {
@@ -808,12 +828,7 @@ impl LabV1 {
             .clone();
         gateway.shutdown().await?;
         drop((gateway, seamed, app));
-        let profiles = Arc::new(Profiles(profile_of(mode)));
-        let reopened = read_gateway(
-            open_gateway(path, mode)?.with_installed_profiles_for_test(profiles),
-            &installed,
-            society,
-        );
+        let reopened = read_gateway(open_gateway(path, mode)?, &installed, society);
         *reopened
             .counterfactual_timelines()
             .write()

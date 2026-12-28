@@ -9,9 +9,9 @@ use pos_conformance::{
 use pos_core::{Capability, EntityId, Hash, Kind, Plugin, PluginId, TimelineId};
 use pos_plugin_society::{SocietyArea, SocietyAreaDriver, SocietyAreaPlugin};
 use pos_runtime::{
-    counterfactual::request_plan::PlanBindingsV1, driver::InterventionTargetV1,
-    DomainImplementationKindV1, Driver, ObservationView, PluginAvailabilityV1, PluginIsolationV1,
-    PluginPinV1, PluginRegistrationV1, PluginRegistry, RuntimeError, StepOutput,
+    driver::InterventionTargetV1, DomainImplementationKindV1, Driver, ObservationView,
+    PluginAvailabilityV1, PluginIsolationV1, PluginPinV1, PluginRegistrationV1, PluginRegistry,
+    RuntimeError, StepOutput,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -20,14 +20,15 @@ use ulid::Ulid;
 use super::{
     super::provenance::{generations_digest, ForkLineV1},
     lab::{
-        fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, LabV1, PlanV1,
-        TestResult,
+        fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, trusted_read, LabV1,
+        PlanV1, Profiles, TestResult,
     },
 };
 use crate::{
     counterfactual_routes::tests::Installed,
     decision_preview::{InstalledEpf1V1, InstalledProfilesV1},
     executor::{counterfactual::admission::InstalledAdmissionV1, decision_preview::tests::ACTOR},
+    installed_profiles::ProfilePlanValuesV1,
     mode_profile::GatewayModeProfileIdV1,
     operation::ACTOR_ENTITY_HEADER,
 };
@@ -563,6 +564,16 @@ pub(super) fn installed_app(lab: &LabV1, installed: InstalledAdmissionV1) -> Rou
     })
 }
 
+/// The `lab` reading under the profile read `change` leaves.
+pub(super) fn read_app(lab: &LabV1, change: impl FnOnce(&mut InstalledEpf1V1)) -> Router {
+    let mut read = trusted_read(&lab.installed);
+    change(&mut read);
+    lab.changed(|gateway| {
+        let port = Arc::new(Profiles(read));
+        *gateway = gateway.clone().with_installed_profiles_for_test(port);
+    })
+}
+
 /// The Forks still list their reactions: only what a Driver could know
 /// depends on the Plugin composition.
 #[tokio::test]
@@ -645,12 +656,10 @@ fn assert_unchecked(answer: &Value) {
 #[tokio::test]
 async fn an_epf1_other_than_the_forks_is_not_installed() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
-    let mut changed_digest = lab.installed.clone();
-    changed_digest.bindings.execution_profile.profile_digest = [0x55; 32];
+    let other_digest = read_app(&lab, |read| read.1 = [0x55; 32]);
     let mut other_id = lab.installed.clone();
     other_id.bindings.execution_profile.profile_id = "live-local-v1".to_owned();
-    for installed in [changed_digest, other_id] {
-        let app = installed_app(&lab, installed);
+    for app in [other_digest, installed_app(&lab, other_id)] {
         let answer = read_on(&app, &lab.uri()).await?;
         assert_unchecked(&answer);
         assert_eq!(
@@ -662,27 +671,31 @@ async fn an_epf1_other_than_the_forks_is_not_installed() -> TestResult {
     Ok(())
 }
 
-/// The plan binds each of these, so the host now derives another one.
+/// The plan binds each of these, so the host now derives another one, or none
+/// at all. The trust policy, here its successor since the Forks ran, and the
+/// EPF1's values come from the profile read; the fixed policies are the
+/// composition's.
 #[tokio::test]
 async fn other_plan_bindings_withhold_the_forks() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
-    let changes: [fn(&mut PlanBindingsV1); 4] = [
-        |bindings| bindings.trust_policy.snapshot_digest = [0x55; 32],
-        |bindings| bindings.classification_bundle_digest = [0x55; 32],
-        |bindings| bindings.failure_policy_digest = [0x55; 32],
-        |bindings| {
-            bindings.fixed_policy_descriptors = vec![FrozenArtifactDescriptorV1 {
-                schema_id: 1,
-                artifact_digest: [0x55; 32],
-                authorization_digest: [0x56; 32],
-                provenance_digest: [0x57; 32],
-            }];
-        },
+    let changes: [fn(&mut ProfilePlanValuesV1); 5] = [
+        |values| values.classification_bundle_digest = [0x55; 32],
+        |values| values.scheduler_digest = [0x55; 32],
+        |values| values.numeric_profile_digest = [0x55; 32],
+        |values| values.budget_digest = [0x55; 32],
+        |values| values.failure_policy_digest = [0x55; 32],
     ];
-    for change in changes {
-        let mut installed = lab.installed.clone();
-        change(&mut installed.bindings);
-        let app = installed_app(&lab, installed);
+    let mut installed = lab.installed.clone();
+    installed.bindings.fixed_policy_descriptors = vec![FrozenArtifactDescriptorV1 {
+        schema_id: 1,
+        artifact_digest: [0x55; 32],
+        authorization_digest: [0x56; 32],
+        provenance_digest: [0x57; 32],
+    }];
+    let successor = read_app(&lab, |read| read.3.epoch += 1);
+    let mut apps = vec![installed_app(&lab, installed), successor];
+    apps.extend(changes.map(|change| read_app(&lab, |read| read.4.iter_mut().for_each(change))));
+    for app in apps {
         let answer = read_on(&app, &lab.uri()).await?;
         assert_unchecked(&answer);
         // The EPF1 itself is still installed.
@@ -696,13 +709,47 @@ async fn other_plan_bindings_withhold_the_forks() -> TestResult {
 #[tokio::test]
 async fn another_installed_unknown_edge_policy_still_reads_the_forks() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
-    let mut installed = lab.installed.clone();
-    installed.bindings.unknown_edge_policy = UnknownEdgePolicyV1::Reject;
-    let app = installed_app(&lab, installed);
+    let app = read_app(&lab, |read| {
+        let other = |values: &mut ProfilePlanValuesV1| {
+            values.unknown_edge_policy = UnknownEdgePolicyV1::Reject;
+        };
+        read.4.iter_mut().for_each(other);
+    });
     let answer = read_on(&app, &lab.uri()).await?;
     assert_eq!(answer["availability"]["withheld"], json!([]));
     assert_eq!(list(&answer["reactions"]).len(), 60);
     assert_eq!(answer["claims"]["replay_claim"], "exact");
+    drop(lab);
+    Ok(())
+}
+
+/// The trust policy judges the requested profile; the registration and the
+/// live profile only gate new claims.
+#[tokio::test]
+async fn a_revoked_profile_reads_as_not_installed_but_no_other_refusal_does() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let served = lab.read(&lab.uri()).await?;
+    assert_eq!(served["execution_profile"]["state"], "installed");
+
+    let revoked = lab.changed(|gateway| {
+        let profiles = Arc::new(Uninstalled);
+        *gateway = gateway.clone().with_installed_profiles_for_test(profiles);
+    });
+    let answer = read_on(&revoked, &lab.uri()).await?;
+    assert_unchecked(&answer);
+    assert_eq!(
+        answer["execution_profile"],
+        json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
+    );
+
+    let unregistered = lab.changed(|gateway| {
+        *gateway = gateway.clone().with_registration_for_test(false);
+    });
+    let live_revoked = read_app(&lab, |read| read.2 = false);
+    for app in [unregistered, live_revoked] {
+        let answer = read_on(&app, &lab.uri()).await?;
+        assert_eq!(answer, served);
+    }
     drop(lab);
     Ok(())
 }

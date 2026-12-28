@@ -72,7 +72,7 @@ impl AdmissionInputsPortV1 for NoAdmissionInputsV1 {
 /// Those are the EPF1's plan values, its raw digest and the trust policy the
 /// read saw. `None` for a row without plan values, which no Fork is served
 /// under, and for a classification bundle other than the Gateway's own.
-fn bound_to_gate(
+pub(crate) fn bound_to_gate(
     inputs: InstalledAdmissionV1,
     (_, profile_digest, _, snapshot, values): InstalledEpf1V1,
 ) -> Option<InstalledAdmissionV1> {
@@ -688,17 +688,28 @@ impl Gateway {
         Ok((permit, committed))
     }
 
+    /// The admission inputs of `profile_id` and the one trust policy read that
+    /// admits it, not yet bound to each other.
+    pub(crate) async fn trusted_admission(
+        &self,
+        profile_id: String,
+    ) -> Option<(InstalledAdmissionV1, InstalledEpf1V1)> {
+        let inputs = self.counterfactual.installed(&profile_id)?;
+        let read = self.trusted_profile(profile_id).await?;
+        Some((inputs, read))
+    }
+
     /// What a fresh request of `profile_id` is admitted under, or `None` when
     /// the profile gate refuses it.
     ///
     /// Its trust policy is read once, after the checks that need no read.
     async fn gated_admission(&self, profile_id: String) -> Option<InstalledAdmissionV1> {
-        let inputs = self
-            .counterfactual
-            .installed(&profile_id)
-            .filter(|_| self.world_composed())?;
-        let gated = self.gated_profile(profile_id).await?;
-        bound_to_gate(inputs, gated)
+        let trusted = (self.world_composed() && self.registration_active())
+            .then(|| self.trusted_admission(profile_id))?;
+        trusted
+            .await
+            .filter(|(_, (_, _, live_passed, ..))| *live_passed)
+            .and_then(|(inputs, read)| bound_to_gate(inputs, read))
     }
 
     /// Commit the request on the store worker, under the host's ceilings.

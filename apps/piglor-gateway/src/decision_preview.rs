@@ -398,23 +398,23 @@ impl Gateway {
     /// The installed EPF1 of `profile_id` with an active registration.
     ///
     /// The composition registered its launch entries and the live tuple
-    /// passed the same trust policy read. The check runs on a blocking thread,
-    /// outside the store worker.
+    /// passed the same trust policy read.
     pub(crate) async fn gated_profile(&self, profile_id: String) -> Option<InstalledEpf1V1> {
-        let installed = self
-            .decision_previews
-            .installed
-            .as_ref()
-            .filter(|_| self.registration_active())
-            .cloned()?;
-        tokio::task::spawn_blocking(move || {
-            installed
-                .installed_epf1(&profile_id)
-                .filter(|(_, _, live_passed, ..)| *live_passed)
-        })
-        .await
-        .ok()
-        .flatten()
+        let read = self
+            .registration_active()
+            .then(|| self.trusted_profile(profile_id))?;
+        read.await.filter(|(_, _, live_passed, ..)| *live_passed)
+    }
+
+    /// The installed EPF1 of `profile_id` as one trust policy read admits it.
+    ///
+    /// The read runs on a blocking thread, outside the store worker.
+    pub(crate) async fn trusted_profile(&self, profile_id: String) -> Option<InstalledEpf1V1> {
+        let installed = self.decision_previews.installed.clone()?;
+        tokio::task::spawn_blocking(move || installed.installed_epf1(&profile_id))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The commit command of step 12, or the finish of step 6.2.
