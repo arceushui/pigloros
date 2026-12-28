@@ -6,6 +6,7 @@ use ciborium::Value;
 use pos_core::{EntityId, EventId, Seq, TimelineId};
 use ulid::Ulid;
 
+use super::row::check_row_length;
 use super::{
     event_fields, open_person_column, person_room_request_mac, seal_person_column, PersonColumnV1,
     PersonEventContextV1, PersonEventV1, PersonRowPlaceV1, PersonRowRecordV1, PersonTickOpenerV1,
@@ -331,6 +332,7 @@ fn the_widest_event_fills_the_stored_bound_exactly() -> TestResult {
     assert_eq!(MAX_PERSON_EVENT_BYTES, 327_992);
     assert_eq!(sealed.as_bytes().len(), MAX_PERSON_EVENT_BYTES);
     let read = PersonEventV1::from_bytes(sealed.as_bytes())?;
+    assert_eq!(read.epoch(), u64::MAX);
     assert_eq!(read.open(widest_key, &context)?.as_slice(), payload);
 
     let mut longer = sealed.as_bytes().to_vec();
@@ -593,6 +595,7 @@ fn sealing_a_row_refuses_what_no_reader_accepts() -> TestResult {
         invalid(5)
     );
     assert_eq!(MAX_PERSON_ROW_PLAINTEXT_BYTES, 268_435_456);
+    assert_eq!(check_row_length(MAX_PERSON_ROW_PLAINTEXT_BYTES), Ok(()));
     let large = vec![0; MAX_PERSON_ROW_PLAINTEXT_BYTES + 1];
     assert_eq!(
         PersonRowRecordV1::seal(person_key(&key), &own, &large),
@@ -638,6 +641,26 @@ fn reading_a_row_record_refuses_each_bad_field() {
     let mut trailing = record.clone();
     trailing.push(0);
     assert_eq!(PersonRowRecordV1::from_bytes(&trailing), encoding(4));
+
+    // The widest ciphertext with its tag passes the bound, so only its
+    // missing bytes are refused; one byte more is over the bound.
+    assert_eq!(with_ciphertext(&hex("5a10000010")), encoding(3));
+    assert_eq!(
+        with_ciphertext(&hex("5a10000011")),
+        Err(Refusal::BoundsExceeded { ordinal: 3 })
+    );
+}
+
+#[test]
+fn a_row_of_no_values_is_read_back() -> TestResult {
+    let key = resident(0x11)?;
+    let row_key = row_key();
+    let own = place(&row_key);
+    let sealed = PersonRowRecordV1::seal(person_key(&key), &own, &[])?;
+    let read = PersonRowRecordV1::from_bytes(sealed.as_bytes())?;
+    assert_eq!(read, sealed);
+    assert!(read.open(person_key(&key), &own)?.is_empty());
+    Ok(())
 }
 
 #[test]
