@@ -17,11 +17,14 @@ use pos_core::{
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
+    ConsentPurposeCiphertextV1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
+use pos_crypto::person_record::PersonKeyV1;
+use pos_crypto::resident::keys::ResidentKeyV1;
 use pos_crypto::signing::generate_keypair;
 use pos_crypto::subject_ciphertext::{
-    SubjectCiphertextErrorV1, SubjectCiphertextV1, MAX_SUBJECT_NONCE_COUNTER,
+    SubjectCiphertextErrorV1, SubjectCiphertextV1, SubjectCiphertextV2, MAX_SUBJECT_NONCE_COUNTER,
 };
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
@@ -508,6 +511,16 @@ fn context_of(event: &Event) -> TestResult<TimelineEventEnvelopeInputV1> {
     })
 }
 
+/// The purpose of a grant that an owner signing store wrote.
+fn owner_purpose(payload: &ConsentGrantPayloadV1) -> TestResult<&SubjectCiphertextV1> {
+    match payload.encrypted_purpose() {
+        ConsentPurposeCiphertextV1::Owner(purpose) => Ok(purpose),
+        other @ ConsentPurposeCiphertextV1::Person(_) => {
+            Err(format!("expected an owner purpose, got {other:?}").into())
+        }
+    }
+}
+
 #[test]
 fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
     let mut world = world()?;
@@ -542,7 +555,8 @@ fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
             &SubjectRootKeyV1::from_bytes(pattern(0x10)),
             SubjectKeyUseV1::Bootstrap,
         )?;
-        let plaintext = payload.encrypted_purpose().decrypt(
+        let sealed = owner_purpose(&payload)?;
+        let plaintext = sealed.decrypt(
             &subkey,
             &context_of(event)?,
             &payload.public_header(),
@@ -553,7 +567,7 @@ fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
             &SubjectRootKeyV1::from_bytes(pattern(0x10)),
             SubjectKeyUseV1::Data,
         )?;
-        let refused = payload.encrypted_purpose().decrypt(
+        let refused = sealed.decrypt(
             &data_subkey,
             &context_of(event)?,
             &payload.public_header(),
@@ -564,18 +578,10 @@ fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
             Some(SubjectCiphertextErrorV1::ContextMismatch { ordinal: 6 })
         );
     }
-    assert_eq!(
-        ConsentGrantPayloadV1::from_bytes(first.payload.as_slice())?
-            .encrypted_purpose()
-            .counter(),
-        BOOTSTRAP_START
-    );
-    assert_eq!(
-        ConsentGrantPayloadV1::from_bytes(second.payload.as_slice())?
-            .encrypted_purpose()
-            .counter(),
-        BOOTSTRAP_START + 1
-    );
+    let first_grant = ConsentGrantPayloadV1::from_bytes(first.payload.as_slice())?;
+    assert_eq!(owner_purpose(&first_grant)?.counter(), BOOTSTRAP_START);
+    let second_grant = ConsentGrantPayloadV1::from_bytes(second.payload.as_slice())?;
+    assert_eq!(owner_purpose(&second_grant)?.counter(), BOOTSTRAP_START + 1);
     // Bootstrap counters were spent, data counters were not.
     assert_eq!(
         (world.bootstrap_next(), world.data_next()),
@@ -1117,6 +1123,7 @@ const FAITHFUL: Forged = Forged {
 #[derive(Clone, Copy)]
 enum Payload {
     Grant(Forged),
+    PersonKeyGrant,
     Garbage,
     Nothing,
 }
@@ -1135,6 +1142,7 @@ fn forged(
 ) -> TestResult<Option<CanonicalBytes>> {
     match payload {
         Payload::Grant(grant) => grant_payload(input, grant).map(Some),
+        Payload::PersonKeyGrant => person_key_grant_payload(input).map(Some),
         Payload::Garbage => Ok(Some(CanonicalBytes::from_vec(vec![1, 2, 3]))),
         Payload::Nothing => Ok(None),
     }
@@ -1191,7 +1199,30 @@ fn grant_payload(
     let purpose = consent_purpose_plaintext("demo")?;
     let policy = grant_policy(&context, &forged, &purpose);
     let ciphertext = grant_ciphertext(&context, &policy, (forged.epoch, &purpose))?;
-    let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
+    let sealed = ConsentPurposeCiphertextV1::Owner(ciphertext);
+    let grant = ConsentGrantPayloadV1::new(policy, sealed)?;
+    Ok(CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
+}
+
+/// A faithful grant but for its purpose, which is under a host-held person
+/// key.
+fn person_key_grant_payload(input: &TimelineEventEnvelopeInputV1) -> TestResult<CanonicalBytes> {
+    let purpose = consent_purpose_plaintext("demo")?;
+    let policy = grant_policy(input, &FAITHFUL, &purpose);
+    let key = ResidentKeyV1::new([7; 16], [8; 32])?;
+    let sealed = SubjectCiphertextV2::encrypt(
+        PersonKeyV1 {
+            key: &key,
+            person: SUBJECT,
+            epoch: 1,
+        },
+        SubjectKeyUseV1::Bootstrap,
+        input,
+        &consent_policy_public_header(&policy)?,
+        "purpose",
+        &purpose,
+    )?;
+    let grant = ConsentGrantPayloadV1::new(policy, ConsentPurposeCiphertextV1::Person(sealed))?;
     Ok(CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
 }
 
@@ -1367,6 +1398,7 @@ fn only_a_payload_of_this_subject_and_grantee_in_the_events_context_commits() ->
             epoch: 2,
             ..FAITHFUL
         }),
+        Payload::PersonKeyGrant,
         Payload::Garbage,
         Payload::Nothing,
     ];

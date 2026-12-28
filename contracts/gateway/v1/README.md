@@ -318,10 +318,22 @@ Principal's grant must cover, and the operations need the grants `preference.cre
   digest) and `404` to everyone else; no erased value is reconstructed. The Gateway keeps the
   revisions in its own store, outside every Timeline, with the execution-mode binding their
   commit recorded (`mode_profile`).
+- **Encryption.** The Gateway keeps the content of a revision encrypted under its subject's
+  person key, which the subject's first create assigns. A Gateway without resident keys has no
+  such key: a create is `409 incompatible-profile` and stores nothing, never clear text. While no
+  key can be given, as while an earlier one of the subject waits to be destroyed, a create is a
+  retryable `503 temporarily-unavailable`. A revision whose key is no longer active, as from the
+  moment an erasure of its subject makes it pending, answers like an erased one: `410 deleted` to
+  its subject, a deleted input of a Decision Preview and an erased revision of an export.
 - **Digests.** `digest` is BLAKE3 of the ASCII domain tag
-  `PiglorOS.GatewayPreferenceRevision.v1` or `PiglorOS.GatewayOptionSpecRevision.v1`, a 0x00
+  `PiglorOS.GatewayPreferenceRevision.v2` or `PiglorOS.GatewayOptionSpecRevision.v2`, a 0x00
   byte, and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array
-  `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, entries]`, where
+  `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, entries, blind]`.
+  `blind` is 32 random bytes of the revision, a CBOR byte string here and shown in lower-case hex
+  as the member of that name, so a `digest` that stays in a tombstone, a Decision Preview or an
+  older database can't be used to test a guessed content. A revision shown without `blind` keeps
+  the earlier rule, the tag ending in `.v1` and the array without `blind`; the Gateway makes only
+  revisions with it. In the array,
   `schema_id` is the literal `$id` URN of the revision schema
   (`urn:pigloros:gateway:v1:schema:preference-revision` or
   `urn:pigloros:gateway:v1:schema:option-spec-revision`), IDs are canonical ULID text and
@@ -942,7 +954,13 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   lifecycle of the verified ERS1 head, `provenance.digest` the raw ERS1 state digest
   (`host-derived`), and `mode_profile` the binding the erasure was submitted under.
   `generation` is the head's ERS1 ordinal times 2^16 plus the acknowledgements committed in the
-  active attempt; every attempt closes with a new ERS1 state, so it never decreases.
+  active attempt; every attempt closes with a new ERS1 state, so it never decreases. A Gateway
+  with resident keys also answers `deletion_final`: `true` only when the erasure has its first
+  receipt and is logged in the key file's deletion log, and every entry of it there is held by a
+  confirmed copy of the key file, or by the key file standing in until the first copy is begun. So
+  it reads `false` again after a start-again, until the new key file has such a copy. An erasure
+  that deleted no key of the person is logged at the next start of the Gateway, and reads `false`
+  until then.
   `acknowledgements` counts the frozen obligations and the positive acknowledgements, in total
   and per acknowledgement class (`classes`, an open pattern string). A Local deployment cannot
   prove that no backup or plaintext Event payload survives, so a Local erasure ends in
@@ -994,7 +1012,8 @@ to the TRX1 `export_id`.
   the signing context its signature covers. A withheld row has no hash, so the store's chain
   cannot be re-verified across it. An `include` of `revisions` pins every Preference and
   `OptionSpec` revision of the acting subject, erased ones included, in key order: a stored
-  revision is an `EXR1` member with its content, an erased one a member that keeps only the
+  revision is an `EXR1` member with its content, whose canonical bytes end with the `blind`, an
+  erased one a member that keeps only the
   revision's identity and subject and is `structural-only`, so an export that lists an erased
   revision never claims `exact`. No other subject's revision is listed.
 - **Counterfactual requests and results.** An `include` of `ensemble` adds at most one member,

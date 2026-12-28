@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::ResidentCommandErrorV1;
 
-pub(super) const FILE_KEY_NAME: &str = "pigloros.resident-keys";
+pub(super) const FILE_KEY_NAME: &str = pos_local_erasure_loader::RESIDENT_KEYS_CREDENTIAL_NAME;
 /// The file key that the host had before, which a unit that makes a new one
 /// loads too.
 const OLD_FILE_KEY_NAME: &str = "pigloros.resident-keys.old";

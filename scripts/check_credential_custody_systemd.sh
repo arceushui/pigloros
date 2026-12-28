@@ -101,6 +101,11 @@ refused() {
   grep -F 'credential invalid' <<<"${output}"
   echo "credential custody refused: ${what}"
 }
+sudo install -m 400 "${work}/local-principal.toml" "${directory}/pigloros.unknown"
+sudo setfacl -m "u:${invoker}:r" "${directory}/pigloros.unknown"
+refused 'a credential that the command does not know' provision_by_hand
+sudo rm "${directory}/pigloros.unknown"
+
 provision_by_hand_as_root() {
   sudo env CREDENTIALS_DIRECTORY="${directory}" \
     "${binary}" provision-local-principal "${work}/root/gateway.db"

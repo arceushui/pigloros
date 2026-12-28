@@ -1,0 +1,34 @@
+{
+  "name": "preference-incompatible-profile",
+  "operation_id": "createPreference",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-4",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "schema_version": 1,
+      "weights": [
+        {
+          "dimension": "nature",
+          "weight_micro": 800000
+        }
+      ]
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 409,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:incompatible-profile",
+      "title": "Incompatible profile",
+      "status": 409,
+      "detail": "this Gateway holds no key for personal data",
+      "instance": "/v1/preferences",
+      "code": "incompatible-profile",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

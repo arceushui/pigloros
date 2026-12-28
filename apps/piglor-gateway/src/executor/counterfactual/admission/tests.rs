@@ -383,6 +383,8 @@ fn a_cut_inside_a_tick_is_not_found() {
     seed_tick_on(&path, parent, 3);
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
     fixture.host = test_attach_host(open_host(file()), &mode);
+    // The reopened host holds the requester's key again.
+    must(fixture.host.assign_test_person_key(must(actor())));
     let inside = fixture.changed(|request| request.parent_cut.seq = 1);
     assert_eq!(fixture.refused(&inside), NOT_FOUND);
     // The cut that ends the Tick is admitted at that Tick.
