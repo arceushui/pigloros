@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-counterfactual-incomplete",
+  "name": "evidence-consent-revoked",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -12,14 +12,14 @@
   },
   "request_valid": true,
   "response": {
-    "status": 409,
+    "status": 403,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:counterfactual-incomplete",
-      "title": "Counterfactual incomplete",
-      "status": 409,
-      "detail": "no Fork completed",
+      "type": "urn:pigloros:gateway:v1:problem:revoked",
+      "title": "Revoked",
+      "status": 403,
+      "detail": "a consent of this evidence was revoked",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "counterfactual-incomplete",
+      "code": "revoked",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

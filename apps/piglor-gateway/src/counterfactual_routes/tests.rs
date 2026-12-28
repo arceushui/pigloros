@@ -82,6 +82,15 @@ impl AdmissionInputsPortV1 for Installed {
     }
 }
 
+/// An installed-profile port whose trust policy read panics.
+pub(crate) struct Panicking;
+
+impl InstalledProfilesV1 for Panicking {
+    fn installed_epf1(&self, _: &str) -> Option<InstalledEpf1V1> {
+        std::panic::resume_unwind(Box::new("the trust policy read panicked"))
+    }
+}
+
 /// A trust policy read that answers one installed EPF1 and counts itself.
 struct Gate {
     answer: InstalledEpf1V1,
@@ -509,13 +518,22 @@ async fn fresh_requests_need_the_composed_world_and_an_active_registration() -> 
     assert_eq!(answers, expected_refusals(REFUSED_ALL));
     assert_eq!(gate.reads(), 0);
 
+    // Without admission inputs the trust policy is not read.
+    let (gated, gate) = forking.reading(STRICT, |_| {})?;
+    let without_inputs = gated.with_admission_inputs_for_test(Arc::new(NoAdmissionInputsV1), true);
+    let refused = forking
+        .create(&without_inputs, "no-inputs", forking.request())
+        .await?;
+    assert_eq!(refused, Err(GATE_REFUSED.to_owned()));
+    assert_eq!(gate.reads(), 0);
+
     // An exact retry depends on neither.
     for gateway in [&worldless, &inactive] {
         let retried = forking.create(gateway, "k", forking.request()).await?;
         assert_eq!(retried, Ok(receipt));
     }
     forking.served.gateway.shutdown().await?;
-    drop((forking, served, worldless, inactive));
+    drop((forking, served, worldless, inactive, without_inputs));
     Ok(())
 }
 
@@ -548,11 +566,13 @@ async fn fresh_requests_need_the_installed_epf1_of_the_read() -> TestResult {
         ),
     ];
     for (key, change, refusals) in changes {
-        let (gateway, _) = forking.reading(STRICT, change)?;
+        let (gateway, gate) = forking.reading(STRICT, change)?;
         let answers = Box::pin(forking.fresh(&gateway, key, STRICT)).await?;
         assert_eq!(answers, expected_refusals(refusals), "{key}");
         let retried = forking.create(&gateway, "k", forking.request()).await?;
         assert_eq!(retried, Ok(receipt), "{key}");
+        // Each fresh request reads the trust policy once, the retry never.
+        assert_eq!(gate.reads(), 3, "{key}");
         drop(gateway);
     }
     // The gate answers before the preview is looked up.
@@ -565,6 +585,21 @@ async fn fresh_requests_need_the_installed_epf1_of_the_read() -> TestResult {
     assert_eq!(refused, Err(GATE_REFUSED.to_owned()));
     forking.served.gateway.shutdown().await?;
     drop((forking, stopped));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_trust_policy_read_that_panics_refuses_fresh_requests() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let gateway = forking
+        .gateway
+        .clone()
+        .with_installed_profiles_for_test(Arc::new(Panicking));
+    let answers = Box::pin(forking.fresh(&gateway, "panicked", STRICT)).await?;
+    assert_eq!(answers, expected_refusals(REFUSED_ALL));
+    forking.served.gateway.shutdown().await?;
+    drop((forking, gateway));
     Ok(())
 }
 

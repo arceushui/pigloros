@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-consent-revoked",
+  "name": "evidence-unauthorized",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -14,12 +14,12 @@
   "response": {
     "status": 403,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:revoked",
-      "title": "Revoked",
+      "type": "urn:pigloros:gateway:v1:problem:unauthorized",
+      "title": "Unauthorized",
       "status": 403,
-      "detail": "a consent of this evidence was revoked",
+      "detail": "the operation is not granted",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "revoked",
+      "code": "unauthorized",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

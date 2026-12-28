@@ -1,0 +1,27 @@
+{
+  "name": "evidence-counterfactual-running",
+  "operation_id": "getPreviewEvidence",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {},
+    "query": {
+      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 409,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:counterfactual-incomplete",
+      "title": "Counterfactual incomplete",
+      "status": 409,
+      "detail": "a Fork is still running",
+      "instance": "/v1/decision-previews/{preview_id}/evidence",
+      "code": "counterfactual-incomplete",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": true
+    }
+  }
+}

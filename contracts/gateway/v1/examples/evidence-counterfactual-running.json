@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-consent-invalid",
+  "name": "evidence-counterfactual-running",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -12,16 +12,16 @@
   },
   "request_valid": true,
   "response": {
-    "status": 403,
+    "status": 409,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:consent-invalid",
-      "title": "Consent invalid",
-      "status": 403,
-      "detail": "a consent of this evidence is not valid",
+      "type": "urn:pigloros:gateway:v1:problem:counterfactual-incomplete",
+      "title": "Counterfactual incomplete",
+      "status": 409,
+      "detail": "a Fork is still running",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "consent-invalid",
+      "code": "counterfactual-incomplete",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": false
+      "retryable": true
     }
   }
 }
