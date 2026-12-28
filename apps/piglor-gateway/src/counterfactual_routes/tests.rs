@@ -3,11 +3,20 @@
 
 use std::{
     fmt::Debug,
-    sync::{Arc, PoisonError},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, PoisonError,
+    },
     time::{Duration, Instant},
 };
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
+use pos_conformance::{
+    budget_digest_v1,
+    counterfactual::plan::{CounterfactualPlanV1, PlanExecutionProfileRefV1},
+    numeric_profile_digest_v1, scheduler_digest_v1, ExecutionProfileV1, TrustPolicySnapshotV1,
+    UnknownEdgePolicyV1,
+};
 use pos_core::{
     counterfactual_requests_timeline, decision_previews_timeline, AuthorityPersistencePortV1,
     AuthorizationDenialEvidenceV1, CanonicalBytes, EventDraft, Kind, Seq,
@@ -15,7 +24,7 @@ use pos_core::{
 };
 use pos_runtime::{PreviewRequestV1, RoomParticipantKindV1, RoomParticipantV1};
 use pos_state::projection_provenance_digest_v1;
-use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
+use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tower::ServiceExt;
@@ -23,30 +32,46 @@ use tower::ServiceExt;
 use super::*;
 use crate::{
     authorization::{GatewayAuthorityDenial, RecordedAuthorityDenial},
-    decision_preview::tests::{
-        on_host, permit as preview_permit, seam, seed, send, served_granting, store_path, Served,
-        OTHER_ACTOR,
+    decision_preview::{
+        test_seam::seam_snapshot,
+        tests::{
+            on_host, permit as preview_permit, seam, seed, send, served_granting, store_path,
+            Served, OTHER_ACTOR,
+        },
+        InstalledProfilesV1,
     },
     executor::{
         counterfactual::{
             admission::tests::{ensemble_of, fork_of, installed_for, record_factual},
-            claim_records::RESULT_EVENT_TYPE,
+            claim_records::{ClaimRefV1, RESULT_EVENT_TYPE},
+            commit::AdmittedInputsV1,
             host::{scan_requests, REQUEST_EVENT_TYPE},
-            plan_rebuild::tests::installed_bindings,
+            plan_rebuild::{rebuild_member_plan, tests::installed_bindings, PlanRebuildErrorV1},
             quota::{CounterfactualQuotaV1, QuotaLimitsV1},
             records::{ConditionV1, ParentCutV1, RoomRevisionRefV1},
+            run::{FailureAnswerV1, FailureCodeV1},
             timelines::actor_results_root,
         },
         decision_preview::tests::{actor, PRINCIPAL},
     },
+    installed_profiles::{
+        tests::{Deployment, Row, LOCAL},
+        ProfilePlanValuesV1,
+    },
     local_principal::LocalConsentGrantDraftV1,
     operation::ACTOR_ENTITY_HEADER,
     projection::tests::{observation, withheld_entries, withheld_root_of},
-    simulated_action::ReleaseActionCatalogueV1,
+    simulated_action::{test_seam::SeamActionCatalogueV1, ReleaseActionCatalogueV1},
     GatewayOperationV1,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// The strict profile of the Local fixtures.
+const STRICT: &str = "deterministic-local-v1";
+
+/// The answer of a refused profile gate.
+const GATE_REFUSED: &str = "IncompatibleProfile";
 
 /// An installed composition of one execution profile.
 pub(crate) struct Installed(pub(crate) InstalledAdmissionV1);
@@ -57,8 +82,65 @@ impl AdmissionInputsPortV1 for Installed {
     }
 }
 
+/// A trust policy read that answers one installed EPF1 and counts itself.
+struct Gate {
+    answer: InstalledEpf1V1,
+    reads: AtomicUsize,
+}
+
+impl Gate {
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl InstalledProfilesV1 for Gate {
+    fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        (profile_id == self.answer.0).then(|| self.answer.clone())
+    }
+}
+
+/// The read that admits `profile_id`: the raw digest `0x44`, a passed live
+/// row, the Draft trust policy and the EPF1's plan values.
+fn admitting(profile_id: &str) -> TestResult<InstalledEpf1V1> {
+    let values = ProfilePlanValuesV1 {
+        execution_profile: PlanExecutionProfileRefV1 {
+            profile_id: profile_id.to_owned(),
+            semantic_version: "1.0.0".to_owned(),
+            profile_digest: [0x51; 32],
+        },
+        classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
+        unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+        scheduler_digest: [0x57; 32],
+        numeric_profile_digest: [0x58; 32],
+        budget_digest: [0x59; 32],
+        failure_policy_digest: [0x5a; 32],
+    };
+    let snapshot = seam_snapshot().ok_or("no Draft trust policy")?;
+    let digest = [0x44; 32];
+    Ok((profile_id.to_owned(), digest, true, snapshot, Some(values)))
+}
+
+/// `gateway` serving Forks and Ensembles of the strict profile under
+/// `installed`.
+pub(crate) fn serving_forks(
+    gateway: &Gateway,
+    installed: InstalledAdmissionV1,
+) -> TestResult<Gateway> {
+    let gate = Arc::new(Gate {
+        answer: admitting(STRICT)?,
+        reads: AtomicUsize::new(0),
+    });
+    Ok(gateway
+        .clone()
+        .with_registration_for_test(true)
+        .with_installed_profiles_for_test(gate)
+        .with_admission_inputs_for_test(Arc::new(Installed(installed)), true))
+}
+
 /// A served Gateway with a committed preview, its factual Timeline and an
-/// installed composition.
+/// installed composition, serving Forks of the strict profile.
 pub(super) struct Forking {
     pub(super) served: Served,
     pub(super) gateway: Gateway,
@@ -66,6 +148,7 @@ pub(super) struct Forking {
     pub(super) preview_id: Ulid,
     pub(super) parent: TimelineId,
     pub(super) preview_digest: [u8; 32],
+    preview: PreviewRequestV1,
 }
 
 fn failed<E: Debug>(error: E) -> String {
@@ -96,8 +179,7 @@ async fn forking_granting(
     ];
     extra.extend_from_slice(reads);
     let catalogue = (
-        &ReleaseActionCatalogueV1 { registers: false }
-            as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &SeamActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[] as &[EntityId],
     );
     let served = served_granting(directory, &extra, catalogue, None, grant).await?;
@@ -123,10 +205,7 @@ async fn forking_granting(
             .map_err(failed)
     })
     .await?;
-    let gateway = served
-        .gateway
-        .clone()
-        .with_admission_inputs_for_test(Arc::new(Installed(installed.clone())), true);
+    let gateway = serving_forks(&served.gateway, installed.clone())?;
     Ok(Forking {
         served,
         gateway,
@@ -134,11 +213,12 @@ async fn forking_granting(
         preview_id,
         parent,
         preview_digest,
+        preview,
     })
 }
 
 /// A permit of the fixture actor for `operation`.
-pub(super) async fn permit_of(
+pub(crate) async fn permit_of(
     gateway: &Gateway,
     operation: GatewayOperationV1,
 ) -> TestResult<GatewayOperationPermitV1> {
@@ -165,13 +245,77 @@ impl Forking {
             .map_err(failed))
     }
 
-    async fn read_fork(&self, id: Ulid) -> TestResult<Result<ForkResourceV1, String>> {
+    async fn read_fork(&self, id: Ulid) -> TestResult<Result<ForkViewV1, String>> {
         read_fork_on(&self.gateway, id).await
+    }
+
+    /// The fixture Gateway whose trust policy read answers `change` of the
+    /// read that admits `profile_id`, with that port.
+    fn reading(
+        &self,
+        profile_id: &str,
+        change: impl FnOnce(&mut InstalledEpf1V1),
+    ) -> TestResult<(Gateway, Arc<Gate>)> {
+        let mut answer = admitting(profile_id)?;
+        change(&mut answer);
+        let gate = Arc::new(Gate {
+            answer,
+            reads: AtomicUsize::new(0),
+        });
+        let gateway = self
+            .gateway
+            .clone()
+            .with_installed_profiles_for_test(gate.clone());
+        Ok((gateway, gate))
+    }
+
+    /// The refusals of a fresh Fork, Ensemble and Decision Preview of
+    /// `profile_id` on `gateway` under keys made from `key`, or `None` where
+    /// one is served.
+    async fn fresh(
+        &self,
+        gateway: &Gateway,
+        key: &str,
+        profile_id: &str,
+    ) -> TestResult<[Option<String>; 3]> {
+        let mut fork = self.request();
+        if let CommitRequestV1::Fork(request) = &mut fork {
+            profile_id.clone_into(&mut request.profile_id);
+        }
+        let pair = [ConditionV1::Ordinary, ConditionV1::Adversarial];
+        let mut ensemble = ensemble_of(self.preview_id, self.parent, pair);
+        if let CommitRequestV1::Ensemble(request) = &mut ensemble {
+            profile_id.clone_into(&mut request.profile_id);
+        }
+        let forked = Box::pin(self.create(gateway, &format!("{key}-fork"), fork)).await?;
+        let ensemble_key = format!("{key}-ensemble");
+        let assembled = {
+            let permit = permit_of(gateway, GatewayOperationV1::CREATE_ENSEMBLE).await?;
+            gateway
+                .create_counterfactual(permit, &ensemble_key, ensemble)
+                .await
+        };
+        let request = PreviewRequestV1 {
+            profile_id: profile_id.to_owned(),
+            ..self.preview.clone()
+        };
+        let preview_key = format!("{key}-preview");
+        let previewed = {
+            let permit = preview_permit(gateway).await?;
+            gateway
+                .create_decision_preview(permit, &preview_key, request)
+                .await
+        };
+        Ok([
+            forked.err(),
+            assembled.err().map(failed),
+            previewed.err().map(failed),
+        ])
     }
 }
 
 /// The Fork of the claim `id` as `gateway` reads it for the fixture actor.
-async fn read_fork_on(gateway: &Gateway, id: Ulid) -> TestResult<Result<ForkResourceV1, String>> {
+async fn read_fork_on(gateway: &Gateway, id: Ulid) -> TestResult<Result<ForkViewV1, String>> {
     let permit = permit_of(gateway, GatewayOperationV1::READ_FORK).await?;
     Ok(gateway
         .read_counterfactual_fork(permit, id)
@@ -197,29 +341,22 @@ async fn a_fork_is_admitted_retried_and_read() -> TestResult {
     };
     assert_eq!(receipt, expected);
     // An exact retry is answered from the claim, without the profile gate.
-    let uninstalled = forking
-        .gateway
-        .clone()
-        .with_admission_inputs_for_test(Arc::new(NoAdmissionInputsV1), true);
+    let (uninstalled, gate) = forking.reading("replay-v1", |_| {})?;
+    let uninstalled =
+        uninstalled.with_admission_inputs_for_test(Arc::new(NoAdmissionInputsV1), true);
     let retried = forking.create(&uninstalled, "k", request).await?;
     assert_eq!(retried, Ok(expected));
+    assert_eq!(gate.reads(), 0);
 
     let fork = forking.read_fork(receipt.claim_event_id).await??;
-    assert!(fork.installed);
-    assert_eq!(fork.view.resource.claim_event_id, receipt.claim_event_id);
-    assert_eq!(fork.view.member.label, "first");
-    assert_eq!(fork.view.member.state.as_str(), "admitted");
-    assert_eq!(fork.view.member.timeline_id, None);
+    assert_eq!(fork.resource.claim_event_id, receipt.claim_event_id);
+    assert_eq!(fork.member.label, "first");
+    assert_eq!(fork.member.state.as_str(), "admitted");
+    assert_eq!(fork.member.timeline_id, None);
+    // A read asks neither the trust policy nor the installed state.
     let read = read_fork_on(&uninstalled, receipt.claim_event_id).await??;
-    assert!(!read.installed);
-    let mut other_profile = forking.installed.clone();
-    other_profile.bindings.execution_profile.profile_digest = [9; 32];
-    let replaced = forking
-        .gateway
-        .clone()
-        .with_admission_inputs_for_test(Arc::new(Installed(other_profile)), true);
-    let read = read_fork_on(&replaced, receipt.claim_event_id).await??;
-    assert!(!read.installed);
+    assert_eq!(read, fork);
+    assert_eq!(gate.reads(), 0);
 
     // A Fork is neither an Ensemble nor an Ensemble's result.
     let ensemble = forking
@@ -240,7 +377,7 @@ async fn a_fork_is_admitted_retried_and_read() -> TestResult {
         .await;
     assert_eq!(failed(result), "NotFound");
     forking.served.gateway.shutdown().await?;
-    drop((forking, uninstalled, replaced));
+    drop((forking, uninstalled));
     Ok(())
 }
 
@@ -323,6 +460,234 @@ async fn the_steps_refuse_in_order() -> TestResult {
     assert_eq!(refused, Err("IdempotencyConflict".to_owned()));
     forking.served.gateway.shutdown().await?;
     drop((forking, closed, uninstalled));
+    Ok(())
+}
+
+const REFUSED_ALL: [Option<&str>; 3] = [Some(GATE_REFUSED); 3];
+/// A Fork and an Ensemble refused while the Decision Preview is served.
+const PREVIEW_ONLY: [Option<&str>; 3] = [Some(GATE_REFUSED), Some(GATE_REFUSED), None];
+
+fn expected_refusals(refusals: [Option<&str>; 3]) -> [Option<String>; 3] {
+    refusals.map(|refusal| refusal.map(str::to_owned))
+}
+
+#[tokio::test]
+async fn fresh_requests_need_the_composed_world_and_an_active_registration() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let receipt = forking
+        .create(&forking.gateway, "k", forking.request())
+        .await??;
+
+    let (served, gate) = forking.reading(STRICT, |_| {})?;
+    let answers = Box::pin(forking.fresh(&served, "served", STRICT)).await?;
+    assert_eq!(answers, [None, None, None]);
+    // Each fresh request reads the trust policy once.
+    assert_eq!(gate.reads(), 3);
+
+    let erasure = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .map_err(failed)?
+    .containment_gate();
+    let (gated, gate) = forking.reading(STRICT, |_| {})?;
+    let worldless = gated.with_simulated_actions(
+        &ReleaseActionCatalogueV1 { registers: false },
+        "live-local-v1",
+        &[],
+        erasure,
+    );
+    let answers = Box::pin(forking.fresh(&worldless, "worldless", STRICT)).await?;
+    assert_eq!(answers, expected_refusals(PREVIEW_ONLY));
+    // Only the Decision Preview reaches the trust policy.
+    assert_eq!(gate.reads(), 1);
+
+    let (gated, gate) = forking.reading(STRICT, |_| {})?;
+    let inactive = gated.with_registration_for_test(false);
+    let answers = Box::pin(forking.fresh(&inactive, "inactive", STRICT)).await?;
+    assert_eq!(answers, expected_refusals(REFUSED_ALL));
+    assert_eq!(gate.reads(), 0);
+
+    // An exact retry depends on neither.
+    for gateway in [&worldless, &inactive] {
+        let retried = forking.create(gateway, "k", forking.request()).await?;
+        assert_eq!(retried, Ok(receipt));
+    }
+    forking.served.gateway.shutdown().await?;
+    drop((forking, served, worldless, inactive));
+    Ok(())
+}
+
+/// One change of the read that admits the strict profile.
+type ReadChange = fn(&mut InstalledEpf1V1);
+
+#[tokio::test]
+async fn fresh_requests_need_the_installed_epf1_of_the_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let receipt = forking
+        .create(&forking.gateway, "k", forking.request())
+        .await??;
+    let changes: [(&str, ReadChange, [Option<&str>; 3]); 4] = [
+        (
+            "not-installed",
+            |answer| "replay-v1".clone_into(&mut answer.0),
+            REFUSED_ALL,
+        ),
+        ("live-refused", |answer| answer.2 = false, REFUSED_ALL),
+        ("no-plan-values", |answer| answer.4 = None, PREVIEW_ONLY),
+        (
+            "other-bundle",
+            |answer| {
+                if let Some(values) = &mut answer.4 {
+                    values.classification_bundle_digest = [9; 32];
+                }
+            },
+            PREVIEW_ONLY,
+        ),
+    ];
+    for (key, change, refusals) in changes {
+        let (gateway, _) = forking.reading(STRICT, change)?;
+        let answers = Box::pin(forking.fresh(&gateway, key, STRICT)).await?;
+        assert_eq!(answers, expected_refusals(refusals), "{key}");
+        let retried = forking.create(&gateway, "k", forking.request()).await?;
+        assert_eq!(retried, Ok(receipt), "{key}");
+        drop(gateway);
+    }
+    // The gate answers before the preview is looked up.
+    let (stopped, _) = forking.reading(STRICT, |answer| answer.2 = false)?;
+    let mut unknown = forking.request();
+    if let CommitRequestV1::Fork(fork) = &mut unknown {
+        fork.preview_id = Ulid::from(9_u128);
+    }
+    let refused = forking.create(&stopped, "unknown", unknown).await?;
+    assert_eq!(refused, Err(GATE_REFUSED.to_owned()));
+    forking.served.gateway.shutdown().await?;
+    drop((forking, stopped));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_strict_profile_of_the_mode_forks() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let profiles = [
+        ("replay-v1", REFUSED_ALL),
+        ("live-local-v1", PREVIEW_ONLY),
+        ("deterministic-air-gapped-v1", REFUSED_ALL),
+    ];
+    for (profile_id, refusals) in profiles {
+        // Both ports answer for the profile, so only the serving rule refuses.
+        let mut inputs = forking.installed.clone();
+        profile_id.clone_into(&mut inputs.bindings.execution_profile.profile_id);
+        let (gated, _) = forking.reading(profile_id, |_| {})?;
+        let gateway = gated.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true);
+        let answers = Box::pin(forking.fresh(&gateway, profile_id, profile_id)).await?;
+        assert_eq!(answers, expected_refusals(refusals), "{profile_id}");
+        drop(gateway);
+    }
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    Ok(())
+}
+
+/// The CFP1 plan of the first member of the claim, as the step before its Fork
+/// rebuilds it from what the gate binds `now`.
+async fn rebuilt(
+    gateway: &Gateway,
+    claim_event_id: Ulid,
+    now: InstalledAdmissionV1,
+) -> TestResult<Result<CounterfactualPlanV1, PlanRebuildErrorV1>> {
+    let (entity, record) = stored_claim(gateway, claim_event_id).await?;
+    on_host(gateway, move |host| {
+        let installed = AdmittedInputsV1 {
+            bindings: now.bindings,
+            room: record.scenario_room.clone(),
+            mode_profile_digest: [0; 32],
+            profile_digest: now.profile_digest,
+            schema_ids: vec![vec![7]],
+        };
+        let claim = ClaimRefV1 {
+            claim_event_id,
+            entity,
+            record: &record,
+        };
+        Ok(rebuild_member_plan(host, claim, 0, installed, true).map(|member| member.plan))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_fork_binds_the_values_of_the_installed_epf1() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let deployment = Deployment::provisioned(LOCAL)?;
+    // Composition inputs that differ from every value the EPF1 fixes.
+    let mut inputs = forking.installed.clone();
+    inputs.bindings.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
+    let gateway = forking
+        .gateway
+        .clone()
+        .with_admission_inputs_for_test(Arc::new(Installed(inputs.clone())), true)
+        .with_table_profiles(
+            &deployment.tuples(&Row::ALL),
+            &deployment.path(),
+            LOCAL,
+            None,
+        );
+    let profile =
+        ExecutionProfileV1::from_canonical_cbor(deployment.bytes(Row::DeterministicLocal))?;
+    let genesis = TrustPolicySnapshotV1::from_canonical_cbor(deployment.genesis())?;
+    let expected = InstalledAdmissionV1 {
+        bindings: PlanBindingsV1 {
+            classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
+            unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+            execution_profile: PlanExecutionProfileRefV1::from_execution_profile_v1(&profile)
+                .map_err(failed)?,
+            trust_policy: PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(&genesis)
+                .map_err(failed)?,
+            scheduler_digest: scheduler_digest_v1(&profile),
+            numeric_profile_digest: numeric_profile_digest_v1(&profile),
+            budget_digest: budget_digest_v1(&profile),
+            failure_policy_digest: [0xfd; 32],
+            ..inputs.bindings.clone()
+        },
+        profile_digest: deployment.digest(Row::DeterministicLocal),
+        ..inputs
+    };
+    let bound = gateway.gated_admission(STRICT.to_owned()).await;
+    assert_eq!(bound, Some(expected.clone()));
+
+    let receipt = forking.create(&gateway, "k", forking.request()).await??;
+    assert_eq!(receipt.profile_digest, expected.profile_digest);
+    // The stored plan digest is the one of the plan these values derive.
+    let plan = rebuilt(&gateway, receipt.claim_event_id, expected.clone()).await?;
+    assert_eq!(
+        plan.map(|plan| plan.trust_policy),
+        Ok(expected.bindings.trust_policy.clone())
+    );
+
+    // A successor trust policy ends the member before its Fork.
+    deployment.advance(|_| {})?;
+    let now = gateway
+        .gated_admission(STRICT.to_owned())
+        .await
+        .ok_or("the successor admits the rows")?;
+    assert_ne!(now.bindings.trust_policy, expected.bindings.trust_policy);
+    let ended = rebuilt(&gateway, receipt.claim_event_id, now.clone()).await?;
+    let incompatible = FailureAnswerV1::Code {
+        code: FailureCodeV1::IncompatibleProfile,
+        retryable: false,
+    };
+    assert_eq!(ended, Err(PlanRebuildErrorV1::Answer(incompatible)));
+    // A Fork admitted after the successor is bound to it.
+    let after = forking
+        .create(&gateway, "after", forking.request())
+        .await??;
+    assert!(rebuilt(&gateway, after.claim_event_id, now).await?.is_ok());
+    forking.served.gateway.shutdown().await?;
+    drop((forking, gateway));
     Ok(())
 }
 
@@ -933,6 +1298,7 @@ fn admitted(
             bindings: installed_bindings([0; 32]),
             room: claim_record().scenario_room,
             mode_profile_digest: [0x4c; 32],
+            profile_digest: [0x44; 32],
             schema_ids: Vec::new(),
         },
         room_consent: entity_of(room),

@@ -173,14 +173,14 @@ fn derived_plan(
 /// Whether the composition, execution profile and trust policy all still match.
 fn profile_unchanged(
     record: &ClaimRecordV1,
-    bindings: &PlanBindingsV1,
+    installed: &AdmittedInputsV1,
     room_composition: [u8; 32],
     composition_unchanged: bool,
 ) -> bool {
     composition_unchanged
-        && bindings.plugin_composition_digest == room_composition
-        && bindings.execution_profile.profile_digest == record.profile_digest
-        && bindings.trust_policy.snapshot_digest == record.trust_policy_digest
+        && installed.bindings.plugin_composition_digest == room_composition
+        && installed.profile_digest == record.profile_digest
+        && installed.bindings.trust_policy.snapshot_digest == record.trust_policy_digest
 }
 
 /// The rebuilt plan, unless the pre-Fork check ends the member.
@@ -195,7 +195,7 @@ fn checked_member(
     let record = claim.record;
     let profile = profile_unchanged(
         record,
-        &installed.bindings,
+        &installed,
         sources.room.plugin_composition_hash,
         composition_unchanged,
     );

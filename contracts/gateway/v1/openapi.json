@@ -1096,6 +1096,113 @@
         }
       }
     },
+    "/v1/authoring-context": {
+      "get": {
+        "operationId": "getAuthoringContext",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "description": "Read the host's read-only authoring discovery context for the authenticated Principal: the configured governance record identifier, bundled Plugins admitted by the host catalogue, recorded world body identifiers, and the store's monotonic subject-erasure redaction generation. Protected by `session.read` for the acting entity like `GET /v1/session`.",
+        "parameters": [
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover `session.read` for it. Without it the read is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The host's authoring discovery context.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthoringContext"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`: the host has no Local Principal, or the request names no actor.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized` (no grant covers the actor and `session.read`) or `revoked` (the session authority was revoked or expired). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded` (retryable): the caller or the host reached its denial-record bound for the current window. The denial is not recorded individually and not answered as a denial; the bound's suppressed denials are counted in a durable per-window marker.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: a host that cannot vouch for its revocation state, read its authoring context snapshot or record denial evidence.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/v1/scenario-rooms": {
       "post": {
         "operationId": "createScenarioRoom",
@@ -3184,7 +3291,7 @@
         "tags": [
           "fork"
         ],
-        "description": "Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
+        "description": "Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409 incompatible-profile`: it admits only the mode's `deterministic-*` profile, installed, on a Gateway with an active live registration and a composed World catalogue, when one read of the current trust policy accepts both that profile and the live profile; the plan binds the EPF1 and the trust policy of that read), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3289,7 +3396,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, any profile but the mode's `deterministic-*` or recording profile, or one that is not installed).",
+            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, any profile but the mode's `deterministic-*`, the recording profile included, one that is not installed, or a fresh request on a Gateway without an active live registration or a composed World catalogue, or whose live profile the current trust policy refuses).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3535,7 +3642,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, any profile but the mode's `deterministic-*` or recording profile, or one that is not installed). `append-conflict`: the Timeline changed while the measures were read.",
+            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, any profile but the mode's `deterministic-*`, the recording profile included, one that is not installed, or a fresh request on a Gateway without an active live registration or a composed World catalogue, or whose live profile the current trust policy refuses). `append-conflict`: the Timeline changed while the measures were read.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4958,7 +5065,7 @@
         "tags": [
           "erasure"
         ],
-        "description": "Request the erasure of the acting subject's own data in one destruction-eligible scope class, under the `erasure.request` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the root Timelines the actor created and their Forks. The operation is consent-exempt. A malformed body, a body whose `impact_acknowledged` is not `true` and a missing or malformed `Idempotency-Key` are `400 invalid-request` before the authority decision; after the decision a scope class the deployment always retains is `400 erasure-scope-retained`. The `202` admission receipt names the erasure (`request_id` = `operation_id` = the `erasure_id`, derived from the Principal, the actor and the key), the BLAKE3 digest of the key, and binds the policy, the trust bundle and the execution-mode profile of the submission; an exact retry answers the same receipt bytes, also after a restart, a bundle rotation or a mode migration. The receipt never claims that anything was erased: `getErasure` reports the progress. A Gateway without a Local erasure composition answers `503`, and while the operator has closed erasure admissions a fresh request is `503 erasure-admissions-closed`.",
+        "description": "Request the erasure of the acting subject's own data in one destruction-eligible scope class, under the `erasure.request` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the root Timelines the actor created and their Forks. The operation is consent-exempt. A malformed body, a body whose `impact_acknowledged` is not `true` and a missing or malformed `Idempotency-Key` are `400 invalid-request` before the authority decision; after the decision a scope class the deployment always retains is `400 erasure-scope-retained`. The `202` admission receipt names the erasure (`request_id` = `operation_id` = the `erasure_id`, derived from the Principal, the actor and the key), the BLAKE3 digest of the key, and binds the policy, the trust bundle and the execution-mode profile of the submission; an exact retry answers the same receipt bytes, also after a restart, a bundle rotation or a mode migration. The receipt never claims that anything was erased: `getErasure` reports the progress. A Gateway without a Local erasure composition answers `503`, and while the operator has closed erasure admissions a fresh request is `503 erasure-admissions-closed`. The erasure leaves the actor's Events in Timelines the actor did not create, the actor's Forks of other subjects' Timelines, imported Timelines, Events by others about the actor and the host's consent and authority records. On a host with resident keys, the erased person's id also goes into the key file's deletion log: with the deletion of a key of the person, or else at the next start of the Gateway that finds room for it, and until then putting back an older database does not ask for the erasure again. It stays there until 365 days after a confirmed copy first held it, longer while the database has not noted that copy, and counted anew after a restore.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5938,7 +6045,8 @@
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
               "origin-refused",
-              "preview-not-ready"
+              "preview-not-ready",
+              "erasure-repeat-required"
             ]
           },
           "schema_id": {
@@ -6513,7 +6621,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:execution-profile",
         "type": "object",
         "additionalProperties": false,
-        "description": "The EPF1 execution profile a resource was produced under, or its explicit absence. It does not carry the serving mode, which is `mode_profile`. Every Gateway resource reports `state: unavailable` with `reason: not-installed`, except a Decision Preview, which reports the EPF1 it was admitted under. The release composition registers the live Gateway action entry only when it was started with `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests fail with `409 incompatible-profile`. When `installed`, `profile_id` is the execution-profile family and `profile_digest` is the raw EPF1 digest. `profile_id` is always in the servable set of the resource mode.",
+        "description": "The EPF1 execution profile a resource was produced under, or its explicit absence. It does not carry the serving mode, which is `mode_profile`. Every Gateway resource reports `state: unavailable` with `reason: not-installed`, except a Decision Preview, which reports the EPF1 it was admitted under, and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or uninstall changes neither. The release composition registers the live Gateway action entry only when it was started with `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests fail with `409 incompatible-profile`. When `installed`, `profile_id` is the execution-profile family and `profile_digest` is the raw EPF1 digest. `profile_id` is always in the servable set of the resource mode.",
         "required": [
           "profile_kind",
           "state"
@@ -8417,7 +8525,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier and, once installed, the mode's recording profile is the recorded tier; `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
         "required": [
           "parent_cut",
           "horizon_ticks",
@@ -11696,6 +11804,88 @@
             }
           }
         }
+      },
+      "AuthoringContext": {
+        "$id": "urn:pigloros:gateway:v1:schema:authoring-context",
+        "type": "object",
+        "description": "Read-only host discovery context for scenario authoring and multi-request read bracketing. `id` is the authenticated Principal's ULID. `generation` is monotonic over Session authority/consent generation, store-wide `redaction_generation`, the host `world-bodies` Timeline Logical Head, and the host `admitted_plugins` catalogue generation. `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 || canonical RFC 8949 §4.2 CBOR encoding of the 8-element definite-length array `[id, generation, redaction_generation, mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id, admitted_plugins_rows, world_bodies]`, where each `admitted_plugins_rows` item is `[plugin_id, version, release_digest]`), and its origin is `host-derived`.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "redaction_generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "governance_record_id",
+          "admitted_plugins",
+          "world_bodies"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:authoring-context"
+          },
+          "redaction_generation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "The store's current monotonic subject-erasure redaction generation."
+          },
+          "governance_record_id": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The governance record ULID bound to the authenticated Principal's pinned authority, or null when none is bound."
+          },
+          "admitted_plugins": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "plugin_id",
+                "version",
+                "release_digest"
+              ],
+              "properties": {
+                "plugin_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                },
+                "version": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+                },
+                "release_digest": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                }
+              }
+            },
+            "description": "Bundled Plugins admitted by the host catalogue, sorted strictly ascending by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)` with unique `(plugin_id, version)` pairs."
+          },
+          "world_bodies": {
+            "type": "array",
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            },
+            "description": "World body ULIDs recorded on the host `world-bodies` Timeline, sorted strictly ascending by canonical uppercase ULID text."
+          }
+        },
+        "unevaluatedProperties": false
       }
     },
     "parameters": {
@@ -12974,6 +13164,34 @@
           "code": "resource-limit-exceeded",
           "status": 429
         }
+      }
+    },
+    "authoring_context_admitted_plugins": {
+      "value": 32,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "code",
+      "source": "pos-runtime MAX_REQUIRED_PLUGINS_V1",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/AuthoringContext/properties/admitted_plugins/maxItems"
+        ]
+      }
+    },
+    "authoring_context_world_bodies": {
+      "value": 256,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "code",
+      "source": "apps/piglor-gateway MAX_WORLD_BODIES",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/AuthoringContext/properties/world_bodies/maxItems"
+        ]
       }
     }
   }

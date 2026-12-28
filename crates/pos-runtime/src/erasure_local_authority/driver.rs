@@ -10,10 +10,15 @@
 //! admission covers. Every step is one durable transition, so a crash
 //! anywhere resumes at the next step on restart.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use pos_core::{
     ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1, ErasureHostErrorV1,
-    ErasureLifecycleV1, ErasureOwnerResultV1, ErasureReceiptInputV1, ErasureReceiptV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1, ErasureStateTransitionV1,
+    ErasureLifecycleV1, ErasureOwnerCommandV1, ErasureOwnerResultV1, ErasureReceiptInputV1,
+    ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1,
+    ErasureStateTransitionV1,
 };
 
 use super::freeze::LOCAL_FREEZE_POSITION;
@@ -22,7 +27,7 @@ use super::{
     LOCAL_ERASURE_MAX_REPREPARE_V1,
 };
 use crate::erasure_host::{LocalAttemptPreparationV1, LocalFreezePreparationV1};
-use crate::ErasureExecutionHostV1;
+use crate::{ErasureCommandSenderV1, ErasureExecutionHostV1};
 
 /// The one durable transition [`LocalErasureDriverV1::step`] committed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,7 +78,31 @@ pub enum LocalErasureSweepV1 {
 /// The single-host erasure driver of one deployment.
 pub struct LocalErasureDriverV1 {
     signer: LocalErasureSignerV1,
+    /// The commands held back in the pass that [`Self::advance`] is in the
+    /// middle of.
+    refused: Mutex<RefusedV1>,
+    /// The purges tried for requests whose local replica a refused key step
+    /// holds back. A restart purges once more.
+    purges: Mutex<BTreeMap<ErasureReferenceV1, PurgeV1>>,
 }
+
+/// The pause after a purge that failed, doubled after each further failure.
+/// Every try rewrites the whole database, and other commands wait for it.
+const FIRST_PURGE_PAUSE: Duration = Duration::from_mins(1);
+/// The longest pause between two tries of a purge.
+const LONGEST_PURGE_PAUSE: Duration = Duration::from_hours(1);
+
+/// Where the purge ahead of one request's local replica stands.
+#[derive(Clone, Copy)]
+enum PurgeV1 {
+    Done,
+    Failed { pause: Duration, until: Instant },
+}
+
+/// The commands of one pass that are held back, by their obligations: the
+/// owners of one target share a command identity. Each try of a key step copies
+/// and measures a whole key file, so a pass tries a command once.
+type RefusedV1 = BTreeSet<ErasureReferenceV1>;
 
 /// The transition of an access freeze under `provenance` (ADR-136 §6: the
 /// freeze position is 1).
@@ -133,7 +162,11 @@ impl LocalErasureDriverV1 {
     /// A driver that signs with `signer`.
     #[must_use]
     pub const fn new(signer: LocalErasureSignerV1) -> Self {
-        Self { signer }
+        Self {
+            signer,
+            refused: Mutex::new(BTreeSet::new()),
+            purges: Mutex::new(BTreeMap::new()),
+        }
     }
 
     /// The startup sweep of unreferenced ELS1, ELO1, ELAD1, ELCG1, ELNEG1
@@ -178,6 +211,9 @@ impl LocalErasureDriverV1 {
     /// host interleaves between two transitions (ADR-136 §5; owner decision
     /// D7 of 2026-11-18 on #1413).
     ///
+    /// The calls up to the next [`LocalErasureStepV1::Idle`] are one pass,
+    /// which tries a refused key command once.
+    ///
     /// # Errors
     /// The payload-free error of a host whose requests cannot be listed.
     pub fn advance(
@@ -188,9 +224,10 @@ impl LocalErasureDriverV1 {
             .and_then(|mut sender| sender.local_erasure_requests())
             .map(|requests| {
                 let mut deferred = Vec::new();
+                let mut pass = std::mem::take(&mut *self.refused());
                 let step = requests
                     .into_iter()
-                    .find_map(|request| match self.step(host, request) {
+                    .find_map(|request| match self.step_in(host, request, &mut pass) {
                         Ok(LocalErasureStepV1::Idle) => None,
                         Ok(step) => Some(step),
                         Err(_) => {
@@ -199,6 +236,7 @@ impl LocalErasureDriverV1 {
                         }
                     })
                     .unwrap_or(LocalErasureStepV1::Idle);
+                self.keep_refused(&step, pass);
                 LocalErasureAdvanceV1 { step, deferred }
             })
     }
@@ -215,8 +253,9 @@ impl LocalErasureDriverV1 {
         request: ErasureReferenceV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         let mut last = LocalErasureStepV1::Idle;
+        let mut pass = RefusedV1::new();
         loop {
-            match self.step(host, request)? {
+            match self.step_in(host, request, &mut pass)? {
                 LocalErasureStepV1::Idle => return Ok(last),
                 step => last = step,
             }
@@ -255,6 +294,29 @@ impl LocalErasureDriverV1 {
         host: &mut ErasureExecutionHostV1,
         request: ErasureReferenceV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
+        self.step_in(host, request, &mut RefusedV1::new())
+    }
+
+    /// Keep what a pass holds back while it goes on. A pass that found nothing
+    /// due has ended, and the next one tries everything again.
+    fn keep_refused(&self, step: &LocalErasureStepV1, pass: RefusedV1) {
+        if *step != LocalErasureStepV1::Idle {
+            *self.refused() = pass;
+        }
+    }
+
+    /// The held commands of the pass of [`Self::advance`].
+    fn refused(&self) -> std::sync::MutexGuard<'_, RefusedV1> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`Self::step`] in a pass that has held back the commands of `pass`.
+    fn step_in(
+        &self,
+        host: &mut ErasureExecutionHostV1,
+        request: ErasureReferenceV1,
+        pass: &mut RefusedV1,
+    ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         host.read_sender()
             .and_then(|mut reads| reads.erasure_state(request))
             .and_then(|state| {
@@ -271,7 +333,7 @@ impl LocalErasureDriverV1 {
                         ErasureLifecycleV1::AccessFrozen
                         | ErasureLifecycleV1::DestructionDispatched
                         | ErasureLifecycleV1::AwaitingAcknowledgements
-                        | ErasureLifecycleV1::PartialFailure => self.attempt(host, request),
+                        | ErasureLifecycleV1::PartialFailure => self.attempt(host, request, pass),
                     }
                 })
             })
@@ -329,34 +391,60 @@ impl LocalErasureDriverV1 {
         })
     }
 
-    /// The next attempt step of a frozen request: run the first command of
-    /// the active attempt's outbox through the executor, which fences key
-    /// destruction on the store's Erasure Host Timeline, and acknowledge its
-    /// owner result; with the outbox empty, finalize the active attempt or
-    /// dispatch the attempt that is due.
+    /// The next attempt step of a frozen request: run the active attempt's
+    /// outbox through the executor, which fences key destruction on the
+    /// store's Erasure Host Timeline, up to its first owner result, and
+    /// acknowledge that; with the outbox empty, finalize the active attempt
+    /// or dispatch the attempt that is due.
     ///
     /// The outbox orders keys first and the local replica last, so the
-    /// replica's purge runs once per attempt, after every other owner.
+    /// replica's purge runs once per attempt, after every other owner. A key
+    /// whose step the key file refuses does not stop the others: the rest is
+    /// erased, and the attempt stays open until that key is destroyed.
     fn attempt(
         &self,
         host: &mut ErasureExecutionHostV1,
         request: ErasureReferenceV1,
+        pass: &mut RefusedV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         host.command_sender()
             .and_then(|mut sender| {
                 sender
                     .dispatched_owner_commands(request)
                     .and_then(|commands| {
-                        commands
-                            .first()
-                            .map(|command| LocalErasureExecutorV1::run(&mut sender, command))
-                            .transpose()
+                        first_result(&commands, |command| run_once(&mut sender, command, pass))
                     })
             })
-            .and_then(|executed| match executed {
-                Some(result) => self.acknowledged(host, request, &result),
-                None => self.next_attempt(host, request),
-            })
+            .and_then(|executed| self.after_outbox(host, request, &executed))
+    }
+
+    /// The step that follows a try of the request's owner commands.
+    fn after_outbox(
+        &self,
+        host: &mut ErasureExecutionHostV1,
+        request: ErasureReferenceV1,
+        executed: &OutboxV1<ErasureOwnerResultV1>,
+    ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
+        match executed {
+            OutboxV1::Ran(result) => self.acknowledged(host, request, result),
+            OutboxV1::Empty => self.next_attempt(host, request),
+            OutboxV1::Held => {
+                self.purge_ahead(host, request);
+                Err(ErasureHostErrorV1::AdapterFailure)
+            }
+        }
+    }
+
+    /// Purge the database file once for `request`, whose outbox holds only
+    /// refused and waiting commands, so what has been erased doesn't stay in
+    /// it until the local replica can run. A purge that fails holds nothing
+    /// up and is tried again in a pass after its pause.
+    fn purge_ahead(&self, host: &mut ErasureExecutionHostV1, request: ErasureReferenceV1) {
+        purge_if_due(&self.purges, request, Instant::now(), || {
+            host.command_sender()
+                .and_then(|mut sender| sender.purge_erased_residue())
+                .is_ok()
+        });
     }
 
     /// Acknowledge `result` under a purpose-1 ELS1 over its ELO1.
@@ -431,6 +519,86 @@ impl LocalErasureDriverV1 {
     }
 }
 
+/// Run `command`, unless `pass` has held it back. A command that is held back
+/// is kept in `pass`: a refused key command, or one that waits for such a key.
+fn run_once(
+    sender: &mut ErasureCommandSenderV1<'_>,
+    command: &ErasureOwnerCommandV1,
+    pass: &mut RefusedV1,
+) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+    let id = command.destruction.obligation;
+    if pass.contains(&id) {
+        return Ok(None);
+    }
+    let outcome = LocalErasureExecutorV1::run(sender, command);
+    if outcome == Ok(None) {
+        pass.insert(id);
+    }
+    outcome
+}
+
+/// What a run of an attempt's outbox came to.
+#[derive(Debug, Eq, PartialEq)]
+enum OutboxV1<R> {
+    /// There is no command.
+    Empty,
+    /// The owner result that a command made durable.
+    Ran(R),
+    /// Every command is held back: refused, or waiting for one that was.
+    Held,
+}
+
+/// Run the outbox `commands` in order up to the first that makes an owner
+/// result durable, passing over each command that is held back (`run` gives
+/// `None`).
+///
+/// # Errors
+/// That of the first command that fails, after which none runs.
+fn first_result<C, R>(
+    commands: &[C],
+    mut run: impl FnMut(&C) -> Result<Option<R>, ErasureHostErrorV1>,
+) -> Result<OutboxV1<R>, ErasureHostErrorV1> {
+    for command in commands {
+        if let Some(result) = run(command)? {
+            return Ok(OutboxV1::Ran(result));
+        }
+    }
+    Ok(if commands.is_empty() {
+        OutboxV1::Empty
+    } else {
+        OutboxV1::Held
+    })
+}
+
+/// Run `purge` for `request` if it is due at `now`: never again once it has
+/// succeeded, and after a failure only when its pause is over.
+fn purge_if_due<K: Ord>(
+    purges: &Mutex<BTreeMap<K, PurgeV1>>,
+    request: K,
+    now: Instant,
+    purge: impl FnOnce() -> bool,
+) {
+    let mut purges = purges.lock().unwrap_or_else(PoisonError::into_inner);
+    let pause = match purges.get(&request) {
+        None => Some(FIRST_PURGE_PAUSE),
+        Some(&PurgeV1::Failed { pause, until }) if until <= now => {
+            Some(pause.saturating_mul(2).min(LONGEST_PURGE_PAUSE))
+        }
+        Some(PurgeV1::Done | PurgeV1::Failed { .. }) => None,
+    };
+    if let Some(pause) = pause {
+        let next = if purge() {
+            PurgeV1::Done
+        } else {
+            PurgeV1::Failed {
+                pause,
+                until: now + pause,
+            }
+        };
+        purges.insert(request, next);
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -470,5 +638,85 @@ mod tests {
             counted(&[ErasureHostErrorV1::Conflict]),
             (Err(ErasureHostErrorV1::Conflict), 1)
         );
+    }
+
+    /// Run [`first_result`] over commands that each give their entry of
+    /// `outcomes`, and report how many ran.
+    fn ran(
+        outcomes: &[Result<Option<usize>, ErasureHostErrorV1>],
+    ) -> (Result<OutboxV1<usize>, ErasureHostErrorV1>, usize) {
+        let mut calls = 0;
+        let result = first_result(outcomes, |outcome| {
+            calls += 1;
+            *outcome
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn a_held_command_is_passed_over_up_to_the_first_result() {
+        assert_eq!(ran(&[]), (Ok(OutboxV1::Empty), 0));
+        assert_eq!(ran(&[Ok(Some(1)), Ok(Some(2))]), (Ok(OutboxV1::Ran(1)), 1));
+        assert_eq!(
+            ran(&[Ok(None), Ok(None), Ok(Some(3))]),
+            (Ok(OutboxV1::Ran(3)), 3)
+        );
+        assert_eq!(ran(&[Ok(None), Ok(None)]), (Ok(OutboxV1::Held), 2));
+    }
+
+    #[test]
+    fn a_failed_command_ends_the_pass_after_a_held_one() {
+        // A store that fails or whose commit is uncertain, a host that is
+        // poisoned or closed, a stale host and a command that cannot run yet.
+        for error in [
+            ErasureHostErrorV1::AdapterFailure,
+            ErasureHostErrorV1::RecoveryUnavailable,
+            ErasureHostErrorV1::StaleGeneration,
+            ErasureHostErrorV1::Conflict,
+        ] {
+            assert_eq!(
+                ran(&[Ok(None), Err(error), Ok(Some(1))]),
+                (Err(error), 2),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// The minutes after `start`, out of `minutes`, at which a purge of
+    /// request 1 runs when each of its tries ends as `succeeds` says.
+    fn tried(start: Instant, minutes: u64, succeeds: impl Fn(u64) -> bool) -> Vec<u64> {
+        let purges = Mutex::default();
+        let mut tried = Vec::new();
+        for minute in 0..minutes {
+            purge_if_due(&purges, 1, start + Duration::from_mins(minute), || {
+                tried.push(minute);
+                succeeds(minute)
+            });
+        }
+        tried
+    }
+
+    #[test]
+    fn a_failed_purge_waits_longer_each_time_up_to_an_hour() {
+        let start = Instant::now();
+        assert_eq!(
+            tried(start, 250, |_| false),
+            [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]
+        );
+    }
+
+    #[test]
+    fn a_purge_that_succeeded_never_runs_again_and_each_request_has_its_own() {
+        let start = Instant::now();
+        assert_eq!(tried(start, 100, |minute| minute == 3), [0, 1, 3]);
+        let purges = Mutex::default();
+        let mut tried = Vec::new();
+        for request in [1, 1, 2, 2] {
+            purge_if_due(&purges, request, start, || {
+                tried.push(request);
+                true
+            });
+        }
+        assert_eq!(tried, [1, 2]);
     }
 }

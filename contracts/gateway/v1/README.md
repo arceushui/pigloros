@@ -42,6 +42,16 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 - `GET /v1/session` is served: the acting Principal's own Session, derived by the host
   from its recorded grant, the bound execution mode and the authority evaluator, never from the
   request. It requires the `session.read` grant like any protected operation.
+- `GET /v1/authoring-context` is served: read-only host discovery context for the acting
+  Principal under `session.read`, exposing `governance_record_id`, bundled `admitted_plugins`
+  sorted by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)`, recorded `world_bodies`
+  sorted by canonical uppercase ULID text, and the store's monotonic `redaction_generation`;
+  `generation` is monotonic over Session generation, `redaction_generation`, the host
+  `world-bodies` Logical Head, and the host `admitted_plugins` catalogue generation.
+  Its `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 ||
+  canonical RFC 8949 §4.2 CBOR of the 8-element array `[id, generation, redaction_generation,
+  mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id,
+  admitted_plugins_rows, world_bodies]`), and its origin is `host-derived`.
 - The server currently returns `contract.contract_version: 1.0.0-draft`; the schema also accepts
   `1.0.0`.
 - `POST /v1/me/consent-revocations` is served: the acting Principal revokes one of the
@@ -66,8 +76,9 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   every other response enumeration except the problem `code`.
 - `mode_profile` is the Gateway execution-mode profile (GMP1) the resource was produced
   under: its ID (`gateway-mode-local-v1` or `gateway-mode-air-gapped-v1`), mode, digest and the
-  store `binding_epoch` recorded in the producing commit's evidence. Only `Session` reports the
-  current binding, with the operator's `network_grants` and the Principal's `network` (`absent`
+  store `binding_epoch` recorded in the producing commit's evidence. `Session` and
+  `AuthoringContext` report the current binding; only `Session` adds the operator's
+  `network_grants` and the Principal's `network` (`absent`
   in Air-Gapped mode; in Local mode `capability-granted` only for a Principal holding
   `gateway.network.v1`, a capability that authorizes no operation in v1, otherwise `denied`). An
   `Export` (`GET /v1/me/exports/{export_id}`) lists every produced-under binding in
@@ -125,12 +136,13 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   added. `plugin_composition_hash` depends on the host's bundled Plugins and cannot be recomputed
   by a client. This `provenance.digest` is what
   `createDecisionPreview` binds as `scenario_room.digest`.
-- `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and
-  its raw EPF1 `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every
-  Gateway resource reports `unavailable`, except a Decision Preview, which reports the EPF1 it was
-  admitted under. The release composition registers the live Gateway action entry only when it was
-  started with `--allow-positive-registration` over an installed live profile; otherwise fresh
-  preview requests fail with `409 incompatible-profile`.
+- `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and its raw EPF1
+  `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every Gateway resource
+  reports `unavailable`, except a Decision Preview, which reports the EPF1 it was admitted under,
+  and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or
+  uninstall changes neither. The release composition registers the live Gateway action entry only
+  when it was started with `--allow-positive-registration` over an installed live profile;
+  otherwise fresh preview requests fail with `409 incompatible-profile`.
 - A request body is `application/json` (`content-type: application/json`; any other type is
   `415 invalid-request`).
 - A success body is `application/json`, except `getExportMember`, whose body is the member's
@@ -618,9 +630,13 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
   stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
-  an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
-  tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
-  with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
+  an installed EPF1 (strict tier). The recorded tier of the mode's recording profile is not served
+  yet, `replay-v1` folds committed history only and every `live-*` profile is refused, all with
+  `409 incompatible-profile`. A fresh Fork or ensemble also needs an active live
+  registration and a composed World catalogue, and one read of the current trust policy must
+  accept both its profile and the mode's live profile; anything else is
+  `409 incompatible-profile`. The plan binds the EPF1 values and the trust policy of that read.
+  An exact retry depends on none of this. A Replay pairs `recorded-replay` with
   `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
   `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
 - **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
@@ -714,6 +730,24 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   revisions; a tombstone with the subject and the content digest is kept. Revisions committed
   after the receipt of the attempt in which the `gateway-revision` obligation was positive are
   new subject data outside that request.
+- **What an erasure leaves.** It does not reach the actor's Events in Timelines the actor did not
+  create, the actor's Forks of other subjects' Timelines, imported Timelines, Events by others
+  about the actor, or the host's consent and authority records. On a host with resident keys the
+  erased person's id also goes into the key file's deletion log, so that putting back an older
+  database does not bring the data back. An erasure that deletes a key of the person is written
+  to the log with that deletion. Any other is written at the next start of the Gateway that finds
+  room for it, and until then putting back an older database does not ask for it again. The id
+  stays in the log until 365 days after a confirmed copy of the key file first held the entry,
+  longer while the database has not noted that copy, and counted anew after a restore or when the
+  host starts again with a new key file.
+- **Repeating after an older database.** If the deletion log names an erasure that the database
+  put back does not have, every route but `/health` and the two erasure routes answers
+  `503 erasure-repeat-required`, after the `Host` and `Origin` check and before the Local
+  Principal check, without reading the body or recording anything. The non-loopback listener,
+  which has no erasure routes, answers it too, and the Fork-admission socket answers
+  `authority-unavailable`. The subject requests the erasure again; the routes reopen without a
+  restart once it has run. A request that derives the `erasure_id` of a logged erasure of another
+  class is `409 idempotency-conflict`.
 - **Admission.** A malformed body, a body whose `impact_acknowledged` is not `true` and a
   missing `Idempotency-Key` are `400 invalid-request` before the decision. The `erasure_id` is
   derived from the Principal, the actor and the key, so the `202` admission receipt's
@@ -933,7 +967,8 @@ lookup answers `not-found-or-unavailable` and never reveals whether the resource
 `retryable: true` means an identical retry may succeed. The registry is open: a client handles a
 `code` it does not know by its HTTP status and `retryable` and never fails on it (rule 5). A
 `503` is not always transient: `erasure-admissions-closed` stays until the operator reopens
-erasure admissions, so it is not retryable.
+erasure admissions, and `erasure-repeat-required` until the erasure that the host has to repeat
+has run (see *Erasure*), so neither is retryable.
 
 Every route of the loopback listener, unrouted paths included, first checks what the request
 addresses. Its `Host` must be `localhost`, `127.0.0.1`, `[::1]` or a name the operator listed with
@@ -1043,16 +1078,18 @@ window is enforced by the Gateway contract checks in CI.
    schema rule: an `installed` `execution_profile.profile_id` is
    always in the servable set of the resource's `mode_profile.mode`, while the schema keeps the
    identifier open so a later family stays within v1. A profile in the set is served only once
-   its EPF1 is installed, and a Decision Preview also needs an active live registration and is
-   never served under `replay-v1`. The release composition registers the live Gateway action
+   its EPF1 is installed; a Decision Preview also needs an active live registration and is never
+   served under `replay-v1`, and a Fork or ensemble needs that registration and a composed World
+   catalogue. The release composition registers the live Gateway action
    entry and installs a World composition only when it was started with
    `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision Preview
    requests return `409 incompatible-profile` in both modes, as does a simulated action that finds
    no preview or no receipt. A fresh Fork or ensemble request is `409 incompatible-profile`
-   either way. An action is admitted under the Gateway's live profile, which its request does not
-   name: on a Gateway that registered, a fresh `submitAction` or `submitSimulatedAction` is
-   `409 incompatible-profile` while the current trust policy refuses that profile, and an exact
-   retry of an accepted action still answers its stored result.
+   either way, because the release composition installs no admission inputs for one. An action is
+   admitted under the Gateway's live profile, which its request does not name: on a Gateway that
+   registered, a fresh `submitAction` or `submitSimulatedAction` is `409 incompatible-profile` while
+   the current trust policy refuses that profile, and an exact retry of an accepted action still
+   answers its stored result.
 4. **Unknown members are handled as each schema declares.** An open request object (no
    `additionalProperties: false`) ignores unknown members; a closed one rejects them. A
    schema-less value such as `EventView.payload` is preserved verbatim. Response schemas are

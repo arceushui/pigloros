@@ -39,6 +39,7 @@ pub(crate) const ROUTES: &[&str] = &[
     "/v1/timelines/{timeline_id}/projection",
     "/v1/timelines/{timeline_id}/signals",
     "/v1/session",
+    "/v1/authoring-context",
     "/v1/scenario-rooms",
     "/v1/scenario-rooms/{room_id}/revisions",
     "/v1/scenario-rooms/{room_id}/revisions/{revision}",

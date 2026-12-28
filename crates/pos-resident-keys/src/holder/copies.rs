@@ -391,6 +391,13 @@ impl ResidentKeyHolder {
         committed.map(|()| job)
     }
 
+    /// Counts a job of a copy that never answered as a failed copy.
+    ///
+    /// The copy is tried again after a pause.
+    pub fn copy_lost(&mut self, now: WallTime) {
+        self.copies.failed(now);
+    }
+
     /// Notes a copy that is in place as confirmed, with what it holds, and
     /// returns what the store must now note.
     ///
