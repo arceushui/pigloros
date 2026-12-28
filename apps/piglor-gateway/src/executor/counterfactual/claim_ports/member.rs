@@ -309,6 +309,19 @@ impl<'a> GatewayMemberPortsV1<'a> {
         guarded
     }
 
+    /// Take the fence of one step and build the registry of a Fork over the
+    /// room its check read.
+    async fn guarded_registry<E: Send>(
+        &self,
+        absent: E,
+        guarded: fn(GuardFailureV1) -> E,
+    ) -> Result<(MemberGuardV1, ForkRegistryV1), E> {
+        let (guard, room) = self.guard().await.map_err(guarded)?;
+        let registries = &self.setup.registries;
+        let registry = registries.fork_registry(self.claim.claim_ref(), listed(room));
+        Ok((guard, registry.ok_or(absent)?))
+    }
+
     /// Open the member's Fork with `create` in one guarded step.
     async fn open<E: Send + 'static>(
         &self,
@@ -325,11 +338,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
             + Send
             + 'static,
     ) -> Result<Ulid, E> {
-        let (guard, room) = self.guard().await.map_err(guarded)?;
-        let registries = &self.setup.registries;
-        let registry = registries
-            .fork_registry(self.claim.claim_ref(), listed(room))
-            .ok_or(absent)?;
+        let (guard, registry) = self.guarded_registry(absent, guarded).await?;
         let claim = Arc::clone(&self.claim);
         let setup = Arc::clone(&self.setup);
         let live = Arc::clone(&self.live);
