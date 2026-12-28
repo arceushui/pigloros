@@ -409,6 +409,19 @@ fn sqlite_seals_survive_a_reopen_and_their_erasure_leaves_no_content() {
 }
 
 #[test]
+fn sqlite_a_lost_person_key_leaves_no_seal_content_on_disk() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("lost.db");
+    let subject = EntityId::new();
+    let first = draft(1, subject);
+    ok(keyed_file(&path, subject).commit_export_seal(first.clone()));
+    let mut reopened = open_file(&path);
+    assert!(files_hold(&path, first.content()));
+    ok(reopened.record_resident_person_key_lost(subject.inner().to_bytes()));
+    assert!(!files_hold(&path, first.content()));
+}
+
+#[test]
 fn sqlite_a_refused_change_leaves_seals_and_revisions_as_they_were() {
     let directory = ok(tempdir());
     let path = directory.path().join("refused.db");
