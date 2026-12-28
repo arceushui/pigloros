@@ -960,7 +960,7 @@ fn the_classification_is_exactly_the_owner_table() {
     let rows = compiled_local_erasure_policy_v1().classification;
     assert_eq!(rows.len(), LOCAL_ERASURE_CLASSIFICATION_V1.len());
     // Every combination of the seven artifact classes, five data classes,
-    // four categories and nine acknowledgement classes is permitted
+    // four categories and ten acknowledgement classes is permitted
     // exactly when the owner table lists it.
     let mut permitted = 0;
     for artifact_class in 0..7_u64 {
@@ -981,7 +981,7 @@ fn the_classification_is_exactly_the_owner_table() {
             }
         }
     }
-    assert_eq!(permitted, 49);
+    assert_eq!(permitted, 50);
 }
 
 use pos_core::{
@@ -4328,7 +4328,7 @@ fn no_timeline_is_deletable_under_the_host_and_the_partition_survives() -> TestR
         ErasureLifecycleV1::AccessFrozen
     );
     assert_frozen(&mut host, &[owned.owned], owned.other)?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     assert_committed_freeze(
@@ -4363,7 +4363,7 @@ fn an_anchor_only_scope_freezes_and_recovers() -> TestResult {
         ErasureLifecycleV1::AccessFrozen
     );
     assert_frozen(&mut host, &[], other)?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.extend(subject_key_cells()?);
     assert_committed_freeze(&store, host, request, Vec::new(), &cells, &signed)
 }
@@ -4535,7 +4535,8 @@ impl Attempted {
     }
 
     /// Request 1 of `store`, whose actor owns `owned`, frozen under
-    /// `bundle` with the store, payload and subject-key cells and `extra`.
+    /// `bundle` with the store, host-record, payload and subject-key cells
+    /// and `extra`.
     fn frozen(
         store: LocalStore,
         owned: TimelineId,
@@ -4545,7 +4546,7 @@ impl Attempted {
         let case = Case::signed(&bundle, &bundle_root(), &[])?;
         Self::freeze(&store, &case)?;
         let request = request_of(1)?;
-        let mut cells = store_cells()?;
+        let mut cells = private_store_cells()?;
         cells.push(payload_cell(owned)?);
         cells.extend(subject_key_cells()?);
         cells.extend(extra);
@@ -5556,7 +5557,7 @@ fn an_owner_the_pinned_bundle_does_not_name_acknowledges_nothing() -> TestResult
     // The bundle names no `local-backup-inventory` owner, so the attempt
     // commits but its dispatch is refused, and that owner's result is never
     // admitted.
-    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES[..8])?)?;
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES[..9])?)?;
     let request = attempted.request;
     let acknowledgements = attempted.owner_results(
         &[
@@ -7104,7 +7105,7 @@ fn a_memory_store_runs_every_owner_class_as_sqlite_does() -> TestResult {
     let mut host = memory_host(store, &case)?;
     assert_eq!(memory_prepared(&mut host, head)?, digest);
     let request = request_of(1)?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(memory_owned_timeline())?);
     cells.extend(subject_key_cells()?);
     let obligations = expected_obligations(request, &cells)?;
@@ -8060,13 +8061,16 @@ fn a_driven_lifecycle_has_identical_bytes_across_close_and_reopen() -> TestResul
     assert_eq!(steps[1], LocalErasureStepV1::Frozen);
     assert!(matches!(steps[2], LocalErasureStepV1::Dispatched(_)));
     let mut classes = acknowledged_classes(&steps)?;
-    assert_eq!(classes.len(), 5);
+    assert_eq!(classes.len(), 6);
     assert_eq!(classes[0], "key-registry");
-    assert_eq!(classes[3..], ["local-backup-inventory", "local-replica"]);
-    classes[1..3].sort_unstable();
-    assert_eq!(classes[1..3], ["client-cache-signal", "timeline-payload"]);
-    assert_eq!(steps.len(), 9);
-    // `timeline-payload` and the backup are permanent negatives, so the
+    assert_eq!(classes[4..], ["local-backup-inventory", "local-replica"]);
+    classes[1..4].sort_unstable();
+    assert_eq!(
+        classes[1..4],
+        ["client-cache-signal", "host-record", "timeline-payload"]
+    );
+    assert_eq!(steps.len(), 10);
+    // The host records and the backup are permanent negatives, so the
     // request ends in a partial failure at its attempt's deadline, and is
     // never retried automatically.
     assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::PartialFailure);
@@ -8510,8 +8514,8 @@ fn the_signer_signs_only_the_committed_receipt_body() -> TestResult {
             matches!(step, LocalErasureStepV1::Acknowledged(result)
                 if result.command().destruction.category == ErasureInventoryCategoryV1::Replica)
         })?;
-        assert_eq!(steps.len(), 8);
-        let LocalErasureStepV1::Acknowledged(replica) = &steps[7] else {
+        assert_eq!(steps.len(), 9);
+        let LocalErasureStepV1::Acknowledged(replica) = &steps[8] else {
             return Err("no replica acknowledgement".into());
         };
         let receipt_of = |body| LocalErasureSigningRequestV1::ReceiptBody { request, body };
@@ -9813,20 +9817,22 @@ fn the_projection_follows_a_driven_request() -> TestResult {
         required,
         positive,
     };
-    // The key, the cache signal and the replica are positive; the Timeline
-    // payload and the backup are the permanent negatives.
+    // The key, the cache signal, the replica and the sealed Timeline payload
+    // are positive; the host records and the backup are the permanent
+    // negatives.
     assert_eq!(
         last.classes,
         [
             count("client-cache-signal", 1, 1),
+            count("host-record", 1, 0),
             count("key-registry", 1, 1),
             count("local-backup-inventory", 1, 0),
             count("local-replica", 1, 1),
-            count("timeline-payload", 1, 0),
+            count("timeline-payload", 1, 1),
         ]
     );
-    assert_eq!((last.required, last.positive), (5, 3));
-    assert_eq!(acknowledged, 5);
+    assert_eq!((last.required, last.positive), (6, 4));
+    assert_eq!(acknowledged, 6);
     Ok(())
 }
 

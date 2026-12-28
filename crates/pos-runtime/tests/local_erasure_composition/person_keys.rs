@@ -719,8 +719,10 @@ fn a_refused_key_erases_the_rest_and_what_waits_for_it_follows() -> TestResult {
             // What waited was redacted, not given up on.
             let mut redacted = 0;
             for acknowledgement in receipt.acknowledgements() {
-                if class_of(acknowledgement.owner)? == "artifact-store"
-                    && acknowledgement.outcome == ErasureAcknowledgementOutcomeV1::Acknowledged
+                if matches!(
+                    class_of(acknowledgement.owner)?,
+                    "artifact-store" | "timeline-payload"
+                ) && acknowledgement.outcome == ErasureAcknowledgementOutcomeV1::Acknowledged
                 {
                     redacted += 1;
                 }

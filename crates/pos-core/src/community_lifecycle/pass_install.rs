@@ -61,9 +61,9 @@ const OBSERVATION_ROWS: u64 = 3;
 /// `P_min`, the passes the floor repeats (R13.3).
 const MINIMUM_PASSES: u64 = 64;
 
-/// The erasure targets fixed for one affected Timeline: the store target, the
-/// `host-record` and its `timeline-payload`.
-const FIXED_TARGETS: u64 = 3;
+/// The erasure targets fixed for one affected Timeline: the store target and
+/// its `timeline-payload` (R13.1(1)).
+const FIXED_TARGETS: u64 = 2;
 
 /// The minimum required pass of an installed CDP1 (R10.4(5)).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,7 +82,7 @@ pub struct CommunityPassInstallationV1 {
 /// minimum passes, with every reserve held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommunityPassLifetimeV1 {
-    /// Erasure targets: `3 + 10n + 10n + 6 + 64 (18n + 6) + 2(n + 1)`.
+    /// Erasure targets: `2 + 10n + 10n + 6 + 64 (18n + 6) + 2(n + 1)`.
     pub targets: u64,
     /// CGR1 registrations: `5n + 2 + 64 x 7n`.
     pub registrations: u64,

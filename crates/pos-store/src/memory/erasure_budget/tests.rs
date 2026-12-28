@@ -218,15 +218,15 @@ fn the_counters_equal_the_closure_recount_for_every_actor_in_scope() -> TestResu
     // to two Timelines.
     let store = store()?;
     assert_parity(&store, &[A, B, entity(0xc1)]);
-    // A: store, host record, three payloads, two role-0 keys; on R three community rows,
+    // A: store, three payloads, two role-0 keys; on R three community rows,
     // the keyless private row and the other owner's two-key row; on C1 two
     // more (its copy of R's first row counts once); on C2 one more.
     assert_eq!(
         store.erasure_targets_for_test(A),
-        2 + 3 + 2 + (6 + 1 + 3) + 4 + 2
+        1 + 3 + 2 + (6 + 1 + 3) + 4 + 2
     );
-    // B: store, host record, C2 and S, one role-0 key, C2's two rows, S's one more.
-    assert_eq!(store.erasure_targets_for_test(B), 2 + 2 + 1 + 4 + 2);
+    // B: store, C2 and S, one role-0 key, C2's two rows, S's one more.
+    assert_eq!(store.erasure_targets_for_test(B), 1 + 2 + 1 + 4 + 2);
     // The consented and keyless rows count in rows(R), not in targets.
     assert_eq!(store.erasure_counts_for_test(R), (6, 6 + 1 + 3));
     let (actors, rows) = store.community_erasure_scope(C2)?;
@@ -307,7 +307,7 @@ fn a_nil_owner_has_no_subject_keys() -> TestResult {
     let mut store = store()?;
     let nil = EntityId::from_ulid(Ulid::nil());
     timeline(&mut store, id(6), Some(nil), None)?;
-    assert_eq!(store.erasure_targets_for_test(nil), 3);
+    assert_eq!(store.erasure_targets_for_test(nil), 2);
     assert_parity(&store, &[nil]);
     Ok(())
 }
