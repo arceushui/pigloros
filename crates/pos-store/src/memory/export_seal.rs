@@ -30,6 +30,14 @@ impl MemoryExportSealsV1 {
             .map(|(seal_id, _)| *seal_id)
     }
 
+    /// Take the content of every seal of `subject`.
+    pub(super) fn erase_subject(&mut self, subject: EntityId) {
+        self.seals
+            .values_mut()
+            .filter(|(holder, _)| *holder == subject)
+            .for_each(|(_, state)| *state = ExportSealStateV1::Erased);
+    }
+
     /// Take the content of seal `seal_id`; whether the store holds the seal.
     fn erase(&mut self, seal_id: [u8; 16]) -> bool {
         self.seals

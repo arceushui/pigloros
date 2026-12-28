@@ -302,6 +302,47 @@ const fn export_logical_event(mut event: Event, offset: u64) -> Event {
     event
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl super::ErasureExecutionHostV1 {
+    /// Raise the redaction generation on the store's own connection, for
+    /// tests.
+    ///
+    /// The commit is one fixed effect, so a second call raises nothing.
+    ///
+    /// # Errors
+    /// Returns a payload-free error when the effect cannot be committed.
+    pub fn raise_redaction_generation_for_test(&mut self) -> Result<(), ErasureHostErrorV1> {
+        use pos_core::{
+            ErasureReferenceV1, LocalErasureCacheGenerationV1, LocalOwnerEffectV1,
+            LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1,
+        };
+
+        let reference = |seed: u8| ErasureReferenceV1::from_digest([seed; 32]);
+        let record = LocalErasureCacheGenerationV1 {
+            request: reference(1),
+            scope_commitment: reference(2),
+            generation: 2,
+        };
+        let binding = LocalOwnerResultBindingV1 {
+            request: reference(1),
+            attempt: reference(3),
+            obligation: reference(4),
+            command: reference(5),
+            owner_ref: reference(6),
+            error: None,
+        };
+        record
+            .to_canonical_cbor()
+            .and_then(|bytes| {
+                let effect = LocalOwnerEffectV1::CacheGeneration(bytes);
+                PreparedLocalOwnerEffectV1::new(effect, binding)
+            })
+            .and_then(|prepared| self.store.host_store().commit_local_owner_effect(prepared))
+            .map(drop)
+            .or(Err(ErasureHostErrorV1::AdapterFailure))
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;

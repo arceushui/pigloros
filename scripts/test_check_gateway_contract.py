@@ -80,6 +80,18 @@ def demoted(*operation_ids: str) -> dict:
     return document
 
 
+def drafted_evidence() -> dict:
+    """The document with the preview evidence read back to Draft, its schema and limits too."""
+    document = demoted("getPreviewEvidence")
+    operation = document["paths"][PREVIEW_EVIDENCE]["get"]
+    operation["description"] = f"Draft: {operation['description']}"
+    document["components"]["schemas"]["PreviewEvidence"]["x-pigloros-maturity"] = "draft"
+    for name, limit in document["x-pigloros-limits"].items():
+        if name == "reaction_items" or name.startswith("evidence_"):
+            limit["surface"] = "draft"
+    return document
+
+
 def promote(item: dict, operation_ids: tuple[str, ...]) -> None:
     for operation in item.values():
         if operation.get("operationId") in operation_ids:
@@ -346,7 +358,8 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_read_answers_an_enveloped_resource(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        answer = document["paths"][PREVIEW_EVIDENCE]["get"]["responses"]["200"]["content"]
+        replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
+        answer = replay["responses"]["200"]["content"]
         answer["application/json"]["schema"] = {
             "$ref": "#/components/schemas/CommittedEventReceipt"
         }
@@ -357,7 +370,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         document = copy.deepcopy(DOCUMENT)
         answer = document["paths"]["/health"]["get"]["responses"]["200"]["content"]
         answer["application/json"]["schema"] = {
-            "$ref": "#/components/schemas/PreviewEvidence"
+            "$ref": "#/components/schemas/Replay"
         }
         with self.assertRaisesRegex(checker.ContractError, "served operations reach the Draft"):
             checker.check_description(contract(document=document))
@@ -400,19 +413,20 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_description(contract(document=document))
 
     def test_every_draft_array_bound_is_a_stated_limit(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        checker.check_description(contract(document=drafted_evidence()))
+        document = drafted_evidence()
         del document["x-pigloros-limits"]["reaction_items"]
         with self.assertRaisesRegex(checker.ContractError, "is not a stated limit"):
             checker.check_description(contract(document=document))
 
     def test_every_draft_array_string_and_map_is_bounded(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_evidence()
         schemas = document["components"]["schemas"]
         del schemas["PreviewEvidence"]["properties"]["reactions"]["maxItems"]
         del document["x-pigloros-limits"]["reaction_items"]
         with self.assertRaisesRegex(checker.ContractError, "unbounded array"):
             checker.check_description(contract(document=document))
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_evidence()
         schemas = document["components"]["schemas"]
         del schemas["PreviewEvidence"]["properties"]["plugins"]["items"]["properties"]["version"][
             "maxLength"
@@ -835,7 +849,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             if item["operation_id"] != "getPreviewEvidence":
                 continue
             body = item["response"]["body"]
-            answers[name.removeprefix("draft-evidence-").removesuffix(".json")] = (
+            answers[name.removeprefix("evidence-").removesuffix(".json")] = (
                 item["response"]["status"], body.get("code"), body.get("retryable")
             )
         for name, status, code, retryable in (
@@ -861,7 +875,7 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def assert_evidence_refused(self, change, message: str) -> None:
         examples = checker.load_examples()
-        change(dict(examples)["draft-evidence-partial-forks.json"]["response"]["body"])
+        change(dict(examples)["evidence-partial-forks.json"]["response"]["body"])
         with self.assertRaisesRegex(checker.ContractError, message):
             checker.check_examples(contract(), examples)
 
@@ -1239,7 +1253,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(enforced, {"runtime": {"code": "invalid-request", "status": 400}})
 
     def test_draft_values_are_bounded_integers(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_evidence()
         reactions = document["components"]["schemas"]["PreviewEvidence"]["properties"]["reactions"]
         del reactions["items"]["properties"]["seq"]["maximum"]
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
@@ -1256,7 +1270,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_evidence()
         reactions = document["components"]["schemas"]["PreviewEvidence"]["properties"]["reactions"]
         reactions["items"]["properties"]["seq"]["type"] = "number"
         with self.assertRaisesRegex(checker.ContractError, "JSON number"):
@@ -2009,7 +2023,7 @@ class CheckGatewayContractTest(unittest.TestCase):
                 self.assert_breaking(document, message)
         baseline = checker.load(checker.BASELINE)
         frozen = baseline["x-pigloros-limits"]
-        self.assertNotIn("evidence_inputs", frozen)
+        self.assertIn("evidence_inputs", frozen)
         current = copy.deepcopy(DOCUMENT["x-pigloros-limits"])
         prefixes = checker.served_pointer_prefixes(contract())
         checker.check_frozen_limits(frozen, current, prefixes)
@@ -2035,7 +2049,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         dropped["page_items"]["enforced_by"]["schema"].remove(served_path)
         with self.assertRaisesRegex(checker.ContractError, "keyword was dropped"):
             checker.check_frozen_limits(frozen, dropped, prefixes)
-        draft_path = "/components/schemas/PreviewEvidence/properties/reactions/maxItems"
+        draft_path = "/components/schemas/Replay/properties/state/maxItems"
         was_draft = copy.deepcopy(frozen)
         was_draft["page_items"]["enforced_by"]["schema"].append(draft_path)
         checker.check_frozen_limits(was_draft, current, prefixes)
@@ -2046,7 +2060,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "surface is not the surface"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        document["x-pigloros-limits"]["evidence_inputs"]["surface"] = "served"
+        document["x-pigloros-limits"]["evidence_inputs"]["surface"] = "draft"
         with self.assertRaisesRegex(checker.ContractError, "surface is not the surface"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)

@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-read-timeout",
+  "name": "evidence-consent-invalid",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -12,16 +12,16 @@
   },
   "request_valid": true,
   "response": {
-    "status": 504,
+    "status": 403,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:temporarily-unavailable",
-      "title": "Temporarily unavailable",
-      "status": 504,
-      "detail": "the read passed its budget",
+      "type": "urn:pigloros:gateway:v1:problem:consent-invalid",
+      "title": "Consent invalid",
+      "status": 403,
+      "detail": "a consent of this evidence is not valid",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "temporarily-unavailable",
+      "code": "consent-invalid",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": true
+      "retryable": false
     }
   }
 }
