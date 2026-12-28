@@ -16,7 +16,7 @@ use pos_crypto::resident::text::ResidentReceiptTextV1;
 
 use super::jobs::Token;
 use super::leave::Leave;
-use super::place::Place;
+use super::place::{Place, ResidentPlaceMountV1};
 use super::restore_record::{self, ResidentRestoreNoteV1};
 use super::{
     files, random, unsealable, Names, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1,
@@ -204,6 +204,21 @@ pub(super) fn second_place(config: &ResidentKeyConfigV1) -> Option<Place> {
             .collect(),
         names: Names::of(config.holder),
     })
+}
+
+impl ResidentKeyConfigV1 {
+    /// Makes the checks of setting the second place up that change nothing,
+    /// and says what is mounted there and where. Both are what the process
+    /// sees, which in a sandbox may differ from what the host sees.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyErrorV1::PlaceRefused`] without a second place,
+    /// for one that can't be set up and if the mount table doesn't tell.
+    pub fn second_place_mount(&self) -> Result<ResidentPlaceMountV1> {
+        second_place(self)
+            .and_then(|place| place.mount())
+            .ok_or(ResidentKeyErrorV1::PlaceRefused)
+    }
 }
 
 /// Seals the first copy of a new file and notes it there as begun. No job has

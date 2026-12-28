@@ -1068,7 +1068,7 @@ def assert_workspace_coverage_floor_contract(
         )
 
 
-STANDARD_STAGE_RUNNER_CAP = 8
+STANDARD_STAGE_RUNNER_CAP = 7
 CARGO_CRAP_CONSUMERS = ["ci-gate", "depgraph", "modules-structure"]
 # Heavy jobs released by the complete core set. Browser parity follows WASM packaging on
 # the same budget. cargo-crap starts earlier, from coverage, and compiles
@@ -1084,11 +1084,8 @@ STANDARD_STAGE_JOBS = frozenset(
         "codeql",
         "docker-build",
         "world-client-wasm",
-        "asan-build",
     }
 )
-# These follow the core set too, but their shards have their own max-parallel limits.
-SHARDED_JOBS = frozenset({"mutation-checks", "asan"})
 
 
 def job_needs(job: dict) -> list[str]:
@@ -1109,7 +1106,6 @@ def assert_standard_stage_runner_cap(workflow: dict) -> None:
         for name, job in jobs.items()
         if released_by(job, "core")
         and not released_by(job, "standard")
-        and name not in SHARDED_JOBS
     }
     crap = jobs.get("cargo-crap", {})
     if (
@@ -1124,7 +1120,7 @@ def assert_standard_stage_runner_cap(workflow: dict) -> None:
     if started != STANDARD_STAGE_JOBS:
         raise AssertionError("standard stage must start exactly the counted jobs")
     if len(started) > STANDARD_STAGE_RUNNER_CAP:
-        raise AssertionError("standard stage must start at most eight runners")
+        raise AssertionError("standard stage must start at most seven runners")
     for name in sorted(started):
         if "strategy" in jobs[name]:
             raise AssertionError(f"standard stage job {name} must use one runner")
@@ -1155,7 +1151,7 @@ STAGE_REFERENCE = {
         _PREFLIGHT_HOP,
     ),
     **dict.fromkeys(
-        ("rustdoc", "reference-evaluator-release", "audit", "asan-build", "world-client-wasm"),
+        ("rustdoc", "reference-evaluator-release", "audit", "world-client-wasm"),
         _CORE_HOP,
     ),
     "materialize-conformance-bundles": (
@@ -1188,13 +1184,18 @@ STAGE_REFERENCE = {
     ),
     # No status function: GitHub adds an implicit success() of every need.
     "mutation-checks": (
-        ["ci_change_scope", "core-stage"],
-        "${{ " + NOT_TESTED + " && github.event_name == 'pull_request' && "
+        ["ci_change_scope", "preflight-stage"],
+        "${{ " + NOT_TESTED + " && " + stages.NOT_QUICK + " && github.event_name == 'pull_request' && "
         "needs.ci_change_scope.outputs.rust == 'true' }}",
     ),
+    "asan-build": (
+        ["ci_change_scope", "preflight-stage"],
+        "${{ !cancelled() && " + NOT_TESTED + " && " + stages.NOT_QUICK + " && "
+        "needs.preflight-stage.result == 'success' && " + IN_SCOPE + " }}",
+    ),
     "asan": (
-        ["ci_change_scope", "core-stage", "asan-build"],
-        "${{ !cancelled() && " + NOT_TESTED + " && needs.core-stage.result == 'success' && "
+        ["ci_change_scope", "preflight-stage", "asan-build"],
+        "${{ !cancelled() && " + NOT_TESTED + " && needs.preflight-stage.result == 'success' && "
         "needs.asan-build.result == 'success' && " + IN_SCOPE + " }}",
     ),
     **dict.fromkeys(
@@ -2970,11 +2971,16 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-3:], [
+        self.assertEqual(job["steps"][-5:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
              "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
+            {"name": "Build the drill's sealer of key file copies",
+             "run": "cargo build -p pos-resident-keys --locked --example resident_drill_copy"},
+            {"name": "Run the resident key script and its units under systemd",
+             "run": "scripts/check_resident_keys_systemd.py target/debug/piglor-gateway "
+                    "target/debug/examples/resident_drill_copy\n"},
             {"name": "Refuse a release build of the hand-built credential feature",
              "run": "set -euo pipefail\n"
                     'if output="$(cargo check --color=never --release -p pos-local-erasure-loader \\\n'
@@ -3020,7 +3026,9 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("mutation", asan["if"])
         self.assertEqual(asan["if"], stages.ASAN_IF)
         self.assertIn("needs.asan-build.result == 'success'", asan["if"])
-        self.assertEqual(jobs["mutation-checks"]["needs"], stages.CORE_STAGE_NEEDS)
+        for name in ("mutation-checks", "asan-build"):
+            self.assertEqual(jobs[name]["needs"], stages.PREFLIGHT_STAGE_NEEDS)
+            self.assertIn(stages.NOT_QUICK, " ".join(jobs[name]["if"].split()))
         for name in ("mutation-checks", "asan-build", "asan"):
             self.assertIn(name, jobs["ci-gate"]["needs"])
 
@@ -3835,7 +3843,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         representatives: dict[str, str] = {}
         for name, (_, _, condition) in stages.STAGE_CONSUMERS.items():
             representatives.setdefault(condition, name)
-        self.assertEqual(len(representatives), 9)
+        self.assertEqual(len(representatives), 10)
         for condition, name in representatives.items():
             checked = re.findall(r"needs\.[\w-]+\.result == '(?:success|skipped)'", condition)
             self.assertTrue(checked)
@@ -3859,15 +3867,21 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_stage_graph_rejects_a_stage_started_early(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)
         mutations = {
-            "mutation-checks must wait for every core-stage job": lambda jobs: jobs[
+            "mutation-checks must wait for every preflight-stage job": lambda jobs: jobs[
                 "mutation-checks"
-            ].update(needs=list(stages.PREFLIGHT_STAGE_NEEDS)),
-            "asan must wait for every core-stage job": lambda jobs: jobs["asan"].update(
-                needs=list(stages.CORE_STAGE_NEEDS)
+            ].update(needs=["ci_change_scope"]),
+            "asan must wait for every preflight-stage job": lambda jobs: jobs["asan"].update(
+                needs=list(stages.PREFLIGHT_STAGE_NEEDS)
             ),
             "mutation-checks direct dependencies changed": lambda jobs: jobs[
                 "mutation-checks"
-            ].update(needs=list(stages.STANDARD_STAGE_NEEDS)),
+            ].update(needs=list(stages.CORE_STAGE_NEEDS)),
+            "asan-build direct dependencies changed": lambda jobs: jobs["asan-build"].update(
+                needs=[*stages.PREFLIGHT_STAGE_NEEDS, "coverage"]
+            ),
+            "asan-build starts although": lambda jobs: jobs["asan-build"].update(
+                {"if": stages.PREFLIGHT_STAGE_IF}
+            ),
             "modules-structure must wait for every standard-stage job": lambda jobs: jobs[
                 "modules-structure"
             ].update(needs=[*stages.CORE_STAGE_NEEDS, "cargo-crap"]),
@@ -3882,10 +3896,10 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 needs=list(stages.PREFLIGHT_STAGE_NEEDS), **{"if": stages.PREFLIGHT_STAGE_IF}
             ),
             "asan starts although .*asan-build is failure": lambda jobs: jobs["asan"].update(
-                {"if": stages.CORE_STAGE_IF}
+                {"if": stages.PREFLIGHT_STAGE_IF}
             ),
             "mutation-checks starts although": lambda jobs: jobs["mutation-checks"].update(
-                {"if": stages.MUTATION_IF.replace(stages.CORE_PASSED, stages.PREFLIGHT_PASSED)}
+                {"if": stages.MUTATION_IF.replace(f"{stages.NOT_QUICK} && ", "")}
             ),
             "depgraph starts although cargo-crap is": lambda jobs: jobs["depgraph"].update(
                 {"if": stages.MAIN_REPORT_IF.replace(
@@ -3955,14 +3969,14 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         mutations = {
             "start exactly the counted jobs": lambda w: w["jobs"].update(
                 {
-                    "ninth-heavy-job": {
+                    "extra-heavy-job": {
                         "needs": list(stages.CORE_STAGE_NEEDS),
                         "runs-on": "ubuntu-24.04",
                         "steps": [{"run": "true"}],
                     }
                 }
             ),
-            "must use one runner": lambda w: w["jobs"]["asan-build"].update(
+            "must use one runner": lambda w: w["jobs"]["rustdoc"].update(
                 {"strategy": {"matrix": {"part": [1, 2]}}}
             ),
             "only ci-gate and the main-only reports may wait for cargo-crap": lambda w: w["jobs"]["audit"][
@@ -4432,9 +4446,12 @@ class TestedPushTests(unittest.TestCase):
 # really runs on a draft.
 WITHHELD_CHECKS = frozenset({"ci-gate", "diff mutation testing", "CodeQL (Rust)"})
 REQUIRED_CHECKS = WITHHELD_CHECKS | {"Trunk Code Quality"}
-# The jobs whose own condition reads the draft state; the rest follow coverage.
+# The jobs whose own condition reads the draft state; the rest follow one of them.
 QUICK_RULE_JOBS = {
-    "ci.yml": {"coverage", "codeql", "owner-bridge-windows", "owner-ctap-uhid"},
+    "ci.yml": {
+        "coverage", "codeql", "asan-build", "mutation-checks", "owner-bridge-windows",
+        "owner-ctap-uhid",
+    },
     "plugin-conformance-qemu.yml": {"evidence"},
     "non-interference-qemu.yml": {"evidence"},
     "qemu-closure-evidence.yml": {"evidence"},

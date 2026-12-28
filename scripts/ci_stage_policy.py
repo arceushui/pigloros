@@ -11,9 +11,10 @@ and its real script is executed here to judge a job's result.
 A push to main whose tree a merge-queue test passed (``tested``) starts only
 coverage and CodeQL from these stages; the jobs that publish nothing skip.
 
-A draft pull request (``QUICK``) runs only the quick checks: coverage, CodeQL
-and the owner lanes skip, every later stage follows because coverage did not
-succeed, and the jobs that report required checks take other names.
+A draft pull request (``QUICK``) runs only the quick checks: coverage, CodeQL,
+the ASan build, mutation testing and the owner lanes skip, the ASan shards
+follow the build, every later stage follows because coverage did not succeed,
+and the jobs that report required checks take other names.
 
 Every stage condition starts with ``!cancelled()`` so a skipped dependency is
 judged by the explicit result checks below rather than by implicit success().
@@ -102,8 +103,8 @@ STANDARD_JOBS = (
 )
 STANDARD_STAGE_NEEDS = [*CORE_STAGE_NEEDS, "codeql", *STANDARD_JOBS]
 MAIN_REPORT_NEEDS = [*STANDARD_STAGE_NEEDS, "cargo-crap"]
-# The ASan shards run the archive build's output and use no other standard job.
-ASAN_NEEDS = [*CORE_STAGE_NEEDS, "asan-build"]
+# The ASan shards run the archive build's output and use no other job's.
+ASAN_NEEDS = [*PREFLIGHT_STAGE_NEEDS, "asan-build"]
 
 STAGE_NEEDS = {
     "preflight": PREFLIGHT_STAGE_NEEDS,
@@ -172,10 +173,18 @@ CODEQL_IF = _condition(
     NOT_QUICK,
     f"({TESTED} || (({CORE_PASSED}) || {RUST_SCOPE} == 'false'))",
 )
+# The ASan build and mutation testing use no core job's output, so they start
+# with the core jobs; a quick run skips them here and not through coverage.
 MUTATION_IF = _condition(
-    CORE_PASSED, "github.event_name == 'pull_request'", f"{RUST_SCOPE} == 'true'"
+    PREFLIGHT_PASSED,
+    NOT_QUICK,
+    "github.event_name == 'pull_request'",
+    f"{RUST_SCOPE} == 'true'",
 )
-ASAN_IF = _condition(CORE_PASSED, "needs.asan-build.result == 'success'", IN_RUST_SCOPE)
+ASAN_BUILD_IF = _condition(
+    SCOPE_SUCCEEDED, NOT_TESTED, NOT_QUICK, _PREFLIGHT_CHECKS, IN_RUST_SCOPE
+)
+ASAN_IF = _condition(PREFLIGHT_PASSED, "needs.asan-build.result == 'success'", IN_RUST_SCOPE)
 # The queue never runs the main reports, so a tested push runs them.
 MAIN_REPORT_IF = _condition(
     "github.event_name != 'pull_request'",
@@ -205,15 +214,15 @@ STAGE_CONSUMERS = {
             "rustdoc",
             "reference-evaluator-release",
             "audit",
-            "asan-build",
             "world-client-wasm",
         )
     },
     "materialize-conformance-bundles": ("core", CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": ("core", CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "codeql": ("core", CORE_STAGE_NEEDS, CODEQL_IF),
-    "mutation-checks": ("core", CORE_STAGE_NEEDS, MUTATION_IF),
-    "asan": ("core", ASAN_NEEDS, ASAN_IF),
+    "mutation-checks": ("preflight", PREFLIGHT_STAGE_NEEDS, MUTATION_IF),
+    "asan-build": ("preflight", PREFLIGHT_STAGE_NEEDS, ASAN_BUILD_IF),
+    "asan": ("preflight", ASAN_NEEDS, ASAN_IF),
     "modules-structure": ("standard", MAIN_REPORT_NEEDS, MAIN_REPORT_IF),
     "depgraph": ("standard", MAIN_REPORT_NEEDS, MAIN_REPORT_IF),
 }
