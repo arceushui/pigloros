@@ -56,7 +56,7 @@ fn a_later_erasure_of_the_owner_selects_a_root_created_with_its_identity() -> Te
     Ok(())
 }
 
-/// ADR-141 P6, on both adapters: under its owner's frozen request, a root of
+/// On both adapters: under its owner's frozen request, a root of
 /// that owner is refused, because a held subject gets no new owned Timeline.
 /// Another owner's root created under the identity is positively checked and
 /// stays outside that request, readable.
