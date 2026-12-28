@@ -87,9 +87,7 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
             response
         }
-        Ok(OwnTracksIngressResult::Accepted | OwnTracksIngressResult::Duplicate) => {
-            accepted()
-        }
+        Ok(OwnTracksIngressResult::Accepted | OwnTracksIngressResult::Duplicate) => accepted(),
         Ok(OwnTracksIngressResult::Conflict)
         | Err(GatewayError::Store(CoreError::GeographicAdmissionValidationFailed)) => {
             error(ProblemV1::new(
