@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use pos_core::{
-    CanonicalBytes, CoreError, Event, EventDraft, EventStore, KeyIdentityV1, KeyRegistryStateV1,
-    KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventVerificationV1,
+    CanonicalBytes, CoreError, Event, EventDraft, EventStore, KeyIdentityV1, KeyRoleV1, Kind,
+    OwnerIdV1, SeqRange, Timeline, TimelineEventVerificationV1,
 };
 use pos_crypto::key_roles::{
     sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
