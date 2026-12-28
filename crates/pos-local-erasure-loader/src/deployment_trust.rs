@@ -2,6 +2,8 @@
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
+use pos_conformance::is_test_trust_key_v1;
+#[cfg(target_os = "linux")]
 use pos_store::trust_policy_registry::{
     CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1,
     OperatorReleaseTrustV1, TrustPolicyRegistryErrorV1,
@@ -69,8 +71,9 @@ impl ReleaseTrustDocumentV1 {
 /// # Errors
 /// Returns [`DeploymentTrustErrorV1::ReleaseTrustInvalid`] for anything but
 /// UTF-8 TOML with exactly the documented fields, each key and digest 64
-/// lowercase hex characters, and, for the Air-Gapped scope only, a drift
-/// margin of [`AIR_GAPPED_DRIFT_MARGIN_SECONDS`].
+/// lowercase hex characters, the operator key none of the public test keys of
+/// this repository, and, for the Air-Gapped scope only, a drift margin of
+/// [`AIR_GAPPED_DRIFT_MARGIN_SECONDS`].
 pub fn release_trust_from_credential(
     bytes: &[u8],
 ) -> Result<OperatorReleaseTrustV1, DeploymentTrustErrorV1> {
@@ -79,6 +82,7 @@ pub fn release_trust_from_credential(
         .and_then(|text| toml::from_str::<ReleaseTrustDocumentV1>(text).ok())
         .and_then(|document| {
             lower_hex_32(&document.operator_public_key)
+                .filter(|key| !is_test_trust_key_v1(key))
                 .zip(lower_hex_32(&document.genesis_digest))
                 .zip(document.clock())
                 .map(|((operator_public_key, genesis_digest), clock)| {
@@ -186,6 +190,19 @@ mod tests {
             local.replace("deployment_scope = \"local\"\n", "")
         ));
         assert!(!accepted(local.replace("\"local\"", "\"other\"")));
+    }
+
+    #[test]
+    fn the_release_trust_never_names_a_public_test_key() {
+        let digest = "fe".repeat(32);
+        assert_eq!(pos_conformance::TEST_TRUST_KEYS_V1.len(), 7);
+        for key in pos_conformance::TEST_TRUST_KEYS_V1 {
+            assert_eq!(
+                release_trust_from_credential(document(key, &digest).as_bytes()).err(),
+                Some(DeploymentTrustErrorV1::ReleaseTrustInvalid),
+                "{key}"
+            );
+        }
     }
 
     #[test]

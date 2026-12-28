@@ -415,6 +415,11 @@ credential with any other value is invalid. The credential and the check of
 [installed execution profiles](#installed-execution-profiles) use the same constant,
 `AIR_GAPPED_DRIFT_MARGIN_SECONDS`.
 
+The operator key is never one of the public test keys of this repository: the keys of the seeds in
+[`fixtures/conformance/trust`](../../fixtures/conformance/trust/README.md) and the Draft
+authority's key. A credential that names one is invalid, and the build refuses a release table whose
+anchor names one.
+
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
 file is refused before the store is touched, and the claimed file is removed again if a step fails
 or panics before the bundle is written and synced. A run killed outright can leave an empty `--out` behind; it holds no bundle and

@@ -9,11 +9,13 @@ pub mod epf1_rows;
 use epf1_rows::{profile, sealed, DOCUMENT, DOCUMENT_DIGEST};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, hex_digest, host_verified_execution_profile_bytes_v1,
-    load_release_table_v1, release_table_epf1_v1, BundleContractErrorV1, DeploymentScopeV1,
+    is_test_trust_key_v1, load_release_table_v1, release_table_epf1_v1,
+    shared_primitives::decode_hex_digest, BundleContractErrorV1, DeploymentScopeV1,
     ExecutionProfileContractErrorV1, ExecutionProfileRowV1 as Row,
     ExecutionProfileRuleErrorV1 as RuleError, ExecutionProfileV1, ReleaseTableErrorV1 as Error,
-    ReleaseTupleV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1, MAX_RELEASE_TABLE_FILE_BYTES_V1,
-    MAX_RELEASE_TABLE_MANIFEST_BYTES_V1, RELEASE_TABLE_DIR_ENV_V1, RELEASE_TABLE_MANIFEST_V1,
+    ReleaseTupleV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1, DRAFT_TRUST_POLICY_OPERATOR_KEY_V1,
+    MAX_RELEASE_TABLE_FILE_BYTES_V1, MAX_RELEASE_TABLE_MANIFEST_BYTES_V1, RELEASE_TABLE_DIR_ENV_V1,
+    RELEASE_TABLE_MANIFEST_V1, TEST_TRUST_KEYS_V1,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -73,8 +75,8 @@ fn operator_key(seed: u8) -> String {
 
 fn scope_key(scope: DeploymentScopeV1) -> String {
     match scope {
-        DeploymentScopeV1::Local => operator_key(0x11),
-        DeploymentScopeV1::AirGapped => operator_key(0x22),
+        DeploymentScopeV1::Local => operator_key(0x81),
+        DeploymentScopeV1::AirGapped => operator_key(0x82),
     }
 }
 
@@ -418,11 +420,51 @@ fn a_dossier_names_the_one_signing_root() -> TestResult {
             &Error::SigningRoot(first_dossier()),
         )?;
     }
-    for value in [json!(operator_key(0x22)), json!("not a key")] {
+    for value in [json!(operator_key(0x82)), json!("not a key")] {
         assert_refused(
             |table| table.blocks[0]["operator_public_key"] = value,
             &Error::OperatorKey(first_dossier()),
         )?;
+    }
+    Ok(())
+}
+
+/// The list is derived here from every seed in the trust fixtures, so that a new
+/// one cannot be left out.
+#[test]
+fn the_test_keys_are_those_of_the_seeds_and_the_draft_authority() -> TestResult {
+    let trust = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance/trust");
+    let mut derived = vec![hex_digest(&DRAFT_TRUST_POLICY_OPERATOR_KEY_V1)];
+    for entry in std::fs::read_dir(trust)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "seed") {
+            let seed = decode_hex_digest(std::fs::read_to_string(path)?.trim_end())
+                .ok_or("a seed is not 64 hex digits")?;
+            let key = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+            derived.push(hex_digest(&key.to_bytes()));
+        }
+    }
+    let mut listed = TEST_TRUST_KEYS_V1.map(str::to_owned).to_vec();
+    derived.sort();
+    listed.sort();
+    assert_eq!(derived, listed);
+    for key in derived {
+        let key = decode_hex_digest(&key).ok_or("a key is not 64 hex digits")?;
+        assert!(is_test_trust_key_v1(&key));
+    }
+    assert!(!is_test_trust_key_v1(&[0x81; 32]));
+    Ok(())
+}
+
+#[test]
+fn no_anchor_names_a_public_test_key() -> TestResult {
+    for anchor in ["local_anchor", "air_gapped_anchor"] {
+        for key in TEST_TRUST_KEYS_V1 {
+            assert_refused(
+                |table| table.manifest[anchor]["operator_public_key"] = json!(key),
+                &Error::TestKey,
+            )?;
+        }
     }
     Ok(())
 }

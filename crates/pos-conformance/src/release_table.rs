@@ -37,6 +37,34 @@ pub const MAX_RELEASE_TABLE_FILE_BYTES_V1: usize = 1024 * 1024;
 const DRAFT_AUTHORITY: &str =
     include_str!("../../../fixtures/conformance/support/draft-execution-authority.json");
 
+/// The public keys whose private halves are in this repository: the keys of the
+/// seeds in `fixtures/conformance/trust/` and the Draft authority's key. No
+/// release table and no release trust credential may name one.
+pub const TEST_TRUST_KEYS_V1: [&str; 7] = [
+    // report-signing
+    "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    // evaluator-release
+    "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    // history-signing
+    "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+    // trap-reproduction
+    "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+    // ni-evidence
+    "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746",
+    // operator
+    "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+    // the Draft authority
+    "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+];
+
+/// Whether `key` is one of [`TEST_TRUST_KEYS_V1`].
+#[must_use]
+pub fn is_test_trust_key_v1(key: &[u8; 32]) -> bool {
+    TEST_TRUST_KEYS_V1
+        .iter()
+        .any(|test_key| decode_hex_digest(test_key) == Some(*key))
+}
+
 /// Why a release table input is refused. A refused input fails the build.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ReleaseTableErrorV1 {
@@ -82,6 +110,9 @@ pub enum ReleaseTableErrorV1 {
     /// The two deterministic dossiers name different Git blobs.
     #[error("the deterministic dossiers name different Git blob IDs")]
     GitBlobId,
+    /// An anchor names one of [`TEST_TRUST_KEYS_V1`].
+    #[error("an anchor's operator public key is a public test key of this repository")]
+    TestKey,
     /// A record is one of the repository's Draft test profiles.
     #[error("{0} is a repository Draft test profile")]
     Draft(String),
@@ -437,6 +468,13 @@ fn parse_dossier(name: &str, bytes: &[u8]) -> Result<DossierBlock, ReleaseTableE
         .map_err(|error| ReleaseTableErrorV1::DossierFields(name.to_owned(), error.to_string()))
 }
 
+/// The operator public key of an anchor, which is no test key.
+fn anchor_key(value: &str) -> Result<[u8; 32], ReleaseTableErrorV1> {
+    digest_field(value, "operator_public_key").and_then(|key| {
+        ensure(!is_test_trust_key_v1(&key), ReleaseTableErrorV1::TestKey).map(|()| key)
+    })
+}
+
 /// Check what a dossier names against its row and the anchor of its scope.
 fn check_dossier(
     table_row: ExecutionProfileRowV1,
@@ -480,7 +518,7 @@ fn load_row(
     let table_row = ExecutionProfileRowV1::from_key(&row.profile_id, row.scope)
         .ok_or(ExecutionProfileRuleErrorV1::UnknownRow)?;
     let anchor = manifest.anchor(row.scope);
-    let operator_public_key = digest_field(&anchor.operator_public_key, "operator_public_key")?;
+    let operator_public_key = anchor_key(&anchor.operator_public_key)?;
     let genesis_tps1_digest = digest_field(&anchor.genesis_tps1_digest, "genesis_tps1_digest")?;
     let source_tree_id = object_id(&manifest.source_tree_id, "source_tree_id")?;
     let (epf1, epf1_digest) = read_hashed(directory, &row.epf1, row.epf1_blake3.as_deref())?;

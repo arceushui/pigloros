@@ -233,10 +233,10 @@ pub use provider_contract::{
     MAX_PROVIDER_ARTIFACT_BYTES_V1,
 };
 pub use release_table::{
-    load_release_table_v1, release_table_epf1_v1, ReleaseTableErrorV1, ReleaseTupleV1,
-    MAX_RELEASE_TABLE_FILE_BYTES_V1, MAX_RELEASE_TABLE_MANIFEST_BYTES_V1, RELEASE_DOSSIER_BLOCK_V1,
-    RELEASE_TABLE_DIR_ENV_V1, RELEASE_TABLE_MANIFEST_V1, RELEASE_TABLE_SIGNING_KEY_ID_V1,
-    RELEASE_TABLE_SIGNING_ROOT_VERSION_V1,
+    is_test_trust_key_v1, load_release_table_v1, release_table_epf1_v1, ReleaseTableErrorV1,
+    ReleaseTupleV1, MAX_RELEASE_TABLE_FILE_BYTES_V1, MAX_RELEASE_TABLE_MANIFEST_BYTES_V1,
+    RELEASE_DOSSIER_BLOCK_V1, RELEASE_TABLE_DIR_ENV_V1, RELEASE_TABLE_MANIFEST_V1,
+    RELEASE_TABLE_SIGNING_KEY_ID_V1, RELEASE_TABLE_SIGNING_ROOT_VERSION_V1, TEST_TRUST_KEYS_V1,
 };
 pub use report_attestation::{
     sign_report_attestation_v1, verify_report_attestation_v1, BoundSubjectV1,
