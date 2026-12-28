@@ -7,7 +7,8 @@ It works on a database of its own, in an empty directory, and prints one JSON
 report. It needs a host that never had a Gateway, systemd 255 and Linux 6.4 or
 newer, and root or passwordless sudo, because the Local Principal is provisioned
 under a transient systemd unit. It backs up and restores with
-``deploy/systemd/piglor-gateway-database.py``.
+``deploy/systemd/piglor-gateway-database.py``. The prior program must be a build
+that puts a store version in its database.
 """
 
 from __future__ import annotations
