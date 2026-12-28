@@ -253,6 +253,18 @@ pub use pos_core::{
 const COUNTERFACTUAL_SEAL: pos_core::CounterfactualAdapterSealV1 =
     pos_core::CounterfactualAdapterSealV1::for_adapter();
 
+/// The person-key service a new store holds, none in a shipped build.
+fn initial_person_keys() -> Option<std::sync::Arc<dyn pos_core::PersonSealPortV1>> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        person_seal_test_support::initial_person_keys()
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        None
+    }
+}
+
 /// Validate every row bound to one Timeline, each closure once (ADR-136 §2.6).
 ///
 /// `validate` walks one row's closure as its root and returns every address

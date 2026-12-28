@@ -2392,11 +2392,7 @@ impl SqliteStore {
             #[cfg(test)]
             destruction_transaction_hook: None,
             mode_binding_epoch: None,
-            // A new store of a shipped build holds no person-key service.
-            #[cfg(not(any(test, feature = "test-support")))]
-            person_keys: None,
-            #[cfg(any(test, feature = "test-support"))]
-            person_keys: crate::person_seal_test_support::initial_person_keys(),
+            person_keys: crate::initial_person_keys(),
         }
     }
 
