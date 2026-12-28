@@ -411,7 +411,7 @@ pub struct SqliteStore {
     /// The service that holds person keys, none on a host without a key file.
     person_keys: Option<Arc<dyn PersonSealPortV1>>,
     /// Whether a served host set this store up.
-    served: bool,
+    serving: ServingV1,
 }
 
 /// Why a served host refuses a signed Event: a signature over clear bytes
@@ -424,7 +424,7 @@ impl ServedPersonKeysPortV1 for SqliteStore {
         service: Option<Arc<dyn PersonSealPortV1>>,
     ) -> Result<(), CoreError> {
         self.set_person_keys(service);
-        self.served = true;
+        self.serving = ServingV1::Served;
         self.conn
             .authorizer(Some(person_tables::refuse_unused_writes))
             .map_err(|error| CoreError::Storage(error.to_string()))
@@ -432,6 +432,15 @@ impl ServedPersonKeysPortV1 for SqliteStore {
 }
 
 /// The owned Timelines among a Timeline and its ancestors.
+/// Whether a served host set a store up with the person-key service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServingV1 {
+    Unserved,
+    Served,
+}
+
+const ANY_OWNED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM timeline_owners)";
+
 const OWNED_HISTORY_SQL: &str = "WITH RECURSIVE history(id) AS (
         VALUES (?1)
         UNION
@@ -2112,7 +2121,7 @@ impl SqliteStore {
 
     /// Refuses, on a served host, a signed Event on a Timeline that is sealed.
     fn refuse_signed_on_owned(&self, timeline: TimelineId, signed: bool) -> Result<(), CoreError> {
-        if !(self.served && signed) {
+        if !(signed && self.serving == ServingV1::Served) {
             return Ok(());
         }
         Self::person_key_at_on(&self.conn, timeline).and_then(|at| {
@@ -2635,7 +2644,7 @@ impl SqliteStore {
             destruction_transaction_hook: None,
             mode_binding_epoch: None,
             person_keys: crate::initial_person_keys(),
-            served: false,
+            serving: ServingV1::Unserved,
         }
     }
 
@@ -4663,12 +4672,15 @@ impl SqliteStore {
     /// Timeline in its history, is active.
     pub(crate) fn require_history_keys(&self, timeline: TimelineId) -> Result<(), CoreError> {
         let sealer = self.sealer();
+        // A store without an owned Timeline has no history to walk.
         self.conn
-            .prepare_cached(OWNED_HISTORY_SQL)
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![timeline.to_string()], |row| row.get::<_, String>(0))
-                    .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .query_row(ANY_OWNED_SQL, [], |row| row.get::<_, bool>(0))
+            .and_then(|any| {
+                if any {
+                    self.owned_history(timeline)
+                } else {
+                    Ok(Vec::new())
+                }
             })
             .map_err(|error| CoreError::Storage(error.to_string()))
             .and_then(|owned| {
@@ -4677,6 +4689,17 @@ impl SqliteStore {
                         .and_then(|member| sealer.sqlite_timeline_key(&self.conn, member))
                         .map(drop)
                 })
+            })
+    }
+
+    /// The owned Timelines in the history of `timeline`, itself included.
+    fn owned_history(&self, timeline: TimelineId) -> rusqlite::Result<Vec<String>> {
+        self.conn
+            .prepare_cached(OWNED_HISTORY_SQL)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![timeline.to_string()], |row| row.get::<_, String>(0))
+                    .and_then(Iterator::collect)
             })
     }
 
@@ -5209,9 +5232,8 @@ impl SqliteStore {
 
     fn append_geo_cell_in_transaction(
         tx: &rusqlite::Transaction<'_>,
-        hasher: &dyn Hasher,
+        (hasher, sealer): (&dyn Hasher, &PersonSealerV1),
         mode_binding_epoch: Option<NonZeroU64>,
-        sealer: &PersonSealerV1,
         timeline: TimelineId,
         entity: EntityId,
         event_id: EventId,
@@ -5704,9 +5726,8 @@ impl SqliteStore {
         let payload = request.payload(snapshot_id.clone(), snapshot_hash).encode();
         let event = Self::append_geo_cell_in_transaction(
             &tx,
-            self.hasher.as_ref(),
+            (self.hasher.as_ref(), &self.sealer()),
             self.mode_binding_epoch,
-            &self.sealer(),
             request.timeline(),
             request.entity(),
             event_id,
@@ -14916,6 +14937,22 @@ fn sqlite_validate_classified_records(
     )
 }
 
+/// The intervention admission of one Event of a child, read in the scope of
+/// `context`.
+fn sqlite_scoped_intervention(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    (child, event): (TimelineId, EventId),
+    context: &mut crate::fork_replay::NativeReadContextV1<'_, '_>,
+) -> Result<Option<ForkInterventionAdmissionV1>, ForkEventAuthorityErrorV1> {
+    if context.is_protected() {
+        fork_replay_provenance::intervention_with_context(conn, sealer, child, event, context)
+    } else {
+        sqlite_intervention_admission(conn, sealer, child, event)
+            .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
+    }
+}
+
 fn sqlite_validate_classified_records_with_context(
     conn: &Connection,
     sealer: &PersonSealerV1,
@@ -14949,23 +14986,8 @@ fn sqlite_validate_classified_records_with_context(
                     .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
             };
             record.and_then(|origin| {
-                let intervention = if context.is_protected() {
-                    fork_replay_provenance::intervention_with_context(
-                        conn,
-                        sealer,
-                        input.child_timeline_id,
-                        input.event_id,
-                        context,
-                    )
-                } else {
-                    sqlite_intervention_admission(
-                        conn,
-                        sealer,
-                        input.child_timeline_id,
-                        input.event_id,
-                    )
-                    .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
-                };
+                let at = (input.child_timeline_id, input.event_id);
+                let intervention = sqlite_scoped_intervention(conn, sealer, at, context);
                 intervention.map(|intervention| (event, origin, intervention))
             })
         })
@@ -18578,9 +18600,8 @@ mod tests {
             .is_err());
             assert!(SqliteStore::append_geo_cell_in_transaction(
                 &tx,
-                store.hasher.as_ref(),
+                (store.hasher.as_ref(), &PersonSealerV1::new(None)),
                 None,
-                &PersonSealerV1::new(None),
                 timeline.id(),
                 EntityId::new(),
                 EventId::new(),
@@ -18624,9 +18645,8 @@ mod tests {
             .is_err());
             assert!(SqliteStore::append_geo_cell_in_transaction(
                 &tx,
-                store.hasher.as_ref(),
+                (store.hasher.as_ref(), &PersonSealerV1::new(None)),
                 None,
-                &PersonSealerV1::new(None),
                 timeline.id(),
                 EntityId::new(),
                 EventId::new(),
@@ -28176,7 +28196,7 @@ mod coverage_entrypoints {
         ));
         ok(append_store.append_unshared_consent_revocation(
             other.id(),
-            &[revocation_draft(subject, grantee, 3)],
+            &[revocation_draft(subject, grantee, 1)],
             permit,
             scope,
         ));
@@ -28289,7 +28309,13 @@ mod coverage_entrypoints {
 
         let mut owner_write_error = tests::new_store();
         ok(owner_write_error.bind_consent_authority(permit));
-        let owner_write_timeline = ok(owner_write_error.create_timeline("owner-write-error"));
+        // Only the consent Timeline gets its owner written by a consent append.
+        let owner_write_timeline = ok(owner_write_error.create_timeline_with_meta(
+            pos_core::timeline::TimelineMeta {
+                id: pos_core::local_principal_consent_timeline(),
+                ..pos_core::timeline::TimelineMeta::root("owner-write-error")
+            },
+        ));
         ok(owner_write_error.conn.execute_batch(
             "CREATE TRIGGER deny_timeline_owner BEFORE INSERT ON timeline_owners
              BEGIN SELECT RAISE(ABORT, 'owner write denied'); END",
@@ -28848,9 +28874,8 @@ mod coverage_entrypoints {
         ));
         expect_err(SqliteStore::append_geo_cell_in_transaction(
             &tx,
-            store.hasher.as_ref(),
+            (store.hasher.as_ref(), &PersonSealerV1::new(None)),
             None,
-            &PersonSealerV1::new(None),
             timeline.id(),
             EntityId::new(),
             EventId::new(),

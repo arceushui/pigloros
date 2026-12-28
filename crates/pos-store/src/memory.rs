@@ -554,8 +554,9 @@ fn read_own(
                     event.seq >= range.from && (range.to.is_none() || range.to >= Some(event.seq))
                 })
                 .cloned()
-                .collect()
+                .collect::<Vec<_>>()
         })
+        .and_then(|mut events| store.open_events(timeline, &mut events).map(|()| events))
 }
 
 fn has_child_timeline(timelines: &HashMap<TimelineId, TimelineState>, parent: TimelineId) -> bool {
@@ -966,8 +967,6 @@ impl MemoryStore {
 
     #[must_use]
     fn with_default_components(hasher: Box<dyn Hasher>) -> Self {
-        let erasure_gate = Some(Arc::new(ErasureContainmentGateV1::new_fail_closed()));
-
         Self {
             composition_fallback:
                 composition_fallback_registry::MemoryCompositionFallbackStateV1::default(),
@@ -992,7 +991,7 @@ impl MemoryStore {
             consent_permits: crate::ConsentPermitBinding::default(),
             // A store is not allowed to make protected operations available
             // before the composition root supplies the host-owned gate.
-            erasure_gate,
+            erasure_gate: Some(Arc::new(ErasureContainmentGateV1::new_fail_closed())),
             erasure_gate_bound: false,
             erasure_inventory_generation: None,
             erasure_topology_requires_permit: false,

@@ -94,7 +94,7 @@ fn assert_replay_verifier_rejects_durable_corruption(
     evidence: GeoLocationReplayEvidenceV1,
     timeline_id: &str,
     event_id: &str,
-    event_hash: pos_core::Hash,
+    stored_hash: pos_core::Hash,
 ) {
     assert_eq!(
         inspection
@@ -114,7 +114,7 @@ fn assert_replay_verifier_rejects_durable_corruption(
         inspection
             .execute(
                 "UPDATE events SET payload_hash = ?1 WHERE timeline_id = ?2 AND event_id = ?3",
-                rusqlite::params![event_hash.as_bytes().as_slice(), timeline_id, event_id],
+                rusqlite::params![stored_hash.as_bytes().as_slice(), timeline_id, event_id],
             )
             .test_ok(),
         1
@@ -162,7 +162,9 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
     let timeline_id = timeline.id().to_string();
     let event_id_text = event_id.to_string();
     let inspection = rusqlite::Connection::open(path).test_ok();
-    let (event_hash, snapshot_cbor): (Vec<u8>, Vec<u8>) = inspection
+    // The row holds the hash of the sealed payload, and a reader gets the hash
+    // of the opened one.
+    let (stored_hash, snapshot_cbor): (Vec<u8>, Vec<u8>) = inspection
         .query_row(
             "SELECT event.payload_hash, snapshot.snapshot_cbor
              FROM events AS event
@@ -174,7 +176,13 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .test_ok();
-    let event_hash = pos_core::Hash::from_bytes(event_hash.try_into().test_ok());
+    let stored_hash = pos_core::Hash::from_bytes(stored_hash.try_into().test_ok());
+    let event_hash = store
+        .read_event_by_id(timeline.id(), event_id)
+        .test_ok()
+        .test_ok()
+        .payload_hash;
+    assert_ne!(event_hash, stored_hash);
     let snapshot_hash = pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(snapshot_cbor));
     let evidence = |event_seq, event_payload_hash, expected_snapshot_hash| {
         GeoLocationReplayEvidenceV1::new(
@@ -234,6 +242,6 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
         evidence(event_seq, event_hash, snapshot_hash),
         &timeline_id,
         &event_id_text,
-        event_hash,
+        stored_hash,
     );
 }

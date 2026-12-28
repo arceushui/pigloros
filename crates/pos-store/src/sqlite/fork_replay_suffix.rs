@@ -905,11 +905,13 @@ mod tests {
                     .iter()
                     .map(|(name, ignored)| (name.as_str(), *ignored))
                     .collect();
-                let expected_functions: Vec<_> = ["typeof", "typeof", "length", "typeof", "length"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, name)| (name, index == ignored_index))
-                    .collect();
+                let expected_functions: Vec<_> = [
+                    "typeof", "typeof", "length", "typeof", "coalesce", "length", "coalesce",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| (name, index == ignored_index))
+                .collect();
                 assert_eq!(actual, expected_functions, "{label}");
                 drop(observed);
                 assert_eq!(failed, Err(Error::CorruptAuthority), "{label}");

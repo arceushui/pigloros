@@ -70,6 +70,42 @@ fn prepare(store: &mut dyn Destination, world: &World, built: &Built) -> Fallibl
     install_policy(store, &built.policy)
 }
 
+/// Create the destination parent of an owned world. Sealed Events keep a chain
+/// of their own in each store, so an owned Timeline can't be copied with its
+/// ids, and this one shares only the id and the owner.
+fn seed_owned_parent(store: &mut dyn Destination, world: &World) -> Fallible<()> {
+    store.bind_erasure_gate(std::sync::Arc::new(
+        pos_core::ErasureContainmentGateV1::new_test_open(),
+    ))?;
+    store.save_key_registry(&world.registry)?;
+    let owner = world.owner.ok_or("an owned world")?;
+    let parent = store
+        .create_timeline_with_meta(pos_core::TimelineMeta {
+            id: world.root,
+            ..pos_core::TimelineMeta::root_owned("fae1-root", owner)
+        })?
+        .id();
+    let draft = EventDraft::new(
+        EntityId::new(),
+        Kind::new("fae1.import.test"),
+        CanonicalBytes::from_vec(b"root".to_vec()),
+    );
+    for _ in 0..PARENT_CUT {
+        store.append(parent, std::slice::from_ref(&draft))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_owned_parent_is_not_copied_with_its_ids() -> Fallible<()> {
+    let world = World::new(Shape::Mixed, true)?;
+    on_both_adapters(|store| {
+        assert!(world.seed_destination(store).is_err());
+        assert_eq!(store.get_timeline(world.root)?, None);
+        Ok(())
+    })
+}
+
 fn request<'a>(world: &'a World, built: &'a Built) -> Request<'a> {
     Request {
         envelope_bytes: &built.bytes,
@@ -199,7 +235,7 @@ fn mixed_import_installs_and_every_retry_returns_the_original_receipt() -> Falli
 #[test]
 fn empty_segments_install_with_and_without_a_classifier() -> Fallible<()> {
     for shape in [Shape::EmptyClassified, Shape::EmptyUnclassified] {
-        let world = World::new(shape, true)?;
+        let world = World::new(shape, false)?;
         let built = world.build(&Spec::default())?;
         on_both_adapters(|store| {
             prepare(store, &world, &built)?;
@@ -437,7 +473,8 @@ fn the_fti_owner_must_equal_the_parent_owner_in_both_directions() -> Fallible<()
         )
     })?;
     on_both_adapters(|store| {
-        prepare(store, &owned, &drops_owner)?;
+        seed_owned_parent(store, &owned)?;
+        install_policy(store, &drops_owner.policy)?;
         refuse(
             store,
             &owned,

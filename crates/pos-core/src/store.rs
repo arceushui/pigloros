@@ -1842,6 +1842,23 @@ mod tests {
     };
     use std::fmt::Debug;
 
+    #[test]
+    fn only_an_owned_timeline_that_is_no_host_one_keeps_its_ids_to_itself() {
+        let owner = EntityId::new();
+        let owned = TimelineMeta::root_owned("owned", owner);
+        assert!(matches!(
+            ensure_import_keeps_no_owned_identity(&owned),
+            Err(CoreError::Storage(text)) if text == "an owned Timeline can't be copied with its ids"
+        ));
+        let host = TimelineMeta {
+            id: crate::local_principal_consent_timeline(),
+            ..owned
+        };
+        for copied in [host, TimelineMeta::root("unowned")] {
+            assert!(ensure_import_keeps_no_owned_identity(&copied).is_ok());
+        }
+    }
+
     const EXPORT_DIGEST: crate::ErasureReferenceV1 =
         crate::ErasureReferenceV1::from_digest([201; 32]);
 

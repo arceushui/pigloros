@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use pos_core::{
-    CanonicalBytes, CoreError, EntityId, Event, EventDraft, EventStore, Kind, SeqRange,
-    ServedPersonKeysPortV1, Signature, TimelineMeta,
+    CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventStore,
+    Kind, SeqRange, ServedPersonKeysPortV1, Signature, TimelineMeta,
 };
 
 use super::is_unused;
@@ -583,12 +583,13 @@ fn a_served_connection_refuses_the_unused_tables_and_still_purges() -> TestResul
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("store.sqlite");
     let mut store = every_table(path.to_str().ok_or("path")?)?;
-    store
-        .conn
-        .execute("INSERT INTO world_key_evidence VALUES (x'01', x'02')", [])?;
+    store.conn.execute(
+        "INSERT INTO world_key_evidence VALUES (zeroblob(32), x'02')",
+        [],
+    )?;
     store.serve_person_keys(Some(Arc::new(TestPersonKeyServiceV1)))?;
     for sql in [
-        "INSERT INTO world_key_evidence VALUES (x'03', x'04')",
+        "INSERT INTO world_key_evidence VALUES (randomblob(32), x'04')",
         "UPDATE world_key_evidence SET evidence_bytes = x'05'",
     ] {
         assert!(store.conn.execute(sql, []).is_err(), "{sql}");
@@ -605,6 +606,13 @@ fn a_served_connection_refuses_the_unused_tables_and_still_purges() -> TestResul
         })?;
     assert_eq!(held, 1);
     Ok(())
+}
+
+/// A store in memory with an open erasure gate.
+fn gated_store() -> Result<SqliteStore, CoreError> {
+    let mut store = SqliteStore::open(":memory:")?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    Ok(store)
 }
 
 fn signed_events(store: &mut SqliteStore) -> Result<Vec<Event>, CoreError> {
@@ -625,7 +633,7 @@ fn signed_events(store: &mut SqliteStore) -> Result<Vec<Event>, CoreError> {
 
 #[test]
 fn a_served_host_imports_no_signed_event_into_an_owned_timeline() -> TestResult {
-    let mut store = SqliteStore::open(":memory:")?;
+    let mut store = gated_store()?;
     let events = signed_events(&mut store)?;
     store.serve_person_keys(Some(Arc::new(TestPersonKeyServiceV1)))?;
     let meta = TimelineMeta::root_owned("owned", EntityId::new());
@@ -638,7 +646,7 @@ fn a_served_host_imports_no_signed_event_into_an_owned_timeline() -> TestResult 
 
 #[test]
 fn a_signed_event_is_refused_only_when_served_and_owned() -> TestResult {
-    let mut store = SqliteStore::open(":memory:")?;
+    let mut store = gated_store()?;
     let owned = store
         .create_timeline_with_meta(TimelineMeta::root_owned("owned", EntityId::new()))?
         .id();
