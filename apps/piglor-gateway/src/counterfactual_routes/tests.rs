@@ -122,6 +122,23 @@ fn admitting(profile_id: &str) -> TestResult<InstalledEpf1V1> {
     Ok((profile_id.to_owned(), digest, true, snapshot, Some(values)))
 }
 
+/// `gateway` serving Forks and Ensembles of the strict profile under
+/// `installed`.
+pub(crate) fn serving_forks(
+    gateway: &Gateway,
+    installed: InstalledAdmissionV1,
+) -> TestResult<Gateway> {
+    let gate = Arc::new(Gate {
+        answer: admitting(STRICT)?,
+        reads: AtomicUsize::new(0),
+    });
+    Ok(gateway
+        .clone()
+        .with_registration_for_test(true)
+        .with_installed_profiles_for_test(gate)
+        .with_admission_inputs_for_test(Arc::new(Installed(installed)), true))
+}
+
 /// A served Gateway with a committed preview, its factual Timeline and an
 /// installed composition, serving Forks of the strict profile.
 pub(super) struct Forking {
@@ -188,16 +205,7 @@ async fn forking_granting(
             .map_err(failed)
     })
     .await?;
-    let gate = Arc::new(Gate {
-        answer: admitting(STRICT)?,
-        reads: AtomicUsize::new(0),
-    });
-    let gateway = served
-        .gateway
-        .clone()
-        .with_registration_for_test(true)
-        .with_installed_profiles_for_test(gate)
-        .with_admission_inputs_for_test(Arc::new(Installed(installed.clone())), true);
+    let gateway = serving_forks(&served.gateway, installed.clone())?;
     Ok(Forking {
         served,
         gateway,
