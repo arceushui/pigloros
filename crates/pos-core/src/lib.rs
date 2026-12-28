@@ -70,6 +70,7 @@ pub mod output_policy;
 pub mod owner_consent_permit;
 pub mod owntracks_enrollment;
 pub mod owntracks_ingress;
+pub mod person_seal;
 pub mod pipeline;
 pub mod pipeline_admission;
 pub mod pipeline_evidence;
@@ -343,6 +344,11 @@ pub use manifest_plugin_roster::{
 pub use manifest_roster_comparison::{
     compare_manifest_plugin_rosters_v1, ClosureProblemV1, ComparedFieldV1, ComparisonSideV1,
     ReservationMismatchKindV1, RosterComparisonErrorV1, RosterEquivalenceV1,
+};
+pub use person_seal::{
+    person_key_of_row_v1, PersonColumnV1, PersonEventHeaderV1, PersonKeyRefV1, PersonRecordRefV1,
+    PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PersonTickOpenerV1, PersonTickRefV1,
+    PersonTickRowRefV1, PersonTickSealerV1, PersonTickTableV1,
 };
 pub use repro_manifest_root::{
     ReproManifestRootErrorV1, ReproManifestRootInputV1, ReproManifestRootV1,
