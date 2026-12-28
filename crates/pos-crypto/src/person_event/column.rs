@@ -19,7 +19,8 @@ pub const SEALED_PERSON_COLUMN_BYTES: usize = PERSON_COLUMN_BYTES + TAG_BYTES;
 const COLUMN_MAGIC: [u8; 4] = *b"PDG1";
 const COLUMN_USE: u8 = 5;
 const ROOM_REQUEST_USE: u8 = 6;
-// Both fixed forms derive their key once for each person, epoch and use.
+// Neither fixed form draws a salt. Each call derives its key again, the same
+// one for a person, epoch and use, and for a column its group and Timeline.
 const FIXED_SALT: [u8; 32] = [0; 32];
 // AES-GCM-SIV allows a repeated nonce and then shows only that two values are
 // equal, which is what a fixed column needs.

@@ -15,6 +15,7 @@ pub mod jcs;
 pub mod key_roles;
 pub mod person_event;
 pub mod person_record;
+pub mod person_session;
 pub mod plugin_execution;
 pub mod plugin_manifest;
 pub mod plugin_trust;

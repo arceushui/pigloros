@@ -44,7 +44,7 @@ SCOPED_CONFORMANCE = (
 EXPECTED_COMMAND = """set -euo pipefail
 test -x "/usr/bin/llvm-symbolizer-18"
 archive_file="${RUNNER_TEMP}/asan-archive/asan-${ASAN_SHARD}-tests.tar.zst"
-if [[ "${ASAN_SHARD}" != remainder-1 && "${ASAN_SHARD}" != remainder-2 ]]; then
+if [[ "${ASAN_SHARD}" != remainder-1 && "${ASAN_SHARD}" != remainder-2 && "${ASAN_SHARD}" != remainder-3 ]]; then
   archive_file="${RUNNER_TEMP}/asan-archive/asan-conformance-tests.tar.zst"
 fi
 nextest_args=(
@@ -93,7 +93,7 @@ case "${ASAN_SHARD}" in
     run_conformance_partition \\
       -E 'binary_id(pos-conformance::moat_proof_public)'
     ;;
-  remainder-1 | remainder-2)
+  remainder-1 | remainder-2 | remainder-3)
     run_asan_partition
     ;;
   conformance-remainder)
@@ -109,7 +109,7 @@ python scripts/check_lsan_suppression_report.py "${RUNNER_TEMP}/asan.log"
 """
 # Each remainder shard downloads the archive named after it.
 ARCHIVE_ARTIFACT = "asan-nextest-archive-${{ matrix.shard }}"
-REMAINDER_SHARDS = ("remainder-1", "remainder-2")
+REMAINDER_SHARDS = ("remainder-1", "remainder-2", "remainder-3")
 CONFORMANCE_ARCHIVE_ARTIFACT = "asan-conformance-nextest-archive"
 EXPECTED_BUILD_COMMAND = """set -euo pipefail
 read -ra packages <<<"${CARGO_PACKAGES}"
@@ -119,11 +119,14 @@ archive_remainder() {
     --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \\
     -E "$2" --archive-file "${RUNNER_TEMP}/asan-$1-tests.tar.zst"
 }
-# The second filter is the complement of the first, so every test
-# outside pos-conformance is in exactly one of the two archives.
+# The second filter is the complement of the other two, which share
+# no package, so every test outside pos-conformance is in exactly one
+# of the three archives.
 first='package(pos-core) | package(pos-runtime) | package(pos-sandboxd) | package(pos-store)'
+third='package(pos-resident-keys) | package(pos-crypto)'
 archive_remainder remainder-1 "${first}"
-archive_remainder remainder-2 "not (${first}) & not package(pos-conformance)"
+archive_remainder remainder-2 "not (${first}) & not (${third}) & not package(pos-conformance)"
+archive_remainder remainder-3 "${third}"
 test -f "${RUNNER_TEMP}/asan-link.lock"
 """
 EXPECTED_BUILD_ENV = {
@@ -292,6 +295,7 @@ EXPECTED_STRATEGY = {
         "shard": [
             "remainder-1",
             "remainder-2",
+            "remainder-3",
             "conformance-remainder",
             "bundle-coverage",
             "bundle-public-1",
@@ -328,7 +332,10 @@ grep -Fqx "Ubuntu LLVM version 18.1.3" <<<"${symbolizer_version}"
     {
         "name": "Download ASan test archive",
         "id": "download-asan-archive",
-        "if": "${{ matrix.shard == 'remainder-1' || matrix.shard == 'remainder-2' }}",
+        "if": (
+            "${{ matrix.shard == 'remainder-1' || matrix.shard == 'remainder-2' "
+            "|| matrix.shard == 'remainder-3' }}"
+        ),
         "continue-on-error": True,
         "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         "with": {"name": ARCHIVE_ARTIFACT, "path": "${{ runner.temp }}/asan-archive"},
@@ -347,7 +354,11 @@ grep -Fqx "Ubuntu LLVM version 18.1.3" <<<"${symbolizer_version}"
     {
         "name": "Download conformance ASan test archive",
         "id": "download-conformance-archive",
-        "if": "${{ matrix.shard != 'remainder-1' && matrix.shard != 'remainder-2' && needs.ci_change_scope.outputs.conformance == 'true' }}",
+        "if": (
+            "${{ matrix.shard != 'remainder-1' && matrix.shard != 'remainder-2' "
+            "&& matrix.shard != 'remainder-3' "
+            "&& needs.ci_change_scope.outputs.conformance == 'true' }}"
+        ),
         "continue-on-error": True,
         "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         "with": {"name": CONFORMANCE_ARCHIVE_ARTIFACT, "path": "${{ runner.temp }}/asan-archive"},

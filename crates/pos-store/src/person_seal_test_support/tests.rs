@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use pos_core::{
-    EventId, Kind, ResidentKeyAssignmentV1, ResidentKeyStateV1, SchemaVersion, Seq, TimelineId,
-    WallTime,
+    EventId, Kind, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
+    PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1, ResidentKeyAssignmentV1,
+    ResidentKeyStateV1, SchemaVersion, Seq, TimelineId, WallTime,
 };
 use ulid::Ulid;
 
@@ -214,20 +215,6 @@ fn what_does_not_fit_the_key_is_refused() -> TestResult {
     assert_eq!(nobody.seal_tick(&tick()).err(), refused);
     assert_eq!(nobody.open_tick(&tick(), &[7; 32]).err(), refused);
     Ok(())
-}
-
-#[test]
-fn a_failure_of_the_system_is_not_a_refusal_of_bytes() {
-    for error in [
-        PersonRecordErrorV1::EntropyUnavailable,
-        PersonRecordErrorV1::EncryptionFailed,
-    ] {
-        assert_eq!(refusal(error), PersonSealErrorV1::Unavailable);
-    }
-    assert_eq!(
-        refusal(PersonRecordErrorV1::AuthenticationFailed),
-        PersonSealErrorV1::Refused
-    );
 }
 
 #[test]

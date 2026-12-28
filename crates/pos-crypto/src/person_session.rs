@@ -1,31 +1,96 @@
-//! One person key lent for the sealing and opening of one store command.
+//! One person key lent for the sealing and opening of one store command, over
+//! the forms of [`crate::person_event`].
+
+use std::fmt;
 
 use pos_core::{
     EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
     PersonSealErrorV1, PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1,
     PersonTickRowRefV1, PersonTickTableV1, PersonTickWriterV1,
 };
-use pos_crypto::person_event::{
+use zeroize::Zeroizing;
+
+use crate::person_event::{
     open_person_column, person_room_request_mac, seal_person_column, PersonColumnV1 as Column,
     PersonEventContextV1, PersonEventV1, PersonRowPlaceV1, PersonRowRecordV1, PersonTickOpenerV1,
     PersonTickSealerV1, PersonTickTableV1 as Table, PersonTickV1, SealedRowKeyColumnV1,
     SealedRowKeyV1,
 };
-use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1};
-use pos_crypto::resident::keys::ResidentKeyV1;
-use zeroize::Zeroizing;
+use crate::person_record::{PersonKeyV1, PersonRecordErrorV1};
+use crate::resident::keys::ResidentKeyV1;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
+
+type SealEvent = fn(
+    PersonKeyV1<'_>,
+    &PersonEventContextV1<'_>,
+    &[u8],
+) -> Result<PersonEventV1, PersonRecordErrorV1>;
+type SealRecord = fn(
+    PersonKeyV1<'_>,
+    &PersonRowPlaceV1<'_>,
+    &[u8],
+) -> Result<PersonRowRecordV1, PersonRecordErrorV1>;
+type SealTick =
+    fn(PersonKeyV1<'_>, PersonTickV1) -> Result<PersonTickSealerV1, PersonRecordErrorV1>;
+
+/// Where a session takes the salts of what it seals.
+#[derive(Clone, Copy, Debug)]
+pub struct PersonSaltsV1 {
+    event: SealEvent,
+    record: SealRecord,
+    tick: SealTick,
+}
+
+impl PersonSaltsV1 {
+    /// Every write draws its salt from the operating system.
+    pub const RANDOM: Self = Self {
+        event: PersonEventV1::seal,
+        record: PersonRowRecordV1::seal,
+        tick: PersonTickSealerV1::new,
+    };
+
+    /// Salts computed from the identity of a row, so that two equal test runs
+    /// store equal bytes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const FROM_ROW: Self = Self {
+        event: PersonEventV1::seal_with_row_salt,
+        record: PersonRowRecordV1::seal_with_row_salt,
+        tick: PersonTickSealerV1::with_row_salt,
+    };
+}
 
 /// A person data key with the person and epoch it belongs to, for one store
 /// command. The key is wiped when the session is dropped.
-pub(super) struct ResidentPersonSessionV1 {
+pub struct PersonKeySessionV1 {
     key: ResidentKeyV1,
     person: EntityId,
     epoch: u64,
+    salts: PersonSaltsV1,
 }
 
-impl ResidentPersonSessionV1 {
-    pub(super) const fn new(key: ResidentKeyV1, person: EntityId, epoch: u64) -> Self {
-        Self { key, person, epoch }
+impl fmt::Debug for PersonKeySessionV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PersonKeySessionV1(<redacted>)")
+    }
+}
+
+impl PersonKeySessionV1 {
+    #[must_use]
+    pub const fn new(
+        key: ResidentKeyV1,
+        person: EntityId,
+        epoch: u64,
+        salts: PersonSaltsV1,
+    ) -> Self {
+        Self {
+            key,
+            person,
+            epoch,
+            salts,
+        }
     }
 
     const fn key(&self) -> PersonKeyV1<'_> {
@@ -38,7 +103,7 @@ impl ResidentPersonSessionV1 {
 }
 
 /// What the store is told of bytes or a context that a form refuses.
-pub(super) const fn refusal(error: PersonRecordErrorV1) -> PersonSealErrorV1 {
+const fn refusal(error: PersonRecordErrorV1) -> PersonSealErrorV1 {
     match error {
         PersonRecordErrorV1::EntropyUnavailable | PersonRecordErrorV1::EncryptionFailed => {
             PersonSealErrorV1::Unavailable
@@ -93,13 +158,13 @@ const fn table(table: PersonTickTableV1) -> Table {
     }
 }
 
-impl PersonSealSessionV1 for ResidentPersonSessionV1 {
+impl PersonSealSessionV1 for PersonKeySessionV1 {
     fn seal_event(
         &self,
         event: &PersonEventHeaderV1<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, PersonSealErrorV1> {
-        PersonEventV1::seal(self.key(), &context(event), payload)
+        (self.salts.event)(self.key(), &context(event), payload)
             .map(|sealed| sealed.as_bytes().to_vec())
             .map_err(refusal)
     }
@@ -125,7 +190,7 @@ impl PersonSealSessionV1 for ResidentPersonSessionV1 {
             table: record.table,
             row_key: &row_key,
         };
-        PersonRowRecordV1::seal(self.key(), &place, values)
+        (self.salts.record)(self.key(), &place, values)
             .map(|sealed| sealed.as_bytes().to_vec())
             .map_err(refusal)
     }
@@ -169,8 +234,8 @@ impl PersonSealSessionV1 for ResidentPersonSessionV1 {
     fn seal_tick(
         &self,
         tick: &PersonTickRefV1,
-    ) -> Result<Box<dyn PersonTickWriterV1>, PersonSealErrorV1> {
-        PersonTickSealerV1::new(self.key(), tick_of(tick))
+    ) -> Result<Box<dyn PersonTickWriterV1 + '_>, PersonSealErrorV1> {
+        (self.salts.tick)(self.key(), tick_of(tick))
             .map(|sealer| Box::new(TickWriterV1(sealer)) as Box<dyn PersonTickWriterV1>)
             .map_err(refusal)
     }
@@ -179,7 +244,7 @@ impl PersonSealSessionV1 for ResidentPersonSessionV1 {
         &self,
         tick: &PersonTickRefV1,
         salt: &[u8; 32],
-    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1> {
+    ) -> Result<Box<dyn PersonTickReaderV1 + '_>, PersonSealErrorV1> {
         PersonTickOpenerV1::new(self.key(), tick_of(tick), salt)
             .map(|opener| Box::new(TickReaderV1(opener)) as Box<dyn PersonTickReaderV1>)
             .map_err(refusal)

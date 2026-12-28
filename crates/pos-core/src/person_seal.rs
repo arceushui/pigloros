@@ -251,7 +251,7 @@ pub trait PersonSealSessionV1 {
     fn seal_tick(
         &self,
         tick: &PersonTickRefV1,
-    ) -> Result<Box<dyn PersonTickWriterV1>, PersonSealErrorV1>;
+    ) -> Result<Box<dyn PersonTickWriterV1 + '_>, PersonSealErrorV1>;
 
     /// Begin to open the rows of one Tick's record under its stored salt.
     ///
@@ -261,7 +261,7 @@ pub trait PersonSealSessionV1 {
         &self,
         tick: &PersonTickRefV1,
         salt: &[u8; 32],
-    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1>;
+    ) -> Result<Box<dyn PersonTickReaderV1 + '_>, PersonSealErrorV1>;
 }
 
 /// The rows of one Tick's record that are being written.
