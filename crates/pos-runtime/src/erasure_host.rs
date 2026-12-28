@@ -8479,6 +8479,23 @@ mod tests {
                 person_data::PersonDataStoreV1::hand_person_keys(&mut self.inner, service)
             }
         }
+
+        #[cfg(target_os = "linux")]
+        fn stored_rows_page(
+            &self,
+            timeline: TimelineId,
+            after: Option<&[u8]>,
+            max_rows: usize,
+            max_bytes: usize,
+        ) -> Result<pos_store::StoredRowsPageV1, CoreError> {
+            person_data::PersonDataStoreV1::stored_rows_page(
+                &self.inner,
+                timeline,
+                after,
+                max_rows,
+                max_bytes,
+            )
+        }
     }
 
     impl ResidentKeyStoreAccessV1 for FaultStoreV1 {

@@ -1421,8 +1421,12 @@ fn open_bound_host(
     let held = erasure
         .hold_resident_keys(&mut host)
         .map_err(RunError::from);
+    // No build but Linux holds person keys, and the store is told so.
     #[cfg(not(target_os = "linux"))]
-    let held = Ok::<_, RunError>(erasure);
+    let held = host
+        .serve_person_keys(None)
+        .map(|()| erasure)
+        .map_err(RunError::from);
     held.map(|erasure| {
         let erasure = erasure.start(&mut host);
         (host, mode, erasure)

@@ -2100,6 +2100,10 @@ pub enum GatewayError {
     /// Sensitive and absent resources share one bounded, non-enumerable shape.
     #[error("resource not found")]
     ResourceUnavailable,
+    /// The person has no key that their new data can be sealed under, and
+    /// none can be given now.
+    #[error("no person key can be given now; try again later")]
+    PersonKeyUnavailable,
     /// The bounded `StoreExecutor` queue cannot accept another command.
     #[error("store executor queue saturated")]
     StoreExecutorSaturated,
@@ -3472,11 +3476,37 @@ impl Gateway {
                 maximum: self.limits.max_timelines,
             });
         }
-        let created = self.store.create(
-            name.to_owned(),
-            owner.map(operation::AdmittedActorV1::entity_id),
-        );
+        let owner = owner.map(operation::AdmittedActorV1::entity_id);
+        if let Some(person) = owner {
+            self.assign_person_key(person).await?;
+        }
+        let created = self.store.create(name.to_owned(), owner);
         Ok(self.telemetry.commit(created).await?)
+    }
+
+    /// Give `person` a key before the first write of theirs that needs one,
+    /// such as creating a Timeline that they own. Answers whether this Gateway
+    /// holds resident keys; one without them has none to give.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::PersonKeyUnavailable`] while no key can be
+    /// given.
+    pub(crate) async fn assign_person_key(&self, person: EntityId) -> Result<bool, GatewayError> {
+        #[cfg(target_os = "linux")]
+        {
+            use resident_service::ResidentPersonKeyErrorV1 as KeyError;
+            match self.resident_person_key(person).await {
+                Ok(_) => Ok(true),
+                Err(KeyError::NoKeyFile) => Ok(false),
+                Err(KeyError::Unavailable) => Err(GatewayError::PersonKeyUnavailable),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Only Linux holds resident keys.
+            let _ = (self, person);
+            Ok(false)
+        }
     }
 
     pub(crate) fn host_timelines(&self) -> host_timelines::HostTimelinesV1 {

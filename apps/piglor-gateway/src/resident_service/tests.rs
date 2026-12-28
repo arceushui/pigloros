@@ -1700,6 +1700,17 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
                 Some("temporarily-unavailable")
             )
         );
+        // So is a Timeline of the actor's own, which is sealed under that key.
+        let body = Some(json!({"name": "governed"}));
+        let (status, problem) = call(&serving.app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("temporarily-unavailable")
+            ),
+            "{problem}"
+        );
         serving.stop().await
     };
     stopped?;

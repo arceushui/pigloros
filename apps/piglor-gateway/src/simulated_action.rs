@@ -522,6 +522,11 @@ impl Gateway {
         mut request: SimulatedRequestV1,
         registry: Arc<PluginRegistry>,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
+        // The factual Timeline is the actor's own.
+        self.assign_person_key(request.proposal.actor_entity_id)
+            .await
+            .map_err(SimulatedActionErrorV1::Gateway)
+            .map_err(SimulatedCommitErrorV1::Refused)?;
         let live_refused = self.simulated_row_refused().await;
         request.authorized = request.authorized.with_live_refused(live_refused);
         let commit = SimulatedCommitV1 {

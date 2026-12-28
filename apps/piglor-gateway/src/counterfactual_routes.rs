@@ -725,6 +725,10 @@ impl Gateway {
         admission: AdmissionV1,
         command: CommitCommandV1,
     ) -> Result<CommittedClaimV1, CounterfactualErrorV1> {
+        // The actor's results root is their own Timeline.
+        self.assign_person_key(EntityId::from_ulid(command.requester.actor))
+            .await
+            .or(Err(CounterfactualErrorV1::Unavailable))?;
         let limits = CommitLimitsV1 {
             max_roots: self.limits.max_timelines,
             host_roots: self.store.host_timelines().roots(),
