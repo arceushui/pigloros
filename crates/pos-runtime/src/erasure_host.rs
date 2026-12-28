@@ -4647,7 +4647,6 @@ impl ErasureCommandSenderV1<'_> {
     ) -> Result<Timeline, ErasureHostErrorV1> {
         self.host
             .ensure_generation(self.generation)
-            .and_then(|()| self.refuse_fenced_owner(owner))
             .and_then(|()| {
                 self.host.apply_unaffected_topology_change(
                     None,
