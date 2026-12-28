@@ -45,7 +45,11 @@ use super::{
 const CASE: &[u8] = include_bytes!("ordinary.json");
 
 /// The accepted area values of the ordinary Fork, per Fork Tick as (A, B, C).
-const ACCEPTED: [[f64; 3]; 3] = [[0.25, 0.0, 0.0], [0.25, 0.125, 0.0], [0.25, 0.125, 0.093_75]];
+const ACCEPTED: [[f64; 3]; 3] = [
+    [0.25, 0.0, 0.0],
+    [0.25, 0.125, 0.0],
+    [0.25, 0.125, 0.093_75],
+];
 
 /// Rows 5 and 6: the deterministic profile of each mode.
 const PROFILES: [(&str, ExecutionModeV1); 2] = [

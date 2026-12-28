@@ -247,9 +247,7 @@ impl MemberInputsPortV1 for TestInputs {
         Some(MemberInputsV1 {
             admitted: self.0.clone(),
             host: MemberHostInputsV1 {
-                execution_profile: execution_profile(
-                    &self.0.bindings.execution_profile.profile_id,
-                ),
+                execution_profile: execution_profile(&self.0.bindings.execution_profile.profile_id),
                 trust_policy: trust_policy(),
                 replay_claim: exact_evaluation(),
                 bounds: DependencyGraphBoundsV1 {
