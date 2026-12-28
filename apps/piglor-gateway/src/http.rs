@@ -163,7 +163,7 @@ pub fn router_for_addr(
 /// Timeline and Ledger mutation routes are available only on a loopback Gateway.
 pub fn spectator_router(state: AppState) -> Router {
     finish(
-        with_fallbacks(spectator_routes()),
+        closed_while_repeating(with_fallbacks(spectator_routes()), &state),
         state,
         MAX_HTTP_BODY_BYTES,
     )
@@ -185,11 +185,25 @@ fn loopback_router(
     max_body_bytes: usize,
     listed: &BTreeSet<ListedHostV1>,
 ) -> Router {
-    let checked = with_fallbacks(routes).layer(middleware::from_fn_with_state(
-        Arc::new(listed.clone()),
-        refuse_foreign_origin,
-    ));
+    // Inside the origin check, which every request passes first.
+    let checked = closed_while_repeating(with_fallbacks(routes), &state).layer(
+        middleware::from_fn_with_state(Arc::new(listed.clone()), refuse_foreign_origin),
+    );
     finish(checked, state, max_body_bytes)
+}
+
+/// `routes`, closed while an erasure has to be repeated. Only a Linux host has
+/// resident keys, so elsewhere they are unchanged.
+fn closed_while_repeating(routes: Router<AppState>, state: &AppState) -> Router<AppState> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::resident_service::close_while_repeating(routes, &state.gateway)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        routes
+    }
 }
 
 fn loopback_routes(state: &AppState) -> Router<AppState> {
@@ -299,7 +313,7 @@ fn no_store(mut response: Response) -> std::future::Ready<Response> {
 }
 
 #[cfg(test)]
-const PROTECTED_ROUTES: &[(&str, &str)] = &[
+pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/ledger/predictions"),
     ("POST", "/v1/timelines"),
     ("GET", "/v1/timelines/{timeline_id}/events"),

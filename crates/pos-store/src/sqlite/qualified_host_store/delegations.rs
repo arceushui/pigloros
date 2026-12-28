@@ -313,6 +313,30 @@ delegate! {
         shared erasure_admissions() -> Result<ErasureAdmissionsStateV1, CoreError>;
         exclusive set_erasure_admissions(state: ErasureAdmissionsStateV1) -> Result<ErasureAdmissionsStateV1, CoreError>;
     }
+    pos_core::ResidentKeyStorePortV1 => {
+        exclusive assign_resident_key(key_id: [u8; 16], assignment: pos_core::ResidentKeyAssignmentV1, kept_out_of_copy: bool, highest_time_read: WallTime) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive begin_resident_key_destruction(key_id: [u8; 16], reason: pos_core::ResidentDestructionReasonV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive finish_resident_key_destruction(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive record_resident_key_lost(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive erase_resident_key(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive assign_resident_person_key(key_id: [u8; 16], person: EntityId, material_digest: Hash, highest_time_read: WallTime) -> Result<u64, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive begin_resident_person_key_destruction(key_id: [u8; 16], destruction: pos_core::ResidentPersonDestructionV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive finish_resident_person_key_destruction(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive record_resident_person_key_lost(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        shared resident_key(key_id: [u8; 16]) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
+        shared resident_keys(holder: pos_core::ResidentHolderV1, state: pos_core::ResidentKeyStateV1) -> Result<Vec<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive note_resident_key_file(holder: pos_core::ResidentHolderV1, note: &pos_core::ResidentFileNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        shared resident_key_files(holder: pos_core::ResidentHolderV1) -> Result<Vec<pos_core::ResidentNotedFileV1>, pos_core::ResidentKeyStoreErrorV1>;
+        shared resident_highest_time() -> Result<WallTime, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive raise_resident_highest_time(time: WallTime) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive note_resident_withdrawal(withdrawn: &pos_core::ResidentWithdrawnV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive note_resident_erasure_to_repeat(note: &pos_core::ResidentRepeatNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive end_resident_erasure_to_repeat(request: pos_core::ErasureReferenceV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive end_resident_room_retention(room: EntityId) -> Result<pos_core::ResidentRetentionEndV1, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive append_resident_grant_ending(timeline: TimelineId, draft: &EventDraft, room: EntityId, cause: pos_core::ResidentEndCauseV1, permit: ConsentAppendPermit, cleanup_scope: AppendDedupScope) -> Result<Vec<Event>, CoreError>;
+        shared resident_start_facts(query: &pos_core::ResidentStartQueryV1) -> Result<pos_core::ResidentStartFactsV1, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive apply_resident_start(actions: &pos_core::ResidentStartActionsV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+    }
     pos_core::ResidentPersonErasurePortV1 => {
         shared resident_person_key(identity: KeyIdentityV1) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         exclusive begin_resident_person_erasure(identity: KeyIdentityV1, request: pos_core::ErasureReferenceV1, authorization: Hash) -> Result<pos_core::ResidentPersonErasureStepV1, pos_core::ResidentKeyStoreErrorV1>;

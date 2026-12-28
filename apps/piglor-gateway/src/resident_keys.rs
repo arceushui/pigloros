@@ -36,18 +36,50 @@ pub mod terminal;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use pos_core::{ResidentHolderV1, WallTime};
+use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
 use pos_crypto::resident::text::{
     ResidentCheckCodeTextV1, ResidentReceiptTextV1, ResidentSignerTextV1,
 };
 use pos_crypto::resident::ResidentErrorV1;
+use pos_local_erasure_loader::credentials::{CredentialDirectoryV1, CredentialErrorV1};
 use pos_resident_keys::{
     ResidentKeyErrorV1, ResidentPlaceMountV1, ResidentRestoreCheckV1, ResidentStartRefusalV1,
 };
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::resident_keys::terminal::ResidentTerminalV1;
+
+/// The roles of the Gateway's keys.
+pub(crate) const ROLES: [ResidentRoleV1; 4] = [
+    ResidentRoleV1::PersonData,
+    ResidentRoleV1::RoomSpeech,
+    ResidentRoleV1::PersonSpeech,
+    ResidentRoleV1::Memory,
+];
+
+/// The name of the file key's credential, if a serving unit's directory holds
+/// it beside its other credentials.
+pub(crate) fn served_credential_name(directory: &Path) -> Option<&'static str> {
+    let held = directory
+        .join(credentials::FILE_KEY_NAME)
+        .symlink_metadata();
+    held.is_ok().then_some(credentials::FILE_KEY_NAME)
+}
+
+/// The file key of a serving unit's directory, which holds other credentials
+/// too.
+pub(crate) fn served_file_key(
+    directory: &Path,
+) -> Result<Option<Zeroizing<[u8; 32]>>, CredentialErrorV1> {
+    served_credential_name(directory)
+        .map(|name| {
+            CredentialDirectoryV1::open(directory, rustix::process::geteuid().as_raw())
+                .and_then(|opened| credentials::read_key(&opened, name))
+        })
+        .transpose()
+}
 
 /// Where the Gateway keeps its key file.
 pub const RESIDENT_STATE_DIRECTORY: &str = "/var/lib/pigloros";

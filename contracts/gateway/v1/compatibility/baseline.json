@@ -5666,7 +5666,8 @@
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
               "origin-refused",
-              "preview-not-ready"
+              "preview-not-ready",
+              "erasure-repeat-required"
             ]
           },
           "schema_id": {
@@ -11810,6 +11811,14 @@
       "title": "Preview not ready",
       "statuses": [
         409
+      ]
+    },
+    {
+      "code": "erasure-repeat-required",
+      "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+      "title": "Erasure repeat required",
+      "statuses": [
+        503
       ]
     }
   ]

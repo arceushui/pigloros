@@ -61,6 +61,13 @@ fn an_entry_that_is_there_is_not_written_again() -> TestResult {
     assert_eq!(holder.facts().log.len(), 1);
     holder.destroy(permission(2, None), days(3), days(3))?;
     assert_eq!(holder.facts().log.len(), 2);
+    let told: Vec<ResidentLogEntryV1> = holder
+        .facts()
+        .log
+        .into_iter()
+        .map(|fact| fact.entry)
+        .collect();
+    assert_eq!(holder.log(), told);
     Ok(())
 }
 

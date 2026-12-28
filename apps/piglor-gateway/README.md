@@ -382,7 +382,9 @@ new signer epoch becomes the key registry's only active role-2 key, so the old s
 nothing more, not even for a request pinned to its bundle. A routine rotation (the default
 `--rotation routine`) is therefore refused, before any write, while any erasure request pins a
 bundle: one frozen before its first attempt, or with an active attempt. Let the driver close those
-attempts first, then rotate. After a key compromise, revoke the old signer key
+attempts first, then rotate. On a host with resident keys an attempt whose person key the key file
+refuses to delete stays open until the key is gone (see [Resident keys](#resident-keys)), so a
+routine rotation can be refused for a year or more. After a key compromise, revoke the old signer key
 `erasure-signer/<64 hex>` (and the
 [bundle root](../../fixtures/conformance/trust/README.md#revoking-a-bundle-key), if it is compromised
 too) in the installed TPS1, then
@@ -531,7 +533,8 @@ also leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is saf
 `serve --require-local-erasure` composes the Local erasure authority over the `SQLite` store; it
 needs the store path and runs only under the serve unit, whose credential directory
 `/run/credentials/piglor-gateway.service` then holds exactly these four credentials (and the three
-Fork-admission credentials when `--require-local-fork-authority` is also given):
+Fork-admission credentials when `--require-local-fork-authority` is also given, and the file key on
+a host with [resident keys](#resident-keys)):
 
 | Credential | Content |
 |---|---|
@@ -566,6 +569,32 @@ ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.
 ```
 
 On an Air-Gapped host use `gateway-mode-air-gapped-v1` there.
+
+##### Resident keys
+
+On a host with a [resident key file](#resident-key-commands), `serve` reads it under
+`--require-local-erasure`. Both serve units load its file key, the credential
+`pigloros.resident-keys`, from the credential store; a host without resident keys has no such
+credential and starts without it. `--resident-second-place <directory>` names the second place,
+which `ReadWritePaths=` must allow. Without `--require-local-erasure` such a host, or one that has noted a key file, refuses to start.
+
+Before it opens its routes the Gateway runs the start check of the key file against the database
+and finishes what an interrupted run left. A start that the check refuses changes nothing and says
+what to do. While it serves, it keeps ready keys, writes and confirms the backup copy, drops old
+entries of the deletion log and writes the status that `resident-keys status` prints.
+
+An erasure destroys the person key first. If the key file refuses, because its deletion log is full
+or the file can't be written, the rest of the person's data is erased at once and the key deletion is
+tried again until it works. Until then access stays frozen, the request has no receipt, the subject
+can't ask for another erasure or agree to be remembered, and the erasure bundle stays pinned. The
+status says how many keys are stuck, since when, why and until when the bundle holds. If the file
+can't be written, make it writable first, and restart the Gateway if the keys stay. Revoking the old
+signer key only unblocks the bundle: it abandons the stuck request, which never gets a receipt.
+
+After an older database is put back, an erasure that the deletion log names but the database lacks
+has to be run again: until the subject has requested it and the driver has run it, every route but
+health and the erasure routes is `503 erasure-repeat-required`, and the Fork-admission socket
+answers `authority-unavailable`.
 
 Once the host is recovered, a startup sweep deletes unreferenced erasure evidence objects once and
 logs only its count (`Swept(n)` or `Skipped`); a skipped sweep never fails startup. The erasure
@@ -775,17 +804,6 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
    ```
 
-6. **Resident keys.** Switch them on, once the erasure bundle is installed, with the shipped
-   script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
-
-   ```bash
-   install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
-   piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
-   ```
-
-   [The operator's guide](../../docs/resident-keys-operator-guide.md#switching-keys-on) says what
-   it writes and what to keep. The running Gateway doesn't read the key file yet.
-
 ### Serve
 
 Add the erasure drop-in. On a Local host:
@@ -813,6 +831,24 @@ systemctl enable --now piglor-gateway.service
 
 Check `/health` as after the [first start](#first-start). Later changes of the TPS1 are in
 [Trust policy operations](#trust-policy-operations).
+
+### Switch on resident keys
+
+Do this once the Gateway serves under Local erasure: from then on a start without
+`--require-local-erasure` is refused. Stop the Gateway, switch the keys on with the shipped script,
+which runs `switch-on`, one of the [resident key commands](#resident-key-commands), and start it
+again:
+
+```bash
+systemctl stop piglor-gateway.service
+install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
+piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
+systemctl start piglor-gateway.service
+```
+
+Check `/health` again.
+[The operator's guide](../../docs/resident-keys-operator-guide.md#switching-keys-on) says what
+`switch-on` writes, what to keep and how to set up the backup.
 
 ### Reaching an Air-Gapped Gateway
 
@@ -893,8 +929,8 @@ and output, and read the private recovery key with the echo off, as `restore` do
 `set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
 mount point that they find are the ones given, so give them what `show-second-place` printed and
 you recognised. Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so
-it is the source that identifies the disk. The running Gateway doesn't take the second place or the
-credential yet.
+it is the source that identifies the disk. A serving Gateway is given the second place and the
+credential as [Resident keys](#resident-keys) says.
 
 A command exits with 0 when it is done, with 80 when it refuses without having changed anything,
 with 81 when it finished an earlier, interrupted run and did not do what was asked, and with 1 for
@@ -1189,7 +1225,7 @@ Local Fork admission is an optional Linux systemd deployment: a private Unix
 socket beside HTTP. The shipped serve units do not start it. To add it, install
 the [drop-in](../../deploy/systemd/drop-ins/local-fork-admission.conf) as
 `/etc/systemd/system/piglor-gateway.service.d/local-fork-admission.conf`. It
-loads three credentials, creates the runtime directory and passes
+loads three credentials and passes
 `--require-local-fork-authority`. It serves the Local profile: on an Air-Gapped
 host, change the profile in its `ExecStart`. To serve the Local erasure
 authority too, see [Serving with the Local erasure authority](#serving-with-the-local-erasure-authority).
@@ -1227,8 +1263,8 @@ environment variables, command-line credential bytes, or one envelope for both
 names. Create and destroy each plaintext separately in a root-only,
 non-swappable staging location; verify its same-name decrypt before activation.
 
-The service runs as `pigloros:pigloros`. With the drop-in, its runtime
-directory is `/run/pigloros` with mode `0750`; its socket is
+The service runs as `pigloros:pigloros`, and its runtime directory is
+`/run/pigloros` with mode `0750`. With the drop-in, its socket is
 `/run/pigloros/fork-admission.sock` with mode `0660`. Group access only reaches
 the pathname: `SO_PEERCRED` rejects a UID absent from FACR1 before it reads a
 FAL1 frame. Both units use `PrivateMounts=yes`. The Gateway keeps its
