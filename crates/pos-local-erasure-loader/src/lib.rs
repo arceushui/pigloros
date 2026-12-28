@@ -47,50 +47,30 @@ pub const KEYLESS_CREDENTIAL_NAMES: [&str; 3] = [
 
 pub const CREDENTIALS_DIRECTORY_VARIABLE: &str = "CREDENTIALS_DIRECTORY";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LocalErasureLoadErrorV1 {
+    #[error("the local erasure store cannot be read")]
     StoreUnavailable,
+    #[error("{0}")]
     StoreVersion(StoreVersionRefusalV1),
+    #[error("the store records an erasure store identity but no credential directory is set")]
     CredentialsMissing,
+    #[error("the local erasure credentials are unavailable or invalid")]
     Credentials,
     #[cfg(target_os = "linux")]
+    #[error("{0}")]
     Trust(deployment_trust::DeploymentTrustErrorV1),
+    #[error("{0}")]
     Principal(local_principal::LocalPrincipalReadErrorV1),
+    #[error("the store records no Local Principal; run provision-local-principal first")]
     PrincipalMissing,
     #[cfg(target_os = "linux")]
+    #[error("{0}")]
     Composition(LocalErasureCompositionErrorV1),
     #[cfg(not(target_os = "linux"))]
+    #[error("local erasure requires Linux systemd credentials")]
     PlatformUnsupported,
 }
-
-impl std::fmt::Display for LocalErasureLoadErrorV1 {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StoreUnavailable => formatter.write_str("the local erasure store cannot be read"),
-            Self::StoreVersion(refusal) => std::fmt::Display::fmt(refusal, formatter),
-            Self::CredentialsMissing => formatter.write_str(
-                "the store records an erasure store identity but no credential directory is set",
-            ),
-            Self::Credentials => {
-                formatter.write_str("the local erasure credentials are unavailable or invalid")
-            }
-            #[cfg(target_os = "linux")]
-            Self::Trust(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Principal(error) => std::fmt::Display::fmt(error, formatter),
-            Self::PrincipalMissing => formatter.write_str(
-                "the store records no Local Principal; run provision-local-principal first",
-            ),
-            #[cfg(target_os = "linux")]
-            Self::Composition(error) => std::fmt::Display::fmt(error, formatter),
-            #[cfg(not(target_os = "linux"))]
-            Self::PlatformUnsupported => {
-                formatter.write_str("local erasure requires Linux systemd credentials")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LocalErasureLoadErrorV1 {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalErasureOpenErrorV1 {

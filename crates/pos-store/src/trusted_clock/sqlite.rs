@@ -265,7 +265,7 @@ fn connect(path: &str) -> Result<Connection, CoreError> {
         .union(OpenFlags::SQLITE_OPEN_CREATE)
         .union(OpenFlags::SQLITE_OPEN_URI);
     crate::sqlite::open_ordinary_filename(path, flags)
-        .and_then(crate::sqlite::store_version::require_finished_store)
+        .and_then(crate::sqlite::require_finished_store)
 }
 
 fn port_error(error: &rusqlite::Error) -> TrustedClockPortErrorV1 {

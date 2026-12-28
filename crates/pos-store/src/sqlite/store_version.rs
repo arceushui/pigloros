@@ -62,11 +62,9 @@ fn require_finished(conn: &Connection) -> Result<(), CoreError> {
     })
 }
 
-/// Pass on a connection only to a database of this version that is not half made.
-pub(crate) fn require_finished_store(conn: Connection) -> Result<Connection, CoreError> {
-    require_store_version(&conn)
-        .and_then(|()| require_finished(&conn))
-        .map(|()| conn)
+/// Refuse a database of another store version, and one that is not finished.
+pub(super) fn require_finished_database(conn: &Connection) -> Result<(), CoreError> {
+    require_store_version(conn).and_then(|()| require_finished(conn))
 }
 
 /// A write-ahead log left by a crash stays as it is: closing must not fold it into the file.
@@ -164,7 +162,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     #[cfg(target_os = "linux")]
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc;
 
     #[cfg(target_os = "linux")]
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -394,9 +392,9 @@ mod tests {
     /// database said at that moment.
     #[cfg(target_os = "linux")]
     fn stopped_at(path: &str, stage: &'static str) -> TestResult<String> {
-        let seen = Arc::new(Mutex::new(None));
-        let (reader_path, reader_seen) = (path.to_owned(), Arc::clone(&seen));
-        let connection = Connection::open(path)?;
+        let (sender, receiver) = mpsc::channel();
+        let reader_path = path.to_owned();
+        let mut connection = Connection::open(path)?;
         connection.authorizer(Some(move |context: AuthContext<'_>| {
             if !at_stage(&context.action, stage) {
                 return Authorization::Allow;
@@ -404,9 +402,8 @@ mod tests {
             let said = SqliteStore::open_read_only(&reader_path)
                 .err()
                 .map(|error| error.to_string());
-            if let Ok(mut seen) = reader_seen.lock() {
-                seen.get_or_insert(said);
-            }
+            // The test asserts on the first answer, so a later send may be lost.
+            drop(sender.send(said));
             Authorization::Deny
         }))?;
         let mut store = SqliteStore::with_connection(
@@ -417,8 +414,7 @@ mod tests {
         );
         assert!(store.finish_open(true, false).is_err(), "{stage}");
         drop(store);
-        let said = seen.lock().map_err(|error| error.to_string())?.take();
-        Ok(said.flatten().ok_or("the unfinished store opened")?)
+        Ok(receiver.try_recv()?.ok_or("the unfinished store opened")?)
     }
 
     #[cfg(target_os = "linux")]

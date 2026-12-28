@@ -237,7 +237,7 @@ mod plugin_trust_registry_schema;
 pub mod qualified_host_store;
 mod registry_durability;
 mod resident_keys;
-pub(crate) mod store_version;
+mod store_version;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -1630,6 +1630,11 @@ pub(crate) fn open_ordinary_filename(
     crate::protected_sqlite_namespace::refuse_reserved_filename(filename)?;
     Connection::open_with_flags(filename, flags)
         .map_err(|error| CoreError::Storage(error.to_string()))
+}
+
+/// Pass on a connection only to a finished database of this store version.
+pub(crate) fn require_finished_store(conn: Connection) -> Result<Connection, CoreError> {
+    store_version::require_finished_database(&conn).map(|()| conn)
 }
 
 /// Preserve adapter-specific errors for namespace refusal versus a failed
