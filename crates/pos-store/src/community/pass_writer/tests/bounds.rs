@@ -247,13 +247,13 @@ fn bind_seed_rows(domain: &mut MemoryCommunityDomainV1) -> TestResult {
 }
 
 /// The committed targets of the two owners, checked against R13.1(1): one
-/// store target, one `timeline-payload` per affected Timeline (T's owner
-/// holds T and its child, the child's owner its own) and two targets per
-/// community row, so 1 + 2 + 2,000 and 1 + 1.
+/// store target, one `host-record`, one `timeline-payload` per affected
+/// Timeline (T's owner holds T and its child, the child's owner its own) and
+/// two targets per community row, so 2 + 2 + 2,000 and 2 + 1.
 fn assert_committed(
     domain: &MemoryCommunityDomainV1,
 ) -> Result<[u64; 2], Box<dyn std::error::Error>> {
-    let committed = [2_003, 2];
+    let committed = [2_004, 3];
     assert_eq!(committed[0], committed_of(domain, id(1), 10)?);
     assert_eq!(committed[1], committed_of(domain, id(2), 11)?);
     Ok(committed)
