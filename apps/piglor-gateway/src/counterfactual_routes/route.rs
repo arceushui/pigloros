@@ -78,7 +78,7 @@ fn quota_problem(refusal: QuotaRefusalV1) -> Response {
 }
 
 /// The problem of one refused counterfactual operation.
-fn counterfactual_problem(error: CounterfactualErrorV1) -> Response {
+pub(crate) fn counterfactual_problem(error: CounterfactualErrorV1) -> Response {
     match error {
         CounterfactualErrorV1::Gateway(error) => error.into_response(),
         CounterfactualErrorV1::Preview(error) => preview_problem(error),

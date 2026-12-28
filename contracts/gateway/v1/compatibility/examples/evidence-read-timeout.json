@@ -1,0 +1,27 @@
+{
+  "name": "evidence-read-timeout",
+  "operation_id": "getPreviewEvidence",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {},
+    "query": {
+      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 504,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:temporarily-unavailable",
+      "title": "Temporarily unavailable",
+      "status": 504,
+      "detail": "the read passed its budget",
+      "instance": "/v1/decision-previews/{preview_id}/evidence",
+      "code": "temporarily-unavailable",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": true
+    }
+  }
+}

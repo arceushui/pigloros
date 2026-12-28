@@ -67,6 +67,8 @@ pub(crate) struct CounterfactualStateV1 {
     composed: Arc<AtomicBool>,
     /// What the host has installed for new requests.
     installed: Arc<dyn AdmissionInputsPortV1>,
+    /// How preview evidence is read.
+    pub(crate) evidence: crate::preview_evidence::EvidenceSettingsV1,
 }
 
 impl Default for CounterfactualStateV1 {
@@ -79,6 +81,7 @@ impl Default for CounterfactualStateV1 {
             wake: Arc::default(),
             composed: Arc::default(),
             installed: Arc::new(NoAdmissionInputsV1),
+            evidence: crate::preview_evidence::EvidenceSettingsV1::default(),
         }
     }
 }
