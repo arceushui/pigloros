@@ -73,5 +73,8 @@ client folder, an SBOM, the licence notices and `SHA256SUMS`. It goes beside the
    [Air-Gapped Gateway](../piglor-gateway/README.md#reaching-an-air-gapped-gateway).
 3. Run `pos web setup-files /usr/share/pigloros-web/client --out <new directory>` and give its two
    documents to the Gateway's [provisioning](../piglor-gateway/README.md#local-principal) units.
+   A client that needs a consent has none until
+   [resident keys are on](../piglor-gateway/README.md#switch-on-resident-keys) and a second
+   provisioning run has recorded it.
 4. `systemctl enable --now piglor-web.service`. It starts whenever the Gateway starts.
 5. Compare the manifest digest in the unit's log with the published one.

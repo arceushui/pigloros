@@ -5,15 +5,17 @@ use std::num::NonZeroU64;
 
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, ErasureReferenceV1,
-    EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRoleV1, ResidentDestructionReasonV1,
-    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
-    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    ResidentPersonDestructionV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
-    ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
-    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    EventId, GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRoleV1, ResidentDestructionReasonV1, ResidentEndCauseV1,
+    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
+    ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
+    ResidentPersonRecordV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRepeatNoteV1,
+    ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    TimelineId, WallTime,
 };
 use ulid::Ulid;
 
@@ -488,6 +490,36 @@ fn the_key_file_step_names_no_key_person_or_erasure_in_debug_text() {
         destruction: KeyDestructionRequestV1::new(identity, material, material),
     };
     assert_eq!(format!("{step:?}"), "ResidentPersonErasureStepV1 { .. }");
+}
+
+#[test]
+fn a_person_row_key_names_no_id_in_debug_text() {
+    let row = ResidentPersonRowKeyV1 {
+        key_id: [5; 16],
+        person: entity(2),
+        epoch: 3,
+        revision: GatewayRevisionKeyV1::new(
+            GatewayRevisionKindV1::Preference,
+            [4; 16],
+            NonZeroU64::MIN,
+        ),
+    };
+    assert_eq!(
+        format!("{row:?}"),
+        "ResidentPersonRowKeyV1 { epoch: 3, .. }"
+    );
+}
+
+#[test]
+fn a_person_row_step_says_why_it_failed() {
+    assert_eq!(
+        ResidentPersonRowErrorV1::Refused.to_string(),
+        "the person row is refused under its key"
+    );
+    assert_eq!(
+        ResidentPersonRowErrorV1::Unavailable.to_string(),
+        "the key file is unavailable"
+    );
 }
 
 #[test]

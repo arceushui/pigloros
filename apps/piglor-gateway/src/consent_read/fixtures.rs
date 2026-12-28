@@ -11,9 +11,12 @@ use pos_core::{
 use pos_crypto::{
     consent_grant::{
         consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
+        ConsentPurposeCiphertextV1,
     },
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
-    subject_ciphertext::SubjectCiphertextV1,
+    person_record::PersonKeyV1,
+    resident::keys::ResidentKeyV1,
+    subject_ciphertext::{SubjectCiphertextV1, SubjectCiphertextV2},
     subject_key::{
         SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
         SubjectRootKeyV1, SubjectSubkeyV1,
@@ -24,6 +27,8 @@ use pos_store::consent_seed::ConsentSeedingStoreV1;
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) const OWNER: &str = "piglor-owner";
+/// The owner id that signs an ordinary store's grants.
+pub(crate) const GATEWAY_WRITER: &str = crate::gateway_signer::GATEWAY_SIGNER_OWNER_ID;
 
 /// One signing identity with its private material, derived from its identity
 /// so that every call for one identity yields the same key.
@@ -233,11 +238,46 @@ fn grant_ciphertext(
     )?)
 }
 
-/// The exact payload of an encrypted grant naming `policy`.
+/// The exact payload of a grant naming `policy` as `writer`'s kind of store
+/// records it: under the owner's subject key for [`OWNER`], else under a
+/// person key.
+pub(crate) fn grant_payload_by(
+    writer: &Signer,
+    policy: ConsentGrantPolicyV1,
+) -> TestResult<Vec<u8>> {
+    if writer.identity.owner_id.as_str() == OWNER {
+        grant_payload(policy)
+    } else {
+        person_grant_payload(policy)
+    }
+}
+
+fn person_grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>> {
+    let subject = policy.subject_id;
+    let key = ResidentKeyV1::new(seed(subject, "person-key-id"), seed(subject, "person-key"))?;
+    let sealed = SubjectCiphertextV2::encrypt(
+        PersonKeyV1 {
+            key: &key,
+            person: subject,
+            epoch: 1,
+        },
+        SubjectKeyUseV1::Bootstrap,
+        &grant_context(&policy),
+        &consent_policy_public_header(&policy)?,
+        "purpose",
+        &consent_purpose_plaintext("demo")?,
+    )?;
+    let purpose = ConsentPurposeCiphertextV1::Person(sealed);
+    let grant = ConsentGrantPayloadV1::new(policy, purpose)?;
+    Ok(grant.as_bytes().to_vec())
+}
+
+/// The exact payload of an owner signing store's grant naming `policy`.
 pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>> {
     let subkey = grant_subkey(policy.subject_id)?;
     let ciphertext = grant_ciphertext(&subkey, &policy)?;
-    let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
+    let purpose = ConsentPurposeCiphertextV1::Owner(ciphertext);
+    let grant = ConsentGrantPayloadV1::new(policy, purpose)?;
     Ok(grant.as_bytes().to_vec())
 }
 

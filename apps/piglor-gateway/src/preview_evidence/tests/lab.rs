@@ -76,7 +76,7 @@ use crate::{
     installed_profiles::ProfilePlanValuesV1,
     local_principal::{
         local_gateway_with_catalogue,
-        owner_seed::{memory_owner_grants, seed_owner_grants},
+        owner_seed::{memory_gateway_grants, seed_gateway_grants},
         provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
         LocalPrincipalProvisionV1,
     },
@@ -355,7 +355,7 @@ fn forking_gateway(
         )
     };
     provision_on_host(&mut host()?, &provisioned)?;
-    seed_owner_grants(&path, &provisioned)?;
+    seed_gateway_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;
     open_gateway(path, mode)
 }
@@ -369,7 +369,7 @@ fn memory_forking_gateway(
     let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
     bind_test_store(&mut store, mode)?;
     let provisioned = provision(operations, split_consent)?;
-    let store = memory_owner_grants(store, &provisioned).map_err(|error| error.to_string())?;
+    let store = memory_gateway_grants(store, &provisioned).map_err(|error| error.to_string())?;
     let mut host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
         store,
         &fork_composition(),
@@ -391,11 +391,11 @@ fn gateway_on(
 ) -> TestResult<Gateway> {
     let binding = test_binding(mode, []);
     let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) = (&SeamActionCatalogueV1, &[]);
+    let mut host = test_attach_host(forking, &binding);
+    // The revisions are person rows, which a host opens only with a key file.
+    host.assign_test_person_key(actor()?)?;
     Ok(local_gateway_with_catalogue(
-        test_attach_host(forking, &binding),
-        None,
-        &binding,
-        catalogue,
+        host, None, &binding, catalogue,
     )?)
 }
 

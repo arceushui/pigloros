@@ -5,7 +5,7 @@ use pos_core::{
     CanonicalBytes, ConsentGrantPolicyV1, ConsentRevokedV1, EntityId, EventStore, TimelineId,
     EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_grant::ConsentGrantPayloadV1;
+use pos_crypto::consent_grant::{ConsentGrantPayloadV1, ConsentPurposeCiphertextV1};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use ulid::Ulid;
 
@@ -62,7 +62,8 @@ fn encrypted_payload() -> Result<Vec<u8>, Failure> {
         grant_seq: 1,
     };
     let ciphertext = SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?;
-    Ok(ConsentGrantPayloadV1::new(policy, ciphertext)?
+    let purpose = ConsentPurposeCiphertextV1::Owner(ciphertext);
+    Ok(ConsentGrantPayloadV1::new(policy, purpose)?
         .as_bytes()
         .to_vec())
 }

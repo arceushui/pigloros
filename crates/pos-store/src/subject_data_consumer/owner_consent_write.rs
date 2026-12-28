@@ -27,7 +27,7 @@ use pos_core::{
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
-    ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE,
+    ConsentGrantPayloadV1, ConsentPurposeCiphertextV1, CONSENT_GRANTED_V1_EVENT_TYPE,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -356,7 +356,9 @@ fn seal(sealing: &SealingV1<'_>, input: &TimelineEventEnvelopeInputV1) -> Option
             )
             .ok()
         })
-        .and_then(|ciphertext| ConsentGrantPayloadV1::new(clear, ciphertext).ok())
+        .and_then(|ciphertext| {
+            ConsentGrantPayloadV1::new(clear, ConsentPurposeCiphertextV1::Owner(ciphertext)).ok()
+        })
         .map(|grant| CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
 }
 

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
+use std::io;
 use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -17,15 +18,22 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId, Hash,
-    ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentNotedFileV1,
-    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentRoleV1, TimelineId, WallTime,
+    EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, ResidentDestructionReasonV1,
+    ResidentEndCauseV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1 as _,
+    ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1,
+    TimelineId, WallTime,
 };
-use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentKeyFileV1, ResidentLogEntryV1};
+use pos_crypto::person_record::PersonRowV1;
+use pos_crypto::resident::authorization::resident_log_entry_authorization;
+use pos_crypto::resident::key_file::{
+    ResidentDeletionV1, ResidentFirstHeldV1, ResidentKeyFileV1, ResidentLogEntryV1,
+};
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
+use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
     resident_start_query, ResidentFileFactsV1, ResidentFileStateV1, ResidentKeyConfigV1,
     ResidentKeyErrorV1, ResidentKeyHolder, ResidentLogFactV1, ResidentRegistryActionV1,
@@ -73,7 +81,10 @@ use crate::mode_profile::{
 };
 use crate::operation::ACTOR_ENTITY_HEADER;
 use crate::resident_keys::status_file::{ResidentErasureRefusalV1, ResidentRefusedKeysV1};
-use crate::resident_keys::{ResidentHostV1, ResidentStoppedCommandV1};
+use crate::resident_keys::terminal::ResidentTerminalV1;
+use crate::resident_keys::{
+    ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1, ResidentStoppedCommandV1,
+};
 use crate::{Gateway, LedgerWriteMode};
 
 /// The file key of the test hosts.
@@ -95,6 +106,8 @@ macro_rules! eventually {
     }};
 }
 
+mod consents;
+
 fn private(parent: Option<&str>) -> TestResult<TempDir> {
     let directory = match parent {
         Some(parent) => tempfile::tempdir_in(parent)?,
@@ -113,6 +126,19 @@ fn credential(directory: &Path, bytes: &[u8]) -> TestResult {
 
 fn text(path: &Path) -> TestResult<String> {
     Ok(path.to_str().ok_or("a path that isn't UTF-8")?.to_owned())
+}
+
+/// A terminal that types the private recovery key.
+struct Typing(String);
+
+impl ResidentTerminalV1 for Typing {
+    fn show(&mut self, _text: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn read_hidden(&mut self, _prompt: &str) -> io::Result<Zeroizing<String>> {
+        Ok(Zeroizing::new(self.0.clone()))
+    }
 }
 
 /// A host with Local erasure, a Timeline of the fixture actor and resident
@@ -143,12 +169,19 @@ impl Host {
             GatewayOperationV1::READ_EVENTS,
             GatewayOperationV1::REQUEST_ERASURE,
             GatewayOperationV1::READ_ERASURE,
+            GatewayOperationV1::CREATE_PREFERENCE,
+            GatewayOperationV1::READ_PREFERENCE,
         ])?;
         {
             let mut host = world.host(&ErasureCoordinatorCompositionV1::closed())?;
             host.command_sender()?
                 .create_owned_timeline("owned", actor()?)?;
         }
+        Self::over(world)
+    }
+
+    /// A host over `world` whose resident keys are still switched off.
+    fn over(world: World) -> TestResult<Self> {
         let host = Self {
             world,
             state: private(None)?,
@@ -160,8 +193,9 @@ impl Host {
         Ok(host)
     }
 
-    /// Set up a backup to the second place.
-    fn back_up(&self) -> TestResult {
+    /// Set up a backup to the second place, and return the private recovery
+    /// key.
+    fn back_up(&self) -> TestResult<String> {
         let table = fs::read_to_string("/proc/self/mountinfo")?;
         let source = table
             .lines()
@@ -170,21 +204,27 @@ impl Host {
             .find(|(before, _)| before.split(' ').nth(4) == Some("/dev/shm"))
             .and_then(|(_, after)| after.split(' ').nth(1))
             .ok_or("no /dev/shm mount")?;
-        let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+        let pair = ResidentRecoveryPairV1::generate()?;
         self.command(&[
             "set-up-backup",
             &self.world.fixture.path,
-            &public_key,
+            &pair.public_key.to_text(),
             &text(self.place.path())?,
             source,
             "/dev/shm",
-        ])
+        ])?;
+        Ok(pair.private_text.to_string())
     }
 
     fn command(&self, arguments: &[&str]) -> TestResult {
+        self.report(arguments).map(drop)
+    }
+
+    /// Run a stopped command, and return what it reports.
+    fn report(&self, arguments: &[&str]) -> TestResult<String> {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
         let paths = self.paths();
-        ResidentStoppedCommandV1::parse(&arguments)?.execute(
+        let outcome = ResidentStoppedCommandV1::parse(&arguments)?.execute(
             &ResidentHostV1 {
                 credential_directory: self.commands.path(),
                 state_directory: self.state.path(),
@@ -193,7 +233,64 @@ impl Host {
             },
             WallTime::now(),
         )?;
-        Ok(())
+        Ok(outcome.report)
+    }
+
+    /// The database of the stopped host.
+    fn store(&self) -> TestResult<SqliteStore> {
+        let mut store = SqliteStore::open(&self.world.fixture.path)?;
+        attach_offline_writer_v1(&mut store)?;
+        Ok(store)
+    }
+
+    fn row(&self, key_id: [u8; 16]) -> TestResult<Option<ResidentKeyRowV1>> {
+        Ok(self.store()?.resident_key(key_id)?)
+    }
+
+    /// Whether the copy at the second place is of the key file as it is.
+    fn copied(&self) -> TestResult<bool> {
+        let file = self.key_file()?;
+        let confirmed = file.host.confirmed_copy.map(|copy| copy.number);
+        Ok(confirmed == Some(file.shared.number))
+    }
+
+    /// Lose the key file, restore it from the copy at the second place with
+    /// the private recovery key, and drop the keys made ahead of time, which
+    /// the database doesn't know.
+    fn restore(&self, private_key: String) -> TestResult {
+        let backup = self.key_file()?.host.backup.ok_or("no backup")?;
+        let signer = ResidentSignerTextV1 {
+            holder: ResidentHolderV1::Gateway,
+            checking_key: backup.signing_seed.checking_key(),
+        }
+        .to_text();
+        fs::remove_file(self.key_file_path())?;
+        let database = &self.world.fixture.path;
+        let place = text(self.place.path())?;
+        let words = ["restore", database, &place, &signer, "none"].map(str::to_owned);
+        let ResidentKeyCommandV1::Host(ResidentHostCommandV1::Restore(command)) =
+            ResidentKeyCommandV1::parse(&words)?
+        else {
+            return Err("not a restore".into());
+        };
+        let paths = self.paths();
+        command.execute(
+            &ResidentHostV1 {
+                credential_directory: self.commands.path(),
+                state_directory: self.state.path(),
+                status_file: &paths.status_file,
+                binding_note: &paths.binding_note,
+            },
+            Some(&mut Typing(private_key)),
+            WallTime::now(),
+        )?;
+        let store = self.store()?;
+        let mut unknown = 0;
+        for entry in &self.key_file()?.shared.keys {
+            unknown += usize::from(store.resident_key(entry.key.id())?.is_none());
+        }
+        drop(store);
+        self.command(&["confirm-database", database, &unknown.to_string()])
     }
 
     fn paths(&self) -> ResidentPathsV1 {
@@ -406,6 +503,17 @@ async fn call(
     uri: &str,
     body: Option<Value>,
 ) -> TestResult<(StatusCode, Value)> {
+    call_under(app, method, uri, body, "erasure-1").await
+}
+
+/// [`call`], with `key` as the `Idempotency-Key` of a body.
+async fn call_under(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    key: &str,
+) -> TestResult<(StatusCode, Value)> {
     let mut request = Request::builder()
         .header("host", "localhost")
         .method(method)
@@ -415,7 +523,7 @@ async fn call(
         Some(body) => {
             request = request
                 .header("content-type", "application/json")
-                .header("idempotency-key", "erasure-1");
+                .header("idempotency-key", key);
             Body::from(serde_json::to_vec(&body)?)
         }
         None => Body::empty(),
@@ -497,11 +605,16 @@ impl Serving {
         Ok(receipt)
     }
 
-    /// Whether the erasure of `receipt` has its first receipt.
-    async fn has_receipt(&self, receipt: &Value) -> TestResult<bool> {
+    /// The erasure resource of `receipt`.
+    async fn erasure(&self, receipt: &Value) -> TestResult<Value> {
         let id = receipt["request_id"].as_str().ok_or("no request id")?;
         let uri = format!("/v1/me/erasures/{id}");
-        let (_, erasure) = call(&self.app, "GET", &uri, None).await?;
+        Ok(call(&self.app, "GET", &uri, None).await?.1)
+    }
+
+    /// Whether the erasure of `receipt` has its first receipt.
+    async fn has_receipt(&self, receipt: &Value) -> TestResult<bool> {
+        let erasure = self.erasure(receipt).await?;
         Ok(matches!(
             erasure["state"].as_str(),
             Some("complete" | "partial-failure")
@@ -511,6 +624,33 @@ impl Serving {
     async fn receipted(&self, receipt: &Value) -> TestResult {
         eventually!("no first receipt", self.has_receipt(receipt).await?);
         Ok(())
+    }
+
+    /// The fixture actor's Preference under `key`, created once a key is
+    /// ready.
+    async fn created_preference(&self, key: &str) -> TestResult<Value> {
+        let mut answer;
+        eventually!("no key was ready", {
+            answer = self.create_preference_under(key).await?;
+            answer.0 != StatusCode::SERVICE_UNAVAILABLE
+        });
+        let (status, created) = answer;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        Ok(created)
+    }
+
+    /// Create the fixture actor's Preference.
+    async fn create_preference(&self) -> TestResult<(StatusCode, Value)> {
+        self.create_preference_under("erasure-1").await
+    }
+
+    /// [`Self::create_preference`] under the `Idempotency-Key` `key`.
+    async fn create_preference_under(&self, key: &str) -> TestResult<(StatusCode, Value)> {
+        let body = json!({
+            "schema_version": 1,
+            "weights": [{"dimension": "quokka", "weight_micro": 5}],
+        });
+        call_under(&self.app, "POST", "/v1/preferences", Some(body), key).await
     }
 
     async fn status_of(&self, uri: &str) -> TestResult<StatusCode> {
@@ -577,10 +717,290 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
             serving.row_state(key_id).await,
             Some(ResidentKeyStateV1::Destroyed)
         );
+        // Final once a confirmed copy holds the log entry.
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
         assert_ne!(serving.person_key(actor()?).await?, key_id);
         serving.stop().await
     };
     stopped?;
+    Ok(())
+}
+
+/// An erasure that takes no key out of the key file has no log entry before
+/// the next start, so it isn't shown as final until then.
+#[tokio::test]
+async fn an_erasure_without_a_key_is_final_after_the_next_start() -> TestResult {
+    let host = Host::new()?;
+    let receipt = {
+        let serving = host.serve()?;
+        let receipt = serving.erase("consented-shared-data").await?;
+        serving.receipted(&receipt).await?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await.map(|()| receipt)
+    };
+    let receipt = receipt?;
+    let stopped = {
+        let serving = host.serve()?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A runner that loses every job, so no copy is written or confirmed.
+fn lose_every_job() -> ResidentPlaceRunnerV1 {
+    fn lose(job: PlaceJobV1) {
+        drop(job);
+    }
+    ResidentPlaceRunnerV1 {
+        run: lose,
+        start_limit: Duration::from_mins(1),
+    }
+}
+
+/// The store notes an erasure as logged from any held entry of it. While
+/// another entry of that erasure, as the one that names the key, still waits
+/// for a copy, the deletion isn't final.
+#[tokio::test]
+async fn an_entry_that_waits_for_a_copy_keeps_a_logged_erasure_not_final() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let stopped = {
+        let serving = host.serve()?;
+        serving.person_key(actor()?).await?;
+        serving.stop().await
+    };
+    stopped?;
+    let receipt = {
+        let serving = host.serve_with(lose_every_job())?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await.map(|()| receipt)
+    };
+    let receipt = receipt?;
+
+    // A start before the key step had logged the erasure without a key, and a
+    // copy holds that entry.
+    let mut file = host.key_file()?;
+    let mut keyless = file.shared.log.first().ok_or("no log entry")?.clone();
+    keyless.number = keyless.number.checked_sub(1).ok_or("no earlier number")?;
+    let ResidentDeletionV1::Erasure {
+        key_ids,
+        request_digest,
+        ..
+    } = &mut keyless.deletion
+    else {
+        return Err("not an erasure".into());
+    };
+    key_ids.clear();
+    let request = *request_digest;
+    file.host.first_held.insert(
+        0,
+        ResidentFirstHeldV1 {
+            number: keyless.number,
+            time: WallTime::now(),
+        },
+    );
+    file.shared.log.insert(0, keyless);
+    fs::write(host.key_file_path(), file.seal(&KEY)?)?;
+
+    let stopped = {
+        let serving = host.serve_with(lose_every_job())?;
+        let stored = in_executor(&serving.gateway.store, move |rows| {
+            rows.resident_stored_erasure(request)
+        })
+        .await
+        .flatten()
+        .ok_or("no stored erasure")?;
+        assert!(stored.receipt && stored.logged);
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await
+    };
+    stopped?;
+
+    let stopped = {
+        let serving = host.serve()?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// Starting again writes the log anew, so a deletion that was final waits for
+/// the new file's first confirmed copy.
+#[tokio::test]
+async fn a_final_deletion_waits_again_after_starting_again() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let receipt = {
+        let serving = host.serve()?;
+        serving.person_key(actor()?).await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await.map(|()| receipt)
+    };
+    let receipt = receipt?;
+    host.command(&["start-again", &host.world.fixture.path])?;
+    // The old key file's copy isn't overwritten, so it is removed.
+    fs::remove_file(host.place.path().join("resident-keys.v1.copy"))?;
+
+    let stopped = {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await
+    };
+    stopped?;
+
+    let stopped = {
+        let serving = host.serve()?;
+        eventually!(
+            "the deletion never became final again",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// A restore keeps the deletions of its copy final. A later one isn't final
+/// until a copy of the restored file holds it.
+#[tokio::test]
+async fn a_restored_copy_keeps_its_deletions_final() -> TestResult {
+    let host = Host::new()?;
+    let private_key = host.back_up()?;
+    let receipt = {
+        let serving = host.serve()?;
+        serving.person_key(actor()?).await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        eventually!("the copy stayed behind the key file", host.copied()?);
+        serving.stop().await.map(|()| receipt)
+    };
+    let receipt = receipt?;
+    host.restore(private_key)?;
+
+    let later = {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
+        let body = Some(erasure_body("consented-shared-data"));
+        let (status, later) =
+            call_under(&serving.app, "POST", "/v1/me/erasures", body, "erasure-2").await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{later}");
+        serving.receipted(&later).await?;
+        assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
+        serving.stop().await.map(|()| later)
+    };
+    let later = later?;
+
+    // The next start logs it, and no copy holds that entry yet.
+    let stopped = {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
+        serving.stop().await
+    };
+    stopped?;
+
+    let stopped = {
+        let serving = host.serve()?;
+        eventually!(
+            "the later deletion never became final",
+            serving.erasure(&later).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// Starting again over an older database leaves the row and record of a key
+/// that the log names to the next start. Its revisions read as deleted at
+/// once, the next start destroys the key under the log entry's digest, and the
+/// repeated erasure ends as the first one did.
+#[tokio::test]
+async fn starting_again_leaves_a_logged_key_to_the_next_start() -> TestResult {
+    let host = Host::new()?;
+    let person = actor()?;
+    let phase = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let key_id = serving.person_key(person).await?;
+        serving.stop().await.map(|()| (uri, key_id))
+    };
+    let (uri, key_id) = phase?;
+    let backup = host.back_up_database()?;
+    let phase = {
+        let serving = host.serve()?;
+        let first = serving.erase("private-subject-data").await?;
+        serving.receipted(&first).await?;
+        let ended = serving.erasure(&first).await?["state"].clone();
+        serving.stop().await.map(|()| (first, ended))
+    };
+    let (first, ended) = phase?;
+    host.put_back(&backup)?;
+
+    let start_again = ["start-again", &host.world.fixture.path];
+    for erased in [1, 0] {
+        let report = host.report(&start_again)?;
+        let said = format!(
+            "\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: {erased}.\n"
+        );
+        assert!(report.contains(&said), "{report}");
+        let row = host.row(key_id)?.ok_or("no row")?;
+        assert_eq!(row.state, ResidentKeyStateV1::Active);
+    }
+    let file = host.key_file()?;
+    let digest = file
+        .shared
+        .log
+        .iter()
+        .find(|entry| matches!(entry.deletion, ResidentDeletionV1::Erasure { .. }))
+        .and_then(resident_log_entry_authorization)
+        .ok_or("the log has no erasure")?;
+
+    let stopped = {
+        let serving = host.serve()?;
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Destroyed)
+        );
+        let again = serving.erase("private-subject-data").await?;
+        assert_eq!(again["request_id"], first["request_id"]);
+        serving.receipted(&again).await?;
+        assert_eq!(serving.erasure(&again).await?["state"], ended);
+        eventually!(
+            "the routes stayed closed",
+            serving.status_of(&uri).await? == StatusCode::GONE
+        );
+        serving.stop().await
+    };
+    stopped?;
+    let row = host.row(key_id)?.ok_or("no row")?;
+    assert_eq!(
+        row.reason,
+        Some(ResidentDestructionReasonV1::LogEntry(digest))
+    );
     Ok(())
 }
 
@@ -604,6 +1024,7 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
             .await?;
         assert!(status.contains("because the key file can't be written"));
         assert!(!serving.has_receipt(&receipt).await?);
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
         assert!(host.holds(key_id)?);
         assert_eq!(
             serving.row_state(key_id).await,
@@ -911,6 +1332,46 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
     Ok(())
 }
 
+/// Two first creates of one person that run at once both get the one key that
+/// is assigned, under one idempotency key or two.
+#[tokio::test]
+async fn concurrent_first_creates_share_the_persons_key() -> TestResult {
+    for [first, second] in [["once", "once"], ["first", "second"]] {
+        let host = Host::new()?;
+        let stopped = {
+            let serving = host.serve()?;
+            // Another person's key shows that keys are ready.
+            serving.person_key(other_actor()?).await?;
+            let (one, two) = tokio::join!(
+                serving.create_preference_under(first),
+                serving.create_preference_under(second)
+            );
+            let (one, two) = (one?, two?);
+            let mut statuses = [one.0, two.0];
+            statuses.sort_unstable();
+            if first == second {
+                assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+                assert_eq!(one.1, two.1);
+            } else {
+                assert_eq!(statuses, [StatusCode::CREATED; 2], "{} {}", one.1, two.1);
+                assert_ne!(one.1["id"], two.1["id"]);
+            }
+            // What the second of two assignments does when the first has
+            // committed between its look and its own.
+            let key_id = serving.person_key(actor()?).await?;
+            let person = actor()?;
+            let keys = serving.keys()?;
+            assert_eq!(
+                keys.assign_or_take(&serving.gateway.store, person).await,
+                Some(key_id)
+            );
+            serving.stop().await
+        };
+        stopped?;
+    }
+    Ok(())
+}
+
 /// A key is given back only if the store surely holds no row for it.
 #[tokio::test]
 async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
@@ -1138,6 +1599,15 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
             Err(ResidentPersonKeyErrorV1::Unavailable)
         );
         assert!(!host.place.path().join("resident-keys.v1.copy").exists());
+        // A create that waits for a key is told to retry.
+        let (status, problem) = serving.create_preference().await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("temporarily-unavailable")
+            )
+        );
         serving.stop().await
     };
     stopped?;
@@ -1969,4 +2439,223 @@ fn a_serve_looks_for_the_keys_where_the_unit_keeps_them() {
     let config: ResidentKeyConfigV1 = key_config(paths.state_directory, Vec::new(), None);
     assert_eq!(config.holder, ResidentHolderV1::Gateway);
     assert!(config.roles.contains(&ResidentRoleV1::PersonData));
+}
+
+/// The stored content of the only revision of `host`'s database.
+fn stored_content(host: &Host) -> TestResult<Vec<u8>> {
+    Ok(
+        rusqlite::Connection::open(&host.world.fixture.path)?.query_row(
+            "SELECT content FROM gateway_revisions",
+            [],
+            |row| row.get(0),
+        )?,
+    )
+}
+
+/// The key file opens only a row of a key that it holds.
+fn assert_rows_of_other_keys_are_refused(
+    keys: &ResidentKeysV1,
+    row: ResidentPersonRowKeyV1,
+    stored: &[u8],
+) {
+    assert_eq!(
+        keys.open_person_row(&row, &[0xff]).err(),
+        Some(ResidentPersonRowErrorV1::Refused)
+    );
+    let unknown = ResidentPersonRowKeyV1 {
+        key_id: [0x5a; 16],
+        ..row
+    };
+    assert_eq!(
+        keys.open_person_row(&unknown, stored).err(),
+        Some(ResidentPersonRowErrorV1::Unavailable)
+    );
+    assert_eq!(
+        keys.seal_person_row(&unknown, b"content").err(),
+        Some(ResidentPersonRowErrorV1::Unavailable)
+    );
+}
+
+/// A served host keeps a revision as a person row under its subject's key,
+/// which the first create assigns. It reads and replays the revision after a
+/// restart, and reads it as deleted once an erasure destroyed the key.
+#[tokio::test]
+async fn a_served_host_keeps_revisions_under_the_person_key() -> TestResult {
+    let host = Host::new()?;
+    let phase = {
+        let serving = host.serve()?;
+        let created = serving.created_preference("erasure-1").await?;
+        let id = created["id"].as_str().ok_or("no revision id")?;
+        let uri = preference_uri(&created)?;
+        let stored = stored_content(&host)?;
+        assert!(!stored.windows(6).any(|window| window == b"quokka"));
+        let row = ResidentPersonRowKeyV1 {
+            key_id: serving.person_key(actor()?).await?,
+            person: actor()?,
+            epoch: PersonRowV1::from_bytes(&stored)?.epoch(),
+            revision: GatewayRevisionKeyV1::new(
+                GatewayRevisionKindV1::Preference,
+                Ulid::from_string(id)?.to_bytes(),
+                NonZeroU64::MIN,
+            ),
+        };
+        serving.stop().await.map(|()| (created, uri, stored, row))
+    };
+    let (created, uri, stored, row) = phase?;
+
+    let stopped = {
+        let serving = host.serve()?;
+        let read = (StatusCode::OK, created);
+        assert_eq!(call(&serving.app, "GET", &uri, None).await?, read);
+        assert_eq!(serving.create_preference().await?, read);
+        assert_rows_of_other_keys_are_refused(serving.keys()?, row, &stored);
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (StatusCode::GONE, Some("deleted"))
+        );
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// The status of reading `uri` as `person`.
+async fn read_as(app: &Router, person: EntityId, uri: &str) -> TestResult<StatusCode> {
+    let request = Request::builder()
+        .header("host", "localhost")
+        .uri(uri)
+        .header(ACTOR_ENTITY_HEADER, person.to_string())
+        .body(Body::empty())?;
+    Ok(app.clone().oneshot(request).await?.status())
+}
+
+/// The read path of the Preference `created`.
+fn preference_uri(created: &Value) -> TestResult<String> {
+    let id = created["id"].as_str().ok_or("no revision id")?;
+    Ok(format!("/v1/preferences/{id}/revisions/1"))
+}
+
+/// While the key file can't be written, the erasure holds its subject and the
+/// person's key waits to be destroyed. Their revision reads as deleted to them
+/// and as absent to another actor, and no revision of theirs is written. After
+/// the erasure a new one is written under the next epoch.
+#[tokio::test]
+async fn a_pending_key_reads_as_erased_until_the_next_epoch() -> TestResult {
+    let host = Host::new()?;
+    let stopped = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let epoch = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
+        let key_id = serving.person_key(actor()?).await?;
+
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        let receipt = serving.erase("private-subject-data").await?;
+        eventually!(
+            "the key didn't wait for its destruction",
+            serving.row_state(key_id).await == Some(ResidentKeyStateV1::DestructionPending)
+        );
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
+        let stranger = read_as(&serving.app, other_actor()?, &uri).await?;
+        assert_eq!(stranger, StatusCode::NOT_FOUND);
+        let (status, problem) = serving.create_preference_under("second").await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("deleted"))
+        );
+
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        serving.receipted(&receipt).await?;
+        serving.created_preference("second").await?;
+        let next = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
+        assert_eq!(next, epoch + 1);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}
+
+/// The file that the child of
+/// [`a_served_revision_shows_in_no_file_or_printed_line`] writes the
+/// revision's blind to. It is set only in that child.
+const BLIND_FILE: &str = "PIGLOROS_TEST_BLIND_FILE";
+
+/// Whether `output` holds `needle`.
+fn shows(output: &[u8], needle: &[u8]) -> bool {
+    output.windows(needle.len()).any(|window| window == needle)
+}
+
+/// The database, its write-ahead log and the status file hold neither the
+/// Preference's dimension nor its `blind`.
+async fn assert_files_hide(host: &Host, blind: &str) -> TestResult {
+    // The file is away while the Gateway rewrites it.
+    let status = host
+        .status_with("Keys that an erasure can't delete:")
+        .await?;
+    let raw = blake3::Hash::from_hex(blind)?;
+    let database = &host.world.fixture.path;
+    let written = [
+        fs::read(database)?,
+        fs::read(format!("{database}-wal")).unwrap_or_default(),
+        status.into_bytes(),
+    ];
+    for bytes in &written {
+        for needle in [b"quokka".as_slice(), blind.as_bytes(), raw.as_bytes()] {
+            assert!(!shows(bytes, needle));
+        }
+    }
+    Ok(())
+}
+
+/// Serve a host that creates, reads and erases a Preference, check its files,
+/// and write the revision's blind to `blind_file`.
+async fn serve_a_revision(blind_file: &Path) -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let blind = {
+        let serving = host.serve()?;
+        let created = serving.created_preference("first").await?;
+        let blind = created["blind"].as_str().ok_or("no blind")?.to_owned();
+        let uri = preference_uri(&created)?;
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
+        assert_files_hide(&host, &blind).await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        assert_files_hide(&host, &blind).await?;
+        serving.stop().await.map(|()| blind)
+    };
+    let blind = blind?;
+    fs::write(blind_file, blind)?;
+    Ok(())
+}
+
+/// Neither the store's files, the status file nor a printed line of a served
+/// Gateway shows a revision's content or blind. The Gateway serves in a
+/// process of its own, so that what it prints can be read.
+#[tokio::test]
+async fn a_served_revision_shows_in_no_file_or_printed_line() -> TestResult {
+    if let Some(blind_file) = std::env::var_os(BLIND_FILE) {
+        return serve_a_revision(Path::new(&blind_file)).await;
+    }
+    let directory = private(None)?;
+    let blind_file = directory.path().join("blind");
+    let test = "resident_service::tests::a_served_revision_shows_in_no_file_or_printed_line";
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(BLIND_FILE, &blind_file)
+        .output()?;
+    let printed = [output.stdout, output.stderr].concat();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&printed)
+    );
+    // The child ran the scenario, or it wrote no blind.
+    let blind = fs::read_to_string(&blind_file)?;
+    for needle in ["quokka", blind.as_str()] {
+        assert!(!shows(&printed, needle.as_bytes()), "{needle}");
+    }
+    Ok(())
 }
