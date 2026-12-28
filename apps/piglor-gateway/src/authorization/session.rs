@@ -32,6 +32,7 @@ use super::{
     GatewayConsentedAuthorityV1, GatewayConsentsV1, GatewayOperationV1,
 };
 use crate::{
+    authoring_context::AuthoringContextAuthorityV1,
     mode_profile::{GatewaySessionModeV1, GATEWAY_NETWORK_CAPABILITY_V1},
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
@@ -71,9 +72,7 @@ struct GatewaySessionV1 {
 impl GatewaySessionV1 {
     /// The authority generation (D8): authority head plus consent head.
     const fn generation(&self) -> u64 {
-        self.authority_head
-            .as_u64()
-            .saturating_add(self.consent_head.as_u64())
+        session_generation(self.authority_head, self.consent_head)
     }
 
     /// The `Session` resource of the Gateway v1 contract.
@@ -134,7 +133,50 @@ impl GatewaySessionV1 {
     }
 }
 
+const fn session_generation(authority_head: Seq, consent_head: Seq) -> u64 {
+    authority_head
+        .as_u64()
+        .saturating_add(consent_head.as_u64())
+}
+
+fn session_authority_heads(
+    authority_head: Seq,
+    consented: Option<&GatewayConsentedAuthorityV1>,
+) -> (Seq, Seq) {
+    let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
+    let consent_head = consented
+        .and_then(GatewayConsentedAuthorityV1::consents)
+        .map_or(Seq::ZERO, GatewayConsentsV1::head);
+    (
+        Seq::from_u64(authority_head.as_u64().saturating_add(consent_chain_head)),
+        consent_head,
+    )
+}
+
 impl GatewayAuthorization {
+    /// The pinned authority snapshot needed by `GET /v1/authoring-context`
+    /// under the held read permit.
+    pub(crate) fn authoring_context_authority(
+        &self,
+        decision: &GatewayAuthorizationDecision,
+    ) -> Option<AuthoringContextAuthorityV1> {
+        let pinned = self.pinned();
+        let (authority_head, consent_head) = session_authority_heads(
+            pinned.view.authority().head_position(),
+            pinned.consented.as_ref(),
+        );
+        let generation = session_generation(authority_head, consent_head);
+        let governance_record_id = Self::pinned_governance_record(&pinned);
+        self.session_mode
+            .clone()
+            .map(|mode| AuthoringContextAuthorityV1 {
+                principal: decision.principal().clone(),
+                session_generation: generation,
+                mode,
+                governance_record_id,
+            })
+    }
+
     /// The `Session` of the Principal `decision` admitted to read it, or
     /// `None` for an authorizer bound to no execution mode.
     ///
@@ -152,7 +194,8 @@ impl GatewayAuthorization {
         let pinned = self.pinned();
         let authority = pinned.view.authority();
         let consented = pinned.consented.as_ref();
-        let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
+        let (authority_head, consent_head) =
+            session_authority_heads(authority.head_position(), consented);
         let consents = consented.and_then(GatewayConsentedAuthorityV1::consents);
         let entity_ids = authority
             .chain()
@@ -183,13 +226,8 @@ impl GatewayAuthorization {
                         })
                         .map(GatewayOperationV1::name)
                         .collect(),
-                    authority_head: Seq::from_u64(
-                        authority
-                            .head_position()
-                            .as_u64()
-                            .saturating_add(consent_chain_head),
-                    ),
-                    consent_head: consents.map_or(Seq::ZERO, GatewayConsentsV1::head),
+                    authority_head,
+                    consent_head,
                     consents: consents.map_or_else(Vec::new, |consents| {
                         consents
                             .of_party(actor)

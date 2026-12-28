@@ -945,6 +945,17 @@ fn the_next_try_comes_after_a_minute_then_twice_as_long_up_to_an_hour() -> TestR
 }
 
 #[test]
+fn a_lost_copy_job_waits_like_a_failed_copy() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    drop(holder.begin_look(now())?);
+    holder.copy_lost(now());
+    assert_eq!(holder.status().next_copy_try, Some(a_minute_on()));
+    Ok(())
+}
+
+#[test]
 fn a_copy_is_only_prepared_for_a_started_holder() -> TestResult {
     let state = state()?;
     let place = place()?;

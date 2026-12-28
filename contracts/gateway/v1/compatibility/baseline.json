@@ -1084,6 +1084,113 @@
         }
       }
     },
+    "/v1/authoring-context": {
+      "get": {
+        "operationId": "getAuthoringContext",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "description": "Read the host's read-only authoring discovery context for the authenticated Principal: the configured governance record identifier, bundled Plugins admitted by the host catalogue, recorded world body identifiers, and the store's monotonic subject-erasure redaction generation. Protected by `session.read` for the acting entity like `GET /v1/session`.",
+        "parameters": [
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover `session.read` for it. Without it the read is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The host's authoring discovery context.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthoringContext"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`: the host has no Local Principal, or the request names no actor.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized` (no grant covers the actor and `session.read`) or `revoked` (the session authority was revoked or expired). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded` (retryable): the caller or the host reached its denial-record bound for the current window. The denial is not recorded individually and not answered as a denial; the bound's suppressed denials are counted in a durable per-window marker.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: a host that cannot vouch for its revocation state, read its authoring context snapshot or record denial evidence.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/v1/me/consent-revocations": {
       "post": {
         "operationId": "revokeConsent",
@@ -5356,7 +5463,7 @@
             }
           },
           "409": {
-            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor) or `append-conflict` (the redaction generation changed under a cursor).",
+            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor or while the answer was built, or is not the one the ensemble recorded) or `append-conflict` (the redaction generation changed under a cursor or while the answer was built).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5401,7 +5508,7 @@
             }
           },
           "500": {
-            "description": "`internal-safe-failure`, also when a recomputed node digest differs from the recorded one.",
+            "description": "`internal-safe-failure`: a stored record is damaged, also when a recomputed node digest differs from the recorded one, or the store reports a fault that can't be told from damage. Damage to a stored value that only the plan digest covers is instead a `200` whose `replay_claim` is `incompatible-profile`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5416,7 +5523,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable`.",
+            "description": "`temporarily-unavailable`: the store is busy or closed to this read for now; retryable.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5768,7 +5875,8 @@
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
               "origin-refused",
-              "preview-not-ready"
+              "preview-not-ready",
+              "erasure-repeat-required"
             ]
           },
           "schema_id": {
@@ -6069,6 +6177,88 @@
                 "description": "The contract version the Gateway serves: `1.0.0-draft` until Wave 9 acceptance, then `1.0.0`."
               }
             }
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "AuthoringContext": {
+        "$id": "urn:pigloros:gateway:v1:schema:authoring-context",
+        "type": "object",
+        "description": "Read-only host discovery context for scenario authoring and multi-request read bracketing. `id` is the authenticated Principal's ULID. `generation` is monotonic over Session authority/consent generation, store-wide `redaction_generation`, the host `world-bodies` Timeline Logical Head, and the host `admitted_plugins` catalogue generation. `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 || canonical RFC 8949 §4.2 CBOR encoding of the 8-element definite-length array `[id, generation, redaction_generation, mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id, admitted_plugins_rows, world_bodies]`, where each `admitted_plugins_rows` item is `[plugin_id, version, release_digest]`), and its origin is `host-derived`.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "redaction_generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "governance_record_id",
+          "admitted_plugins",
+          "world_bodies"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:authoring-context"
+          },
+          "redaction_generation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "The store's current monotonic subject-erasure redaction generation."
+          },
+          "governance_record_id": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The governance record ULID bound to the authenticated Principal's pinned authority, or null when none is bound."
+          },
+          "admitted_plugins": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "plugin_id",
+                "version",
+                "release_digest"
+              ],
+              "properties": {
+                "plugin_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                },
+                "version": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+                },
+                "release_digest": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                }
+              }
+            },
+            "description": "Bundled Plugins admitted by the host catalogue, sorted strictly ascending by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)` with unique `(plugin_id, version)` pairs."
+          },
+          "world_bodies": {
+            "type": "array",
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            },
+            "description": "World body ULIDs recorded on the host `world-bodies` Timeline, sorted strictly ascending by canonical uppercase ULID text."
           }
         },
         "unevaluatedProperties": false
@@ -10454,7 +10644,7 @@
       "PreviewEvidence": {
         "$id": "urn:pigloros:gateway:v1:schema:preview-evidence",
         "type": "object",
-        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's.",
+        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's. `claims.replay_claim` is the weakest of the ensemble's claim, the preview's and `incompatible-profile` when this server cannot check it; each Fork has its own. `availability` gives `unauthorized` or `deleted` before `unavailable`.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10931,7 +11121,7 @@
                 }
               ]
             },
-            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`."
+            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`. It is empty, and listed in `availability` as `unavailable`, when the installed Drivers are not those of the run, an entry would name more than 32 Event types in `writes` or `reads`, or the room does not name exactly one `society` participant."
           },
           "knowledge_next_cursor": {
             "oneOf": [
@@ -12190,6 +12380,34 @@
         }
       }
     },
+    "authoring_context_admitted_plugins": {
+      "value": 32,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "code",
+      "source": "pos-runtime MAX_REQUIRED_PLUGINS_V1",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/AuthoringContext/properties/admitted_plugins/maxItems"
+        ]
+      }
+    },
+    "authoring_context_world_bodies": {
+      "value": 256,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "code",
+      "source": "apps/piglor-gateway MAX_WORLD_BODIES",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/AuthoringContext/properties/world_bodies/maxItems"
+        ]
+      }
+    },
     "reaction_items": {
       "value": 1024,
       "unit": "items",
@@ -12580,6 +12798,14 @@
       "title": "Preview not ready",
       "statuses": [
         409
+      ]
+    },
+    {
+      "code": "erasure-repeat-required",
+      "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+      "title": "Erasure repeat required",
+      "statuses": [
+        503
       ]
     }
   ]

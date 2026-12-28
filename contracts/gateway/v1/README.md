@@ -42,6 +42,16 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 - `GET /v1/session` is served: the acting Principal's own Session, derived by the host
   from its recorded grant, the bound execution mode and the authority evaluator, never from the
   request. It requires the `session.read` grant like any protected operation.
+- `GET /v1/authoring-context` is served: read-only host discovery context for the acting
+  Principal under `session.read`, exposing `governance_record_id`, bundled `admitted_plugins`
+  sorted by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)`, recorded `world_bodies`
+  sorted by canonical uppercase ULID text, and the store's monotonic `redaction_generation`;
+  `generation` is monotonic over Session generation, `redaction_generation`, the host
+  `world-bodies` Logical Head, and the host `admitted_plugins` catalogue generation.
+  Its `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 ||
+  canonical RFC 8949 §4.2 CBOR of the 8-element array `[id, generation, redaction_generation,
+  mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id,
+  admitted_plugins_rows, world_bodies]`), and its origin is `host-derived`.
 - The server currently returns `contract.contract_version: 1.0.0-draft`; the schema also accepts
   `1.0.0`.
 - `POST /v1/me/consent-revocations` is served: the acting Principal revokes one of the
@@ -66,8 +76,9 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   every other response enumeration except the problem `code`.
 - `mode_profile` is the Gateway execution-mode profile (GMP1) the resource was produced
   under: its ID (`gateway-mode-local-v1` or `gateway-mode-air-gapped-v1`), mode, digest and the
-  store `binding_epoch` recorded in the producing commit's evidence. Only `Session` reports the
-  current binding, with the operator's `network_grants` and the Principal's `network` (`absent`
+  store `binding_epoch` recorded in the producing commit's evidence. `Session` and
+  `AuthoringContext` report the current binding; only `Session` adds the operator's
+  `network_grants` and the Principal's `network` (`absent`
   in Air-Gapped mode; in Local mode `capability-granted` only for a Principal holding
   `gateway.network.v1`, a capability that authorizes no operation in v1, otherwise `denied`). An
   `Export` (`GET /v1/me/exports/{export_id}`) lists every produced-under binding in
@@ -742,6 +753,24 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   revisions; a tombstone with the subject and the content digest is kept. Revisions committed
   after the receipt of the attempt in which the `gateway-revision` obligation was positive are
   new subject data outside that request.
+- **What an erasure leaves.** It does not reach the actor's Events in Timelines the actor did not
+  create, the actor's Forks of other subjects' Timelines, imported Timelines, Events by others
+  about the actor, or the host's consent and authority records. On a host with resident keys the
+  erased person's id also goes into the key file's deletion log, so that putting back an older
+  database does not bring the data back. An erasure that deletes a key of the person is written
+  to the log with that deletion. Any other is written at the next start of the Gateway that finds
+  room for it, and until then putting back an older database does not ask for it again. The id
+  stays in the log until 365 days after a confirmed copy of the key file first held the entry,
+  longer while the database has not noted that copy, and counted anew after a restore or when the
+  host starts again with a new key file.
+- **Repeating after an older database.** If the deletion log names an erasure that the database
+  put back does not have, every route but `/health` and the two erasure routes answers
+  `503 erasure-repeat-required`, after the `Host` and `Origin` check and before the Local
+  Principal check, without reading the body or recording anything. The non-loopback listener,
+  which has no erasure routes, answers it too, and the Fork-admission socket answers
+  `authority-unavailable`. The subject requests the erasure again; the routes reopen without a
+  restart once it has run. A request that derives the `erasure_id` of a logged erasure of another
+  class is `409 idempotency-conflict`.
 - **Admission.** A malformed body, a body whose `impact_acknowledged` is not `true` and a
   missing `Idempotency-Key` are `400 invalid-request` before the decision. The `erasure_id` is
   derived from the Principal, the actor and the key, so the `202` admission receipt's
@@ -961,7 +990,8 @@ lookup answers `not-found-or-unavailable` and never reveals whether the resource
 `retryable: true` means an identical retry may succeed. The registry is open: a client handles a
 `code` it does not know by its HTTP status and `retryable` and never fails on it (rule 5). A
 `503` is not always transient: `erasure-admissions-closed` stays until the operator reopens
-erasure admissions, so it is not retryable.
+erasure admissions, and `erasure-repeat-required` until the erasure that the host has to repeat
+has run (see *Erasure*), so neither is retryable.
 
 Every route of the loopback listener, unrouted paths included, first checks what the request
 addresses. Its `Host` must be `localhost`, `127.0.0.1`, `[::1]` or a name the operator listed with

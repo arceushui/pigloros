@@ -15,12 +15,14 @@ mod unknown;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use pos_core::{
-    ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    Hash, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
     ResidentRoleV1, WallTime,
 };
 use pos_crypto::resident::key_file::{
@@ -125,6 +127,16 @@ pub struct ResidentKeyConfigV1 {
     pub other_directories: Vec<PathBuf>,
 }
 
+impl ResidentKeyConfigV1 {
+    /// Whether anything stands under the key file's name, readable or not.
+    /// Takes no lock and opens nothing.
+    #[must_use]
+    pub fn key_file_there(&self) -> bool {
+        let path = self.state_directory.join(Names::of(self.holder).file);
+        !fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    }
+}
+
 /// How far a holder has come.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase {
@@ -152,6 +164,8 @@ pub struct ResidentKeyHolder {
     _lock: OwnedFd,
     file_key: Zeroizing<[u8; 32]>,
     content: ResidentKeyFileV1,
+    /// How often the file has been written since it was opened.
+    writes: u64,
     phase: Phase,
     reserved: BTreeSet<[u8; 16]>,
     copies: Copies,
@@ -298,6 +312,7 @@ impl ResidentKeyHolder {
             _lock: lock,
             file_key,
             content,
+            writes: 0,
             phase: Phase::Opened,
             reserved: BTreeSet::new(),
             copies: Copies::default(),
@@ -305,6 +320,21 @@ impl ResidentKeyHolder {
             hook: files::no_hook(),
             written: None,
         }
+    }
+
+    /// The entries of the deletion log, in their order.
+    #[must_use]
+    pub const fn log(&self) -> &[ResidentLogEntryV1] {
+        self.content.shared.log.as_slice()
+    }
+
+    /// How often the file has been written since it was opened.
+    ///
+    /// A change that was refused for its size has room only after another
+    /// write.
+    #[must_use]
+    pub const fn writes(&self) -> u64 {
+        self.writes
     }
 
     /// What the file says, without any key.
@@ -476,23 +506,27 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write.
     pub fn make_keys(&mut self) -> Result<usize> {
         let leave = self.started()?;
-        let mut next = self.content.clone();
         let roles = if self.copies.foreign() {
             &[][..]
         } else {
             &self.config.roles[..]
         };
-        for &role in roles {
-            if self.unassigned(&next, role).len() <= LOW {
-                for _ in 0..BATCH {
-                    next.shared.keys.push(new_key(role, self.fill)?);
-                }
+        let low: Vec<ResidentRoleV1> = roles
+            .iter()
+            .copied()
+            .filter(|role| self.unassigned(&self.content, *role).len() <= LOW)
+            .collect();
+        // The content is copied only when there is something to add to it.
+        if low.is_empty() {
+            return Ok(0);
+        }
+        let mut next = self.content.clone();
+        for role in low {
+            for _ in 0..BATCH {
+                next.shared.keys.push(new_key(role, self.fill)?);
             }
         }
         let made = next.shared.keys.len() - self.content.shared.keys.len();
-        if made == 0 {
-            return Ok(0);
-        }
         self.commit(next, leave).map(|()| {
             self.copies.due_now();
             made
@@ -552,6 +586,21 @@ impl ResidentKeyHolder {
     /// or shows no row with its id.
     pub fn give_back(&mut self, key_id: [u8; 16]) {
         self.reserved.remove(&key_id);
+    }
+
+    /// The fingerprint of a reserved key, with which the store assigns it.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyErrorV1::UnknownKey`] for a key that isn't
+    /// reserved, [`ResidentKeyErrorV1::NotStarted`] and
+    /// [`ResidentKeyErrorV1::Closed`].
+    pub fn reserved_material_digest(&self, key_id: [u8; 16]) -> Result<Hash> {
+        self.usable()?;
+        self.reserved
+            .get(&key_id)
+            .and_then(|id| find(&self.content, *id))
+            .map(|entry| entry.key.material_digest())
+            .ok_or(ResidentKeyErrorV1::UnknownKey)
     }
 
     /// Marks a reserved key as handed out, after its assignment has committed
@@ -820,12 +869,18 @@ impl ResidentKeyHolder {
     fn replace(&mut self, next: ResidentKeyFileV1, bytes: &[u8]) -> Result<()> {
         match self.store(bytes) {
             Ok(()) => {
-                self.content = next;
+                self.take_over(next);
                 Ok(())
             }
             Err(Failed::BeforeRename) => Err(ResidentKeyErrorV1::NotWritten),
             Err(Failed::Unknown) => self.settle(bytes),
         }
+    }
+
+    /// Takes over a content that has just been written.
+    fn take_over(&mut self, content: ResidentKeyFileV1) {
+        self.content = content;
+        self.writes += 1;
     }
 
     /// Settles a write whose outcome is unknown: reads the file, which is the
@@ -839,7 +894,7 @@ impl ResidentKeyHolder {
         );
         let rewritten = read.ok().filter(|(bytes, _)| self.store(bytes).is_ok());
         if let Some((bytes, content)) = rewritten {
-            self.content = content;
+            self.take_over(content);
             (bytes == wanted)
                 .then_some(())
                 .ok_or(ResidentKeyErrorV1::NotWritten)

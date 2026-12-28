@@ -10,6 +10,9 @@
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod action_admission_tests;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` below.
+pub mod authoring_context;
 pub mod authorization;
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -105,6 +108,8 @@ pub mod projection;
 pub mod receipt_maintenance;
 #[cfg(target_os = "linux")]
 pub mod resident_keys;
+#[cfg(target_os = "linux")]
+pub mod resident_service;
 pub mod revision;
 pub mod scenario_room;
 // Public so its crate-only items satisfy `unreachable_pub` and
@@ -132,6 +137,8 @@ pub use authorization::{
     LocalAuthenticationAdapter, PendingAuthorityDenial, RecordedAuthorityDenial,
     MAX_DENIAL_RECORDS_PER_MINUTE, MAX_DENIAL_RECORDS_PER_PRINCIPAL_PER_MINUTE,
 };
+#[cfg(test)]
+pub use http::PROTECTED_ROUTES;
 pub use http::{router, router_for_addr, spectator_router, AppState};
 pub use launch_composition::PositiveRegistrationV1;
 pub use ledger_config::{LedgerConfig, LedgerGateway, LedgerWriteMode};
