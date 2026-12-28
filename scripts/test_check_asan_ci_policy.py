@@ -68,7 +68,7 @@ class AsanCiPolicyTests(unittest.TestCase):
 
     def test_archive_producer_reclaims_sdk_headroom_before_build(self) -> None:
         steps = self.workflow["jobs"]["asan-build"]["steps"]
-        self.assertEqual(steps[1], CHECKER.EXPECTED_SDK_HEADROOM_STEP)
+        self.assertEqual(steps[1], CHECKER.EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP)
 
     def test_sdk_headroom_shell_parses_without_execution(self) -> None:
         result = subprocess.run(
@@ -110,6 +110,21 @@ class AsanCiPolicyTests(unittest.TestCase):
             )
 
         self.assert_headroom_rejected(add_sdk_parent)
+
+    def test_sdk_headroom_rejects_a_changed_free_space_threshold(self) -> None:
+        gib = CHECKER.SDK_KEEP_FREE_GIB
+        for label, old, new in (
+            ("removed", CHECKER.SDK_KEEP_FREE_CHECK, ""),
+            ("raised", f"$(({gib} * ", f"$(({gib + 1} * "),
+            ("lowered", f"$(({gib} * ", f"$(({gib - 1} * "),
+        ):
+            with self.subTest(edit=label):
+                self.assertIn(old, self.headroom_step(self.workflow)["run"])
+
+                def change_threshold(step: dict) -> None:
+                    step["run"] = step["run"].replace(old, new)
+
+                self.assert_headroom_rejected(change_threshold)
 
     def test_rejects_missing_or_changed_disk_report(self) -> None:
         for job_name in ("asan-build", "asan"):
@@ -441,7 +456,7 @@ class AsanCiPolicyTests(unittest.TestCase):
 
         self.assert_rejected(drop_build_condition)
 
-    def test_archive_build_must_run_in_the_standard_stage(self) -> None:
+    def test_archive_build_must_wait_for_exactly_the_preflight_set(self) -> None:
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan-build"].update(
                 {"needs": ["ci_change_scope"]}
@@ -449,10 +464,10 @@ class AsanCiPolicyTests(unittest.TestCase):
         )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan-build"].update(
-                {"needs": ["ci_change_scope", "coverage"]}
+                {"needs": [*workflow["jobs"]["asan-build"]["needs"], "coverage"]}
             )
         )
-        for dropped in ("coverage", "test-shards", "trunk-pr"):
+        for dropped in ("source-policies", "third-party-notices", "trunk-pr"):
             with self.subTest(dropped=dropped):
                 self.assert_rejected(
                     lambda workflow, dropped=dropped: workflow["jobs"]["asan-build"].update(
@@ -461,20 +476,24 @@ class AsanCiPolicyTests(unittest.TestCase):
                     )
                 )
 
-    def test_archive_build_must_require_the_core_pass_rule(self) -> None:
+    def test_archive_build_must_require_the_preflight_pass_rule_and_skip_drafts(self) -> None:
         for check in (
-            "needs.clippy.result == 'success' && ",
+            "needs.source-policies.result == 'success' && ",
             "needs.ci_change_scope.result == 'success' && ",
+            "needs.ci_change_scope.outputs.tested != 'true' && ",
+            "github.event.pull_request.draft && ",
+            " && !startsWith(github.head_ref, 'trunk-merge/')",
         ):
-            def drop_core_condition(workflow: dict, check: str = check) -> None:
+            def drop_condition(workflow: dict, check: str = check) -> None:
                 job = workflow["jobs"]["asan-build"]
+                self.assertIn(check, job["if"])
                 job["if"] = job["if"].replace(check, "", 1)
 
             with self.subTest(check=check):
-                self.assert_rejected(drop_core_condition)
+                self.assert_rejected(drop_condition)
 
-    def test_shards_must_wait_for_the_core_set_and_archive_build(self) -> None:
-        for dropped in ("clippy", "asan-build", "coverage"):
+    def test_shards_must_wait_for_the_preflight_set_and_archive_build(self) -> None:
+        for dropped in ("source-policies", "asan-build", "trunk-pr"):
             with self.subTest(dropped=dropped):
                 self.assert_rejected(
                     lambda workflow, dropped=dropped: workflow["jobs"]["asan"].update(
@@ -482,6 +501,11 @@ class AsanCiPolicyTests(unittest.TestCase):
                                    if need != dropped]}
                     )
                 )
+        self.assert_rejected(
+            lambda workflow: workflow["jobs"]["asan"].update(
+                {"needs": [*workflow["jobs"]["asan"]["needs"], "coverage"]}
+            )
+        )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan"].update(
                 {"needs": ["ci_change_scope", "asan-build"]}

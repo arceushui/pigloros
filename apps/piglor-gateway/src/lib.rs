@@ -25,6 +25,8 @@ pub mod consent_read;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_snapshot_tests;
 #[cfg(target_os = "linux")]
+pub mod counterfactual_routes;
+#[cfg(target_os = "linux")]
 pub mod counterfactual_service;
 #[cfg(not(target_os = "linux"))]
 #[path = "counterfactual_service_closed.rs"]
@@ -90,6 +92,8 @@ pub mod profile_serve;
 pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;
+#[cfg(target_os = "linux")]
+pub mod resident_keys;
 pub mod revision;
 pub mod scenario_room;
 // Public so its crate-only items satisfy `unreachable_pub` and
@@ -101,6 +105,7 @@ pub mod store_installation;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
+pub mod telemetry;
 #[cfg(target_os = "linux")]
 pub mod trust_policy_operator;
 pub mod world_bodies;
@@ -146,7 +151,8 @@ use pos_plugin_world::{
     EVENT_TYPE_ACTION_V1 as EVENT_TYPE_ACTION,
 };
 use pos_runtime::{
-    ActionRejectionOriginV1, ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
+    counterfactual::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1, ActionRejectionOriginV1,
+    ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
     HumanActionAdmissionErrorV1, PluginRegistry,
 };
 use serde::{Deserialize, Serialize};
@@ -1555,6 +1561,8 @@ pub struct Gateway {
     action_readiness: simulated_action::ActionAdmissionReadinessV1,
     /// The counterfactual Timelines, quota and worker wake.
     counterfactual: counterfactual_service::CounterfactualStateV1,
+    /// The counters and the line queue of this Gateway.
+    telemetry: telemetry::TelemetryV1,
 }
 
 enum GatewayProtection {
@@ -2749,6 +2757,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2784,6 +2793,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3011,6 +3021,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3059,6 +3070,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3097,6 +3109,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3136,6 +3149,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3174,6 +3188,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -3212,6 +3227,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3287,7 +3303,8 @@ impl Gateway {
         let timeline_head = self.store.location_writer_head(timeline, entity).await?;
         self.consent_authority
             .validate_location_subject_on_timeline(timeline, entity, timeline_head.as_u64(), 0)?;
-        let admission = self.store.admit_geo_location(request).await?;
+        let admitting = self.store.admit_geo_location(request);
+        let admission = self.telemetry.commit(admitting).await?;
         let result = classify_owntracks_admission(&admission)?;
         if matches!(result, OwnTracksIngressResult::Accepted) {
             let (event_id, seq) = accepted_event_coordinates(&admission)?;
@@ -3400,13 +3417,11 @@ impl Gateway {
                 maximum: self.limits.max_timelines,
             });
         }
-        Ok(self
-            .store
-            .create(
-                name.to_owned(),
-                owner.map(operation::AdmittedActorV1::entity_id),
-            )
-            .await?)
+        let created = self.store.create(
+            name.to_owned(),
+            owner.map(operation::AdmittedActorV1::entity_id),
+        );
+        Ok(self.telemetry.commit(created).await?)
     }
 
     pub(crate) fn host_timelines(&self) -> host_timelines::HostTimelinesV1 {
@@ -3418,6 +3433,20 @@ impl Gateway {
             Err(GatewayError::ResourceUnavailable)
         } else {
             Ok(timeline)
+        }
+    }
+
+    /// `timeline` when a listing may name it: any Timeline a client route may
+    /// name, and the one counterfactual Fork `admitted` for the caller.
+    fn listable_timeline(
+        &self,
+        timeline: TimelineId,
+        admitted: Option<TimelineId>,
+    ) -> Result<TimelineId, GatewayError> {
+        if admitted == Some(timeline) {
+            Ok(timeline)
+        } else {
+            self.client_timeline(timeline)
         }
     }
 
@@ -3523,18 +3552,15 @@ impl Gateway {
             Err(error) => return Err(Self::revocation_reservation_refusal(&error)),
         };
         let scope = ingress_dedup_scope(revocation.subject_id);
-        let event = match self
-            .store
-            .revoke_consent(
-                timeline,
-                (revocation.clone(), key),
-                scope,
-                permit,
-                reservation,
-                self.consent_authority.clone(),
-            )
-            .await
-        {
+        let revoking = self.store.revoke_consent(
+            timeline,
+            (revocation.clone(), key),
+            scope,
+            permit,
+            reservation,
+            self.consent_authority.clone(),
+        );
+        let event = match self.telemetry.commit(revoking).await {
             Ok(event) => event,
             Err(error) => return Err(self.revocation_failure(error)),
         };
@@ -3619,16 +3645,16 @@ impl Gateway {
         if self.has_authorization() {
             return Err(GatewayError::AuthorizationUnavailable);
         }
-        self.read_events_page_unchecked(timeline_id, from_seq, limit, expected_generation)
+        let asked = (timeline_id, from_seq, limit);
+        self.read_events_page_unchecked(asked, expected_generation, None)
             .await
     }
 
     async fn read_events_page_unchecked(
         &self,
-        timeline_id: &str,
-        from_seq: u64,
-        limit: usize,
+        (timeline_id, from_seq, limit): (&str, u64, usize),
         expected_generation: Option<ErasureReferenceV1>,
+        admitted: Option<TimelineId>,
     ) -> Result<GenerationBoundEventPage, GatewayError> {
         const MAX_FILTER_SCAN_EVENTS: usize = 1_000;
         if limit == 0 || limit > MAX_EVENTS_PER_POLL {
@@ -3636,8 +3662,8 @@ impl Gateway {
                 maximum: MAX_EVENTS_PER_POLL,
             });
         }
-        let id =
-            parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
+        let id = parse_timeline_id(timeline_id)
+            .and_then(|timeline| self.listable_timeline(timeline, admitted))?;
         let mut next_seq = from_seq.max(1);
         let mut scanned = 0usize;
         let mut visible = Vec::with_capacity(limit + 1);
@@ -3673,7 +3699,7 @@ impl Gateway {
             visible.extend(
                 page.events
                     .into_iter()
-                    .filter(|event| !is_subject_controlled_event_type(&event.event_type)),
+                    .filter(|event| !is_withheld_event_type(&event.event_type)),
             );
             if visible.len() > limit || raw_count < chunk_size {
                 break;
@@ -3776,21 +3802,54 @@ impl Gateway {
         if !request.targets_read(target_timeline, from_seq, limit) {
             return Err(GatewayError::InvalidAuthorizationRequest);
         }
+        let actor = request.actor_entity_id;
         let request = GatewayAuthorizationRequest::read(
-            request.actor_entity_id,
+            actor,
             target_timeline,
             from_seq,
             limit,
             WallTime::now(),
         );
         let fence = self.current_fence(authorization).await;
-        if let Err(error) = fence.authorize(authorization, request) {
-            drop(fence);
-            return Err(self.authorization_failure(authorization, error).await);
-        }
+        let decision = match fence.authorize(authorization, request) {
+            Ok(decision) => decision,
+            Err(error) => {
+                drop(fence);
+                return Err(self.authorization_failure(authorization, error).await);
+            }
+        };
+        let asked = (timeline_id, from_seq, limit);
+        let caller = (&decision, actor, target_timeline);
+        self.read_callers_page(fence, caller, asked, expected_generation)
+            .await
+    }
+
+    /// One page of the Timeline `asked` for, which may be the counterfactual
+    /// Fork of the caller's own claim, read under `fence`.
+    async fn read_callers_page(
+        &self,
+        fence: operation::AuthorityFence,
+        (decision, actor, timeline): (&GatewayAuthorizationDecision, EntityId, TimelineId),
+        asked: (&str, u64, usize),
+        expected_generation: Option<ErasureReferenceV1>,
+    ) -> Result<GenerationBoundEventPage, GatewayError> {
+        #[cfg(target_os = "linux")]
+        let admitted = match self.listed_fork(decision, actor, timeline).await {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                drop(fence);
+                return Err(self.answer_fork_refusal(refusal).await);
+            }
+        };
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let admitted = {
+            let _ = (decision, actor, timeline);
+            None
+        };
         let page = normalize_protected_read_error(
             match self
-                .read_events_page_unchecked(timeline_id, from_seq, limit, expected_generation)
+                .read_events_page_unchecked(asked, expected_generation, admitted)
                 .await
             {
                 Err(GatewayError::Store(CoreError::TimelineNotFound(_))) => {
@@ -3923,23 +3982,19 @@ impl Gateway {
         if !self.action_readiness.admission_ready() {
             return Err(executor::ActionCommandError::unavailable());
         }
-        self.store
-            .admit_action(
-                timeline,
-                Arc::clone(&self.action_registry),
-                request.proposal,
-                executor::AuthorizedActionContext::new(
-                    Arc::clone(authorization),
-                    decision,
-                    self.bus.clone(),
-                ),
-                executor::ActionAttemptRequest::new(
-                    request.idempotency_key,
-                    request.observed_through,
-                ),
-                maximum,
-            )
-            .await
+        let admitting = self.store.admit_action(
+            timeline,
+            Arc::clone(&self.action_registry),
+            request.proposal,
+            executor::AuthorizedActionContext::new(
+                Arc::clone(authorization),
+                decision,
+                self.bus.clone(),
+            ),
+            executor::ActionAttemptRequest::new(request.idempotency_key, request.observed_through),
+            maximum,
+        );
+        self.telemetry.commit(admitting).await
     }
 
     async fn admission_outcome(
@@ -4007,12 +4062,12 @@ impl Gateway {
         .await
         .is_err()
         {
-            use std::io::Write as _;
-            drop(writeln!(
-                std::io::stderr().lock(),
-                "piglor-gateway shutdown: admitted operations still running at the shutdown \
-                 deadline were abandoned"
-            ));
+            // Admitted operations still running are abandoned.
+            self.telemetry.task(
+                telemetry::TaskV1::Shutdown,
+                telemetry::TaskStateV1::Failed,
+                0,
+            );
         }
     }
 
@@ -4179,15 +4234,12 @@ impl Gateway {
             });
         }
         let event = {
-            let mut committed = match self
-                .store
-                .append(
-                    timeline,
-                    vec![draft],
-                    Some(self.limits.max_events_per_timeline),
-                )
-                .await
-            {
+            let appending = self.store.append(
+                timeline,
+                vec![draft],
+                Some(self.limits.max_events_per_timeline),
+            );
+            let mut committed = match self.telemetry.commit(appending).await {
                 Ok(committed) => committed,
                 Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
                     if message == "event limit reached" =>
@@ -4270,6 +4322,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -4292,6 +4345,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -4323,6 +4377,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 }
@@ -4662,7 +4717,7 @@ impl TryFrom<&Event> for EventView {
     type Error = GatewayError;
 
     fn try_from(event: &Event) -> Result<Self, Self::Error> {
-        if is_subject_controlled_event_type(&event.event_type) {
+        if is_withheld_event_type(&event.event_type) {
             return Err(GatewayError::ResourceUnavailable);
         }
         let bytes = event.payload.as_slice();
@@ -4675,6 +4730,14 @@ impl TryFrom<&Event> for EventView {
             payload_hex: hex_encode(bytes),
         })
     }
+}
+
+/// Whether no client is shown an Event of this type.
+///
+/// A counterfactual checkpoint holds digests of Events that may be withheld.
+fn is_withheld_event_type(kind: &Kind) -> bool {
+    is_subject_controlled_event_type(kind)
+        || kind.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1
 }
 
 fn map_event_page_read_error(error: executor::StoreExecutorError) -> GatewayError {
@@ -5111,12 +5174,12 @@ mod tests {
         gateway: &Gateway,
         timeline: pos_core::TimelineId,
     ) -> (bool, bool) {
-        let served = gateway.store.projection_head(timeline).await.is_ok();
+        let served = gateway.store.projection_head(timeline, false).await.is_ok();
         gateway
             .consent_authority
             .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = matches!(
-            gateway.store.projection_head(timeline).await,
+            gateway.store.projection_head(timeline, false).await,
             Err(executor::StoreExecutorError::Store(
                 CoreError::ConsentAuthority(_)
             ))
@@ -8451,6 +8514,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -8476,6 +8540,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -8527,6 +8592,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             missing
@@ -8575,6 +8641,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -8709,6 +8776,85 @@ mod tests {
             Err(GatewayError::ResourceUnavailable)
         ));
         drop(gw);
+    }
+
+    /// A Gateway over a store holding one Timeline of these Event types.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn gateway_listing(config: StoreConfig, kinds: &[&str]) -> (Gateway, String) {
+        let mut store = open_store(config).test_ok();
+        Gateway::bind_test_erasure_gate(store.as_mut());
+        let timeline = store.create_timeline("listed").test_ok().id();
+        let entity = EntityId::new();
+        let drafts: Vec<_> = kinds
+            .iter()
+            .map(|kind| {
+                EventDraft::new(
+                    entity,
+                    Kind::new(*kind),
+                    json_to_cbor(&serde_json::json!({})),
+                )
+            })
+            .collect();
+        store.append(timeline, &drafts).test_ok();
+        (Gateway::new(store), timeline.to_string())
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn listed_seqs(page: &EventPage) -> Vec<u64> {
+        page.events.iter().map(event_seq).collect()
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn listed_events_leave_out_counterfactual_checkpoints() {
+        const CHECKPOINT: &str = "counterfactual.checkpoint";
+        for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+            let kinds = [EVENT_TYPE_ACTION, CHECKPOINT, CHECKPOINT, EVENT_TYPE_ACTION];
+            let (gateway, timeline) = gateway_listing(config, &kinds);
+            let whole = gateway.read_events_page(&timeline, 0, 10).await.test_ok();
+            assert_eq!(listed_seqs(&whole), vec![1, 4]);
+            assert_eq!(whole.next_from_seq, None);
+
+            let first = gateway.read_events_page(&timeline, 0, 1).await.test_ok();
+            assert_eq!(listed_seqs(&first), vec![1]);
+            assert_eq!(first.next_from_seq, Some(Seq::from_u64(4)));
+
+            let checkpoints_first = gateway.read_events_page(&timeline, 2, 1).await.test_ok();
+            assert_eq!(listed_seqs(&checkpoints_first), vec![4]);
+            assert_eq!(checkpoints_first.next_from_seq, None);
+            gateway.shutdown().await.test_ok();
+            drop(gateway);
+        }
+
+        let (gateway, timeline) = gateway_listing(StoreConfig::Memory, &[CHECKPOINT]);
+        let only = gateway.read_events_page(&timeline, 0, 10).await.test_ok();
+        assert_eq!(listed_seqs(&only), Vec::<u64>::new());
+        assert_eq!(only.next_from_seq, None);
+        gateway.shutdown().await.test_ok();
+        drop(gateway);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn event_view_refuses_a_counterfactual_checkpoint() {
+        let gateway = memory_gw();
+        let timeline = gateway.create_timeline("x", None).await.test_ok();
+        let mut event = gateway
+            .append_action(
+                &timeline.id().to_string(),
+                &EntityId::new().to_string(),
+                EVENT_TYPE_ACTION,
+                &serde_json::json!({}),
+            )
+            .await
+            .test_ok();
+        event.event_type = Kind::new("counterfactual.checkpoint");
+        assert!(matches!(
+            EventView::try_from(&event),
+            Err(GatewayError::ResourceUnavailable)
+        ));
+        gateway.shutdown().await.test_ok();
+        drop(gateway);
     }
 
     #[test]

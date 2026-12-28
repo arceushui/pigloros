@@ -29,6 +29,7 @@ use crate::{
         bind_gateway_mode_v1, migrate_gateway_mode_v1, GatewayModeProfileIdV1,
         GatewayServeCompositionV1,
     },
+    telemetry::tests::series,
 };
 
 const ACTOR: u128 = 0x52;
@@ -59,7 +60,8 @@ pub fn root() -> TimelineId {
     actor_results_root(Ulid::from(ACTOR))
 }
 
-fn content() -> ForkContentV1 {
+#[must_use]
+pub fn content() -> ForkContentV1 {
     let request = ForkRequestV1 {
         preview_id: Ulid::from(6_u128),
         parent_cut: ParentCutV1 {
@@ -88,7 +90,8 @@ fn content() -> ForkContentV1 {
     }
 }
 
-fn record(content_event: EventId) -> ClaimRecordV1 {
+#[must_use]
+pub fn record(content_event: EventId) -> ClaimRecordV1 {
     ClaimRecordV1 {
         kind: CounterfactualKindV1::Fork,
         principal_id: Ulid::from(3_u128),
@@ -235,7 +238,13 @@ async fn assert_reads_and_writes(mut ports: GatewayClaimStoreV1<'_>, claim: &Sto
     assert_eq!(ports.append_result(&result).await, Ok(()));
     assert_eq!(ports.written_results().await, Ok(vec![result]));
     assert_eq!(ports.append_marker(&marker(claim)).await, Ok(()));
+    // A written result and marker are counted by their state, and an exact
+    // repeat of either appends nothing and counts nothing.
+    assert_eq!(ports.append_result(&failed(claim)).await, Ok(()));
     assert_eq!(ports.append_marker(&marker(claim)).await, Ok(()));
+    let text = series(&ports.gateway.telemetry);
+    assert!(text.contains("piglor_evaluator_results_total{state=\"failed\"} 1\n"));
+    assert!(text.contains("piglor_fork_claims_total{state=\"complete\"} 1\n"));
 }
 
 async fn assert_round_trip(config: StoreConfig) {

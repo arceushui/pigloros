@@ -48,6 +48,7 @@ use crate::local_fork_service::LocalForkAdmissionListenerV1;
 use crate::local_principal::{local_gateway, LocalPrincipalProvisionV1};
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::operation::ACTOR_ENTITY_HEADER;
+use crate::telemetry::tests::{assert_commits, commits};
 use crate::{Gateway, LedgerWriteMode};
 
 /// Both erasure operations, Timeline creation and Event reads.
@@ -628,6 +629,7 @@ async fn get_erasure_answers_one_not_found(mode: ServeMode) -> TestResult {
         )
         .await?
         .json()?;
+    let before = commits(&served.gateway);
     assert_eq!(
         served
             .request(actor, "erasure-1", "private-subject-data")
@@ -635,6 +637,7 @@ async fn get_erasure_answers_one_not_found(mode: ServeMode) -> TestResult {
             .status,
         StatusCode::ACCEPTED
     );
+    assert_commits(&served.gateway, "/v1/me/erasures", before);
     let id = erasure_id(actor, "erasure-1")?.to_string();
     let own = served.read(actor, &id).await?;
     assert_eq!(own.status, StatusCode::OK);
@@ -1366,6 +1369,7 @@ in_every_serve_mode!(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod acceptance;
+mod counterfactual_export;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

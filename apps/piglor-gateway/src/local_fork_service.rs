@@ -44,6 +44,7 @@ use crate::{
         open_recovered_erasure_host, shutdown_or_stale, stale_binding_exit,
         stop_after_bind_failure, GatewayHostStoreV1,
     },
+    telemetry::start_sinks,
     AppState, Gateway, LedgerConfig, LedgerWriteMode, OwnTracksOwnerKey,
 };
 
@@ -456,6 +457,7 @@ async fn serve_started(
             return stop_after_bind_failure(&gateway, error).await;
         }
     };
+    let sinks = start_sinks(&gateway);
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(tcp.local_addr().unwrap_or(addr));
@@ -466,12 +468,23 @@ async fn serve_started(
     driver.stop().await;
     maintenance.stop().await;
     let stop_result = listener.stop().await;
-    let shutdown_result = gateway.shutdown().await.map_err(ServeError::from);
-    serve_result
-        .and(stop_result)
-        .map_err(ServeError::from)
-        .and(shutdown_result)
+    let shutdown_result = gateway.shutdown().await;
+    drop(sinks);
+    listening_end(serve_result, stop_result, shutdown_result)
         .and_then(|()| stale_binding_exit(mode).map_err(ServeError::from))
+}
+
+/// The end of a serve that listened: the first failure, named by a fixed text
+/// and never by the text of its error.
+fn listening_end<S, L, D>(
+    serve_result: Result<(), S>,
+    listener_result: Result<(), L>,
+    shutdown_result: Result<(), D>,
+) -> Result<(), ServeError> {
+    let served = serve_result.map_err(|_| "serve-failed");
+    let listened = listener_result.map_err(|_| "fork-listener-failed");
+    let stopped = shutdown_result.map_err(|_| "shutdown-failed");
+    served.and(listened).and(stopped).map_err(Into::into)
 }
 
 /// Bind the Unix pathname socket last and spawn the listener thread.
@@ -1918,6 +1931,26 @@ pub mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_serve_that_listened_names_its_first_failure_by_a_fixed_text() {
+        let named = |serve: Result<(), ()>, listener: Result<(), ()>, shutdown: Result<(), ()>| {
+            listening_end(serve, listener, shutdown)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let (ok, failed) = (Ok(()), Err(()));
+        assert_eq!(
+            named(failed, failed, failed).as_deref(),
+            Some("serve-failed")
+        );
+        assert_eq!(
+            named(ok, failed, failed).as_deref(),
+            Some("fork-listener-failed")
+        );
+        assert_eq!(named(ok, ok, failed).as_deref(), Some("shutdown-failed"));
+        assert_eq!(named(ok, ok, ok), None);
+    }
+
     fn assert_single_host_connection_structure() {
         // Everything before the unit-test module, including test-only
         // production helpers such as `map_journal_for_test`, is scanned.
@@ -2620,12 +2653,12 @@ pub mod tests {
     }
 
     async fn fork_gateway_read_outcomes(gateway: &Gateway, timeline: TimelineId) -> (bool, bool) {
-        let served = gateway.store.projection_head(timeline).await.is_ok();
+        let served = gateway.store.projection_head(timeline, false).await.is_ok();
         gateway
             .consent_authority
             .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = matches!(
-            gateway.store.projection_head(timeline).await,
+            gateway.store.projection_head(timeline, false).await,
             Err(crate::executor::StoreExecutorError::Store(
                 pos_core::CoreError::ConsentAuthority(_)
             ))

@@ -26,6 +26,7 @@ use crate::{
     mode_profile::{
         bind_gateway_mode_v1, migrate_gateway_mode_v1, test_binding, GatewayModeProfileIdV1,
     },
+    telemetry::tests::capture,
     GatewayError,
 };
 
@@ -264,6 +265,16 @@ async fn an_unreadable_claim_refuses_the_start_of_a_closed_composition() {
     drop(gateway);
 }
 
+#[test]
+fn a_running_commit_holds_no_lock_a_client_route_takes() {
+    let state = CounterfactualStateV1::default();
+    // Both would deadlock here if the commit held their locks.
+    state.commit_with(|_| {
+        assert!(!state.hides(TimelineId::new(), None));
+        assert!(state.take_slot(Ulid::from(1_u128)).is_ok());
+    });
+}
+
 #[tokio::test]
 async fn a_poisoned_set_hides_every_timeline() {
     let gateway = harness(open_host(StoreConfig::Memory));
@@ -360,13 +371,39 @@ async fn a_store_that_does_not_read_refuses_the_start() {
     ));
     // A running worker leaves the claims for a later pass.
     let mut worker = WorkerV1::new(&gateway, true, Arc::default());
+    let mut lines = capture(&gateway.telemetry);
     assert_eq!(worker.pass().await, PassV1::Pending);
     drop(gateway.shutdown().await);
     assert_eq!(worker.pass().await, PassV1::Stopped);
+    let task_line = "piglor-gateway v=1 event=task task=counterfactual-worker state=";
+    assert_eq!(
+        lines.take(),
+        [
+            format!("{task_line}deferred count=0\n"),
+            format!("{task_line}stopped count=0\n"),
+        ]
+    );
     drop(worker);
     let closed = rebuild(&gateway).await;
     assert_eq!(closed.err(), Some(CounterfactualStartErrorV1::Store));
     drop(gateway);
+}
+
+#[test]
+fn a_settled_pass_returns_the_worker_to_ok() {
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
+    for pass in [PassV1::Pending, PassV1::Settled] {
+        telemetry.task(TaskV1::CounterfactualWorker, task_state(pass), 0);
+    }
+    let task_line = "piglor-gateway v=1 event=task task=counterfactual-worker state=";
+    assert_eq!(
+        lines.take(),
+        [
+            format!("{task_line}deferred count=0\n"),
+            format!("{task_line}ok count=0\n"),
+        ]
+    );
 }
 
 #[test]
@@ -419,8 +456,11 @@ async fn a_worker_waiting_on_the_store_stops_at_once() {
     tokio::task::yield_now().await;
     gateway.counterfactual.wake.notify_one();
     tokio::task::yield_now().await;
+    let mut lines = capture(&gateway.telemetry);
     let stopped = tokio::time::timeout(Duration::from_secs(5), worker.stop()).await;
     assert!(stopped.is_ok());
+    let line = "piglor-gateway v=1 event=task task=counterfactual-worker state=stopped count=0\n";
+    assert_eq!(lines.take(), [line]);
     assert_eq!(Arc::strong_count(&gateway.counterfactual.wake), 1);
     assert!(release.send(()).is_ok());
     assert!(matches!(blocker.await, Ok(Ok(Some(true)))));
@@ -437,4 +477,25 @@ async fn the_worker_ends_once_the_store_is_closed() {
     let ended = tokio::time::timeout(WAIT, worker.task).await;
     assert!(matches!(ended, Ok(Ok(()))));
     drop(gateway);
+}
+
+#[tokio::test]
+async fn waking_the_worker_leaves_it_a_permit() {
+    let state = CounterfactualStateV1::default();
+    state.wake_worker();
+    let woken = tokio::time::timeout(WAIT, state.wake.notified()).await;
+    assert!(woken.is_ok());
+}
+
+#[tokio::test]
+async fn the_start_records_whether_a_claim_can_be_worked() {
+    for local in [false, true] {
+        let gateway = harness(open_host(StoreConfig::Memory));
+        assert!(!gateway.counterfactual.composed());
+        let worker = must(start(&gateway, local, Arc::default()).await);
+        assert_eq!(gateway.counterfactual.composed(), local);
+        worker.stop().await;
+        must(gateway.shutdown().await);
+        drop(gateway);
+    }
 }

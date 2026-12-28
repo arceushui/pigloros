@@ -115,30 +115,15 @@ fn bound_result(event: &Event, claim: ClaimRefV1<'_>) -> Option<MemberResultV1> 
         .filter(|result| bound && result.claim_event_id == claim.claim_event_id)
 }
 
-/// A stored member result of a claim.
-pub(super) struct StoredResultV1 {
-    /// The decoded record.
-    pub(super) record: MemberResultV1,
-    /// The BLAKE3 digest of the stored Event payload.
-    pub(super) payload_digest: [u8; 32],
-}
-
-fn stored_result(event: &Event, claim: ClaimRefV1<'_>) -> Option<StoredResultV1> {
-    bound_result(event, claim).map(|record| StoredResultV1 {
-        record,
-        payload_digest: *blake3::hash(event.payload.as_slice()).as_bytes(),
-    })
-}
-
 /// Every result of `claim`, or `None` when one of them is corrupt.
 pub(super) fn claim_results(
     events: &[Event],
     claim: ClaimRefV1<'_>,
-) -> Option<Vec<StoredResultV1>> {
+) -> Option<Vec<MemberResultV1>> {
     events
         .iter()
         .filter(|event| belongs(event, claim))
-        .map(|event| stored_result(event, claim))
+        .map(|event| bound_result(event, claim))
         .collect()
 }
 
@@ -207,7 +192,6 @@ pub fn read_member_results(
 ) -> Result<Vec<MemberResultV1>, WriteRefusalV1> {
     root_events(host, root_of(claim))
         .and_then(|events| claim_results(&events, claim).ok_or(WriteRefusalV1::Refused))
-        .map(|results| results.into_iter().map(|stored| stored.record).collect())
 }
 
 fn append_result_event(
@@ -239,6 +223,7 @@ fn append_result_event(
 /// Append a member's result to the actor root unless the member has one.
 ///
 /// `max_events` is the most Events the actor root may hold after the append.
+/// Answers whether it appended.
 ///
 /// # Errors
 /// The refusal of the read or the append; a corrupt result record of the claim,
@@ -248,12 +233,12 @@ pub fn append_member_result(
     claim: ClaimRefV1<'_>,
     result: &MemberResultV1,
     max_events: u64,
-) -> Result<(), WriteRefusalV1> {
+) -> Result<bool, WriteRefusalV1> {
     read_member_results(host, claim).and_then(|written| {
         if written.iter().any(|other| other.member == result.member) {
-            Ok(())
+            Ok(false)
         } else {
-            append_result_event(host, claim, result, max_events)
+            append_result_event(host, claim, result, max_events).map(|()| true)
         }
     })
 }
@@ -261,6 +246,7 @@ pub fn append_member_result(
 /// Append the claim's terminal marker unless it has one.
 ///
 /// `max_events` is the most Events the host Timeline may hold after the append.
+/// Answers whether it appended.
 ///
 /// # Errors
 /// The refusal of [`append_terminal_marker`]'s failure.
@@ -268,9 +254,9 @@ pub fn append_claim_marker(
     host: &mut ErasureExecutionHostV1,
     marker: &TerminalMarkerV1,
     max_events: u64,
-) -> Result<(), WriteRefusalV1> {
+) -> Result<bool, WriteRefusalV1> {
     append_terminal_marker(host, marker, max_events)
-        .map(drop)
+        .map(|answer| answer.was_appended())
         .map_err(marker_refusal)
 }
 

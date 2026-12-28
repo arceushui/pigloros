@@ -1,12 +1,20 @@
-use pos_core::Plugin;
+use std::collections::BTreeSet;
+
+use pos_core::{Kind, Plugin};
 
 use super::catalogue::{
     first_broken_link, HostCatalogueEntryV1, InstalledPluginFactoryV1, PluginRunInputsV1,
 };
-use super::PluginRegistry;
+use super::{PluginEntry, PluginRegistry};
 use crate::composition::PluginAvailabilityV1;
 use crate::error::RuntimeError;
-use crate::scenario_room::{capability_set_hash_v1, ScenarioRoomCatalogueV1};
+#[cfg(target_os = "linux")]
+use crate::scenario_room::PluginDriverViewV1;
+use crate::scenario_room::{
+    capability_set_hash_v1, plugin_composition_hash, RoomPluginEvidenceV1, RoomPluginRefV1,
+    RoomPluginTrustV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
+    MAX_ROOM_PLUGIN_MAY_WRITE_V1,
+};
 
 impl PluginRegistry {
     /// Return Plugin registrations available for use in a Scenario Room.
@@ -27,14 +35,100 @@ impl PluginRegistry {
                             registration.availability() == PluginAvailabilityV1::Available
                         })
                 })
-                .map(|entry| {
-                    (
-                        entry.name.as_str(),
-                        entry.version.as_str(),
-                        capability_set_hash_v1(entry.owned_event_types.iter()),
-                    )
-                }),
+                .map(catalogued),
         )
+    }
+
+    /// Describe the Plugins `room` names against the installed registry.
+    ///
+    /// Each Plugin gets its capability-set hash and `may_write` only while the
+    /// installed Plugins, whatever their availability, still give the room
+    /// revision's composition hash.
+    #[must_use]
+    pub fn scenario_room_plugin_evidence_v1(
+        &self,
+        room: &ScenarioRoomDescriptorV1,
+    ) -> Vec<RoomPluginEvidenceV1> {
+        let installed = ScenarioRoomCatalogueV1::from_registered(
+            self.plugins
+                .values()
+                .filter(|entry| entry.from_plugin)
+                .map(catalogued),
+        );
+        let plugins = &room.input().plugins;
+        let composed =
+            plugin_composition_hash(plugins, &installed) == Ok(room.plugin_composition_hash());
+        plugins
+            .iter()
+            .map(|reference| {
+                let entry = self.installed_plugin(reference);
+                RoomPluginEvidenceV1 {
+                    plugin_id: reference.plugin_id.clone(),
+                    version: reference.version.clone(),
+                    capability_set_hash: installed.resolve(reference).ok().filter(|_| composed),
+                    may_write: entry.filter(|_| composed).and_then(may_write),
+                    trust_state: entry.and_then(trust_state),
+                }
+            })
+            .collect()
+    }
+
+    /// The one installed Plugin `reference` names.
+    fn installed_plugin(&self, reference: &RoomPluginRefV1) -> Option<&PluginEntry> {
+        let wanted = (reference.plugin_id.as_str(), reference.version.as_str());
+        let mut matches = self.plugins.values().filter(|entry| {
+            entry.from_plugin && (entry.name.as_str(), entry.version.as_str()) == wanted
+        });
+        matches.next().filter(|_| matches.next().is_none())
+    }
+
+    /// The Drivers of the Plugins that own an Event type, in registration
+    /// order.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn plugin_drivers_v1(&self) -> impl Iterator<Item = PluginDriverViewV1<'_>> {
+        self.plugins
+            .values()
+            .filter(|entry| entry.driver.is_some() && !entry.owned_event_types.is_empty())
+            .map(|entry| PluginDriverViewV1 {
+                plugin_id: &entry.name,
+                writes: &entry.owned_event_types,
+                reads: &entry.event_observation.event_subscriptions,
+                targets: &entry.event_observation.intervention_targets,
+            })
+    }
+}
+
+/// The catalogue row of one installed Plugin.
+fn catalogued(entry: &PluginEntry) -> (&str, &str, pos_core::Hash) {
+    (
+        entry.name.as_str(),
+        entry.version.as_str(),
+        capability_set_hash_v1(entry.owned_event_types.iter()),
+    )
+}
+
+/// The owned Event types of `entry`, unless there are too many to list.
+fn may_write(entry: &PluginEntry) -> Option<Vec<String>> {
+    let names: BTreeSet<&str> = entry.owned_event_types.iter().map(Kind::as_str).collect();
+    let listed = (names.len() <= MAX_ROOM_PLUGIN_MAY_WRITE_V1).then_some(names);
+    listed.map(|names| names.into_iter().map(str::to_owned).collect())
+}
+
+/// The trust state of an installed Plugin.
+fn trust_state(entry: &PluginEntry) -> Option<RoomPluginTrustV1> {
+    let availability = entry
+        .registration
+        .as_ref()
+        .map_or(PluginAvailabilityV1::Available, |registration| {
+            registration.availability()
+        });
+    match availability {
+        PluginAvailabilityV1::Available => Some(RoomPluginTrustV1::Admitted),
+        PluginAvailabilityV1::Revoked => Some(RoomPluginTrustV1::Revoked),
+        PluginAvailabilityV1::Disabled
+        | PluginAvailabilityV1::Unavailable
+        | PluginAvailabilityV1::Trapped
+        | PluginAvailabilityV1::ResourceExhausted => None,
     }
 }
 

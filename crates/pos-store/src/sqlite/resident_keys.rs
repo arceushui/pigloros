@@ -5,15 +5,18 @@
 
 use pos_core::{
     error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
-    ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore,
-    PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1, SeqRange,
-    StoredErasureManifestV1, TimelineId, WallTime,
+    ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore, KeyIdentityV1,
+    KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1,
+    SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     consent_commit_failure, finish_immediate_transaction_with, finish_transaction,
     immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+};
+use crate::resident_keys::person::{
+    complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -144,6 +147,25 @@ fn stored_manifest(
     )
 }
 
+/// The registry on the connection of one port write.
+struct SqliteResidentRegistry<'a>(&'a SqliteStore);
+
+impl ResidentRegistryV1 for SqliteResidentRegistry<'_> {
+    fn registry(&self) -> Result<KeyRegistryStateV1, ResidentKeyStoreErrorV1> {
+        stored_registry(self.0)
+    }
+
+    fn replace_registry(
+        &mut self,
+        next: &KeyRegistryStateV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.0
+            .validate_erasure_inventory_data_version()
+            .and_then(|()| self.0.save_key_registry_in_transaction(next))
+            .map_err(|error| registry_failure(&error))
+    }
+}
+
 /// End the transaction of a port write.
 fn finish_record_write<T>(
     conn: &Connection,
@@ -214,8 +236,38 @@ impl SqliteStore {
         })
     }
 
+    /// As [`Self::resident_write`], with the key registry in the transaction.
+    fn resident_person_write<T>(
+        &mut self,
+        write: impl FnOnce(
+            &mut SqliteResidentRecords<'_>,
+            &mut SqliteResidentRegistry<'_>,
+            &Self,
+        ) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        self.resident_write(|records, store| {
+            write(records, &mut SqliteResidentRegistry(store), store)
+        })
+    }
+
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
+    }
+
+    /// Refuses a change of the record alone for a person key that has a row.
+    pub(super) fn ensure_no_resident_person_row(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<(), CoreError> {
+        ensure_no_row(&SqliteResidentRecords(&self.conn), identity)
+    }
+
+    /// Record a person key's row as destroyed in the caller's transaction.
+    pub(super) fn complete_resident_person_row(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        complete_row(&mut SqliteResidentRecords(&self.conn), identity)
     }
 
     /// Note the freeze time in the transaction that `mutation` runs in.

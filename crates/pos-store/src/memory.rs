@@ -6156,7 +6156,11 @@ impl EventStore for MemoryStore {
     ) -> Result<(pos_core::KeyDestructionBeginOutcomeV1, KeyRegistryStateV1), CoreError> {
         let mut registry = self
             .load_key_registry()?
-            .ok_or_else(|| CoreError::Storage("key registry is unavailable".to_owned()))?;
+            .ok_or_else(|| CoreError::Storage("key registry is unavailable".to_owned()))
+            .and_then(|registry| {
+                self.ensure_no_resident_person_row(request.identity)
+                    .map(|()| registry)
+            })?;
         let outcome = registry
             .begin_key_destruction(request)
             .map_err(|error| CoreError::Storage(format!("key destruction: {error}")))?;
@@ -6171,7 +6175,11 @@ impl EventStore for MemoryStore {
     ) -> Result<(pos_core::KeyDestructionOutcomeV1, KeyRegistryStateV1), CoreError> {
         let mut registry = self
             .load_key_registry()?
-            .ok_or_else(|| CoreError::Storage("key registry is unavailable".to_owned()))?;
+            .ok_or_else(|| CoreError::Storage("key registry is unavailable".to_owned()))
+            .and_then(|registry| {
+                self.ensure_no_resident_person_row(request.identity)
+                    .map(|()| registry)
+            })?;
         let outcome = registry
             .complete_key_destruction(request, deletion_receipt)
             .map_err(|error| CoreError::Storage(format!("key destruction: {error}")))?;

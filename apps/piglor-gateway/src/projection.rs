@@ -86,7 +86,9 @@ pub(crate) struct ProjectionV1 {
     pub(crate) timeline_id: TimelineId,
     /// The cut.
     pub(crate) at_seq: Seq,
-    /// The page, with the digest of the whole cut.
+    /// The committed generation of a counterfactual Fork, 0 for a root.
+    pub(crate) generation: u64,
+    /// The page, with the roots of the whole cut.
     pub(crate) page: ProjectionPageV1,
     /// Whether the actor may see the values of the entries.
     pub(crate) values_shown: bool,
@@ -290,7 +292,9 @@ impl Gateway {
     ///
     /// # Errors
     /// [`GatewayError::ResourceUnavailable`] for a host Timeline, an unknown
-    /// Timeline, a Fork and a cut above the head; a frozen Timeline is
+    /// Timeline, a Fork the caller may not project and a cut above the head;
+    /// [`GatewayError::AuthorizationDenied`] for the caller's own Fork with a
+    /// revoked or missing consent; a frozen Timeline is
     /// `ErasureAccessFrozen`; [`GatewayError::ProjectionFoldTooLarge`] and
     /// [`GatewayError::EventReadTimeExceeded`] for a fold over its budgets.
     pub(crate) async fn read_projection(
@@ -310,10 +314,12 @@ impl Gateway {
         budgets: ProjectionBudgetsV1,
     ) -> Result<ProjectionV1, GatewayError> {
         let started = Instant::now();
-        let timeline = self.client_timeline(request.timeline_id)?;
+        let (permit, timeline, fork) = self
+            .projectable_timeline(permit, request.timeline_id)
+            .await?;
         let mode = self.projection_mode(budgets.time).await?;
-        let at_seq = self
-            .projection_cut(timeline, request.at_seq, budgets.time)
+        let (at_seq, generation) = self
+            .projection_cut(timeline, fork, request.at_seq, budgets.time)
             .await?;
         let fold = fold_chunks(at_seq, budgets, started, |range, bounds| {
             self.projection_chunk(timeline, range, bounds, budgets.time)
@@ -325,26 +331,57 @@ impl Gateway {
         Ok(ProjectionV1 {
             timeline_id: timeline,
             at_seq,
+            generation,
             page: fold.projection_page_v1(request.after, request.limit),
             values_shown,
             mode,
         })
     }
 
-    /// The cut of a read of `timeline`, classified in one store command.
+    /// The Timeline a Projection may read for `asked`, and whether it is the
+    /// caller's own counterfactual Fork. A refused Fork releases `permit`
+    /// before the refusal is recorded.
+    async fn projectable_timeline(
+        &self,
+        permit: GatewayOperationPermitV1,
+        asked: TimelineId,
+    ) -> Result<(GatewayOperationPermitV1, TimelineId, bool), GatewayError> {
+        #[cfg(target_os = "linux")]
+        let fork = match self.projects_fork(&permit, asked).await {
+            Ok(fork) => fork,
+            Err(refusal) => {
+                drop(permit);
+                return Err(self.answer_fork_refusal(refusal).await);
+            }
+        };
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let fork = false;
+        self.listable_timeline(asked, fork.then_some(asked))
+            .map(|timeline| (permit, timeline, fork))
+    }
+
+    /// The cut of a read of `timeline` and the generation it is at, classified
+    /// in one store command.
     async fn projection_cut(
         &self,
         timeline: TimelineId,
+        fork: bool,
         requested: Option<Seq>,
         time: Duration,
-    ) -> Result<Seq, GatewayError> {
-        let head = self
+    ) -> Result<(Seq, u64), GatewayError> {
+        let (head, generation) = self
             .store
-            .projection_head(timeline)
+            .projection_head(timeline, fork)
             .await
             .map_err(|error| projection_read_error(error, time))?
             .ok_or(GatewayError::ResourceUnavailable)?;
         cut_of(head, requested)
+            .inspect(|at_seq| {
+                let behind = head.as_u64().saturating_sub(at_seq.as_u64());
+                self.telemetry.projection_lag(behind);
+            })
+            .map(|at_seq| (at_seq, generation))
     }
 
     /// The Events of one chunk, read through the Timeline's erasure fence.

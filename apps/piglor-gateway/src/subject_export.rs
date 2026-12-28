@@ -1,15 +1,16 @@
 //! The Subject Export admission and reads (ADR-142, Redmine #1402, slice S2).
 //!
 //! A Subject Export is the acting subject's pinned export of its Timelines,
-//! with their Fork descendants, and its revisions. This module is the
-//! Gateway side of the ADR-142 section 7 admission and the section 8 and 9
-//! reads: the acting Principal and entity of the operation permit, the
-//! consent the `export.create` decision was taken under (P3) and the stored
-//! consent re-check of a member read (P4), both with ADN1 denial evidence,
-//! the store-wide single-flight build slot (`export_builds_in_flight`) and
-//! the typed outcomes. Each store step runs as one command on the store
-//! worker ([`crate::executor::subject_export`]), and the per-minute quota is
-//! checked and counted inside the commit command.
+//! with their Fork descendants but without counterfactual Timelines, its
+//! revisions and, when asked for, its counterfactual requests and results.
+//! This module is the Gateway side of the ADR-142 section 7 admission and the
+//! section 8 and 9 reads: the acting Principal and entity of the operation
+//! permit, the consent the `export.create` decision was taken under (P3) and
+//! the stored consent re-check of a member read (P4), both with ADN1 denial
+//! evidence, the store-wide single-flight build slot
+//! (`export_builds_in_flight`) and the typed outcomes. Each store step runs as
+//! one command on the store worker ([`crate::executor::subject_export`]), and
+//! the per-minute quota is checked and counted inside the commit command.
 //!
 //! Nothing here names an HTTP type: the routes, the problem mapping and the
 //! rendering are slice S3.
@@ -38,8 +39,8 @@ use crate::{
     executor::subject_export::{
         build_subject_export_member, commit_subject_export, lookup_subject_export,
         lookup_subject_export_member, read_subject_export_page, AdmittedExportV1,
-        ExportAdmissionV1, ExportCommitV1, ExportLimitsV1, ExportMemberReadV1, ExportPageReadV1,
-        ExportQuotaV1,
+        ExportAdmissionV1, ExportCommitV1, ExportExcludedV1, ExportLimitsV1, ExportMemberReadV1,
+        ExportPageReadV1, ExportQuotaV1,
     },
     Gateway, GatewayAuthorization, GatewayAuthorizationRequest, GatewayError,
     GatewayOperationPermitV1,
@@ -384,13 +385,16 @@ impl Gateway {
         let admission = ExportAdmissionV1 {
             limits: self.subject_exports.limits,
             quota: Arc::clone(&self.subject_exports.quota),
-            host_roots: self.host_timelines().roots(),
+            excluded: ExportExcludedV1 {
+                host_roots: self.host_timelines().roots(),
+                #[cfg(target_os = "linux")]
+                counterfactual: self.counterfactual_timelines(),
+            },
         };
-        let admitted = self
-            .export_command(move |host| {
-                commit_subject_export(host, &commit, &admission, Instant::now())
-            })
-            .await;
+        let committing = self.export_command(move |host| {
+            commit_subject_export(host, &commit, &admission, Instant::now())
+        });
+        let admitted = self.telemetry.commit(committing).await;
         drop(slot);
         admitted
     }

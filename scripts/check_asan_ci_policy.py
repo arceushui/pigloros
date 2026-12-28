@@ -10,10 +10,10 @@ import sys
 import yaml
 
 from ci_stage_policy import (
+    ASAN_BUILD_IF,
     ASAN_IF,
     ASAN_NEEDS,
-    CORE_STAGE_IF,
-    CORE_STAGE_NEEDS,
+    PREFLIGHT_STAGE_NEEDS,
     ci_gate_requires,
 )
 
@@ -166,6 +166,22 @@ printf 'CI SDK headroom after (inodes)\\n'
 df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
 """,
 }
+# The test shards and the ASan jobs need less space than the runner starts with,
+# so they delete the SDKs only below this; coverage always deletes them.
+SDK_KEEP_FREE_GIB = 70
+SDK_KEEP_FREE_CHECK = f"""ci_sdk_keep_free_bytes=$(({SDK_KEEP_FREE_GIB} * 1024 * 1024 * 1024))
+ci_root_free_bytes="$(df -B1 --output=avail -- / | tail -n 1 | tr -dc '0-9')"
+if (( ci_root_free_bytes >= ci_sdk_keep_free_bytes )); then
+  printf 'CI SDKs kept: %s bytes free on /\\n' "${{ci_root_free_bytes}}"
+  exit 0
+fi
+"""
+EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP = {
+    **EXPECTED_SDK_HEADROOM_STEP,
+    "run": EXPECTED_SDK_HEADROOM_STEP["run"].replace(
+        "ci_root_device=", SDK_KEEP_FREE_CHECK + "ci_root_device=", 1
+    ),
+}
 EXPECTED_DISK_REPORT_STEP = {
     "name": "Report free disk space",
     "if": "${{ always() && runner.os == 'Linux' }}",
@@ -173,14 +189,14 @@ EXPECTED_DISK_REPORT_STEP = {
 }
 EXPECTED_BUILD_JOB = {
     "name": "asan build (nextest archive)",
-    # Starts once the complete core set passes (the core stage pass rule).
-    "needs": CORE_STAGE_NEEDS,
-    "if": CORE_STAGE_IF,
+    # Starts beside the core jobs, once the preflight set passes.
+    "needs": PREFLIGHT_STAGE_NEEDS,
+    "if": ASAN_BUILD_IF,
     "runs-on": "ubuntu-24.04",
     "timeout-minutes": 60,
     "steps": [
         {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
-        EXPECTED_SDK_HEADROOM_STEP,
+        EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
         {"run": "rm -f rust-toolchain.toml"},
         {
             "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
@@ -256,8 +272,8 @@ EXPECTED_STEP_ENV = {
     "CARGO_PACKAGES": SCOPED_PACKAGES,
     "ASAN_CONFORMANCE": SCOPED_CONFORMANCE,
 }
-# The shards start once the core set and asan-build pass, whatever the other
-# standard jobs report; ci-gate requires every result.
+# The shards start once asan-build passes, whatever the core and standard jobs
+# report; ci-gate requires every result.
 EXPECTED_SCOPE_JOB = ASAN_NEEDS
 EXPECTED_SCOPE_IF = ASAN_IF
 EXPECTED_JOB_KEYS = {
@@ -284,9 +300,10 @@ EXPECTED_STRATEGY = {
         ]
     },
 }
+CHROME_ENV = {"CHROME_PATH": "${{ steps.setup-chrome.outputs.chrome-path }}"}
 EXPECTED_SETUP_STEPS = [
     {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
-    EXPECTED_SDK_HEADROOM_STEP,
+    EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
     {"run": "rm -f rust-toolchain.toml"},
     {
         "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
@@ -345,6 +362,20 @@ grep -Fqx "Ubuntu LLVM version 18.1.3" <<<"${symbolizer_version}"
         "if": "steps.download-conformance-archive.outcome == 'failure'",
         "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         "with": {"name": CONFORMANCE_ARCHIVE_ARTIFACT, "path": "${{ runner.temp }}/asan-archive"},
+    },
+    # Only remainder-2 runs the web client browser test, with the pinned Chrome.
+    {
+        "name": "Install the pinned Chrome of the web client browser test",
+        "id": "setup-chrome",
+        "if": "matrix.shard == 'remainder-2'",
+        "uses": "browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4",
+        "with": {"chrome-version": "151.0.7922.47"},
+    },
+    {
+        "name": "Name the pinned Chrome",
+        "if": "matrix.shard == 'remainder-2'",
+        "env": CHROME_ENV,
+        "run": "test -x \"${CHROME_PATH}\" && printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
     },
 ]
 SETUP_STEP_COUNT = len(EXPECTED_SETUP_STEPS)

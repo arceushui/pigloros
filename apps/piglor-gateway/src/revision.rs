@@ -220,7 +220,7 @@ fn first_violation(rules: &[(bool, &'static str)]) -> Result<(), ProblemV1> {
 }
 
 /// A canonical lower-case key: `^[a-z][a-z0-9_.-]*$`, 1 to 128 bytes.
-fn domain_key(value: &str) -> bool {
+pub(crate) fn domain_key(value: &str) -> bool {
     value.len() <= MAX_TEXT_BYTES
         && value
             .bytes()
@@ -810,10 +810,10 @@ async fn commit_holding(
     draft: GatewayRevisionDraftV1,
 ) -> Result<Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>, StoreExecutorError> {
     tokio::spawn(async move {
-        let outcome = gateway
+        let committing = gateway
             .store
-            .gateway_revision(move |port| port.commit_gateway_revision(draft))
-            .await;
+            .gateway_revision(move |port| port.commit_gateway_revision(draft));
+        let outcome = gateway.telemetry.commit(committing).await;
         drop(permit);
         outcome
     })

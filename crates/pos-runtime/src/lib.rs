@@ -156,11 +156,11 @@ pub use reviewed_policy::{
 };
 pub use scenario_room::{
     RoomCorrelationIdV1, RoomInitialConditionV1, RoomParticipantKindV1, RoomParticipantV1,
-    RoomPluginRefV1, RoomRuleV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
-    ScenarioRoomErrorV1, ScenarioRoomFieldV1, ScenarioRoomInputV1, ScenarioRoomLimitV1,
-    MAX_ROOM_DESCRIPTOR_BYTES_V1, MAX_ROOM_INITIAL_CONDITIONS_V1, MAX_ROOM_PARTICIPANTS_V1,
-    MAX_ROOM_PLUGINS_V1, MAX_ROOM_RULES_V1, MAX_ROOM_SAFE_INTEGER_V1, MAX_ROOM_TICKS_V1,
-    SCENARIO_ROOM_SCHEMA_VERSION_V1,
+    RoomPluginEvidenceV1, RoomPluginRefV1, RoomPluginTrustV1, RoomRuleV1, ScenarioRoomCatalogueV1,
+    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomFieldV1, ScenarioRoomInputV1,
+    ScenarioRoomLimitV1, MAX_ROOM_DESCRIPTOR_BYTES_V1, MAX_ROOM_INITIAL_CONDITIONS_V1,
+    MAX_ROOM_PARTICIPANTS_V1, MAX_ROOM_PLUGINS_V1, MAX_ROOM_RULES_V1, MAX_ROOM_SAFE_INTEGER_V1,
+    MAX_ROOM_TICKS_V1, SCENARIO_ROOM_SCHEMA_VERSION_V1,
 };
 #[cfg(feature = "local-admission-host")]
 pub use scheduled_admission_host::LocalScheduledAdmissionHostV1;
@@ -176,17 +176,35 @@ pub use staged_executor::{
     MEASURED_TEARDOWN_BOUND_V1, STAGED_ACCOUNTING_PASS_BOUND_V1, STAGED_FOLD_DEADLINE_V1,
     STAGED_FOLD_WORKER_NAME_V1, STAGED_HANDOFF_DEADLINE_V1,
 };
+pub use subject_export::replay_records::{
+    decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
+    decode_export_seal_v1, encode_export_claim_v2, encode_export_manifest_v2,
+    encode_export_replay_records_v1, encode_export_seal_v1, evaluate_export_manifest_v2,
+    export_manifest_digest_v2, export_manifest_signature_payload_v1, export_record_digest_v1,
+    export_replay_records_claim_input_v1, export_replay_records_ref_v1, ExportClaimV2,
+    ExportExpectedFormV1, ExportManifestMemberV2, ExportManifestV2, ExportReplayEntryV1,
+    ExportReplayRecordsV1, ExportReplayReducersV1, ExportReplayReleaseV1, ExportReplaySharedV1,
+    ExportSealResultV1, ExportSealV1, ExportSkipReasonV1, ExportSkippedTimelineV1,
+    ExportTrustContinuityV1, EXPORT_REPLAY_LICENCE_V1, EXPORT_REPLAY_TIME_LIMIT_V1,
+    MAX_EXPORT_PLUGIN_VERSIONS_V1, MAX_EXPORT_REPLAY_MANIFEST_BYTES_V1,
+    MAX_EXPORT_REPLAY_READ_BYTES_V1, MAX_EXPORT_REPLAY_RECORDS_BYTES_V1,
+    MAX_EXPORT_SEALED_DATA_MEMBERS_V1, MAX_EXPORT_SEAL_BYTES_V1,
+};
+#[cfg(target_os = "linux")]
+pub use subject_export::replay_records::{export_replay_records_v1, ExportReplayMemberV1};
 pub use subject_export::{
-    decode_export_claim_v1, decode_export_events_member_v1, decode_export_manifest_v1,
-    decode_export_revision_member_v1, encode_export_claim_v1, encode_export_events_member_v1,
-    encode_export_manifest_v1, encode_export_revision_member_v1, evaluate_export_manifest_v1,
-    export_claim_code_v1, export_claim_entity_v1, export_claim_input_v1, export_class_code_v1,
-    export_class_name_v1, export_cut_digest_v1, export_event_rows_v1,
+    decode_export_claim_v1, decode_export_ensemble_member_v1, decode_export_events_member_v1,
+    decode_export_manifest_v1, decode_export_revision_member_v1, encode_export_claim_v1,
+    encode_export_ensemble_member_v1, encode_export_events_member_v1, encode_export_manifest_v1,
+    encode_export_revision_member_v1, evaluate_export_manifest_v1, export_claim_code_v1,
+    export_claim_entity_v1, export_claim_input_v1, export_class_code_v1, export_class_name_v1,
+    export_cut_digest_v1, export_ensemble_rows_v1, export_event_rows_v1,
     export_idempotency_key_digest_v1, export_lifecycle_v1, export_manifest_digest_v1,
     export_manifest_ref_v1, export_member_digest_v1, export_member_ref_v1, export_member_state_v1,
-    export_owner_ref_v1, export_state_code_v1, subject_export_claim_key_v1,
+    export_owner_ref_v1, export_source_class_v1, export_state_code_v1, subject_export_claim_key_v1,
     subject_export_provenance_digest_v1, subject_export_request_digest_v1, ExportClaimRevisionV1,
-    ExportClaimTimelineV1, ExportClaimV1, ExportDataSourceV1, ExportEvaluationV1,
+    ExportClaimTimelineV1, ExportClaimV1, ExportDataSourceV1, ExportDisclosedEventV1,
+    ExportEnsembleMemberV1, ExportEnsembleRowV1, ExportEnsembleWithheldV1, ExportEvaluationV1,
     ExportEvaluatorRowV1, ExportEventRowV1, ExportEventsMemberV1, ExportForkPointV1,
     ExportIncludeV1, ExportKeptEventV1, ExportManifestRowV1, ExportManifestV1,
     ExportMemberContentV1, ExportMemberEvaluationV1, ExportProvenanceInputV1, ExportReadBudgetV1,

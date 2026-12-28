@@ -1,0 +1,23 @@
+[Unit]
+Description=PiglorOS web client server
+After=piglor-gateway.service
+
+[Service]
+Type=exec
+# A user of its own, which cannot read the Gateway's state or credentials.
+DynamicUser=yes
+ExecStart=/usr/bin/pos web /usr/share/pigloros-web/client
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateMounts=yes
+# It resolves no name and its output reaches journald over descriptors it is given, so it
+# opens no Unix socket.
+RestrictAddressFamilies=AF_INET AF_INET6
+InaccessiblePaths=-/tmp -/var/tmp -/var/lib/pigloros -/etc/credstore -/etc/credstore.encrypted -/run/credentials -/run/pigloros
+
+[Install]
+WantedBy=piglor-gateway.service

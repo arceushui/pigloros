@@ -744,7 +744,9 @@ def check_example(
         )
         errors += fork_ordinal_errors(response["body"])
         errors += mode_profile_errors(response["body"], frozen=frozen)
+        errors = errors or evidence_errors(example)
     errors += contract.header_errors(declared, response.get("headers"))
+    errors += removed_name_errors(example)
     errors += result_errors(example)
     errors += generation_errors(example)
     if errors:
@@ -842,6 +844,28 @@ def unsafe_integers(value: object) -> list[str]:
     return [error for item in nested for error in unsafe_integers(item)]
 
 
+# Digests a counterfactual resource does not serve, and the receipt names they had.
+REMOVED_NAMES = {
+    "createFork": {"fork_plan", "ensemble_plan"},
+    "createEnsemble": {"fork_plan", "ensemble_plan"},
+    "getFork": {"suffix_digest"},
+    "getEnsemble": {"suffix_digest"},
+    "getEnsembleResult": {"result_digest"},
+}
+
+
+def member_names(value: object) -> set[str]:
+    """The member names of every object inside `value`."""
+    own = set(value) if isinstance(value, dict) else set()
+    return own.union(*(member_names(item) for item in children(value) or []))
+
+
+def removed_name_errors(example: dict) -> list[str]:
+    removed = REMOVED_NAMES.get(example["operation_id"], set())
+    found = removed & member_names(example["response"].get("body"))
+    return [f"{name} is not served" for name in sorted(found)]
+
+
 def result_errors(example: dict) -> list[str]:
     errors = measure_errors(example)
     if example["operation_id"] == "getEnsembleResult":
@@ -851,7 +875,7 @@ def result_errors(example: dict) -> list[str]:
 
 # The member list of each resource that has a `generation`; a Fork is its own member.
 RESOURCE_MEMBER_LISTS = {"getFork": None, "getEnsemble": "forks", "getEnsembleResult": "members"}
-ENDED_STATES = ("complete", "incomplete", "failed")
+ENDED_STATES = ("complete", "incomplete", "failed", "degraded")
 
 
 def generation_errors(example: dict) -> list[str]:
@@ -878,9 +902,57 @@ def fork_ordinal_errors(body: object) -> list[str]:
     if not isinstance(forks, list) or not all(isinstance(fork, dict) for fork in forks):
         return []
     ordinals = [fork.get("ordinal") for fork in forks]
-    if "ordinal" not in forks[0] or ordinals == list(range(len(forks))):
+    if ordinals == list(range(len(forks))) or "ordinal" not in forks[0]:
         return []
     return [f"forks: ordinals {ordinals} are not 0..{len(forks) - 1} in order"]
+
+
+def evidence_fork_errors(body: dict) -> list[str]:
+    """The Forks of preview evidence, and which of them it shows."""
+    forks = body["forks"]
+    ordinals = [fork["fork_ordinal"] for fork in forks]
+    errors = []
+    if ordinals != list(range(len(forks))):
+        errors.append(f"evidence: fork ordinals {ordinals} are not 0..{len(forks) - 1} in order")
+    if any(fork["included"] != (fork["state"] == "complete") for fork in forks):
+        errors.append("evidence: exactly the complete Forks are included")
+    included = {fork["fork_ordinal"] for fork in forks if fork["included"]}
+    named = {entry["fork_ordinal"] for entry in body["reactions"] + body["knowledge"]}
+    if named - included - {None}:
+        errors.append("evidence: a reaction or knowledge entry names a Fork that is not shown")
+    return errors
+
+
+def evidence_knowledge_errors(knowledge: list) -> list[str]:
+    """The order of preview evidence knowledge and the changes each entry lists."""
+    errors = []
+    order = [(entry["fork_ordinal"], entry["entity_id"], entry["writes"]) for entry in knowledge]
+    if order != sorted(order):
+        errors.append("evidence: knowledge is not ordered by Fork ordinal, entity_id, then writes")
+    if any(entry["changes"] is not None
+           and len(entry["changes"]) != min(entry["changes_total"], 8) for entry in knowledge):
+        errors.append("evidence: changes are the last 8 of changes_total")
+    return errors
+
+
+def evidence_errors(example: dict) -> list[str]:
+    """What the preview evidence schema cannot state about one 200 answer."""
+    response = example["response"]
+    if example["operation_id"] != "getPreviewEvidence" or response["status"] != 200:
+        return []
+    body = response["body"]
+    errors = evidence_fork_errors(body) + evidence_knowledge_errors(body["knowledge"])
+    order = [(entry["fork_ordinal"], entry["seq"]) for entry in body["reactions"]
+             if entry["fork_ordinal"] is not None]
+    if order != sorted(order):
+        errors.append("evidence: reactions are not ordered by Fork ordinal, then seq")
+    if any(entry["inputs"] is not None and len(entry["inputs"]) != min(entry["inputs_total"], 16)
+           for entry in body["reactions"]):
+        errors.append("evidence: inputs are the last 16 of inputs_total")
+    deleted = any(item["reason"] == "deleted" for item in body["availability"]["withheld"])
+    if deleted and body["claims"]["replay_claim"] == "exact":
+        errors.append("evidence: a resource with deleted parts never claims exact")
+    return errors
 
 
 def check_draft_examples(operations: dict, statuses: dict[str, list[int]]) -> None:

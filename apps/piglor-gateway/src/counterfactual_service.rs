@@ -9,9 +9,11 @@
 use std::{
     convert::Infallible,
     future::Future,
-    io::{self, Write as _},
     num::NonZeroU64,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError, RwLock,
+    },
     time::Duration,
 };
 
@@ -22,7 +24,9 @@ use tokio::{sync::Notify, task::JoinHandle};
 use ulid::Ulid;
 
 use crate::{
+    counterfactual_routes::{AdmissionInputsPortV1, NoAdmissionInputsV1},
     executor::counterfactual::{
+        admission::InstalledAdmissionV1,
         claim_ports::{
             member::{MemberRunSetupV1, UninstalledMemberPortsV1},
             store::GatewayClaimStoreV1,
@@ -32,14 +36,16 @@ use crate::{
         claim_run::{
             ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, ReplayHandlerV1, WriteRefusalV1,
         },
+        commit::CommitStateV1,
         host::{scan_requests, RequestsErrorV1, REQUEST_EVENT_TYPE},
         member_run::BackoffV1,
-        quota::{CounterfactualQuotaV1, QuotaLimitsV1},
+        quota::{CounterfactualQuotaV1, QuotaLimitsV1, QuotaRefusalV1},
         rebuild::{ClassifiedClaimV1, HostClaimV1, HostClassificationV1},
         timelines::CounterfactualTimelinesV1,
     },
     local_erasure_composition::LocalErasureStartV1,
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
+    telemetry::{TaskStateV1, TaskV1, TelemetryV1},
     Gateway, GatewayAuthorization,
 };
 
@@ -54,7 +60,13 @@ const LONGEST_REPEAT_DELAY: Duration = Duration::from_mins(5);
 pub(crate) struct CounterfactualStateV1 {
     timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
     quota: Arc<Mutex<CounterfactualQuotaV1>>,
+    /// Held for the whole of a commit, so two never pass one quota slot.
+    commits: Arc<Mutex<()>>,
     wake: Arc<Notify>,
+    /// Whether a Local erasure composition runs, so a new claim can be worked.
+    composed: Arc<AtomicBool>,
+    /// What the host has installed for new requests.
+    installed: Arc<dyn AdmissionInputsPortV1>,
 }
 
 impl Default for CounterfactualStateV1 {
@@ -63,8 +75,26 @@ impl Default for CounterfactualStateV1 {
         Self {
             timelines: Arc::default(),
             quota: Arc::new(Mutex::new(quota)),
+            commits: Arc::default(),
             wake: Arc::default(),
+            composed: Arc::default(),
+            installed: Arc::new(NoAdmissionInputsV1),
         }
+    }
+}
+
+/// One in-flight create request of a Principal, given back when it is dropped.
+pub(crate) struct CounterfactualSlotV1 {
+    quota: Arc<Mutex<CounterfactualQuotaV1>>,
+    principal: Ulid,
+}
+
+impl Drop for CounterfactualSlotV1 {
+    fn drop(&mut self) {
+        self.quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .end_in_flight(self.principal);
     }
 }
 
@@ -88,6 +118,68 @@ impl CounterfactualStateV1 {
         hidden
     }
 
+    /// Whether a new claim can be worked.
+    pub(crate) fn composed(&self) -> bool {
+        self.composed.load(Ordering::SeqCst)
+    }
+
+    /// What is installed for the profile `profile_id`.
+    pub(crate) fn installed(&self, profile_id: &str) -> Option<InstalledAdmissionV1> {
+        self.installed.installed(profile_id)
+    }
+
+    /// Take an in-flight slot of `principal`.
+    pub(crate) fn take_slot(
+        &self,
+        principal: Ulid,
+    ) -> Result<CounterfactualSlotV1, QuotaRefusalV1> {
+        self.quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_in_flight(principal)
+            .map(|()| CounterfactualSlotV1 {
+                quota: Arc::clone(&self.quota),
+                principal,
+            })
+    }
+
+    /// Run `operation` on the set of counterfactual Timelines.
+    pub(crate) fn read_timelines<T>(
+        &self,
+        operation: impl FnOnce(&CounterfactualTimelinesV1) -> T,
+    ) -> T {
+        operation(
+            &self
+                .timelines
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Run one commit on the ledger and the set.
+    ///
+    /// Commits run one at a time. Client routes wait for neither: the commit
+    /// locks the ledger or the set for one step at a time.
+    pub(crate) fn commit_with<T>(&self, operation: impl FnOnce(&CommitStateV1<'_>) -> T) -> T {
+        let _commit = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        operation(&CommitStateV1 {
+            quota: &self.quota,
+            timelines: &self.timelines,
+        })
+    }
+
+    /// The signal that wakes the worker.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn wake_signal_for_test(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Wake the worker for a new claim.
+    pub(crate) fn wake_worker(&self) {
+        self.wake.notify_one();
+    }
+
     /// Stop counting one member of a claim as running.
     pub(crate) fn member_ended(&self, claim_event_id: Ulid, member: u8) {
         self.quota
@@ -106,6 +198,21 @@ impl CounterfactualStateV1 {
 }
 
 impl Gateway {
+    /// This Gateway with `installed` as its admission inputs and a Local
+    /// erasure composition when `composed`.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_admission_inputs_for_test(
+        mut self,
+        installed: Arc<dyn AdmissionInputsPortV1>,
+        composed: bool,
+    ) -> Self {
+        self.counterfactual.installed = installed;
+        self.counterfactual.composed = Arc::new(AtomicBool::new(composed));
+        self
+    }
+
     /// The one set of counterfactual Timelines, which the Fork listener reads.
     pub(crate) fn counterfactual_timelines(&self) -> Arc<RwLock<CounterfactualTimelinesV1>> {
         Arc::clone(&self.counterfactual.timelines)
@@ -434,6 +541,27 @@ impl WorkerV1 {
 
 impl PassesV1 for WorkerV1 {
     async fn pass(&mut self) -> PassV1 {
+        let pass = self.claims_pass().await;
+        let state = task_state(pass);
+        self.gateway
+            .telemetry
+            .task(TaskV1::CounterfactualWorker, state, 0);
+        pass
+    }
+}
+
+/// The worker's state after `pass`.
+const fn task_state(pass: PassV1) -> TaskStateV1 {
+    match pass {
+        PassV1::Settled => TaskStateV1::Ok,
+        PassV1::Pending => TaskStateV1::Deferred,
+        PassV1::Stopped => TaskStateV1::Stopped,
+    }
+}
+
+impl WorkerV1 {
+    /// Run every open claim the requests Timeline holds.
+    async fn claims_pass(&mut self) -> PassV1 {
         if !self.gateway.store.is_ready() {
             return PassV1::Stopped;
         }
@@ -457,19 +585,17 @@ impl PassesV1 for WorkerV1 {
 /// The running counterfactual worker.
 pub struct CounterfactualWorkerTaskV1 {
     task: JoinHandle<()>,
+    telemetry: TelemetryV1,
 }
 
 impl CounterfactualWorkerTaskV1 {
-    /// Stop the worker before the executor drains, and report on standard
-    /// error whether it had panicked. A store command already running ends on
-    /// its own.
+    /// Stop the worker before the executor drains, and log whether it had
+    /// panicked. A store command already running ends on its own.
     pub async fn stop(self) {
         self.task.abort();
-        let panicked = self.task.await.is_err_and(|error| error.is_panic());
-        drop(writeln!(
-            io::stderr().lock(),
-            "piglor-gateway counterfactual worker stopped (panicked: {panicked})"
-        ));
+        let ended = self.task.await;
+        self.telemetry
+            .task_ended(TaskV1::CounterfactualWorker, &ended);
     }
 }
 
@@ -496,6 +622,10 @@ pub(crate) async fn start(
     local: bool,
     stale: Arc<GatewayModeStaleSignalV1>,
 ) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
+    gateway
+        .counterfactual
+        .composed
+        .store(local, Ordering::SeqCst);
     let claims = rebuild(gateway).await?;
     let mut worker = WorkerV1::new(gateway, local, stale);
     if !local {
@@ -504,6 +634,7 @@ pub(crate) async fn start(
     let wake = Arc::clone(&gateway.counterfactual.wake);
     Ok(CounterfactualWorkerTaskV1 {
         task: tokio::spawn(drive(worker, wake)),
+        telemetry: gateway.telemetry.clone(),
     })
 }
 

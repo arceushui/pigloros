@@ -1,3 +1,11 @@
+#[cfg(target_os = "linux")]
+use crate::{
+    counterfactual_routes::route as counterfactual_route,
+    operation::{
+        CreateEnsembleOperation, CreateForkOperation, ReadEnsembleOperation,
+        ReadEnsembleResultOperation, ReadForkOperation,
+    },
+};
 use crate::{
     decision_preview::route,
     operation::{
@@ -189,7 +197,7 @@ fn loopback_routes(state: &AppState) -> Router<AppState> {
 }
 
 fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
-    Router::new()
+    let routes = Router::new()
         .route("/v1/ledger/predictions", post(post_ledger_prediction))
         .route("/v1/timelines", post(create_timeline))
         .route("/v1/timelines/{timeline_id}/events", get(list_events))
@@ -237,11 +245,31 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/v1/decision-previews/{preview_id}/actions",
             post(post_simulated_action),
+        );
+    // The counterfactual executor exists only on Linux.
+    #[cfg(target_os = "linux")]
+    let routes = counterfactual_routes(routes);
+    routes.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        reject_unprovisioned,
+    ))
+}
+
+/// The Fork and Ensemble routes.
+#[cfg(target_os = "linux")]
+fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {
+    routes
+        .route("/v1/decision-previews/{preview_id}/forks", post(post_fork))
+        .route("/v1/forks/{fork_id}", get(get_fork))
+        .route(
+            "/v1/decision-previews/{preview_id}/ensembles",
+            post(post_ensemble),
         )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            reject_unprovisioned,
-        ))
+        .route("/v1/ensembles/{ensemble_id}", get(get_ensemble))
+        .route(
+            "/v1/ensembles/{ensemble_id}/result",
+            get(get_ensemble_result),
+        )
 }
 
 fn with_fallbacks(routes: Router<AppState>) -> Router<AppState> {
@@ -253,6 +281,11 @@ fn with_fallbacks(routes: Router<AppState>) -> Router<AppState> {
 fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> Router {
     routes
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        // Inside the problem layer, so the answer still carries its code.
+        .layer(middleware::from_fn_with_state(
+            state.gateway.clone(),
+            crate::telemetry::layer::observe,
+        ))
         .layer(middleware::from_fn(problem_instance))
         .layer(middleware::map_response(no_store))
         .with_state(state)
@@ -297,6 +330,16 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/decision-previews"),
     ("GET", "/v1/decision-previews/{preview_id}"),
     ("POST", "/v1/decision-previews/{preview_id}/actions"),
+    #[cfg(target_os = "linux")]
+    ("POST", "/v1/decision-previews/{preview_id}/forks"),
+    #[cfg(target_os = "linux")]
+    ("GET", "/v1/forks/{fork_id}"),
+    #[cfg(target_os = "linux")]
+    ("POST", "/v1/decision-previews/{preview_id}/ensembles"),
+    #[cfg(target_os = "linux")]
+    ("GET", "/v1/ensembles/{ensemble_id}"),
+    #[cfg(target_os = "linux")]
+    ("GET", "/v1/ensembles/{ensemble_id}/result"),
 ];
 
 async fn reject_unprovisioned(
@@ -965,6 +1008,57 @@ async fn get_decision_preview(
     route::read_decision_preview_route(&state.gateway, authority, &preview_id).await
 }
 
+#[cfg(target_os = "linux")]
+async fn post_fork(
+    State(state): State<AppState>,
+    ContractPath(preview_id): ContractPath<String>,
+    authority: OperationAuthority<CreateForkOperation>,
+    IdempotencyKey(key): IdempotencyKey,
+    ContractJson(body): ContractJson<serde_json::Value>,
+) -> Response {
+    counterfactual_route::create_fork_route(&state.gateway, authority, &preview_id, key, &body)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+async fn get_fork(
+    State(state): State<AppState>,
+    ContractPath(fork_id): ContractPath<String>,
+    authority: OperationAuthority<ReadForkOperation>,
+) -> Response {
+    counterfactual_route::read_fork_route(&state.gateway, authority, &fork_id).await
+}
+
+#[cfg(target_os = "linux")]
+async fn post_ensemble(
+    State(state): State<AppState>,
+    ContractPath(preview_id): ContractPath<String>,
+    authority: OperationAuthority<CreateEnsembleOperation>,
+    IdempotencyKey(key): IdempotencyKey,
+    ContractJson(body): ContractJson<serde_json::Value>,
+) -> Response {
+    counterfactual_route::create_ensemble_route(&state.gateway, authority, &preview_id, key, &body)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+async fn get_ensemble(
+    State(state): State<AppState>,
+    ContractPath(ensemble_id): ContractPath<String>,
+    authority: OperationAuthority<ReadEnsembleOperation>,
+) -> Response {
+    counterfactual_route::read_ensemble_route(&state.gateway, authority, &ensemble_id).await
+}
+
+#[cfg(target_os = "linux")]
+async fn get_ensemble_result(
+    State(state): State<AppState>,
+    ContractPath(ensemble_id): ContractPath<String>,
+    authority: OperationAuthority<ReadEnsembleResultOperation>,
+) -> Response {
+    counterfactual_route::read_ensemble_result_route(&state.gateway, authority, &ensemble_id).await
+}
+
 async fn get_projection(
     State(state): State<AppState>,
     ContractPath(timeline_id): ContractPath<String>,
@@ -1445,6 +1539,8 @@ mod tests {
                                 .replace("{erasure_id}", &timeline)
                                 .replace("{preview_id}", &timeline)
                                 .replace("{export_id}", &timeline)
+                                .replace("{fork_id}", &timeline)
+                                .replace("{ensemble_id}", &timeline)
                                 .replace("{member_index}", "1")
                                 .replace("{revision}", "1")
                         ))
@@ -1502,6 +1598,98 @@ mod tests {
         }
     }
 
+    /// The telemetry layer names every route the router serves, and the
+    /// commit table has one entry per POST route.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_telemetry_tables_match_the_routes() {
+        let posts = PROTECTED_ROUTES
+            .iter()
+            .filter(|(method, _)| *method == "POST")
+            .map(|(_, route)| *route)
+            .chain(["/v1/bridges/owntracks"])
+            .collect::<BTreeSet<_>>();
+        let timed = crate::telemetry::tests::COMMITS_PER_POST
+            .iter()
+            .map(|(route, _)| *route)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(timed, posts);
+        let served = PROTECTED_ROUTES
+            .iter()
+            .map(|(_, route)| *route)
+            .chain(["/", "/ledger", "/health", "/v1/ledger"])
+            .chain(["/v1/bridges/owntracks"])
+            .collect::<BTreeSet<_>>();
+        let named = crate::telemetry::layer::ROUTES
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(named, served);
+    }
+
+    /// The Timeline, Signal and action routes make one committing write; the
+    /// Prediction Ledger has its own store.
+    #[tokio::test]
+    async fn timeline_signal_action_and_prediction_posts_make_their_commits() {
+        use crate::telemetry::tests::{assert_commits, commits};
+
+        let host = ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok();
+        let gateway = crate::gateway_with_erasure_host_and_authorization(
+            host,
+            [test_world_body()],
+            crate::authorization::test_authorization_for(test_action_actor()),
+        )
+        .test_ok();
+        let directory = tempfile::tempdir().test_ok();
+        let ledger = pos_plugin_ledger::TomlLedgerStore::new(directory.path().to_path_buf());
+        let app = router(AppState {
+            gateway: gateway.clone(),
+            ledger_view: LedgerView::default(),
+            ledger_write: LedgerWriteMode::Ready(LedgerGateway::new(Box::new(ledger))),
+        });
+        let actor = test_action_actor().to_string();
+        let body = test_world_body().to_string();
+        let before = commits(&gateway);
+        let name = json!({"name": "committed"});
+        let (status, created) =
+            json_request(app.clone(), "POST", "/v1/timelines", Some(name)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/timelines", before);
+        let id = created["id"].as_str().test_ok();
+        let before = commits(&gateway);
+        let signal = json!({"entity_id": actor, "dimension": "trust", "value": 0.5});
+        let path = format!("/v1/timelines/{id}/signals");
+        let (status, _) = json_request(app.clone(), "POST", &path, Some(signal)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/timelines/{timeline_id}/signals", before);
+        let before = commits(&gateway);
+        let action = json!({
+            "entity_id": actor,
+            "event_type": "world.action.v1",
+            "capability": "world.action.v1.submit",
+            "payload": world_action_payload(&actor, &body, 1),
+        });
+        let path = format!("/v1/timelines/{id}/actions");
+        let (status, _) = json_request(app.clone(), "POST", &path, Some(action)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/timelines/{timeline_id}/actions", before);
+        let before = commits(&gateway);
+        let (status, _) = json_request(
+            app,
+            "POST",
+            "/v1/ledger/predictions",
+            Some(sample_prediction_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/ledger/predictions", before);
+        drop(gateway);
+    }
+
     #[test]
     fn the_protected_route_table_is_every_loopback_route() {
         let source = include_str!("http.rs");
@@ -1515,11 +1703,19 @@ mod tests {
             loopback,
             "spectator_routes().merge(protected_loopback_routes(state))"
         );
-        let body = source
-            .split("fn protected_loopback_routes(state: &AppState) -> Router<AppState> {")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .unwrap_or_default();
+        let body = [
+            "fn protected_loopback_routes(state: &AppState) -> Router<AppState> {",
+            #[cfg(target_os = "linux")]
+            "fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {",
+        ]
+        .map(|signature| {
+            source
+                .split(signature)
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .unwrap_or_default()
+        })
+        .concat();
         let compact = body
             .chars()
             .filter(|character| !character.is_whitespace())
@@ -3433,6 +3629,7 @@ osf_link = \"https://osf.io/example\"\n";
                     action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(
                     ),
                     counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+                    telemetry: crate::telemetry::TelemetryV1::default(),
                 },
                 ledger_view: LedgerView::default(),
                 ledger_write: LedgerWriteMode::Disabled,

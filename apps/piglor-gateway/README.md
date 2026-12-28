@@ -149,8 +149,9 @@ The grantable operations are `consent.revoke`, `session.read`, `timeline.create`
 `ledger.predictions.create`,
 `world.action.v1.submit`, `preference.create`, `preference.read`, `option-spec.create`,
 `option-spec.read`, `scenario-room.create`, `scenario-room.derive`, `scenario-room.read`,
-`decision-preview.create`, `decision-preview.read`, `export.create`, `export.read` and
-`export.member.read`, plus the Principal network
+`decision-preview.create`, `decision-preview.read`, `export.create`, `export.read`,
+`export.member.read`, `fork.create`, `fork.read`, `ensemble.create`, `ensemble.read` and
+`ensemble.result.read`, plus the Principal network
 capability `gateway.network.v1`, which authorizes no operation in v1
 and only makes the Session report `network: capability-granted` in Local mode. Encrypt it like the
 Fork-admission credentials and provision:
@@ -587,7 +588,10 @@ useradd --system --user-group --no-create-home --home-dir /var/lib/pigloros \
 install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
 install -d -o root -g root -m 0700 /etc/credstore.encrypted
 install -o root -g root -m 0644 piglor-gateway-*.service /etc/systemd/system/
+install -o root -g root -m 0644 journald@pigloros.conf /etc/systemd/
 ```
+
+The last line bounds the Gateway's own [journal](#logs-and-metrics).
 
 Then install one serve unit. A host has the Local or the Air-Gapped one, never both, and never the
 [owner store](#owner-store-deployment) set. For a Local host:
@@ -625,7 +629,8 @@ nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.ser
   curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-If it does not answer, `journalctl -u piglor-gateway.service` says why. Then stop it:
+If it does not answer, `journalctl --namespace=pigloros -u piglor-gateway.service` says why.
+Then stop it:
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -705,6 +710,17 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
    ```
 
+6. **Resident keys.** Switch them on, once the erasure bundle is installed, with the shipped
+   script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
+
+   ```bash
+   install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
+   piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
+   ```
+
+   [The operator's guide](../../docs/resident-keys-operator-guide.md#switching-keys-on) says what
+   it writes and what to keep. The running Gateway doesn't read the key file yet.
+
 ### Serve
 
 Add the erasure drop-in. On a Local host:
@@ -777,6 +793,48 @@ umount /mnt/transfer
 
 Detach the disk. To take the ELB1 off the host, mount it without `ro`
 (`-o nosuid,nodev,noexec`), copy the file, compare the SHA-256 of both copies, unmount and detach.
+
+## Resident key commands
+
+`piglor-gateway resident-keys <command>` works on the resident key file
+`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute. How
+to use them is in [the operator's guide](../../docs/resident-keys-operator-guide.md).
+
+| Command | What it does |
+|---|---|
+| `switch-on <database>` | writes the first key file, or finishes an earlier run |
+| `status` | reads the key file, or the running Gateway's status file |
+| `show-second-place <database> <second-place>` | checks a directory without writing and prints the source and mount point found there |
+| `set-up-backup <database> <recovery-public-key> <second-place> <source> <mount-point>` | adds a backup and sets up its second place |
+| `add-second-place <database> <second-place> <source> <mount-point>` | sets up another directory, or a new disk |
+| `enter-check-code <database> <check-code>` | proves the copy |
+| `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
+| `confirm-database <database> [<unknown-keys>]` | destroys the handed-out keys that the database doesn't know |
+| `start-again <database> [<unknown-keys>]` | writes a new key file that keeps the assigned keys of the present one |
+| `start-again-without-old-file <database> [<recovery-public-key>] [unreadable]` | writes a new key file under a new file key |
+| `restore <database> <second-place> <checking-key> <receipt\|none> [<kept-out-keys>\|unreadable]` | writes the key file from the copy at the second place |
+| `make-recovery-key <public-key-file>` | on an offline machine: makes a key pair and shows the private key once |
+| `open-copy <copy-file> <checking-key>` | on an offline machine: shows a copy's check code and no key |
+
+A command of a host runs only under its own systemd unit,
+`piglor-gateway-resident-keys-<command>.service`, which gives it the file key as the credential
+`pigloros.resident-keys`; `switch-on`, `restore` and `start-again-without-old-file` take a new one
+and may also find `pigloros.resident-keys.old`. The shipped script
+[piglor-gateway-resident-keys.sh](../../deploy/systemd/piglor-gateway-resident-keys.sh) starts these
+units with `systemd-run`, with the same sandbox for each, and makes and installs the credential. All
+commands but `status` need the Gateway stopped. The offline commands need a terminal for their input
+and output, and read the private recovery key with the echo off, as `restore` does.
+
+`set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
+mount point that they find are the ones given, so give them what `show-second-place` printed and
+you recognised. Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so
+it is the source that identifies the disk. The running Gateway doesn't take the second place or the
+credential yet.
+
+A command exits with 0 when it is done, with 80 when it refuses without having changed anything,
+with 81 when it finished an earlier, interrupted run and did not do what was asked, and with 1 for
+every other failure. After 0 or 81 the script puts a new credential in place, after 80 it throws it
+away, and after any other end, such as a panic or a signal, it keeps both.
 
 ## Owner store deployment
 
@@ -862,6 +920,11 @@ are HTML conveniences outside the JSON contract.
 | `POST` | `/v1/decision-previews` |
 | `GET` | `/v1/decision-previews/{preview_id}` |
 | `POST` | `/v1/decision-previews/{preview_id}/actions` |
+| `POST` | `/v1/decision-previews/{preview_id}/forks` |
+| `GET` | `/v1/forks/{fork_id}` |
+| `POST` | `/v1/decision-previews/{preview_id}/ensembles` |
+| `GET` | `/v1/ensembles/{ensemble_id}` |
+| `GET` | `/v1/ensembles/{ensemble_id}/result` |
 | `POST` | `/v1/bridges/owntracks` (when enabled) |
 
 The four public routes are `/`, `/ledger`, `/health`, and `GET /v1/ledger`. The remaining routes
@@ -876,6 +939,7 @@ The optional OwnTracks route requires its paired enrollment credential.
 - **Timeline bound:** one Gateway process accepts at most 64 **root** Timelines. Forks, identity-preserving imported children and the host Timelines (the Consent Timeline, the Local Principal's authority Timeline and the Erasure Host Timeline) do not consume root capacity. Quota checks use a bounded scalar store seam that stops at quota + 1 and never lists or clones Timeline metadata.
 - **Owner:** `POST /v1/timelines` records the actor its decision admitted as the owner of the new root, so a Local erasure of that actor selects the root and the Forks that inherit its owner; an unprotected composition creates an unowned root. Scenario Room Timelines stay unowned and are never selected by an erasure.
 - **Subject exports:** `POST /v1/me/exports` admits one export of the acting subject's own data, `GET /v1/me/exports/{export_id}` pages its members and `GET /v1/me/exports/{export_id}/members/{member_index}` answers one member's canonical CBOR (`application/cbor`). `export.create` is governed by a consent that lists the data category `export` with purpose `operation` and `export_permitted`; `export.read` is consent-exempt; `export.member.read` re-checks the consent the export was created under. An export is pinned at creation to the Timelines the subject owns (Fork descendants included) with their heads and, when `include` lists `revisions`, to the subject's Preference and OptionSpec revisions; the claim is one `export.request.v1` Event on the host Timeline `exports`, and every read rebuilds the members of that cut, so an erasure shows as a weaker member state on a later read. Builds share one store-wide slot (a second concurrent build is a retryable `429`), run in one store command under a two-second budget (`504` past it), and are bounded by 8 per minute per Principal, 1,024 per store and the export byte limits. The first export of a store publishes a new inventory generation, so outstanding Event cursors then answer `409` `append-conflict`. A build can hold the store executor long enough that another route's command waits past its executor deadline. An `include` of `revisions` pins every Preference and OptionSpec revision of the subject at creation; an erased revision is a structural-only tombstone member. See `contracts/gateway/v1/README.md`, section *Subject exports*.
+- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition installs no EPF1, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
 - **Host Timelines:** no client route reads, appends to or acts on a host Timeline, and a local Fork admission naming one as its parent is refused exactly as for a parent the store does not hold (`404 not-found-or-unavailable` on HTTP, code 4 on the Fork-admission socket).
 - **Event bound:** each Timeline accepts at most 10,000 **owned** Events. A Fork's inherited parent Events remain readable but do not consume its own ceiling. This bounds incremental storage per Timeline without discouraging Forks.
 - **Errors:** every failure, including malformed JSON bodies, unknown paths and unserved methods (`405`), is an RFC 9457 `application/problem+json` body whose `code` is one of the closed families of `problem-types.json` (see the [contract guide](../../contracts/gateway/v1/README.md#problems)). A path under another API major such as `/v2/...` is `400` `unsupported-version`; any other unrouted path is `404` `not-found-or-unavailable`. `detail` wording is not part of the contract.
@@ -911,6 +975,36 @@ Poll and append responses return:
 
 - **`payload`:** decoded JSON when the stored CBOR round-trips as JSON. Versioned actions expose the WAC1 array; byte strings become arrays of bytes. The actor/body placeholders above represent 16 bytes each.
 - **`payload_hex`:** canonical stored bytes as lowercase hex — use when you need the exact CBOR blob.
+
+## Logs and metrics
+
+`serve` writes content-free lines to standard error, one per refused or failed
+request and per successful `POST` (but not a successful OwnTracks one), one when
+a background task changes state, and the line `event=panic` for a panic. A line
+holds only fixed names, numbers and a keyed digest of the first identifier in
+the path, under a key drawn at each start.
+
+```text
+piglor-gateway v=1 event=request req=17 method=POST route=/v1/preferences status=409 code=incompatible-profile took=le_50ms res=none
+piglor-gateway v=1 event=task task=receipt-maintenance state=failed count=0
+```
+
+Every 60 seconds and at a clean stop it replaces
+`/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters and histograms
+in Prometheus text. A full or failing sink drops and counts; it never delays a
+request.
+
+The receipt maintenance is shown by the `piglor_receipt_maintenance_*` series:
+the worker's state, the phase and error class of its last pass, the purge calls,
+batches and receipts of every pass, whether more may remain, whether action
+admission is released, and the age of the last good pass in whole minutes.
+
+The Local and Air-Gapped serve units keep these lines in a journal of the
+Gateway's own, which `journald@pigloros.conf` bounds to about a week and 64 MiB.
+Read it with `journalctl --namespace=pigloros`, and the metrics, as root, with
+`cat /run/pigloros/gateway.metrics.v1`; the file is gone when the service stops.
+Without `/run/pigloros`, as in the owner store or a start by hand, there is one
+`metrics-file` line and no file.
 
 ## Release execution profile table
 

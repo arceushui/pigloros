@@ -1,0 +1,48 @@
+{
+  "name": "fork-intervention-not-intervenable",
+  "operation_id": "createFork",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {
+      "Idempotency-Key": "client-1-22",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "parent_cut": {
+        "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
+        "seq": 3
+      },
+      "horizon_ticks": 120,
+      "profile_id": "deterministic-local-v1",
+      "label": "Ordinary alternative",
+      "interventions": [
+        {
+          "ordinal": 0,
+          "effective_tick": 4,
+          "target_entity_id": "01JC0GATEWAYW90B0DY0000001",
+          "field": "signal_a",
+          "operation": "set",
+          "value_micro": 250000,
+          "rationale": "Raise signal A before the meeting"
+        }
+      ]
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 422,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:admission-rejected",
+      "title": "Admission rejected",
+      "status": 422,
+      "detail": "a target is not intervenable",
+      "instance": "/v1/decision-previews/{preview_id}/forks",
+      "code": "admission-rejected",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

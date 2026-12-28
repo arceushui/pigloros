@@ -21,6 +21,7 @@ use crate::{
     operation::ACTOR_ENTITY_HEADER,
     router,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
+    telemetry::tests::{assert_commits, commits},
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
@@ -596,8 +597,10 @@ async fn an_unsupported_schema_version_or_a_malformed_preference_fails_before_co
     }
     // Nothing above committed: the malformed key was never recorded.
     let body = preference(json!([weight("nature", 1)]));
+    let before = commits(&served.gateway);
     let (status, _) = post(&served, PREFERENCES, SUBJECT, "malformed", &body).await?;
     assert_eq!(status, StatusCode::CREATED);
+    assert_commits(&served.gateway, PREFERENCES, before);
     finish(served).await
 }
 
@@ -679,8 +682,10 @@ async fn a_malformed_option_spec_fails_before_commit() -> TestResult {
             "{body}"
         );
     }
+    let before = commits(&served.gateway);
     let (status, _) = post(&served, OPTION_SPECS, SUBJECT, "malformed", &two_options()).await?;
     assert_eq!(status, StatusCode::CREATED);
+    assert_commits(&served.gateway, OPTION_SPECS, before);
     finish(served).await
 }
 

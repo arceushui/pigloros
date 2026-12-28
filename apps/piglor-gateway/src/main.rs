@@ -49,11 +49,21 @@ use piglor_gateway::profile_serve::{
 };
 use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
 #[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT_STATUS_FILE};
+#[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
+#[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::{
+    ResidentCommandErrorV1, ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1,
+    ResidentOutcomeV1, ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
+};
+#[cfg(target_os = "linux")]
 use piglor_gateway::startup::bind_with_counterfactual_worker;
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
 };
+use piglor_gateway::telemetry::start_sinks;
 #[cfg(target_os = "linux")]
 use piglor_gateway::trust_policy_operator::TrustPolicyOperatorCommandV1;
 #[cfg(target_os = "linux")]
@@ -63,8 +73,12 @@ use piglor_gateway::{
     LedgerWriteMode, OwnTracksOwnerKey,
 };
 use piglor_ledger::LedgerView;
+#[cfg(target_os = "linux")]
+use pos_core::WallTime;
 use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
 use pos_store::StoreConfig;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd as _;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -114,7 +128,7 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -123,11 +137,29 @@ fn handle_run_error(e: &dyn std::error::Error) {
 }
 
 fn main() -> std::process::ExitCode {
-    main_with_args(&std::env::args().collect::<Vec<_>>())
+    let args = std::env::args().collect::<Vec<_>>();
+    install_for_serve(&args, piglor_gateway::telemetry::install_panic_hook);
+    main_with_args(&args)
+}
+
+/// Run `install` when the command of `args` is `serve`.
+fn install_for_serve(args: &[String], install: fn()) {
+    if args.get(1).is_some_and(|command| command == "serve") {
+        install();
+    }
 }
 
 fn main_with_args(args: &[String]) -> std::process::ExitCode {
-    match run_main(args) {
+    if args.get(1).map(String::as_str) == Some("resident-keys") {
+        // Its refusals have exit codes of their own.
+        let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
+        return resident_keys_command(&args[2..], credentials);
+    }
+    run_exit_code(run_main(args))
+}
+
+fn run_exit_code(result: Result<(), RunError>) -> std::process::ExitCode {
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             handle_run_error(error.as_ref());
@@ -275,6 +307,110 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
     }
 }
 
+/// `resident-keys <command>`: prints what the command says and returns its
+/// exit code.
+fn resident_keys_command(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        print_resident_keys(run_resident_keys(arguments, credential_directory)).into()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop((arguments, credential_directory));
+        output_stderr!("Error: resident-keys requires Linux");
+        std::process::ExitCode::FAILURE
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn print_resident_keys(result: Result<ResidentOutcomeV1, ResidentCommandErrorV1>) -> u8 {
+    match result {
+        Ok(outcome) => {
+            output_stdout!("{}", outcome.report);
+            outcome.exit_code
+        }
+        Err(error) => {
+            handle_run_error(&error);
+            error.exit_code()
+        }
+    }
+}
+
+/// Parses a command and runs it.
+#[cfg(target_os = "linux")]
+fn run_resident_keys(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    let command = ResidentKeyCommandV1::parse(arguments)?;
+    run_resident_key_command(&command, credential_directory)
+}
+
+/// A command of a host runs under its own systemd unit, against the fixed
+/// paths; a command of an offline machine runs on the terminal.
+#[cfg(target_os = "linux")]
+fn run_resident_key_command(
+    command: &ResidentKeyCommandV1,
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    match command {
+        ResidentKeyCommandV1::Host(command) => {
+            run_resident_host_command(command, credential_directory)
+        }
+        ResidentKeyCommandV1::Offline(command) => {
+            let mut terminal =
+                ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+            command.execute(terminal.as_mut())
+        }
+    }
+}
+
+/// Gives a command of a host its unit's credential directory and what it runs
+/// with: restoring also needs the terminal.
+#[cfg(target_os = "linux")]
+fn run_resident_host_command(
+    command: &ResidentHostCommandV1,
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    match command {
+        ResidentHostCommandV1::Stopped(command) => on_resident_host(
+            command.credential_directory(),
+            credential_directory,
+            |host| command.execute(host, WallTime::now()),
+        ),
+        ResidentHostCommandV1::Restore(command) => on_resident_host(
+            ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY,
+            credential_directory,
+            |host| {
+                let mut terminal =
+                    ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+                command.execute(host, terminal.as_mut(), WallTime::now())
+            },
+        ),
+    }
+}
+
+/// Runs a command against the host's fixed paths, if its credential directory
+/// is that of its own unit.
+#[cfg(target_os = "linux")]
+fn on_resident_host(
+    unit_directory: &'static str,
+    credential_directory: Option<OsString>,
+    run: impl FnOnce(&ResidentHostV1<'_>) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    let credentials = credential_directory_from(credential_directory, unit_directory)
+        .or(Err(ResidentCommandErrorV1::WrongUnit))?;
+    run(&ResidentHostV1 {
+        credential_directory: &credentials,
+        state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
+        status_file: Path::new(RESIDENT_STATUS_FILE),
+        binding_note: Path::new(RESIDENT_BINDING_NOTE),
+    })
+}
+
 /// Run an offline operator-record command, `owntracks` or
 /// `erasure-admissions`, and print its terminal output.
 fn operator_record_command(command: &str, arguments: &[String]) -> Result<(), RunError> {
@@ -318,6 +454,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
     output_stderr!("  provision-trust-state is available only to its installed systemd unit");
     output_stderr!("  reset-trust-clock is available only to its installed systemd unit");
+    output_stderr!("  resident-keys lists its commands when it is given none");
     Ok(())
 }
 
@@ -1181,7 +1318,9 @@ async fn serve_gateway(
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     // The Local erasure driver and the receipt maintenance run once the
-    // listener is bound and stop before the executor drains.
+    // listener is bound and stop before the executor drains. The log and
+    // metrics writers outlive the drain.
+    let sinks = start_sinks(&gateway);
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(listener.local_addr().unwrap_or(addr));
@@ -1196,28 +1335,26 @@ async fn serve_gateway(
     maintenance.stop().await;
     let shutdown_result = gateway.shutdown().await;
     drop(gateway);
+    drop(sinks);
     finish_run(serve_result, shutdown_result)
         .and_then(|()| stale_binding_exit(mode).map_err(Into::into))
 }
 
+/// The end of a serve that listened. A failure is named by a fixed text,
+/// never by the text of its error.
 fn finish_run<E>(
     serve_result: Result<(), std::io::Error>,
     shutdown_result: Result<(), E>,
-) -> Result<(), RunError>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    match (serve_result, shutdown_result) {
-        (Err(error), _) => Err(Box::new(error)),
-        (Ok(()), Err(error)) => Err(Box::new(error)),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+) -> Result<(), RunError> {
+    let served = serve_result.map_err(|_| "serve-failed");
+    let stopped = shutdown_result.map_err(|_| "shutdown-failed");
+    served.and(stopped).map_err(Into::into)
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod coverage_tests {
-    use super::{finish_run, handle_run_error};
+    use super::{finish_run, handle_run_error, install_for_serve};
     use std::fmt;
 
     trait TestResultExt<T, E> {
@@ -1248,17 +1385,30 @@ mod coverage_tests {
 
     #[test]
     fn finish_run_reports_serve_and_shutdown_failures() {
-        assert!(finish_run(
-            Err(std::io::Error::other("serve")),
-            Ok::<(), std::io::Error>(()),
-        )
-        .is_err());
-        assert!(finish_run(
-            Ok::<(), std::io::Error>(()),
-            Err(std::io::Error::other("shutdown")),
-        )
-        .is_err());
-        assert!(finish_run(Ok::<(), std::io::Error>(()), Ok::<(), std::io::Error>(()),).is_ok());
+        let named = |serve: Result<(), std::io::Error>, shutdown: Result<(), std::io::Error>| {
+            finish_run(serve, shutdown)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let failed = || Err(std::io::Error::other("error text"));
+        assert_eq!(named(failed(), failed()).as_deref(), Some("serve-failed"));
+        assert_eq!(named(Ok(()), failed()).as_deref(), Some("shutdown-failed"));
+        assert_eq!(named(Ok(()), Ok(())), None);
+    }
+
+    #[test]
+    fn only_serve_gets_the_panic_hook() {
+        static INSTALLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn install() {
+            INSTALLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        for command in [&["piglor-gateway"][..], &["piglor-gateway", "provision"]] {
+            let args: Vec<String> = command.iter().map(|arg| (*arg).to_owned()).collect();
+            install_for_serve(&args, install);
+        }
+        assert_eq!(INSTALLED.load(std::sync::atomic::Ordering::SeqCst), 0);
+        install_for_serve(&["piglor-gateway".to_owned(), "serve".to_owned()], install);
+        assert_eq!(INSTALLED.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -1357,6 +1507,17 @@ mod coverage_tests {
             .ok_or("an installation without credentials was accepted")?;
         assert_eq!(unavailable.to_string(), "credential unavailable");
         Ok(())
+    }
+
+    #[test]
+    fn a_run_ends_with_success_or_failure() {
+        let code = |result| format!("{:?}", super::run_exit_code(result));
+        let expected = |code: std::process::ExitCode| format!("{code:?}");
+        assert_eq!(code(Ok(())), expected(std::process::ExitCode::SUCCESS));
+        assert_eq!(
+            code(Err("refused".into())),
+            expected(std::process::ExitCode::FAILURE)
+        );
     }
 
     #[test]
@@ -1936,9 +2097,80 @@ mod tests {
             "advance-trust-policy <absolute-tps1-path>",
             "provision-trust-state <absolute-tps1-path>",
             "reset-trust-clock",
+            "resident-keys <command>",
         ] {
             assert!(USAGE_SYNOPSIS.contains(command), "{command}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_key_commands_run_only_under_their_own_systemd_unit() {
+        let arguments = |arguments: &[&str]| -> Vec<String> {
+            arguments.iter().map(ToString::to_string).collect()
+        };
+        let run = |command: &[&str], credentials: Option<&str>| {
+            run_resident_keys(&arguments(command), credentials.map(OsString::from))
+                .err()
+                .map(|error| error.to_string())
+        };
+        let words = |error: ResidentCommandErrorV1| Some(error.to_string());
+        let status = "/run/credentials/piglor-gateway-resident-keys-status.service";
+        let switch_on = "/run/credentials/piglor-gateway-resident-keys-switch-on.service";
+        assert_eq!(run(&[], None), words(ResidentCommandErrorV1::Usage));
+        for credentials in [None, Some(switch_on)] {
+            assert_eq!(
+                run(&["status"], credentials),
+                words(ResidentCommandErrorV1::WrongUnit)
+            );
+        }
+        // Its own unit passes, and then finds no credential on this machine.
+        assert_eq!(
+            run(&["status"], Some(status)),
+            words(ResidentCommandErrorV1::NoCredential)
+        );
+        let restore_unit = ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY;
+        let checking_key = pos_crypto::resident::text::ResidentSignerTextV1 {
+            holder: pos_core::ResidentHolderV1::Gateway,
+            checking_key: pos_crypto::resident::keys::ResidentSigningSeedV1::from_bytes([3; 32])
+                .checking_key(),
+        }
+        .to_text();
+        let restore = ["restore", "/db", "/place", &checking_key, "none"];
+        assert_eq!(
+            run(&restore, Some(status)),
+            words(ResidentCommandErrorV1::WrongUnit)
+        );
+        assert_eq!(
+            run(&restore, Some(restore_unit)),
+            words(ResidentCommandErrorV1::NoNewCredential)
+        );
+        // Refused for want of a terminal or, run on one, for its path.
+        let offline = run(&["make-recovery-key", "/absent/key"], None);
+        assert!(
+            offline == words(ResidentCommandErrorV1::NoTerminal)
+                || offline == words(ResidentCommandErrorV1::PublicKeyFile)
+        );
+        let process = arguments(&["piglor-gateway", "resident-keys"]);
+        assert_eq!(
+            format!("{:?}", main_with_args(&process)),
+            format!("{:?}", std::process::ExitCode::FAILURE)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_key_commands_have_their_own_exit_codes() {
+        let done = ResidentOutcomeV1 {
+            report: "done".to_owned(),
+            exit_code: 81,
+        };
+        assert_eq!(print_resident_keys(Ok(done)), 81);
+        assert_eq!(
+            print_resident_keys(Err(ResidentCommandErrorV1::NoErasureIdentity)),
+            80
+        );
+        assert_eq!(print_resident_keys(Err(ResidentCommandErrorV1::Usage)), 1);
     }
 
     #[test]
