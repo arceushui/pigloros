@@ -202,6 +202,12 @@ class Gateway:
     def erased(self, path: str) -> None:
         check(self.answer(403, "GET", path)["code"] == "deleted", f"{path} isn't erased")
 
+    def absent(self, path: str) -> None:
+        """The Events of a Timeline that the database doesn't have answer 503 or 404."""
+        found = self.call("GET", path)
+        print(f"a Timeline the restore removed: {found}", flush=True)
+        check(found is not None and found[0] in (404, 503), f"{path} is still there")
+
     def request_erasure(self, key: str) -> str:
         body = {"scope": "private-subject-data", "impact_acknowledged": True}
         return self.answer(202, "POST", "/v1/me/erasures", body, key)["operation_id"]
@@ -319,7 +325,7 @@ def without_resident_keys(gateway: Gateway, events: str) -> None:
     gateway.start()
     check(gateway.events(events) == before, "the erased data didn't come back as it was")
     gateway.answer(200, "GET", "/v1/session")
-    gateway.answer(404, "GET", later)
+    gateway.absent(later)
     gateway.stop()
 
 

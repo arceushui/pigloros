@@ -244,7 +244,9 @@ So go by your record sheet, never by the Gateway alone.
 
 ### What else a restore loses
 
-- Rooms, Events, Preferences, previews, Forks and exports made after the backup.
+- Rooms, Events, Preferences, previews, Forks and exports made after the backup. A client that
+  asks for the Events of a removed Timeline gets `503` `temporarily-unavailable`, not `404`, and
+  may go on retrying.
 - Receipts of actions, previews and erasures made after it. A client that retries such an action
   runs it as a new one.
 

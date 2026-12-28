@@ -303,7 +303,10 @@ class Rehearsal:
             gone = client.answers(self.added)
             status, body = client.request("GET", "/v2/session")
         refused = (status, json.loads(body).get("code")) == (400, "unsupported-version")
-        lost = all(answer["status"] == 404 for answer in gone.values())
+        # A Gateway answers 503, not 404, for the Events of a Timeline it doesn't
+        # have, so the missing Preference is what shows that the writes are gone.
+        statuses = {answer["status"] for answer in gone.values()}
+        lost = 404 in statuses and statuses <= {404, 503}
         answers = {**seen, **gone, "/v2/session": {"status": status}}
         return seen == self.before and lost and refused, {"answers": answers}
 

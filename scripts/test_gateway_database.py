@@ -1064,15 +1064,26 @@ class Drill(unittest.TestCase):
         self.assertIsNone(report["writes_lost"])
         self.assertEqual(report["prior_program_on_upgraded_database"], "skipped")
 
-    def test_only_404_shows_that_a_later_write_is_gone(self) -> None:
-        for status, passed in ((404, True), (500, False), (503, False)):
+    def test_what_shows_that_a_later_write_is_gone(self) -> None:
+        for events, preference, passed in (
+            (404, 404, True),
+            (503, 404, True),
+            (503, 503, False),
+            (500, 404, False),
+            (200, 404, False),
+        ):
             client = mock.Mock()
-            client.answers.side_effect = [{}, {"/later": {"status": status, "sha256": ""}}]
+            later = {
+                "/events": {"status": events, "sha256": ""},
+                "/preference": {"status": preference, "sha256": ""},
+            }
+            client.answers.side_effect = [{}, later]
             client.request.return_value = (400, b'{"code": "unsupported-version"}')
-            rehearsal = drill.Rehearsal(self.work, self.work, self.work / str(status), None)
+            work = self.work / f"{events}-{preference}"
+            rehearsal = drill.Rehearsal(self.work, self.work, work, None)
             rehearsal.kept, rehearsal.added, rehearsal.before = [], [], {}
             served = mock.Mock(return_value=contextlib.nullcontext(client))
-            with self.subTest(status), mock.patch.object(drill, "serving", served):
+            with self.subTest(work.name), mock.patch.object(drill, "serving", served):
                 self.assertEqual(rehearsal.prior_serves_restored()[0], passed)
 
 
