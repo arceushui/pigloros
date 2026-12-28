@@ -458,7 +458,12 @@ fn gateway_app(
     let routes = router_for_addr(
         address,
         AppState {
-            gateway: local_gateway(host, None, binding)?,
+            gateway: local_gateway(
+                host,
+                None,
+                binding,
+                piglor_gateway::PositiveRegistrationV1::Refused,
+            )?,
             ledger_view: LedgerView::default(),
             ledger_write: LedgerWriteMode::Disabled,
         },
