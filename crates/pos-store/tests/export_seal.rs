@@ -120,7 +120,7 @@ const fn revision_key(resource: u8) -> GatewayRevisionKeyV1 {
     )
 }
 
-fn revision_permit(resource: u8) -> GatewayRevisionErasurePermitV1 {
+const fn revision_permit(resource: u8) -> GatewayRevisionErasurePermitV1 {
     GatewayRevisionErasureHostV1::new().authorize_erasure(revision_key(resource))
 }
 

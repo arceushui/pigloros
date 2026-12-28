@@ -1636,6 +1636,14 @@ const fn counted(count: u64, maximum: usize, digest: Option<ErasureReferenceV1>)
     count <= maximum as u64 && digest.is_some() == (count > 0)
 }
 
+/// The count and the digest of one set of an ELGR2.
+fn read_set(
+    count: &Value,
+    digest: &Value,
+) -> Result<(u64, Option<ErasureReferenceV1>), ErasureErrorV1> {
+    Ok((unsigned(count)?, optional_bytes32(digest)?))
+}
+
 impl LocalRecordV1 for LocalErasureGatewayRevisionsV1 {
     const TAG: &'static str = "ELGR2";
     const MAX_BYTES: usize = KIB;
@@ -1654,13 +1662,17 @@ impl LocalRecordV1 for LocalErasureGatewayRevisionsV1 {
     fn read(record: &Value) -> Result<Self, ErasureErrorV1> {
         let [_, _, request, subject, key_count, keys_digest, seal_count, seals_digest] =
             open::<8>(record, Self::TAG)?;
+        let request = bytes32(request)?;
+        let subject = bytes32(subject)?;
+        let (key_count, keys_digest) = read_set(key_count, keys_digest)?;
+        let (seal_count, seals_digest) = read_set(seal_count, seals_digest)?;
         Ok(Self {
-            request: bytes32(request)?,
-            subject: bytes32(subject)?,
-            key_count: unsigned(key_count)?,
-            keys_digest: optional_bytes32(keys_digest)?,
-            seal_count: unsigned(seal_count)?,
-            seals_digest: optional_bytes32(seals_digest)?,
+            request,
+            subject,
+            key_count,
+            keys_digest,
+            seal_count,
+            seals_digest,
         })
     }
 
