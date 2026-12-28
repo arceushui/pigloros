@@ -13,6 +13,7 @@ use crate::{
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::Read as _;
 use std::marker::PhantomData;
@@ -32,6 +33,9 @@ pub const RELEASE_TABLE_SIGNING_ROOT_VERSION_V1: u64 = 1;
 pub const MAX_RELEASE_TABLE_MANIFEST_BYTES_V1: usize = 64 * 1024;
 /// Largest EPF1, dossier, or failure-policy document the loader reads.
 pub const MAX_RELEASE_TABLE_FILE_BYTES_V1: usize = 1024 * 1024;
+/// The declaration of the repository's Draft test profiles, which no row may hold.
+const DRAFT_AUTHORITY: &str =
+    include_str!("../../../fixtures/conformance/support/draft-execution-authority.json");
 
 /// Why a release table input is refused. A refused input fails the build.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -78,6 +82,9 @@ pub enum ReleaseTableErrorV1 {
     /// The two deterministic dossiers name different Git blobs.
     #[error("the deterministic dossiers name different Git blob IDs")]
     GitBlobId,
+    /// A record is one of the repository's Draft test profiles.
+    #[error("{0} is a repository Draft test profile")]
+    Draft(String),
     /// A budget ceiling is above its compiled hard cap.
     #[error("{0}: a budget ceiling is above the compiled hard cap")]
     Budget(String),
@@ -333,9 +340,61 @@ fn read_hashed(
     .map(|()| (bytes, digest))
 }
 
-fn check_budgets(name: &str, epf1: &[u8]) -> Result<(), ReleaseTableErrorV1> {
+/// A decoded record in the shape of a Draft profile declaration.
+fn draft_declaration(profile: &ExecutionProfileV1) -> Value {
+    let classes: Vec<String> = profile
+        .reproducibility_classes
+        .iter()
+        .map(|class| format!("{class:?}"))
+        .collect();
+    json!({
+        "profile_id": profile.profile_id,
+        "semantic_version": profile.semantic_version,
+        "network_allowed": profile.capabilities_and_network.network_allowed,
+        "capability_ids": profile.capabilities_and_network.capability_ids,
+        "reproducibility_classes": classes,
+        "architecture_rules": profile.architecture_rules,
+        "numeric_rules": profile.numeric_rules,
+        "scheduler_driver_order": profile.scheduler_driver_order,
+        "tick_policy": profile.tick_policy,
+        "schemas_and_upcasters": profile.schemas_and_upcasters,
+        "artifact_rules": profile.artifact_rules,
+        "deterministic_budgets": profile.deterministic_budgets,
+        "allowed_operational_differences": profile.allowed_operational_differences,
+        "minimum_evaluator_version": profile.compatibility.minimum_evaluator_version,
+        "maximum_evaluator_version": profile.compatibility.maximum_evaluator_version,
+        "previous_profile_digest": profile.previous_profile_digest,
+    })
+}
+
+#[derive(Deserialize)]
+struct DraftAuthority {
+    execution_profiles: Vec<Value>,
+    replay_execution_profiles: Vec<Value>,
+}
+
+/// Whether the record is a Draft profile, or the declaration cannot be read.
+fn is_draft(profile: &ExecutionProfileV1) -> bool {
+    let declaration = draft_declaration(profile);
+    serde_json::from_str::<DraftAuthority>(DRAFT_AUTHORITY)
+        .ok()
+        .is_none_or(|authority| {
+            authority
+                .execution_profiles
+                .iter()
+                .chain(&authority.replay_execution_profiles)
+                .any(|declared| *declared == declaration)
+        })
+}
+
+/// Check one record on its own: not a Draft profile, and no budget above its cap.
+fn check_record(name: &str, epf1: &[u8]) -> Result<(), ReleaseTableErrorV1> {
     let profile = ExecutionProfileV1::from_canonical_cbor(epf1)
         .map_err(ExecutionProfileRuleErrorV1::InvalidEpf1)?;
+    ensure(
+        !is_draft(&profile),
+        ReleaseTableErrorV1::Draft(name.to_owned()),
+    )?;
     let caps = DETERMINISTIC_BUDGET_HARD_CAPS_V1;
     let limits = [
         caps.memory_bytes,
@@ -425,7 +484,7 @@ fn load_row(
     let genesis_tps1_digest = digest_field(&anchor.genesis_tps1_digest, "genesis_tps1_digest")?;
     let source_tree_id = object_id(&manifest.source_tree_id, "source_tree_id")?;
     let (epf1, epf1_digest) = read_hashed(directory, &row.epf1, row.epf1_blake3.as_deref())?;
-    check_budgets(&row.epf1, &epf1)?;
+    check_record(&row.epf1, &epf1)?;
     let (dossier, dossier_digest) =
         read_hashed(directory, &row.dossier, row.dossier_blake3.as_deref())?;
     let block = parse_dossier(&row.dossier, &dossier)?;
@@ -506,7 +565,7 @@ fn check_table(
 ///
 /// # Errors
 ///
-/// Returns the first broken input, dossier, budget, or table rule.
+/// Returns the first broken input, record, dossier, or table rule.
 pub fn load_release_table_v1(
     directory: &Path,
 ) -> Result<Vec<ReleaseTupleV1<'static>>, ReleaseTableErrorV1> {

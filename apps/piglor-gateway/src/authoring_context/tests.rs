@@ -329,6 +329,7 @@ fn provisioned_gateway(
         test_attach_host(open_sqlite_host(path)?, &binding),
         None,
         &binding,
+        crate::PositiveRegistrationV1::Refused,
     )?;
     let app = router(AppState {
         gateway: gateway.clone(),
@@ -409,6 +410,7 @@ async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -
         test_attach_host(open_sqlite_host(&path)?, &binding),
         None,
         &binding,
+        crate::PositiveRegistrationV1::Refused,
     )?;
     let app_two = router(AppState {
         gateway: gateway_two.clone(),

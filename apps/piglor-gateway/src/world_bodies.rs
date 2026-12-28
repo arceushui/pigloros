@@ -313,6 +313,7 @@ pub fn provision_world_bodies_from_credentials(
         })
 }
 
+// Public so the Fork-admission composition test writes a raw record.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;

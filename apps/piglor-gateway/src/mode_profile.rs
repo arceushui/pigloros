@@ -854,6 +854,7 @@ impl GatewayModeBindingV1 {
 
     /// `authorization` bound to this mode over `host`, whose store must
     /// record this binding.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn bind_host_authorization(
         &self,
         host: &mut ErasureExecutionHostV1,
@@ -881,6 +882,12 @@ impl GatewayModeBindingV1 {
             revocation_current_by_construction: self.profile.record.revocation_freshness
                 == REVOCATION_CURRENT_BY_CONSTRUCTION,
         }
+    }
+
+    /// The bound execution mode.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn mode_id(&self) -> GatewayModeProfileIdV1 {
+        self.profile.id
     }
 
     /// The ADR-058 profile this mode's own Plugin registration selects
@@ -958,6 +965,7 @@ fn bind_verified(
 /// The Gateway error of a failed host binding check: a store bound to
 /// another mode, or unbound, makes this handle stale (the process stops); a
 /// binding that cannot be read is an unavailable store, not a stale one.
+#[cfg(any(test, feature = "test-support"))]
 fn binding_check_error(error: GatewayModeErrorV1) -> crate::GatewayError {
     match error {
         GatewayModeErrorV1::ModeMismatch
