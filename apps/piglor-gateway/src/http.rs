@@ -2044,7 +2044,10 @@ mod tests {
             "../../../contracts/gateway/v1/examples/ledger-read.json"
         ));
         let entries = ledger["response"]["body"]["ledger"].clone();
-        let view = serde_json::from_value(json!({ "entries": entries })).test_ok();
+        let view = LedgerView {
+            entries: serde_json::from_value(entries).test_ok(),
+            ..LedgerView::default()
+        };
         for (app, uri, example) in [
             (spectator_test_app(), "/health", health),
             (test_app_with_ledger_view(view), "/v1/ledger", ledger),
