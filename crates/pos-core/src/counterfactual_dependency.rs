@@ -245,6 +245,10 @@ const EDGE_ARRAY_HEAD: u8 = 0x89;
 const EDGE_PREFIX: [u8; 6] = [0x64, b'I', b'D', b'P', b'1', 0x01];
 const EDGE_DIGEST_DOMAIN: &[u8] = b"PiglorOS.InputDependency.v1";
 const NODE_ARRAY_HEAD: u8 = 0x86;
+/// The CBOR major type of a byte string.
+const BYTES_MAJOR: u8 = 2;
+/// The CBOR major type of an array.
+const ARRAY_MAJOR: u8 = 4;
 /// The CBOR major type of a node owner ID.
 const OWNER_TEXT_MAJOR: u8 = 3;
 /// Edge fields after the source: class, range, authorization, rule, provenance.
@@ -649,6 +653,30 @@ impl DependencyEdgeRecordV1 {
         if bytes.len() > MAX_DEPENDENCY_EDGE_BYTES_V1 || source_digest == Hash::zero() {
             return Err(CounterfactualDependencyErrorV1::FieldOutOfBounds);
         }
+        Self::try_from_consumer_bytes(bytes, consumer).and_then(|edge| {
+            if edge.source_digest == source_digest {
+                Ok(edge)
+            } else {
+                Err(CounterfactualDependencyErrorV1::BindingMismatch)
+            }
+        })
+    }
+
+    /// Verify exact `IDP1` bytes against the consumer and take the source
+    /// digest that the bytes carry.
+    ///
+    /// # Errors
+    /// Returns `FieldOutOfBounds` above [`MAX_DEPENDENCY_EDGE_BYTES_V1`] or for
+    /// a zero source digest; `InvalidEncoding`, `UnsupportedVersion` or
+    /// `BindingMismatch` as [`Self::try_from_canonical`] does for the bytes and
+    /// the consumer.
+    pub fn try_from_consumer_bytes(
+        bytes: Vec<u8>,
+        consumer: DependencyNodeCoordinateV1,
+    ) -> DependencyResult<Self> {
+        if bytes.len() > MAX_DEPENDENCY_EDGE_BYTES_V1 {
+            return Err(CounterfactualDependencyErrorV1::FieldOutOfBounds);
+        }
         let expected_consumer = consumer.encoded();
         let verified = bytes
             .strip_prefix(&[EDGE_ARRAY_HEAD])
@@ -664,14 +692,14 @@ impl DependencyEdgeRecordV1 {
                     .ok_or(CounterfactualDependencyErrorV1::BindingMismatch)
             })
             .and_then(edge_fields)
-            .and_then(|(extracted, authorization)| {
-                if extracted == source_digest {
-                    Ok(authorization)
+            .and_then(|(source_digest, authorization)| {
+                if source_digest == Hash::zero() {
+                    Err(CounterfactualDependencyErrorV1::FieldOutOfBounds)
                 } else {
-                    Err(CounterfactualDependencyErrorV1::BindingMismatch)
+                    Ok((source_digest, authorization))
                 }
             });
-        verified.map(|authorization| Self {
+        verified.map(|(source_digest, authorization)| Self {
             digest: edge_digest(&bytes),
             bytes,
             consumer,
@@ -854,8 +882,9 @@ impl TickDependencyRecordV1 {
     /// `NonCanonicalOrder` or `DuplicateIdentity`
     /// for unordered or repeated nodes, repeated node digests, or unordered
     /// or repeated edges; `UnknownConsumer` for an edge whose consumer is not
-    /// a node of the record; and `UndeclaredInput` for an edge whose source
-    /// its consumer did not declare.
+    /// a node of the record; `BindingMismatch` for an edge of a root-class
+    /// consumer, because a root node has no edges; and `UndeclaredInput` for
+    /// an edge whose source its consumer did not declare.
     pub fn try_new(
         tick: u64,
         origin: RecordedNodeOriginV1,
@@ -1032,11 +1061,54 @@ fn check_edge(
         .filter(|node| node.coordinate == edge.consumer)
         .ok_or(CounterfactualDependencyErrorV1::UnknownConsumer)
         .and_then(|node| {
+            if node.class.is_root() {
+                Err(CounterfactualDependencyErrorV1::BindingMismatch)
+            } else {
+                Ok(node)
+            }
+        })
+        .and_then(|node| {
             node.input_digests
                 .binary_search(&edge.source_digest)
                 .map(drop)
                 .or(Err(CounterfactualDependencyErrorV1::UndeclaredInput))
         })
+}
+
+/// The CBOR array of the byte strings of one stored row's sealed columns, in
+/// the order of the schema.
+#[must_use]
+pub fn encode_row_values_v1(values: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_head(&mut out, ARRAY_MAJOR, values.len() as u64);
+    for value in values {
+        encode_bytes(&mut out, value, BYTES_MAJOR);
+    }
+    out
+}
+
+/// The `N` byte strings that [`encode_row_values_v1`] encoded, or `None` for
+/// any other bytes.
+#[must_use]
+pub fn decode_row_values_v1<const N: usize>(bytes: &[u8]) -> Option<[Vec<u8>; N]> {
+    let mut cursor = CborCursor::new(bytes);
+    let count = cursor.head(ARRAY_MAJOR).ok();
+    let mut values = Vec::new();
+    while let Some(value) = read_row_value(&mut cursor) {
+        values.push(value);
+    }
+    let complete = count == Some(N as u64) && cursor.is_finished();
+    <[Vec<u8>; N]>::try_from(values).ok().filter(|_| complete)
+}
+
+/// The next byte string of a row's values, if one follows.
+fn read_row_value(cursor: &mut CborCursor<'_>) -> Option<Vec<u8>> {
+    cursor
+        .head(BYTES_MAJOR)
+        .ok()
+        .and_then(|length| usize::try_from(length).ok())
+        .and_then(|length| cursor.take(length).ok())
+        .map(<[u8]>::to_vec)
 }
 
 /// A page position: the key of the last row a page returned.
@@ -1568,4 +1640,74 @@ pub trait CounterfactualDependencyReadPortV1 {
         &self,
         scope: DependencyReadScopeV1,
     ) -> Result<u64, CounterfactualStoreErrorV1>;
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::counterfactual_store::test_fixtures::{
+        class_row, coord, edge_row, hash, node_row, ok,
+    };
+
+    type DepError = CounterfactualDependencyErrorV1;
+
+    const PROVISIONAL: RecordedNodeOriginV1 = RecordedNodeOriginV1::Provisional;
+
+    #[test]
+    fn row_values_round_trip_and_refuse_other_bytes() {
+        let encoded = encode_row_values_v1(&[b"one", b""]);
+        assert_eq!(encoded, [0x82, 0x43, b'o', b'n', b'e', 0x40]);
+        assert_eq!(
+            decode_row_values_v1::<2>(&encoded),
+            Some([b"one".to_vec(), Vec::new()])
+        );
+        assert_eq!(decode_row_values_v1::<1>(&encoded), None);
+        assert_eq!(decode_row_values_v1::<3>(&encoded), None);
+        let longer = [encoded.as_slice(), &[0]].concat();
+        for bytes in [&encoded[..4], longer.as_slice(), &[0x41, b'a'], &[]] {
+            assert_eq!(decode_row_values_v1::<2>(bytes), None, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn an_edge_gives_the_source_digest_that_its_bytes_carry() {
+        let consumer = coord(17, "a", 1);
+        let edge = edge_row(&consumer, &coord(10, "w", 50));
+        let bytes = edge.as_bytes().to_vec();
+        let read = DependencyEdgeRecordV1::try_from_consumer_bytes(bytes, consumer.clone());
+        assert_eq!(read, Ok(edge));
+        let oversized = vec![0; MAX_DEPENDENCY_EDGE_BYTES_V1 + 1];
+        assert_eq!(
+            DependencyEdgeRecordV1::try_from_consumer_bytes(oversized, consumer.clone()),
+            Err(DepError::FieldOutOfBounds)
+        );
+        let edge = edge_row(&consumer, &coord(10, "w", 50));
+        let mut zeroed = edge.as_bytes().to_vec();
+        let digest = hash(50);
+        let at = ok(zeroed
+            .windows(32)
+            .rposition(|window| window == digest.as_bytes())
+            .ok_or("no source digest"));
+        zeroed[at..at + 32].fill(0);
+        assert_eq!(
+            DependencyEdgeRecordV1::try_from_consumer_bytes(zeroed, consumer),
+            Err(DepError::FieldOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn a_root_node_has_no_edges() {
+        for class in RecordedDependencyClassV1::ALL {
+            let consumer = coord(17, "a", 1);
+            let source = coord(10, "w", 50);
+            let edge = edge_row(&consumer, &source);
+            let node = class_row(consumer, class, PROVISIONAL, vec![hash(50)]);
+            let built = TickDependencyRecordV1::try_new(17, PROVISIONAL, vec![node], vec![edge]);
+            let refused = class.is_root().then_some(DepError::BindingMismatch);
+            assert_eq!(built.err(), refused, "{class:?}");
+        }
+        let lone = node_row(coord(17, "a", 1), PROVISIONAL, Vec::new());
+        assert!(TickDependencyRecordV1::try_new(17, PROVISIONAL, vec![lone], Vec::new()).is_ok());
+    }
 }
