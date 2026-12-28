@@ -139,7 +139,7 @@ fn a_ticks_rows_open_under_the_salt_that_sealed_them() -> TestResult {
     };
     let row = PersonTickRowRefV1 {
         table: PersonTickTableV1::Nodes,
-        row_key: &[PersonKeyRefV1::Integer(1)],
+        row_key: &[PersonKeyColumnV1::Integer(1)],
         position: 0,
     };
     let mut writer = key.seal_tick(&tick)?;
