@@ -57,7 +57,11 @@ pub(super) fn verify(root: &Path) -> Result<VerifiedBundleClosureV1, BundleClosu
         .and_then(|folder| {
             let folder = fs::File::from(folder);
             read_manifest(&folder).and_then(|(text, manifest)| {
-                let listed = manifest.files.iter().map(|file| file.path.as_str()).collect();
+                let listed = manifest
+                    .files
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .collect();
                 refuse_unlisted(&folder, "", &listed)?;
                 let member_digests = manifest
                     .files
@@ -81,9 +85,7 @@ fn open_below(folder: &fs::File, path: &str) -> io::Result<fs::File> {
             .map_err(io::Error::from)
     };
     match path.split_once('/') {
-        Some((first, rest)) => {
-            open(first, FOLDER_FLAGS).and_then(|next| open_below(&next, rest))
-        }
+        Some((first, rest)) => open(first, FOLDER_FLAGS).and_then(|next| open_below(&next, rest)),
         None => open(path, FILE_FLAGS),
     }
 }
@@ -163,7 +165,10 @@ fn check_manifest(manifest: &ManifestV1) -> Option<&'static str> {
             (1..=MAX_FILES).contains(&manifest.files.len()),
             "lists no file or more than 2048",
         ),
-        (ascending, "does not list its paths in strictly ascending order"),
+        (
+            ascending,
+            "does not list its paths in strictly ascending order",
+        ),
         (
             manifest.files.iter().all(|file| is_listable(&file.path)),
             "lists a path it may not list",
@@ -268,10 +273,7 @@ fn open_at_folder(folder: &fs::File, name: &str) -> io::Result<fs::File> {
 
 /// The digest of the listed `file`, read from one open file and no further
 /// than one byte past its listed size.
-fn check_listed(
-    folder: &fs::File,
-    file: &ListedFileV1,
-) -> Result<[u8; 32], BundleClosureErrorV1> {
+fn check_listed(folder: &fs::File, file: &ListedFileV1) -> Result<[u8; 32], BundleClosureErrorV1> {
     let path = file.path.as_str();
     open_member(folder, path).and_then(|open| {
         let mut hasher = blake3::Hasher::new();

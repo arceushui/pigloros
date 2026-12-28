@@ -437,7 +437,10 @@ fn the_test_keys_are_those_of_the_seeds_and_the_draft_authority() -> TestResult 
     let mut derived = vec![hex_digest(&DRAFT_TRUST_POLICY_OPERATOR_KEY_V1)];
     for entry in std::fs::read_dir(trust)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "seed") {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "seed")
+        {
             let seed = decode_hex_digest(std::fs::read_to_string(path)?.trim_end())
                 .ok_or("a seed is not 64 hex digits")?;
             let key = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();

@@ -1174,9 +1174,7 @@ pub(crate) fn refuse_principal_network_v1(
 }
 
 /// Refuse an operation the Air-Gapped mode never composes.
-pub(crate) fn refuse_air_gapped(
-    mode: GatewayModeProfileIdV1,
-) -> Result<(), GatewayModeErrorV1> {
+pub(crate) fn refuse_air_gapped(mode: GatewayModeProfileIdV1) -> Result<(), GatewayModeErrorV1> {
     refuse(
         matches!(mode, GatewayModeProfileIdV1::AirGapped),
         GatewayModeErrorV1::RefusedInMode,

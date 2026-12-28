@@ -172,7 +172,11 @@ fn every_difference_from_the_manifest_names_the_file() -> TestResult {
             "sbom.cdx.json",
             LINK_OR_SPECIAL,
         ),
-        (|root| link_out(root, "contract"), "contract", LINK_OR_SPECIAL),
+        (
+            |root| link_out(root, "contract"),
+            "contract",
+            LINK_OR_SPECIAL,
+        ),
         (
             |root| pipe(&root.join("sbom.cdx.json")),
             "sbom.cdx.json",
@@ -291,7 +295,9 @@ fn a_bundle_version_is_three_short_numbers() {
 #[test]
 fn a_manifest_lists_between_one_and_2048_files_in_order() {
     let count = Some("lists no file or more than 2048");
-    let names: Vec<_> = (0..=MAX_FILES).map(|index| format!("f{index:05}")).collect();
+    let names: Vec<_> = (0..=MAX_FILES)
+        .map(|index| format!("f{index:05}"))
+        .collect();
     let names: Vec<_> = names.iter().map(String::as_str).collect();
     assert_eq!(reason_of(&listing(&[])), count);
     assert_eq!(reason_of(&listing(&names[..MAX_FILES])), None);
@@ -306,12 +312,7 @@ fn a_manifest_lists_between_one_and_2048_files_in_order() {
 #[test]
 fn a_manifest_lists_only_plain_paths() {
     let longest = "a".repeat(MAX_PATH_BYTES);
-    for path in [
-        "a",
-        "A-z_0.9/..a/b..",
-        "a/manifest.json",
-        longest.as_str(),
-    ] {
+    for path in ["a", "A-z_0.9/..a/b..", "a/manifest.json", longest.as_str()] {
         assert_eq!(reason_of(&listing(&[path])), None, "{path}");
     }
     let too_long = "a".repeat(MAX_PATH_BYTES + 1);
@@ -343,7 +344,11 @@ fn a_manifest_lists_lower_case_digests_and_at_most_256_mib() {
     };
     assert_eq!(of(&digest, [1, 2]), None);
     let bad = Some("lists a digest that is not 64 lower-case hex digits");
-    for wrong in [digest.to_uppercase(), digest[1..].to_owned(), "ag".repeat(32)] {
+    for wrong in [
+        digest.to_uppercase(),
+        digest[1..].to_owned(),
+        "ag".repeat(32),
+    ] {
         assert_eq!(of(&wrong, [1, 2]), bad, "{wrong}");
     }
     let large = Some("lists more than 256 MiB");
