@@ -418,7 +418,7 @@ impl Host {
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let mut host = self.world.host(erasure.composition())?;
         let started = erasure.hold_resident_keys(&mut host)?.start(&mut host);
-        let gateway = local_gateway(host, None, &binding)?;
+        let gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
         let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
         Ok(Serving {
             app: router(state_of(&gateway)),
@@ -2075,6 +2075,9 @@ async fn a_copy_that_cant_be_noted_is_not_confirmed() -> TestResult {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or("no write job")?;
+        // Closing the directory during the write of the first keys would close
+        // the holder.
+        eventually!("no key was made", !host.key_file()?.shared.keys.is_empty());
 
         fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
         write();

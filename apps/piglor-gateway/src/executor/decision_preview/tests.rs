@@ -1080,7 +1080,7 @@ fn an_undecodable_room_is_the_internal_arm() -> TestResult {
 #[test]
 fn the_profile_gate_needs_an_installed_servable_profile() -> TestResult {
     for (mode, profile_id, served) in [
-        (GatewayModeProfileIdV1::Local, "replay-v1", true),
+        (GatewayModeProfileIdV1::Local, "replay-v1", false),
         (
             GatewayModeProfileIdV1::Local,
             "deterministic-local-v1",
@@ -1093,7 +1093,7 @@ fn the_profile_gate_needs_an_installed_servable_profile() -> TestResult {
             false,
         ),
         (GatewayModeProfileIdV1::Local, "live-air-gapped-v1", false),
-        (GatewayModeProfileIdV1::AirGapped, "replay-v1", true),
+        (GatewayModeProfileIdV1::AirGapped, "replay-v1", false),
         (
             GatewayModeProfileIdV1::AirGapped,
             "deterministic-air-gapped-v1",
@@ -1120,11 +1120,17 @@ fn the_profile_gate_needs_an_installed_servable_profile() -> TestResult {
         profile_id: "deterministic-air-gapped-v1".to_owned(),
         ..request.clone()
     };
+    let replay = PreviewRequestV1 {
+        profile_id: "replay-v1".to_owned(),
+        ..request.clone()
+    };
     for (request, installed) in [
         // No installed EPF1, as the release composition answers.
         (&request, None),
         // A port answering for another profile.
         (&request, Some(("replay-v1".to_owned(), PROFILE_DIGEST))),
+        // Installed, but no Decision Preview is served under it.
+        (&replay, Some(("replay-v1".to_owned(), PROFILE_DIGEST))),
         // Installed, but not servable in the bound Local mode.
         (
             &air_gapped,

@@ -444,7 +444,12 @@ async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
     )?;
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
     {
-        let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
+        let gateway = local_gateway(
+            test_attach_host(host, &binding),
+            None,
+            &binding,
+            crate::PositiveRegistrationV1::Refused,
+        )?;
         let app = router(state_of(&gateway));
         let preference = json!({
             "schema_version": 1,

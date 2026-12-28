@@ -35,7 +35,7 @@
       "statuses": [
         409
       ],
-      "description": "The request binds an execution or conformance profile this deployment cannot serve, or would store a person's content on a deployment that holds no resident keys to encrypt it."
+      "description": "The request binds an execution or conformance profile this deployment cannot serve; or it is an action under the Gateway's live profile, which the request does not name, while the current trust policy refuses that profile; or it would store a person's content on a deployment that holds no resident keys to encrypt it."
     },
     {
       "code": "unauthenticated",

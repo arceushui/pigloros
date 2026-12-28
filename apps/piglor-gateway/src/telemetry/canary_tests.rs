@@ -75,6 +75,7 @@ fn served(directory: &tempfile::TempDir, mode: GatewayModeProfileIdV1) -> TestRe
         test_attach_host(host, &binding),
         None,
         &binding,
+        crate::PositiveRegistrationV1::Refused,
     )?)
 }
 

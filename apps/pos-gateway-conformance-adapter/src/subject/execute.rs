@@ -196,7 +196,15 @@ fn authorized_gateway(
         .and_then(|mut host| {
             bind_mode(&mut host, id)
                 .filter(|_| !composition.holds_erasure() || hold_fixture_subject(&mut host))
-                .and_then(|mode| local_gateway(host, None, &mode).ok())
+                .and_then(|mode| {
+                    local_gateway(
+                        host,
+                        None,
+                        &mode,
+                        piglor_gateway::PositiveRegistrationV1::Refused,
+                    )
+                    .ok()
+                })
         })
         .map(|gateway| (gateway, Some(store)))
 }
