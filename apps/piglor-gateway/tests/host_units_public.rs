@@ -13,17 +13,21 @@ mod tests {
         include_str!("../../../deploy/systemd/drop-ins/air-gapped-local-erasure.conf");
     const ERASURE_PROVISION: &str =
         include_str!("../../../deploy/systemd/piglor-gateway-local-erasure-provision.service");
+    const PRINCIPAL_PROVISION: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-local-principal-provision.service");
     const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
     const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
-    const SERVE_UNIT: [&str; 13] = [
+    const SERVE_UNIT: [&str; 15] = [
         "Type=exec",
         "User=pigloros",
         "Group=pigloros",
         "UMask=0007",
         "StateDirectory=pigloros",
         "StateDirectoryMode=0700",
+        "RuntimeDirectory=pigloros",
+        "RuntimeDirectoryMode=0750",
         "NoNewPrivileges=yes",
         "PrivateMounts=yes",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
@@ -32,6 +36,11 @@ mod tests {
         "ProtectSystem=strict",
         "WantedBy=multi-user.target",
     ];
+
+    /// The path is relative, so a host without resident keys starts without
+    /// the file. An absolute one would stop the unit.
+    const RESIDENT_KEYS: &str =
+        "LoadCredentialEncrypted=pigloros.resident-keys:pigloros.resident-keys.cred";
 
     fn require(unit: &str, required: &[&str]) {
         let lines = unit.lines().collect::<Vec<_>>();
@@ -70,7 +79,7 @@ mod tests {
                     "ReadWritePaths=/run/pigloros"
                 ]
             );
-            require_credentials(unit, &[]);
+            assert_eq!(starting_with(unit, "LoadCredential"), [RESIDENT_KEYS]);
             assert_eq!(
                 starting_with(unit, "RuntimeDirectory"),
                 ["RuntimeDirectory=pigloros", "RuntimeDirectoryMode=0750"]
@@ -137,15 +146,10 @@ mod tests {
             starting_with(FORK, "ExecStart"),
             ["ExecStart=", serve.as_str()]
         );
-        require(
-            FORK,
-            &[
-                "[Service]",
-                "RuntimeDirectory=pigloros",
-                "RuntimeDirectoryMode=0750",
-                "ReadWritePaths=/run/pigloros",
-            ],
-        );
+        require(FORK, &["[Service]"]);
+        // The serve unit has the socket's directory already.
+        assert!(starting_with(FORK, "RuntimeDirectory").is_empty());
+        assert!(starting_with(FORK, "ReadWritePaths").is_empty());
     }
 
     #[test]
@@ -182,5 +186,43 @@ mod tests {
             starting_with(ERASURE_PROVISION, "ExecStart"),
             ["ExecStart=/usr/bin/piglor-gateway provision-local-erasure /var/lib/pigloros/gateway.db --issued-by ${PIGLOR_ERASURE_ROOT} --signer-owner pigloros.local-erasure-signer --out /var/lib/pigloros/local-erasure-bundle.elb1"]
         );
+    }
+
+    /// The document is loaded by its path, so it has to be there. The other
+    /// credentials are loaded by name, so the unit also runs before they exist.
+    #[test]
+    fn the_principal_unit_loads_the_document_and_the_credentials_that_come_later() {
+        let document = credential("pigloros.local-principal");
+        let later = [
+            "pigloros.gateway-revocation-signer",
+            "pigloros.resident-keys",
+            "pigloros.local-erasure-bundle",
+            "pigloros.local-erasure-bundle-signature",
+            "pigloros.release-trust",
+        ]
+        .map(|name| format!("LoadCredentialEncrypted={name}:{name}.cred"));
+        let mut expected = vec![document.as_str()];
+        expected.extend(later.iter().map(String::as_str));
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "LoadCredential"),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_principal_unit_stops_the_gateway_and_leaves_its_runtime_directory_alone() {
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "Conflicts="),
+            ["Conflicts=piglor-gateway.service"]
+        );
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "Before="),
+            ["Before=piglor-gateway.service"]
+        );
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "ExecStart="),
+            ["ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db"]
+        );
+        assert!(starting_with(PRINCIPAL_PROVISION, "RuntimeDirectory").is_empty());
     }
 }

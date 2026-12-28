@@ -4,6 +4,7 @@
 mod codec;
 mod rules;
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use aes_gcm_siv::{AeadInOut, Aes256GcmSiv, KeyInit};
@@ -254,17 +255,19 @@ impl ResidentKeyFileV1 {
     /// still to be written.
     #[must_use]
     pub fn counted_len(&self) -> usize {
+        // Both lists can be very long, so the notes are looked up in a set.
+        let noted: BTreeSet<u64> = self
+            .host
+            .first_held
+            .iter()
+            .map(|note| note.number)
+            .collect();
         let mut unnoted: Vec<u64> = self
             .shared
             .log
             .iter()
             .map(|entry| entry.number)
-            .filter(|number| {
-                self.host
-                    .first_held
-                    .iter()
-                    .all(|note| note.number != *number)
-            })
+            .filter(|number| !noted.contains(number))
             .collect();
         unnoted.sort_unstable();
         unnoted.dedup();

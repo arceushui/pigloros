@@ -1,5 +1,6 @@
 //! Ready keys, keys kept out of the copy, assigning, lending and the backup.
 
+use pos_core::{KeyIdentityV1, KeyRoleV1, Kind, Seq};
 use pos_crypto::resident::key_file::{ResidentCopyNoteV1, ResidentLogEntryV1};
 
 use super::*;
@@ -24,6 +25,43 @@ fn nothing_is_made_or_lent_before_the_start_has_finished() -> TestResult {
         Err(refused)
     );
     assert_eq!(holder.drop_due_entries(now(), None), Err(refused));
+    assert_eq!(holder.reserved_material_digest([1; 16]), Err(refused));
+    Ok(())
+}
+
+#[test]
+fn only_a_reserved_key_tells_its_fingerprint() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    holder.make_keys()?;
+    let first = holder.take_ready(ROOM)?.ok_or("no key")?;
+    let second = holder.take_ready(ROOM)?.ok_or("no key")?;
+    let digest = holder.reserved_material_digest(first)?;
+    let entries = holder.content.shared.keys.iter();
+    let own: Vec<Hash> = entries
+        .filter(|entry| entry.key.id() == first)
+        .map(|entry| entry.key.material_digest())
+        .collect();
+    assert_eq!(own, [digest]);
+    assert_ne!(holder.reserved_material_digest(second)?, digest);
+    let unknown = Err(ResidentKeyErrorV1::UnknownKey);
+    holder.give_back(second);
+    assert_eq!(holder.reserved_material_digest(second), unknown);
+    holder.mark_handed_out(first)?;
+    assert_eq!(holder.reserved_material_digest(first), unknown);
+    Ok(())
+}
+
+#[test]
+fn it_says_whether_anything_stands_under_the_key_files_name() -> TestResult {
+    let directory = state()?;
+    assert!(!config(&directory).key_file_there());
+    fs::write(key_path(&directory), b"not a key file")?;
+    assert!(config(&directory).key_file_there());
+    // A name that can't be looked up counts as there.
+    let mut settings = config(&directory);
+    settings.state_directory = key_path(&directory);
+    assert!(settings.key_file_there());
     Ok(())
 }
 
@@ -246,6 +284,19 @@ fn no_new_key_passes_the_size_bounds() -> TestResult {
 }
 
 #[test]
+fn every_write_of_the_file_is_counted() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    let before = holder.writes();
+    assert!(holder.make_keys()? > 0);
+    assert_eq!(holder.writes(), before + 1);
+    // No role is low now, so nothing is written.
+    assert_eq!(holder.make_keys()?, 0);
+    assert_eq!(holder.writes(), before + 1);
+    Ok(())
+}
+
+#[test]
 fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult {
     let directory = state()?;
     let mut holder = created(&directory, false)?;
@@ -262,5 +313,101 @@ fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult
     holder.mark_handed_out(key_id)?;
     holder.destroy(erasure(1, Vec::new())?, now(), now())?;
     assert_eq!(holder.facts().log.len(), 2);
+    Ok(())
+}
+
+/// The Event that records a consent grant of [`person`].
+fn grant_event() -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
+        identity: KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 1),
+        origin_timeline_id: TimelineId::from_ulid(Ulid::from_bytes([1; 16])),
+        event_id: EventId::from_ulid(Ulid::from_bytes([2; 16])),
+        origin_logical_seq: Seq::from_u64(1),
+        entity_id: person(),
+        event_type: Kind::new("consent.granted.v1"),
+        schema_version: 1,
+        wall_time: now(),
+        causation_id: None,
+        correlation_id: None,
+    }
+}
+
+#[test]
+fn one_person_data_key_seals_and_opens_a_consent_purpose() -> TestResult {
+    let state = state()?;
+    let settings = ResidentKeyConfigV1 {
+        roles: vec![ResidentRoleV1::PersonData, ROOM],
+        ..config(&state)
+    };
+    let mut holder = ResidentKeyHolder::create(settings, file_key(), None)?;
+    start(&mut holder)?;
+    let key_id = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let room_key = handed_out(&mut holder, ROOM)?;
+    let event = grant_event();
+    let sealed = holder.with_keys(&[key_id], |keys| {
+        keys.seal_consent_purpose(2, &event, b"header", b"words")
+    })??;
+    assert_eq!((sealed.subject_id(), sealed.epoch()), (person(), 2));
+    assert_eq!(sealed.key_use(), SubjectKeyUseV1::Bootstrap);
+    assert_eq!(sealed.field_tag(), "purpose");
+    let opened = holder.with_keys(&[key_id], |keys| {
+        keys.open_consent_purpose(&sealed, &event, b"header")
+    })??;
+    assert_eq!(opened.as_slice(), b"words");
+    let refused = PersonRecordErrorV1::ContextMismatch { ordinal: 3 };
+    let other_role = holder.with_keys(&[room_key], |keys| {
+        keys.seal_consent_purpose(2, &event, b"header", b"words")
+    })?;
+    assert_eq!(other_role.err(), Some(refused));
+    let other_role = holder.with_keys(&[room_key], |keys| {
+        keys.open_consent_purpose(&sealed, &event, b"header")
+    })?;
+    assert_eq!(other_role.err(), Some(refused));
+    Ok(())
+}
+
+#[test]
+fn one_person_data_key_seals_and_opens_a_persons_row() -> TestResult {
+    let state = state()?;
+    let settings = ResidentKeyConfigV1 {
+        roles: vec![ResidentRoleV1::PersonData, ROOM],
+        ..config(&state)
+    };
+    let mut holder = ResidentKeyHolder::create(settings, file_key(), None)?;
+    start(&mut holder)?;
+    let key_id = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let other = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let room_key = handed_out(&mut holder, ROOM)?;
+    let revision = GatewayRevisionKeyV1::new(
+        pos_core::GatewayRevisionKindV1::Preference,
+        [7; 16],
+        NonZeroU64::MIN,
+    );
+    let row = holder.with_keys(&[key_id], |keys| {
+        keys.seal_person_row(person(), 1, revision, b"words")
+    })??;
+    assert_eq!((row.person_id(), row.epoch()), (person(), 1));
+    let opened = holder.with_keys(&[key_id], |keys| {
+        keys.open_person_row(person(), 1, revision, row.as_bytes())
+    })??;
+    assert_eq!(opened.as_slice(), b"words");
+    let elsewhere = holder.with_keys(&[other], |keys| {
+        keys.open_person_row(person(), 1, revision, row.as_bytes())
+    })?;
+    assert_eq!(
+        elsewhere.err(),
+        Some(PersonRecordErrorV1::AuthenticationFailed)
+    );
+    let refused = PersonRecordErrorV1::ContextMismatch { ordinal: 3 };
+    for lent in [vec![room_key], vec![key_id, other]] {
+        let sealed = holder.with_keys(&lent, |keys| {
+            keys.seal_person_row(person(), 1, revision, b"words")
+        })?;
+        assert_eq!(sealed.err(), Some(refused));
+        let opened = holder.with_keys(&lent, |keys| {
+            keys.open_person_row(person(), 1, revision, row.as_bytes())
+        })?;
+        assert_eq!(opened.err(), Some(refused));
+    }
     Ok(())
 }

@@ -18,6 +18,7 @@ use pos_core::{
 };
 
 use super::MemoryStore;
+use crate::resident_keys::person::ensure_sealed_revision;
 
 /// The idempotency identity of one request: Principal, family and key
 /// digest.
@@ -68,12 +69,27 @@ impl MemoryGatewayRevisionsV1 {
         if let Some(tombstone) = tombstone {
             self.states
                 .insert(key, GatewayRevisionStateV1::Erased(tombstone));
-            self.requests
-                .values_mut()
-                .filter(|(revision, _)| *revision == key)
-                .for_each(|(_, digest)| *digest = ERASED_GATEWAY_REVISION_REQUEST_DIGEST);
+            clear_request_digest(&mut self.requests, key);
         }
         tombstone
+    }
+
+    /// Replace every stored revision of `subject` with its tombstone, and
+    /// answer how many there were.
+    pub(super) fn erase_subject(&mut self, subject: EntityId) -> usize {
+        let mut erased = 0;
+        for (key, state) in &mut self.states {
+            let GatewayRevisionStateV1::Present(record) = state else {
+                continue;
+            };
+            let tombstone = *record.tombstone();
+            if tombstone.subject() == subject {
+                *state = GatewayRevisionStateV1::Erased(tombstone);
+                clear_request_digest(&mut self.requests, *key);
+                erased += 1;
+            }
+        }
+        erased
     }
 
     /// The answer to a retry of a stored request.
@@ -86,16 +102,19 @@ impl MemoryGatewayRevisionsV1 {
         replay_gateway_revision_v1(self.states.get(key).cloned(), *request_digest, draft)
     }
 
-    /// Admit a fresh request under `mode` and record it.
+    /// Admit a fresh request under `mode` and record it, unless `sealed`
+    /// refuses its content.
     fn admit(
         &mut self,
         identity: RequestIdentityV1,
         draft: &GatewayRevisionDraftV1,
         mode: GatewayModeBindingRecordV1,
+        sealed: Result<(), GatewayRevisionErrorV1>,
     ) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1> {
         let parent = draft.parent_key().and_then(|key| self.states.get(&key));
         let head = self.head(draft.idempotency().kind(), draft.resource_id());
         admit_gateway_revision_v1(draft, parent, head)
+            .and(sealed)
             .and_then(|()| ensure_gateway_revision_capacity_v1(self.subject_count(draft.subject())))
             .map(|()| {
                 *self.subject_counts.entry(draft.subject()).or_default() += 1;
@@ -110,21 +129,59 @@ impl MemoryGatewayRevisionsV1 {
     }
 }
 
+/// Clear the request digest that the idempotency record of `key` kept.
+fn clear_request_digest(
+    requests: &mut BTreeMap<RequestIdentityV1, StoredRequestV1>,
+    key: GatewayRevisionKeyV1,
+) {
+    requests
+        .values_mut()
+        .filter(|(revision, _)| *revision == key)
+        .for_each(|(_, digest)| *digest = ERASED_GATEWAY_REVISION_REQUEST_DIGEST);
+}
+
+/// The idempotency identity that `draft` is recorded under.
+const fn identity_of(draft: &GatewayRevisionDraftV1) -> RequestIdentityV1 {
+    let request = draft.idempotency();
+    (request.principal_id(), request.kind(), request.key_digest())
+}
+
 impl GatewayRevisionPortV1 for MemoryStore {
     fn commit_gateway_revision(
         &mut self,
         draft: GatewayRevisionDraftV1,
     ) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1> {
-        let request = draft.idempotency();
-        let identity = (request.principal_id(), request.kind(), request.key_digest());
+        let identity = identity_of(&draft);
         let revisions = &mut self.gateway_revisions;
-        match revisions.requests.get(&identity) {
-            Some(stored) => revisions.replay(stored, &draft),
-            None => self
-                .mode_binding
-                .revision_mode()
-                .and_then(|mode| revisions.admit(identity, &draft, mode)),
+        if let Some(stored) = revisions.requests.get(&identity) {
+            return revisions.replay(stored, &draft);
         }
+        let registry = self.key_registry.clone().unwrap_or_default();
+        let parent = draft
+            .parent_key()
+            .and_then(|key| revisions.states.get(&key));
+        let sealed = ensure_sealed_revision(&registry, &draft, parent);
+        self.mode_binding
+            .revision_mode()
+            .and_then(|mode| revisions.admit(identity, &draft, mode, sealed))
+    }
+
+    fn gateway_revision_of_request(
+        &mut self,
+        draft: &GatewayRevisionDraftV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        let revisions = &self.gateway_revisions;
+        revisions
+            .requests
+            .get(&identity_of(draft))
+            .map(|(key, _)| {
+                revisions
+                    .states
+                    .get(key)
+                    .cloned()
+                    .ok_or(GatewayRevisionErrorV1::InvalidRecord)
+            })
+            .transpose()
     }
 
     fn load_gateway_revision(
@@ -132,6 +189,15 @@ impl GatewayRevisionPortV1 for MemoryStore {
         key: GatewayRevisionKeyV1,
     ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
         Ok(self.gateway_revisions.states.get(&key).cloned())
+    }
+
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        self.load_gateway_revision(key)
+            .map(|state| state.filter(|state| state.tombstone().subject() == subject))
     }
 
     fn gateway_revisions_of_subject(
@@ -202,17 +268,17 @@ mod tests {
         let identity = |request: u8| ([1; 16], GatewayRevisionKindV1::Preference, [request; 32]);
         assert_eq!(revisions.subject_count(subject), 0);
         assert!(revisions
-            .admit(identity(1), &draft(1, 1, subject), binding.clone())
+            .admit(identity(1), &draft(1, 1, subject), binding.clone(), Ok(()))
             .is_ok());
         assert_eq!(revisions.subject_count(subject), 1);
-        let refused = revisions.admit(identity(2), &draft(1, 2, subject), binding.clone());
+        let refused = revisions.admit(identity(2), &draft(1, 2, subject), binding.clone(), Ok(()));
         assert_eq!(refused, Err(GatewayRevisionErrorV1::ParentNotHead));
         assert_eq!(revisions.subject_count(subject), 1);
         assert!(revisions
-            .admit(identity(3), &draft(2, 3, subject), binding.clone())
+            .admit(identity(3), &draft(2, 3, subject), binding.clone(), Ok(()))
             .is_ok());
         assert!(revisions
-            .admit(identity(4), &draft(3, 4, other), binding.clone())
+            .admit(identity(4), &draft(3, 4, other), binding.clone(), Ok(()))
             .is_ok());
         assert_eq!(
             (
@@ -226,10 +292,10 @@ mod tests {
         assert_eq!(revisions.subject_count(subject), 2);
         revisions.subject_counts.insert(subject, 4_095);
         assert!(revisions
-            .admit(identity(5), &draft(4, 5, subject), binding.clone())
+            .admit(identity(5), &draft(4, 5, subject), binding.clone(), Ok(()))
             .is_ok());
         assert_eq!(
-            revisions.admit(identity(6), &draft(5, 6, subject), binding),
+            revisions.admit(identity(6), &draft(5, 6, subject), binding, Ok(())),
             Err(GatewayRevisionErrorV1::SubjectRevisionLimit)
         );
         assert_eq!(revisions.subject_count(subject), 4_096);
@@ -270,6 +336,7 @@ mod tests {
                 identity(resource),
                 &draft(resource, resource, subject),
                 binding(),
+                Ok(()),
             );
             assert!(admitted.is_ok());
             assert_counts_match(&store.gateway_revisions, &both);
@@ -279,6 +346,7 @@ mod tests {
                 identity(resource),
                 &draft(resource, resource, other),
                 binding(),
+                Ok(()),
             );
             assert!(admitted.is_ok());
             assert_counts_match(&store.gateway_revisions, &both);
@@ -298,7 +366,7 @@ mod tests {
             Some(Ok(GatewayRevisionCommitV1::Replayed(_)))
         ));
         assert_counts_match(revisions, &both);
-        let refused = revisions.admit(identity(9), &draft(1, 9, subject), binding());
+        let refused = revisions.admit(identity(9), &draft(1, 9, subject), binding(), Ok(()));
         assert_eq!(refused, Err(GatewayRevisionErrorV1::ParentNotHead));
         assert_counts_match(revisions, &both);
     }
@@ -312,6 +380,7 @@ mod tests {
                 identity(resource),
                 &draft(resource, resource, subject),
                 binding(),
+                Ok(()),
             );
             assert!(admitted.is_ok());
         }
@@ -341,6 +410,31 @@ mod tests {
         assert_eq!(store.gateway_revisions.subject_count(subject), 3);
         assert_eq!(store.gateway_revisions.subject_count(other), 0);
         assert_counts_match(&store.gateway_revisions, &[subject, other]);
+    }
+
+    #[test]
+    fn erasing_a_subject_clears_its_request_digests_only() {
+        let mut revisions = MemoryGatewayRevisionsV1::default();
+        let (subject, other) = (EntityId::new(), EntityId::new());
+        for (resource, owner) in [(1, subject), (2, other)] {
+            let admitted = revisions.admit(
+                identity(resource),
+                &draft(resource, resource, owner),
+                binding(),
+                Ok(()),
+            );
+            assert!(admitted.is_ok());
+        }
+        assert_eq!(revisions.erase_subject(subject), 1);
+        assert_eq!(revisions.erase_subject(subject), 0);
+        let kept = |request| {
+            revisions
+                .requests
+                .get(&identity(request))
+                .map(|(_, digest)| *digest)
+        };
+        assert_eq!(kept(1), Some(ERASED_GATEWAY_REVISION_REQUEST_DIGEST));
+        assert_eq!(kept(2), Some([3; 32]));
     }
 
     #[test]

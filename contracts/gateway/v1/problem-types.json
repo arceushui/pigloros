@@ -35,7 +35,7 @@
       "statuses": [
         409
       ],
-      "description": "The request binds an execution or conformance profile this deployment cannot serve, or is an action admitted under the Gateway's live profile, which the request does not name, that the current trust policy refuses."
+      "description": "The request binds an execution or conformance profile this deployment cannot serve; or it is an action under the Gateway's live profile, which the request does not name, while the current trust policy refuses that profile; or it would store a person's content on a deployment that holds no resident keys to encrypt it."
     },
     {
       "code": "unauthenticated",
@@ -268,6 +268,15 @@
         409
       ],
       "description": "The preview has not committed, so it has no evidence. `retryable` is true while the preview may still commit and false once it failed."
+    },
+    {
+      "code": "erasure-repeat-required",
+      "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+      "title": "Erasure repeat required",
+      "statuses": [
+        503
+      ],
+      "description": "An older database was put back, and an erasure that the host's deletion log names has to run again. Until it has, every route but health and the erasure routes answers this, before the body is read, and nothing is recorded. The subject requests the erasure again; a retry alone never succeeds."
     }
   ]
 }
