@@ -33,6 +33,7 @@ pub mod erasure;
 pub mod error;
 pub mod event;
 pub mod executable_budget;
+pub mod export_seal;
 pub mod factual_dependency;
 pub use canonical_length::CanonicalLengthErrorV1;
 
@@ -582,6 +583,12 @@ pub use executable_budget::{
     ExecutableBudgetErrorV1, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
     FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1, WorldCutMeterIdentityV1,
     MAX_EXECUTABLE_BUDGET_POLICY_BYTES_V1, MAX_PLUGIN_CPU_RESERVATIONS_V1,
+};
+pub use export_seal::{
+    ensure_export_seal_capacity_v1, export_seal_erasure_ids_v1, ErasedSubjectContentV1,
+    ExportSealDraftV1, ExportSealErasureHostV1, ExportSealErasurePermitV1, ExportSealErrorV1,
+    ExportSealPortV1, ExportSealStateV1, EXPORT_SEALS_PER_SUBJECT_MAX_V1, MAX_EXPORT_SEAL_BYTES,
+    MAX_EXPORT_SEAL_ROW_BYTES,
 };
 pub use factual_dependency::{
     assemble_factual_tick, assemble_provisional_tick, ensure_factual_set_headroom,
