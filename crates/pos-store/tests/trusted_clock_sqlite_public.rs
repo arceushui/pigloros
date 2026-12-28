@@ -264,7 +264,8 @@ fn shared_memory_authority_fails_the_durability_read_back() -> TestResult {
     // is what refuses it.
     let store = Connection::open(&path)?;
     store.execute_batch(
-        "CREATE TABLE artifact_registrations (owner_id TEXT);
+        "PRAGMA user_version = 1;
+         CREATE TABLE artifact_registrations (owner_id TEXT);
          CREATE TABLE artifact_registration_operations (owner_id TEXT);
          CREATE TABLE artifact_registration_timelines (timeline_id BLOB)",
     )?;

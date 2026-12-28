@@ -20,7 +20,7 @@
 //! admitted request keeps its answer, and `getErasure`, the erasure driver
 //! and its startup sweep never read it.
 
-use pos_core::{ErasureAdmissionsPortV1, ErasureAdmissionsStateV1};
+use pos_core::{CoreError, ErasureAdmissionsPortV1, ErasureAdmissionsStateV1};
 use pos_store::sqlite::SqliteStore;
 use thiserror::Error;
 
@@ -94,13 +94,21 @@ fn bound_store(
         .and_then(|lock| {
             SqliteStore::open(sqlite_path)
                 .map(|store| (lock, store))
-                .map_err(|_| ErasureAdmissionsCommandErrorV1::RecordUnavailable)
+                .map_err(open_error)
         })
         .and_then(|(lock, mut store)| {
             attach_offline_writer_v1(&mut store)
                 .map(|_mode| (lock, store))
                 .map_err(ErasureAdmissionsCommandErrorV1::from)
         })
+}
+
+/// A failed store open: a version refusal keeps its message.
+fn open_error(error: CoreError) -> ErasureAdmissionsCommandErrorV1 {
+    error.into_store_version().map_or(
+        ErasureAdmissionsCommandErrorV1::RecordUnavailable,
+        |refusal| GatewayModeErrorV1::from(refusal).into(),
+    )
 }
 
 const fn label(state: ErasureAdmissionsStateV1) -> &'static str {

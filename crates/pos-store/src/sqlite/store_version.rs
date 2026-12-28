@@ -5,10 +5,19 @@ use std::cmp::Ordering;
 use pos_core::{error::CoreError, StoreVersionRefusalV1};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
-use super::{open_ordinary_filename, SqliteStore};
+use super::{open_ordinary_filename, SqliteStore, SQLITE_BUSY_TIMEOUT};
 
 /// The store version this program reads and writes; a changed meaning of stored data needs a raise too.
 const STORE_VERSION: i64 = 1;
+
+/// The header value of a database whose tables this version has begun and not finished.
+const UNFINISHED: i64 = -0x5047_0000 - STORE_VERSION;
+
+const UNFINISHED_MESSAGE: &str =
+    "SQLite database is not finished; open the store writable once to finish it";
+
+/// Changes the journal mode, so it runs outside a transaction.
+const WRITE_AHEAD_LOG_SQL: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
 
 /// The version and whether the database holds no object, seen by one read.
 const STORE_STATE_SQL: &str = "SELECT user_version, NOT EXISTS (
@@ -34,10 +43,30 @@ fn refusal(found: i64, empty: bool) -> Option<StoreVersionRefusalV1> {
     match found.cmp(&STORE_VERSION) {
         Ordering::Equal => None,
         Ordering::Greater => Some(StoreVersionRefusalV1::Newer { found }),
-        Ordering::Less => {
-            (found != 0 || !empty).then_some(StoreVersionRefusalV1::NotThisVersion { found })
-        }
+        Ordering::Less => (found != UNFINISHED && (found != 0 || !empty))
+            .then_some(StoreVersionRefusalV1::NotThisVersion { found }),
     }
+}
+
+fn header_value(conn: &Connection) -> Result<i64, CoreError> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(SqliteStore::into_storage_error)
+}
+
+/// Refuse a database whose tables are still being made.
+fn require_finished(conn: &Connection) -> Result<(), CoreError> {
+    header_value(conn).and_then(|found| {
+        (found != UNFINISHED)
+            .then_some(())
+            .ok_or_else(|| CoreError::Storage(UNFINISHED_MESSAGE.to_owned()))
+    })
+}
+
+/// Pass on a connection only to a database of this version that is not half made.
+pub(crate) fn require_finished_store(conn: Connection) -> Result<Connection, CoreError> {
+    require_store_version(&conn)
+        .and_then(|()| require_finished(&conn))
+        .map(|()| conn)
 }
 
 /// A write-ahead log left by a crash stays as it is: closing must not fold it into the file.
@@ -64,7 +93,11 @@ impl SqliteStore {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_URI),
         )
-        .and_then(|conn| require_store_version(&conn))
+        .and_then(|conn| {
+            Self::configure_busy_timeout(&conn, SQLITE_BUSY_TIMEOUT)
+                .map_err(Self::into_storage_error)
+                .and_then(|()| require_store_version(&conn))
+        })
         .map_or_else(
             |error| match error {
                 CoreError::StoreVersion(refusal) => Err(refusal),
@@ -74,19 +107,54 @@ impl SqliteStore {
         )
     }
 
-    /// Create the tables and number them in one transaction.
+    /// Create the first tables and mark the database unfinished, in one transaction.
     pub(super) fn create_store(&self) -> Result<(), CoreError> {
-        self.conn
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;")
-            .map_err(Self::into_storage_error)
-            // Another program may have created the store before the write lock was taken.
+        self.run_sql("BEGIN IMMEDIATE")
+            // Another program may have changed the database before the write lock was taken.
             .and_then(|()| require_store_version(&self.conn))
-            .and_then(|()| self.init_schema())
-            .and_then(|()| {
-                self.conn
-                    .execute_batch(&format!("PRAGMA user_version = {STORE_VERSION}; COMMIT;"))
-                    .map_err(Self::into_storage_error)
-            })
+            .and_then(|()| self.database_is_empty())
+            .and_then(|empty| self.begin_layout(empty))
+            .and_then(|()| self.run_sql("COMMIT"))
+            .inspect_err(|_| drop(self.run_sql("ROLLBACK")))
+            // Only now is the database known to be ours.
+            .and_then(|()| self.run_sql(WRITE_AHEAD_LOG_SQL))
+    }
+
+    fn begin_layout(&self, empty: bool) -> Result<(), CoreError> {
+        if empty {
+            self.init_schema()
+                .and_then(|()| self.run_sql(&format!("PRAGMA user_version = {UNFINISHED}")))
+        } else {
+            self.validate_erasure_schema()
+        }
+    }
+
+    /// Number a database whose layout is now complete; read-only, refuse an unfinished one.
+    pub(super) fn finish_store(&self, read_only: bool) -> Result<(), CoreError> {
+        if read_only {
+            require_finished(&self.conn)
+        } else {
+            self.number_store()
+        }
+    }
+
+    fn number_store(&self) -> Result<(), CoreError> {
+        header_value(&self.conn).and_then(|found| {
+            if found == UNFINISHED {
+                // A stopped creation may have left the old journal mode.
+                self.run_sql(&format!(
+                    "{WRITE_AHEAD_LOG_SQL} PRAGMA user_version = {STORE_VERSION};"
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn run_sql(&self, sql: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute_batch(sql)
+            .map_err(Self::into_storage_error)
     }
 }
 
@@ -95,7 +163,10 @@ impl SqliteStore {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
+    #[cfg(target_os = "linux")]
+    use std::sync::{Arc, Mutex};
 
+    #[cfg(target_os = "linux")]
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     use super::*;
@@ -191,6 +262,13 @@ mod tests {
                 "PRAGMA user_version = 0",
                 StoreVersionRefusalV1::NotThisVersion { found: 0 },
             ),
+            (
+                // Another version's unfinished database.
+                "PRAGMA user_version = -1346830338",
+                StoreVersionRefusalV1::NotThisVersion {
+                    found: UNFINISHED - 1,
+                },
+            ),
         ] {
             let directory = tempfile::tempdir()?;
             let path = changed_store(directory.path(), change)?;
@@ -265,15 +343,71 @@ mod tests {
     }
 
     #[test]
-    fn a_creation_that_stops_leaves_neither_tables_nor_a_number() -> TestResult {
+    fn a_database_made_elsewhere_before_the_write_lock_is_not_changed() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = text(&directory.path().join("store.db"))?.to_owned();
-        let mut connection = Connection::open(&path)?;
-        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::CreateTable {
-                table_name: "erasure_records",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
+        Connection::open(&path)?.execute_batch("CREATE TABLE other (id INTEGER)")?;
+        let before = files(directory.path())?;
+        let store = SqliteStore::with_connection(
+            Connection::open(&path)?,
+            None,
+            Box::new(pos_crypto::chain::Blake3Hasher),
+            0,
+        );
+        assert!(matches!(
+            store.create_store(),
+            Err(CoreError::StoreVersion(
+                StoreVersionRefusalV1::NotThisVersion { found: 0 }
+            ))
+        ));
+        assert!(store.conn.is_autocommit());
+        drop(store);
+        assert_eq!(files(directory.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn creating_a_store_made_meanwhile_keeps_its_number() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = changed_store(directory.path(), "")?;
+        let store = SqliteStore::open(&path)?;
+        store.create_store()?;
+        drop(store);
+        assert_eq!(state(&path)?.0, STORE_VERSION);
+        Ok(())
+    }
+
+    /// Whether `action` is the point of a creation named `stage`.
+    #[cfg(target_os = "linux")]
+    fn at_stage(action: &AuthAction<'_>, stage: &str) -> bool {
+        match action {
+            AuthAction::CreateTable { table_name } => *table_name == stage,
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value: Some(value),
+            } => format!("{pragma_name}={value}") == stage,
+            _ => false,
+        }
+    }
+
+    /// Stops a new store's creation at `stage`, and returns what a read-only open of the
+    /// database said at that moment.
+    #[cfg(target_os = "linux")]
+    fn stopped_at(path: &str, stage: &'static str) -> TestResult<String> {
+        let seen = Arc::new(Mutex::new(None));
+        let (reader_path, reader_seen) = (path.to_owned(), Arc::clone(&seen));
+        let connection = Connection::open(path)?;
+        connection.authorizer(Some(move |context: AuthContext<'_>| {
+            if !at_stage(&context.action, stage) {
+                return Authorization::Allow;
+            }
+            let said = SqliteStore::open_read_only(&reader_path)
+                .err()
+                .map(|error| error.to_string());
+            if let Ok(mut seen) = reader_seen.lock() {
+                seen.get_or_insert(said);
+            }
+            Authorization::Deny
         }))?;
         let mut store = SqliteStore::with_connection(
             connection,
@@ -281,27 +415,64 @@ mod tests {
             Box::new(pos_crypto::chain::Blake3Hasher),
             0,
         );
-        assert!(store.finish_open(true, false).is_err());
+        assert!(store.finish_open(true, false).is_err(), "{stage}");
         drop(store);
-        assert_eq!(state(&path)?, (0, 0));
-        drop(SqliteStore::open(&path)?);
+        let said = seen.lock().map_err(|error| error.to_string())?.take();
+        Ok(said.flatten().ok_or("the unfinished store opened")?)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_at_any_stage_is_refused_read_only_and_finished_by_the_next_open() -> TestResult {
+        for stage in [
+            "erasure_records",
+            "journal_mode=WAL",
+            "artifact_registrations",
+            "manifest_owner_admissions",
+            "authority_state",
+            "fork_admission_authority",
+            "pipeline_admission_fences",
+            "counterfactual_forks",
+            "user_version=1",
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = text(&directory.path().join("store.db"))?.to_owned();
+            let said = stopped_at(&path, stage)?;
+            assert_eq!(
+                said.contains("not finished"),
+                stage == "user_version=1",
+                "{stage}: {said}"
+            );
+            let (version, objects) = state(&path)?;
+            if stage == "erasure_records" {
+                assert_eq!((version, objects), (0, 0));
+            } else {
+                assert_eq!(version, UNFINISHED, "{stage}");
+            }
+            assert!(SqliteStore::open_read_only(&path).is_err(), "{stage}");
+            assert_eq!(SqliteStore::refuse_other_store_version(&path), Ok(()));
+            assert_eq!(layout_digest(&path)?, STORE_LAYOUT_DIGEST, "{stage}");
+            assert_eq!(state(&path)?.0, STORE_VERSION, "{stage}");
+            let mode: String =
+                Connection::open(&path)?.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            assert_eq!(mode, "wal", "{stage}");
+        }
         Ok(())
     }
 
     #[test]
-    fn creating_checks_the_version_again_under_the_write_lock() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let path = changed_store(directory.path(), "")?;
-        let store = SqliteStore::open(&path)?;
-        store.conn.execute_batch("PRAGMA user_version = 2")?;
-        assert!(matches!(
-            store.create_store(),
-            Err(CoreError::StoreVersion(StoreVersionRefusalV1::Newer {
-                found: 2
-            }))
-        ));
-        drop(store);
-        assert_eq!(state(&path)?.0, 2);
+    fn the_clock_writes_only_a_finished_database_of_this_version() -> TestResult {
+        for (version, said) in [(2, "newer than this program"), (UNFINISHED, "not finished")] {
+            let directory = tempfile::tempdir()?;
+            let change = format!("PRAGMA user_version = {version}");
+            let path = changed_store(directory.path(), &change)?;
+            let before = files(directory.path())?;
+            let error = crate::SqliteTrustedClockAuthorityV1::open(&path)
+                .err()
+                .ok_or("the clock opened")?;
+            assert!(error.to_string().contains(said), "{error}");
+            assert_eq!(files(directory.path())?, before);
+        }
         Ok(())
     }
 

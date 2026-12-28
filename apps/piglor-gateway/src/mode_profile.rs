@@ -158,6 +158,16 @@ pub enum GatewayModeErrorV1 {
     StoreVersion(#[from] pos_core::StoreVersionRefusalV1),
 }
 
+impl GatewayModeErrorV1 {
+    /// A failed store open: a version refusal keeps its message.
+    pub(crate) fn from_open(error: pos_core::CoreError) -> Self {
+        error.into_store_version().map_or(
+            Self::Store(pos_core::GatewayModeBindingErrorV1::Unavailable),
+            Self::StoreVersion,
+        )
+    }
+}
+
 /// The closed set of compiled Gateway execution-mode profile identifiers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayModeProfileIdV1 {
@@ -1266,9 +1276,7 @@ pub fn migrate_gateway_mode_v1(
     .and_then(|()| GatewayModeMigrationV1::authorize(from, to))
     .and_then(|migration| {
         pos_store::sqlite::SqliteStore::open(sqlite_path)
-            .map_err(|_| {
-                GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unavailable)
-            })
+            .map_err(GatewayModeErrorV1::from_open)
             .and_then(|mut store| migration.apply(&mut store))
     });
     drop(lock);

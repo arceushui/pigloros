@@ -128,6 +128,17 @@ pub enum CoreError {
     StoreVersion(#[from] StoreVersionRefusalV1),
 }
 
+impl CoreError {
+    /// The refusal of a database of another store version, if this error is one.
+    #[must_use]
+    pub fn into_store_version(self) -> Option<StoreVersionRefusalV1> {
+        match self {
+            Self::StoreVersion(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -143,6 +154,14 @@ mod tests {
             e,
             CoreError::ConsentAuthority(ConsentAuthorityErrorV1::LeaseFenced)
         ));
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn only_a_store_version_error_gives_its_refusal() {
+        let refusal = StoreVersionRefusalV1::Newer { found: 2 };
+        assert_eq!(CoreError::from(refusal).into_store_version(), Some(refusal));
+        assert_eq!(CoreError::StoreBusy.into_store_version(), None);
     }
 
     #[test]

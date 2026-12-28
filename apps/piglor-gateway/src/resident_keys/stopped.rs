@@ -21,7 +21,7 @@ use super::status_file::{
 use super::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, RESIDENT_EARLIER_RUN_EXIT_CODE,
 };
-use crate::mode_profile::{attach_offline_writer_v1, GatewayModeStoreLockV1};
+use crate::mode_profile::{attach_offline_writer_v1, GatewayModeErrorV1, GatewayModeStoreLockV1};
 
 /// The roles of the Gateway's keys.
 const ROLES: [ResidentRoleV1; 4] = [
@@ -59,21 +59,20 @@ pub(super) fn open_database(
         .map_err(lock_refusal)
         .and_then(|lock| {
             SqliteStore::open(database)
-                .ok()
+                .map_err(GatewayModeErrorV1::from_open)
+                .map_err(lock_refusal)
                 .and_then(|mut store| {
-                    let attached = attach_offline_writer_v1(&mut store).ok();
-                    attached.map(|_| (lock, store))
+                    attach_offline_writer_v1(&mut store)
+                        .map(|_| (lock, store))
+                        .map_err(|_| ResidentCommandErrorV1::Database)
                 })
-                .ok_or(ResidentCommandErrorV1::Database)
         })
 }
 
 /// A database of another store version keeps its own message.
-const fn lock_refusal(error: crate::mode_profile::GatewayModeErrorV1) -> ResidentCommandErrorV1 {
+const fn lock_refusal(error: GatewayModeErrorV1) -> ResidentCommandErrorV1 {
     match error {
-        crate::mode_profile::GatewayModeErrorV1::StoreVersion(refusal) => {
-            ResidentCommandErrorV1::StoreVersion(refusal)
-        }
+        GatewayModeErrorV1::StoreVersion(refusal) => ResidentCommandErrorV1::StoreVersion(refusal),
         _ => ResidentCommandErrorV1::Database,
     }
 }

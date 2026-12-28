@@ -237,7 +237,7 @@ mod plugin_trust_registry_schema;
 pub mod qualified_host_store;
 mod registry_durability;
 mod resident_keys;
-mod store_version;
+pub(crate) mod store_version;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -2442,6 +2442,8 @@ impl SqliteStore {
                         .and_then(|()| self.prepare_counterfactual_schema())
                 }
             })
+            // Last: the number says that every step above is done.
+            .and_then(|()| self.finish_store(read_only))
     }
 
     fn prepare_artifact_registration_schema(&self, read_only: bool) -> Result<(), CoreError> {
