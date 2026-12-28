@@ -1288,5 +1288,12 @@ fn a_database_that_is_held_alone_is_not_opened() -> TestResult {
     drop(held);
     assert_eq!(fs::metadata(&path)?.len(), 0);
     assert!(!directory.path().join("gateway.db-wal").exists());
+
+    // A file that is no database is refused under the lock.
+    fs::write(&path, [b'x'; 4096])?;
+    assert_eq!(
+        open_database(database).err().map(|error| error.to_string()),
+        Some(ResidentCommandErrorV1::Database.to_string())
+    );
     Ok(())
 }
