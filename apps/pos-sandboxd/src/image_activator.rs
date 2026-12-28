@@ -263,7 +263,7 @@ fn mount_image_call() -> Call<Value> {
             "allowInteractiveAuthentication": false,
         },
     }))
-    // Without this zlink reads the reply without room for descriptors.
+    // zlink drops a reply's descriptors unless the call asks for them.
     .set_return_fds(true)
 }
 
