@@ -1692,8 +1692,8 @@ fn rebuild_subject_export(
         .ok_or(SubjectExportFailureV1::Internal)
 }
 
-/// Rebuild the pinned Timelines, then the pinned revisions, under one
-/// running total.
+/// Rebuild the pinned Timelines, then the pinned revisions, then the
+/// `ensemble` member, under one running total.
 fn rebuild_export_members(
     host: &mut ErasureExecutionHostV1,
     claim: &ExportClaimV1,
@@ -1702,18 +1702,27 @@ fn rebuild_export_members(
 ) -> BuildResult<Vec<BuiltExportMemberV1>> {
     let actor = claim.actor_entity_id;
     let mut total = 0;
-    let mut members = export_pinned_events(claim)
+    let members = export_pinned_events(claim)
         .map(|pinned| {
             pinned_timeline_member(host, actor, pinned, budget, limits)
                 .and_then(|member| charge_export_member(&mut total, member, budget, limits))
         })
         .collect::<BuildResult<Vec<_>>>()?;
-    for pinned in &claim.revisions {
-        let member = pinned_revision_member(host, actor, *pinned, budget, limits)
-            .and_then(|member| charge_export_member(&mut total, member, budget, limits))?;
-        members.push(member);
-    }
-    rebuild_ensemble_member(host, claim, members, (&mut total, budget), limits)
+    // One port for all of them looks the person key up once.
+    let revisions = read_revisions(host, |port| {
+        claim
+            .revisions
+            .iter()
+            .map(|pinned| pinned_revision(port, actor, *pinned, budget, limits))
+            .collect::<BuildResult<Vec<_>>>()
+    });
+    revisions
+        .and_then(|revisions| {
+            build_revision_members(members, actor, &revisions, (&mut total, &*budget), limits)
+        })
+        .and_then(|members| {
+            rebuild_ensemble_member(host, claim, members, (&mut total, budget), limits)
+        })
 }
 
 /// `members` followed by the `ensemble` member of `claim`, if it pins one,
@@ -1782,25 +1791,40 @@ fn recorded_timeline_member(
 /// One pinned revision (P11, P17): a revision unavailable at creation is
 /// never read again and keeps its structural record; a pinned revision the
 /// store no longer finds is the internal-failure arm (P32). Its stored
-/// content and 64 bytes are charged to the read total (P15).
-fn pinned_revision_member(
-    host: &mut ErasureExecutionHostV1,
+/// content and 64 bytes are charged to the read total (P15), and it is
+/// checked against the deadline.
+fn pinned_revision(
+    port: &dyn GatewayRevisionPortV1,
     actor: EntityId,
     pinned: ExportClaimRevisionV1,
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
+) -> BuildResult<ExportRevisionMemberV1> {
     let member = if pinned.available_at_creation {
-        load_export_revision(host, pinned.key)?
+        load_export_revision(port, pinned.key)
     } else {
-        ExportRevisionMemberV1 {
+        Ok(ExportRevisionMemberV1 {
             key: pinned.key,
             subject: actor,
             present: None,
-        }
+        })
     };
-    charge_export_revision(budget, &member, limits)
-        .and_then(|()| built_revision_member(actor, &member))
+    member.and_then(|member| {
+        charge_export_revision(budget, &member, limits)
+            .and_then(|()| export_deadline_check(budget.deadline, Instant::now()))
+            .map(|()| member)
+    })
+}
+
+/// Run `read` on one revision port of `host`.
+fn read_revisions<T>(
+    host: &mut ErasureExecutionHostV1,
+    read: impl FnOnce(&dyn GatewayRevisionPortV1) -> BuildResult<T>,
+) -> BuildResult<T> {
+    host.command_sender()
+        .and_then(|mut commands| commands.with_gateway_revisions(|port| read(port)))
+        .map_err(ExportBuildErrorV1::Host)
+        .and_then(std::convert::identity)
 }
 
 /// The member of a loaded revision: its stored content must be canonical
@@ -1837,15 +1861,11 @@ fn revision_content_is_canonical(member: &ExportRevisionMemberV1) -> bool {
 
 /// The stored state of the revision `key`.
 fn load_export_revision(
-    host: &mut ErasureExecutionHostV1,
+    port: &dyn GatewayRevisionPortV1,
     key: GatewayRevisionKeyV1,
 ) -> BuildResult<ExportRevisionMemberV1> {
-    host.command_sender()
-        .and_then(|mut commands| {
-            commands.with_gateway_revisions(|port| port.load_gateway_revision(key))
-        })
-        .map_err(ExportBuildErrorV1::Host)
-        .and_then(|loaded| loaded.map_err(export_revision_failure))
+    port.load_gateway_revision(key)
+        .map_err(export_revision_failure)
         .and_then(|loaded| {
             loaded
                 .map(|state| ExportRevisionMemberV1::from(&state))
@@ -1920,7 +1940,10 @@ fn export_later_member(
 ) -> BuildResult<BuiltExportMemberV1> {
     let actor = claim.actor_entity_id;
     match claim.revisions.get(index) {
-        Some(pinned) => pinned_revision_member(host, actor, *pinned, budget, limits),
+        Some(pinned) => read_revisions(host, |port| {
+            pinned_revision(port, actor, *pinned, budget, limits)
+        })
+        .and_then(|member| built_revision_member(actor, &member)),
         None => export_pinned_root(claim)
             .filter(|_| index == claim.revisions.len())
             .ok_or(ExportBuildErrorV1::Internal)

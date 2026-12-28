@@ -224,6 +224,12 @@ impl PersonRowV1 {
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
+
+    /// The revision that the row names, which only decryption authenticates.
+    #[must_use]
+    pub const fn revision(&self) -> GatewayRevisionKeyV1 {
+        self.revision
+    }
 }
 
 /// The array head and the ten elements that a row authenticates.

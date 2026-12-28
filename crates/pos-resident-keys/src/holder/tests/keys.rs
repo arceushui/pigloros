@@ -314,3 +314,49 @@ fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult
     assert_eq!(holder.facts().log.len(), 2);
     Ok(())
 }
+
+#[test]
+fn one_person_data_key_seals_and_opens_a_persons_row() -> TestResult {
+    let state = state()?;
+    let settings = ResidentKeyConfigV1 {
+        roles: vec![ResidentRoleV1::PersonData, ROOM],
+        ..config(&state)
+    };
+    let mut holder = ResidentKeyHolder::create(settings, file_key(), None)?;
+    start(&mut holder)?;
+    let key_id = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let other = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let room_key = handed_out(&mut holder, ROOM)?;
+    let revision = GatewayRevisionKeyV1::new(
+        pos_core::GatewayRevisionKindV1::Preference,
+        [7; 16],
+        NonZeroU64::MIN,
+    );
+    let row = holder.with_keys(&[key_id], |keys| {
+        keys.seal_person_row(person(), 1, revision, b"words")
+    })??;
+    assert_eq!((row.person_id(), row.epoch()), (person(), 1));
+    let opened = holder.with_keys(&[key_id], |keys| {
+        keys.open_person_row(person(), 1, revision, row.as_bytes())
+    })??;
+    assert_eq!(opened.as_slice(), b"words");
+    let elsewhere = holder.with_keys(&[other], |keys| {
+        keys.open_person_row(person(), 1, revision, row.as_bytes())
+    })?;
+    assert_eq!(
+        elsewhere.err(),
+        Some(PersonRecordErrorV1::AuthenticationFailed)
+    );
+    let refused = PersonRecordErrorV1::ContextMismatch { ordinal: 3 };
+    for lent in [vec![room_key], vec![key_id, other]] {
+        let sealed = holder.with_keys(&lent, |keys| {
+            keys.seal_person_row(person(), 1, revision, b"words")
+        })?;
+        assert_eq!(sealed.err(), Some(refused));
+        let opened = holder.with_keys(&lent, |keys| {
+            keys.open_person_row(person(), 1, revision, row.as_bytes())
+        })?;
+        assert_eq!(opened.err(), Some(refused));
+    }
+    Ok(())
+}

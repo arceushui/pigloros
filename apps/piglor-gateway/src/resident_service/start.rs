@@ -224,7 +224,9 @@ pub(super) fn change_person_row(
     action: &ResidentRegistryActionV1,
 ) -> Result<(), ResidentKeyStoreErrorV1> {
     if action.lost {
-        return rows.record_resident_person_key_lost(action.key_id);
+        return rows
+            .record_resident_person_key_lost(action.key_id)
+            .map(drop);
     }
     action
         .log_entry
@@ -320,8 +322,8 @@ fn apply_plan(
         .collect();
     let running = RunningV1 {
         file_id: holder.facts().file_id,
+        notes: vec![holder.store_note()],
         holder,
-        notes: Vec::new(),
         refused: BTreeMap::new(),
         repeats: repeats.into_iter().collect(),
         askable: plan.askable,

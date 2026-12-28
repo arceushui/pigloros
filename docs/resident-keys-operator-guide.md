@@ -12,6 +12,9 @@ and in every database backup. That only works while no old copy of the key file 
 The running Gateway reads the key file when `serve` is given `--require-local-erasure`. Once a host
 has a key file, a `serve` without that option is refused.
 
+The content of people's Preferences and OptionSpecs is stored under their keys. A Gateway without
+resident keys refuses to create one (`409 incompatible-profile`) rather than store it in clear text.
+
 **Not yet:** nothing that people say or that residents remember is stored under these keys.
 
 ## Before you start
@@ -229,6 +232,13 @@ can't be opened and you accept that its keys are lost.
 With a backup, the copy at the second place is of the old key file and isn't overwritten: remove it.
 After `start-again-without-old-file`, also set the place up again with `add-second-place`, while the
 Gateway is still stopped.
+
+The command says how many keys it recorded as gone, and how many Preference and OptionSpec revisions
+no key opens that it erased now. Those read as deleted. They include the revisions of a person key
+that an erasure had already deleted from the file while an older database still showed it, or that
+still waited to be destroyed. Such a key isn't recorded as gone: the next start destroys it. If the
+database is older than its erasure, repeat the erasure as after any older database. Revisions of a
+key that the database had recorded as destroyed before aren't counted.
 
 **Then, right away, start the Gateway, note the new receipt and back up the database.** If the next
 start is refused for lost keys, start again once more, which records them.

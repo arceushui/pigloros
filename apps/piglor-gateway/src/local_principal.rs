@@ -2116,12 +2116,10 @@ mod tests {
         let path = sqlite_path(&directory)?;
         let mode = bind_local(&path)?;
         provision_local_principal(&mut SqliteStore::open(&path)?, provision)?;
-        let gateway = local_gateway(
-            crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode),
-            None,
-            &mode,
-            crate::PositiveRegistrationV1::Refused,
-        )?;
+        let mut host = crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode);
+        // Without a person key the acting entity can create no revision.
+        host.assign_test_person_key(actor()?)?;
+        let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
         Ok(Served {
             _directory: directory,
             path,

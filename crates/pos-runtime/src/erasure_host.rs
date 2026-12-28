@@ -23,6 +23,8 @@ mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
 mod subject_export_reads;
+#[cfg(any(test, feature = "test-support"))]
+mod test_person_keys;
 mod world_replay_read;
 
 #[cfg(target_os = "linux")]
@@ -215,12 +217,10 @@ impl ErasureVerifiedInventoryQueryV1 for SingleUseVerifiedInventoryQueryV1 {
 
 /// The resident key rows of a host store.
 trait ResidentKeyStoreAccessV1 {
-    #[cfg(target_os = "linux")]
     fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1;
 }
 
 impl<T: pos_core::ResidentKeyStorePortV1> ResidentKeyStoreAccessV1 for T {
-    #[cfg(target_os = "linux")]
     fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
         self
     }
@@ -5484,7 +5484,7 @@ impl ErasureCommandSenderV1<'_> {
         operation: impl FnOnce(&mut dyn pos_core::GatewayRevisionPortV1) -> T,
     ) -> Result<T, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation).map(|()| {
-            let mut port = revision_fence::FencedRevisionPortV1 { sender: self };
+            let mut port = revision_fence::FencedRevisionPortV1::new(self);
             operation(&mut port)
         })
     }
@@ -6720,6 +6720,8 @@ const fn is_non_poisoning_transition_error(error: ErasureErrorV1) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    mod revision_keys;
     mod world_replay_boundaries;
 
     use pos_core::trusted_clock::ScriptedGuardMonotonicSourceV1;
@@ -8346,7 +8348,6 @@ mod tests {
     }
 
     impl ResidentKeyStoreAccessV1 for FaultStoreV1 {
-        #[cfg(target_os = "linux")]
         fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
             &mut self.inner
         }
@@ -8868,12 +8869,29 @@ mod tests {
             pos_core::GatewayRevisionPortV1::commit_gateway_revision(&mut self.inner, draft)
         }
 
+        fn gateway_revision_of_request(
+            &mut self,
+            draft: &pos_core::GatewayRevisionDraftV1,
+        ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
+        {
+            pos_core::GatewayRevisionPortV1::gateway_revision_of_request(&mut self.inner, draft)
+        }
+
         fn load_gateway_revision(
             &self,
             key: pos_core::GatewayRevisionKeyV1,
         ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
         {
             pos_core::GatewayRevisionPortV1::load_gateway_revision(&self.inner, key)
+        }
+
+        fn load_gateway_revision_of(
+            &self,
+            key: pos_core::GatewayRevisionKeyV1,
+            subject: pos_core::EntityId,
+        ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
+        {
+            pos_core::GatewayRevisionPortV1::load_gateway_revision_of(&self.inner, key, subject)
         }
 
         fn erase_gateway_revision(
@@ -11669,6 +11687,7 @@ mod tests {
         subject: EntityId,
     ) -> Result<Result<(), pos_core::GatewayRevisionErrorV1>, Box<dyn std::error::Error>> {
         let draft = revision_draft(subject)?;
+        host.assign_test_person_key(subject)?;
         Ok(host
             .command_sender()?
             .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)
@@ -11860,7 +11879,9 @@ mod tests {
     #[test]
     fn a_gateway_store_host_loads_a_committed_revision() -> Result<(), Box<dyn std::error::Error>> {
         let mut host = mode_bound_gateway_host()?;
-        let draft = revision_draft(EntityId::new())?;
+        let subject = EntityId::new();
+        host.assign_test_person_key(subject)?;
+        let draft = revision_draft(subject)?;
         let loaded = host.command_sender()?.with_gateway_revisions(|port| {
             port.commit_gateway_revision(draft)?;
             port.load_gateway_revision(revision_key())

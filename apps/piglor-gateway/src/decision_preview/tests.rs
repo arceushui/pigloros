@@ -236,13 +236,16 @@ pub(crate) async fn restarted_on(
         &[EntityId],
     ),
 ) -> TestResult<Served> {
-    let host = open_recovered_erasure_host(
+    let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store_path(directory)?,
         },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
+    // The stored revisions are person rows, which a host opens only with a
+    // key file.
+    host.assign_test_person_key(actor()?)?;
     composed_on(host, catalogue).await
 }
 

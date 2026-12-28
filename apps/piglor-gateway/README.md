@@ -251,6 +251,13 @@ log, rewrites the request digest of the idempotency record to a constant and kee
 tombstone, so the subject then reads `410 deleted`, its retries under the key answer `410` and
 every other caller gets `404` (or `409` for a retry under the same key). The contract README states the digests.
 
+The content of a revision is stored encrypted under its subject's person key, so creating one needs a
+host with [resident keys](#resident-keys): without them a create is `409 incompatible-profile` and
+nothing is stored. The subject's first create assigns the key. Once an erasure has made the key
+pending, the subject's revisions read `410 deleted`, and after it destroyed the key, copies of the
+rows in older database files can't be read and their digests don't help to guess them. A database
+that holds revisions of an earlier version, whose content is clear text, is made again.
+
 ### World bodies
 
 The bodies a World action may act on come from an operator-configured list, not from the Local
@@ -582,6 +589,11 @@ Before it opens its routes the Gateway runs the start check of the key file agai
 and finishes what an interrupted run left. A start that the check refuses changes nothing and says
 what to do. While it serves, it keeps ready keys, writes and confirms the backup copy, drops old
 entries of the deletion log and writes the status that `resident-keys status` prints.
+
+The key of a person protects their [Preferences and OptionSpecs](#preferences-and-optionspecs), and
+`getErasure` answers `deletion_final`: `true` once the erasure has its receipt and a confirmed copy of
+the key file, or the key file while no copy is begun, holds its entry of the deletion log. An erasure
+that deleted no key gets that entry at the next start.
 
 An erasure destroys the person key first. If the key file refuses, because its deletion log is full
 or the file can't be written, the rest of the person's data is erased at once and the key deletion is

@@ -354,9 +354,10 @@ pub use resident_key_store::{
     ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1,
     ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
     ResidentPersonErasurePortV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentRecordV1, ResidentRepeatNoteV1,
-    ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentPersonRowErrorV1,
+    ResidentPersonRowKeyV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
 };
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,
@@ -684,10 +685,11 @@ pub use gateway_mode_binding::{
 pub use gateway_revision::{
     admit_gateway_revision_v1, ensure_gateway_revision_capacity_v1,
     gateway_revision_erasure_keys_v1, gateway_revision_mode_v1, replay_gateway_revision_v1,
-    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
-    GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionRecordV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
+    GatewayRevisionBlindV1, GatewayRevisionCommitV1, GatewayRevisionDraftV1,
+    GatewayRevisionErasureHostV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
+    GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
+    GatewayRevisionPortV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
+    GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
     GATEWAY_REVISION_ERASURE_MAX_V1, MAX_GATEWAY_REVISION_CONTENT_BYTES,
 };
 pub use geo_access::{is_geographic_event_type, GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE};

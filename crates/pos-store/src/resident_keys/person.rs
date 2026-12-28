@@ -6,13 +6,15 @@
 
 use pos_core::{
     deletion_receipt, ensure_resident_id_v1, CoreError, EntityId, ErasureReferenceV1, EventStore,
-    Hash, KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
+    GatewayRevisionDraftV1, GatewayRevisionErrorV1, GatewayRevisionStateV1, Hash,
+    KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
     KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, ResidentDestructionReasonV1,
     ResidentErasureIdentityV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
     ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentPersonDestructionV1,
     ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
     ResidentPersonRecordV1, WallTime,
 };
+use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_lost_key_authorization;
 use pos_crypto::subject_key::{parse_subject_owner_id, subject_owner_id};
 
@@ -235,15 +237,34 @@ pub(crate) fn finish_destruction(
     }
 }
 
+/// The person of the person key `key_id`, whose revision rows no key opens. A
+/// destroyed key is refused, as the person's rows may be under a later one.
+pub(crate) fn keyless_person(
+    records: &impl ResidentRecordsV1,
+    registry: &impl ResidentRegistryV1,
+    key_id: [u8; 16],
+) -> Outcome<EntityId> {
+    registry
+        .registry()
+        .and_then(|registry| person_key(records, &registry, key_id))
+        .and_then(|key| {
+            (key.row.state != ResidentKeyStateV1::Destroyed)
+                .then_some(key.person)
+                .ok_or(ResidentKeyStoreErrorV1::BackwardState)
+        })
+}
+
+/// Record a person key as lost, and answer the person whose rows no key
+/// opens now; none for a repeat.
 pub(crate) fn record_lost(
     records: &mut impl ResidentRecordsV1,
     registry: &mut impl ResidentRegistryV1,
     key_id: [u8; 16],
-) -> Outcome<()> {
+) -> Outcome<Option<EntityId>> {
     let mut next = registry.registry()?;
     let key = person_key(records, &next, key_id)?;
     if key.row.lost {
-        return Ok(());
+        return Ok(None);
     }
     let authorization = match key.state {
         ResidentPersonRecordStateV1::Destroyed => {
@@ -266,7 +287,47 @@ pub(crate) fn record_lost(
         lost: true,
         ..key.row_in(ResidentKeyStateV1::Destroyed)
     };
-    complete(records, registry, next, key.request(authorization), row)
+    complete(records, registry, next, key.request(authorization), row).map(|()| Some(key.person))
+}
+
+/// Refuses a new revision unless its content is the `PersonRowV1` of its
+/// draft under an active person key of its subject.
+///
+/// A named `parent` has to be a row under that same key.
+pub(crate) fn ensure_sealed_revision(
+    registry: &KeyRegistryStateV1,
+    draft: &GatewayRevisionDraftV1,
+    parent: Option<&GatewayRevisionStateV1>,
+) -> Result<(), GatewayRevisionErrorV1> {
+    PersonRowV1::from_bytes(draft.content())
+        .ok()
+        .filter(|row| row.person_id() == draft.subject() && row.revision() == draft.key())
+        .ok_or(GatewayRevisionErrorV1::InvalidRecord)
+        .and_then(|row| {
+            ensure_active_key(registry, draft.subject(), row.epoch())?;
+            let stale = matches!(
+                parent,
+                Some(GatewayRevisionStateV1::Present(record))
+                    if !PersonRowV1::from_bytes(record.content())
+                        .is_ok_and(|parent| parent.epoch() == row.epoch())
+            );
+            (!stale)
+                .then_some(())
+                .ok_or(GatewayRevisionErrorV1::ParentUnavailable)
+        })
+}
+
+fn ensure_active_key(
+    registry: &KeyRegistryStateV1,
+    person: EntityId,
+    epoch: u64,
+) -> Result<(), GatewayRevisionErrorV1> {
+    let state = owner(person)
+        .ok()
+        .and_then(|owner| record(registry, KeyIdentityV1::new(owner, ROLE, epoch)));
+    matches!(state, Some((ResidentPersonRecordStateV1::Active, _)))
+        .then_some(())
+        .ok_or(GatewayRevisionErrorV1::PersonKeyNotActive)
 }
 
 /// The row of the person key that is registered as `identity`.
