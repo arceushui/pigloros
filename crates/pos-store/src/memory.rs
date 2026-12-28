@@ -858,12 +858,7 @@ impl MemoryStore {
             geographic_cell_dedup: HashMap::new(),
             geographic_cell_snapshots: HashMap::new(),
             geographic_cell_links: HashMap::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            person_keys: Some(Arc::new(
-                crate::person_seal_test_support::TestPersonKeyServiceV1,
-            )),
-            #[cfg(not(any(test, feature = "test-support")))]
-            person_keys: None,
+            person_keys: crate::initial_person_keys(),
             consent_permits: crate::ConsentPermitBinding::default(),
             // A store is not allowed to make protected operations available
             // before the composition root supplies the host-owned gate.

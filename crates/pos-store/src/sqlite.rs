@@ -2392,12 +2392,7 @@ impl SqliteStore {
             #[cfg(test)]
             destruction_transaction_hook: None,
             mode_binding_epoch: None,
-            #[cfg(any(test, feature = "test-support"))]
-            person_keys: Some(Arc::new(
-                crate::person_seal_test_support::TestPersonKeyServiceV1,
-            )),
-            #[cfg(not(any(test, feature = "test-support")))]
-            person_keys: None,
+            person_keys: crate::initial_person_keys(),
         }
     }
 
