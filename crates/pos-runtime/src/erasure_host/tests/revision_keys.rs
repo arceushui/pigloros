@@ -349,8 +349,8 @@ fn stored_seal(host: &ErasureExecutionHostV1, subject: EntityId) -> LoadedSeal {
         .load_export_seal_of(SEAL, subject)
 }
 
-fn present(content: &[u8]) -> LoadedSeal {
-    Ok(Some(ExportSealStateV1::Present(content.to_vec().into())))
+fn present(content: &[u8]) -> ExportSealStateV1 {
+    ExportSealStateV1::Present(content.to_vec().into())
 }
 
 #[test]
@@ -366,7 +366,10 @@ fn the_store_holds_a_seal_as_a_person_row_and_the_port_answers_its_content() -> 
         (parsed.person_id(), parsed.revision(), parsed.epoch()),
         (subject, PersonRowKeyV1::ExportSeal(SEAL), 1)
     );
-    assert_eq!(load_seal(&mut host, subject)?, present(&[1, 2, 3]));
+    assert_eq!(
+        load_seal(&mut host, subject)?,
+        Ok(Some(present(&[1, 2, 3])))
+    );
     assert_eq!(load_seal(&mut host, EntityId::new())?, Ok(None));
 
     let permit = ExportSealErasureHostV1::new().authorize_erasure(SEAL);
@@ -400,7 +403,7 @@ fn a_seal_takes_content_up_to_its_bound() -> TestResult {
     assert_eq!(stored_seal(&host, subject), Ok(None));
     let largest = vec![0; MAX_EXPORT_SEAL_BYTES];
     assert_eq!(commit_seal(&mut host, subject, largest.clone())?, Ok(()));
-    assert_eq!(load_seal(&mut host, subject)?, present(&largest));
+    assert_eq!(load_seal(&mut host, subject)?, Ok(Some(present(&largest))));
     Ok(())
 }
 

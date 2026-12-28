@@ -1223,7 +1223,7 @@ mod tests {
             "gateway-revision",
         );
         for (keys, seals) in [(0, 1), (0, 4_096), (4_096, 4_096), (1, 1)] {
-            assert_eq!(cells(keys, seals), Ok(vec![cell.clone()]), "{keys}+{seals}");
+            assert_eq!(cells(keys, seals), Ok(vec![cell]), "{keys}+{seals}");
         }
         assert_eq!(cells(0, 4_097), Err(ShortfallV1::Refused));
         Ok(())
