@@ -1093,10 +1093,7 @@ pub fn encode_row_values_v1(values: &[&[u8]]) -> Vec<u8> {
 pub fn decode_row_values_v1<const N: usize>(bytes: &[u8]) -> Option<[Vec<u8>; N]> {
     let mut cursor = CborCursor::new(bytes);
     let count = cursor.head(ARRAY_MAJOR).ok();
-    let mut values = Vec::new();
-    while let Some(value) = read_row_value(&mut cursor) {
-        values.push(value);
-    }
+    let values: Vec<_> = (0..N).map_while(|_| read_row_value(&mut cursor)).collect();
     let complete = count == Some(N as u64) && cursor.is_finished();
     <[Vec<u8>; N]>::try_from(values).ok().filter(|_| complete)
 }

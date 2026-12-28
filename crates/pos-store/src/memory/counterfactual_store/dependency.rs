@@ -1082,7 +1082,7 @@ fn counted(counts: RecordedSetCountsV1, record: &TickDependencyRecordV1) -> Reco
 }
 
 /// The sum of two stored counts.
-fn summed(counts: RecordedSetCountsV1, added: RecordedSetCountsV1) -> RecordedSetCountsV1 {
+const fn summed(counts: RecordedSetCountsV1, added: RecordedSetCountsV1) -> RecordedSetCountsV1 {
     RecordedSetCountsV1 {
         nodes: counts.nodes.saturating_add(added.nodes),
         edges: counts.edges.saturating_add(added.edges),

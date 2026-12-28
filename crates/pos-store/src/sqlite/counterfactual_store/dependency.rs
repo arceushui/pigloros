@@ -3196,7 +3196,7 @@ mod tests {
             ("nodes", "sealed = X'00'"),
             ("edges", "record_tick = 9"),
             ("edges", "record_position = -1"),
-            ("edges", "source_digest = zeroblob(32)"),
+            ("edges", "source_digest = randomblob(32)"),
             ("edges", "sealed = X'00'"),
         ] {
             let (mut store, fork) = published_store();
