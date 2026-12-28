@@ -1,0 +1,45 @@
+# Measures the encryption work of the store commands that read or write a
+# person's data on a hosted runner, and fails when a case is over its limit.
+# The report names the runner's processor.
+name: person-seal-measurement
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/person-seal-measurement.yml
+      - crates/pos-crypto/Cargo.toml
+      - crates/pos-crypto/benches/**
+      - crates/pos-crypto/src/person_event.rs
+      - crates/pos-crypto/src/person_event/**
+      - crates/pos-crypto/src/person_record.rs
+      - crates/pos-crypto/src/resident/record.rs
+      - crates/pos-crypto/src/subject_cbor.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: person-seal-measurement-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  measure:
+    name: Person seal measurement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+      - name: Measure the encryption work
+        run: |
+          set -o pipefail
+          cargo bench --locked -p pos-crypto --bench person_seal_measurement |
+            tee -a "$GITHUB_STEP_SUMMARY"
