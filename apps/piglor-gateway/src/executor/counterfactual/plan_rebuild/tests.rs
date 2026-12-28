@@ -58,6 +58,7 @@ pub fn installed(sources: &Sources) -> AdmittedInputsV1 {
             provenance_digest: [0x99; 32],
         },
         mode_profile_digest: [0x4c; 32],
+        profile_digest: [0x44; 32],
         schema_ids: vec![vec![7], vec![7]],
     }
 }
@@ -712,7 +713,7 @@ fn a_changed_composition_profile_or_trust_policy_is_incompatible() {
     let mut fixture = Fixture::fork();
     let changes: [Change; 3] = [
         |now| now.bindings.plugin_composition_digest = [0x55; 32],
-        |now| now.bindings.execution_profile.profile_digest = [0x55; 32],
+        |now| now.profile_digest = [0x55; 32],
         |now| now.bindings.trust_policy.snapshot_digest = [0x55; 32],
     ];
     for change in changes {
