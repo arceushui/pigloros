@@ -1,0 +1,92 @@
+// What more than one view needs.
+
+import { h, replace } from "../dom.js";
+import { badge, problemNode, stateLine } from "../states.js";
+import { MARKS } from "../things.js";
+
+export const thingKey = (thing) => `${thing.id}:${thing.revision ?? ""}`;
+
+export function thingText({ id, revision, mark }) {
+  const version = revision === null ? "" : ` revision ${revision}`;
+  return `${id}${version}${mark ? ` (${MARKS[mark]})` : ""}`;
+}
+
+// A choice among the things of one kind, kept current as the list changes.
+export function thingSelect(ctx, kind, empty, props = {}) {
+  const element = h("select", props);
+  const fill = () => {
+    const chosen = element.value;
+    replace(
+      element,
+      h("option", { value: "" }, empty),
+      ctx.things.of(kind).map((thing) => h("option", { value: thingKey(thing) }, thingText(thing))),
+    );
+    element.value = chosen;
+    if (element.value !== chosen) {
+      element.value = "";
+    }
+  };
+  fill();
+  ctx.onChange(fill);
+  return element;
+}
+
+export function chosenThing(ctx, kind, element) {
+  return ctx.things.of(kind).find((thing) => thingKey(thing) === element.value);
+}
+
+// Reads one thing, marking it by the problem's code when the read is refused.
+export async function readThing(ctx, kind, thing, spec, place) {
+  const answer = await ctx.read(spec);
+  if (answer.ok && answer.data !== null) {
+    return answer.data;
+  }
+  ctx.things.mark(kind, thing.id, thing.revision, answer.problem?.code);
+  replace(place, problemNode(answer));
+  return null;
+}
+
+const REJECTED = ["admission-rejected", "approval-rejected"];
+
+// Sends a change and shows in `status` how far it got. Returns the answer's data on success.
+export async function change(ctx, spec, label, status) {
+  replace(status, stateLine("submitted"));
+  const { state, answer } = await ctx.requests.submit(spec, label);
+  if (state === "success") {
+    replace(status);
+    return answer.data;
+  }
+  const kept = ctx.requests.all().some((record) => record.op === spec.op && record.path === spec.path);
+  const rejected = state === "refused" && REJECTED.includes(answer.problem.code);
+  replace(
+    status,
+    stateLine(rejected ? "rejected" : state),
+    answer && problemNode(answer),
+    // A change that was not sent, or is still on its way, has nothing kept to point at.
+    kept && state !== "submitted" && state !== "blocked" && h("p", {}, "It is kept under Unsettled requests."),
+  );
+  return null;
+}
+
+export function done(status, state, text) {
+  replace(status, h("p", { class: "state-line" }, badge(state), " ", text));
+}
+
+export function decimal(text, name) {
+  const value = Number(text);
+  if (text === "" || !Number.isFinite(value)) {
+    throw new Error(`${name} must be a number.`);
+  }
+  return value;
+}
+
+export const micro = (text, name) => Math.round(decimal(text, name) * 1_000_000);
+
+export function whole(text, name) {
+  if (!/^(0|[1-9][0-9]*)$/.test(text)) {
+    throw new Error(`${name} must be a whole number.`);
+  }
+  return text;
+}
+
+export const fromMicro = (value) => String(value / 1_000_000);
