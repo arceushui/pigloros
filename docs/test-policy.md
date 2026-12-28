@@ -238,32 +238,39 @@ device creation itself is not portable on GitHub's hosted GPU-less runners.
 
 The complete workspace ASan gate retains all features and test targets. The
 standard-stage `asan-build` job compiles the selected test targets once with
-`cargo nextest archive`, then uploads three archives. Two split the tests
-outside `pos-conformance` between `remainder-1` and `remainder-2`, and the third
-holds the filtered `pos-conformance` binaries; five conformance shards download
-it. Every shard runs without compiling. The `bundle-coverage` and two
-`bundle-public` shards run the `pos-conformance` bundle integration targets
-independently. The `moat-proof` shard runs the slow moat integration target
+`cargo nextest archive`, then uploads four archives. Three split the tests
+outside `pos-conformance` between `remainder-1`, `remainder-2` and
+`remainder-3`, and the fourth holds the filtered `pos-conformance` binaries;
+five conformance shards download it. Every shard runs without compiling. The
+`bundle-coverage` and two `bundle-public` shards run the `pos-conformance`
+bundle integration targets independently. The `moat-proof` shard runs the slow moat integration target
 independently. The separate `conformance-remainder` shard runs every other
 `pos-conformance` target by excluding only the three targets assigned to the
 dedicated bundle and moat shards. Newly added conformance targets therefore
 join the remainder automatically rather than requiring an allowlist update.
 
 `remainder-1` holds `pos-core`, `pos-runtime`, `pos-sandboxd` and `pos-store`.
-The `remainder-2` filterset is written as the complement of that list minus
-`pos-conformance`, so each test is in exactly one archive and a new package
-joins `remainder-2` without any edit. Each shard downloads and unpacks only the
-archive it runs, and passes no filterset or partition of its own. A package
-selection that leaves one side empty produces an archive without test binaries,
-which `--no-tests=pass` accepts. The list balances transfer against test time:
-the four packages took about half of the remainder's test time and a small part
-of its archive bytes.
+`remainder-3` holds `pos-resident-keys` and `pos-crypto`. The `remainder-2`
+filterset is written as the complement of those two lists and `pos-conformance`,
+so each test is in exactly one archive and a new package joins `remainder-2`
+without any edit. Each shard downloads and unpacks only the archive it runs, and
+passes no filterset or partition of its own. A package selection that leaves a
+filterset empty produces an archive without test binaries, which
+`--no-tests=pass` accepts. The `remainder-1` list was chosen to balance transfer
+against test time: in the earlier two-way split, its four packages took about
+half of the remainder's test time and a small part of its archive bytes.
+
+`remainder-3` was later split out of `remainder-2` for test time. In hosted run
+52244171875, before that split and at four threads, `remainder-2` ran 7,801
+tests in 1,470 s of wall time. Summed per-test time in that shard was 2,536 s
+for `pos-resident-keys` and 381 s for `pos-crypto`. The `remainder-2` job took
+39 min and the `remainder-1` job 25 min.
 
 Each shard runs four tests at once through the explicit cargo-nextest
-`--test-threads 4` cap, one per vCPU of the hosted runner. The two long
-remainder shards are scheduled first under the five-runner cap, so both begin
-together while the short moat shard waits. The required `ci-gate` aggregate
-runs with `always()`
+`--test-threads 4` cap, one per vCPU of the hosted runner. The three remainder
+shards are listed first in the matrix, so they are scheduled first under the
+five-runner cap, while the last shards, including the short moat shard, wait.
+The required `ci-gate` aggregate runs with `always()`
 and succeeds only when the archive build and every shard succeed. Partitioning reduces wall-clock time; it does not remove a package,
 feature, test target, sanitizer, or coverage requirement. ASan plus
 `build-std` produces unusually large test-binary links; concurrent lld workers
@@ -298,11 +305,12 @@ Compressed debug sections halve the unpacked size without changing the
 compressed one; they would need a linker flag and a new proof that the
 sanitizer's reports still resolve.
 
-With the split by package the `remainder-1` archive is 1.0 GB and unpacks in 11
-to 24 s; the `remainder-2` archive is 6.6 GB and unpacks in 169 to 217 s. Four
-hosted runs of each shard at four threads passed all 9,922 and 6,873 tests,
-with test times of 812 to 1,360 s and 745 to 940 s depending on the runner.
-Peak memory plus swap stayed under 4.6 GB in the three of each that recorded it.
+With the earlier two-way split by package, before `remainder-3` existed, the
+`remainder-1` archive was 1.0 GB and unpacked in 11 to 24 s; the `remainder-2`
+archive was 6.6 GB and unpacked in 169 to 217 s. Four hosted runs of each shard
+at four threads passed all 9,922 and 6,873 tests, with test times of 812 to
+1,360 s and 745 to 940 s depending on the runner. Peak memory plus swap stayed
+under 4.6 GB in the three of each that recorded it.
 
 The ASan nextest commands pin cargo-nextest 0.9.146, disable user
 configuration, and ignore any profile default filter. Repository
@@ -357,7 +365,7 @@ counts are not cross-run invariants because LSan evaluates reachability and
 records matched suppressions separately in each test process.
 
 The complete workspace/all-features/all-test-target ASan scope and
-`detect_leaks=1` remain unchanged across the seven shards. A separate 1,234-byte
+`detect_leaks=1` remain unchanged across the eight shards. A separate 1,234-byte
 intentional leak runs under the same sanitizer, symbolizer, suppression file,
 and options; it must exit nonzero, report exactly one allocation, and match
 neither approved rule.
