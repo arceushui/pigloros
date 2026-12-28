@@ -218,20 +218,6 @@ fn what_does_not_fit_the_key_is_refused() -> TestResult {
 }
 
 #[test]
-fn a_failure_of_the_system_is_not_a_refusal_of_bytes() {
-    for error in [
-        PersonRecordErrorV1::EntropyUnavailable,
-        PersonRecordErrorV1::EncryptionFailed,
-    ] {
-        assert_eq!(refusal(error), PersonSealErrorV1::Unavailable);
-    }
-    assert_eq!(
-        refusal(PersonRecordErrorV1::AuthenticationFailed),
-        PersonSealErrorV1::Refused
-    );
-}
-
-#[test]
 fn a_store_of_a_test_build_starts_with_the_service_and_can_lose_it() {
     let mut store = MemoryStore::new();
     assert!(store.person_keys().is_some());

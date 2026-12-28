@@ -658,7 +658,7 @@ impl Serving {
 
     /// Create the fixture actor's `OptionSpec`, once their key is assigned.
     async fn created_option_spec(&self) -> TestResult<Value> {
-        let body = option_spec("Numbat Den");
+        let body = Some(option_spec("Numbat Den"));
         let uri = "/v1/option-specs";
         let (status, created) = call_under(&self.app, "POST", uri, body, "options").await?;
         assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -2635,14 +2635,14 @@ const CONTENT: [&str; 6] = [
 ];
 
 /// An `OptionSpec` create whose first option has the label `label`.
-fn option_spec(label: &str) -> Option<Value> {
-    Some(json!({
+fn option_spec(label: &str) -> Value {
+    json!({
         "schema_version": 1,
         "options": [
             {"key": "numbat", "label": label, "tags": ["bilby"]},
             {"key": "wombat", "label": "Wombat Den", "tags": []},
         ],
-    }))
+    })
 }
 
 /// The read path of the `OptionSpec` `created`.
@@ -2745,7 +2745,8 @@ async fn serve_a_revision(blind_file: &Path) -> TestResult {
         for created in [&preference, &options] {
             blinds.push(created["blind"].as_str().ok_or("no blind")?.to_owned());
         }
-        for uri in [preference_uri(&preference)?, option_spec_uri(&options)?] {
+        let uris = [preference_uri(&preference)?, option_spec_uri(&options)?];
+        for uri in uris {
             assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
         }
         assert_files_hide(&host, &blinds).await?;
@@ -2802,10 +2803,8 @@ async fn an_error_answer_holds_no_content() -> TestResult {
         let (preferences, specs) = ("/v1/preferences", "/v1/option-specs");
         let mut twice = option_spec("Numbat Den");
         let mut text = option_spec("Numbat Den");
-        if let (Some(twice), Some(text)) = (&mut twice, &mut text) {
-            twice["options"][1]["key"] = json!("numbat");
-            text["options"][0]["lean_hint_micro"] = json!("bilby");
-        }
+        twice["options"][1]["key"] = json!("numbat");
+        text["options"][0]["lean_hint_micro"] = json!("bilby");
         let refused = [
             // The key of the first request, with other content.
             (preferences, "first", create(vec![weight(json!(7))])),
@@ -2815,9 +2814,9 @@ async fn an_error_answer_holds_no_content() -> TestResult {
                 create(vec![weight(json!(5)), weight(json!(5))]),
             ),
             (preferences, "text", create(vec![weight(json!("quokka"))])),
-            (specs, "options", option_spec("Numbat Hollow")),
-            (specs, "twice-options", twice),
-            (specs, "text-options", text),
+            (specs, "options", Some(option_spec("Numbat Hollow"))),
+            (specs, "twice-options", Some(twice)),
+            (specs, "text-options", Some(text)),
         ];
         let silent = |problem: &Value| {
             let answer = problem.to_string();
@@ -2871,6 +2870,9 @@ fn stores_digest(host: &Host, digest: [u8; 32]) -> TestResult<bool> {
         .any(|bytes| shows(bytes, &digest) || shows(bytes, hex.as_bytes())))
 }
 
+/// The two digests that the Gateway keeps and the four of a guess.
+type Digests = ([[u8; 32]; 2], [[u8; 32]; 4]);
+
 /// The digests that someone computes who knows all of `created` but its blind:
 /// first the revision's and the request's with the blind, which the Gateway
 /// keeps, then the four that the guess gives without it.
@@ -2879,7 +2881,7 @@ fn guesses_of(
     family: &str,
     schema: &str,
     entries: Vec<ciborium::Value>,
-) -> TestResult<([[u8; 32]; 2], [[u8; 32]; 4])> {
+) -> TestResult<Digests> {
     use ciborium::Value as Cbor;
 
     let blind = blake3::Hash::from_hex(created["blind"].as_str().ok_or("no blind")?)?;
