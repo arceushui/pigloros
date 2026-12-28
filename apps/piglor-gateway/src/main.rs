@@ -21,6 +21,7 @@ macro_rules! output_stderr {
 }
 
 #[cfg(target_os = "linux")]
+use piglor_gateway::export_signer::local_signing_gateway;
 use piglor_gateway::export_signer::provision_export_signer;
 use piglor_gateway::export_signer::serve_export_signer;
 use piglor_gateway::local_erasure_composition::{
@@ -35,7 +36,6 @@ use piglor_gateway::local_fork_service::{
     provision_local_fork_admission_authority, serve_managed_local_fork_admission,
     ManagedLocalForkAdmissionV1,
 };
-use piglor_gateway::local_principal::local_gateway;
 #[cfg(target_os = "linux")]
 use piglor_gateway::local_principal::{
     provision_local_principal_from_credentials, ProvisionOutcomeV1,
@@ -1452,19 +1452,24 @@ async fn serve_http(
             open_bound_host(request, composition, owner_key, erasure)
         })?;
     let in_memory = request.args.sqlite_path.is_none();
-    let (export_signer, (ledger_view, ledger_write)) =
+    let (gateway, (ledger_view, ledger_write)) =
         serve_export_signer(&mut host, in_memory, export_signer)
             .map_err(RunError::from)
             .and_then(|export_signer| {
                 load_ledger_with_environment(environment)
-                    .map(|ledger| (export_signer, ledger))
                     .map_err(RunError::from)
+                    .and_then(|ledger| {
+                        // Every protected route requires the Local Principal
+                        // the store records; an unprovisioned store answers
+                        // them `401`.
+                        let signing = (request.args.registration, export_signer);
+                        local_signing_gateway(host, owner_key, &mode, signing)
+                            .map(|gateway| (gateway, ledger))
+                            .map_err(RunError::from)
+                    })
             })?;
-    // D1 on #302: every protected route requires the Local Principal the
-    // store records; an unprovisioned store answers them `401`.
-    let gateway = local_gateway(host, owner_key, &mode, request.args.registration)?;
     serve_gateway(
-        gateway.with_export_signer(export_signer),
+        gateway,
         &mode,
         shutdown,
         (ledger_view, ledger_write),

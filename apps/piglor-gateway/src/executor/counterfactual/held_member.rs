@@ -116,7 +116,7 @@ const fn store_refusal(error: CounterfactualStoreErrorV1) -> WriteRefusalV1 {
 
 /// Run `read` on the store of the member's Fork; an erased Fork is refused as
 /// erased here.
-fn on_fork<T>(
+pub(super) fn on_fork<T>(
     host: &mut ErasureExecutionHostV1,
     child: TimelineId,
     read: impl FnOnce(&dyn CounterfactualHostPortsV1) -> T,

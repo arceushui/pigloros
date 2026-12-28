@@ -947,8 +947,9 @@ pub trait ResidentKeyStorePortV1 {
     /// The record goes through both steps of a destruction, under the digest
     /// of the lost key, or under the authorization that a pending record
     /// already has. In the same transaction the person's revision rows become
-    /// tombstones, because no key opens them; the answer is how many did.
-    /// Recording it again changes nothing.
+    /// tombstones and their export seals lose their content, because no key
+    /// may open either; the answer is how many revision rows did. Recording
+    /// it again changes nothing.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
@@ -961,12 +962,13 @@ pub trait ResidentKeyStorePortV1 {
         key_id: [u8; 16],
     ) -> Result<usize, ResidentKeyStoreErrorV1>;
 
-    /// Turn the revision rows of a person key's person into tombstones, and
-    /// answer how many there were.
+    /// Turn the revision rows of a person key's person into tombstones, take
+    /// the content of their export seals, and answer how many revision rows
+    /// there were.
     ///
     /// For a key that no key file has any more but that is destroyed later, by
     /// its own authorization: the key's row and its registry record stay as
-    /// they are. The tombstones are those of
+    /// they are. The tombstones and erased seals are those of
     /// [`Self::record_resident_person_key_lost`], in one transaction.
     ///
     /// # Errors

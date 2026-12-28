@@ -409,6 +409,19 @@ fn sqlite_seals_survive_a_reopen_and_their_erasure_leaves_no_content() {
 }
 
 #[test]
+fn sqlite_a_lost_person_key_leaves_no_seal_content_on_disk() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("lost.db");
+    let subject = EntityId::new();
+    let first = draft(1, subject);
+    ok(keyed_file(&path, subject).commit_export_seal(first.clone()));
+    let mut reopened = open_file(&path);
+    assert!(files_hold(&path, first.content()));
+    ok(reopened.record_resident_person_key_lost(subject.inner().to_bytes()));
+    assert!(!files_hold(&path, first.content()));
+}
+
+#[test]
 fn sqlite_a_refused_change_leaves_seals_and_revisions_as_they_were() {
     let directory = ok(tempdir());
     let path = directory.path().join("refused.db");
@@ -520,4 +533,28 @@ fn sqlite_the_seal_table_and_its_index_are_created_and_validated() {
         open_message(&path),
         "SQLite gateway_export_seals table has an incompatible schema"
     );
+}
+
+#[test]
+fn a_lost_person_key_takes_the_content_of_that_persons_seals() {
+    for (name, mut store) in stores() {
+        let (lost, kept) = (EntityId::new(), EntityId::new());
+        give_key(&mut *store, lost);
+        give_key(&mut *store, kept);
+        ok(store.commit_export_seal(draft(1, lost)));
+        // Sealing twice gives different bytes, so the kept seal is read
+        // from the draft that is stored.
+        let second = draft(2, kept);
+        let stored = present(&second);
+        ok(store.commit_export_seal(second));
+
+        ok(store.record_resident_person_key_lost(lost.inner().to_bytes()));
+
+        let erased = ok(store.load_export_seal_of(id(1), lost));
+        assert_eq!(erased, Some(ExportSealStateV1::Erased), "{name}");
+        let other = ok(store.load_export_seal_of(id(2), kept));
+        assert_eq!(other, Some(stored), "{name}");
+        let listed = ok(store.export_seals_of_subject(lost, 1));
+        assert_eq!(listed, [id(1)], "{name}");
+    }
 }

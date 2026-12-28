@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-not-found",
+  "name": "evidence-consent-invalid",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -12,14 +12,14 @@
   },
   "request_valid": true,
   "response": {
-    "status": 404,
+    "status": 403,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:not-found-or-unavailable",
-      "title": "Not found or unavailable",
-      "status": 404,
-      "detail": "no such preview",
+      "type": "urn:pigloros:gateway:v1:problem:consent-invalid",
+      "title": "Consent invalid",
+      "status": 403,
+      "detail": "a consent of this evidence is not valid",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "not-found-or-unavailable",
+      "code": "consent-invalid",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

@@ -15,12 +15,11 @@ use pos_store::StoreConfig;
 use rand::RngExt as _;
 
 use super::{
-    provision_export_signer, serve_export_signer, served_export_signer_name, ExportSignerErrorV1,
-    ExportSignerV1,
+    local_signing_gateway, provision_export_signer, serve_export_signer, served_export_signer_name,
+    ExportSignerErrorV1, ExportSignerV1,
 };
 use crate::local_erasure_provision::tests::Fixture;
 use crate::local_erasure_signing_fixture::TestResult;
-use crate::local_principal::local_gateway;
 use crate::mode_profile::{
     test_bind_vouched, GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1,
     GatewayServeCompositionV1,
@@ -241,8 +240,8 @@ async fn a_memory_store_gets_a_key_of_its_own() -> TestResult {
         registered.public_verification_key,
         Some(signer.public_verification_key())
     );
-    let gateway = local_gateway(memory, None, &mode, crate::PositiveRegistrationV1::Refused)?
-        .with_export_signer(Some(signer));
+    let signing = (crate::PositiveRegistrationV1::Refused, Some(signer));
+    let gateway = local_signing_gateway(memory, None, &mode, signing)?;
     assert_eq!(
         gateway.export_signer().map(ExportSignerV1::identity),
         Some(identity)

@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-counterfactual-running",
+  "name": "evidence-counterfactual-incomplete",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -17,11 +17,11 @@
       "type": "urn:pigloros:gateway:v1:problem:counterfactual-incomplete",
       "title": "Counterfactual incomplete",
       "status": 409,
-      "detail": "a Fork is still running",
+      "detail": "no Fork completed",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
       "code": "counterfactual-incomplete",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": true
+      "retryable": false
     }
   }
 }

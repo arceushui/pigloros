@@ -1,14 +1,11 @@
 {
-  "name": "draft-evidence-events-unauthorized",
+  "name": "evidence-input-erased",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
-    "headers": {},
-    "query": {
-      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
-    }
+    "headers": {}
   },
   "request_valid": true,
   "response": {
@@ -30,40 +27,22 @@
       },
       "execution_profile": {
         "profile_kind": "epf1",
-        "state": "unavailable",
-        "reason": "not-installed"
+        "state": "installed",
+        "profile_id": "deterministic-local-v1",
+        "profile_digest": "0101010101010101010101010101010101010101010101010101010101010101"
       },
       "availability": {
         "state": "partial",
         "withheld": [
           {
             "member": "/reactions",
-            "reason": "unauthorized"
-          },
-          {
-            "member": "/knowledge",
-            "reason": "unauthorized"
+            "reason": "deleted"
           }
         ]
       },
       "preview_id": "01JC0GATEWAYW90PREV1EW0001",
-      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001",
-      "forks": [
-        {
-          "fork_ordinal": 0,
-          "fork_generation": 1,
-          "state": "complete",
-          "replay_claim": "exact",
-          "included": true
-        },
-        {
-          "fork_ordinal": 1,
-          "fork_generation": 1,
-          "state": "complete",
-          "replay_claim": "exact",
-          "included": true
-        }
-      ],
+      "ensemble_id": null,
+      "forks": [],
       "reactions": [],
       "next_cursor": null,
       "knowledge": [],
@@ -73,13 +52,6 @@
           "subject": "preview",
           "consent_refs": [
             "01JC0GATEWAYW90C0NSENT0001"
-          ]
-        },
-        {
-          "subject": "ensemble",
-          "consent_refs": [
-            "01JC0GATEWAYW90C0NSENT0001",
-            "01JC0GATEWAYW90C0NSENT0002"
           ]
         }
       ],
@@ -91,8 +63,8 @@
         "reason": "no-resolved-predictions"
       },
       "claims": {
-        "replay_claim": "exact",
-        "counterfactual_claim": "profile-recomputation"
+        "replay_claim": "unverifiable-artifacts-missing",
+        "counterfactual_claim": null
       },
       "plugins": [
         {

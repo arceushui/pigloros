@@ -94,6 +94,10 @@ pub mod origin_check;
 pub mod owner_mode_migration;
 pub mod owntracks;
 pub mod owntracks_http;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+#[cfg(target_os = "linux")]
+pub mod preview_evidence;
 pub mod problem;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod profile_authority;

@@ -12,8 +12,8 @@ use pos_core::{
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    consent_commit_failure, finish_immediate_transaction_with, finish_transaction,
-    immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+    consent_commit_failure, export_seal::erase_subject_seals, finish_immediate_transaction_with,
+    finish_transaction, immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
 use crate::resident_keys::person::{
     complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
@@ -261,8 +261,9 @@ impl SqliteStore {
     }
 
     /// Turn every revision of the person that `choose` answers into its
-    /// tombstone in the same transaction, under `secure_delete`, and answer
-    /// how many there were.
+    /// tombstone and take the content of their export seals in the same
+    /// transaction, under `secure_delete`, and answer how many revisions
+    /// there were.
     fn tombstone_person_revisions(
         &mut self,
         choose: impl FnOnce(
@@ -281,6 +282,9 @@ impl SqliteStore {
                             person.map_or(Ok(0), |person| {
                                 store
                                     .tombstone_subject_revisions(person)
+                                    .and_then(|revisions| {
+                                        erase_subject_seals(&store.conn, person).map(|_| revisions)
+                                    })
                                     .map_err(|error| storage_error(&error))
                             })
                         })

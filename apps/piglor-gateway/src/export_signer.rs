@@ -25,8 +25,10 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
-    gateway_signer::GATEWAY_SIGNER_OWNER_ID, startup::erasure_host_failure,
-    subject_export::SUBJECT_EXPORTS_TIMELINE_NAME, Gateway,
+    gateway_signer::GATEWAY_SIGNER_OWNER_ID, local_principal::local_gateway,
+    mode_profile::GatewayModeBindingV1, startup::erasure_host_failure,
+    subject_export::SUBJECT_EXPORTS_TIMELINE_NAME, Gateway, OwnTracksOwnerKey,
+    PositiveRegistrationV1,
 };
 
 /// The owner id of the export key, `piglor-gateway`, as a public key line writes it.
@@ -107,6 +109,20 @@ impl Gateway {
     pub fn export_signer(&self) -> Option<&ExportSignerV1> {
         self.subject_exports.signer.as_deref()
     }
+}
+
+/// [`local_gateway`] holding the export key of its serve, if it has one.
+///
+/// # Errors
+/// The errors of [`local_gateway`].
+pub fn local_signing_gateway(
+    host: ErasureExecutionHostV1,
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &GatewayModeBindingV1,
+    (registration, signer): (PositiveRegistrationV1, Option<ExportSignerV1>),
+) -> io::Result<Gateway> {
+    local_gateway(host, owntracks_owner_key, mode, registration)
+        .map(|gateway| gateway.with_export_signer(signer))
 }
 
 /// The export key a serve holds, if it holds one.
