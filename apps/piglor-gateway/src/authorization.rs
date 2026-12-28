@@ -1398,10 +1398,9 @@ impl GatewayAuthorization {
             .map_err(|_| GatewayAuthorizationError::AuthorityUnavailable)
     }
 
-    /// The single-participant governance record the pinned leaf grant
-    /// records, if any.
-    pub(crate) fn governance_record(&self) -> Option<EntityId> {
-        self.pinned()
+    /// The single-participant governance record `pinned` records, if any.
+    fn pinned_governance_record(pinned: &GatewayPinnedAuthorityV1) -> Option<EntityId> {
+        pinned
             .view
             .authority()
             .chain()
@@ -1414,6 +1413,12 @@ impl GatewayAuthorization {
                     .find_map(|resource| resource.strip_prefix(GOVERNANCE_RESOURCE_PREFIX))
                     .and_then(crate::scenario_room::canonical_entity)
             })
+    }
+
+    /// The single-participant governance record the pinned leaf grant
+    /// records, if any.
+    pub(crate) fn governance_record(&self) -> Option<EntityId> {
+        Self::pinned_governance_record(&self.pinned())
     }
 
     /// The actors the leaf grant of the pinned authority acts as.
