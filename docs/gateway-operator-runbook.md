@@ -146,7 +146,9 @@ Destroy, with its manifest:
 
 - every backup that is older than 365 days;
 - after an erasure ([how you learn of one](#what-to-watch)), every backup made before it: it still
-  holds the erased data;
+  holds the erased data. The content of the person's Preferences and OptionSpecs and the purposes
+  of their consents are the exception: once the erasure's `deletion_final` is `true`, no copy of the
+  database opens them;
 - every `replaced-*` file in `/var/lib/pigloros`, as soon as you no longer need it;
 - `gateway.db.restoring` and every file whose name starts with `.gateway-backup.partial`, in
   `/var/lib/pigloros` and in the backup directory. A backup or a restore that stopped part way
@@ -255,7 +257,8 @@ Then:
    changed after the backup, the bundle may not match: provision and sign it again
    ([how](../apps/piglor-gateway/README.md#local-erasure-authority)). A database from before Local
    erasure was provisioned needs the same.
-2. **Repeat every erasure made after the backup.** The restore has undone them all. For each one on
+2. **Repeat every erasure made after the backup.** The restore has undone them: only what was
+   sealed under a destroyed person key stays unreadable. For each one on
    your record sheet, the person asks for the erasure again through their client, whether or not
    the Gateway asks. Wait for the receipt. On a single host an erasure ends in `partial-failure`,
    which is its normal receipt.
@@ -267,8 +270,11 @@ Then:
 ### Which erasures the Gateway asks for
 
 **With a resident key file**, the Gateway writes the erased person into the key file when it
-destroys a key of theirs, or else at its next start. If such an erasure is missing from the restored
-database:
+destroys a key of theirs, or else at its next start. A person has a key once they have a Preference,
+an OptionSpec or a consent. The erasure shows its client `deletion_final`: `true` once it has its
+receipt and a confirmed copy of the key file, or the key file while no copy is begun, holds it.
+
+If such an erasure is missing from the restored database:
 
 - every route but `/health` and the erasure routes answers `503` `erasure-repeat-required`, and the
   Fork-admission socket answers `authority-unavailable`. `/health` stays healthy;
@@ -437,7 +443,9 @@ state and the resident key file.
    ([how](../apps/piglor-gateway/README.md#local-erasure-authority)); sign and install the bundle
    and the drop-in. The README also says what to do when this is refused because an erasure was
    still running.
-6. Resident keys: follow the [guide](resident-keys-operator-guide.md#a-restore).
+6. Resident keys: follow the [guide](resident-keys-operator-guide.md#a-restore). Without a copy of
+   the key file, [start again](resident-keys-operator-guide.md#starting-again): every Preference and
+   OptionSpec whose key is lost reads `410 deleted` from then on, and the command says how many.
 7. Start, check health, then do the steps under [Restore](#restore).
 
 This path has not been tried as a whole.
@@ -484,6 +492,7 @@ report it. `state=deferred` means that work was put off and is tried again; repo
 
 | Signal | What to do |
 |---|---|
+| Creating a Preference or an OptionSpec answers `409` `incompatible-profile` | The host has no resident keys, and the Gateway stores no content in clear text: [switch them on](../apps/piglor-gateway/README.md#switch-on-resident-keys) |
 | Requests answer `503` `erasure-repeat-required` | An older database was put back: [which erasures the Gateway asks for](#which-erasures-the-gateway-asks-for) |
 | Metrics file missing, or `piglor_written_timestamp_seconds` more than about 2 minutes old | Is the service running? Then look for `task=metrics-file` in the journal |
 | `piglor_unavailable_total` `store-down` | Restart. If it stays, check the disk and the database, then [restore](#restore) |
