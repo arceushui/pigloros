@@ -29,6 +29,7 @@ use pos_store::{
     ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 
+use crate::resident_service::RepeatGateV1;
 use crate::{
     executor::{
         counterfactual::timelines::CounterfactualTimelinesV1, ForkAdmissionSubmissionErrorV1,
@@ -183,6 +184,8 @@ pub(super) struct LocalForkAdmissionCoordinatorV1 {
     host_timelines: HostTimelinesV1,
     /// The counterfactual Timelines, which no Fork may name as its parent.
     counterfactual_timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
+    /// Closed while an erasure has to be repeated.
+    repeat_gate: Option<RepeatGateV1>,
 }
 
 impl LocalForkAdmissionCoordinatorV1 {
@@ -206,7 +209,22 @@ impl LocalForkAdmissionCoordinatorV1 {
             stale,
             host_timelines,
             counterfactual_timelines,
+            repeat_gate: None,
         }
+    }
+
+    /// Admit nothing while `gate` is closed.
+    pub(super) fn gated_by(mut self, gate: RepeatGateV1) -> Self {
+        self.repeat_gate = Some(gate);
+        self
+    }
+
+    /// The answer to every request while an erasure has to be repeated.
+    fn closed_answer(&self) -> Option<PreparedDeliveryV1> {
+        let closed = self.repeat_gate.as_ref().is_some_and(RepeatGateV1::closed);
+        closed.then(|| {
+            PreparedDeliveryV1::plain(reject(LocalForkAdmissionCodeV1::AuthorityUnavailable))
+        })
     }
 
     /// Accept and process one connection with this process-owned authority.
@@ -227,7 +245,9 @@ impl LocalForkAdmissionCoordinatorV1 {
                 | LocalForkFrameErrorV1::Transport,
             ) => return Ok(()),
         };
-        let prepared = self.handle(completed);
+        let prepared = self
+            .closed_answer()
+            .unwrap_or_else(|| self.handle(completed));
         let written = self.write_prepared(&mut stream, &prepared);
         self.report_stale_binding(&prepared.response);
         written

@@ -730,6 +730,24 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   revisions; a tombstone with the subject and the content digest is kept. Revisions committed
   after the receipt of the attempt in which the `gateway-revision` obligation was positive are
   new subject data outside that request.
+- **What an erasure leaves.** It does not reach the actor's Events in Timelines the actor did not
+  create, the actor's Forks of other subjects' Timelines, imported Timelines, Events by others
+  about the actor, or the host's consent and authority records. On a host with resident keys the
+  erased person's id also goes into the key file's deletion log, so that putting back an older
+  database does not bring the data back. An erasure that deletes a key of the person is written
+  to the log with that deletion. Any other is written at the next start of the Gateway that finds
+  room for it, and until then putting back an older database does not ask for it again. The id
+  stays in the log until 365 days after a confirmed copy of the key file first held the entry,
+  longer while the database has not noted that copy, and counted anew after a restore or when the
+  host starts again with a new key file.
+- **Repeating after an older database.** If the deletion log names an erasure that the database
+  put back does not have, every route but `/health` and the two erasure routes answers
+  `503 erasure-repeat-required`, after the `Host` and `Origin` check and before the Local
+  Principal check, without reading the body or recording anything. The non-loopback listener,
+  which has no erasure routes, answers it too, and the Fork-admission socket answers
+  `authority-unavailable`. The subject requests the erasure again; the routes reopen without a
+  restart once it has run. A request that derives the `erasure_id` of a logged erasure of another
+  class is `409 idempotency-conflict`.
 - **Admission.** A malformed body, a body whose `impact_acknowledged` is not `true` and a
   missing `Idempotency-Key` are `400 invalid-request` before the decision. The `erasure_id` is
   derived from the Principal, the actor and the key, so the `202` admission receipt's
@@ -949,7 +967,8 @@ lookup answers `not-found-or-unavailable` and never reveals whether the resource
 `retryable: true` means an identical retry may succeed. The registry is open: a client handles a
 `code` it does not know by its HTTP status and `retryable` and never fails on it (rule 5). A
 `503` is not always transient: `erasure-admissions-closed` stays until the operator reopens
-erasure admissions, so it is not retryable.
+erasure admissions, and `erasure-repeat-required` until the erasure that the host has to repeat
+has run (see *Erasure*), so neither is retryable.
 
 Every route of the loopback listener, unrouted paths included, first checks what the request
 addresses. Its `Host` must be `localhost`, `127.0.0.1`, `[::1]` or a name the operator listed with

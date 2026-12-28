@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use pos_core::{
     ErasureInventoryPersistencePortV1 as _, ResidentHolderV1, ResidentKeyStateV1,
-    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1, WallTime,
+    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, WallTime,
 };
 use pos_crypto::resident::keys::{ResidentCheckingKeyV1, ResidentRecoveryPublicKeyV1};
 use pos_crypto::resident::text::ResidentSignerTextV1;
@@ -20,16 +20,9 @@ use super::status_file::{
 };
 use super::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, RESIDENT_EARLIER_RUN_EXIT_CODE,
+    ROLES,
 };
 use crate::mode_profile::{attach_offline_writer_v1, GatewayModeStoreLockV1};
-
-/// The roles of the Gateway's keys.
-const ROLES: [ResidentRoleV1; 4] = [
-    ResidentRoleV1::PersonData,
-    ResidentRoleV1::RoomSpeech,
-    ResidentRoleV1::PersonSpeech,
-    ResidentRoleV1::Memory,
-];
 
 pub(super) const PUT_CREDENTIAL_IN_PLACE: &str =
     "The new credential has to be put in place before the Gateway starts; the script does that.";
@@ -57,8 +50,8 @@ pub(super) fn open_database(
     existing_database(database)?;
     GatewayModeStoreLockV1::shared(database)
         .ok()
-        .zip(SqliteStore::open(database).ok())
-        .and_then(|(lock, mut store)| {
+        .and_then(|lock| {
+            let mut store = SqliteStore::open(database).ok()?;
             let attached = attach_offline_writer_v1(&mut store).ok();
             attached.map(|_| (lock, store))
         })

@@ -17,13 +17,15 @@ mod tests {
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
     const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
-    const SERVE_UNIT: [&str; 13] = [
+    const SERVE_UNIT: [&str; 15] = [
         "Type=exec",
         "User=pigloros",
         "Group=pigloros",
         "UMask=0007",
         "StateDirectory=pigloros",
         "StateDirectoryMode=0700",
+        "RuntimeDirectory=pigloros",
+        "RuntimeDirectoryMode=0750",
         "NoNewPrivileges=yes",
         "PrivateMounts=yes",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
@@ -32,6 +34,11 @@ mod tests {
         "ProtectSystem=strict",
         "WantedBy=multi-user.target",
     ];
+
+    /// The path is relative, so a host without resident keys starts without
+    /// the file. An absolute one would stop the unit.
+    const RESIDENT_KEYS: &str =
+        "LoadCredentialEncrypted=pigloros.resident-keys:pigloros.resident-keys.cred";
 
     fn require(unit: &str, required: &[&str]) {
         let lines = unit.lines().collect::<Vec<_>>();
@@ -70,7 +77,7 @@ mod tests {
                     "ReadWritePaths=/run/pigloros"
                 ]
             );
-            require_credentials(unit, &[]);
+            assert_eq!(starting_with(unit, "LoadCredential"), [RESIDENT_KEYS]);
             assert_eq!(
                 starting_with(unit, "RuntimeDirectory"),
                 ["RuntimeDirectory=pigloros", "RuntimeDirectoryMode=0750"]
@@ -137,15 +144,10 @@ mod tests {
             starting_with(FORK, "ExecStart"),
             ["ExecStart=", serve.as_str()]
         );
-        require(
-            FORK,
-            &[
-                "[Service]",
-                "RuntimeDirectory=pigloros",
-                "RuntimeDirectoryMode=0750",
-                "ReadWritePaths=/run/pigloros",
-            ],
-        );
+        require(FORK, &["[Service]"]);
+        // The serve unit has the socket's directory already.
+        assert!(starting_with(FORK, "RuntimeDirectory").is_empty());
+        assert!(starting_with(FORK, "ReadWritePaths").is_empty());
     }
 
     #[test]

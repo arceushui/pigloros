@@ -60,7 +60,7 @@ impl LocalErasureExecutorV1 {
                 .and_then(|commands| {
                     commands
                         .iter()
-                        .map(|command| Self::run(&mut sender, command))
+                        .map(|command| Self::run_to_result(&mut sender, command))
                         .collect()
                 })
         })
@@ -73,8 +73,18 @@ impl LocalErasureExecutorV1 {
     pub(super) fn run(
         sender: &mut ErasureCommandSenderV1<'_>,
         command: &ErasureOwnerCommandV1,
-    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         sender.execute_local_owner(command)
+    }
+
+    /// [`Self::run`] for a caller that needs the owner result: a command that
+    /// is held back made none durable.
+    fn run_to_result(
+        sender: &mut ErasureCommandSenderV1<'_>,
+        command: &ErasureOwnerCommandV1,
+    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+        Self::run(sender, command)
+            .and_then(|result| result.ok_or(ErasureHostErrorV1::AdapterFailure))
     }
 }
 
@@ -100,7 +110,7 @@ impl ErasureAuthorityExecutionV1 for LocalErasureExecutorV1 {
     ) -> Result<ErasureOwnerResultV1, ErasureErrorV1> {
         context
             .command_sender()
-            .and_then(|mut sender| Self::run(&mut sender, command))
+            .and_then(|mut sender| Self::run_to_result(&mut sender, command))
             .map_err(execution_error)
     }
 }
