@@ -1025,6 +1025,11 @@ fn the_handle_owns_the_verified_listeners_and_its_host() -> TestResult {
         Some(std::path::Path::new("/run/pigloros/fork.sock"))
     );
     assert_eq!(mode.verify_host(&mut bound), Ok(()));
+    let authorization = crate::authorization::test_authorization_for(pos_core::EntityId::new());
+    assert!(matches!(
+        mode.bind_host_authorization(&mut memory_host()?, authorization),
+        Err(crate::GatewayError::Store(pos_core::CoreError::ModeBindingStale))
+    ));
     assert_eq!(
         mode.verify_host(&mut memory_host()?),
         Err(GatewayModeErrorV1::Store(
@@ -1158,7 +1163,7 @@ fn only_another_binding_makes_a_host_check_stale() {
         GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unbound),
     ] {
         assert!(matches!(
-            super::binding_check_error(stale),
+            super::binding_check_error(&stale),
             crate::GatewayError::Store(pos_core::CoreError::ModeBindingStale)
         ));
     }
@@ -1167,7 +1172,7 @@ fn only_another_binding_makes_a_host_check_stale() {
         GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::InvalidRecord),
     ] {
         assert!(matches!(
-            super::binding_check_error(unavailable),
+            super::binding_check_error(&unavailable),
             crate::GatewayError::Store(pos_core::CoreError::Storage(_))
         ));
     }

@@ -918,7 +918,7 @@ impl GatewayModeBindingV1 {
         authorization: crate::GatewayAuthorization,
     ) -> Result<crate::GatewayAuthorization, crate::GatewayError> {
         self.verify_host(host)
-            .map_err(binding_check_error)
+            .map_err(|error| binding_check_error(&error))
             .and_then(|()| {
                 authorization
                     .with_mode_binding(self)
@@ -1027,7 +1027,7 @@ fn bind_verified(
 /// another mode, or unbound, makes this handle stale (the process stops); a
 /// binding that cannot be read is an unavailable store, not a stale one.
 #[cfg(any(test, feature = "test-support"))]
-fn binding_check_error(error: GatewayModeErrorV1) -> crate::GatewayError {
+fn binding_check_error(error: &GatewayModeErrorV1) -> crate::GatewayError {
     match error {
         GatewayModeErrorV1::ModeMismatch
         | GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unbound) => {

@@ -276,9 +276,10 @@ fn open_at_folder(folder: &fs::File, name: &str) -> io::Result<fs::File> {
 fn check_listed(folder: &fs::File, file: &ListedFileV1) -> Result<[u8; 32], BundleClosureErrorV1> {
     let path = file.path.as_str();
     open_member(folder, path).and_then(|open| {
+        let mut capped = open.take(file.size.saturating_add(1));
         let mut hasher = blake3::Hasher::new();
-        io::copy(&mut open.take(file.size.saturating_add(1)), &mut hasher)
-            .ok()
+        let copied = io::copy(&mut capped, &mut hasher).ok();
+        copied
             .filter(|read| *read == file.size)
             .ok_or_else(|| refused(path, "has another size than listed"))
             .and_then(|_| {
