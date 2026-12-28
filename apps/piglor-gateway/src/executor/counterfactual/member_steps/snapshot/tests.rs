@@ -490,6 +490,14 @@ impl CounterfactualDependencyReadPortV1 for Faulty<'_> {
         self.stored("edge pages")
             .and_then(|()| self.store.read_dependency_edges(request))
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: pos_core::DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.stored("edge pages")
+            .and_then(|()| self.store.count_dependency_edges(scope))
+    }
 }
 
 #[test]

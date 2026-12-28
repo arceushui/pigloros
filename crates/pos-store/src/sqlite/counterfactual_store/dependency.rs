@@ -215,6 +215,7 @@ use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
     TickPrefixV1, FOLD_READ_LIMIT,
 };
+use crate::person_seal::{PersonSealerV1, PersonStoreKeyV1};
 use crate::sqlite::{seq_as_i64, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore};
 use crate::COUNTERFACTUAL_SEAL;
 
@@ -265,6 +266,9 @@ pub(super) const RECORDS_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         data_column!("node_count", "INTEGER"),
         data_column!("edge_count", "INTEGER"),
         data_column!("input_count", "INTEGER"),
+        optional_column!("salt", "BLOB"),
+        optional_column!("key_person", "TEXT"),
+        optional_column!("key_epoch", "INTEGER"),
     ],
     constraints: &[
         GENERATION_CHECK,
@@ -292,6 +296,9 @@ pub(super) const NODES_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         data_column!("origin", "INTEGER"),
         data_column!("input_digests", "BLOB"),
         data_column!("provenance_digest", "BLOB"),
+        optional_column!("sealed", "BLOB"),
+        optional_column!("record_tick", "INTEGER"),
+        optional_column!("record_position", "INTEGER"),
     ],
     constraints: &[
         GENERATION_CHECK,
@@ -325,6 +332,9 @@ pub(super) const EDGES_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         data_column!("consumer_schema_id", "INTEGER"),
         data_column!("consumer_digest", "BLOB"),
         data_column!("edge_bytes", "BLOB"),
+        optional_column!("sealed", "BLOB"),
+        optional_column!("record_tick", "INTEGER"),
+        optional_column!("record_position", "INTEGER"),
     ],
     constraints: &[
         GENERATION_CHECK,
@@ -367,6 +377,8 @@ pub(super) const EVENT_NODES_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         key_column!("seq", "INTEGER"),
         data_column!("tick", "INTEGER"),
         data_column!("artifact_digest", "BLOB"),
+        optional_column!("key_person", "TEXT"),
+        optional_column!("key_epoch", "INTEGER"),
     ],
     constraints: &[
         "CHECK (seq >= 1)",
@@ -386,6 +398,9 @@ pub(super) const FOLD_HEADS_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         key_column!("tick", "INTEGER"),
         data_column!("scanned_through", "INTEGER"),
         data_column!("head_artifact_digest", "BLOB"),
+        optional_column!("sealed", "BLOB"),
+        optional_column!("key_person", "TEXT"),
+        optional_column!("key_epoch", "INTEGER"),
     ],
     constraints: &[
         "CHECK (tick >= 1)",
@@ -995,6 +1010,32 @@ fn read_set_state(conn: &Connection, set: &DependencySetV1) -> Staged<SetStateV1
     .map(decode_set_state)
 }
 
+/// The edges that the set's records through one Tick count.
+const EDGE_SUM_SQL: &str = "SELECT COALESCE(SUM(edge_count), 0)
+     FROM counterfactual_dependency_records
+     WHERE timeline_id = ?1 AND generation = ?2 AND record_tick <= ?3";
+
+/// The sum of the edge counts of every segment, each through the Tick it may
+/// show.
+fn sum_edge_counts(conn: &Connection, segments: &[SegmentV1], tick_bound: i64) -> Staged<u64> {
+    let start: Staged<u64> = Ok(Ok(0));
+    segments.iter().fold(start, |held, segment| {
+        then_staged(held, |sum| {
+            conn.query_row(
+                EDGE_SUM_SQL,
+                params![
+                    segment.set.timeline,
+                    segment.set.generation,
+                    tick_bound.min(segment.tick_bound)
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(SqliteStore::into_storage_error)
+            .map(|count| stored_u64(count).map(|count| sum.saturating_add(count)))
+        })
+    })
+}
+
 /// Whether a node's artifact digest or position key is already in the set.
 const COLLISION_SQL: &str = "SELECT EXISTS (
          SELECT 1 FROM counterfactual_dependency_nodes
@@ -1088,6 +1129,7 @@ fn admit_first_record(
 /// Insert the record's summary row for the set and Tick.
 fn insert_record_row(
     conn: &Connection,
+    _key: &PersonStoreKeyV1,
     set: &DependencySetV1,
     tick: i64,
     record: &TickDependencyRecordV1,
@@ -1120,6 +1162,7 @@ fn input_blob(node: &DependencyNodeRecordV1) -> Vec<u8> {
 /// Insert every node of the record under the set.
 fn insert_nodes(
     conn: &Connection,
+    _key: &PersonStoreKeyV1,
     set: &DependencySetV1,
     record: &TickDependencyRecordV1,
 ) -> Result<(), CoreError> {
@@ -1157,6 +1200,7 @@ fn insert_nodes(
 /// Insert every edge of the record under the set.
 fn insert_edges(
     conn: &Connection,
+    _key: &PersonStoreKeyV1,
     set: &DependencySetV1,
     record: &TickDependencyRecordV1,
 ) -> Result<(), CoreError> {
@@ -1188,16 +1232,18 @@ fn insert_edges(
     .map_err(SqliteStore::into_storage_error)
 }
 
-/// Insert the record, its nodes, and its edges into the open transaction.
+/// Insert the record, its nodes, and its edges into the open transaction,
+/// under the key of the set's Timeline.
 fn insert_dependency_record(
     conn: &Connection,
+    key: &PersonStoreKeyV1,
     set: &DependencySetV1,
     tick: i64,
     record: &TickDependencyRecordV1,
 ) -> Result<(), CoreError> {
-    insert_record_row(conn, set, tick, record)
-        .and_then(|()| insert_nodes(conn, set, record))
-        .and_then(|()| insert_edges(conn, set, record))
+    insert_record_row(conn, key, set, tick, record)
+        .and_then(|()| insert_nodes(conn, key, set, record))
+        .and_then(|()| insert_edges(conn, key, set, record))
 }
 
 impl SqliteStore {
@@ -1271,7 +1317,11 @@ impl SqliteStore {
         then_staged(written, |outcome| {
             record
                 .map_or(Ok(()), |record| {
-                    insert_dependency_record(&self.conn, set, first_tick, record)
+                    self.sealer()
+                        .sqlite_timeline_key(&self.conn, command.fork())
+                        .and_then(|key| {
+                            insert_dependency_record(&self.conn, &key, set, first_tick, record)
+                        })
                 })
                 .map(|()| Ok(outcome))
         })
@@ -1297,7 +1347,12 @@ impl SqliteStore {
             then_staged(appended, |outcome| {
                 record
                     .map_or(Ok(()), |record| {
-                        insert_dependency_record(&self.conn, &set, sql_tick(record.tick()), record)
+                        let tick = sql_tick(record.tick());
+                        self.sealer()
+                            .sqlite_timeline_key(&self.conn, fork)
+                            .and_then(|key| {
+                                insert_dependency_record(&self.conn, &key, &set, tick, record)
+                            })
                     })
                     .map(|()| Ok(outcome))
             })
@@ -1399,6 +1454,19 @@ impl CounterfactualDependencyReadPortV1 for SqliteStore {
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, StoreError> {
         self.read_dependency_page(request, edge_rows)
+    }
+
+    fn count_dependency_edges(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        let tick_bound = scope.through_tick().map_or(i64::MAX, sql_tick);
+        let fence = fence_timeline(scope);
+        let fenced = self.with_erasure_read_fence(fence, READ_OPERATION, |store| {
+            store.in_counterfactual_read(|store| {
+                then_staged(store.dependency_segments(scope), |segments| {
+                    sum_edge_counts(&store.conn, &segments, tick_bound)
+                })
+            })
+        });
+        settle(fenced)
     }
 }
 
@@ -2234,6 +2302,7 @@ fn insert_fold_head(
 /// row of a scheduled Tick (ADR-064 R4.3), in the caller's transaction.
 fn install_planned_rows(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     timeline: TimelineId,
     record: &TickDependencyRecordV1,
     planned: &FactualInstallV1,
@@ -2241,7 +2310,7 @@ fn install_planned_rows(
     let range = (planned.first_seq, planned.last_seq);
     let tick = record.tick();
     let insert = |row| insert_fold_head(conn, timeline, tick, row);
-    install_factual_tick(conn, timeline, record, range, &planned.event_nodes)
+    install_factual_tick(conn, sealer, timeline, record, range, &planned.event_nodes)
         .and_then(|()| planned.fold_head.map_or(Ok(()), insert))
 }
 
@@ -2253,6 +2322,7 @@ fn install_planned_rows(
 /// seeded Ticks.
 fn install_factual_tick(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     timeline: TimelineId,
     record: &TickDependencyRecordV1,
     range: (Seq, Seq),
@@ -2260,7 +2330,9 @@ fn install_factual_tick(
 ) -> Result<(), CoreError> {
     let set = DependencySetV1::new(timeline, PREFIX_GENERATION);
     let tick = sql_tick(record.tick());
-    insert_dependency_record(conn, &set, tick, record)
+    sealer
+        .sqlite_timeline_key(conn, timeline)
+        .and_then(|key| insert_dependency_record(conn, &key, &set, tick, record))
         .and_then(|()| insert_commit_range(conn, &set.timeline, tick, range))
         .and_then(|()| insert_event_nodes(conn, &set.timeline, tick, bindings))
 }
@@ -2347,7 +2419,7 @@ impl SqliteStore {
         record: &TickDependencyRecordV1,
         planned: &FactualInstallV1,
     ) -> Result<(), CoreError> {
-        install_planned_rows(&self.conn, timeline, record, planned)
+        install_planned_rows(&self.conn, &self.sealer(), timeline, record, planned)
     }
 }
 
@@ -2373,6 +2445,7 @@ impl SqliteStore {
         timeline: TimelineId,
         ticks: &[SeededFactualTickV1],
     ) -> Result<(), CoreError> {
+        let sealer = self.sealer();
         self.ensure_timeline_exists(timeline).and_then(|()| {
             self.conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -2383,7 +2456,8 @@ impl SqliteStore {
                         .try_for_each(|held| {
                             let range = (held.first_seq, held.last_seq);
                             let bindings = &held.event_nodes;
-                            install_factual_tick(&tx, timeline, &held.record, range, bindings)
+                            let record = &held.record;
+                            install_factual_tick(&tx, &sealer, timeline, record, range, bindings)
                         })
                         .and_then(|()| tx.commit().map_err(Self::into_storage_error))
                 })

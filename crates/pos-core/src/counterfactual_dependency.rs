@@ -1556,4 +1556,16 @@ pub trait CounterfactualDependencyReadPortV1 {
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1>;
+
+    /// The number of edges of the scope: of a parent prefix, through its last
+    /// Tick; of a Fork generation, all of them. It opens no edge.
+    ///
+    /// # Errors
+    /// Returns `MixedForkGeneration`, `ForkNotFound` or `StorageFailure` as
+    /// [`Self::read_dependency_edges`] does, and `CorruptState` for a stored
+    /// count that is not a count.
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1>;
 }

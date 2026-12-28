@@ -1446,16 +1446,17 @@ fn replacing_inserts_cannot_rewrite_recorded_state() {
     for replace in [
         "INSERT OR REPLACE INTO counterfactual_forks
          SELECT fork_id, 0, plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch
+                trust_epoch, revocation_epoch, erasure_epoch, sealed, key_person, key_epoch
          FROM counterfactual_forks",
         "REPLACE INTO counterfactual_generations
          SELECT fork_id, generation, frontier_digest, X'00', invalidation_digest,
                 invalidation_bytes, first_tick, first_tick_head, plan_digest,
                 dependency_graph_digest, trust_epoch, revocation_epoch, erasure_epoch,
-                declared_observation_digest
+                declared_observation_digest, sealed, key_person, key_epoch
          FROM counterfactual_generations",
         "INSERT OR REPLACE INTO counterfactual_artifacts
-         SELECT fork_id, artifact_digest, generation, X'00' FROM counterfactual_artifacts",
+         SELECT fork_id, artifact_digest, generation, X'00', sealed, key_person, key_epoch
+         FROM counterfactual_artifacts",
         "REPLACE INTO counterfactual_quarantine SELECT * FROM counterfactual_quarantine",
     ] {
         assert!(execute(&fixture.path, replace).is_err(), "{replace}");
@@ -1756,7 +1757,7 @@ fn the_database_refuses_an_observation_digest_of_another_length() {
                  SELECT fork_id, 2, frontier_digest, frontier_bytes, invalidation_digest,
                         invalidation_bytes, first_tick, first_tick_head, plan_digest,
                         dependency_graph_digest, trust_epoch, revocation_epoch,
-                        erasure_epoch, zeroblob({length})
+                        erasure_epoch, zeroblob({length}), sealed, key_person, key_epoch
                  FROM counterfactual_generations WHERE generation = 1"
             ),
         )

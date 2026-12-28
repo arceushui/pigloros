@@ -9,13 +9,14 @@
 //! at the longest.
 
 use std::fmt;
+use std::sync::Arc;
 
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
-    EntityId, EventId, Kind, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    SchemaVersion, Seq, TimelineId,
+    CoreError, EntityId, EventId, Kind, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, SchemaVersion, Seq, TimelineId,
 };
 
 /// Why the key service did not seal or open.
@@ -291,6 +292,20 @@ pub trait PersonTickReaderV1 {
         row: &PersonTickRowRefV1<'_>,
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, PersonSealErrorV1>;
+}
+
+/// How a host that serves people sets up its store.
+pub trait ServedPersonKeysPortV1 {
+    /// Set the service that holds person keys, none on a host without a key
+    /// file, before the store serves its first command. A served host makes
+    /// this call also without a service.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the store can't be set up for serving.
+    fn serve_person_keys(
+        &mut self,
+        service: Option<Arc<dyn PersonSealPortV1>>,
+    ) -> Result<(), CoreError>;
 }
 
 #[cfg(test)]

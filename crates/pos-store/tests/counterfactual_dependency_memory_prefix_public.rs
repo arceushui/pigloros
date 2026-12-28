@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use pos_core::counterfactual_store::test_fixtures::{
-    assert_ok, class_row, collect_rows, draft, err, hash, ok, prefix_scope, request,
-    SeededFactualTickV1,
+    assert_ok, class_row, collect_rows, coord, draft, edge_row, err, hash, ok, prefix_scope,
+    request, SeededFactualTickV1,
 };
 use pos_core::{
     CoreError, CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1,
@@ -538,6 +538,44 @@ fn f8_parent_prefix_reads_stitch_ancestors_through_their_cuts() {
     assert_eq!(ok(bounded), rows(&[&first]));
     let edges = collect_edges(store, prefix_scope(lineage.mid, 9), 3);
     assert_eq!(ok(edges), Vec::<EdgeRow>::new());
+}
+
+/// A committed Tick of one node that declares `inputs` and has `edges`.
+fn one_node_tick(node: &Coordinate, inputs: Vec<Hash>, edges: Vec<EdgeRow>) -> SeededFactualTickV1 {
+    let class = RecordedDependencyClassV1::EndogenousRecomputed;
+    let held = class_row(node.clone(), class, COMMITTED, inputs);
+    let seq = Seq::from_u64(node.tick());
+    SeededFactualTickV1 {
+        record: ok(TickRecord::try_new(
+            node.tick(),
+            COMMITTED,
+            vec![held],
+            edges,
+        )),
+        first_seq: seq,
+        last_seq: seq,
+        event_nodes: Vec::new(),
+    }
+}
+
+#[test]
+fn f8_the_edge_count_of_a_prefix_stops_at_the_requested_tick() {
+    let mut store = lineage().store;
+    let root = ok(store.create_timeline("edge-root")).id();
+    let events: Vec<EventDraft> = (0..2).map(draft).collect();
+    assert_ok(store.append(root, &events));
+    let source = coord(1, "p", 71);
+    let consumer = coord(2, "p", 72);
+    let first = one_node_tick(&source, Vec::new(), Vec::new());
+    let edges = vec![edge_row(&consumer, &source)];
+    let second = one_node_tick(&consumer, vec![source.artifact_digest()], edges);
+    assert_ok(store.seed_factual_prefix(root, &[first, second]));
+    for (through, expected) in [(1, 0), (2, 1), (9, 1)] {
+        let scope = prefix_scope(root, through);
+        assert_eq!(ok(store.count_dependency_edges(scope)), expected);
+        let listed = ok(collect_edges(&store, scope, 3));
+        assert_eq!(u64::try_from(listed.len()), Ok(expected));
+    }
 }
 
 /// The case of a deleted ancestor under a live Fork is unreachable on Memory,

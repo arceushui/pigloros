@@ -380,6 +380,7 @@ delegate! {
     pos_core::CounterfactualDependencyReadPortV1 => {
         shared read_dependency_nodes(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1>;
         shared read_dependency_edges(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1>;
+        shared count_dependency_edges(scope: pos_core::DependencyReadScopeV1) -> Result<u64, CounterfactualStoreErrorV1>;
     }
     pos_core::FactualPrefixReadPortV1 => {
         shared last_committed_factual_tick(timeline: TimelineId) -> Result<FactualHeadV1, CoreError>;

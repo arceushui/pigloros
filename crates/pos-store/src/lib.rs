@@ -136,6 +136,10 @@ pub mod owner_store_interlock;
 pub mod owner_store_mode_lock;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_store_pre_screen;
+// Public module reachability keeps a helper that no store command calls yet from being
+// dead code.
+#[doc(hidden)]
+pub mod person_seal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod person_seal_test_support;
 #[cfg(target_os = "linux")]

@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use pos_core::{
     AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureErrorV1, ErasureReferenceV1,
     Event, EventDraft, EventStore, KeyIdentityV1, KeyRegistryStateV1, PreparedErasureCasV1,
-    ResidentEndCauseV1, ResidentKeyStoreErrorV1, SeqRange, StoredErasureManifestV1, TimelineId,
-    WallTime,
+    ResidentEndCauseV1, ResidentKeyRowV1, ResidentKeyStoreErrorV1, SeqRange,
+    StoredErasureManifestV1, TimelineId, WallTime,
 };
 
 use super::MemoryStore;
 use crate::resident_keys::person::{
     complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
 };
-use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
+use crate::resident_keys::{person_row, ResidentHostV1, ResidentRecordsV1};
 
 /// Every resident key record of one adapter instance, by kind and key.
 #[derive(Clone, Debug, Default)]
@@ -96,6 +96,16 @@ impl ResidentRegistryV1 for MemoryResidentRegistryV1<'_> {
 }
 
 impl MemoryStore {
+    /// The key row of a person.
+    pub(crate) fn person_key_row(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+    ) -> Result<Option<ResidentKeyRowV1>, CoreError> {
+        person_row(&self.resident_records, person, epoch)
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
     fn resident_read<T>(
         &self,
         read: impl FnOnce(&MemoryResidentRecordsV1, &Self) -> Result<T, ResidentKeyStoreErrorV1>,

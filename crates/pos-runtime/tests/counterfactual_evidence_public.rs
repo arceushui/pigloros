@@ -521,6 +521,13 @@ impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 f
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.0.read_dependency_edges(request)
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.0.count_dependency_edges(scope)
+    }
 }
 
 struct Precomputed(CounterfactualFrontierDerivationV1);
@@ -1365,6 +1372,13 @@ impl<B: Backend> CounterfactualDependencyReadPortV1 for Faulty<'_, B> {
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.store.read_dependency_edges(request)
+    }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.store.count_dependency_edges(scope)
     }
 }
 

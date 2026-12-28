@@ -33,7 +33,7 @@ use crate::executor::counterfactual::{
     },
     member_run::{
         AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, MemberPortsV1,
-        ResumeStepRefusalV1, SuffixOutcomeV1,
+        RecordedGraphCheckV1, ResumeStepRefusalV1, SuffixOutcomeV1,
     },
     member_steps::{
         lend, snapshot::DryRunSnapshotV1, AdmittedMemberV1, MemberHostInputsV1, MemberStepsV1,
@@ -555,9 +555,10 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         .await
     }
 
-    async fn verify_recorded_graph(&mut self) -> Result<(), GuardFailureV1> {
+    async fn verify_recorded_graph(&mut self) -> Result<RecordedGraphCheckV1, GuardFailureV1> {
         self.step(|host, steps, _, _, _| steps.verify_recorded_graph(host))
             .await
+            .map(|()| RecordedGraphCheckV1::Verified)
     }
 }
 

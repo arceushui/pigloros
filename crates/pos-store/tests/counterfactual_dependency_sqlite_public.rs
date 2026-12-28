@@ -996,7 +996,7 @@ fn c5_a_record_tick_must_exceed_every_recorded_tick() {
     // The database refuses a record Tick that is not above the set's own.
     for tick in [25, 3] {
         let raw = format!(
-            "INSERT INTO counterfactual_dependency_records VALUES ('{fork}', 1, {tick}, 0, 0, 0);"
+            "INSERT INTO counterfactual_dependency_records VALUES ('{fork}', 1, {tick}, 0, 0, 0, NULL, NULL, NULL);"
         );
         assert!(execute(&fixture.path, &raw).is_err(), "{tick}");
     }
@@ -1369,10 +1369,12 @@ fn c8_rows_outside_the_requested_scope_read_back_as_corrupt_state() {
 
 /// The number of nodes and of edges a scope serves, or the first error.
 fn counts(store: &SqliteStore, scope: DependencyReadScopeV1) -> [Result<usize, StoreError>; 2] {
-    [
-        nodes(store, scope, 2).map(|listed| listed.len()),
-        edges(store, scope, 2).map(|listed| listed.len()),
-    ]
+    let listed = edges(store, scope, 2).map(|listed| listed.len());
+    let summed = store
+        .count_dependency_edges(scope)
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+    assert_eq!(summed, listed, "{scope:?}");
+    [nodes(store, scope, 2).map(|listed| listed.len()), listed]
 }
 
 const NOT_FOUND: [Result<usize, StoreError>; 2] =
@@ -2700,12 +2702,15 @@ fn f11_deleting_a_timeline_purges_its_commit_ranges_and_bindings() {
     assert_eq!(factual_rows(&lineage.path, root), [0, 0]);
 }
 
+/// The event-node table with the columns that the raw statements give values.
+const BINDINGS: &str =
+    "counterfactual_dependency_event_nodes (timeline_id, seq, tick, artifact_digest)";
+
 /// A replacing insert of a new `seq` that binds a digest the Timeline already
 /// binds: only the digest guard refuses it.
 fn digest_replace_statement(root: TimelineId) -> String {
     let bound = hex(seeded_digest(ROOT_LANE, 1, 1).as_bytes());
-    let bindings = "counterfactual_dependency_event_nodes";
-    format!("INSERT OR REPLACE INTO {bindings} VALUES ('{root}', 99, 1, X'{bound}')")
+    format!("INSERT OR REPLACE INTO {BINDINGS} VALUES ('{root}', 99, 1, X'{bound}')")
 }
 
 /// Statements the guards of the two factual tables refuse outside a purge.
@@ -2720,13 +2725,13 @@ fn refused_statements(root: TimelineId) -> Vec<String> {
         format!("UPDATE {bindings} SET tick = 2"),
         // A replacing insert of a held key or digest.
         format!("INSERT OR REPLACE INTO {ranges} VALUES ('{root}', 1, 2, 4)"),
-        format!("INSERT OR REPLACE INTO {bindings} VALUES ('{root}', 2, 1, X'{other}')"),
+        format!("INSERT OR REPLACE INTO {BINDINGS} VALUES ('{root}', 2, 1, X'{other}')"),
         digest_replace_statement(root),
         // Rows that break a check.
         format!("INSERT INTO {ranges} VALUES ('{root}', 9, 5, 4)"),
         format!("INSERT INTO {ranges} VALUES ('{root}', 0, 5, 6)"),
-        format!("INSERT INTO {bindings} VALUES ('{root}', 0, 1, X'{other}')"),
-        format!("INSERT INTO {bindings} VALUES ('{root}', 99, 1, X'00')"),
+        format!("INSERT INTO {BINDINGS} VALUES ('{root}', 0, 1, X'{other}')"),
+        format!("INSERT INTO {BINDINGS} VALUES ('{root}', 99, 1, X'00')"),
     ]
 }
 
@@ -3013,6 +3018,9 @@ fn f8_paging_resumes_after_a_cursor_inside_an_ancestor_segment() {
 
 const FOLD_HEADS: &str = "counterfactual_dependency_fold_heads";
 
+/// The columns of a fold-head row that the raw statements give values.
+const FOLD_HEAD_COLUMNS: &str = "(timeline_id, tick, scanned_through, head_artifact_digest)";
+
 /// Fold-head rows of one Timeline.
 fn fold_heads(path: &Path, timeline: TimelineId) -> i64 {
     let sql = format!("SELECT count(*) FROM {FOLD_HEADS} WHERE timeline_id = ?1");
@@ -3040,7 +3048,7 @@ fn insert_fold_heads(lineage: &mut Lineage, rows: &[String]) {
     let values = rows.join(", ");
     rewritten(
         lineage,
-        &format!("INSERT INTO {FOLD_HEADS} VALUES {values};"),
+        &format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES {values};"),
     );
 }
 
@@ -3283,11 +3291,11 @@ fn refused_fold_statements(root: TimelineId) -> Vec<String> {
         format!("DELETE FROM {FOLD_HEADS}"),
         format!("UPDATE {FOLD_HEADS} SET scanned_through = 99"),
         // A replacing insert of a held key.
-        format!("INSERT OR REPLACE INTO {FOLD_HEADS} VALUES ('{root}', 1, 4, X'{zero}')"),
+        format!("INSERT OR REPLACE INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 1, 4, X'{zero}')"),
         // Rows that break a check.
-        format!("INSERT INTO {FOLD_HEADS} VALUES ('{root}', 0, 4, X'{zero}')"),
-        format!("INSERT INTO {FOLD_HEADS} VALUES ('{root}', 9, -1, X'{zero}')"),
-        format!("INSERT INTO {FOLD_HEADS} VALUES ('{root}', 9, 4, X'00')"),
+        format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 0, 4, X'{zero}')"),
+        format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 9, -1, X'{zero}')"),
+        format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 9, 4, X'00')"),
     ]
 }
 

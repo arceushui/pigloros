@@ -230,6 +230,8 @@ fn edges_of(records: &[TickRecord]) -> Vec<EdgeRow> {
 fn assert_recorded(store: &MemoryStore, scope: Scope, records: &[TickRecord]) {
     assert_eq!(ok(collect_nodes(store, scope, 3)), nodes_of(records));
     assert_eq!(ok(collect_edges(store, scope, 3)), edges_of(records));
+    let counted = ok(store.count_dependency_edges(scope));
+    assert_eq!(usize::try_from(counted).ok(), Some(edges_of(records).len()));
 }
 
 fn committed(

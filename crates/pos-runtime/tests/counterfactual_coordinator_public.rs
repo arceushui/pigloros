@@ -511,6 +511,13 @@ impl<const MODE: u8> CounterfactualDependencyReadPortV1 for Rigged<MODE> {
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.store.read_dependency_edges(request)
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.store.count_dependency_edges(scope)
+    }
 }
 
 impl<const MODE: u8> FactualPrefixReadPortV1 for Rigged<MODE> {

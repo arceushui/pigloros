@@ -212,16 +212,16 @@ fn claim_fixture() -> ExportClaimV1 {
     }
 }
 
-const fn results_root(_actor: EntityId) -> TimelineId {
-    RESULTS_ROOT
+fn is_results_root(_actor: EntityId, timeline: TimelineId) -> bool {
+    timeline == RESULTS_ROOT
 }
 
 fn encode_claim(claim: &ExportClaimV1) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    encode_export_claim_v1(claim, &results_root)
+    encode_export_claim_v1(claim, &is_results_root)
 }
 
 fn decode_claim(bytes: &[u8]) -> Result<ExportClaimV1, SubjectExportErrorV1> {
-    decode_export_claim_v1(bytes, &results_root)
+    decode_export_claim_v1(bytes, &is_results_root)
 }
 
 /// The claim fixture with the results root pinned and every class included.
@@ -1876,6 +1876,16 @@ fn the_results_root_is_pinned_only_for_the_ensemble_class() {
     let include = rows_of("exq1-claim", 4);
     let bytes = with_field(&bytes_of("exq1-ensemble"), 4, include);
     assert_eq!(decode_claim(&bytes).map(|_| ()), CORRUPT);
+}
+
+#[test]
+fn a_claim_pins_at_most_one_results_root() {
+    let claim = ensemble_claim();
+    let two_roots = |_actor: EntityId, pinned: TimelineId| pinned != timeline(0x21);
+    assert_eq!(
+        encode_export_claim_v1(&claim, &two_roots).map(drop),
+        INVALID
+    );
 }
 
 #[test]

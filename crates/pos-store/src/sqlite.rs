@@ -102,14 +102,17 @@ use pos_core::{
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerMemberLeafV1, ManifestOwnerPolicyCopiesV1,
     ManifestOwnerScopeMembersV1, ManifestOwnerTimelineAdmissionV1, ManifestSlotAdmissionReceiptV1,
-    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PersonSealPortV1,
-    PluginId, PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
-    PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
-    PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
-    PublicKey, ReproManifestRootV1, Signature, StoredErasureManifestV1, WorldArtifactLeafV1,
-    WorldClosureReadLimitsV1, WorldConsumerSetV1, WorldReplayHandleV1, ERASURE_MAX_RECOVERY_ERRORS,
-    GEOGRAPHIC_EVENT_TYPE, MAX_ADAPTER_TRANSCRIPT_CALLS_V1,
+    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1,
+    PersonEventHeaderV1, PersonSealPortV1, PluginId, PreparedArtifactRegistrationBatchV1,
+    PreparedArtifactRegistrationRecordV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
+    PreparedErasureRecoveryErrorV1, PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1,
+    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, ServedPersonKeysPortV1, Signature,
+    StoredErasureManifestV1, WorldArtifactLeafV1, WorldClosureReadLimitsV1, WorldConsumerSetV1,
+    WorldReplayHandleV1, ERASURE_MAX_RECOVERY_ERRORS, GEOGRAPHIC_EVENT_TYPE,
+    MAX_ADAPTER_TRANSCRIPT_CALLS_V1,
 };
+
+use crate::person_seal::PersonSealerV1;
 
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
@@ -145,6 +148,20 @@ use crate::{
     ForkEventProvenanceAuthorityPortV1, ForkManifestPublicationErrorV1,
     ForkManifestPublicationPortV1, ForkManifestPublicationRequestV1, HeldRegistryAuthorizationV1,
 };
+
+/// A column of a schema constant that a row may leave empty: the columns of
+/// rows sealed under a person key. A macro, so that the constants use it at
+/// compile time.
+macro_rules! optional_column {
+    ($name:literal, $kind:literal) => {
+        SqliteSchemaColumn {
+            name: $name,
+            kind: $kind,
+            not_null: false,
+            primary_key: false,
+        }
+    };
+}
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -388,6 +405,16 @@ pub struct SqliteStore {
     mode_binding_epoch: Option<NonZeroU64>,
     /// The service that holds person keys, none on a host without a key file.
     person_keys: Option<Arc<dyn PersonSealPortV1>>,
+}
+
+impl ServedPersonKeysPortV1 for SqliteStore {
+    fn serve_person_keys(
+        &mut self,
+        service: Option<Arc<dyn PersonSealPortV1>>,
+    ) -> Result<(), CoreError> {
+        self.set_person_keys(service);
+        Ok(())
+    }
 }
 
 struct SqliteSchemaColumn {
@@ -1063,6 +1090,9 @@ const FORK_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("sealed", "BLOB"),
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &["UNIQUE (fia1_cbor)"],
     },
@@ -1100,6 +1130,9 @@ const FORK_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("sealed", "BLOB"),
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (length(operation_id) = 32)",
@@ -1838,6 +1871,7 @@ impl SqliteStore {
                     &self.conn,
                     self.hasher.as_ref(),
                     self.mode_binding_epoch,
+                    &self.sealer(),
                     child_timeline_id,
                     draft,
                 )
@@ -2048,6 +2082,11 @@ impl SqliteStore {
         self.person_keys.as_ref()
     }
 
+    /// A sealer for one command of this store.
+    pub(crate) fn sealer(&self) -> PersonSealerV1 {
+        PersonSealerV1::new(self.person_keys.clone())
+    }
+
     /// Start as a host without a key file does: the store of a test build
     /// starts with the test key service.
     #[cfg(any(test, feature = "test-support"))]
@@ -2137,6 +2176,7 @@ impl SqliteStore {
         tx: &Connection,
         hasher: &dyn Hasher,
         mode_binding_epoch: Option<NonZeroU64>,
+        sealer: &PersonSealerV1,
         timeline: TimelineId,
         draft: EventDraft,
     ) -> Result<Event, CoreError> {
@@ -2149,12 +2189,21 @@ impl SqliteStore {
         let seq = context.seq;
         let event_id = EventId::new();
         let event_id_text = event_id.to_string();
-        let payload_hash = hasher.hash_payload(&draft.payload);
-        let next_chain_head = hasher.hash_event(
-            &context.chain_head,
-            event_id_text.as_bytes(),
-            &draft.payload,
-        );
+        let header = PersonEventHeaderV1 {
+            timeline,
+            seq,
+            event: event_id,
+            entity: draft.entity,
+            event_type: &draft.event_type,
+            schema_version: draft.schema_version,
+        };
+        let stored = sealer
+            .sqlite_timeline_key(tx, timeline)
+            .and_then(|key| key.seal_event(&header, draft.payload.as_slice()))
+            .map(CanonicalBytes::from_vec)?;
+        let payload_hash = hasher.hash_payload(&stored);
+        let next_chain_head =
+            hasher.hash_event(&context.chain_head, event_id_text.as_bytes(), &stored);
         let wall_time = draft.wall_time.unwrap_or_else(WallTime::now);
         if let Err(error) = tx.execute(
             "INSERT INTO events
@@ -2168,7 +2217,7 @@ impl SqliteStore {
                 event_id_text,
                 draft.entity.to_string(),
                 draft.event_type.as_str(),
-                draft.payload.as_slice(),
+                stored.as_slice(),
                 i64::try_from(wall_time.as_micros()).unwrap_or(i64::MAX),
                 draft.causation_id.map(|id| id.to_string()),
                 draft.correlation_id.map(|id| id.to_string()),
@@ -2606,7 +2655,8 @@ impl SqliteStore {
              );
              CREATE TABLE IF NOT EXISTS timeline_owners (
                  timeline_id TEXT PRIMARY KEY,
-                 owner_id    TEXT NOT NULL
+                 owner_id    TEXT NOT NULL,
+                 key_epoch   INTEGER
              );
              CREATE TABLE IF NOT EXISTS events (
                  timeline_id TEXT NOT NULL,
@@ -2626,6 +2676,9 @@ impl SqliteStore {
                  signature_epoch INTEGER,
                  origin_timeline_id TEXT NOT NULL,
                  origin_logical_seq INTEGER NOT NULL CHECK (origin_logical_seq >= 1),
+                 sealed      BLOB,
+                 key_person  TEXT,
+                 key_epoch   INTEGER,
                  PRIMARY KEY (timeline_id, seq)
              );
              CREATE TABLE IF NOT EXISTS key_registry (
@@ -2670,7 +2723,10 @@ impl SqliteStore {
                  timeline_id TEXT NOT NULL,
                  intent BLOB NOT NULL CHECK (length(intent) = 32),
                  event_id TEXT NOT NULL,
-                 expires_at INTEGER NOT NULL
+                 expires_at INTEGER NOT NULL,
+                 sealed BLOB,
+                 key_person TEXT,
+                 key_epoch INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_geographic_admission_dedup_expiry
              ON geographic_admission_dedup(expires_at);
@@ -4153,6 +4209,7 @@ impl SqliteStore {
                         &self.conn,
                         self.hasher.as_ref(),
                         self.mode_binding_epoch,
+                        &self.sealer(),
                         timeline,
                         draft.clone(),
                     )?;
@@ -4464,6 +4521,7 @@ impl SqliteStore {
                             &self.conn,
                             self.hasher.as_ref(),
                             self.mode_binding_epoch,
+                            &self.sealer(),
                             timeline,
                             draft.clone(),
                         )
@@ -4520,6 +4578,7 @@ impl SqliteStore {
                             &self.conn,
                             self.hasher.as_ref(),
                             self.mode_binding_epoch,
+                            &self.sealer(),
                             timeline,
                             draft.clone(),
                         )
@@ -5489,6 +5548,7 @@ impl SqliteStore {
             &tx,
             self.hasher.as_ref(),
             self.mode_binding_epoch,
+            &self.sealer(),
             request.timeline(),
             draft,
         )?;
@@ -16266,6 +16326,7 @@ mod tests {
             &store.conn,
             store.hasher.as_ref(),
             None,
+            &PersonSealerV1::new(None),
             fork.child_id,
             tests::make_draft(EntityId::new(), b"classified-registration-event"),
         )?;
@@ -17826,6 +17887,7 @@ mod tests {
                 &tx,
                 store.hasher.as_ref(),
                 None,
+                &PersonSealerV1::new(None),
                 timeline.id(),
                 tests::make_draft(EntityId::new(), b"draft"),
             )
@@ -17870,6 +17932,7 @@ mod tests {
                 &tx,
                 store.hasher.as_ref(),
                 None,
+                &PersonSealerV1::new(None),
                 timeline.id(),
                 tests::make_draft(EntityId::new(), b"draft"),
             )
@@ -19167,6 +19230,7 @@ mod tests {
             &tx,
             store.hasher.as_ref(),
             None,
+            &PersonSealerV1::new(None),
             TimelineId::new(),
             make_draft(EntityId::new(), b"unknown"),
         )

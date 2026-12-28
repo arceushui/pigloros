@@ -269,7 +269,7 @@ fn claim_of(
 
 /// Write `claim` as a raw `export.request.v1` Event under `key`.
 fn raw_claim(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1, key: &str) -> EventId {
-    let payload = encode_export_claim_v1(claim, &export_results_root)
+    let payload = encode_export_claim_v1(claim, &is_export_results_root)
         .map_err(|error| error.to_string())
         .must();
     let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
@@ -306,7 +306,7 @@ fn a_fresh_export_appends_one_claim_and_an_exact_retry_returns_it() {
     assert_eq!(stored[0].event_type.as_str(), "export.request.v1");
     assert_eq!(stored[0].entity, export_claim_entity_v1(&fresh.claim_key));
     assert_eq!(
-        decode_export_claim_v1(stored[0].payload.as_slice(), &export_results_root),
+        decode_export_claim_v1(stored[0].payload.as_slice(), &is_export_results_root),
         Ok(admitted.claim.clone())
     );
     assert_eq!(

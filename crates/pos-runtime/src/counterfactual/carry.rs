@@ -444,6 +444,13 @@ mod tests {
         ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
             Ok(DependencyPageV1::from_ordered(request, &self.edges)?)
         }
+
+        fn count_dependency_edges(
+            &self,
+            _: DependencyReadScopeV1,
+        ) -> Result<u64, CounterfactualStoreErrorV1> {
+            Ok(u64::try_from(self.edges.len()).unwrap_or(u64::MAX))
+        }
     }
 
     fn starts() -> BTreeMap<u64, u64> {

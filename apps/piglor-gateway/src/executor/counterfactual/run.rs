@@ -27,9 +27,9 @@ use pos_core::{
     ConsentCapabilityToken, ConsentError, ConsentGate, CoreError,
     CounterfactualDependencyReadPortV1, CounterfactualFactsV1, CounterfactualGenerationReceiptV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, DependencyEdgeRecordV1,
-    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, EntityId, Event,
-    EventReadBounds, FactualPrefixReadPortV1, ForkGenerationV1, Hash, InvalidationConflictV1, Kind,
-    Seq, SeqRange, TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
+    EntityId, Event, EventReadBounds, FactualPrefixReadPortV1, ForkGenerationV1, Hash,
+    InvalidationConflictV1, Kind, Seq, SeqRange, TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -521,6 +521,13 @@ impl<P: CounterfactualDependencyReadPortV1 + ?Sized> CounterfactualDependencyRea
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.0.read_dependency_edges(request)
+    }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.0.count_dependency_edges(scope)
     }
 }
 

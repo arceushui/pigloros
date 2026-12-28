@@ -285,6 +285,9 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("sealed", "BLOB"),
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (generation >= 0)",
@@ -383,6 +386,9 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("sealed", "BLOB"),
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (generation >= 1)",
@@ -426,6 +432,8 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: true,
             },
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (generation >= 1)",
@@ -461,6 +469,9 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("sealed", "BLOB"),
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (length(artifact_digest) = 32)",
@@ -1393,6 +1404,7 @@ impl SqliteStore {
                         &self.conn,
                         self.hasher.as_ref(),
                         self.mode_binding_epoch,
+                        &self.sealer(),
                         fork,
                         draft.clone(),
                     )

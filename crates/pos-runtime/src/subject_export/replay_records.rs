@@ -314,13 +314,12 @@ pub struct ExportManifestV2 {
 /// include `events` or pins more than 1,022 data members.
 pub fn encode_export_claim_v2(
     claim: &ExportClaimV2,
-    results_root: &dyn Fn(EntityId) -> TimelineId,
+    is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let mut out = Vec::new();
     write_export_claim(&mut out, CLAIM_V2_FIELDS, CLAIM_V2_MAGIC, &claim.claim);
     write_export_optional(&mut out, claim.seal_id, |out, seal| cbor::bytes(out, &seal));
-    let root = results_root(claim.claim.actor_entity_id);
-    (export_claim_is_valid(&claim.claim, root) && export_seal_is_allowed(claim))
+    (export_claim_is_valid(&claim.claim, is_results_root) && export_seal_is_allowed(claim))
         .then_some(out)
         .ok_or(SubjectExportErrorV1::Invalid)
 }
@@ -332,14 +331,14 @@ pub fn encode_export_claim_v2(
 /// does not decode to a valid claim with exactly these bytes.
 pub fn decode_export_claim_v2(
     payload: &[u8],
-    results_root: &dyn Fn(EntityId) -> TimelineId,
+    is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
 ) -> Result<ExportClaimV2, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(payload, MAX_EXPORT_CLAIM_BYTES_V1);
     let claim = ExportClaimV2 {
         claim: read_export_claim(&mut reader, CLAIM_V2_FIELDS),
         seal_id: reader.export_optional(ExportReaderV1::export_fixed::<16>),
     };
-    let encoded = encode_export_claim_v2(&claim, results_root);
+    let encoded = encode_export_claim_v2(&claim, is_results_root);
     export_accepts(claim, payload, encoded)
 }
 

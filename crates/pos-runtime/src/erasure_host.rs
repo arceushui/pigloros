@@ -8088,6 +8088,13 @@ mod tests {
                 request,
             )
         }
+
+        fn count_dependency_edges(
+            &self,
+            scope: pos_core::DependencyReadScopeV1,
+        ) -> Result<u64, pos_core::CounterfactualStoreErrorV1> {
+            pos_core::CounterfactualDependencyReadPortV1::count_dependency_edges(&self.inner, scope)
+        }
     }
 
     impl pos_core::PipelineAdmissionFencePublisherV1 for FaultStoreV1 {

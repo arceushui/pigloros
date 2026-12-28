@@ -718,6 +718,13 @@ impl CounterfactualDependencyReadPortV1 for FailingReads {
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         Err(self.0)
     }
+
+    fn count_dependency_edges(
+        &self,
+        _: pos_core::DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        Err(self.0)
+    }
 }
 
 fn paused_through(progress: &SuffixProgressV1) -> TestResult<u64> {

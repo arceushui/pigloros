@@ -83,8 +83,9 @@ use pos_core::{
     PersistedAuthorityV1, PersonSealPortV1, PreparedArtifactRegistrationBatchV1,
     PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
     PreparedLocalCutOwnerCommitV1, PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1,
-    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, Signature, StoredErasureManifestV1,
-    ERASURE_MAX_INVENTORY_REQUESTS, ERASURE_MAX_RECOVERY_ERRORS, GEOGRAPHIC_EVENT_TYPE,
+    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, ServedPersonKeysPortV1, Signature,
+    StoredErasureManifestV1, ERASURE_MAX_INVENTORY_REQUESTS, ERASURE_MAX_RECOVERY_ERRORS,
+    GEOGRAPHIC_EVENT_TYPE,
 };
 
 use crate::fork_admission_authority::{
@@ -1879,6 +1880,16 @@ impl MemoryStore {
         self.timelines
             .insert(child.id(), TimelineState::new(child.clone(), fork_hash));
         Ok(child)
+    }
+}
+
+impl ServedPersonKeysPortV1 for MemoryStore {
+    fn serve_person_keys(
+        &mut self,
+        service: Option<Arc<dyn PersonSealPortV1>>,
+    ) -> Result<(), CoreError> {
+        self.set_person_keys(service);
+        Ok(())
     }
 }
 

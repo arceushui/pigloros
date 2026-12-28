@@ -234,6 +234,15 @@ impl DependencyRowsV1 {
         }
     }
 
+    /// The edges of the consumers through `tick`.
+    fn edge_count_through(&self, tick: u64) -> u64 {
+        let within = self
+            .edges
+            .values()
+            .filter(|edge| edge.consumer().tick() <= tick);
+        u64::try_from(within.count()).unwrap_or(u64::MAX)
+    }
+
     /// The highest Tick that ends at or before `limit`.
     fn head_through(&self, limit: u64) -> Option<FactualHeadV1> {
         let ended = self.commit_ranges.range(..=limit).next_back();
@@ -538,6 +547,15 @@ impl CounterfactualForkStateV1 {
                 bound: u64::MAX,
             };
             page_after(&[segment], request)
+        })
+    }
+
+    /// The edges of the current generation, which `scope` must name.
+    fn edge_count_of_current(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        let current = scope.ensure_current(self.generation);
+        current.map(|()| {
+            let rows = self.current_set().map_or(&NO_ROWS, |held| &held.rows);
+            rows.edge_count_through(u64::MAX)
         })
     }
 }
@@ -865,6 +883,32 @@ impl CounterfactualDependencyReadPortV1 for MemoryStore {
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.read_dependency_page(request, |rows| &rows.edges)
+    }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        match scope {
+            DependencyReadScopeV1::ParentPrefix {
+                timeline,
+                through_tick,
+            } => {
+                let counted = self.read_factual(timeline, |sets| {
+                    sets.iter()
+                        .map(|set| set.rows.edge_count_through(set.bound.min(through_tick)))
+                        .sum()
+                });
+                fenced_result(counted.map(Ok))
+            }
+            DependencyReadScopeV1::ForkGeneration(at) => {
+                fenced_result(self.with_erasure_read_fence(at.fork, READ, |store| {
+                    Ok(store
+                        .counterfactual_fork(at.fork)
+                        .and_then(|state| state.edge_count_of_current(scope)))
+                }))
+            }
+        }
     }
 }
 

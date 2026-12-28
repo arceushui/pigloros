@@ -118,6 +118,27 @@ fn key_row(
         .and_then(|value| value.map(|value| keyed_row(&key_id, &value)).transpose())
 }
 
+/// The row of `person`'s data key: of `epoch`, or without one of the person's
+/// highest epoch.
+pub(crate) fn person_row(
+    records: &impl ResidentRecordsV1,
+    person: EntityId,
+    epoch: Option<u64>,
+) -> Outcome<Option<ResidentKeyRowV1>> {
+    key_rows(records).map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| match row.assignment {
+                ResidentKeyAssignmentV1::PersonData {
+                    person: of,
+                    epoch: at,
+                } if of == person && epoch.is_none_or(|wanted| wanted == at) => Some((at, row)),
+                _ => None,
+            })
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, row)| row)
+    })
+}
+
 /// Every key row, ascending by key id.
 fn key_rows(records: &impl ResidentRecordsV1) -> Outcome<Vec<ResidentKeyRowV1>> {
     records.entries(KEY).and_then(|entries| {

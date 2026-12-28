@@ -179,8 +179,20 @@ pub trait MemberPortsV1: Send {
         &mut self,
     ) -> impl Future<Output = Result<SuffixOutcomeV1, GuardFailureV1>> + Send;
 
-    /// Check the recorded dependency graph of the sealed generation.
-    fn verify_recorded_graph(&mut self) -> impl Future<Output = Result<(), GuardFailureV1>> + Send;
+    /// Check the recorded dependency graph of the sealed generation, or a
+    /// part of it: the run calls again until the check is finished.
+    fn verify_recorded_graph(
+        &mut self,
+    ) -> impl Future<Output = Result<RecordedGraphCheckV1, GuardFailureV1>> + Send;
+}
+
+/// How far one call of the recorded graph check got.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordedGraphCheckV1 {
+    /// The recorded graph is the published one.
+    Verified,
+    /// The check isn't finished; the next call goes on with it.
+    Unfinished,
 }
 
 /// The wait before a repeat.
@@ -819,11 +831,15 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
             .progress(generation, tick, Some(result.result_digest));
         let record = complete_result(self.ctl.claim, self.ctl.member, generation, result)
             .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))?;
-        repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
-            boxed(async move { ports.verify_recorded_graph().await.map_err(plain) })
-        })
-        .await?;
-        Ok(record)
+        loop {
+            let checked = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+                boxed(async move { ports.verify_recorded_graph().await.map_err(plain) })
+            })
+            .await?;
+            if checked == RecordedGraphCheckV1::Verified {
+                return Ok(record);
+            }
+        }
     }
 }
 
