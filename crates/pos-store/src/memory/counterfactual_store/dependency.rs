@@ -1718,7 +1718,7 @@ impl MemoryStore {
     }
 
     /// Seal the rows of a checked Tick: its rows, commit range and Event
-    /// bindings, and the fold-head row of a scheduled Tick (ADR-064 R4.3).
+    /// bindings, and the fold-head row of a scheduled Tick.
     /// Nothing is written.
     pub(in crate::memory) fn seal_planned_factual_tick(
         &self,
