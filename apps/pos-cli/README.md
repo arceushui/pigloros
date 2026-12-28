@@ -67,6 +67,8 @@ areas show no value until Forks are compared.
 - Only `gateway.js` calls the Gateway, and `viewport/` is the replaceable world stage.
 - The browser keeps the list of what a person made and the requests whose outcome is not
   settled, and no answer of the Gateway. "Forget me" removes both.
+- On a host put back to an older copy, which refuses the sign-in until an erasure is requested
+  again, the client offers only that request and its status.
 - After a change to a file there, run `python3 scripts/write_web_manifest.py`, which writes the
   digests into `manifest.json`.
 

@@ -2,7 +2,17 @@
 
 import { append, check, field, form, h, replace, select } from "../dom.js";
 import { requests } from "../gateway.js";
-import { REPLAY_CLAIMS, problemNode, stateLine, withheldNode } from "../states.js";
+import {
+  HOLDERS,
+  MEMBER_KINDS,
+  MEMBER_STATES,
+  REPLAY_CLAIMS,
+  RETAINED,
+  problemNode,
+  stateLine,
+  withheldNode,
+  words,
+} from "../states.js";
 import { change, chosenThing, done, readThing, thingKey, thingSelect } from "./shared.js";
 
 const claim = (value) => REPLAY_CLAIMS[value] ?? value;
@@ -60,7 +70,7 @@ function exports(ctx) {
       withheldNode(read.availability),
       h(
         "table",
-        {},
+        { tabindex: "-1" },
         h("caption", {}, `${read.member_count} members`),
         h("tr", {}, ["Member", "Kind", "Bytes", "State", "Replay claim", ""].map((name) => h("th", { scope: "col" }, name))),
         read.members.map((member) =>
@@ -68,9 +78,9 @@ function exports(ctx) {
             "tr",
             {},
             h("td", {}, member.index),
-            h("td", {}, member.class),
+            h("td", {}, words(MEMBER_KINDS, member.class)),
             h("td", {}, member.byte_size ?? "—"),
-            h("td", {}, member.state),
+            h("td", {}, words(MEMBER_STATES, member.state)),
             h("td", {}, claim(member.replay_claim)),
             h(
               "td",
@@ -85,9 +95,15 @@ function exports(ctx) {
         ),
       ),
       read.next_cursor &&
-        h("button", { type: "button", class: "quiet", onclick: () => show(read.next_cursor) }, "Next members"),
+        h("button", { type: "button", class: "quiet", onclick: () => next(read.next_cursor) }, "Next members"),
     );
   }
+  // The button goes with the page it stood on, so the focus moves to the page it brought.
+  async function next(cursor) {
+    await show(cursor);
+    (shown.querySelector("table") ?? again).focus();
+  }
+  const again = h("button", { type: "button", class: "quiet", onclick: () => show() }, "Read export again");
   chooser.addEventListener("change", () => show());
 
   const parts = [
@@ -118,7 +134,7 @@ function exports(ctx) {
       check("I understand that copies I save cannot be recalled.", acknowledged),
     ),
     field("Show export", chooser),
-    h("button", { type: "button", class: "quiet", onclick: () => show() }, "Read export again"),
+    again,
     notice,
     shown,
   );
@@ -126,7 +142,7 @@ function exports(ctx) {
 
 function consents(ctx) {
   const list = h("ul", { class: "consents" });
-  const status = h("div", { role: "status" });
+  const status = h("div", { role: "status", tabindex: "-1" });
   let asked = null;
   const fill = () => {
     replace(
@@ -150,6 +166,7 @@ function consents(ctx) {
                 onclick: () => {
                   asked = consent_ref;
                   fill();
+                  list.querySelector("form input").focus();
                 },
               },
               `Take back consent ${consent_ref}`,
@@ -168,6 +185,7 @@ function consents(ctx) {
                   asked = null;
                   fill();
                   done(status, "complete", `Consent ${consent_ref} was taken back.`);
+                  status.focus();
                 }
               },
               check("I understand that this cannot be undone, and that export parts are refused afterwards.", understood),
@@ -199,7 +217,7 @@ function consents(ctx) {
   );
 }
 
-function erasures(ctx) {
+export function erasures(ctx) {
   const chooser = thingSelect(ctx, "erasure", "Choose an erasure request");
   const shown = h("div", { class: "erasure" });
 
@@ -222,18 +240,17 @@ function erasures(ctx) {
       h(
         "ul",
         {},
-        acknowledgements.classes.map((each) => h("li", {}, `${each.class}: ${each.positive} of ${each.required}`)),
+        acknowledgements.classes.map((each) =>
+          h("li", {}, `${words(HOLDERS, each.class)}: ${each.positive} of ${each.required}`),
+        ),
       ),
-      h("p", {}, `Always kept: ${read.retained_classes.join(", ") || "nothing"}.`),
+      h("p", {}, `Always kept: ${read.retained_classes.map((each) => words(RETAINED, each)).join(", ") || "nothing"}.`),
       h("p", {}, "Copies outside this host are not covered."),
       read.deletion_final !== undefined &&
         h("p", {}, read.deletion_final ? "The deletion is final." : "The deletion is not final yet."),
       withheldNode(read.availability),
     );
-    ctx.noteRedaction(read.redaction_generation);
-    if (acknowledgements.classes.some((each) => each.class === "client-cache-signal" && each.positive > 0)) {
-      ctx.erasureSeen(thing.id);
-    }
+    ctx.erasureRead(thing.id, read);
   }
   chooser.addEventListener("change", show);
 
@@ -263,7 +280,7 @@ function erasures(ctx) {
       h(
         "p",
         { class: "warning" },
-        "Export first. An erasure cannot be undone, and the copies of requests that are not settled are dropped.",
+        "Export first. An erasure cannot be undone. Anything still waiting to be sent again is thrown away.",
       ),
       field("What to erase", scope),
       check("I understand what will be lost.", acknowledged),

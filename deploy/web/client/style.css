@@ -34,6 +34,11 @@ html {
   scroll-padding-top: 5rem;
 }
 
+/* A rule that sets how something is laid out must not show it when it is hidden. */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0 auto;
   max-width: 80rem;
@@ -215,7 +220,7 @@ nav button {
   border-color: var(--line);
 }
 
-button:disabled {
+button[aria-disabled="true"] {
   cursor: progress;
   opacity: 0.6;
 }

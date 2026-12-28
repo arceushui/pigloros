@@ -5,6 +5,7 @@ import { requests } from "../gateway.js";
 import {
   change,
   chosenThing,
+  contextFailure,
   done,
   fromMicro,
   micro,
@@ -184,9 +185,11 @@ function roomForm(ctx) {
     h(
       "p",
       { class: "hint" },
-      context?.governance_record_id
-        ? `Governance record of this host: ${context.governance_record_id}`
-        : "This host named no governance record, so it will refuse a room.",
+      context === null
+        ? "The governance record of this host is not known yet."
+        : context.governance_record_id
+          ? `Governance record of this host: ${context.governance_record_id}`
+          : "This host named no governance record, so it will refuse a room.",
     ),
   );
 }
@@ -288,6 +291,7 @@ export function render(root, ctx) {
     root,
     h("h2", { tabindex: "-1" }, "Author"),
     h("p", {}, "Each save makes a new revision. An earlier revision never changes."),
+    contextFailure(ctx),
     roomForm(ctx),
     preferenceForm(ctx),
     optionForm(ctx),

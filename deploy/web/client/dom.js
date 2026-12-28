@@ -57,7 +57,8 @@ export function select(options, props = {}) {
   );
 }
 
-// A form that runs `action` once at a time: the button stays off until it ends.
+// A form that runs `action` once at a time. The button says it is off while it runs, but is not
+// disabled: a disabled button loses the keyboard focus.
 export function form(name, submit, action, ...children) {
   const button = h("button", { type: "submit" }, submit);
   const status = h("div", { class: "status", role: "status" });
@@ -68,16 +69,16 @@ export function form(name, submit, action, ...children) {
       novalidate: true,
       onsubmit: async (event) => {
         event.preventDefault();
-        if (button.disabled) {
+        if (button.getAttribute("aria-disabled") === "true") {
           return;
         }
-        button.disabled = true;
+        button.setAttribute("aria-disabled", "true");
         try {
           await action(status);
         } catch (error) {
           replace(status, h("p", { role: "alert", class: "problem" }, error.message));
         } finally {
-          button.disabled = false;
+          button.removeAttribute("aria-disabled");
         }
       },
     },
@@ -100,16 +101,16 @@ export function rows(name, columns, initial = [{}], most = 16) {
     for (const [key, label] of columns) {
       append(row, field(label, h("input", { type: "text", "data-key": key, value: values[key] ?? "" })));
     }
-    append(row, h("button", { type: "button", class: "quiet", onclick: () => row.remove() }, `Remove ${name}`));
+    const remove = () => {
+      row.remove();
+      more.focus();
+    };
+    append(row, h("button", { type: "button", class: "quiet", onclick: remove }, `Remove ${name}`));
     append(body, row);
   };
+  const more = h("button", { type: "button", class: "quiet", onclick: () => add() }, `Add ${name}`);
   initial.forEach(add);
-  const element = h(
-    "div",
-    {},
-    body,
-    h("button", { type: "button", class: "quiet", onclick: () => add() }, `Add ${name}`),
-  );
+  const element = h("div", {}, body, more);
   // A row the person left empty is not a row.
   const read = () =>
     [...body.children]

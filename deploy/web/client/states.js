@@ -62,7 +62,7 @@ export function stateLine(state) {
 export const PROBLEMS = {
   "invalid-request": "The Gateway could not read the request. Check what you typed.",
   "unsupported-version": "The Gateway does not support this version of the request.",
-  "incompatible-profile": "This Gateway is not set up to do this. Nothing was changed.",
+  "incompatible-profile": "This Gateway is not set up to do this.",
   unauthenticated: "This computer isn't set up yet, or your sign-in is not accepted.",
   unauthorized: "You are not allowed to do this.",
   "consent-invalid": "No consent of yours covers this.",
@@ -70,7 +70,7 @@ export const PROBLEMS = {
   deleted: "This was erased.",
   "not-found-or-unavailable": "Not found, or not available to you.",
   "admission-rejected": "The Gateway refused the content. Check what you typed.",
-  "approval-rejected": "The simulated action was checked and not approved. Nothing was changed.",
+  "approval-rejected": "The simulated action was checked and not approved.",
   "append-conflict": "Something changed in between. Read it again, then try again.",
   "idempotency-conflict": "This request key was already used for another request.",
   "artifact-missing": "A needed file is missing.",
@@ -88,8 +88,9 @@ export const PROBLEMS = {
   "erasure-admissions-closed": "The operator has closed new erasure requests.",
   "origin-refused": "The request did not come from this page, so it was refused.",
   "preview-not-ready": "The Decision Preview is not ready.",
-  "erasure-repeat-required": "An erasure has to be requested again before anything else works.",
-  "gateway-not-reached": "The Gateway was not reached. Nothing was sent.",
+  "erasure-repeat-required":
+    "This host was put back to an older copy. An erasure has to be requested again before anything else works.",
+  "gateway-not-reached": "The Gateway was not reached.",
   "gateway-outcome-unknown": "Sent, but no answer. We don't know if that went through.",
 };
 
@@ -120,6 +121,22 @@ export function problemNode(answer) {
   );
 }
 
+// Why something that was admitted failed later.
+const FAILURES = {
+  "input-deleted": "Something it was made from was erased.",
+  "input-changed": "Something it was made from has changed.",
+};
+
+export function failureNode({ code }) {
+  return h(
+    "p",
+    { class: "problem" },
+    "It failed. ",
+    FAILURES[code] ?? PROBLEMS[code] ?? "This client does not know why.",
+    h("span", { class: "hint" }, ` (code: ${code})`),
+  );
+}
+
 export const REPLAY_CLAIMS = {
   exact: "exact",
   "exact-authoritative-with-redacted-views": "exact, with some views redacted",
@@ -136,6 +153,23 @@ export const WITHHELD = {
   unavailable: "not available",
 };
 
+const WITHHELD_MEMBERS = [
+  [/^\/recommendation$/, () => "The Recommendation"],
+  [/^\/last_action$/, () => "The last simulated action"],
+  [/^\/members\/(\d+)\//, ([, member]) => `Export member ${member}`],
+  [/^\/entries\/(\d+)\//, ([, entry]) => `The value of Projection entry ${Number(entry) + 1}`],
+];
+
+function memberWords(pointer) {
+  for (const [form, words] of WITHHELD_MEMBERS) {
+    const found = form.exec(pointer);
+    if (found) {
+      return words(found);
+    }
+  }
+  return `Another part (${pointer})`;
+}
+
 export function withheldNode(availability) {
   const withheld = availability?.withheld ?? [];
   return (
@@ -147,15 +181,81 @@ export function withheldNode(availability) {
       h(
         "ul",
         {},
-        withheld.map(({ member, reason }) => h("li", {}, `${member}: ${WITHHELD[reason] ?? reason}`)),
+        withheld.map(({ member, reason }) => h("li", {}, `${memberWords(member)}: ${WITHHELD[reason] ?? reason}`)),
       ),
     )
   );
 }
 
+// What the contract names by code, in words. A name this client does not know is shown as it is.
+export const MEMBER_KINDS = {
+  "repro-manifest": "List of contents",
+  events: "Events",
+  revisions: "Preferences and OptionSpecs",
+  projections: "Projections",
+  trace: "Trace",
+  calibration: "Calibration",
+  ensemble: "Requests and results of Forks",
+};
+
+export const MEMBER_STATES = {
+  none: "nothing removed",
+  "redacted-views": "some views redacted",
+  "structural-only": "structure only",
+  "evidence-missing": "evidence is missing",
+};
+
+export const HOLDERS = {
+  "artifact-store": "Stored files",
+  "client-cache-signal": "Copies held by apps like this one",
+  "export-recipient": "Exports handed out",
+  "gateway-revision": "Preferences and OptionSpecs",
+  "key-registry": "Encryption keys",
+  "local-backup-inventory": "Backups",
+  "local-replica": "Other copies on this host",
+  "managed-report": "Reports the host keeps",
+  "timeline-payload": "Event contents",
+};
+
+export const RETAINED = {
+  "public-record": "public records",
+  aggregate: "combined statistics",
+  "structural-audit-metadata": "the bare structure of the audit record",
+};
+
+export const words = (table, name) => (Object.hasOwn(table, name) ? table[name] : name);
+
+const CALIBRATION_UNAVAILABLE = {
+  "no-resolved-predictions": "no prediction has been resolved yet",
+  erased: "it was erased",
+  "profile-excludes-calibration": "this execution profile does not include it",
+};
+
 export function calibrationWords(calibration) {
-  if (calibration?.status === "insufficient-evidence") {
-    return "insufficient-evidence: too few resolved predictions to say how well this fits.";
+  const share = (micro) => (micro / 1_000_000).toFixed(3);
+  if (calibration?.status === "reported") {
+    return (
+      `reported for ${calibration.population} by ${calibration.method}: ` +
+      `Brier score ${share(calibration.brier_micro)}, calibration error ${share(calibration.ece_micro)}. ` +
+      `Limitations: ${calibration.limitations.join("; ")}`
+    );
   }
-  return "unavailable: nothing has measured how well this fits.";
+  if (calibration?.status === "insufficient-evidence") {
+    return (
+      `not enough evidence: ${calibration.observed_samples} resolved predictions ` +
+      `of the ${calibration.minimum_samples} needed.`
+    );
+  }
+  const why = words(CALIBRATION_UNAVAILABLE, calibration?.reason ?? "nothing has measured how well this fits");
+  return `not available: ${why}.`;
+}
+
+export function uncertaintyWords(uncertainty) {
+  if (uncertainty.status === "reported") {
+    return (
+      `${(uncertainty.spread_micro / 1_000_000).toFixed(3)} spread over ` +
+      `${uncertainty.ensemble_size} runs, by ${uncertainty.method}.`
+    );
+  }
+  return uncertainty.status === "insufficient-evidence" ? "not enough evidence." : "not available.";
 }

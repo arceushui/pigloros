@@ -11,11 +11,13 @@
 pub mod grant_fixture;
 
 #[path = "web_client/answers.rs"]
-mod answers;
+pub mod answers;
 #[path = "web_client/cdp.rs"]
 pub mod cdp;
 #[path = "web_client/journey.rs"]
 mod journey;
+#[path = "web_client/rules.rs"]
+mod rules;
 #[path = "web_client/sources.rs"]
 mod sources;
 

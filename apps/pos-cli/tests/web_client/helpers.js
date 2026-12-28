@@ -22,7 +22,7 @@
   const button = (words, within) => () =>
     [...(scope(within)?.querySelectorAll("button") ?? [])].find(
       (each) =>
-        shown(each) && !each.disabled && (clean(each.textContent) === words || each.getAttribute("aria-label") === words),
+        shown(each) && each.getAttribute("aria-disabled") !== "true" && (clean(each.textContent) === words || each.getAttribute("aria-label") === words),
     );
 
   const control = (words, within) => () =>
@@ -41,6 +41,12 @@
     until,
     async click(words, within) {
       (await until(button(words, within), `button ${words}`)).click();
+    },
+    // As the keyboard does: the button has the focus when it acts.
+    async press(words, within) {
+      const element = await until(button(words, within), `button ${words}`);
+      element.focus();
+      element.click();
     },
     async fill(words, value, within) {
       write(await until(control(words, within), `field ${words}`), value);

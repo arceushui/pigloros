@@ -176,18 +176,36 @@ fn request_erasure(browser: &mut Browser) -> TestResult {
 
 /// Require each request the Gateway saw to be an operation its published contract serves.
 fn assert_only_served_operations(seen: &[String]) -> TestResult {
+    assert!(!seen.is_empty());
+    for request in seen {
+        assert!(
+            is_served(request)?,
+            "{request} is not served by the contract"
+        );
+    }
+    Ok(())
+}
+
+/// Whether the contract has `request` as an operation the Gateway serves. A draft one is not.
+fn is_served(request: &str) -> TestResult<bool> {
     let document: Value = serde_json::from_slice(&fs::read(format!("{CONTRACT}/openapi.json"))?)?;
     let paths = document["paths"]
         .as_object()
         .ok_or("the contract's paths")?;
-    assert!(!seen.is_empty());
-    for request in seen {
-        let (method, path) = request.split_once(' ').ok_or("a method and a path")?;
-        let served = paths.iter().any(|(template, operations)| {
-            operations.get(method.to_lowercase()).is_some() && fits(template, path)
-        });
-        assert!(served, "{request} is not in the contract");
-    }
+    let (method, path) = request.split_once(' ').ok_or("a method and a path")?;
+    Ok(paths.iter().any(|(template, operations)| {
+        fits(template, path)
+            && operations
+                .get(method.to_lowercase())
+                .is_some_and(|operation| operation["x-pigloros-status"] == "served")
+    }))
+}
+
+#[test]
+fn a_draft_operation_is_not_a_served_one() -> TestResult {
+    assert!(is_served("GET /v1/session")?);
+    assert!(!is_served("POST /v1/replays")?);
+    assert!(!is_served("GET /v1/decision-previews/any/evidence")?);
     Ok(())
 }
 

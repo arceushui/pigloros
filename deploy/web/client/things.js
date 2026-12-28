@@ -16,6 +16,13 @@ export async function storageKey(person) {
   return PREFIX + [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+// The storage keys of every person who has a list in this browser.
+export function storedKeys(storage = localStorage) {
+  return Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter((key) =>
+    key.startsWith(PREFIX),
+  );
+}
+
 export function createStore(key, storage = localStorage) {
   return {
     read() {

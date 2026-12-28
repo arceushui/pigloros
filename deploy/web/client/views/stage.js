@@ -4,10 +4,19 @@ import { append, field, form, h, replace, select } from "../dom.js";
 import { requests } from "../gateway.js";
 import { AREAS, eventRow, worldFrame } from "../events.js";
 import { mount } from "../viewport/world-viewport.js";
-import { badge, calibrationWords, problemNode, stateLine, withheldNode } from "../states.js";
+import {
+  badge,
+  calibrationWords,
+  failureNode,
+  problemNode,
+  stateLine,
+  uncertaintyWords,
+  withheldNode,
+} from "../states.js";
 import {
   change,
   chosenThing,
+  contextFailure,
   decimal,
   done,
   readThing,
@@ -71,9 +80,9 @@ function previewNode(preview) {
     h("p", { class: "simulated" }, "Simulated. Every proposal is inert and nothing acts on the real world."),
     preview.committed &&
       h("p", {}, badge("committed"), ` The result is Event ${preview.committed.seq} of its Timeline.`),
-    preview.failure && h("p", { class: "problem" }, `It failed: ${preview.failure.code}`),
+    preview.failure && failureNode(preview.failure),
     recommendation(preview.recommendation),
-    h("p", {}, `Uncertainty: ${preview.uncertainty.status}`),
+    h("p", {}, `Uncertainty: ${uncertaintyWords(preview.uncertainty)}`),
     h("p", {}, `Calibration Report: ${calibrationWords(preview.calibration)}`),
     preview.last_action &&
       h("p", {}, badge("committed"), ` Last simulated action: Event ${preview.last_action.seq}.`),
@@ -113,6 +122,7 @@ export function render(root, ctx) {
     stage.show(worldFrame(tick, Number(slider.max)));
   };
   slider.addEventListener("input", draw);
+  ctx.onLeave(stage.unmount);
 
   async function showTimeline(id) {
     if (id === null) {
@@ -266,13 +276,15 @@ export function render(root, ctx) {
       }
     },
     h("p", { class: "simulated" }, "Simulated. It changes the simulation only."),
-    !context?.world_bodies.length && h("p", { class: "hint" }, "This host names no world body, so it will refuse an action."),
+    contextFailure(ctx),
+    context?.world_bodies.length === 0 &&
+      h("p", { class: "hint" }, "This host names no world body, so it will refuse an action."),
     field("World body", body),
     field("Kind", kind),
     field("X, in metres per second", x),
     field("Z, in metres per second", z),
-    field("Catalogue version", catalogue, "Ask the operator of this host: the contract does not say where to read it."),
-    field("World Tick", tick, "Ask the operator of this host: the contract does not say where to read it."),
+    field("Catalogue version", catalogue, "Ask whoever runs this host for this number."),
+    field("World Tick", tick, "Ask whoever runs this host for this number."),
   );
 
   append(

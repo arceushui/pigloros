@@ -92,6 +92,9 @@ export function createStage(element, { onSelectEntity, onProposeAction }) {
   element.replaceChildren(caption, drawing, propose);
 
   return {
+    unmount() {
+      element.replaceChildren();
+    },
     show(frame) {
       const focused = drawing.querySelector(":focus")?.dataset.area;
       const at = new Map(frame.areas.map((each, position) => [each.id, position]));

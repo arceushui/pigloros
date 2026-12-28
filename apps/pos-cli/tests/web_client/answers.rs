@@ -23,28 +23,32 @@ const PROBLEMS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../contracts/gateway/v1/problem-types.json"
 );
-const ACTOR: &str = "01JC0GATEWAYF1XTVREACT0R00";
+pub(super) const ACTOR: &str = "01JC0GATEWAYF1XTVREACT0R00";
 const ROOM: &str = "01JC0GATEWAYW9R00M00000001";
-const PREFERENCE: &str = "01JC0GATEWAYW9PREF0000001A";
-const OPTION_SPEC: &str = "01JC0GATEWAYW9QPT10N00001A";
-const PREVIEW: &str = "01JC0GATEWAYW90PREV1EW0001";
-const ERASURE: &str = "01JC0GATEWAYW90ERASVRE0001";
-const TIMELINE: &str = "6FFDPG8WFNNFDV2SX5Z8HQK76P";
+pub(super) const PREFERENCE: &str = "01JC0GATEWAYW9PREF0000001A";
+pub(super) const OPTION_SPEC: &str = "01JC0GATEWAYW9QPT10N00001A";
+pub(super) const PREVIEW: &str = "01JC0GATEWAYW90PREV1EW0001";
+pub(super) const ERASURE: &str = "01JC0GATEWAYW90ERASVRE0001";
+pub(super) const TIMELINE: &str = "6FFDPG8WFNNFDV2SX5Z8HQK76P";
 /// A label that would run if any part of the client read server text as HTML.
 const HOSTILE: &str = "<img src=x onerror=\"window.injected = true\">";
 
 #[derive(Clone)]
-enum Reply {
+pub(super) enum Reply {
     Answer(u16, Value),
     /// The connection closes with no answer.
     Lost,
+    /// The connection stays open and nothing is ever answered.
+    Silent,
 }
 
 #[derive(Clone)]
-struct Received {
+pub(super) struct Received {
     route: String,
-    key: String,
-    body: String,
+    /// The path with its query.
+    pub(super) path: String,
+    pub(super) key: String,
+    pub(super) body: String,
 }
 
 /// The stand-in Gateway: the replies of each route, and what it was asked.
@@ -54,7 +58,7 @@ struct State {
     seen: Mutex<Vec<Received>>,
 }
 
-struct Stub {
+pub(super) struct Stub {
     address: SocketAddr,
     state: Arc<State>,
 }
@@ -64,7 +68,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Stub {
-    fn start() -> TestResult<Self> {
+    pub(super) fn start() -> TestResult<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         let state = Arc::new(State::default());
@@ -80,11 +84,11 @@ impl Stub {
     }
 
     /// Answer `route` with `replies` in turn, then with the last of them for good.
-    fn on<const N: usize>(&self, route: &str, replies: [Reply; N]) {
+    pub(super) fn on<const N: usize>(&self, route: &str, replies: [Reply; N]) {
         locked(&self.state.routes).insert(route.to_owned(), replies.into());
     }
 
-    fn seen(&self, route: &str) -> Vec<Received> {
+    pub(super) fn seen(&self, route: &str) -> Vec<Received> {
         let seen = locked(&self.state.seen);
         seen.iter()
             .filter(|each| each.route == route)
@@ -100,7 +104,7 @@ fn serve(stream: &TcpStream, state: &State) -> TestResult {
     reader.read_line(&mut line)?;
     let mut words = line.split(' ');
     let method = words.next().ok_or("a method")?;
-    let path = words.next().ok_or("a path")?;
+    let path = words.next().ok_or("a path")?.to_owned();
     let route = format!("{method} {}", path.split('?').next().unwrap_or_default());
     let mut key = String::new();
     let mut length = 0_usize;
@@ -120,7 +124,17 @@ fn serve(stream: &TcpStream, state: &State) -> TestResult {
     reader.read_exact(&mut body)?;
     let body = String::from_utf8(body)?;
     let reply = next_reply(state, &route)?;
-    locked(&state.seen).push(Received { route, key, body });
+    locked(&state.seen).push(Received {
+        route,
+        path,
+        key,
+        body,
+    });
+    if matches!(reply, Reply::Silent) {
+        loop {
+            thread::park();
+        }
+    }
     if let Reply::Answer(status, answer) = reply {
         let text = answer.to_string();
         let kind = if status < 400 {
@@ -153,12 +167,12 @@ fn next_reply(state: &State, route: &str) -> TestResult<Reply> {
 }
 
 /// The response of the contract's example `name`.
-fn example(name: &str) -> TestResult<Reply> {
+pub(super) fn example(name: &str) -> TestResult<Reply> {
     let (status, body) = response(name)?;
     Ok(Reply::Answer(status, body))
 }
 
-fn response(name: &str) -> TestResult<(u16, Value)> {
+pub(super) fn response(name: &str) -> TestResult<(u16, Value)> {
     let text = fs::read(format!("{EXAMPLES}/{name}.json"))?;
     let mut example: Value = serde_json::from_slice(&text)?;
     let status = example["response"]["status"]
@@ -175,7 +189,7 @@ fn operations() -> TestResult<Value> {
 }
 
 /// The routes of a host on which everything part of the client does succeeds.
-fn set_routes(stub: &Stub) -> TestResult {
+pub(super) fn set_routes(stub: &Stub) -> TestResult {
     let (status, mut session) = response("session-local")?;
     session["grants"] = operations()?;
     session["consents"] = json!([
@@ -239,24 +253,30 @@ fn set_preview_routes(stub: &Stub) -> TestResult {
 }
 
 /// A browser signed in to the client over `stub`, with the address of the client.
-struct Page {
-    browser: Browser,
-    url: String,
+pub(super) struct Page {
+    pub(super) browser: Browser,
+    pub(super) url: String,
     _web: Web,
     _directory: tempfile::TempDir,
 }
 
-fn signed_in(stub: &Stub) -> TestResult<Page> {
+pub(super) fn signed_in(stub: &Stub) -> TestResult<Page> {
+    let mut page = opened(stub)?;
+    page.browser.run(&[
+        &format!("t.fill('Your id', '{ACTOR}')"),
+        "t.click('Sign in')",
+        "t.sees('Local mode')",
+    ])?;
+    Ok(page)
+}
+
+/// A browser on the client over `stub`, where nobody has signed in.
+pub(super) fn opened(stub: &Stub) -> TestResult<Page> {
     let web = Web::start(&committed_client(), stub.address)?;
     let url = format!("http://localhost:{}/", web.port);
     let directory = tempfile::tempdir()?;
     let mut browser = Browser::start(directory.path())?;
     browser.open(&url)?;
-    browser.run(&[
-        &format!("t.fill('Your id', '{ACTOR}')"),
-        "t.click('Sign in')",
-        "t.sees('Local mode')",
-    ])?;
     Ok(Page {
         browser,
         url,
@@ -266,7 +286,7 @@ fn signed_in(stub: &Stub) -> TestResult<Page> {
 }
 
 /// Save one Scenario Room, Preference and `OptionSpec`.
-fn author(browser: &mut Browser) -> TestResult {
+pub(super) fn author(browser: &mut Browser) -> TestResult {
     browser.run(&[
         "t.click('Save Scenario Room', 'Scenario Room')",
         "t.sees('Saved as revision 1', 'Scenario Room')",
@@ -284,7 +304,7 @@ fn author(browser: &mut Browser) -> TestResult {
 }
 
 /// Ask for a preview and see it, with its factual Timeline.
-fn preview(browser: &mut Browser) -> TestResult {
+pub(super) fn preview(browser: &mut Browser) -> TestResult {
     browser.run(&[
         "t.click('Stage')",
         "t.pick('Scenario Room', 'revision', 'Ask for a Decision Preview')",
@@ -412,7 +432,9 @@ fn refusals_keep_or_drop_a_stored_request_by_what_they_prove() -> TestResult {
         "t.sees('Outcome unknown', 'OptionSpec')",
         "t.click('Retry: Save an OptionSpec')",
         "t.sees('(code: incompatible-profile)')",
+        "t.sees('That answer is about the retry. It says nothing about the first try.')",
     ])?;
+    browser.holds("!t.text().includes('Nothing was changed')")?;
     // The refused retry says nothing about the lost first try.
     browser.holds(&format!("{unsettled} === 2"))?;
     browser.run(&["t.click('Discard: Save an OptionSpec')"])?;
@@ -440,7 +462,7 @@ fn server_text_stays_text_and_every_state_and_code_has_words() -> TestResult {
     let browser = &mut page.browser;
     author(browser)?;
     browser.run(&[
-        &format!("t.click('Check option-spec {OPTION_SPEC} revision 1')"),
+        &format!("t.click('Check OptionSpec {OPTION_SPEC} revision 1')"),
         "t.sees('<img src=x')",
     ])?;
     browser.holds("document.querySelector('img') === null && window.injected === undefined")?;

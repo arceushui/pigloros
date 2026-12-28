@@ -2,6 +2,7 @@
 
 import { h, replace } from "../dom.js";
 import { badge, problemNode, stateLine } from "../states.js";
+import { verdict } from "../requests.js";
 import { MARKS } from "../things.js";
 
 export const thingKey = (thing) => `${thing.id}:${thing.revision ?? ""}`;
@@ -35,6 +36,22 @@ export function chosenThing(ctx, kind, element) {
   return ctx.things.of(kind).find((thing) => thingKey(thing) === element.value);
 }
 
+// What a view shows when the host's settings could not be read: the failure and a way to read
+// them again. Nothing is said about the host then.
+export function contextFailure(ctx) {
+  const failure = ctx.contextFailure();
+  return (
+    failure !== null &&
+    h(
+      "div",
+      { class: "context-failure" },
+      h("p", {}, "The settings of this host could not be read, so parts of this view are empty."),
+      problemNode(failure),
+      h("button", { type: "button", onclick: ctx.reloadContext }, "Read the host's settings again"),
+    )
+  );
+}
+
 // Reads one thing, marking it by the problem's code when the read is refused.
 export async function readThing(ctx, kind, thing, spec, place) {
   const answer = await ctx.read(spec);
@@ -47,6 +64,8 @@ export async function readThing(ctx, kind, thing, spec, place) {
 }
 
 const REJECTED = ["admission-rejected", "approval-rejected"];
+
+export const RETRY_PROVES_NOTHING = "That answer is about the retry. It says nothing about the first try.";
 
 // Sends a change and shows in `status` how far it got. Returns the answer's data on success.
 export async function change(ctx, spec, label, status) {
@@ -62,6 +81,8 @@ export async function change(ctx, spec, label, status) {
     status,
     stateLine(rejected ? "rejected" : state),
     answer && problemNode(answer),
+    // Said when a retry was refused after a lost answer, so that the two lines do not clash.
+    state === "unknown" && verdict(answer) !== "unknown" && h("p", {}, RETRY_PROVES_NOTHING),
     // A change that was not sent, or is still on its way, has nothing kept to point at.
     kept && state !== "submitted" && state !== "blocked" && h("p", {}, "It is kept under Unsettled requests."),
   );

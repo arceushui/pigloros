@@ -2,17 +2,18 @@
 
 import { append, check, field, form, h, replace } from "./dom.js";
 import { call, requests as api } from "./gateway.js";
-import { createRequests } from "./requests.js";
+import { createRequests, sweepStores, verdict } from "./requests.js";
 import { FEATURES, badge, problemNode, problemWords, stateLine } from "./states.js";
 import { createStore, createThings, storageKey } from "./things.js";
-import { thingKey, thingText } from "./views/shared.js";
+import { RETRY_PROVES_NOTHING, thingKey, thingText } from "./views/shared.js";
 import * as author from "./views/author.js";
 import * as compare from "./views/compare.js";
 import * as finish from "./views/finish.js";
 import * as inspect from "./views/inspect.js";
+import * as repeat from "./views/repeat.js";
 import * as stage from "./views/stage.js";
 
-const VIEWS = { author, stage, compare, inspect, finish };
+const VIEWS = { author, stage, compare, inspect, finish, repeat };
 const TITLES = { author: "Author", stage: "Stage", compare: "Compare", inspect: "Inspect", finish: "Finish" };
 const ID_KEY = "piglor.id";
 const REMEMBERED_KEY = "piglor.remembered";
@@ -32,6 +33,16 @@ const KINDS = {
   timeline: "Timelines",
   export: "Exports",
   erasure: "Erasures",
+};
+
+const THINGS = {
+  room: "Scenario Room",
+  preference: "Preference",
+  "option-spec": "OptionSpec",
+  preview: "Decision Preview",
+  timeline: "Timeline",
+  export: "export",
+  erasure: "erasure request",
 };
 
 const at = (id) => document.getElementById(id);
@@ -61,15 +72,29 @@ async function readSession() {
 
 async function readContext() {
   const answer = await call(signed.person, api.authoringContext());
-  signed.context = answer.ok ? answer.data : null;
+  const read = answer.ok && answer.data !== null;
+  signed.context = read ? answer.data : null;
+  signed.contextFailure = read ? null : answer;
   noteRedaction(signed.context?.redaction_generation);
+}
+
+async function reloadContext() {
+  await readContext();
+  show(signed.view);
+  const main = at("main");
+  (main.querySelector(".context-failure button") ?? main.querySelector("h2")).focus();
 }
 
 // What the client does when the Gateway reports that data was erased: every copy it shows is
 // dropped and read again, and every stored request body but the erasure's goes.
 async function dropCopies(params = {}) {
-  signed.requests.dropAllBut("requestErasure");
+  // What is shown and held goes before anything is drawn again or asked for.
+  signed.drops += 1;
   signed.checked.clear();
+  signed.context = null;
+  signed.listeners = [];
+  replace(at("main"), h("p", {}, "Data was erased. Reading again…"));
+  signed.requests.dropAllBut("requestErasure");
   Object.assign(signed.pending, params);
   // One erasure can show itself twice; the second sign only adds to what is shown again.
   if (signed.dropping) {
@@ -81,9 +106,15 @@ async function dropCopies(params = {}) {
   signed.dropping = false;
   show(signed.view, signed.pending);
   signed.pending = {};
+  drawAside();
+  if (document.activeElement === document.body) {
+    at("main").querySelector("h2").focus();
+  }
   announce("Data was erased. The copies shown here were dropped and read again.");
 }
 
+// The last value seen is held in memory only: it is part of an answer, and of the answers the
+// contract lets a client keep only what names the things a person made.
 function noteRedaction(generation) {
   if (generation === undefined) {
     return;
@@ -95,8 +126,13 @@ function noteRedaction(generation) {
   }
 }
 
-function erasureSeen(erasure) {
-  if (!signed.erasures.has(erasure)) {
+// The two signs that the Gateway gives of an erasure, on any read of an erasure.
+function erasureRead(erasure, data) {
+  noteRedaction(data.redaction_generation);
+  const stale = data.acknowledgements.classes.some(
+    (each) => each.class === "client-cache-signal" && each.positive > 0,
+  );
+  if (stale && !signed.erasures.has(erasure)) {
     signed.erasures.add(erasure);
     dropCopies({ erasure });
   }
@@ -135,18 +171,27 @@ function context() {
     },
     session: () => signed.session,
     context: () => signed.context,
+    contextFailure: () => signed.contextFailure,
+    reloadContext,
+    onLeave: (action) => signed.leaving.push(action),
+    signIn: async () => {
+      await signIn(signed.person, signed.remember, at("announce"));
+      if (signed.view === "repeat") {
+        announce("The host still asks for the erasure.");
+      }
+    },
     things: signed.things,
     requests: signed.requests,
     read: (spec) => call(signed.person, spec),
     onChange: (listener) => signed.listeners.push(listener),
-    noteRedaction,
-    erasureSeen,
+    erasureRead,
   };
 }
 
 function show(view, params) {
   signed.view = view;
   signed.listeners = [];
+  signed.leaving.splice(0).forEach((action) => action());
   for (const button of at("views").children) {
     if (button.dataset.view === view) {
       button.setAttribute("aria-current", "page");
@@ -159,7 +204,18 @@ function show(view, params) {
   VIEWS[view].render(main, context(), params);
 }
 
+function drawAccount() {
+  replace(
+    at("account"),
+    h("p", {}, `Signed in, acting as the id ending in ${signed.person.slice(-6)}.`),
+    h("button", { type: "button", class: "quiet", onclick: () => leave(false) }, "Sign out"),
+    h("button", { type: "button", class: "quiet", id: "forget-me", onclick: askForget }, "Forget me"),
+    h("div", { id: "forget" }),
+  );
+}
+
 function drawHeader() {
+  drawAccount();
   const { mode_profile: profile } = signed.session;
   const mode = profile.mode === "air-gapped" ? "Air-Gapped mode" : profile.mode === "local" ? "Local mode" : `Mode ${profile.mode}`;
   const grants = profile.network_grants.length > 0 ? `, operator grants: ${profile.network_grants.join(", ")}` : "";
@@ -174,13 +230,6 @@ function drawHeader() {
       h("p", {}, badge("degraded"), " Some features won't work:"),
       h("ul", {}, missing.map((line) => h("li", {}, line))),
     ],
-  );
-  replace(
-    at("account"),
-    h("p", {}, `Signed in, acting as the id ending in ${signed.person.slice(-6)}.`),
-    h("button", { type: "button", class: "quiet", onclick: () => leave(false) }, "Sign out"),
-    h("button", { type: "button", class: "quiet", onclick: askForget }, "Forget me"),
-    h("div", { id: "forget" }),
   );
 }
 
@@ -203,9 +252,15 @@ function askForget() {
       "The list cannot be rebuilt: the Gateway cannot list what you made.",
     ),
     h("button", { type: "button", onclick: () => leave(true) }, "Yes, forget me"),
-    h("button", { type: "button", class: "quiet", onclick: () => replace(at("forget")) }, "Keep my list"),
+    h("button", { type: "button", class: "quiet", id: "keep-list", onclick: keepList }, "Keep my list"),
   );
-  at("forget").querySelector("button").focus();
+  // The button that removes nothing takes the focus.
+  at("keep-list").focus();
+}
+
+function keepList() {
+  replace(at("forget"));
+  at("forget-me").focus();
 }
 
 function summary(kind, data) {
@@ -219,7 +274,7 @@ function summary(kind, data) {
     case "timeline":
       return `${data.events.length} Events on the first page`;
     default:
-      return data.state;
+      return badge(data.state);
   }
 }
 
@@ -234,8 +289,15 @@ const READS = {
 };
 
 async function checkThing(thing, place) {
-  const { things, checked } = signed;
+  const { things, checked, drops } = signed;
   const answer = await call(signed.person, READS[thing.kind](thing));
+  // An erasure showed itself while this was read, so the answer may hold what is erased.
+  if (signed.drops !== drops) {
+    return;
+  }
+  if (thing.kind === "erasure" && answer.ok && answer.data !== null) {
+    erasureRead(thing.id, answer.data);
+  }
   const found =
     answer.ok && answer.data !== null
       ? h("p", {}, summary(thing.kind, answer.data))
@@ -245,6 +307,12 @@ async function checkThing(thing, place) {
   things.mark(thing.kind, thing.id, thing.revision, answer.problem?.code);
 }
 
+// A button of the side panel. The panel is drawn again on every change, so each button has a
+// name by which the focus finds it again.
+function asideButton(name, props, words) {
+  return h("button", { type: "button", "data-focus": name, ...props }, words);
+}
+
 function thingItem(thing) {
   const place = h("div", { role: "status" }, signed.checked.get(`${thing.kind}:${thingKey(thing)}`));
   return h(
@@ -252,9 +320,13 @@ function thingItem(thing) {
     { "data-kind": thing.kind },
     h("span", { class: "id" }, thingText(thing)),
     h("span", { class: "hint" }, ` made ${new Date(thing.madeAt).toLocaleString()}`),
-    h(
-      "button",
-      { type: "button", class: "quiet", "aria-label": `Check ${thing.kind} ${thingText(thing)}`, onclick: () => checkThing(thing, place) },
+    asideButton(
+      `check:${thing.kind}:${thingKey(thing)}`,
+      {
+        class: "quiet",
+        "aria-label": `Check ${THINGS[thing.kind]} ${thingText(thing)}`,
+        onclick: () => checkThing(thing, place),
+      },
       "Check",
     ),
     place,
@@ -298,31 +370,44 @@ function requestItem(record) {
     h("span", { class: "hint" }, ` first sent ${new Date(record.madeAt).toLocaleString()}`),
     stateLine(state),
     record.code && h("p", {}, `Last answer: ${problemWords(answer)}`),
-    h("button", { type: "button", onclick: () => retry(record.key) }, `Retry: ${record.label}`),
-    h("button", { type: "button", class: "quiet", onclick: () => signed.requests.remove(record.key) }, `Discard: ${record.label}`),
+    state === "unknown" && record.tries > 1 && record.code && verdict(answer) !== "unknown" &&
+      h("p", { class: "hint" }, RETRY_PROVES_NOTHING),
+    asideButton(`retry:${record.key}`, { onclick: () => retry(record.key) }, `Retry: ${record.label}`),
+    asideButton(
+      `discard:${record.key}`,
+      { class: "quiet", onclick: () => signed.requests.remove(record.key) },
+      `Discard: ${record.label}`,
+    ),
   );
 }
 
 function drawAside() {
+  const focused = document.activeElement?.closest("aside") ? document.activeElement.dataset.focus : undefined;
   const unsettled = signed.requests.all();
   replace(
     at("unsettled"),
     unsettled.length > 0 && [
-      h("h2", { tabindex: "-1" }, "Unsettled requests"),
-      h("p", { class: "hint" }, "A retry sends the same request with the same key, so nothing is done twice. They are dropped after 24 hours."),
+      h("h2", { tabindex: "-1", "data-focus": "unsettled" }, "Unsettled requests"),
+      h("p", { class: "hint" }, "A retry sends exactly the same request again, so nothing is done twice. They are dropped after 24 hours."),
       h("ul", {}, unsettled.map(requestItem)),
     ],
   );
   const things = signed.things.all();
   replace(
     at("things"),
-    h("h2", {}, "Your things"),
+    h("h2", { tabindex: "-1", "data-focus": "things" }, "Your things"),
     things.length === 0 && h("p", {}, "Nothing yet."),
     Object.entries(KINDS).map(([kind, title]) => {
       const of = things.filter((thing) => thing.kind === kind);
       return of.length > 0 && [h("h3", {}, title), h("ul", {}, of.map(thingItem))];
     }),
   );
+  if (focused !== undefined) {
+    // What had the focus may be gone: then its list's heading takes it, or the next one.
+    const targets = [...document.querySelectorAll("aside [data-focus]")];
+    const find = (name) => targets.find((each) => each.dataset.focus === name);
+    (find(focused) ?? find("unsettled") ?? find("things")).focus();
+  }
 }
 
 function refusal(answer) {
@@ -342,47 +427,61 @@ async function signIn(text, remember, status) {
     return;
   }
   const answer = await call(person, api.session());
-  if (!answer.ok || answer.data === null) {
-    replace(status, h("p", { role: "alert", class: "problem" }, refusal(answer)));
-    return;
+  // A host that was put back refuses even this until an erasure is asked for again, so only
+  // the erasure is offered. The Gateway has not checked the id then, so it is not kept.
+  const repeating = answer.problem?.code === "erasure-repeat-required";
+  if (!repeating) {
+    if (!answer.ok || answer.data === null) {
+      replace(status, h("p", { role: "alert", class: "problem" }, refusal(answer)));
+      return;
+    }
+    const { contract } = answer.data;
+    if (contract.api_major !== "v1" || !CONTRACTS.includes(contract.contract_version)) {
+      replace(
+        status,
+        h("p", { role: "alert", class: "problem" }, `This client does not support the Gateway's contract ${contract.contract_version}.`),
+      );
+      return;
+    }
+    sessionStorage.setItem(ID_KEY, person);
+    if (remember) {
+      localStorage.setItem(REMEMBERED_KEY, person);
+    } else {
+      localStorage.removeItem(REMEMBERED_KEY);
+    }
   }
-  const { contract } = answer.data;
-  if (contract.api_major !== "v1" || !CONTRACTS.includes(contract.contract_version)) {
-    replace(
-      status,
-      h("p", { role: "alert", class: "problem" }, `This client does not support the Gateway's contract ${contract.contract_version}.`),
-    );
-    return;
-  }
-  sessionStorage.setItem(ID_KEY, person);
-  if (remember) {
-    localStorage.setItem(REMEMBERED_KEY, person);
-  } else {
-    localStorage.removeItem(REMEMBERED_KEY);
-  }
+  replace(status);
   const store = createStore(await storageKey(person));
   signed = {
     person,
-    session: answer.data,
+    remember,
+    session: repeating ? null : answer.data,
+    context: null,
+    contextFailure: null,
     store,
     listeners: [],
+    leaving: [],
     checked: new Map(),
     erasures: new Set(),
+    drops: 0,
     pending: {},
-    view: "author",
+    view: repeating ? "repeat" : "author",
   };
   signed.things = createThings({ store, changed });
   signed.requests = createRequests({ store, changed, settled, send: (record) => call(person, record) });
   signed.requests.startup();
-  signed.requests.sweep();
-  setInterval(() => signed.requests.sweep(), SWEEP_MS);
-  await readContext();
-  drawHeader();
+  if (repeating) {
+    drawAccount();
+  } else {
+    await readContext();
+    drawHeader();
+  }
   replace(at("signin"));
   at("signin").hidden = true;
   at("workbench").hidden = false;
+  at("views").hidden = repeating;
   drawAside();
-  show("author");
+  show(signed.view);
   at("main").querySelector("h2").focus();
 }
 
@@ -418,6 +517,10 @@ function start() {
       ),
     );
   }
+  // Also before anyone signs in, and whoever stored the body.
+  const sweep = () => sweepStores() && changed();
+  sweep();
+  setInterval(sweep, SWEEP_MS);
   signInForm();
   const remembered = localStorage.getItem(REMEMBERED_KEY);
   const person = sessionStorage.getItem(ID_KEY) ?? remembered;
