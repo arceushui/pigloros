@@ -1056,7 +1056,7 @@ fn sixteen_more(gateway: &Gateway) -> TestResult<Result<(), QuotaRefusalV1>> {
 async fn a_commit_and_an_exact_retry_wake_the_worker_and_count_the_claim() -> TestResult {
     let directory = tempfile::tempdir()?;
     let forking = forking(&directory).await?;
-    let signal = forking.gateway.counterfactual.wake_signal_for_test();
+    let signal = forking.gateway.counterfactual.wake_signal();
     let request = forking.request();
     let receipt = forking
         .create(&forking.gateway, "k", request.clone())

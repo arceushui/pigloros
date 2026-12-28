@@ -69,7 +69,8 @@ use crate::local_fork_service::tests::{
 };
 use crate::local_principal::local_gateway;
 use crate::mode_profile::{
-    attach_offline_writer_v1, bind_test_store, test_binding, GatewayModeProfileIdV1,
+    attach_offline_writer_v1, bind_test_store, test_binding, GatewayModeBindingV1,
+    GatewayModeProfileIdV1,
 };
 use crate::operation::ACTOR_ENTITY_HEADER;
 use crate::resident_keys::status_file::{ResidentErasureRefusalV1, ResidentRefusedKeysV1};
@@ -311,6 +312,21 @@ impl Host {
 
     /// [`Self::serve`], with the jobs on the second place run by `place`.
     fn serve_with(&self, place: ResidentPlaceRunnerV1) -> TestResult<Serving> {
+        let (gateway, started, _) = self.composed(place)?;
+        let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
+        Ok(Serving {
+            app: router(state_of(&gateway)),
+            gateway,
+            driver,
+        })
+    }
+
+    /// The Gateway of one serve start, its erasure start and its mode, with
+    /// nothing running yet.
+    fn composed(
+        &self,
+        place: ResidentPlaceRunnerV1,
+    ) -> TestResult<(Gateway, LocalErasureStartV1, GatewayModeBindingV1)> {
         let credentials = self.credentials(&[])?;
         let mut erasure = LocalErasureServeV1::for_serve(Some(self.world.inputs(&credentials)))?
             .naming_second_place(Some(self.place.path()));
@@ -322,12 +338,7 @@ impl Host {
         let mut host = self.world.host(erasure.composition())?;
         let started = erasure.hold_resident_keys(&mut host)?.start(&mut host);
         let gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
-        let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
-        Ok(Serving {
-            app: router(state_of(&gateway)),
-            gateway,
-            driver,
-        })
+        Ok((gateway, started, binding))
     }
 
     /// A bound host and the source of its resident keys, for a start check
@@ -363,6 +374,49 @@ impl Host {
             fs::remove_file(format!("{database}{suffix}")).ok();
         }
         fs::copy(backup.path().join("gateway.db"), database)?;
+        Ok(())
+    }
+
+    /// The Fork-admission credentials beside this host's, and the path of
+    /// the socket.
+    fn fork_credentials(&self) -> TestResult<(PathBuf, PathBuf)> {
+        let managed = managed_credentials_for_test()?;
+        let fork = managed
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.as_slice()))
+            .collect::<Vec<_>>();
+        let credentials = self.credentials(&fork)?;
+        let runtime = self.other.path().join("run");
+        fs::create_dir_all(&runtime)?;
+        fs::set_permissions(&runtime, Permissions::from_mode(0o750))?;
+        Ok((credentials, runtime.join("fork-admission.sock")))
+    }
+
+    /// An older database put back, without an erasure that the log has for
+    /// `person`, whom the Local Principal record doesn't name.
+    async fn put_back_nobody_can_ask(&self, person: EntityId) -> TestResult {
+        let backup = self.back_up_database()?;
+        let stopped = {
+            let serving = self.serve()?;
+            let receipt = serving.erase("private-subject-data").await?;
+            serving.receipted(&receipt).await?;
+            serving.stop().await
+        };
+        stopped?;
+        // The next start logs the erasure, which destroyed no key.
+        let logged = {
+            let serving = self.serve()?;
+            serving.stop().await
+        };
+        logged?;
+        self.put_back(&backup)?;
+        let mut file = self.key_file()?;
+        for logged in &mut file.shared.log {
+            if let ResidentDeletionV1::Erasure { person: named, .. } = &mut logged.deletion {
+                *named = person;
+            }
+        }
+        fs::write(self.key_file_path(), file.seal(&KEY)?)?;
         Ok(())
     }
 
@@ -725,24 +779,8 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
 #[tokio::test]
 async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestResult {
     let host = Host::new()?;
-    let backup = host.back_up_database()?;
-    let stopped = {
-        let serving = host.serve()?;
-        let receipt = serving.erase("private-subject-data").await?;
-        serving.receipted(&receipt).await?;
-        serving.stop().await
-    };
-    stopped?;
-    // The next start logs the erasure, which destroyed no key.
-    host.serve()?.stop().await?;
-    host.put_back(&backup)?;
-    let mut file = host.key_file()?;
-    for logged in &mut file.shared.log {
-        if let ResidentDeletionV1::Erasure { person, .. } = &mut logged.deletion {
-            *person = EntityId::from_ulid(Ulid::from_bytes([0x5e; 16]));
-        }
-    }
-    fs::write(host.key_file_path(), file.seal(&KEY)?)?;
+    host.put_back_nobody_can_ask(EntityId::from_ulid(Ulid::from_bytes([0x5e; 16])))
+        .await?;
 
     let status_file = host.paths().status_file;
     let stopped = {
@@ -826,16 +864,7 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
     provision_current_peer_for_test(&host.world.fixture.path)?;
     host.put_back_before_an_erasure().await?;
 
-    let managed = managed_credentials_for_test()?;
-    let fork = managed
-        .iter()
-        .map(|(name, bytes)| (*name, bytes.as_slice()))
-        .collect::<Vec<_>>();
-    let credentials = host.credentials(&fork)?;
-    let runtime = host.other.path().join("run");
-    fs::create_dir_all(&runtime)?;
-    fs::set_permissions(&runtime, Permissions::from_mode(0o750))?;
-    let socket = runtime.join("fork-admission.sock");
+    let (credentials, socket) = host.fork_credentials()?;
     let (gateway, listener, started) = start_managed_for_test(
         &host.world.fixture.path,
         (
@@ -1189,7 +1218,7 @@ async fn a_store_that_answers_nothing_loses_no_note() -> TestResult {
         gateway.resident_person_key(actor()?).await,
         Err(ResidentPersonKeyErrorV1::Unavailable)
     );
-    let upkeep = keep_resident_keys(Some(keys), gateway.store.downgrade(), TICK);
+    let upkeep = keep_resident_keys(Some(keys), gateway.store.downgrade(), TICK, Arc::default());
     tokio::time::timeout(Duration::from_mins(1), upkeep).await?;
     Ok(())
 }
@@ -1238,7 +1267,7 @@ async fn a_gateway_without_resident_keys_has_no_person_key() -> TestResult {
         gateway.resident_person_key(actor()?).await,
         Err(ResidentPersonKeyErrorV1::NoKeyFile)
     );
-    keep_resident_keys(None, gateway.store.downgrade(), TICK).await;
+    keep_resident_keys(None, gateway.store.downgrade(), TICK, Arc::default()).await;
     drop(gateway);
     Ok(())
 }
@@ -1970,3 +1999,6 @@ fn a_serve_looks_for_the_keys_where_the_unit_keeps_them() {
     assert_eq!(config.holder, ResidentHolderV1::Gateway);
     assert!(config.roles.contains(&ResidentRoleV1::PersonData));
 }
+
+/// The counterfactual worker behind the repeat gate.
+mod worker;

@@ -901,7 +901,8 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   `503 erasure-repeat-required`, after the `Host` and `Origin` check and before the Local
   Principal check, without reading the body or recording anything. The non-loopback listener,
   which has no erasure routes, answers it too, and the Fork-admission socket answers
-  `authority-unavailable`. The subject requests the erasure again; the routes reopen without a
+  `authority-unavailable`. Queued Forks and ensembles wait too: none of them is run or ended
+  until the routes reopen. The subject requests the erasure again; the routes reopen without a
   restart once it has run. A request that derives the `erasure_id` of a logged erasure of another
   class is `409 idempotency-conflict`.
 - **Admission.** A malformed body, a body whose `impact_acknowledged` is not `true` and a

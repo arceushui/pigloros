@@ -148,18 +148,24 @@ pub fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
 /// [`seed`] with a parent Timeline that was never created.
 #[must_use]
 pub fn seed_without_parent(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
+    seed_claim_of(host, Ulid::from(ACTOR))
+}
+
+/// [`seed_without_parent`] for a claim of `actor`, with its content on the
+/// results root of `actor`.
+#[must_use]
+pub fn seed_claim_of(host: &mut ErasureExecutionHostV1, actor: Ulid) -> StoredClaimV1 {
+    let root = actor_results_root(actor);
     must(open_requests_timeline(host));
     {
         let mut commands = must(host.command_sender());
-        must(commands.create_owned_root_with_id(
-            root(),
-            ACTOR_ROOT_NAME,
-            EntityId::from_ulid(Ulid::from(ACTOR)),
-        ));
+        must(commands.create_owned_root_with_id(root, ACTOR_ROOT_NAME, EntityId::from_ulid(actor)));
     }
     let payload = must(content().to_payload());
-    let content_event = append_event(host, root(), CONTENT_EVENT_TYPE, payload);
-    let record = record(content_event);
+    let content_event = append_event(host, root, CONTENT_EVENT_TYPE, payload);
+    let mut record = record(content_event);
+    record.actor_entity_id = actor;
+    record.request_content_ref.timeline_id = root.inner();
     let payload = must(record.to_payload());
     let requests = counterfactual_requests_timeline();
     let claim = append_event(host, requests, REQUEST_EVENT_TYPE, payload);

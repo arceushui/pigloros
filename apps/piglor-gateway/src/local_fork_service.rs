@@ -42,7 +42,7 @@ use crate::{
     receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance},
     router_for_addr,
     startup::{
-        announce_listening, bind_with_counterfactual_worker, bound_router,
+        announce_listening, bind_with_counterfactual_rebuild, bound_router,
         open_recovered_erasure_host, shutdown_or_stale, stale_binding_exit,
         stop_after_bind_failure, GatewayHostStoreV1,
     },
@@ -486,8 +486,8 @@ async fn serve_started(
         mode,
     );
     // The counterfactual rebuild ends before either listener serves.
-    let bound = bind_with_counterfactual_worker(&gateway, &erasure, mode).await;
-    let (tcp, worker) = match bound {
+    let bound = bind_with_counterfactual_rebuild(&gateway, &erasure, mode).await;
+    let (tcp, rebuilt) = match bound {
         Ok(started) => started,
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
@@ -495,9 +495,10 @@ async fn serve_started(
         .fork_admission_socket()
         .ok_or_else(|| io::Error::other("the bound composition has no Fork-admission socket"));
     let sinks = start_sinks(&gateway);
-    // The driver binds what the listener's repeat gate reads, so it starts
-    // first.
+    // The driver binds what the repeat gate reads, so it starts before the
+    // counterfactual worker and the listener.
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
+    let worker = rebuilt.spawn(&driver);
     let listener = match socket_path.and_then(|path| start_listener(coordinator, path)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -1012,10 +1013,55 @@ pub mod tests {
     /// seeds, whose FAH1 [`provision_current_peer_for_test`] provisioned.
     pub(crate) fn start_managed_for_test(
         sqlite_path: &str,
-        (credential_directory, trust_state): (&Path, &Path),
+        credentials: (&Path, &Path),
         (socket, resident_paths): (&Path, Option<ResidentPathsV1>),
         limits: pos_core::ErasureRecoveryLimitsV1,
     ) -> io::Result<(Gateway, LocalForkAdmissionListenerV1, LocalErasureStartV1)> {
+        let (gateway, coordinator, erasure, _) =
+            open_managed_for_test(sqlite_path, credentials, (socket, resident_paths), limits)?;
+        let listener = start_listener(coordinator, socket)?;
+        Ok((gateway, listener, erasure))
+    }
+
+    /// The composition of [`start_managed_for_test`] served by
+    /// `serve_started` until `shutdown`: a handle on its Gateway and the serve.
+    pub(crate) fn served_managed_for_test<S: Future<Output = ()> + Send + 'static>(
+        sqlite_path: &str,
+        credentials: (&Path, &Path),
+        (socket, resident_paths): (&Path, Option<ResidentPathsV1>),
+        limits: pos_core::ErasureRecoveryLimitsV1,
+        shutdown: S,
+    ) -> io::Result<(
+        Gateway,
+        impl Future<Output = Result<(), ServeError>> + use<S>,
+    )> {
+        let (gateway, coordinator, erasure, mode) =
+            open_managed_for_test(sqlite_path, credentials, (socket, resident_paths), limits)?;
+        let handle = gateway.clone();
+        let serving = async move {
+            serve_started(
+                (gateway, coordinator),
+                &mode,
+                shutdown,
+                (LedgerView::default(), LedgerWriteMode::Disabled),
+                erasure,
+            )
+            .await
+        };
+        Ok((handle, serving))
+    }
+
+    fn open_managed_for_test(
+        sqlite_path: &str,
+        (credential_directory, trust_state): (&Path, &Path),
+        (socket, resident_paths): (&Path, Option<ResidentPathsV1>),
+        limits: pos_core::ErasureRecoveryLimitsV1,
+    ) -> io::Result<(
+        Gateway,
+        LocalForkAdmissionCoordinatorV1,
+        LocalErasureStartV1,
+        GatewayModeBindingV1,
+    )> {
         let deployment = ManagedLocalForkAdmissionV1 {
             sqlite_path,
             credential_directory,
@@ -1039,8 +1085,7 @@ pub mod tests {
             &mode,
             (PositiveRegistrationV1::Refused, std::convert::identity),
         )?;
-        let listener = start_listener(coordinator, socket)?;
-        Ok((gateway, listener, erasure))
+        Ok((gateway, coordinator, erasure, mode))
     }
 
     struct World {
