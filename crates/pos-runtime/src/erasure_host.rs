@@ -12024,7 +12024,7 @@ mod tests {
         let (mut host, actor) = host_fenced_after_a_commit(true)?;
         // Without a person key there is nothing a Timeline could take.
         host.command_sender()?
-            .create_owned_timeline("keyless", actor)?;
+            .create_owned_timeline("keyless", EntityId::new())?;
         host.assign_test_person_key(actor)?;
         let mut sender = host.command_sender()?;
         assert_eq!(
