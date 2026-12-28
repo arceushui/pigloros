@@ -6,7 +6,7 @@ use pos_runtime::counterfactual::coordinator::COUNTERFACTUAL_CHECKPOINT_EVENT_TY
 
 use super::*;
 use crate::executor::counterfactual::records::{
-    ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1,
+    ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1,
 };
 use crate::mode_profile::GatewayModeProfileIdV1;
 
@@ -42,6 +42,7 @@ struct SharedV1 {
     member: u8,
     state: MemberStateV1,
     committed_through_tick: Option<u64>,
+    failure: Option<FailureV1>,
     replay_claim: ReplayClaimV1,
     /// The Fork's own Events in order; `None` is the checkpoint that ends a
     /// Tick, whose bytes name the plan.
@@ -159,6 +160,7 @@ async fn run_of(
             member: result.member,
             state: result.state,
             committed_through_tick: result.committed_through_tick,
+            failure: result.failure,
             replay_claim: sealed.replay_claim,
             events: recomputed(&lab, fork).await,
         });
