@@ -534,7 +534,11 @@ impl Town {
     }
 
     async fn complete(&self, claim: Ulid, sets: &[Set]) -> TestResult<MemberResultV1> {
-        let result = run_claim(self.ports(claim, sets, 8).await?, claim).await?;
+        let ran = {
+            let ports = self.ports(claim, sets, 8).await?;
+            run_claim(ports, claim).await
+        };
+        let result = ran?;
         assert_eq!(
             result.state,
             MemberStateV1::Complete,
