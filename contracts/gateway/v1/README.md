@@ -177,9 +177,11 @@ every `POST` also carries its own `Idempotency-Key`. There is no access token (s
 
 **What the operator sets up first.** The Local Principal with the actor's entity id and the
 grants of the steps below; a governance record; a recorded World body; the Local erasure
-authority; an installed live profile with `--allow-positive-registration`; and one consent of the
-actor for itself with purpose `operation`, data categories `fork`, `ensemble` and `export`, and
-with Forks and export permitted. The operator hands two ids to the person:
+authority; the installed deterministic profile of the bound mode (`deterministic-local-v1` or
+`deterministic-air-gapped-v1`), which steps 5 and 7 name; an installed live profile with
+`--allow-positive-registration`; and one consent of the actor for itself with purpose
+`operation`, data categories `fork`, `ensemble` and `export`, and with Forks and export
+permitted. The operator hands two ids to the person:
 
 - **The actor id.** No route gives it to a client that lacks it: every protected operation,
   `GET /v1/session` included, needs the header. The operator takes it from the Principal's
@@ -1241,8 +1243,10 @@ rejected action is never retried by the Gateway. A `202` answer is an admission 
 Only an Event with a Timeline sequence is a commit receipt.
 
 **Retrying a keyed request.** `200`, `201` and `202` settle it. A `4xx` answer to the first send
-of a key means that send committed nothing. A `5xx`, or no answer, leaves it open: send the same
-key and body again. Every keyed operation records the key with its effect, or claims it first and
+of a key means that send committed nothing, with one exception: a `submitSimulatedAction` that the
+approver or the commit refuses, after the Timeline ceilings check, commits no action but keeps the
+empty factual Timeline it created, which counts against those ceilings (see **The factual
+Timeline**). A `5xx`, or no answer, leaves it open: send the same key and body again. Every keyed operation records the key with its effect, or claims it first and
 lets a retry finish, so the retry returns the first result or finishes the request and never does
 it twice, within the key's lifetime. This holds after a `500` on every keyed operation. A retry
 can also be refused before the key is looked up (`401`, `403`, `404`, `429`, `503`, `504`), and a
@@ -1250,7 +1254,8 @@ resource erased since the first send answers `403 deleted` or `410 deleted`: non
 that the first send committed nothing.
 
 **Key lifetime.** The keys of `submitAction` and `submitSimulatedAction` are kept for seven days
-from the commit (`action_idempotency_window`); the other keyed operations keep theirs. After
+from the commit (`action_idempotency_window`); the other keyed operations set no expiry and keep
+each key with the record it made, for the life of the store. After
 seven days the same key and body of `submitAction`, which carries no `observed_seq`, is a new
 submission and can commit a second Event, so a client must not resend it then.
 `submitSimulatedAction` answers `409 append-conflict` then, although the first send committed.

@@ -3,7 +3,8 @@
   "operation_id": "ingestOwnTracksLocation",
   "request": {
     "headers": {
-      "content-type": "application/json"
+      "content-type": "application/json",
+      "authorization": "Basic <base64 of handle:secret>"
     },
     "body": {
       "_type": "location",

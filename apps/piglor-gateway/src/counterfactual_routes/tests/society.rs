@@ -431,20 +431,15 @@ impl Town {
             .get(&format!("/v1/timelines/{timeline}/events?from_seq=2"))
             .await?;
         let example: Value = serde_json::from_str(FORK_EVENTS)?;
-        let shown = |page: &Value| -> Vec<Value> {
-            page["events"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|event| {
-                    json!([
-                        event["seq"],
-                        event["event_type"],
-                        event["payload"],
-                        event["payload_hex"]
-                    ])
-                })
-                .collect()
+        // Every member but the Event IDs, which each run makes anew.
+        let shown = |page: &Value| -> Value {
+            let mut page = page.clone();
+            for event in page["events"].as_array_mut().into_iter().flatten() {
+                if let Some(members) = event.as_object_mut() {
+                    members.remove("id");
+                }
+            }
+            page
         };
         assert_eq!(shown(&past), shown(&example["response"]["body"]));
         self.emitted(&result).await

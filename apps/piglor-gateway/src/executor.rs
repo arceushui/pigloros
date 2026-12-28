@@ -3784,7 +3784,6 @@ fn execute_create_command(
     );
 }
 
-#[inline(never)]
 /// The error of a refused page read of `timeline`.
 ///
 /// The read fence cannot vouch for a Timeline the store does not record, so
@@ -3810,6 +3809,7 @@ fn page_refusal(
     }
 }
 
+#[inline(never)]
 fn execute_read_page_command(
     state: &mut ExecutorState,
     timeline: TimelineId,
