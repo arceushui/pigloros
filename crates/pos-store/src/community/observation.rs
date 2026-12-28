@@ -48,8 +48,7 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::store::{EventReadBounds, EventStore, SeqRange};
 use pos_core::{
-    AuthorityTrustRootSealV1, CoreError, Event, Hash, Hasher, RecordedDependencyClassV1, Seq,
-    TimelineId,
+    AuthorityTrustRootSealV1, CoreError, Event, Hash, RecordedDependencyClassV1, Seq, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -332,10 +331,7 @@ pub fn prepare_community_observation_v1<D: CommunityStoreDomainV1>(
         .and_then(|()| check_consumers(input))
         .and_then(|()| check_capacity(input))
         .and_then(|()| check_installation(installation, input))
-        .and_then(|()| {
-            let (events, hasher) = domain.event_history();
-            recheck_history(events, hasher, EVENT_READ_BOUNDS, input)
-        })
+        .and_then(|()| recheck_history(domain, EVENT_READ_BOUNDS, input))
         .and_then(|history| mint_sources(installation, pass, input, &history))
 }
 
@@ -436,37 +432,39 @@ struct History {
     cut: CommunityObservationCutV1,
 }
 
-/// Re-read the stitched prefix, re-derive every chain hash from the pinned
-/// Hasher's genesis and compare rows, owners and the Logical Head (R9.6,
+/// Re-read the stitched prefix, take every chain hash that the store folds
+/// over its stored bytes and compare rows, owners and the Logical Head (R9.6,
 /// R9.10).
-fn recheck_history(
-    events: &dyn EventStore,
-    hasher: &dyn Hasher,
+fn recheck_history<D: CommunityStoreDomainV1>(
+    domain: &D,
     bounds: EventReadBounds,
     input: &CommunityObservationMaterializationInputV1,
 ) -> Result<History, Error> {
+    let (events, hasher) = domain.event_history();
     fork_segments(events, input.timeline, bounds.max_fork_depth()).and_then(|segments| {
         let genesis = hasher.genesis_hash();
-        read_stitched(events, hasher, bounds, input, (&segments, genesis))
+        read_stitched(domain, bounds, input, &segments)
             .and_then(|stored| verify_heads(events, input, &segments, (genesis, stored)))
     })
 }
 
-/// The prefix `1..=through_seq` as the domain stores it, folded from
-/// `genesis`, or `None` when the store cannot read it.
-fn read_stitched(
-    events: &dyn EventStore,
-    hasher: &dyn Hasher,
+/// The prefix `1..=through_seq` as the domain stores it with its chain, or
+/// `None` when the store cannot read it.
+fn read_stitched<D: CommunityStoreDomainV1>(
+    domain: &D,
     bounds: EventReadBounds,
     input: &CommunityObservationMaterializationInputV1,
-    (segments, genesis): (&[(TimelineId, u64)], Hash),
+    segments: &[(TimelineId, u64)],
 ) -> Result<Option<Folded>, Error> {
     let range = SeqRange {
         from: Seq::from_u64(1),
         to: Some(Seq::from_u64(input.through_seq)),
     };
+    let (events, _) = domain.event_history();
     match events.read_bounded(input.timeline, range, bounds) {
-        Ok(stored) => Ok(Some(chain(hasher, genesis, segments, stored))),
+        Ok(stored) => Ok(domain
+            .stored_chain(input.timeline, input.through_seq)
+            .map(|hashes| chain(segments, hashes, stored))),
         Err(CoreError::PayloadTooLarge { .. } | CoreError::ReadBytesTooLarge { .. }) => {
             Err(Error::CapacityExhausted)
         }
@@ -587,21 +585,18 @@ pub(super) fn fork_segments(
     Ok(segments)
 }
 
-/// Fold the chain from genesis. Each Event's `h_seq` is its envelope digest
-/// (owner 2026-11-21 (#560), item (b)); its owner is the deepest segment
-/// that starts at or before its sequence.
+/// Each Event with its `h_seq`, which is its envelope digest (owner
+/// 2026-11-21 (#560), item (b)), and its owner, the deepest segment that
+/// starts at or before its sequence.
 fn chain(
-    hasher: &dyn Hasher,
-    genesis: Hash,
     segments: &[(TimelineId, u64)],
+    hashes: Vec<Hash>,
     stored: Vec<Event>,
 ) -> Vec<(Event, Hash, TimelineId)> {
-    let mut previous = genesis;
     stored
         .into_iter()
-        .map(|event| {
-            previous =
-                hasher.hash_event(&previous, event.id.to_string().as_bytes(), &event.payload);
+        .zip(hashes)
+        .map(|(event, hash)| {
             let seq = event.seq.as_u64();
             let owner =
                 segments.iter().fold(
@@ -614,7 +609,7 @@ fn chain(
                         }
                     },
                 );
-            (event, previous, owner)
+            (event, hash, owner)
         })
         .collect()
 }
