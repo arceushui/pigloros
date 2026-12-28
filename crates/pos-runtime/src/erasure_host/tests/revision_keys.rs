@@ -272,6 +272,26 @@ fn a_row_under_a_key_that_is_not_active_reads_as_erased_and_is_still_erasable() 
 }
 
 #[test]
+fn a_row_under_a_destroyed_key_reads_as_erased() -> TestResult {
+    let subject = EntityId::new();
+    let mut host = keyed_host(subject)?;
+    commit(&mut host, numbered_draft(subject, 1)?)??;
+    host.destroy_test_person_key(subject)?;
+
+    assert!(is_erased(&load(&mut host, 1)?));
+    let key = host
+        .store
+        .host_store()
+        .resident_key_store()
+        .resident_key(subject.inner().to_bytes())?;
+    assert_eq!(
+        key.map(|row| row.state),
+        Some(pos_core::ResidentKeyStateV1::Destroyed)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_recorded_request_is_looked_up_for_its_own_subject_only() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;

@@ -4651,14 +4651,14 @@
     "/v1/decision-previews/{preview_id}/evidence": {
       "get": {
         "operationId": "getPreviewEvidence",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "evidence"
         ],
-        "description": "Draft: Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -4762,7 +4762,7 @@
             }
           },
           "409": {
-            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor) or `append-conflict` (the redaction generation changed under a cursor).",
+            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor or while the answer was built, or is not the one the ensemble recorded) or `append-conflict` (the redaction generation changed under a cursor or while the answer was built).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4807,7 +4807,7 @@
             }
           },
           "500": {
-            "description": "`internal-safe-failure`, also when a recomputed node digest differs from the recorded one.",
+            "description": "`internal-safe-failure`: a stored record is damaged, also when a recomputed node digest differs from the recorded one, or the store reports a fault that can't be told from damage. Damage to a stored value that only the plan digest covers is instead a `200` whose `replay_claim` is `incompatible-profile`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4822,7 +4822,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable`.",
+            "description": "`temporarily-unavailable`: the store is busy or closed to this read for now; retryable.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6621,7 +6621,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:execution-profile",
         "type": "object",
         "additionalProperties": false,
-        "description": "The EPF1 execution profile a resource was produced under, or its explicit absence. It does not carry the serving mode, which is `mode_profile`. Every Gateway resource reports `state: unavailable` with `reason: not-installed`, except a Decision Preview, which reports the EPF1 it was admitted under, and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or uninstall changes neither. The release composition registers the live Gateway action entry only when it was started with `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests fail with `409 incompatible-profile`. When `installed`, `profile_id` is the execution-profile family and `profile_digest` is the raw EPF1 digest. `profile_id` is always in the servable set of the resource mode.",
+        "description": "The EPF1 execution profile a resource was produced under, or its explicit absence. It does not carry the serving mode, which is `mode_profile`. Every Gateway resource reports `state: unavailable` with `reason: not-installed`, except a Decision Preview, which reports the EPF1 it was admitted under, and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or uninstall changes neither. Preview evidence is a further exception: it reports the EPF1 of the preview or ensemble only while it is installed. The release composition registers the live Gateway action entry only when it was started with `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests fail with `409 incompatible-profile`. When `installed`, `profile_id` is the execution-profile family and `profile_digest` is the raw EPF1 digest. `profile_id` is always in the servable set of the resource mode.",
         "required": [
           "profile_kind",
           "state"
@@ -9624,9 +9624,8 @@
       },
       "PreviewEvidence": {
         "$id": "urn:pigloros:gateway:v1:schema:preview-evidence",
-        "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's.",
+        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's. `claims.replay_claim` is the weakest of the ensemble's claim, the preview's and `incompatible-profile` when this server cannot check it; each Fork has its own. `availability` gives `unauthorized` or `deleted` before `unavailable`.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10103,7 +10102,7 @@
                 }
               ]
             },
-            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`."
+            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`. It is empty, and listed in `availability` as `unavailable`, when the installed Drivers are not those of the run, an entry would name more than 32 Event types in `writes` or `reads`, or the room does not name exactly one `society` participant."
           },
           "knowledge_next_cursor": {
             "oneOf": [
@@ -12605,7 +12604,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12619,7 +12618,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12633,7 +12632,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12647,7 +12646,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12661,7 +12660,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12675,7 +12674,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12689,7 +12688,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12703,7 +12702,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12717,7 +12716,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12731,7 +12730,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12745,7 +12744,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 evidence read budget: declared inputs of one Fork generation (pos-runtime MAX_EVIDENCE_DECLARED_INPUTS_V1)",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {
