@@ -52,6 +52,8 @@ pub(super) fn refuse_unused_writes(request: AuthContext<'_>) -> Authorization {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+// The schema that the tests read is the Linux one.
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(target_os = "linux")]
 mod tests;
