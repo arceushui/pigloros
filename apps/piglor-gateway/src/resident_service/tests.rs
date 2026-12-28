@@ -172,6 +172,8 @@ impl Host {
             GatewayOperationV1::READ_ERASURE,
             GatewayOperationV1::CREATE_PREFERENCE,
             GatewayOperationV1::READ_PREFERENCE,
+            GatewayOperationV1::CREATE_OPTION_SPEC,
+            GatewayOperationV1::READ_OPTION_SPEC,
         ])?;
         {
             let mut host = world.host(&ErasureCoordinatorCompositionV1::closed())?;
@@ -652,6 +654,15 @@ impl Serving {
             "weights": [{"dimension": "quokka", "weight_micro": 5}],
         });
         call_under(&self.app, "POST", "/v1/preferences", Some(body), key).await
+    }
+
+    /// Create the fixture actor's `OptionSpec`, once their key is assigned.
+    async fn created_option_spec(&self) -> TestResult<Value> {
+        let body = option_spec("Numbat Den");
+        let uri = "/v1/option-specs";
+        let (status, created) = call_under(&self.app, "POST", uri, body, "options").await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        Ok(created)
     }
 
     async fn status_of(&self, uri: &str) -> TestResult<StatusCode> {
@@ -2613,6 +2624,33 @@ async fn read_as(app: &Router, person: EntityId, uri: &str) -> TestResult<Status
     Ok(app.clone().oneshot(request).await?.status())
 }
 
+/// What the Preference and the `OptionSpec` of these tests say.
+const CONTENT: [&str; 6] = [
+    "quokka",
+    "numbat",
+    "Numbat Den",
+    "wombat",
+    "Wombat Den",
+    "bilby",
+];
+
+/// An `OptionSpec` create whose first option has the label `label`.
+fn option_spec(label: &str) -> Option<Value> {
+    Some(json!({
+        "schema_version": 1,
+        "options": [
+            {"key": "numbat", "label": label, "tags": ["bilby"]},
+            {"key": "wombat", "label": "Wombat Den", "tags": []},
+        ],
+    }))
+}
+
+/// The read path of the `OptionSpec` `created`.
+fn option_spec_uri(created: &Value) -> TestResult<String> {
+    let id = created["id"].as_str().ok_or("no revision id")?;
+    Ok(format!("/v1/option-specs/{id}/revisions/1"))
+}
+
 /// The read path of the Preference `created`.
 fn preference_uri(created: &Value) -> TestResult<String> {
     let id = created["id"].as_str().ok_or("no revision id")?;
@@ -2668,47 +2706,55 @@ fn shows(output: &[u8], needle: &[u8]) -> bool {
     output.windows(needle.len()).any(|window| window == needle)
 }
 
-/// The database, its write-ahead log and the status file hold neither the
-/// Preference's dimension nor its `blind`.
-async fn assert_files_hide(host: &Host, blind: &str) -> TestResult {
+/// The database, its write-ahead log and the status file hold neither what
+/// the Preference and the `OptionSpec` say nor their `blind`s.
+async fn assert_files_hide(host: &Host, blinds: &[String]) -> TestResult {
     // The file is away while the Gateway rewrites it.
     let status = host
         .status_with("Keys that an erasure can't delete:")
         .await?;
-    let raw = blake3::Hash::from_hex(blind)?;
     let database = &host.world.fixture.path;
     let written = [
         fs::read(database)?,
         fs::read(format!("{database}-wal")).unwrap_or_default(),
         status.into_bytes(),
     ];
+    let mut needles: Vec<Vec<u8>> = CONTENT.iter().map(|word| (*word).into()).collect();
+    for blind in blinds {
+        needles.push(blind.as_bytes().to_vec());
+        needles.push(blake3::Hash::from_hex(blind)?.as_bytes().to_vec());
+    }
     for bytes in &written {
-        for needle in [b"quokka".as_slice(), blind.as_bytes(), raw.as_bytes()] {
-            assert!(!shows(bytes, needle));
+        for needle in &needles {
+            assert!(!shows(bytes, needle), "{needle:?}");
         }
     }
     Ok(())
 }
 
-/// Serve a host that creates, reads and erases a Preference, check its files,
-/// and write the revision's blind to `blind_file`.
+/// Serve a host that creates, reads and erases a Preference and an
+/// `OptionSpec`, check its files, and write their blinds to `blind_file`.
 async fn serve_a_revision(blind_file: &Path) -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    let blind = {
+    let blinds = {
         let serving = host.serve()?;
-        let created = serving.created_preference("first").await?;
-        let blind = created["blind"].as_str().ok_or("no blind")?.to_owned();
-        let uri = preference_uri(&created)?;
-        assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
-        assert_files_hide(&host, &blind).await?;
+        let preference = serving.created_preference("first").await?;
+        let options = serving.created_option_spec().await?;
+        let mut blinds = Vec::new();
+        for created in [&preference, &options] {
+            blinds.push(created["blind"].as_str().ok_or("no blind")?.to_owned());
+        }
+        for uri in [preference_uri(&preference)?, option_spec_uri(&options)?] {
+            assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
+        }
+        assert_files_hide(&host, &blinds).await?;
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
-        assert_files_hide(&host, &blind).await?;
-        serving.stop().await.map(|()| blind)
+        assert_files_hide(&host, &blinds).await?;
+        serving.stop().await.map(|()| blinds)
     };
-    let blind = blind?;
-    fs::write(blind_file, blind)?;
+    fs::write(blind_file, blinds?.join("\n"))?;
     Ok(())
 }
 
@@ -2734,40 +2780,65 @@ async fn a_served_revision_shows_in_no_file_or_printed_line() -> TestResult {
         String::from_utf8_lossy(&printed)
     );
     // The child ran the scenario, or it wrote no blind.
-    let blind = fs::read_to_string(&blind_file)?;
-    for needle in ["quokka", blind.as_str()] {
+    let blinds = fs::read_to_string(&blind_file)?;
+    assert_eq!(blinds.lines().count(), 2);
+    for needle in CONTENT.into_iter().chain(blinds.lines()) {
         assert!(!shows(&printed, needle.as_bytes()), "{needle}");
     }
     Ok(())
 }
 
-/// No refusal of a Preference create or read gives its content back.
+/// No refusal of a Preference or `OptionSpec` create or read gives its content
+/// back.
 #[tokio::test]
 async fn an_error_answer_holds_no_content() -> TestResult {
     let host = Host::new()?;
     let stopped = {
         let serving = host.serve()?;
-        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let preference = preference_uri(&serving.created_preference("first").await?)?;
+        let options = option_spec_uri(&serving.created_option_spec().await?)?;
         let weight = |value: Value| json!({"dimension": "quokka", "weight_micro": value});
         let create = |weights: Vec<Value>| Some(json!({"schema_version": 1, "weights": weights}));
+        let (preferences, specs) = ("/v1/preferences", "/v1/option-specs");
+        let mut twice = option_spec("Numbat Den");
+        let mut text = option_spec("Numbat Den");
+        if let (Some(twice), Some(text)) = (&mut twice, &mut text) {
+            twice["options"][1]["key"] = json!("numbat");
+            text["options"][0]["lean_hint_micro"] = json!("bilby");
+        }
         let refused = [
             // The key of the first request, with other content.
-            ("first", create(vec![weight(json!(7))])),
-            ("twice", create(vec![weight(json!(5)), weight(json!(5))])),
-            ("text", create(vec![weight(json!("quokka"))])),
+            (preferences, "first", create(vec![weight(json!(7))])),
+            (
+                preferences,
+                "twice",
+                create(vec![weight(json!(5)), weight(json!(5))]),
+            ),
+            (preferences, "text", create(vec![weight(json!("quokka"))])),
+            (specs, "options", option_spec("Numbat Hollow")),
+            (specs, "twice-options", twice),
+            (specs, "text-options", text),
         ];
-        for (key, body) in refused {
-            let (status, problem) =
-                call_under(&serving.app, "POST", "/v1/preferences", body, key).await?;
+        let silent = |problem: &Value| {
+            let answer = problem.to_string();
+            assert!(
+                !CONTENT.iter().any(|word| answer.contains(word)),
+                "{answer}"
+            );
+        };
+        for (uri, key, body) in refused {
+            let (status, problem) = call_under(&serving.app, "POST", uri, body, key).await?;
             assert!(status.is_client_error(), "{key}: {status}");
-            assert!(!problem.to_string().contains("quokka"), "{problem}");
+            silent(&problem);
         }
 
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
-        let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
-        assert_eq!(status, StatusCode::GONE);
-        assert!(!problem.to_string().contains("quokka"), "{problem}");
+        for uri in [preference, options] {
+            let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
+            assert_eq!(status, StatusCode::GONE);
+            silent(&problem);
+        }
         serving.stop().await
     };
     stopped?;
@@ -2800,71 +2871,114 @@ fn stores_digest(host: &Host, digest: [u8; 32]) -> TestResult<bool> {
         .any(|bytes| shows(bytes, &digest) || shows(bytes, hex.as_bytes())))
 }
 
-/// Someone who guesses a Preference's content, and knows all else about its
-/// revision but the blind, finds none of the digests of that guess in the
-/// store, before the erasure or after it.
+/// The digests that someone computes who knows all of `created` but its blind:
+/// first the revision's and the request's with the blind, which the Gateway
+/// keeps, then the four that the guess gives without it.
+fn guesses_of(
+    created: &Value,
+    family: &str,
+    schema: &str,
+    entries: Vec<ciborium::Value>,
+) -> TestResult<([[u8; 32]; 2], [[u8; 32]; 4])> {
+    use ciborium::Value as Cbor;
+
+    let blind = blake3::Hash::from_hex(created["blind"].as_str().ok_or("no blind")?)?;
+    let id = created["id"].as_str().ok_or("no revision id")?;
+    let subject = Cbor::Text(actor()?.to_string());
+    let entries = Cbor::Array(entries);
+    let content = vec![
+        Cbor::Text(schema.into()),
+        Cbor::Integer(1.into()),
+        Cbor::Text(id.into()),
+        Cbor::Integer(1.into()),
+        Cbor::Null,
+        subject.clone(),
+        entries.clone(),
+    ];
+    let request = vec![
+        Cbor::Text(schema.into()),
+        Cbor::Integer(1.into()),
+        Cbor::Null,
+        subject,
+        entries,
+    ];
+    let with_blind = |mut parts: Vec<Cbor>| {
+        parts.push(Cbor::Bytes(blind.as_bytes().to_vec()));
+        parts
+    };
+    let first = format!("PiglorOS.Gateway{family}Revision.v1");
+    let second = format!("PiglorOS.Gateway{family}Revision.v2");
+    let kept = [
+        guessed(&second, with_blind(content.clone()))?,
+        guessed(
+            "PiglorOS.GatewayRevisionRequest.v2",
+            with_blind(request.clone()),
+        )?,
+    ];
+    // With the blind the guess is exact.
+    let shown = blake3::Hash::from_bytes(kept[0]).to_hex();
+    assert_eq!(created["digest"].as_str(), Some(shown.as_str()));
+    let guesses = [
+        guessed(&first, content.clone())?,
+        guessed(&second, content)?,
+        guessed("PiglorOS.GatewayRevisionRequest.v1", request.clone())?,
+        guessed("PiglorOS.GatewayRevisionRequest.v2", request)?,
+    ];
+    Ok((kept, guesses))
+}
+
+/// Someone who guesses the content of a Preference or an `OptionSpec`, and
+/// knows all else about its revision but the blind, finds none of the digests
+/// of that guess in the store, before the erasure or after it.
 #[tokio::test]
 async fn a_guess_without_the_blind_matches_no_stored_digest() -> TestResult {
     use ciborium::Value as Cbor;
 
+    let text = |value: &str| Cbor::Text(value.into());
+    let weight = Cbor::Array(vec![text("quokka"), Cbor::Integer(5.into())]);
+    let option = |key: &str, label: &str, tags: &[&str]| {
+        let tags = tags.iter().map(|tag| text(tag)).collect();
+        Cbor::Array(vec![
+            text(key),
+            text(label),
+            Cbor::Array(tags),
+            Cbor::Null,
+            Cbor::Null,
+        ])
+    };
+    let options = vec![
+        option("numbat", "Numbat Den", &["bilby"]),
+        option("wombat", "Wombat Den", &[]),
+    ];
     let host = Host::new()?;
-    let subject = actor()?.to_string();
     let stopped = {
         let serving = host.serve()?;
-        let created = serving.created_preference("first").await?;
-        let blind = blake3::Hash::from_hex(created["blind"].as_str().ok_or("no blind")?)?;
-        let id = created["id"].as_str().ok_or("no revision id")?;
-        let schema = "urn:pigloros:gateway:v1:schema:preference-revision";
-        let entries = Cbor::Array(vec![Cbor::Array(vec![
-            Cbor::Text("quokka".into()),
-            Cbor::Integer(5.into()),
-        ])]);
-        let content = vec![
-            Cbor::Text(schema.into()),
-            Cbor::Integer(1.into()),
-            Cbor::Text(id.into()),
-            Cbor::Integer(1.into()),
-            Cbor::Null,
-            Cbor::Text(subject.clone()),
-            entries.clone(),
-        ];
-        let request = vec![
-            Cbor::Text(schema.into()),
-            Cbor::Integer(1.into()),
-            Cbor::Null,
-            Cbor::Text(subject.clone()),
-            entries,
-        ];
-        let with_blind = |mut parts: Vec<Cbor>| {
-            parts.push(Cbor::Bytes(blind.as_bytes().to_vec()));
-            parts
-        };
-
-        // With the blind the guess is exact, and the search finds it.
-        let revision = "PiglorOS.GatewayPreferenceRevision.v2";
-        let digest = guessed(revision, with_blind(content.clone()))?;
-        let shown = blake3::Hash::from_bytes(digest).to_hex();
-        assert_eq!(created["digest"].as_str(), Some(shown.as_str()));
-        let asked = guessed(
-            "PiglorOS.GatewayRevisionRequest.v2",
-            with_blind(request.clone()),
+        let preference = serving.created_preference("first").await?;
+        let option_spec = serving.created_option_spec().await?;
+        let of_preference = guesses_of(
+            &preference,
+            "Preference",
+            "urn:pigloros:gateway:v1:schema:preference-revision",
+            vec![weight],
         )?;
-        assert!(stores_digest(&host, digest)?);
-        assert!(stores_digest(&host, asked)?);
-
-        let guesses = [
-            guessed("PiglorOS.GatewayPreferenceRevision.v1", content.clone())?,
-            guessed(revision, content)?,
-            guessed("PiglorOS.GatewayRevisionRequest.v1", request.clone())?,
-            guessed("PiglorOS.GatewayRevisionRequest.v2", request)?,
-        ];
-        for guess in guesses {
-            assert!(!stores_digest(&host, guess)?);
+        let of_option_spec = guesses_of(
+            &option_spec,
+            "OptionSpec",
+            "urn:pigloros:gateway:v1:schema:option-spec-revision",
+            options,
+        )?;
+        // The search finds what the store does keep.
+        for digest in [of_preference.0, of_option_spec.0].concat() {
+            assert!(stores_digest(&host, digest)?);
+        }
+        let guesses = [of_preference.1, of_option_spec.1].concat();
+        for guess in &guesses {
+            assert!(!stores_digest(&host, *guess)?);
         }
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
-        for guess in guesses {
-            assert!(!stores_digest(&host, guess)?);
+        for guess in &guesses {
+            assert!(!stores_digest(&host, *guess)?);
         }
         serving.stop().await
     };

@@ -10,7 +10,6 @@ mod place;
 mod recovery;
 mod restore;
 mod restore_record;
-mod session;
 mod standing;
 mod unknown;
 
@@ -28,6 +27,7 @@ use pos_core::{
     WallTime,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1, PersonRowV1};
+use pos_crypto::person_session::{PersonKeySessionV1, PersonSaltsV1};
 use pos_crypto::resident::key_file::{
     ResidentBackupV1, ResidentDeletionV1, ResidentFirstHeldV1, ResidentHostPartV1,
     ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1, ResidentSharedPartV1,
@@ -63,7 +63,6 @@ use leave::Leave;
 pub use place::ResidentPlaceMountV1;
 pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
 pub use restore_record::ResidentRestoreNoteV1;
-use session::ResidentPersonSessionV1;
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -342,7 +341,8 @@ impl ResidentLentKeys {
         epoch: u64,
     ) -> std::result::Result<Box<dyn PersonSealSessionV1>, PersonRecordErrorV1> {
         self.person_key(person, epoch).map(|key| {
-            let session = ResidentPersonSessionV1::new(key.key.clone(), person, epoch);
+            let salts = PersonSaltsV1::RANDOM;
+            let session = PersonKeySessionV1::new(key.key.clone(), person, epoch, salts);
             Box::new(session) as Box<dyn PersonSealSessionV1>
         })
     }

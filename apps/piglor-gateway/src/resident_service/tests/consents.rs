@@ -951,37 +951,93 @@ async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() 
 /// writes once it has run.
 const RAN_FILE: &str = "PIGLOROS_TEST_PURPOSE_RAN";
 
-/// Each form in which the purpose field of a grant of [`BOTH`] could show in
-/// clear: its bytes, their hex and their `Debug` list.
-fn purpose_forms() -> TestResult<Vec<Vec<u8>>> {
+/// Each form in which the purpose `purpose` could show in clear other than as
+/// the bare word: its CBOR bytes, their hex and their `Debug` list.
+fn purpose_forms(purpose: &str) -> TestResult<[Vec<u8>; 3]> {
     use std::fmt::Write as _;
 
-    let mut forms = Vec::new();
+    let plaintext = consent_purpose_plaintext(purpose)?;
+    let hex = plaintext.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").ok();
+        hex
+    });
+    let listed = format!("{plaintext:?}");
+    let listed = listed.trim_matches(['[', ']']).as_bytes().to_vec();
+    Ok([plaintext, hex.into_bytes(), listed])
+}
+
+/// Whether `written` holds `word` by itself: not as a part of a longer word or
+/// of an operation's name, such as `session.read`.
+fn says(written: &[u8], word: &[u8]) -> bool {
+    let joined = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    written
+        .windows(word.len())
+        .enumerate()
+        .any(|(start, window)| {
+            let before = written[..start].last();
+            let after = written.get(start + word.len());
+            window == word
+                && !before.is_some_and(|byte| joined(byte) || *byte == b'.')
+                && !after.is_some_and(joined)
+        })
+}
+
+/// The purpose of [`PURPOSES`] that `written` shows in any form.
+fn shown_purpose(written: &[u8]) -> TestResult<Option<&'static str>> {
     for purpose in PURPOSES {
-        let plaintext = consent_purpose_plaintext(purpose)?;
-        let hex = plaintext.iter().fold(String::new(), |mut hex, byte| {
-            write!(hex, "{byte:02x}").ok();
-            hex
-        });
-        let listed = format!("{plaintext:?}");
-        forms.push(listed.trim_matches(['[', ']']).as_bytes().to_vec());
-        forms.push(hex.into_bytes());
-        forms.push(plaintext);
+        let formed = purpose_forms(purpose)?
+            .iter()
+            .any(|form| shows(written, form));
+        if formed || says(written, purpose.as_bytes()) {
+            return Ok(Some(purpose));
+        }
     }
-    Ok(forms)
+    Ok(None)
 }
 
 fn assert_no_purpose(written: &[u8], place: &str) -> TestResult {
-    for form in purpose_forms()? {
-        assert!(!shows(written, &form), "{place} shows {form:?}");
+    let shown = shown_purpose(written)?;
+    let text = String::from_utf8_lossy(written);
+    assert_eq!(shown, None, "{place} shows a purpose: {text}");
+    Ok(())
+}
+
+/// The search finds each purpose in each form in which it could show, in a
+/// stored value too, and no longer word or operation's name.
+#[test]
+fn each_form_of_a_purpose_is_found() -> TestResult {
+    for purpose in PURPOSES {
+        let [bytes, hex, listed] = purpose_forms(purpose)?;
+        let samples = [
+            bytes,
+            hex,
+            listed,
+            purpose.into(),
+            format!("purpose={purpose}").into_bytes(),
+            format!("{{\"purpose\":\"{purpose}\"}}").into_bytes(),
+            format!("the purpose is {purpose}.").into_bytes(),
+        ];
+        let directory = private(None)?;
+        let database = text(&directory.path().join("samples.db"))?;
+        let connection = rusqlite::Connection::open(&database)?;
+        connection.execute_batch("CREATE TABLE samples (value)")?;
+        for sample in samples {
+            assert_eq!(shown_purpose(&sample)?, Some(purpose));
+            connection.execute("INSERT INTO samples VALUES (?1)", [&sample])?;
+            assert_eq!(rows_showing_a_purpose(&database)?, ["samples"]);
+            connection.execute("DELETE FROM samples", [])?;
+        }
+    }
+    for other in ["session.read", "already", "read_only", "cooperation"] {
+        assert_eq!(shown_purpose(other.as_bytes())?, None, "{other}");
     }
     Ok(())
 }
 
-/// No stored value shows a purpose, in any table but `authority_state`. That
-/// one holds the purposes of the Principal's authority grants in clear, so
-/// that a permission is checked without a key.
-fn assert_rows_hide_purposes(database: &str) -> TestResult {
+/// The tables, `authority_state` left out, that hold a value which shows a
+/// purpose. That one holds the purposes of the Principal's authority grants in
+/// clear, so that a permission is checked without a key.
+fn rows_showing_a_purpose(database: &str) -> TestResult<Vec<String>> {
     use rusqlite::types::ValueRef;
 
     let connection = rusqlite::Connection::open(database)?;
@@ -991,6 +1047,7 @@ fn assert_rows_hide_purposes(database: &str) -> TestResult {
     let names = tables
         .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
+    let mut showing = Vec::new();
     for table in names {
         let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
         let columns = statement.column_count();
@@ -998,12 +1055,14 @@ fn assert_rows_hide_purposes(database: &str) -> TestResult {
         while let Some(row) = rows.next()? {
             for column in 0..columns {
                 if let ValueRef::Blob(value) | ValueRef::Text(value) = row.get_ref(column)? {
-                    assert_no_purpose(value, &table)?;
+                    if shown_purpose(value)?.is_some() {
+                        showing.push(table.clone());
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(showing)
 }
 
 /// Record the consents, have a run refused and serve what they govern, check
@@ -1018,7 +1077,8 @@ async fn serve_the_consents(ran_file: &Path) -> TestResult {
         let body = Some(json!({"name": "governed"}));
         let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
         assert_eq!(status, StatusCode::CREATED);
-        assert_rows_hide_purposes(&host.world.fixture.path)?;
+        let showing = rows_showing_a_purpose(&host.world.fixture.path)?;
+        assert!(showing.is_empty(), "{showing:?}");
         assert_no_purpose(host.status().as_bytes(), "the status file")?;
         serving.stop().await
     };

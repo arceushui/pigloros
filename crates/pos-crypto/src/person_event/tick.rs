@@ -199,7 +199,8 @@ impl PersonTickSealerV1 {
             return Err(PersonRecordErrorV1::InvalidField { ordinal: 10 });
         }
         *last = Some(position);
-        let mut sealed = Vec::with_capacity(values.len() + TAG_BYTES);
+        // Wiped if the row is not sealed: it holds the values until then.
+        let mut sealed = Zeroizing::new(Vec::with_capacity(values.len() + TAG_BYTES));
         sealed.extend_from_slice(values);
         let nonce = row_nonce(table, position);
         self.cipher
@@ -212,7 +213,7 @@ impl PersonTickSealerV1 {
             .map_err(|_| PersonRecordErrorV1::EncryptionFailed)
             .map(|tag| {
                 sealed.extend_from_slice(&tag);
-                sealed
+                std::mem::take(&mut *sealed)
             })
     }
 }

@@ -8,7 +8,6 @@ use pos_core::{
 use pos_crypto::person_record::PersonRecordErrorV1;
 
 use super::*;
-use crate::holder::session::refusal;
 
 const ROW_KEY: &[PersonKeyColumnV1<'_>] = &[
     PersonKeyColumnV1::Integer(-7),
@@ -179,18 +178,4 @@ fn a_session_refuses_what_another_key_sealed() -> TestResult {
     assert_eq!(session.seal_tick(&zero).err(), refused);
     assert_eq!(session.open_tick(&zero, &[7; 32]).err(), refused);
     Ok(())
-}
-
-#[test]
-fn a_failure_of_the_system_is_not_a_refusal_of_bytes() {
-    for error in [
-        PersonRecordErrorV1::EntropyUnavailable,
-        PersonRecordErrorV1::EncryptionFailed,
-    ] {
-        assert_eq!(refusal(error), PersonSealErrorV1::Unavailable);
-    }
-    assert_eq!(
-        refusal(PersonRecordErrorV1::AuthenticationFailed),
-        PersonSealErrorV1::Refused
-    );
 }

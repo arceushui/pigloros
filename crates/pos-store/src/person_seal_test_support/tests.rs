@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use pos_core::{
-    EventId, Kind, ResidentKeyAssignmentV1, ResidentKeyStateV1, SchemaVersion, Seq, TimelineId,
-    WallTime,
+    EventId, Kind, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
+    PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1, ResidentKeyAssignmentV1,
+    ResidentKeyStateV1, SchemaVersion, Seq, TimelineId, WallTime,
 };
 use ulid::Ulid;
 
