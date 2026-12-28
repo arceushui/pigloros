@@ -397,6 +397,14 @@ impl LocalErasureStartV1 {
 pub struct LocalErasureTriggerV1(Arc<Notify>, Option<Arc<ResidentKeysV1>>);
 
 impl LocalErasureTriggerV1 {
+    /// A trigger without a driver that only hands a test's `keys` to the
+    /// routes.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn of_keys_for_test(keys: Arc<ResidentKeysV1>) -> Self {
+        Self(Arc::default(), Some(keys))
+    }
+
     /// Report a new erasure admission.
     pub fn admitted(&self) {
         self.0.notify_one();

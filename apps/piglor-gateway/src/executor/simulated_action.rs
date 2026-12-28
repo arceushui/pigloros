@@ -195,6 +195,46 @@ pub(crate) fn commit_simulated_action(
     })
 }
 
+/// Whether [`commit_simulated_action`] would write for `commit`, so that the
+/// actor needs a person key first: no receipt answers the attempt and it
+/// passes every check made before the first write.
+///
+/// This writes, audits and counts nothing. The commit makes the same checks
+/// again and gives the answer, so a check that fails here is `false`.
+pub(crate) fn simulated_action_needs_key(
+    host: &mut ErasureExecutionHostV1,
+    commit: &SimulatedCommitV1,
+    now: Instant,
+) -> bool {
+    checked_preview(host, &commit.request)
+        .and_then(|(events, recorded)| {
+            let looked_up = if recorded {
+                fenced_retained(host, &commit.request).map(|(retained, _)| retained)
+            } else {
+                first_observation(commit.request.attempt)
+            };
+            if looked_up?.is_some() {
+                return Ok(false);
+            }
+            require_live_row(commit.request.authorized.live_refused)?;
+            let quota = &commit.limits.quota;
+            let mut windows = quota.lock().unwrap_or_else(PoisonError::into_inner);
+            let checked = windows.check(commit.request.principal_id, now);
+            drop(windows);
+            checked.map_err(quota_exceeded)?;
+            if !recorded {
+                require_factual_room(host, commit, &events)?;
+            }
+            Ok(true)
+        })
+        .unwrap_or(false)
+}
+
+/// The refusal of a Principal whose window of fresh attempts is used.
+const fn quota_exceeded(retry_after: Duration) -> SimulatedCommitErrorV1 {
+    SimulatedCommitErrorV1::Refused(SimulatedActionErrorV1::QuotaExceeded { retry_after })
+}
+
 /// The action of a checked attempt and whether it was an exact retry: a
 /// retained one is answered, a fresh one admitted.
 fn admitted_attempt(
@@ -372,6 +412,20 @@ fn retained_action(
     host: &mut ErasureExecutionHostV1,
     request: &SimulatedRequestV1,
 ) -> CommitResult<Option<AdmittedAction>> {
+    fenced_retained(host, request).map(|(retained, fenced)| {
+        retained.inspect(|action| {
+            let authorization = &request.authorized.authorization;
+            audit_retry(authorization, &fenced, action.event().id);
+        })
+    })
+}
+
+/// [`retained_action`] before its audit: the retained receipt and the decision
+/// re-authorized inside the fence.
+fn fenced_retained(
+    host: &mut ErasureExecutionHostV1,
+    request: &SimulatedRequestV1,
+) -> CommitResult<(Option<AdmittedAction>, GatewayAuthorizationDecision)> {
     let timeline = factual_timeline_id(request.preview_id);
     let authorized = &request.authorized;
     let looked_up = (timeline, &request.proposal, request.attempt);
@@ -384,11 +438,6 @@ fn retained_action(
         .and_then(|fenced| {
             retained_retry(sender, &authorized.decision, looked_up)
                 .map(|retained| (retained, fenced))
-        })
-    })
-    .map(|(retained, fenced)| {
-        retained.inspect(|action| {
-            audit_retry(&authorized.authorization, &fenced, action.event().id);
         })
     })
     .map_err(SimulatedCommitErrorV1::Action)
@@ -528,9 +577,23 @@ fn count_attempt(
         windows.count(principal_id, now);
     }
     drop(windows);
-    checked.map_err(|retry_after| {
-        SimulatedCommitErrorV1::Refused(SimulatedActionErrorV1::QuotaExceeded { retry_after })
-    })
+    checked.map_err(quota_exceeded)
+}
+
+/// The per-Principal ceiling, then the root ceiling, of a factual Timeline
+/// yet to be created.
+fn require_factual_room(
+    host: &mut ErasureExecutionHostV1,
+    commit: &SimulatedCommitV1,
+    events: &[Event],
+) -> CommitResult<()> {
+    let held = factual_timelines_of(host, events, commit.request.principal_id)?;
+    if held >= MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
+        return Err(SimulatedCommitErrorV1::Refused(
+            SimulatedRefusalV1::FactualTimelineLimit.into(),
+        ));
+    }
+    require_factual_root_headroom(host, &commit.limits)
 }
 
 /// Step 10.4: the per-Principal ceiling, the root ceiling, then the
@@ -541,13 +604,7 @@ fn open_factual(
     events: &[Event],
     factual: TimelineId,
 ) -> CommitResult<()> {
-    let held = factual_timelines_of(host, events, commit.request.principal_id)?;
-    if held >= MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
-        return Err(SimulatedCommitErrorV1::Refused(
-            SimulatedRefusalV1::FactualTimelineLimit.into(),
-        ));
-    }
-    require_factual_root_headroom(host, &commit.limits)?;
+    require_factual_room(host, commit, events)?;
     host.command_sender()
         .and_then(|mut commands| {
             commands.create_owned_root_with_id(

@@ -46,6 +46,46 @@ pub(crate) use start::{in_host_store, notes_a_key_file, ResidentSourceV1};
 pub use start::{prepare_resident_serve, ResidentServeErrorV1};
 pub(crate) use task::{keep_resident_keys, ResidentPlaceRunnerV1};
 
+/// Give `gateway` resident keys that give no person a key, since their key
+/// file was never started. The returned directory must outlive the Gateway.
+///
+/// # Errors
+/// The failure to create the key file, or a Gateway that already has its
+/// erasure trigger.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn refuse_person_keys(
+    gateway: &crate::Gateway,
+) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    let config = start::key_config(directory.path().to_path_buf(), Vec::new(), None);
+    let running = RunningV1 {
+        holder: ResidentKeyHolder::create(config, Zeroizing::new([7; 32]), None)?,
+        file_id: [0; 16],
+        notes: Vec::new(),
+        refused: BTreeMap::new(),
+        repeats: Vec::new(),
+        askable: Vec::new(),
+        erasures_refused: None,
+    };
+    let keys = ResidentKeysV1::new(
+        running,
+        ResidentPathsV1::default(),
+        0,
+        ResidentPlaceRunnerV1::default(),
+    );
+    let keys = std::sync::Arc::new(keys);
+    let trigger = crate::local_erasure_composition::LocalErasureTriggerV1::of_keys_for_test(keys);
+    gateway
+        .local_erasure_wake
+        .set(trigger)
+        .map_err(|_| "the Gateway has its erasure trigger")?;
+    Ok(directory)
+}
+
 /// Where a serving Gateway finds its key file and says how it stands.
 #[derive(Clone, Debug)]
 pub struct ResidentPathsV1 {

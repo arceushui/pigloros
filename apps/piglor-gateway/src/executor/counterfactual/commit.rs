@@ -194,6 +194,42 @@ pub struct CommittedClaimV1 {
     pub retried: bool,
 }
 
+/// Whether [`commit_request`] would append for `command`: no claim has its key
+/// and the request passes the admission, derivation and quota steps.
+///
+/// Nothing is written. The commit makes the same checks again and gives the
+/// answer, so a check that fails here is `false`.
+pub(super) fn commit_appends(
+    host: &mut ErasureExecutionHostV1,
+    inputs: &mut impl CommitInputsV1,
+    state: &CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> bool {
+    let entity = claim_entity(command);
+    lookup_claim(host, state, entity, &command.request, command.now)
+        .and_then(|claimed| {
+            if claimed.is_some() {
+                return Ok(false);
+            }
+            derive_request(host, inputs, command, entity)?;
+            check_reservation(host, state, limits, command)?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+}
+
+/// The entity of the claim key of `command`.
+fn claim_entity(command: &CommitCommandV1) -> EntityId {
+    let requester = &command.requester;
+    request_entity(
+        command.request.kind(),
+        requester.principal_id,
+        requester.actor,
+        &requester.idempotency_key,
+    )
+}
+
 /// Commit one request, or answer the claim its key already has.
 ///
 /// # Errors
@@ -206,13 +242,7 @@ pub fn commit_request(
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
-    let requester = &command.requester;
-    let entity = request_entity(
-        command.request.kind(),
-        requester.principal_id,
-        requester.actor,
-        &requester.idempotency_key,
-    );
+    let entity = claim_entity(command);
     lookup_claim(host, state, entity, &command.request, command.now)?.map_or_else(
         || commit_fresh(host, inputs, state, limits, command, entity),
         Ok,
@@ -575,6 +605,21 @@ fn derive_request(
         })
 }
 
+/// The requester's results root, once the quotas admit the request.
+fn check_reservation(
+    host: &mut ErasureExecutionHostV1,
+    state: &CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> Result<ActorRoot, CommitErrorV1> {
+    let root = actor_root(host, command.requester.actor)?;
+    // A copy, so the ledger is not held across the root count. Commits run one
+    // at a time and nothing else adds to the ledger, so it is never too lax.
+    let ledger = state.quota().clone();
+    check_quota(host, &ledger, &root, limits, command)?;
+    Ok(root)
+}
+
 /// Check the quotas, then open the Timelines the appends go to.
 fn reserve(
     host: &mut ErasureExecutionHostV1,
@@ -583,11 +628,7 @@ fn reserve(
     command: &CommitCommandV1,
 ) -> Result<ActorRoot, CommitErrorV1> {
     let actor = command.requester.actor;
-    let root = actor_root(host, actor)?;
-    // A copy, so the ledger is not held across the root count. Commits run one
-    // at a time and nothing else adds to the ledger, so it is never too lax.
-    let ledger = state.quota().clone();
-    check_quota(host, &ledger, &root, limits, command)?;
+    let root = check_reservation(host, state, limits, command)?;
     open_timelines(host, &root, actor)?;
     // A session actor's root is hidden by its ID, so no lock spans its creation.
     state

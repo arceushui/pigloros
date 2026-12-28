@@ -25,8 +25,9 @@ use crate::{
     decision_preview::{DecisionPreviewErrorV1, InstalledEpf1V1},
     executor::counterfactual::{
         admission::{
-            admit_request, commit_admitted, preview_digest, AdmissionErrorV1, AdmissionV1,
-            AdmittedRequestV1, CommitRefusalV1, InstalledAdmissionV1,
+            admit_request, commit_admitted, commit_admitted_appends, preview_digest,
+            AdmissionErrorV1, AdmissionV1, AdmittedRequestV1, CommitRefusalV1,
+            InstalledAdmissionV1,
         },
         claim_consents::{consent_subjects, participant_is_person, stop_of},
         commit::{
@@ -725,10 +726,6 @@ impl Gateway {
         admission: AdmissionV1,
         command: CommitCommandV1,
     ) -> Result<CommittedClaimV1, CounterfactualErrorV1> {
-        // The actor's results root is their own Timeline.
-        self.assign_person_key(EntityId::from_ulid(command.requester.actor))
-            .await
-            .or(Err(CounterfactualErrorV1::Unavailable))?;
         let limits = CommitLimitsV1 {
             max_roots: self.limits.max_timelines,
             host_roots: self.store.host_timelines().roots(),
@@ -736,6 +733,28 @@ impl Gateway {
             requests_events: self.limits.max_events_per_timeline,
         };
         let state = self.counterfactual.clone();
+        // The actor gets a person key only for a commit that appends, so a
+        // retry or a refusal needs none.
+        let checked = (
+            state.clone(),
+            admission.clone(),
+            command.clone(),
+            limits.clone(),
+        );
+        let appends = self
+            .counterfactual_command(move |host| {
+                let (state, admission, command, limits) = checked;
+                Ok(state.commit_with(|ledger| {
+                    commit_admitted_appends(host, &admission, ledger, &limits, &command)
+                }))
+            })
+            .await?;
+        if appends {
+            // The actor's results root is their own Timeline.
+            self.assign_person_key(EntityId::from_ulid(command.requester.actor))
+                .await
+                .or(Err(CounterfactualErrorV1::Unavailable))?;
+        }
         let committing = self.counterfactual_command(move |host| {
             state
                 .commit_with(|ledger| commit_admitted(host, &admission, ledger, &limits, &command))

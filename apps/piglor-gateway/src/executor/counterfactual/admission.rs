@@ -14,9 +14,10 @@ use ulid::Ulid;
 
 use super::{
     commit::{
-        commit_request, horizon_of, load_commit_sources, pinned_authority, AdmittedInputsV1,
-        CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
-        CommitSourcesErrorV1, CommitSourcesV1, CommitStateV1, CommittedClaimV1, MemberPlanner,
+        commit_appends, commit_request, horizon_of, load_commit_sources, pinned_authority,
+        AdmittedInputsV1, CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1,
+        CommitRequestV1, CommitSourcesErrorV1, CommitSourcesV1, CommitStateV1, CommittedClaimV1,
+        MemberPlanner,
     },
     host_inputs::authority::{target_is_intervenable, DeclaredTargetsV1, RoomScopeV1},
     records::{ConditionV1, ConsentRefsV1, InterventionRequestV1, ParentCutV1, RoomRevisionRefV1},
@@ -446,6 +447,22 @@ pub enum CommitRefusalV1 {
     Admission(AdmissionErrorV1),
     /// The commit itself refused or failed.
     Commit(CommitErrorV1),
+}
+
+/// Whether [`commit_admitted`] would append for `command`, by the same checks.
+/// Nothing is written.
+pub fn commit_admitted_appends(
+    host: &mut ErasureExecutionHostV1,
+    admission: &AdmissionV1,
+    state: &CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> bool {
+    let mut inputs = RevalidationV1 {
+        admission,
+        refused: None,
+    };
+    commit_appends(host, &mut inputs, state, limits, command)
 }
 
 /// Commit an admitted request, checking it again first.
