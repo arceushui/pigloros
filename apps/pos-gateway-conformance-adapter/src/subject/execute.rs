@@ -188,13 +188,14 @@ fn authorized_gateway(
 ) -> Option<(Gateway, Option<ScratchStore>)> {
     let store = ScratchStore::new();
     let closed = ErasureCoordinatorCompositionV1::closed();
+    let bundle = store.write_closure(id);
     store_host(&store, &closed)
-        .and_then(|mut host| bind_mode(&mut host, id))
+        .and_then(|mut host| bind_mode(&mut host, id, bundle.clone()))
         .and_then(|_| provision_store(&store, composition))
         .and_then(|()| erasure_authority(&store, composition))
         .and_then(|erasure| store_host(&store, erasure.composition()))
         .and_then(|mut host| {
-            bind_mode(&mut host, id)
+            bind_mode(&mut host, id, bundle)
                 .filter(|_| !composition.holds_erasure() || hold_fixture_subject(&mut host))
                 .and_then(|mode| {
                     local_gateway(
@@ -258,6 +259,7 @@ fn store_host(
 fn bind_mode(
     host: &mut ErasureExecutionHostV1,
     id: GatewayModeProfileIdV1,
+    bundle: Option<PathBuf>,
 ) -> Option<GatewayModeBindingV1> {
     bind_gateway_mode_v1(
         id,
@@ -268,6 +270,7 @@ fn bind_mode(
             ledger_source: None,
             network_grants: BTreeSet::new(),
             listed_hosts: BTreeSet::new(),
+            bundle,
         },
         host,
     )
@@ -411,6 +414,18 @@ fn provision_phase(store: &ScratchStore, provision: &LocalPrincipalProvisionV1) 
         .and_then(|mut host| provision_on_host(&mut host, provision).ok())
 }
 
+/// The files of the committed one-file bundle closure of the Gateway's tests.
+const CLOSURE_FILES: [(&str, &[u8]); 2] = [
+    (
+        "manifest.json",
+        include_bytes!("../../../piglor-gateway/tests/data/air_gapped_closure/manifest.json"),
+    ),
+    (
+        "notice.txt",
+        include_bytes!("../../../piglor-gateway/tests/data/air_gapped_closure/notice.txt"),
+    ),
+];
+
 /// One sub-case's `SQLite` file in the temporary directory, removed with its journal files when
 /// the sub-case ends.
 struct ScratchStore {
@@ -434,6 +449,29 @@ impl ScratchStore {
         self.path.to_string_lossy().into_owned()
     }
 
+    /// The folder beside the store that holds its Air-Gapped bundle closure.
+    fn closure_folder(&self) -> PathBuf {
+        let mut folder = self.path.clone().into_os_string();
+        folder.push("-closure");
+        PathBuf::from(folder)
+    }
+
+    /// Write the committed closure for the mode `id` that serves under one. A
+    /// closure that could not be written is refused when the store is bound.
+    fn write_closure(&self, id: GatewayModeProfileIdV1) -> Option<PathBuf> {
+        (id == GatewayModeProfileIdV1::AirGapped).then(|| {
+            let folder = self.closure_folder();
+            std::fs::create_dir_all(&folder)
+                .and_then(|()| {
+                    CLOSURE_FILES
+                        .iter()
+                        .try_for_each(|(name, bytes)| std::fs::write(folder.join(name), bytes))
+                })
+                .ok();
+            folder
+        })
+    }
+
     /// The directory beside the store an `authorized-erasure` composition keeps its fixture
     /// trust state, bundle and credentials in.
     fn directory(&self) -> PathBuf {
@@ -451,6 +489,7 @@ impl Drop for ScratchStore {
             drop(std::fs::remove_file(path));
         }
         drop(std::fs::remove_dir_all(self.directory()));
+        drop(std::fs::remove_dir_all(self.closure_folder()));
     }
 }
 

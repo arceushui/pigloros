@@ -180,6 +180,7 @@ fn composition() -> GatewayServeCompositionV1 {
         ledger_source: None,
         network_grants: BTreeSet::new(),
         listed_hosts: BTreeSet::new(),
+        bundle: None,
     }
 }
 

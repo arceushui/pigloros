@@ -359,6 +359,7 @@ fn loopback() -> GatewayServeCompositionV1 {
         ledger_source: None,
         network_grants: std::collections::BTreeSet::new(),
         listed_hosts: std::collections::BTreeSet::new(),
+        bundle: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/air_gapped_closure")),
     }
 }
 

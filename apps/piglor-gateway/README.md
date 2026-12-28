@@ -83,6 +83,15 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   [Air-Gapped unit](../../deploy/systemd/air-gapped/piglor-gateway.service) is such a unit; see
   [Reaching an Air-Gapped Gateway](#reaching-an-air-gapped-gateway). The tests run in the
   equivalent `scripts/air-gapped-namespace.sh` shape.
+- **Air-Gapped serves only with its bundle closure.** `serve` requires
+  `--bundle <folder>`, which Local refuses, and checks the folder after the network path and before
+  the store lock and the store (`bundle-closure-verified`). `manifest.json` in it lists every other
+  file by path, size and BLAKE3. A missing, extra or changed file, a folder without a listed file, a
+  link, a file with a second hard link or a special file refuses the start, naming the file.
+  `piglor-gateway verify-bundle <folder>` runs the same check with no store and no network, on any
+  Linux host, and prints the closure digest (BLAKE3 of `manifest.json`) and `bundle_version`. The
+  check trusts the folder's own manifest: compare the printed digest with the one your release
+  states. See [Release bundle](#release-bundle).
 - **The store records its mode.** The first `serve` of an empty SQLite store binds it to the
   profile. A later `serve` must name the same profile; a populated store that no `serve` bound is
   refused (recreate development stores). Only `migrate-mode` changes the mode, while no other
@@ -503,8 +512,8 @@ A tuple that fails installation is left uninstalled and named on standard error,
 tuples stay installed. The Draft `replay-v1` test record passes the row rules; the build refuses it
 in a release table, and installation refuses it again. A trust state that does not open, or a table
 without one anchor for the scope, leaves every tuple uninstalled. Neither stops `serve`. An
-Air-Gapped tuple also needs the bundle closure verified at startup, and no startup check verifies
-one yet.
+Air-Gapped profile is also left uninstalled, and named on standard error, unless its EPF1 states the
+digest of the [bundle closure](#release-bundle) that `serve` verified.
 
 Each fresh `createDecisionPreview` checks the requested tuple and the scope's live tuple against one
 read of the current TPS1, without writing to the store. A revocation, an expired TPS1, a clock
@@ -722,6 +731,9 @@ host's:
 cargo build --locked --release --bin piglor-gateway   # target/release/piglor-gateway
 ```
 
+A [release bundle](#release-bundle) holds the binary, `deploy/systemd` and the closure an
+Air-Gapped host needs, so it replaces this build.
+
 You also need a computer of your own for the signing keys. They never go to the host. On it,
 [build `sign-conformance-report`](../../fixtures/conformance/trust/README.md#production-keys-and-records)
 and make the operator key and the erasure bundle key.
@@ -751,10 +763,14 @@ Then install one serve unit. A host has the Local or the Air-Gapped one, never b
 install -o root -g root -m 0644 piglor-gateway.service /etc/systemd/system/
 ```
 
-For an Air-Gapped host:
+For an Air-Gapped host, from an unpacked [release bundle](#release-bundle):
 
 ```bash
 install -o root -g root -m 0644 air-gapped/piglor-gateway.service /etc/systemd/system/
+install -d -o root -g root -m 0755 /usr/share/pigloros
+cp -r <bundle>/closure /usr/share/pigloros/closure
+chmod -R u=rwX,go=rX /usr/share/pigloros/closure
+piglor-gateway verify-bundle /usr/share/pigloros/closure
 ```
 
 ### First start
@@ -951,7 +967,7 @@ holds the answer.
 ### Moving files to an Air-Gapped host
 
 Use a small virtual disk with a file system both sides read, and carry only public files on it: the
-binary, the files and folders inside `deploy/systemd`, the TPS1, the TOML documents and the ELB1 and ELB1S records. Never carry a
+[release bundle](#release-bundle) archive and its digest, the TPS1, the TOML documents and the ELB1 and ELB1S records. Never carry a
 private key or a seed. On the computer the files come from, copy them to the disk, note their
 SHA-256 values (`sha256sum`, or `Get-FileHash` in PowerShell) and detach the disk. Attach it to the
 host, then:
@@ -967,6 +983,33 @@ umount /mnt/transfer
 
 Detach the disk. To take the ELB1 off the host, mount it without `ro`
 (`-o nosuid,nodev,noexec`), copy the file, compare the SHA-256 of both copies, unmount and detach.
+
+## Release bundle
+
+`scripts/package_gateway.py` assembles one folder, `pigloros-gateway-<version>`, from files that are
+already built; CI does so for every run of the reference evaluator release job. It holds
+`piglor-gateway` and its SBOM, the files of `deploy/systemd` as `systemd/`, `SHA256SUMS` over every
+file, and `closure/`: the public contract, the conformance fixtures without the test trust keys, the
+counterfactual failure policy, the list of built-in Plugins, the reference evaluator package with
+its source archive, licences, notices, an SBOM of those files and `manifest.json`. Beside it are
+`<folder>.tar.gz` and `<folder>.tar.gz.sha256`.
+
+To check a bundle before installing it:
+
+```bash
+sha256sum --check pigloros-gateway-<version>.tar.gz.sha256
+tar -xzf pigloros-gateway-<version>.tar.gz
+(cd pigloros-gateway-<version> && sha256sum --quiet --check SHA256SUMS)
+pigloros-gateway-<version>/piglor-gateway verify-bundle pigloros-gateway-<version>/closure
+```
+
+These commands find a damaged copy. They do not prove who made the bundle: compare the closure
+digest with the one your release states, from a source you trust.
+
+To roll back, install the older bundle's program and closure together, never one without the other.
+The older program may refuse the current database, after a release that changed the database version
+or the Air-Gapped mode profile; restore the backup made before the upgrade. Never set the trust
+state back. Nothing is fetched from a network.
 
 ## Resident key commands
 

@@ -2824,7 +2824,7 @@ mod tests {
     const LOCAL_MODE_DIGEST: &str =
         "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
     const AIR_GAPPED_MODE_DIGEST: &str =
-        "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb";
+        "09d0fc3872c49eb16de3260541d298292504b484b7e9dde442d8a31643957bd1";
 
     /// `actor`'s answer to `GET /v1/session` from the production composition
     /// over a store bound to `mode` with its operator network grants and
@@ -4074,6 +4074,7 @@ mod tests {
                 ledger_source: None,
                 network_grants: std::collections::BTreeSet::new(),
                 listed_hosts: std::collections::BTreeSet::new(),
+                bundle: None,
             },
             &mut host,
         )?;
