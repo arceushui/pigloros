@@ -208,6 +208,7 @@ class KeyedHost:
         for name, content in (
             ("pigloros.release-trust", self.trust_anchor(bundle_key, genesis).encode()),
             ("pigloros.local-erasure-signer", os.urandom(32)),
+            ("pigloros.gateway-export-signer", os.urandom(32)),
             ("pigloros.local-principal", PRINCIPAL.encode()),
             ("pigloros.resident-keys", os.urandom(32)),
         ):
@@ -243,6 +244,13 @@ class KeyedHost:
             *("--out", self.secrets / "pigloros.local-erasure-bundle-signature"),
         )
         self.run_unit(
+            "piglor-gateway-export-signer-provision",
+            program,
+            ("pigloros.gateway-export-signer",),
+            "provision-export-signer",
+            database,
+        )
+        self.run_unit(
             "piglor-gateway-resident-keys-switch-on",
             program,
             ("pigloros.resident-keys",),
@@ -255,7 +263,7 @@ class KeyedHost:
         credentials = {}
         # Only the serve before the set-up, which binds the database, has no keys.
         if self.ready:
-            arguments += ("--require-local-erasure",)
+            arguments += ("--require-local-erasure", "--require-export-signer")
             names = (*keys_drill.ERASURE_CREDENTIALS, "pigloros.resident-keys")
             credentials = self.credentials(*names)
         runtime = ("RuntimeDirectory=pigloros", "RuntimeDirectoryMode=0750")
