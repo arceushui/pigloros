@@ -166,6 +166,26 @@ mod hosted_cli_store_tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_newer_database_is_reported_as_newer() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::TempDir::new()?;
+        let path = directory.path().join("cli-newer.db");
+        let config = StoreConfig::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        };
+        drop(HostedCliStore::open(config.clone())?);
+        rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 2")?;
+        let error = HostedCliStore::open(config)
+            .err()
+            .ok_or("the newer database opened")?;
+        assert!(
+            error.to_string().contains("newer than this program"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn sqlite_bounded_read_uses_the_host_fence() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::TempDir::new()?;
         let path = directory.path().join("cli-replay.db");

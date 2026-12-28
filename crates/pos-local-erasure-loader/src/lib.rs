@@ -9,8 +9,8 @@ compile_error!("hand-built-credentials is for tests and needs debug assertions")
 use std::path::PathBuf;
 
 use pos_core::{
-    AuthorityPersistencePortV1, ErasureHostErrorV1, ErasureInventoryPersistencePortV1,
-    ErasurePersistencePortV1, ErasureRecoveryLimitsV1, EventStore,
+    AuthorityPersistencePortV1, CoreError, ErasureHostErrorV1, ErasureInventoryPersistencePortV1,
+    ErasurePersistencePortV1, ErasureRecoveryLimitsV1, EventStore, StoreVersionRefusalV1,
 };
 #[cfg(target_os = "linux")]
 use pos_runtime::LocalErasureCompositionErrorV1;
@@ -57,48 +57,30 @@ pub const RESIDENT_KEYS_CREDENTIAL_NAME: &str = "pigloros.resident-keys";
 
 pub const CREDENTIALS_DIRECTORY_VARIABLE: &str = "CREDENTIALS_DIRECTORY";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LocalErasureLoadErrorV1 {
+    #[error("the local erasure store cannot be read")]
     StoreUnavailable,
+    #[error("{0}")]
+    StoreVersion(StoreVersionRefusalV1),
+    #[error("the store records an erasure store identity but no credential directory is set")]
     CredentialsMissing,
+    #[error("the local erasure credentials are unavailable or invalid")]
     Credentials,
     #[cfg(target_os = "linux")]
+    #[error("{0}")]
     Trust(deployment_trust::DeploymentTrustErrorV1),
+    #[error("{0}")]
     Principal(local_principal::LocalPrincipalReadErrorV1),
+    #[error("the store records no Local Principal; run provision-local-principal first")]
     PrincipalMissing,
     #[cfg(target_os = "linux")]
+    #[error("{0}")]
     Composition(LocalErasureCompositionErrorV1),
     #[cfg(not(target_os = "linux"))]
+    #[error("local erasure requires Linux systemd credentials")]
     PlatformUnsupported,
 }
-
-impl std::fmt::Display for LocalErasureLoadErrorV1 {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StoreUnavailable => formatter.write_str("the local erasure store cannot be read"),
-            Self::CredentialsMissing => formatter.write_str(
-                "the store records an erasure store identity but no credential directory is set",
-            ),
-            Self::Credentials => {
-                formatter.write_str("the local erasure credentials are unavailable or invalid")
-            }
-            #[cfg(target_os = "linux")]
-            Self::Trust(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Principal(error) => std::fmt::Display::fmt(error, formatter),
-            Self::PrincipalMissing => formatter.write_str(
-                "the store records no Local Principal; run provision-local-principal first",
-            ),
-            #[cfg(target_os = "linux")]
-            Self::Composition(error) => std::fmt::Display::fmt(error, formatter),
-            #[cfg(not(target_os = "linux"))]
-            Self::PlatformUnsupported => {
-                formatter.write_str("local erasure requires Linux systemd credentials")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LocalErasureLoadErrorV1 {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalErasureOpenErrorV1 {
@@ -169,16 +151,16 @@ impl LocalErasureRecoveryV1 {
     }
 
     /// # Errors
-    /// Returns [`LocalErasureLoadErrorV1::StoreUnavailable`] when the file
-    /// cannot be opened, else the [`Self::for_store`] refusals.
+    /// Returns [`LocalErasureLoadErrorV1::StoreVersion`] for a database of
+    /// another store version, [`LocalErasureLoadErrorV1::StoreUnavailable`]
+    /// when the file cannot be opened, else the [`Self::for_store`] refusals.
     pub fn for_config(
         config: &StoreConfig,
         source: &LocalErasureTrustSourceV1,
     ) -> Result<ErasureCoordinatorCompositionV1, LocalErasureLoadErrorV1> {
         match config {
             StoreConfig::Sqlite { path } => SqliteStore::open(path)
-                .ok()
-                .ok_or(LocalErasureLoadErrorV1::StoreUnavailable)
+                .map_err(open_refusal)
                 .and_then(|mut store| Self::for_store(&mut store, source)),
             StoreConfig::Memory | StoreConfig::SqliteInMemory => {
                 Ok(ErasureCoordinatorCompositionV1::closed())
@@ -187,15 +169,15 @@ impl LocalErasureRecoveryV1 {
     }
 
     /// # Errors
-    /// Returns [`LocalErasureLoadErrorV1::StoreUnavailable`] when the file
-    /// cannot be opened, else the [`Self::for_store`] refusals.
+    /// Returns [`LocalErasureLoadErrorV1::StoreVersion`] for a database of
+    /// another store version, [`LocalErasureLoadErrorV1::StoreUnavailable`]
+    /// when the file cannot be opened, else the [`Self::for_store`] refusals.
     pub fn for_read_only(
         path: &str,
         source: &LocalErasureTrustSourceV1,
     ) -> Result<ErasureCoordinatorCompositionV1, LocalErasureLoadErrorV1> {
         SqliteStore::open_read_only(path)
-            .ok()
-            .ok_or(LocalErasureLoadErrorV1::StoreUnavailable)
+            .map_err(open_refusal)
             .and_then(|mut store| Self::for_store(&mut store, source))
     }
 
@@ -260,6 +242,14 @@ impl LocalErasureRecoveryV1 {
                 .map_err(LocalErasureOpenErrorV1::Host)
             })
     }
+}
+
+/// A failed store open: a version refusal keeps its message.
+fn open_refusal(error: CoreError) -> LocalErasureLoadErrorV1 {
+    error.into_store_version().map_or(
+        LocalErasureLoadErrorV1::StoreUnavailable,
+        LocalErasureLoadErrorV1::StoreVersion,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -370,8 +360,7 @@ fn credentialed_composition(
 ) -> Result<(ErasureCoordinatorCompositionV1, Zeroizing<Vec<u8>>), LocalErasureLoadErrorV1> {
     match config {
         StoreConfig::Sqlite { path } => SqliteStore::open(path)
-            .ok()
-            .ok_or(LocalErasureLoadErrorV1::StoreUnavailable)
+            .map_err(open_refusal)
             .and_then(|mut store| store_with_credential(&mut store, source, credential)),
         StoreConfig::Memory | StoreConfig::SqliteInMemory => {
             Err(LocalErasureLoadErrorV1::StoreUnavailable)
@@ -557,6 +546,34 @@ mod tests {
         assert_eq!(
             refused(&mut store, &none),
             Some(LocalErasureLoadErrorV1::StoreUnavailable)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_store_of_another_version_keeps_its_refusal() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let none = source(None, &directory.path().join("absent-trust.db"));
+        let path = store_path(directory.path())?;
+        drop(SqliteStore::open(&path)?);
+        rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 2")?;
+        let config = StoreConfig::Sqlite { path: path.clone() };
+        let newer =
+            LocalErasureLoadErrorV1::StoreVersion(StoreVersionRefusalV1::Newer { found: 2 });
+        for refusal in [
+            LocalErasureRecoveryV1::for_config(&config, &none).err(),
+            LocalErasureRecoveryV1::for_read_only(&path, &none).err(),
+        ] {
+            assert_eq!(refusal, Some(newer));
+        }
+        assert_eq!(
+            LocalErasureRecoveryV1::open_host_with_credential(config, &none, "any", 1).err(),
+            Some(LocalErasureOpenErrorV1::Load(newer))
+        );
+        assert_eq!(
+            newer.to_string(),
+            "the database is newer than this program: its store version is 2"
         );
         Ok(())
     }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
-use pos_core::{KeyRegistrationOutcomeV1, OwnerConsentPermitV1};
+use pos_core::{KeyRegistrationOutcomeV1, OwnerConsentPermitV1, StoreVersionRefusalV1};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
@@ -46,6 +46,8 @@ pub enum OwnerRootErrorV1 {
     InterfaceUnavailable,
     #[error("owner signing identity refused")]
     SigningIdentityRefused,
+    #[error(transparent)]
+    StoreVersion(StoreVersionRefusalV1),
 }
 
 #[derive(Debug)]
@@ -92,7 +94,8 @@ pub struct OwnerRootV1 {
 
 impl OwnerRootV1 {
     /// # Errors
-    /// Returns `StoreLockUnavailable` if the store lock or qualified open fails,
+    /// Returns `StoreVersion` for a database of another store version,
+    /// `StoreLockUnavailable` if the store lock or qualified open otherwise fails,
     /// `ErasureFenceUnreadable` if the erasure fence table cannot be read, or
     /// `InterfaceUnavailable` if the encryptor lock, seams, or startup admission fails.
     pub fn compose(paths: &OwnerRootPathsV1<'_>) -> Result<Self, OwnerRootErrorV1> {
@@ -302,6 +305,9 @@ const fn report(error: OwnerStoreCompositionErrorV1) -> OwnerRootErrorV1 {
             | OwnerStoreBindingErrorV1::IdentityMismatch
             | OwnerStoreBindingErrorV1::Quarantined,
         ) => OwnerRootErrorV1::StoreLockUnavailable,
+        OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::StoreVersion(refusal)) => {
+            OwnerRootErrorV1::StoreVersion(refusal)
+        }
         OwnerStoreCompositionErrorV1::Store(
             OwnerStoreBindingErrorV1::Admission(_) | OwnerStoreBindingErrorV1::ModeBinding(_),
         ) => OwnerRootErrorV1::InterfaceUnavailable,
