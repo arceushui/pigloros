@@ -34,6 +34,7 @@ use crate::{
     operation::ACTOR_ENTITY_HEADER,
     router,
     simulated_action::ReleaseActionCatalogueV1,
+    telemetry::tests::{assert_commits, commits},
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
@@ -183,8 +184,11 @@ async fn a_fork_is_admitted_and_read_over_the_routes() -> TestResult {
     let app = app(forking.gateway.clone());
     let create = format!("/v1/decision-previews/{}/forks", forking.preview_id);
     let request = fork_body(&forking)?;
+    let before = commits(&forking.gateway);
     let (status, answer) = send(&app, "POST", &create, Some("k"), Some(&request)).await?;
     assert_eq!(status, StatusCode::ACCEPTED);
+    let route = "/v1/decision-previews/{preview_id}/forks";
+    assert_commits(&forking.gateway, route, before);
     let digest = forking
         .request()
         .request_digest()
@@ -265,8 +269,11 @@ async fn an_ensemble_is_admitted_and_read_over_the_routes() -> TestResult {
     let app = app(forking.gateway.clone());
     let create = format!("/v1/decision-previews/{}/ensembles", forking.preview_id);
     let request = ensemble_body(&forking)?;
+    let before = commits(&forking.gateway);
     let (status, answer) = send(&app, "POST", &create, Some("k"), Some(&request)).await?;
     assert_eq!(status, StatusCode::ACCEPTED);
+    let route = "/v1/decision-previews/{preview_id}/ensembles";
+    assert_commits(&forking.gateway, route, before);
     let stored = crate::counterfactual_routes::body::ensemble_request(
         &forking.preview_id.to_string(),
         &request,

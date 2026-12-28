@@ -66,6 +66,7 @@ mod served {
         operation::ACTOR_ENTITY_HEADER,
         router,
         startup::{open_recovered_erasure_host, GatewayHostStoreV1},
+        telemetry::tests::{assert_commits, commits},
         AppState, GatewayOperationV1, LedgerWriteMode,
     };
 
@@ -280,8 +281,10 @@ mod served {
         ))?;
         let mut create = example["request"]["body"].clone();
         create["descriptor"]["privacy_export_ref"] = json!(served.consent);
+        let before = commits(&served.gateway);
         let (status, created) = post(app, "/v1/scenario-rooms", Some("k-1"), &create).await?;
         assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_commits(&served.gateway, "/v1/scenario-rooms", before);
         assert_eq!(shape(&created), shape(&golden("scenario-room-create")?));
         assert_eq!(
             created["descriptor"]["rule_set_hash"],
@@ -367,11 +370,14 @@ mod served {
         let app = &served.app;
         let revisions = format!("/v1/scenario-rooms/{room}/revisions");
         let derive = json!({"parent_revision": 1, "descriptor": served.descriptor(500_000)});
+        let before = commits(&served.gateway);
         let (status, derived) = post(app, &revisions, Some("k-2"), &derive).await?;
         assert_eq!(
             (status, &derived["revision"], &derived["parent_revision"]),
             (StatusCode::CREATED, &json!(2), &json!(1))
         );
+        let route = "/v1/scenario-rooms/{room_id}/revisions";
+        assert_commits(&served.gateway, route, before);
         // A derive claims on the room Timeline, so revision 2 is its third
         // Event, as the frozen golden example shows.
         let golden_derive = golden("scenario-room-derive")?;

@@ -530,8 +530,9 @@ impl Gateway {
             limits: self.simulated_limits(),
         };
         let now = Instant::now();
-        self.simulated_command(move |host| commit_simulated_action(host, &commit, now))
-            .await
+        let committing =
+            self.simulated_command(move |host| commit_simulated_action(host, &commit, now));
+        self.telemetry.commit(committing).await
     }
 
     /// Run one simulated-action store operation on the store worker; a

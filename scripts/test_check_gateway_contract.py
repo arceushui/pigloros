@@ -829,6 +829,74 @@ class CheckGatewayContractTest(unittest.TestCase):
         body["generation"] = 2
         checker.check_examples(contract(), examples)
 
+    def test_every_missing_evidence_state_has_an_example(self) -> None:
+        answers = {}
+        for name, item in checker.load_examples():
+            if item["operation_id"] != "getPreviewEvidence":
+                continue
+            body = item["response"]["body"]
+            answers[name.removeprefix("draft-evidence-").removesuffix(".json")] = (
+                item["response"]["status"], body.get("code"), body.get("retryable")
+            )
+        for name, status, code, retryable in (
+            ("not-found", 404, "not-found-or-unavailable", False),
+            ("unauthorized", 403, "unauthorized", False),
+            ("events-unauthorized", 200, None, None),
+            ("consent-revoked", 403, "revoked", False),
+            ("consent-invalid", 403, "consent-invalid", False),
+            ("preview-not-ready", 409, "preview-not-ready", True),
+            ("preview-failed", 409, "preview-not-ready", False),
+            ("deleted", 410, "deleted", False),
+            ("input-erased", 200, None, None),
+            ("counterfactual-running", 409, "counterfactual-incomplete", True),
+            ("counterfactual-incomplete", 409, "counterfactual-incomplete", False),
+            ("partial-forks", 200, None, None),
+            ("read-limit", 409, "resource-limit-exceeded", False),
+            ("read-timeout", 504, "temporarily-unavailable", True),
+            ("calibration-unavailable", 200, None, None),
+            ("insufficient-calibration", 200, None, None),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(answers.get(name), (status, code, retryable))
+
+    def assert_evidence_refused(self, change, message: str) -> None:
+        examples = checker.load_examples()
+        change(dict(examples)["draft-evidence-partial-forks.json"]["response"]["body"])
+        with self.assertRaisesRegex(checker.ContractError, message):
+            checker.check_examples(contract(), examples)
+
+    def test_evidence_examples_show_only_the_complete_forks(self) -> None:
+        self.assert_evidence_refused(
+            lambda body: body["forks"][0].update(fork_ordinal=3), "fork ordinals"
+        )
+        self.assert_evidence_refused(
+            lambda body: body["forks"][1].update(included=True), "exactly the complete"
+        )
+        self.assert_evidence_refused(
+            lambda body: body["knowledge"][0].update(fork_ordinal=1), "not shown"
+        )
+
+    def test_evidence_examples_keep_their_order_counts_and_claim(self) -> None:
+        self.assert_evidence_refused(
+            lambda body: body["reactions"].reverse(), "not ordered"
+        )
+        self.assert_evidence_refused(
+            lambda body: body["reactions"][0].update(inputs_total=2), "last 16"
+        )
+        self.assert_evidence_refused(
+            lambda body: body.update(availability={
+                "state": "partial",
+                "withheld": [{"member": "/reactions", "reason": "deleted"}],
+            }),
+            "never claims exact",
+        )
+        self.assert_evidence_refused(
+            lambda body: body["knowledge"].reverse(), "knowledge is not ordered"
+        )
+        self.assert_evidence_refused(
+            lambda body: body["knowledge"][0].update(changes_total=2), "last 8"
+        )
+
     def test_a_degraded_member_counts_in_a_generation(self) -> None:
         for name, ended in (("fork-degraded.json", 1), ("ensemble-degraded.json", 2)):
             with self.subTest(name=name):
@@ -1941,7 +2009,7 @@ class CheckGatewayContractTest(unittest.TestCase):
                 self.assert_breaking(document, message)
         baseline = checker.load(checker.BASELINE)
         frozen = baseline["x-pigloros-limits"]
-        self.assertNotIn("trace_items", frozen)
+        self.assertNotIn("evidence_inputs", frozen)
         current = copy.deepcopy(DOCUMENT["x-pigloros-limits"])
         prefixes = checker.served_pointer_prefixes(contract())
         checker.check_frozen_limits(frozen, current, prefixes)
@@ -1978,7 +2046,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "surface is not the surface"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        document["x-pigloros-limits"]["trace_items"]["surface"] = "served"
+        document["x-pigloros-limits"]["evidence_inputs"]["surface"] = "served"
         with self.assertRaisesRegex(checker.ContractError, "surface is not the surface"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)

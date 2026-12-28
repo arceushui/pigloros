@@ -12,6 +12,9 @@ Group=pigloros
 UMask=0007
 StateDirectory=pigloros
 StateDirectoryMode=0700
+RuntimeDirectory=pigloros
+RuntimeDirectoryMode=0750
+LogNamespace=pigloros
 ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db
 NoNewPrivileges=yes
 PrivateMounts=yes
@@ -26,6 +29,7 @@ PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/pigloros
+ReadWritePaths=/run/pigloros
 
 [Install]
 WantedBy=multi-user.target

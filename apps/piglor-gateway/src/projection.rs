@@ -376,7 +376,12 @@ impl Gateway {
             .await
             .map_err(|error| projection_read_error(error, time))?
             .ok_or(GatewayError::ResourceUnavailable)?;
-        cut_of(head, requested).map(|at_seq| (at_seq, generation))
+        cut_of(head, requested)
+            .inspect(|at_seq| {
+                let behind = head.as_u64().saturating_sub(at_seq.as_u64());
+                self.telemetry.projection_lag(behind);
+            })
+            .map(|at_seq| (at_seq, generation))
     }
 
     /// The Events of one chunk, read through the Timeline's erasure fence.

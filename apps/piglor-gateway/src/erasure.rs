@@ -370,7 +370,8 @@ async fn submit_holding(
     request: LocalErasureRequestV1,
 ) -> Result<Result<LocalErasureAdmittedV1, LocalErasureSubmitErrorV1>, StoreExecutorError> {
     tokio::spawn(async move {
-        let submitted = gateway.store.submit_local_erasure(request).await;
+        let submitting = gateway.store.submit_local_erasure(request);
+        let submitted = gateway.telemetry.commit(submitting).await;
         drop(permit);
         submitted
     })
