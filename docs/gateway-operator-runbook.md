@@ -36,7 +36,7 @@ systemctl is-active piglor-gateway
 Health on a Local host:
 
 ```bash
-curl --fail http://127.0.0.1:8080/health
+curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
 An Air-Gapped Gateway is reached only from inside its own network
@@ -44,10 +44,12 @@ An Air-Gapped Gateway is reached only from inside its own network
 
 ```bash
 nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.service)" --net \
-  curl --fail http://127.0.0.1:8080/health
+  curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-`{"ok":true}` is healthy. A `503` answer means that it isn't ready.
+`{"ok":true}` is healthy. A `503` answer means that it isn't ready. `systemctl start` and `restart`
+succeed also when the Gateway then refuses to start, so check health after each. These commands
+wait about a minute for the answer.
 
 The journal is the Gateway's own and keeps about a week:
 
@@ -123,8 +125,8 @@ piglor-gateway-database check /mnt/backup/gateway/gateway-<UTC time>.db
 **The script doesn't encrypt.** A backup holds people's data, and their actions can be read in it.
 Use an encrypted disk.
 
-The directory needs free space for the database, twice its `-wal` file, and 1 MiB. On the host,
-keep free space of at least twice the database size and 1 MiB: an erasure rewrites the whole
+The directory needs free space for the database, twice its `-wal` file, and 64 KiB. On the host,
+keep free space of at least twice the database size and 128 KiB: an erasure rewrites the whole
 database, and a restore keeps the old database beside the new one.
 
 ### What is not in a backup
@@ -143,8 +145,12 @@ database, and a restore keeps the old database beside the new one.
 Destroy, with its manifest:
 
 - every backup that is older than 365 days;
-- after an erasure, every backup made before it: it still holds the erased data;
-- every `replaced-*` file in `/var/lib/pigloros`, as soon as you no longer need it.
+- after an erasure ([how you learn of one](#what-to-watch)), every backup made before it: it still
+  holds the erased data;
+- every `replaced-*` file in `/var/lib/pigloros`, as soon as you no longer need it;
+- `gateway.db.restoring` and every file whose name starts with `.gateway-backup.partial`, in
+  `/var/lib/pigloros` and in the backup directory. A backup or a restore that stopped part way
+  leaves them, and they hold the database. Look with `ls -a`, while no backup or restore runs.
 
 ## Upgrade
 
@@ -154,30 +160,54 @@ Never upgrade without a backup: it is the only way back.
 keeps the data only if both programs use the same store version. If they don't, the new program
 refuses to start and writes nothing, and only a program with the database's store version opens it.
 
+Stop, back up, keep the old program and unit files, and install the new program. The `&&` stops at
+the first command that fails:
+
 ```bash
-systemctl stop piglor-gateway
-piglor-gateway-database back-up /mnt/backup/gateway
-install -D -m 0755 /usr/bin/piglor-gateway /root/previous/piglor-gateway
-sha256sum /root/previous/piglor-gateway
-install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
-systemctl start piglor-gateway
+systemctl stop piglor-gateway \
+  && piglor-gateway-database back-up /mnt/backup/gateway \
+  && install -D -m 0755 /usr/bin/piglor-gateway /root/previous/piglor-gateway \
+  && rm -rf /root/previous/units && mkdir /root/previous/units \
+  && cp -a /etc/systemd/system/piglor-gateway* /etc/systemd/journald@pigloros.conf /root/previous/units/ \
+  && sha256sum /root/previous/piglor-gateway \
+  && install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
 ```
 
-If the start says `the database was not made by this version of the program`, the new program can't
-take the database over. Nothing was written: install `/root/previous/piglor-gateway` again, with the
-old unit files if you changed them, and start.
+If it stopped part way, don't go on: fix the cause and run it all again. Don't run it again after it
+has succeeded: it would keep the new program and units as the previous ones.
 
-If the release changes unit files, install them and run `systemctl daemon-reload` before the start.
-Then check health. Write the old digest and the backup's name on the [record sheet](#record-sheet).
+If the release changes unit files, install them now and run `systemctl daemon-reload`. Then start
+and check health (on an Air-Gapped host with [its command](#start-stop-is-it-healthy)):
+
+```bash
+systemctl start piglor-gateway
+curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+If it doesn't answer, read the journal. If it says `the database was not made by this version of the
+program`, the new program can't take the database over. Nothing was written: run
+`systemctl stop piglor-gateway`,
+`install -o root -g root -m 0755 /root/previous/piglor-gateway /usr/bin/piglor-gateway`,
+put the old unit files back as under [Roll back](#roll-back) if you changed any, and start.
+
+Write the old digest and the backup's name on the [record sheet](#record-sheet).
 `piglor-gateway version` can print the same text for two different builds, so go by the digest.
 
 ## Restore
 
 A restore replaces the whole database. **Everything written after the backup is lost.**
 
-First, if there was an erasure since the Gateway last started, and it still starts, restart it:
-`systemctl restart piglor-gateway`. On a host with resident keys, a start writes the
-erasures into the key file, and the Gateway asks again only for what is written there.
+First record the erasures made since the Gateway last started. On a host with resident keys, a start
+writes them into the key file, and the Gateway asks again only for what is written there. If it
+still starts, restart it and wait for the answer:
+
+```bash
+systemctl restart piglor-gateway
+curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+`restart` succeeds also when the start check refuses the Gateway. If `/health` doesn't answer, those
+erasures are not recorded and the Gateway won't ask for them: go by your record sheet.
 
 ```bash
 systemctl stop piglor-gateway
@@ -192,7 +222,7 @@ manifest. A `-wal` or `-journal` file with something in it is also kept as it wa
 `...db.found-wal` or `...db.found-journal`. If the database is damaged, every file of it is saved as
 it is, with `.damaged.db` in the name. The script never starts the Gateway.
 
-A restore needs free space for the present database, the backup and 1 MiB; a `-wal` file left by a
+A restore needs free space for the present database, the backup and 128 KiB; a `-wal` file left by a
 crash counts three times. If the present database already is the backup, only its side files are
 removed. At the end the script names every `replaced-*.db` copy.
 
@@ -235,14 +265,20 @@ database:
 - this lasts until the person has asked again and has the receipt. The routes then open without a
   restart;
 - `piglor-gateway-resident-keys status` says how many erasures are still to be repeated, and how
-  many of those nobody on this host can ask for. The latter close nothing. If it says that new
-  erasure requests are refused, mend that first.
+  many of those nobody on this host can ask for. The latter close nothing: their data is served
+  again. If it says that new erasure requests are refused, mend that first.
 
 **It asks for nothing, and serves the erased data again without any warning:**
 
 - on a host without a resident key file;
 - for an erasure of a person who had no key, if the Gateway hasn't started since. This is why the
-  restart above comes first.
+  restart above comes first;
+- for an erasure that didn't fit into the key file's deletion log, because the log was full at that
+  start;
+- after the key file was restored from an older copy at the second place, for an erasure made after
+  that copy was written;
+- after `start-again-without-old-file`, or a start again from a key file that wasn't the newest, for
+  an erasure that the database in use then didn't hold.
 
 So go by your record sheet, never by the Gateway alone.
 
@@ -295,24 +331,48 @@ change that keeps the number goes unnoticed. That an older program starts proves
 The previous program must be one that puts a store version in the database. An older one doesn't
 look at it, and doesn't read the resident key file, so it never asks for an erasure again.
 
-Restore first, while the newer program is still installed: the saved copy of the present database
-then records the program that served it. Disable the unit, so that a reboot starts nothing:
+Do the steps in this order. First, while the newer program and its units are still in place, record
+the erasures made since it last started:
+
+```bash
+systemctl restart piglor-gateway
+curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+If `/health` doesn't answer, those erasures are not recorded and the Gateway won't ask for them: go
+by your record sheet. Then disable the unit, so that a reboot starts nothing:
+
+```bash
+systemctl disable --now piglor-gateway
+```
+
+If the upgrade changed unit files, remove the ones that it added and put the old ones back:
+
+```bash
+cp -a /root/previous/units/piglor-gateway* /etc/systemd/system/
+cp -a /root/previous/units/journald@pigloros.conf /etc/systemd/
+systemctl daemon-reload
+```
+
+Then restore while the newer program is still installed, so that the saved copy of the present
+database records the program that served it. Put the previous program back and start:
 
 ```bash
 sha256sum /root/previous/piglor-gateway
-systemctl disable --now piglor-gateway
 piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db \
   && install -o root -g root -m 0755 /root/previous/piglor-gateway /usr/bin/piglor-gateway \
   && systemctl enable --now piglor-gateway
+curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-The `sha256sum` has to print the old digest on your [record sheet](#record-sheet). If one of the
-last three commands fails, don't start the Gateway, whatever the script printed: fix the cause and
-run all three again. The script notes that another program made the backup, which is expected here.
+The `sha256sum` has to print the old digest on your [record sheet](#record-sheet). If the restore, the
+install or the `enable` fails, don't start the Gateway, whatever the script printed: fix the cause
+and run those three again. The script notes that another program made the backup, which is
+expected here.
 
-If the upgrade changed unit files, put the old ones back and run `systemctl daemon-reload` before
-the restore. Do all of [Restore](#restore) too, also the restart before it: erasures and
-withdrawals are undone here as well. A host with Local Fork admission has further limits
+Then do steps 1 to 5 under [Restore](#restore): erasures and withdrawals are undone here as well. On
+an Air-Gapped host check health with [its command](#start-stop-is-it-healthy). A host with Local
+Fork admission has further limits
 ([README](../apps/piglor-gateway/README.md#fork-classifier-profile-fcp1)).
 
 ### Rehearse it first
@@ -345,7 +405,15 @@ state and the resident key file.
 2. Install every successor TPS1, one at a time and in order
    ([trust policy operations](../apps/piglor-gateway/README.md#trust-policy-operations)).
 3. Start the Gateway once and stop it. This makes the lock file that the restore needs.
-4. `piglor-gateway-database restore --without-resident-keys <backup>`
+4. The restore reads the backup as `pigloros`, and files that you copied here are root's. Give the
+   backup, its manifest and their directory to that user, in a place that it can reach (not below
+   `/root`), and restore:
+
+   ```bash
+   chown pigloros:pigloros /mnt/backup/gateway /mnt/backup/gateway/gateway-<UTC time>.db*
+   piglor-gateway-database restore --without-resident-keys /mnt/backup/gateway/gateway-<UTC time>.db
+   ```
+
 5. Make a new erasure signer and run `provision-local-erasure` with a higher `--signer-epoch`
    ([how](../apps/piglor-gateway/README.md#local-erasure-authority)); sign and install the bundle
    and the drop-in. The README also says what to do when this is refused because an erasure was
@@ -364,6 +432,24 @@ curl --fail http://127.0.0.1:8080/health
 journalctl --namespace=pigloros -u piglor-gateway.service --since yesterday
 cat /run/pigloros/gateway.metrics.v1
 ```
+
+On an Air-Gapped host, check health this way instead:
+
+```bash
+nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.service)" --net \
+  curl --fail http://127.0.0.1:8080/health
+```
+
+Nobody tells you that someone asked for an erasure either. The journal has a line for each request:
+
+```bash
+journalctl --namespace=pigloros -u piglor-gateway.service --since yesterday \
+  | grep 'method=POST route=/v1/me/erasures status=202'
+```
+
+The line says when, not who or what. Find that out from the person, write it on the
+[record sheet](#record-sheet), make a backup after the receipt and
+[destroy](#destroy-old-backups) the older ones.
 
 On a host with resident keys, also run `piglor-gateway-resident-keys status`
 ([what it says](resident-keys-operator-guide.md#the-status)). A key that an erasure can't delete is
