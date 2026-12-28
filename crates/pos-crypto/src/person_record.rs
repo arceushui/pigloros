@@ -7,7 +7,10 @@ mod tests;
 
 use std::num::NonZeroU64;
 
-use pos_core::{EntityId, GatewayRevisionKeyV1, GatewayRevisionKindV1};
+use pos_core::{
+    EntityId, GatewayRevisionKeyV1, GatewayRevisionKindV1, PersonRowKeyV1,
+    EXPORT_SEAL_PERSON_ROW_KIND_V1, MAX_EXPORT_SEAL_ROW_BYTES,
+};
 use thiserror::Error;
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -22,6 +25,7 @@ use crate::subject_ciphertext::{
 };
 use crate::subject_key::owner_string;
 
+/// The most bytes of a revision's row. An export seal's row has its own bound.
 pub const MAX_PERSON_ROW_BYTES: usize = MAX_SUBJECT_CIPHERTEXT_BYTES;
 
 const KEY_DOMAIN: &[u8] = b"PiglorOS.PersonRecord.v1";
@@ -92,28 +96,38 @@ impl PersonKeyV1<'_> {
     }
 }
 
-/// `PRV1`: the content of one stored Preference or `OptionSpec` revision.
+/// `PRV1`: the content of one stored Preference or `OptionSpec` revision, or
+/// of one export seal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersonRowV1 {
     person: [u8; 16],
     epoch: u64,
-    revision: GatewayRevisionKeyV1,
+    revision: PersonRowKeyV1,
     salt: [u8; 32],
     ciphertext_and_tag: Vec<u8>,
     bytes: Vec<u8>,
 }
 
+/// The most bytes of the row of `revision`.
+const fn row_bound(revision: PersonRowKeyV1) -> usize {
+    match revision {
+        PersonRowKeyV1::Revision(_) => MAX_PERSON_ROW_BYTES,
+        PersonRowKeyV1::ExportSeal(_) => MAX_EXPORT_SEAL_ROW_BYTES,
+    }
+}
+
 impl PersonRowV1 {
-    /// Encrypts one revision under a salt drawn from the operating system.
+    /// Encrypts one revision or export seal under a salt drawn from the
+    /// operating system.
     ///
     /// # Errors
     /// Returns [`PersonRecordErrorV1::InvalidField`] for a nil person (3),
-    /// epoch zero (5) or a resource id of zeros (7),
+    /// epoch zero (5) or a resource or seal id of zeros (7),
     /// [`PersonRecordErrorV1::BoundsExceeded`] at 11 for a row above 256 KiB,
-    /// and an entropy or encryption error.
+    /// or above 4 MiB for an export seal, and an entropy or encryption error.
     pub fn encrypt(
         key: PersonKeyV1<'_>,
-        revision: GatewayRevisionKeyV1,
+        revision: impl Into<PersonRowKeyV1>,
         plaintext: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         Self::encrypt_with_entropy(key, revision, plaintext, getrandom::fill)
@@ -121,7 +135,7 @@ impl PersonRowV1 {
 
     pub(crate) fn encrypt_with_entropy(
         key: PersonKeyV1<'_>,
-        revision: GatewayRevisionKeyV1,
+        revision: impl Into<PersonRowKeyV1>,
         plaintext: &[u8],
         fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
     ) -> Result<Self, PersonRecordErrorV1> {
@@ -132,15 +146,17 @@ impl PersonRowV1 {
     /// other crate may choose one.
     pub(crate) fn encrypt_with_salt(
         key: PersonKeyV1<'_>,
-        revision: GatewayRevisionKeyV1,
+        revision: impl Into<PersonRowKeyV1>,
         salt: &[u8; 32],
         plaintext: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
+        let revision = revision.into();
         key.check()?;
         nonzero_id::<PersonRecordErrorV1>(revision.resource_id(), 7)?;
         let person = key.person.inner().to_bytes();
         let associated_data = row_fields(&person, key.epoch, revision, salt);
-        seal_record(key, ROW_USE, salt, associated_data, plaintext, ROW_DOCUMENT).map(
+        let bound = (ROW_DOCUMENT, row_bound(revision));
+        seal_record(key, ROW_USE, salt, associated_data, plaintext, bound).map(
             |(bytes, ciphertext_and_tag)| Self {
                 person,
                 epoch: key.epoch,
@@ -162,12 +178,13 @@ impl PersonRowV1 {
     pub fn decrypt(
         &self,
         key: PersonKeyV1<'_>,
-        revision: GatewayRevisionKeyV1,
+        revision: impl Into<PersonRowKeyV1>,
     ) -> Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
+        let revision = revision.into();
         let mismatch = [
             (3, self.person == key.person.inner().to_bytes()),
             (5, self.epoch == key.epoch),
-            (6, self.revision.kind() == revision.kind()),
+            (6, self.revision.kind_code() == revision.kind_code()),
             (7, self.revision.resource_id() == revision.resource_id()),
             (8, self.revision.revision() == revision.revision()),
         ]
@@ -189,17 +206,20 @@ impl PersonRowV1 {
     /// Returns the [`PersonRecordErrorV1`] of the first oversized, malformed,
     /// noncanonical, unsupported, or invalid field.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PersonRecordErrorV1> {
-        if bytes.len() > MAX_PERSON_ROW_BYTES {
+        let mut reader = Reader::<PersonRecordErrorV1>::new(bytes);
+        let head = read_head(&mut reader);
+        // Only a head that names an export seal raises the bound, and nothing
+        // is copied before the bound is checked.
+        let bound = head
+            .as_ref()
+            .map_or(MAX_PERSON_ROW_BYTES, |(_, _, revision)| row_bound(*revision));
+        if bytes.len() > bound {
             return Err(PersonRecordErrorV1::BoundsExceeded {
                 ordinal: ROW_DOCUMENT,
             });
         }
-        let mut reader = Reader::<PersonRecordErrorV1>::new(bytes);
-        reader.at(ROW_DOCUMENT);
-        reader.fixed_array(11)?;
-        let (person, epoch) = read_owner(&mut reader, ROW_MAGIC, ROW_VERSION)?;
-        let revision = read_revision(&mut reader)?;
-        let (salt, ciphertext_and_tag) = read_sealed(&mut reader, 9)?;
+        let (person, epoch, revision) = head?;
+        let (salt, ciphertext_and_tag) = read_sealed(&mut reader, 9, bound)?;
         Ok(Self {
             person,
             epoch,
@@ -225,9 +245,10 @@ impl PersonRowV1 {
         self.epoch
     }
 
-    /// The revision that the row names, which only decryption authenticates.
+    /// The revision or export seal that the row names, which only decryption
+    /// authenticates.
     #[must_use]
-    pub const fn revision(&self) -> GatewayRevisionKeyV1 {
+    pub const fn revision(&self) -> PersonRowKeyV1 {
         self.revision
     }
 }
@@ -236,32 +257,58 @@ impl PersonRowV1 {
 fn row_fields(
     person: &[u8; 16],
     epoch: u64,
-    revision: GatewayRevisionKeyV1,
+    revision: PersonRowKeyV1,
     salt: &[u8; 32],
 ) -> Vec<u8> {
     let mut output = vec![0x8a];
     write_owner(&mut output, ROW_MAGIC, ROW_VERSION, person, epoch);
-    subject_cbor::unsigned(&mut output, u64::from(revision.kind().code()));
+    subject_cbor::unsigned(&mut output, u64::from(revision.kind_code()));
     subject_cbor::byte_string(&mut output, &revision.resource_id());
     subject_cbor::unsigned(&mut output, revision.revision().get());
     subject_cbor::byte_string(&mut output, salt);
     output
 }
 
+/// Elements 0 through 8 of a row.
+fn read_head(
+    reader: &mut Reader<'_, PersonRecordErrorV1>,
+) -> Result<([u8; 16], u64, PersonRowKeyV1), PersonRecordErrorV1> {
+    reader.at(ROW_DOCUMENT);
+    reader.fixed_array(11)?;
+    let (person, epoch) = read_owner(reader, ROW_MAGIC, ROW_VERSION)?;
+    read_revision(reader).map(|revision| (person, epoch, revision))
+}
+
 fn read_revision(
     reader: &mut Reader<'_, PersonRecordErrorV1>,
-) -> Result<GatewayRevisionKeyV1, PersonRecordErrorV1> {
+) -> Result<PersonRowKeyV1, PersonRecordErrorV1> {
     reader.at(6);
-    let kind = u8::try_from(reader.unsigned()?)
-        .ok()
-        .and_then(|code| GatewayRevisionKindV1::from_code(code).ok())
-        .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 6 })?;
+    // No family is an export seal's kind.
+    let family = match reader.unsigned()? {
+        kind if kind == u64::from(EXPORT_SEAL_PERSON_ROW_KIND_V1) => None,
+        kind => Some(
+            u8::try_from(kind)
+                .ok()
+                .and_then(|code| GatewayRevisionKindV1::from_code(code).ok())
+                .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 6 })?,
+        ),
+    };
     reader.at(7);
     let resource_id = nonzero_id::<PersonRecordErrorV1>(reader.bytes()?, 7)?;
     reader.at(8);
-    NonZeroU64::new(reader.unsigned()?)
-        .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 8 })
-        .map(|revision| GatewayRevisionKeyV1::new(kind, resource_id, revision))
+    let revision = NonZeroU64::new(reader.unsigned()?)
+        .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 8 })?;
+    match family {
+        Some(family) => Ok(PersonRowKeyV1::Revision(GatewayRevisionKeyV1::new(
+            family,
+            resource_id,
+            revision,
+        ))),
+        // A seal has one revision.
+        None => (revision == NonZeroU64::MIN)
+            .then_some(PersonRowKeyV1::ExportSeal(resource_id))
+            .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 8 }),
+    }
 }
 
 /// The HKDF `info` of one record: each part with its length in front.
@@ -292,20 +339,21 @@ pub(crate) fn draw_salt(
 
 /// Encrypts `plaintext` and returns the whole record, which is the
 /// authenticated array with the ciphertext as one more element, and the
-/// ciphertext with its tag. `document` names the record in a bounds refusal.
+/// ciphertext with its tag. `bound` is the ordinal that names the record in a
+/// bounds refusal and the most bytes of the record.
 pub(crate) fn seal_record(
     key: PersonKeyV1<'_>,
     key_use: u8,
     salt: &[u8; 32],
     associated_data: Vec<u8>,
     plaintext: &[u8],
-    document: u8,
+    (document, maximum): (u8, usize),
 ) -> Result<(Vec<u8>, Vec<u8>), PersonRecordErrorV1> {
     // A slice is at most `isize::MAX` bytes, so these sums cannot overflow.
     let sealed_len = plaintext.len() + TAG_BYTES;
     let mut length_head = Vec::new();
     subject_cbor::head(&mut length_head, 2, sealed_len as u64);
-    if associated_data.len() + length_head.len() + sealed_len > MAX_SUBJECT_CIPHERTEXT_BYTES {
+    if associated_data.len() + length_head.len() + sealed_len > maximum {
         return Err(PersonRecordErrorV1::BoundsExceeded { ordinal: document });
     }
     let mut sealed = Zeroizing::new([plaintext, &[0; TAG_BYTES]].concat());
@@ -352,12 +400,13 @@ pub(crate) fn open_record(
 pub(crate) fn read_sealed(
     reader: &mut Reader<'_, PersonRecordErrorV1>,
     salt_ordinal: u8,
+    maximum: usize,
 ) -> Result<([u8; 32], Vec<u8>), PersonRecordErrorV1> {
     reader.at(salt_ordinal);
     let salt = reader.bytes()?;
     let ordinal = salt_ordinal + 1;
     reader.at(ordinal);
-    let ciphertext_and_tag = reader.byte_string(MAX_SUBJECT_CIPHERTEXT_BYTES)?;
+    let ciphertext_and_tag = reader.byte_string(maximum)?;
     if ciphertext_and_tag.len() < TAG_BYTES {
         return Err(PersonRecordErrorV1::InvalidField { ordinal });
     }

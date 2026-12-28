@@ -22,9 +22,8 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use pos_core::{
-    EntityId, GatewayRevisionKeyV1, Hash, ResidentFileNoteV1, ResidentHolderV1,
-    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRoleV1, TimelineEventEnvelopeInputV1,
-    WallTime,
+    EntityId, Hash, PersonRowKeyV1, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRoleV1, TimelineEventEnvelopeInputV1, WallTime,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1, PersonRowV1};
 use pos_crypto::resident::key_file::{
@@ -242,7 +241,8 @@ impl ResidentLentKeys {
         open_resident_record_v1(bytes, self.context(record_type, record_id), &self.keys)
     }
 
-    /// Encrypts the content of `revision` as the row of `person` at `epoch`.
+    /// Encrypts the content of a revision or export seal as the row of
+    /// `person` at `epoch`.
     ///
     /// # Errors
     /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
@@ -252,14 +252,15 @@ impl ResidentLentKeys {
         &self,
         person: EntityId,
         epoch: u64,
-        revision: GatewayRevisionKeyV1,
+        revision: impl Into<PersonRowKeyV1>,
         content: &[u8],
     ) -> std::result::Result<PersonRowV1, PersonRecordErrorV1> {
         self.person_key(person, epoch)
             .and_then(|key| PersonRowV1::encrypt(key, revision, content))
     }
 
-    /// Opens the stored row of `revision` of `person` at `epoch`.
+    /// Opens the stored row of a revision or export seal of `person` at
+    /// `epoch`.
     ///
     /// # Errors
     /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
@@ -269,7 +270,7 @@ impl ResidentLentKeys {
         &self,
         person: EntityId,
         epoch: u64,
-        revision: GatewayRevisionKeyV1,
+        revision: impl Into<PersonRowKeyV1>,
         row: &[u8],
     ) -> std::result::Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
         self.person_key(person, epoch)

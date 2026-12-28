@@ -349,7 +349,8 @@ pub use repro_manifest_root::{
     MAX_REPRO_MANIFEST_LABEL_BYTES_V1, MAX_REPRO_MANIFEST_ROOT_BYTES_V1,
 };
 pub use resident_key_store::{
-    ensure_resident_id_v1, ensure_standalone_resident_role_v1, ResidentDestructionReasonV1,
+    ensure_resident_id_v1, ensure_standalone_resident_role_v1, PersonRowKeyV1,
+    ResidentDestructionReasonV1,
     ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
     ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
     ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1, ResidentKeyRowV1,
@@ -360,6 +361,7 @@ pub use resident_key_store::{
     ResidentPersonRowKeyV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
     ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
     ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    EXPORT_SEAL_PERSON_ROW_KIND_V1,
 };
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,

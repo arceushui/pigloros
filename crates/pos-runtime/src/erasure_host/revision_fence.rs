@@ -130,7 +130,7 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
             key_id,
             person: draft.subject(),
             epoch,
-            revision: draft.key(),
+            revision: draft.key().into(),
         };
         let sealed = self
             .key_file()
@@ -232,7 +232,7 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
                         key_id,
                         person,
                         epoch,
-                        revision,
+                        revision: revision.into(),
                     })
                 })
             })

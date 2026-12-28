@@ -301,7 +301,7 @@ pub(crate) fn ensure_sealed_revision(
 ) -> Result<(), GatewayRevisionErrorV1> {
     PersonRowV1::from_bytes(draft.content())
         .ok()
-        .filter(|row| row.person_id() == draft.subject() && row.revision() == draft.key())
+        .filter(|row| row.person_id() == draft.subject() && row.revision() == draft.key().into())
         .ok_or(GatewayRevisionErrorV1::InvalidRecord)
         .and_then(|row| {
             ensure_active_key(registry, draft.subject(), row.epoch())?;

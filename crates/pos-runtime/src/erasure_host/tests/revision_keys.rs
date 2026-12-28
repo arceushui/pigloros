@@ -137,7 +137,7 @@ fn the_store_holds_a_person_row_and_the_port_answers_its_content() -> TestResult
     let parsed = PersonRowV1::from_bytes(sealed)?;
     assert_eq!(
         (parsed.person_id(), parsed.revision(), parsed.epoch()),
-        (subject, numbered_key(1), 1)
+        (subject, numbered_key(1).into(), 1)
     );
     assert_eq!(content(&load(&mut host, 1)?), Some([1; 4].as_slice()));
 

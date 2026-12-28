@@ -102,7 +102,7 @@ impl SubjectCiphertextV2 {
             salt,
             associated_data,
             plaintext,
-            DOCUMENT,
+            (DOCUMENT, MAX_SUBJECT_CIPHERTEXT_BYTES),
         )
         .map(|(bytes, ciphertext_and_tag)| Self {
             header,
@@ -159,7 +159,7 @@ impl SubjectCiphertextV2 {
         let header = read_header(&mut reader, MAGIC, VERSION)?;
         reader.at(13);
         let context_digest = reader.bytes()?;
-        let (salt, ciphertext_and_tag) = read_sealed(&mut reader, 14)?;
+        let (salt, ciphertext_and_tag) = read_sealed(&mut reader, 14, MAX_SUBJECT_CIPHERTEXT_BYTES)?;
         Ok(Self {
             header,
             context_digest,
