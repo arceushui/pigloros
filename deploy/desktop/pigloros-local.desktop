@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=PiglorOS
+Exec=/usr/bin/firefox http://localhost:8081/
+Icon=firefox
+Terminal=false
