@@ -26,7 +26,7 @@ use crate::{
         },
         decision_preview::{
             admit_inputs, commit_preview, read_preview,
-            tests::{actor, entity, interrupted, seeded, PRINCIPAL},
+            tests::{actor, entity, interrupted, seeded, PRINCIPAL, SOCIETY},
             FreshPreviewV1, PreviewCommitV1, PreviewLimitsV1,
         },
     },
@@ -235,10 +235,16 @@ impl Forkable {
             },
             room_consent: consent(),
             factual_owner: Some(must(actor())),
-            participants: vec![RoomParticipantV1 {
-                entity_id: must(actor()),
-                kind: RoomParticipantKindV1::Persona,
-            }],
+            participants: vec![
+                RoomParticipantV1 {
+                    entity_id: must(actor()),
+                    kind: RoomParticipantKindV1::Persona,
+                },
+                RoomParticipantV1 {
+                    entity_id: must(entity(SOCIETY)),
+                    kind: RoomParticipantKindV1::Society,
+                },
+            ],
         }
     }
 }
@@ -410,8 +416,7 @@ fn assert_shape_refusals(config: StoreConfig) {
         .installed
         .bindings
         .plugin_composition_digest = [9; 32];
-    // The fixture room names no society area, so it can never be forked.
-    assert_eq!(fixture.refused(&fork), rejected(NO_AREAS));
+    assert_eq!(fixture.refused(&fork), "IncompatibleProfile");
     let undeclared = rejected("a field is not declared by exactly one Driver");
     fixture.admission.installed = installed.clone();
     let colour = fixture.changed(|request| request.interventions[0].field = "colour".to_owned());
@@ -449,22 +454,59 @@ fn room_plugins(named: &[(&str, &str)]) -> Vec<RoomPluginRefV1> {
         .collect()
 }
 
+/// Participants of `kinds` under the entities 1, 2 and so on.
+fn participants_of(kinds: &[RoomParticipantKindV1]) -> Vec<RoomParticipantV1> {
+    (1_u128..)
+        .zip(kinds)
+        .map(|(id, kind)| RoomParticipantV1 {
+            entity_id: EntityId::from_ulid(Ulid::from(id)),
+            kind: *kind,
+        })
+        .collect()
+}
+
 #[test]
-fn a_composition_mismatch_names_the_rooms_fault() {
+fn a_fork_needs_the_three_areas_one_society_and_area_fields_aimed_at_it() {
+    use RoomParticipantKindV1::{Persona, Society};
     let areas = [
         ("gateway-world-actions", "0.1.0"),
         ("society-area-a", "0.1.0"),
         ("society-area-b", "0.1.0"),
         ("society-area-c", "0.1.0"),
     ];
-    let refused = |named: &[(&str, &str)]| composition_refusal(&room_plugins(named));
-    let incompatible = format!("{:?}", AdmissionErrorV1::IncompatibleProfile);
-    assert_eq!(format!("{:?}", refused(&areas)), incompatible);
-    let rejected = format!("{:?}", AdmissionErrorV1::Rejected(NO_AREAS.to_owned()));
-    assert_eq!(format!("{:?}", refused(&areas[..3])), rejected);
+    let one = participants_of(&[Persona, Society]);
+    let checked = |named: &[(&str, &str)], participants: &[RoomParticipantV1], field, target| {
+        let item = InterventionRequestV1 {
+            field: String::from(field),
+            target_entity_id: Ulid::from(target),
+            ..price(1)
+        };
+        check_room(&room_plugins(named), participants, &[&[item]])
+            .map_err(|error| format!("{error:?}"))
+    };
+    assert_eq!(checked(&areas, &one, "signal_a", 2_u128), Ok(()));
+    assert_eq!(checked(&areas, &one, "price", 1), Ok(()));
+    for field in ["signal_a", "signal_b", "signal_c"] {
+        assert_eq!(
+            checked(&areas, &one, field, 1),
+            Err(rejected(
+                "an area field targets a participant other than the society"
+            ))
+        );
+    }
     let mut other_version = areas;
     other_version[1].1 = "0.2.0";
-    assert_eq!(format!("{:?}", refused(&other_version)), rejected);
+    for named in [&areas[..3], &other_version[..]] {
+        assert_eq!(checked(named, &one, "price", 1), Err(rejected(NO_AREAS)));
+    }
+    for kinds in [&[Persona][..], &[Society, Society][..]] {
+        assert_eq!(
+            checked(&areas, &participants_of(kinds), "price", 1),
+            Err(rejected(
+                "the room does not have exactly one society participant"
+            ))
+        );
+    }
 }
 
 #[test]
@@ -572,7 +614,7 @@ fn assert_commit(config: StoreConfig) {
     let refused = commit(&mut fixture, fork.clone()).err();
     assert_eq!(
         format!("{refused:?}"),
-        format!("Some(Admission(Rejected({NO_AREAS:?})))")
+        "Some(Admission(IncompatibleProfile))"
     );
     fixture.admission.installed = installed;
     let committed = commit(&mut fixture, fork);

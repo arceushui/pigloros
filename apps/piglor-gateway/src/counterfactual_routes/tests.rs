@@ -65,6 +65,8 @@ use crate::{
     GatewayOperationV1,
 };
 
+mod society;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The strict profile of the Local fixtures.

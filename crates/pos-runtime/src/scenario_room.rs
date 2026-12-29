@@ -291,6 +291,18 @@ impl ScenarioRoomCatalogueV1 {
     }
 }
 
+/// The catalogues' Plugins together, in their order.
+impl FromIterator<Self> for ScenarioRoomCatalogueV1 {
+    fn from_iter<I: IntoIterator<Item = Self>>(catalogues: I) -> Self {
+        Self {
+            plugins: catalogues
+                .into_iter()
+                .flat_map(|catalogue| catalogue.plugins)
+                .collect(),
+        }
+    }
+}
+
 /// The `capability_set_hash` of one registered Plugin (amendment A3): the
 /// BLAKE3 of its sorted, distinct capability names, which are its owned
 /// Event types and so also the names of the schemas it registers (#303

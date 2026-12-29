@@ -1967,7 +1967,7 @@ fn finish_recipient_export_transaction<T>(
     )
 }
 
-fn ensure_recipient_export_catalog(connection: &Connection) -> Result<(), CoreError> {
+pub(super) fn ensure_recipient_export_catalog(connection: &Connection) -> Result<(), CoreError> {
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS recipient_export_catalog_v1 (
@@ -2653,7 +2653,9 @@ fn is_expected_recipient_private_path(
         .and_then(|name| bound_name(&expected).map(|expected_name| name == expected_name))
 }
 
-fn ensure_recipient_custody_tables(connection: &rusqlite::Connection) -> Result<(), CoreError> {
+pub(super) fn ensure_recipient_custody_tables(
+    connection: &rusqlite::Connection,
+) -> Result<(), CoreError> {
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS recipient_key_inventory_v1 (

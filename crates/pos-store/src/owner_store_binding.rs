@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use pos_core::GatewayModeBindingErrorV1;
+use pos_core::{GatewayModeBindingErrorV1, StoreVersionRefusalV1};
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rustix::fd::OwnedFd;
@@ -95,6 +95,9 @@ pub enum OwnerStoreBindingErrorV1 {
     /// refuses owner readiness (ADR-110 E20 LC3). The connection was closed.
     #[error("protected owner store mode binding refused")]
     ModeBinding(GatewayModeBindingErrorV1),
+    /// The database has another store version. The connection was closed.
+    #[error("{0}")]
+    StoreVersion(StoreVersionRefusalV1),
     /// The proven main identity differs from the root guard's pre-screen key
     /// (ADR-123 Amendment 1 §5). Managed disposal of the connection was
     /// proven: witnesses rechecked, connection closed under the interlock and

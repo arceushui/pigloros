@@ -11,7 +11,7 @@ use std::thread::LocalKey;
 
 use pos_core::{
     ConsentLeaseGenerationV1, GatewayModeBindingErrorV1, GatewayModeBindingHostV1,
-    GatewayModeBindingPortV1, GatewayModeProfileRefV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, StoreVersionRefusalV1,
 };
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
@@ -40,7 +40,7 @@ type Refusal = OwnerStoreCompositionErrorV1;
 const MAIN: &str = "store.db";
 const CHILD: &str = ".pigloros-store-namespace-v1";
 const KEPT: &str = "store.db.kept";
-const NO_SETUP: &str = "PRAGMA user_version = 0";
+const NO_SETUP: &str = "PRAGMA application_id = 0";
 const LEASE_HELD: Refusal = Refusal::Lease(GatewayConsentLeaseErrorV1::LeaseHeld);
 const UNAVAILABLE: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Unavailable);
 const QUARANTINED: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Quarantined);
@@ -401,6 +401,20 @@ fn a_lease_free_mismatch_with_an_unproven_disposal_keeps_the_mode_lock() -> Test
     assert_eq!(fixture.exclusive(KEPT), Err(Refusal::StoreLockUnavailable));
     assert_eq!(fixture.lease_again(KEPT), Ok(()));
     release_identity(replaced);
+    Ok(())
+}
+
+#[test]
+fn a_store_of_another_version_keeps_its_refusal() -> TestResult {
+    let fixture = fixture(true, "PRAGMA user_version = 3")?;
+    assert_eq!(
+        refusal(fixture.leased()?.open(fixture.context())),
+        Some(Refusal::Store(OwnerStoreBindingErrorV1::StoreVersion(
+            StoreVersionRefusalV1::Newer { found: 3 }
+        )))
+    );
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
     Ok(())
 }
 

@@ -134,7 +134,7 @@ pub(super) fn registry(
 }
 
 pub(super) fn consent() -> Arc<ForkConsentGateV1> {
-    Arc::new(ForkConsentGateV1::new([participant()]))
+    Arc::new(ForkConsentGateV1::new(participant(), []))
 }
 
 fn execution_profile() -> ExecutionProfileV1 {

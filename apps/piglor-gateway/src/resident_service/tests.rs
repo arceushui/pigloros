@@ -1100,8 +1100,10 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
             .contains("Of those, nobody here can ask for: 0"));
         let (status, problem) = call(&serving.app, "GET", "/v1/session", None).await?;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(problem["code"], "erasure-repeat-required");
-        assert_eq!(problem["retryable"], false);
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/gateway/v1/examples/erasure-repeat-required.json"
+        ))?;
+        assert_eq!(problem, example["response"]["body"]);
         for uri in ["/v1/ledger", "/nowhere"] {
             assert_eq!(
                 serving.status_of(uri).await?,
