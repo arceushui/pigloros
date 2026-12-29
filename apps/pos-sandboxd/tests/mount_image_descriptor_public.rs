@@ -24,8 +24,7 @@ trait MountImageProxy {
     ) -> zlink::Result<(Result<Value, MountImageError>, Vec<OwnedFd>)>;
 }
 
-// zlink tries the error envelope before the successful reply. Requiring the
-// Varlink error discriminator keeps successful parameters out of this branch.
+// zlink reads this only from a reply that has a Varlink `error` member.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "error")]
 enum MountImageError {
@@ -49,6 +48,8 @@ async fn descriptor_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (client_socket, peer_socket) = UnixStream::pair()?;
     let mut client = Connection::new(Stream::try_from(client_socket)?);
     let mut peer = Connection::new(Stream::try_from(peer_socket)?);
+    // A connection outside a server receives no call descriptors unless set to.
+    peer.read_mut().set_receive_fds(true);
 
     let send = async {
         client
