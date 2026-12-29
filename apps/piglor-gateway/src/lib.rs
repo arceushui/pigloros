@@ -3480,7 +3480,7 @@ impl Gateway {
         owner: Option<operation::AdmittedActorV1>,
     ) -> Result<Timeline, GatewayError> {
         let owner = owner.map(operation::AdmittedActorV1::entity_id);
-        self.admit_person_root(owner).await?;
+        Box::pin(self.admit_person_root(owner)).await?;
         let created = self.store.create(CLIENT_TIMELINE_NAME.to_owned(), owner);
         let mut timeline = self.telemetry.commit(created).await?;
         timeline.meta.name = Some(name.to_owned());

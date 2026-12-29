@@ -347,6 +347,51 @@ fn later_generation_quarantines_prior_artifacts_and_keeps_its_generation() {
     assert_eq!(store.current_fork_generation(fork), Ok(at(fork, 2)));
 }
 
+/// The generation of a row is part of the key that its record is bound to.
+#[cfg(feature = "test-support")]
+#[test]
+fn each_generation_seals_its_rows_under_its_own_number() {
+    use crate::failing_keys::{FailingKeysV1, KeyedStoreV1};
+
+    let keys = Arc::new(FailingKeysV1::new(
+        usize::MAX,
+        pos_core::PersonSealErrorV1::Unavailable,
+    ));
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut store = MemoryStore::new();
+    store.set_keys(keys.clone());
+    ok(store.bind_erasure_gate(gate));
+    let meta = TimelineMeta::root_owned("counterfactual-root", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    ok(store.append(root, &[draft(100), draft(101)]));
+    let fork = ok(store.fork(root, Seq::from_u64(1), "counterfactual-fork")).id();
+    ok(store.publish_counterfactual_facts(fork, facts()));
+    let first = Spec::new(fork).command();
+    committed(&mut store, &first);
+    let second = Spec {
+        record_id: 2,
+        head: 3,
+        prior: 1,
+        invalid_artifacts: vec![first.frontier().digest()],
+        evictions: Vec::new(),
+        drafts: 1,
+        ..Spec::new(fork)
+    }
+    .command();
+    committed(&mut store, &second);
+
+    let sealings = keys.sealings();
+    for table in ["counterfactual_generations", "counterfactual_artifacts"] {
+        let mut generations: Vec<_> = sealings
+            .iter()
+            .filter(|(sealed, _)| sealed == table)
+            .map(|(_, key)| key.clone())
+            .collect();
+        generations.dedup();
+        assert_eq!(generations, [vec![1], vec![2]], "{table}");
+    }
+}
+
 #[test]
 fn bytes_rewritten_by_a_later_generation_are_readable_there() {
     let mut fixture = published();

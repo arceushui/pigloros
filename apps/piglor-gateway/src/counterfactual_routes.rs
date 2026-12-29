@@ -757,7 +757,6 @@ impl Gateway {
             actor_root_events: self.limits.max_events_per_timeline,
             requests_events: self.limits.max_events_per_timeline,
         };
-        // Boxed: the commit would make every caller's future large.
         Box::pin(self.commit_keyed(admission, command, limits)).await
     }
 
