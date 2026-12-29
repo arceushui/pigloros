@@ -22,8 +22,8 @@ use std::{
 
 use pos_core::{CoreError, EntityId, EventId, GatewayRevisionErrorV1, Seq};
 use pos_runtime::{
-    ErasureExecutionHostV1, PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1,
-    PreviewRequestV1, RecommendationV1,
+    ErasureExecutionHostV1, ExportReplayReleaseV1, PreviewClaimKeyV1, PreviewClaimV1,
+    PreviewFailureCodeV1, PreviewRequestV1, RecommendationV1,
 };
 use tokio::task::JoinError;
 
@@ -203,6 +203,33 @@ pub(crate) trait InstalledProfilesV1: Send + Sync {
     /// It reads the trust state store, so it must not run on the async
     /// runtime.
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1>;
+
+    /// What the installed release answers for a replayable export, or `None`
+    /// without an installed Replay profile.
+    ///
+    /// It reads the trust state store, as [`Self::installed_epf1`] does.
+    fn replay_release(&self) -> Option<ExportReplayReleaseV1> {
+        None
+    }
+}
+
+impl crate::Gateway {
+    /// What the installed release answers for a replayable export.
+    ///
+    /// That is its Replay profile, the current trust policy and the one before
+    /// it, and its evaluator identity; both policies come from one read of the
+    /// trust state.
+    ///
+    /// `None` when no Replay profile of this mode is installed, the current
+    /// trust policy refuses it, or the trust state can't be read. It reads
+    /// that state store, so it must not run on the async runtime.
+    #[must_use]
+    pub fn export_replay_release(&self) -> Option<ExportReplayReleaseV1> {
+        self.decision_previews
+            .installed
+            .as_ref()
+            .and_then(|profiles| profiles.replay_release())
+    }
 }
 
 /// The installed EPF1 of `profile_id`, when the live row passes the same read
