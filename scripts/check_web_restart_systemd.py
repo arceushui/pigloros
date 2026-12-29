@@ -3,10 +3,14 @@
 
 Usage: check_web_restart_systemd.py <piglor-gateway> <pos>
 
-It installs a Local host, then an Air-Gapped one, and after each restart, stop
-and crash asks the web server for the client's page and a signed-in call. It
-creates a user and installs units and credentials, then removes them, so it
-runs only on a throwaway CI runner with passwordless sudo.
+It installs a Local host, then an Air-Gapped one. On each it restarts, stops and
+kills the Gateway and the web server, and whenever both should be up it asks the
+web server with curl for the client's page and a signed-in call.
+
+It creates the pigloros user, installs programs, units and a credential, and
+removes them again. It refuses to start if any of them is there already, and
+runs only on a throwaway CI runner with passwordless sudo. The host's credential
+key, the credential store directory and the journal stay behind.
 """
 
 import json
@@ -26,12 +30,21 @@ POS = "/usr/bin/pos"
 STATE = "/var/lib/pigloros"
 SHARE = "/usr/share/pigloros-web"
 CLIENT = f"{SHARE}/client"
+RUNTIME = "/run/pigloros"
 CREDENTIAL = "/etc/credstore.encrypted/pigloros.local-principal.cred"
 UNITS = "/etc/systemd/system"
 GATEWAY = "piglor-gateway.service"
 WEB = "piglor-web.service"
 PROVISION = "piglor-gateway-local-principal-provision.service"
 DROP_IN = f"{WEB}.d/air-gapped.conf"
+# Every file and directory that install(), systemd or the Gateway makes.
+INSTALLED = (
+    GATEWAY_BINARY, POS, SHARE, STATE, RUNTIME, CREDENTIAL,
+    *(f"{UNITS}/{name}" for name in (GATEWAY, WEB, f"{WEB}.d", PROVISION)),
+    # Where enabling the web server links it.
+    f"{UNITS}/{GATEWAY}.wants",
+)
+SUDO = ("sudo", "-n")
 PAGE = "http://localhost:8081"
 NOT_REACHED = "urn:pigloros:web:v1:problem:gateway-not-reached"
 # Each mode's serve unit and its web drop-in, under deploy/systemd.
@@ -52,16 +65,22 @@ def run(*command: str, **options) -> subprocess.CompletedProcess:
 
 
 def root(*command: str, **options) -> subprocess.CompletedProcess:
-    return run("sudo", *command, check=True, **options)
+    return run(*SUDO, *command, check=True, **options)
 
 
 def said(*command: str) -> str:
     """The standard output of a command run as root, whatever its exit code."""
-    return run("sudo", *command, capture_output=True, text=True).stdout.strip()
+    return run(*SUDO, *command, capture_output=True, text=True).stdout.strip()
+
+
+def read(*command: str) -> str:
+    """The standard output of a command run as root, which must succeed."""
+    return root(*command, capture_output=True, text=True).stdout.strip()
 
 
 def main_pid(unit: str) -> str:
-    return said("systemctl", "show", "--property=MainPID", "--value", unit)
+    """The unit's main process, "0" when it has none."""
+    return read("systemctl", "show", "--property=MainPID", "--value", unit)
 
 
 def active(unit: str) -> bool:
@@ -69,7 +88,7 @@ def active(unit: str) -> bool:
 
 
 def network(pid: str) -> str:
-    return said("readlink", f"/proc/{pid}/ns/net")
+    return read("readlink", f"/proc/{pid}/ns/net")
 
 
 def systemctl(verb: str, unit: str, *options: str) -> None:
@@ -102,7 +121,7 @@ class Host:
         if path.startswith("/v1/"):
             headers += ["-H", f"x-piglor-actor-entity: {self.person}"]
         done = run(
-            "sudo", *enter, "curl", "--silent", "--max-time", "10", *headers,
+            *SUDO, *enter, "curl", "--silent", "--max-time", "10", *headers,
             "--write-out", "\n%{http_code}", f"{PAGE}{path}",
             capture_output=True,
         )
@@ -111,8 +130,15 @@ class Host:
 
     def works(self, after: str) -> None:
         """The page loads and a signed-in call passes through to the Gateway."""
-        wait_for(f"a call {after}", lambda: self.get("/v1/session")[0] == 200)
-        session = json.loads(self.get("/v1/session")[1])
+        answer = b""
+
+        def signed_in() -> bool:
+            nonlocal answer
+            status, answer = self.get("/v1/session")
+            return status == 200
+
+        wait_for(f"a call {after}", signed_in)
+        session = json.loads(answer)
         check(session["mode_profile"]["mode"] == self.mode, f"wrong mode {after}: {session}")
         for path, name in (("/", "index.html"), ("/app.js", "app.js")):
             status, body = self.get(path)
@@ -140,37 +166,49 @@ class Host:
         check(json.loads(body)["type"] == NOT_REACHED, f"wrong problem {after}: {body}")
 
 
+def check_processes(host: Host, gateway: str, web: str, after: str) -> None:
+    """A new Gateway runs; only Air-Gapped also started a new web server."""
+    check(main_pid(GATEWAY) not in ("0", gateway), f"no new Gateway {after}")
+    check((main_pid(WEB) == web) == (host.mode == "local"), f"wrong web server {after}")
+
+
 def restart_the_gateway(host: Host) -> None:
     gateway, web = main_pid(GATEWAY), main_pid(WEB)
     systemctl("restart", GATEWAY)
-    host.works("after the Gateway restarted")
-    check(main_pid(GATEWAY) != gateway, "the Gateway did not restart")
-    check((main_pid(WEB) == web) == (host.mode == "local"), "wrong web server restart")
+    after = "after the Gateway restarted"
+    host.works(after)
+    check_processes(host, gateway, web, after)
 
-    web = main_pid(WEB)
+    gateway, web = main_pid(GATEWAY), main_pid(WEB)
     systemctl("stop", GATEWAY)
     host.without_gateway("after the Gateway stopped", web)
     systemctl("start", GATEWAY)
-    host.works("after the Gateway stopped and started")
+    after = "after the Gateway stopped and started"
+    host.works(after)
+    check_processes(host, gateway, web, after)
 
-    web = main_pid(WEB)
+    gateway, web = main_pid(GATEWAY), main_pid(WEB)
     root("systemctl", "kill", "--signal=KILL", GATEWAY)
     wait_for("the Gateway to die", lambda: not active(GATEWAY))
     host.without_gateway("after the Gateway crashed", web)
     systemctl("start", GATEWAY)
-    host.works("after the Gateway crashed and started")
+    after = "after the Gateway crashed and started"
+    host.works(after)
+    check_processes(host, gateway, web, after)
 
 
 def restart_the_web_server(host: Host) -> None:
     gateway, web = main_pid(GATEWAY), main_pid(WEB)
     systemctl("restart", WEB)
     host.works("after the web server restarted")
-    check(main_pid(WEB) != web, "the web server did not restart")
+    check(main_pid(WEB) not in ("0", web), "the web server did not restart")
 
+    web = main_pid(WEB)
     systemctl("stop", WEB)
     check(not active(WEB), "the web server did not stop")
     systemctl("start", WEB)
     host.works("after the web server stopped and started")
+    check(main_pid(WEB) not in ("0", web), "the web server did not start again")
 
     web = main_pid(WEB)
     said("systemctl", "reset-failed", WEB)
@@ -199,11 +237,15 @@ def install(mode: str, gateway: str, pos: str, work: pathlib.Path) -> Host:
 
     # The first start binds the database to the mode, which provisioning needs.
     systemctl("start", GATEWAY)
-    wait_for("the store", lambda: "200" == said(
-        *(["nsenter", "--target", main_pid(GATEWAY), "--net"] if drop_in else []),
-        "curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
-        "http://127.0.0.1:8080/health",
-    ))
+    def healthy() -> bool:
+        check(said("systemctl", "is-failed", GATEWAY) != "failed", "the Gateway failed")
+        enter = ["nsenter", "--target", main_pid(GATEWAY), "--net"] if drop_in else []
+        return "200" == said(
+            *enter, "curl", "--silent", "--max-time", "5", "--output", "/dev/null",
+            "--write-out", "%{http_code}", "http://127.0.0.1:8080/health",
+        )
+
+    wait_for("the store", healthy)
     systemctl("stop", GATEWAY)
 
     setup = str(work / mode)
@@ -222,24 +264,59 @@ def install(mode: str, gateway: str, pos: str, work: pathlib.Path) -> Host:
     return Host(mode, person)
 
 
-def remove() -> None:
-    """Leaves the runner without a Gateway, as later checks expect."""
-    said("systemctl", "disable", "--now", WEB)
-    said("systemctl", "stop", GATEWAY)
+def exists(path: str) -> bool:
+    """Whether anything, also a dangling link, is at the path."""
+    return run(*SUDO, "test", "-e", path, "-o", "-L", path).returncode == 0
+
+
+def known(database: str) -> bool:
+    """Whether the passwd or group database has the pigloros entry."""
+    return run("getent", database, "pigloros", capture_output=True).returncode == 0
+
+
+def preflight(*binaries: str) -> None:
+    """Refuses a host on which removing what install() makes would lose something."""
+    for binary in binaries:
+        check(os.access(binary, os.X_OK), f"{binary} is not a program")
+    # Without this a refused sudo would read as "nothing is there".
+    root("true")
+    for path in INSTALLED:
+        check(not exists(path), f"{path} is there already")
+    for database in ("passwd", "group"):
+        check(not known(database), f"pigloros is in {database} already")
+
+
+def remove(setup: str) -> list[str]:
+    """Undoes install() as far as it got, trying every step; returns what failed."""
+    failed = []
+
+    def attempt(*command: str) -> None:
+        try:
+            root(*command)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            failed.append(str(error))
+
+    for verb, unit in (("disable", WEB), ("stop", GATEWAY), ("stop", PROVISION)):
+        if exists(f"{UNITS}/{unit}"):
+            attempt("systemctl", verb, *(["--now"] if verb == "disable" else []), unit)
+    # Fails for a unit that systemd has already forgotten, which is no leftover.
     said("systemctl", "reset-failed", GATEWAY, WEB, PROVISION)
-    root(
-        "rm", "-rf", GATEWAY_BINARY, POS, SHARE, STATE, CREDENTIAL,
-        *(f"{UNITS}/{name}" for name in (GATEWAY, WEB, f"{WEB}.d", PROVISION)),
-    )
-    root("systemctl", "daemon-reload")
-    said("userdel", "pigloros")
+    # setup-files wrote into the setup directory as root.
+    attempt("rm", "-rf", setup, *INSTALLED)
+    attempt("systemctl", "daemon-reload")
+    if known("passwd"):
+        attempt("userdel", "pigloros")
+    if known("group"):
+        attempt("groupdel", "pigloros")
+    return failed
 
 
 def main() -> None:
     check(os.environ.get("CI") == "true", "this check runs only on a CI runner")
-    gateway, pos = (str(pathlib.Path(argument).resolve()) for argument in sys.argv[1:3])
-    for path in (GATEWAY_BINARY, POS, STATE, f"{UNITS}/{GATEWAY}"):
-        check(run("sudo", "test", "-e", path).returncode != 0, f"{path} is there already")
+    if len(sys.argv) != 3:
+        sys.exit(f"usage: {sys.argv[0]} <piglor-gateway> <pos>")
+    gateway, pos = (str(pathlib.Path(argument).resolve()) for argument in sys.argv[1:])
+    preflight(gateway, pos)
     with tempfile.TemporaryDirectory() as temporary:
         work = pathlib.Path(temporary)
         for mode in MODES:
@@ -249,16 +326,17 @@ def main() -> None:
                 restart_the_gateway(host)
                 restart_the_web_server(host)
             except BaseException:
-                for journal in ("--namespace=*", "--system"):
-                    print(said(
-                        "journalctl", "--no-pager", "--boot", journal,
-                        "--unit=piglor-*",
-                    ), flush=True)
+                print(said(
+                    "journalctl", "--no-pager", "--boot", "--namespace=*",
+                    "--lines=500", "--unit=piglor-*",
+                ), flush=True)
                 raise
             finally:
-                remove()
-                # setup-files made the directory as root.
-                root("rm", "-rf", str(work / mode))
+                # Printed here so that it never takes the first error's place.
+                failed = remove(str(work / mode))
+                for failure in failed:
+                    print(f"cleanup failed: {failure}", flush=True)
+            check(not failed, f"{mode}: the host was not cleaned up")
     print("web restart check passed")
 
 
