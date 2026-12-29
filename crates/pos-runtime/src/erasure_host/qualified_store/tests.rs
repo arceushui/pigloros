@@ -489,6 +489,10 @@ fn an_owner_store_view_takes_no_person_key_service() -> TestResult {
     assert_eq!(page.next, None);
     assert!(!page.clear);
     assert!(page.keys.is_empty());
+    assert!(PersonDataStoreV1::person_key_epochs(&view)?.is_empty());
+    // A permit of another gate reads no names.
+    let permit = pos_core::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
+    assert!(PersonDataStoreV1::timeline_ids_with_name_prefix(&view, &permit, "kind/").is_err());
     view.close().map_err(|_| "close")?;
     Ok(())
 }

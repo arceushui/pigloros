@@ -11663,6 +11663,20 @@ mod tests {
         fault_store_with_control(fault).0
     }
 
+    #[test]
+    fn fault_store_delegates_the_person_data_reads() -> Result<(), Box<dyn std::error::Error>> {
+        use person_data::PersonDataStoreV1;
+
+        let mut store = fault_store(FaultModeV1::Passthrough);
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        store.bind_erasure_gate(Arc::clone(&gate))?;
+        assert!(PersonDataStoreV1::person_key_epochs(&store)?.is_empty());
+        let permit = gate.host_timeline_read_permit();
+        let named = PersonDataStoreV1::timeline_ids_with_name_prefix(&store, &permit, "kind/")?;
+        assert!(named.is_empty());
+        Ok(())
+    }
+
     /// A Local preparation that refuses everything, except that with a
     /// `subject` it names that subject for every actor and holds it.
     #[cfg(target_os = "linux")]
