@@ -274,7 +274,7 @@ fn insert_tick(
             PersonKeyColumnV1::Text(owner),
             PersonKeyColumnV1::Integer(ordinal),
         ];
-        let sealed = sealer.seal(
+        let record_bytes = sealer.seal(
             &PersonTickRowRefV1 {
                 table: PersonTickTableV1::Nodes,
                 row_key: &row_key,
@@ -294,7 +294,7 @@ fn insert_tick(
             key.seal_column(column, row.digest.as_bytes())?,
             template.class,
             template.origin,
-            sealed,
+            record_bytes,
             stored_tick,
             i64::try_from(place)?,
         ])?;

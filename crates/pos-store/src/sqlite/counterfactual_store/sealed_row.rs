@@ -260,7 +260,8 @@ mod tests {
     #[test]
     fn a_row_that_does_not_name_its_timelines_key_is_refused() {
         let mut store = ok(SqliteStore::open(":memory:"));
-        ok(store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open())));
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        assert!(store.bind_erasure_gate(gate).is_ok());
         let person = EntityId::new();
         let meta = TimelineMeta::root_owned("owned", person);
         let owned = ok(store.create_timeline_with_meta(meta)).id();
