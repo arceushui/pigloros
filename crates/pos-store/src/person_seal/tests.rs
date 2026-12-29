@@ -807,11 +807,11 @@ where
     for (failure, expected) in [
         (
             PersonSealErrorV1::Unavailable,
-            ForkManifestPublicationErrorV1::StorageIndeterminate,
+            ForkManifestPublicationErrorV1::Unavailable,
         ),
         (
             PersonSealErrorV1::KeyNotActive,
-            ForkManifestPublicationErrorV1::PublicationConflict,
+            ForkManifestPublicationErrorV1::Erased,
         ),
     ] {
         store.serve_person_keys(Some(Arc::new(FailingKeysV1::new(0, failure))))?;
