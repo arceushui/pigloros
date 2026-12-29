@@ -2454,14 +2454,11 @@ fn the_visible_prefix_alone_refuses_a_folded_declaration() {
         let timeline = fixture.timeline;
         let first = attempt(&fixture, 1, 0);
         committed(ok(admit(store.as_mut(), &first)));
-        let stored = recorded_nodes(store.as_ref(), timeline);
-        let second = scheduled_after(&first, 2, 3);
+        // An Event appended outside the Tick path has no node yet.
+        ok(store.append(timeline, &drafts(&[b"raw"])));
+        let events = ok(store.read(timeline, SeqRange::all()));
+        let second = scheduled_after(&first, 2, 4);
         let invalid = PipelineOutcomeV1::InvalidDependencyDeclaration;
-
-        let valid = folded_declaration(store.as_ref(), &second, Vec::new());
-        let repeated = with_node(&valid, stored[0].clone());
-        let case = "node repeated from an earlier Tick";
-        assert_refused(name, case, store.as_mut(), &second, repeated, &invalid);
 
         let ghost = ok(DependencyNodeCoordinateV1::try_new(
             1,
@@ -2498,8 +2495,26 @@ fn the_visible_prefix_alone_refuses_a_folded_declaration() {
         assert_refused(name, case, store.as_mut(), &later, again, &invalid);
 
         // The declaration without the fault commits.
+        let ingress = vec![ingress_event(&events[3])];
+        let valid = folded_declaration(store.as_ref(), &second, ingress);
         commit_declared(store.as_mut(), &second, valid);
-        assert_eq!(head_of(store.as_ref(), timeline), head(2, 6), "{name}");
+        assert_eq!(head_of(store.as_ref(), timeline), head(2, 7), "{name}");
+
+        // A host node with no input has a sound shape in any Tick.
+        let recorded = recorded_nodes(store.as_ref(), timeline);
+        let ingress = recorded
+            .iter()
+            .find(|node| node.coordinate().owner_id() == "host.ingress");
+        let ingress = ingress
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("no ingress node")))
+            .clone();
+        let third = scheduled_after(&second, 3, 7);
+        let valid = folded_declaration(store.as_ref(), &third, Vec::new());
+        let repeated = with_node(&valid, ingress);
+        let case = "node repeated from an earlier Tick";
+        assert_refused(name, case, store.as_mut(), &third, repeated, &invalid);
+        commit_declared(store.as_mut(), &third, valid);
+        assert_eq!(head_of(store.as_ref(), timeline), head(3, 10), "{name}");
     }
 }
 

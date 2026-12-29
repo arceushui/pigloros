@@ -10733,6 +10733,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_verifier_refuses_bytes_the_key_refuses_under_their_own_hash() {
+        let mut fixture = replay_fixture();
+        let altered = CanonicalBytes::from_static(b"not the sealed bytes");
+        let altered_hash = fixture.store.hasher.hash_payload(&altered);
+        let state = fixture.store.state_mut(fixture.timeline).test_ok();
+        state.events[0].payload = altered;
+        state.events[0].payload_hash = altered_hash;
+        assert_replay_validation(
+            fixture.store.verify_v1_event_snapshot_link(
+                fixture.evidence(altered_hash, fixture.snapshot_hash),
+            ),
+        );
+    }
+
+    #[test]
     fn replay_verifier_accepts_only_exact_event_evidence() {
         let mut fixture = replay_fixture();
 
