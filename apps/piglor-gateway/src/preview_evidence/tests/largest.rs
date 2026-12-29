@@ -216,7 +216,7 @@ async fn a_fork_runs_and_is_checked_in_commands_that_let_others_in() -> TestResu
     let longest_wait = answers.iter().map(|answer| answer.1).max();
     let whole_check: Duration = times.of("check").sum();
     let longest_page = pages.iter().copied().max();
-    let mut printed = std::io::stderr().lock();
+    let mut printed = std::io::stderr();
     writeln!(
         printed,
         "the run took {ran:?}, with {} other answers",

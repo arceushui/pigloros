@@ -80,7 +80,7 @@ struct StepReadV1 {
 
 impl StepReadV1 {
     /// Count the check of `node` in this step, unless the step is full.
-    fn take(&mut self, node: &DependencyGraphNodeV1, step_rows: usize) -> bool {
+    const fn take(&mut self, node: &DependencyGraphNodeV1, step_rows: usize) -> bool {
         let fits = self.rows < step_rows && self.bytes < MAX_GRAPH_SCAN_BYTES_V1;
         if fits {
             self.rows += 1;

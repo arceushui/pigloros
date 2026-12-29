@@ -4,7 +4,7 @@
 //! may submit World actions, the seam installed-profile port of ADR-140 for
 //! its committed previews, and the release or the seam World catalogue.
 
-use axum::{body::Body, http::Request, http::StatusCode};
+use axum::{body::Body, http::Request as HttpRequest, http::StatusCode};
 use pos_core::{
     store::SeqRange, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
     AuthorizationOutcomeV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
@@ -1539,7 +1539,7 @@ async fn a_client_write_after_a_migration_is_answered_as_a_stale_binding() -> Te
         "value": 0.5,
     });
     let timeline = created["id"].as_str().ok_or("the Timeline has an id")?;
-    let request = Request::builder()
+    let request = HttpRequest::builder()
         .header("host", "localhost")
         .method("POST")
         .uri(format!("/v1/timelines/{timeline}/signals"))
