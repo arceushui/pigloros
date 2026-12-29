@@ -136,6 +136,8 @@ pub mod owner_store_interlock;
 pub mod owner_store_mode_lock;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_store_pre_screen;
+#[cfg(any(test, feature = "test-support"))]
+pub mod person_seal_test_support;
 #[cfg(target_os = "linux")]
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
@@ -250,6 +252,18 @@ pub use pos_core::{
 /// re-exported: only this crate mints counterfactual commit evidence.
 const COUNTERFACTUAL_SEAL: pos_core::CounterfactualAdapterSealV1 =
     pos_core::CounterfactualAdapterSealV1::for_adapter();
+
+/// The person-key service a new store holds, none in a shipped build.
+fn initial_person_keys() -> Option<std::sync::Arc<dyn pos_core::PersonSealPortV1>> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        person_seal_test_support::initial_person_keys()
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        None
+    }
+}
 
 /// Validate every row bound to one Timeline, each closure once (ADR-136 §2.6).
 ///
