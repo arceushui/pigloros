@@ -219,7 +219,7 @@ fn bind_profile(admitted: &mut AdmittedInputsV1, profile_id: &str) {
         &trust_policy(),
     ));
     bindings.classification_bundle_digest = *factual_classification_bundle_digest().as_bytes();
-    admitted.schema_ids = vec![vec![factual_event_schema_id(EVENT)]];
+    admitted.schema_ids = vec![vec![factual_event_schema_id(EVENT)]; 2];
 }
 
 /// The inputs the test commits under, with the one field its Intervention
