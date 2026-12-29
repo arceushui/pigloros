@@ -18,9 +18,6 @@ exclude_globs = [
   "crates/pos-owner-ctap/examples/**",
   # The example that seals a copy runs only in the systemd drill.
   "crates/pos-resident-keys/examples/**",
-  # The example that writes Fork admission credentials runs only in the
-  # systemd check of the serve units.
-  "crates/pos-crypto/examples/**",
   # The WebView2 shim is `cfg(windows)` only, so this Linux gate cannot build or
   # test it. Its platform-specific checks run in the native Windows job.
   "crates/pos-owner-bridge-windows/src/**",

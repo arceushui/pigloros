@@ -58,7 +58,10 @@ use std::{
     time::Duration,
 };
 
-use pos_core::{ErasureReferenceV1, LocalErasureBundleV1, OwnerIdV1, WallTime};
+use pos_core::{
+    ErasureHostErrorV1, ErasureReferenceV1, LocalErasureBundleV1, OwnerIdV1,
+    ResidentKeyStoreErrorV1, WallTime,
+};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::composition::{
     compose_local_erasure, LocalErasureLoadInputsV1, LocalErasureTrustCredentialsV1,
@@ -488,41 +491,48 @@ async fn drive(
     }
 }
 
-/// Show what a wake left `unfinished`; a wake that could not list the
-/// requests shows nothing new.
+/// Show what a wake left `unfinished`.
+///
+/// A wake that could not list the requests, or a freeze time that could not
+/// be read, keeps what was shown before.
 async fn show_unfinished(
     telemetry: &TelemetryV1,
     store: &StoreExecutor,
     unfinished: Option<Vec<ErasureReferenceV1>>,
 ) {
-    if let Some(unfinished) = unfinished {
-        let count = unfinished.len();
-        let frozen = store
-            .run_on_host(move |host| earliest_freeze(host, &unfinished))
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-        telemetry.erasures(count, frozen, WallTime::now());
+    match unfinished {
+        None => {}
+        // No request is left, so there is no time to read.
+        Some(none) if none.is_empty() => telemetry.erasures(0, None),
+        Some(unfinished) => {
+            let count = unfinished.len();
+            let read = store
+                .run_on_host(move |host| earliest_freeze(host, &unfinished))
+                .await;
+            if let Ok(Some(Ok(Ok(frozen)))) = read {
+                telemetry.erasures(count, frozen);
+            }
+        }
     }
 }
 
-/// The earliest freeze time noted for one of `requests`.
+/// The earliest freeze time noted for one of `requests`; a time that could
+/// not be read is an error, not an absent one.
 fn earliest_freeze(
     host: &mut ErasureExecutionHostV1,
     requests: &[ErasureReferenceV1],
-) -> Option<WallTime> {
-    host.command_sender()
-        .and_then(|mut sender| {
-            sender.with_resident_key_store(|store| {
-                requests
-                    .iter()
-                    .filter_map(|request| store.resident_freeze_time(*request).ok().flatten())
-                    .min()
-            })
+) -> Result<Result<Option<WallTime>, ResidentKeyStoreErrorV1>, ErasureHostErrorV1> {
+    host.command_sender().and_then(|mut sender| {
+        sender.with_resident_key_store(|store| {
+            requests
+                .iter()
+                .try_fold(None, |earliest: Option<WallTime>, request| {
+                    store
+                        .resident_freeze_time(*request)
+                        .map(|frozen| earliest.into_iter().chain(frozen).min())
+                })
         })
-        .ok()
-        .flatten()
+    })
 }
 
 /// Log the driver's state after a wake that left `deferred` requests; a

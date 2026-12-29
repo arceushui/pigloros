@@ -10,7 +10,6 @@ use std::{
 };
 
 use crate::receipt_maintenance::{PassPhaseV1, PassReportV1, WorkerStateV1};
-#[cfg(target_os = "linux")]
 use pos_core::WallTime;
 
 /// The upper bounds of the time buckets; the last bucket has none.
@@ -210,34 +209,41 @@ impl ReceiptMetricsV1 {
     }
 }
 
-/// The unfinished erasures and the age of the oldest, as the driver's last
-/// wake left them.
+/// The unfinished erasures and the freeze time of the oldest, as the driver's
+/// last complete wake left them; nothing before the first.
 #[derive(Default)]
-pub(super) struct ErasureMetricsV1(Mutex<(u64, Option<u64>)>);
+pub(super) struct ErasureMetricsV1(Mutex<Option<(u64, Option<WallTime>)>>);
 
 impl ErasureMetricsV1 {
-    /// Show `unfinished` erasures, the oldest frozen at `frozen`, as of `now`.
+    /// Keep `unfinished` erasures, the oldest frozen at `frozen`.
     #[cfg(target_os = "linux")]
-    pub(super) fn show(&self, unfinished: usize, frozen: Option<WallTime>, now: WallTime) {
-        // Whole minutes, so the age does not give the freeze's time away.
-        let age = frozen.map(|frozen| {
-            let micros = now.as_micros().saturating_sub(frozen.as_micros());
-            Duration::from_micros(micros).as_secs() / 60 * 60
-        });
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (unfinished as u64, age);
+    pub(super) fn show(&self, unfinished: usize, frozen: Option<WallTime>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((unfinished as u64, frozen));
     }
 
-    /// Append the series; without a freeze time there is no age.
-    fn render(&self, text: &mut String) {
-        let (unfinished, age) = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Append the series, the age as of `written_at` seconds since the Unix
+    /// epoch; without a freeze time there is no age. Before the first wake
+    /// that is shown both series are left out: a zero would be a guess.
+    fn render(&self, text: &mut String, written_at: u64) {
+        let shown = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((unfinished, frozen)) = shown else {
+            return;
+        };
         single(text, ("gauge", "piglor_erasures_unfinished"), unfinished);
-        if let Some(age) = age {
-            single(text, ("gauge", "piglor_erasure_oldest_age_seconds"), age);
+        if let Some(frozen) = frozen {
+            // Whole minutes, so the age alone dates the freeze no finer than that.
+            let age = Duration::from_secs(written_at)
+                .saturating_sub(Duration::from_micros(frozen.as_micros()));
+            single(
+                text,
+                ("gauge", "piglor_erasure_oldest_age_seconds"),
+                age.as_secs() / 60 * 60,
+            );
         }
     }
 }
 
-/// Every counter; all start at zero.
+/// Every series; counters and histograms start at zero.
 #[derive(Default)]
 pub(super) struct MetricsV1 {
     pub(super) admission: [AtomicU64; 8],
@@ -297,7 +303,7 @@ impl MetricsV1 {
             &STATES,
             &self.evaluator_results,
         );
-        self.erasures.render(&mut text);
+        self.erasures.render(&mut text, written_at);
         labelled(
             &mut text,
             ("counter", "piglor_unavailable_total", "reason"),

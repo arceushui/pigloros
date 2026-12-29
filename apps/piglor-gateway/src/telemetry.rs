@@ -179,8 +179,8 @@ impl TelemetryV1 {
     /// Show the erasures a wake of the driver left `unfinished`, the oldest
     /// of them frozen at `frozen`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn erasures(&self, unfinished: usize, frozen: Option<WallTime>, now: WallTime) {
-        self.0.metrics.erasures.show(unfinished, frozen, now);
+    pub(crate) fn erasures(&self, unfinished: usize, frozen: Option<WallTime>) {
+        self.0.metrics.erasures.show(unfinished, frozen);
     }
 
     /// Count one receipt maintenance pass and log a change of its outcome.

@@ -2,7 +2,6 @@
 """Check where the shipped serve units put the log lines and the metrics file.
 
 Usage: check_gateway_telemetry_systemd.py <piglor-gateway>
-<fork_admission_drill_credentials>
 
 For the Local and the Air-Gapped unit, without a drop-in and with the Fork
 drop-in: a line arrives in the Gateway's own journal and not in the normal one,
@@ -11,9 +10,9 @@ and removes them again, so it runs only on a throwaway CI runner with
 passwordless sudo.
 """
 
+import json
 import os
 import pathlib
-import pwd
 import subprocess
 import sys
 import tempfile
@@ -21,6 +20,9 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SYSTEMD = ROOT / "deploy/systemd"
+# The Fork admission credentials and the two user ids they name; a test in
+# pos-crypto keeps them current.
+DRILL = ROOT / "crates/pos-crypto/tests/vectors/fork-admission-drill.json"
 BINARY = "/usr/bin/piglor-gateway"
 STATE = "/var/lib/pigloros"
 CREDENTIALS = "/etc/credstore.encrypted"
@@ -30,6 +32,7 @@ PROVISION = "piglor-gateway-fork-admission-provision.service"
 DROP_IN = f"{UNITS}/{UNIT}.d/local-fork-admission.conf"
 JOURNAL_CONF = "/etc/systemd/journald@pigloros.conf"
 METRICS = "/run/pigloros/gateway.metrics.v1"
+FORK_SOCKET = "/run/pigloros/fork-admission.sock"
 ADDRESS = "http://127.0.0.1:8080"
 LINE = "piglor-gateway v=1 "
 FORK_CREDENTIALS = {
@@ -78,30 +81,32 @@ def waited(read, wanted: str) -> str:
         time.sleep(0.5)
 
 
-def install(gateway: str, credentials_tool: str, work: str) -> None:
+def install(gateway: str, work: str) -> None:
     check(os.environ.get("CI") == "true", "this check runs only on a CI runner")
     for path in (BINARY, STATE, f"{UNITS}/{UNIT}", JOURNAL_CONF):
         check(not exists(path), f"{path} is there already: this isn't a fresh runner")
-    root("useradd", "--system", "--user-group", "--no-create-home", "pigloros")
+    drill = json.loads(DRILL.read_text(encoding="utf-8"))
+    uid = str(drill["service_uid"])
+    account = ("useradd", "--system", "--user-group", "--no-create-home", "--uid", uid)
+    root(*account, "pigloros")
     root("install", "-m", "0755", gateway, BINARY)
     root("install", "-m", "0644", str(SYSTEMD / JOURNAL_CONF.rsplit("/", 1)[1]), JOURNAL_CONF)
     root("install", "-m", "0644", str(SYSTEMD / PROVISION), f"{UNITS}/{PROVISION}")
-    service = str(pwd.getpwnam("pigloros").pw_uid)
-    tool = [credentials_tool, str(os.getuid()), service, work]
-    subprocess.run(tool, check=True, timeout=TIMEOUT)
     root("mkdir", "-p", "-m", "0700", CREDENTIALS)
     for name, source in FORK_CREDENTIALS.items():
         target = f"{CREDENTIALS}/{name}.cred"
         encrypt = ("systemd-creds", "encrypt", f"--name={name}", "--with-key=host")
-        root(*encrypt, f"{work}/{source}", target)
+        plain = pathlib.Path(work, source)
+        plain.write_bytes(bytes.fromhex(drill[source]))
+        root(*encrypt, str(plain), target)
 
 
 def journal(invocation: str, *namespace: str) -> str:
     match = f"_SYSTEMD_INVOCATION_ID={invocation}"
-    return attempt("journalctl", *namespace, "--no-pager", "--output=cat", match)
+    return output("journalctl", *namespace, "--no-pager", "--output=cat", match)
 
 
-def serve_and_check(what: str) -> None:
+def serve_and_check(what: str, fork: bool) -> None:
     root("systemctl", "start", UNIT)
     show = ("systemctl", "show", "--value", UNIT)
     pid = output(*show, "--property=MainPID").strip()
@@ -110,13 +115,18 @@ def serve_and_check(what: str) -> None:
     curl = ("nsenter", "--target", pid, "--net", "curl", "--silent")
     retry = ("--retry", "60", "--retry-delay", "1", "--retry-connrefused")
     root(*curl, "--fail", *retry, f"{ADDRESS}/health", stdout=subprocess.DEVNULL)
+    # The Fork socket is there exactly when the drop-in's command line runs.
+    check(exists(FORK_SOCKET) == fork, f"{what}: the Fork socket is wrong")
     status = ("--output", "/dev/null", "--write-out", "%{http_code}")
     check(output(*curl, *status, f"{ADDRESS}/v1/nowhere") == "404", "no 404")
 
     refused = f"{LINE}event=request req=1 method=GET route=other status=404"
     waited(lambda: journal(invocation, "--namespace=pigloros"), refused)
-    metrics = waited(lambda: attempt("cat", METRICS), "piglor_erasures_unfinished 0\n")
-    check('piglor_unavailable_total{reason="erasure-repeat"} 0\n' in metrics, "no reason")
+    reason = 'piglor_unavailable_total{reason="erasure-repeat"} 0\n'
+    metrics = waited(lambda: attempt("cat", METRICS), reason)
+    # Without Local erasure there is no driver, so neither gauge appears.
+    for gauge in ("piglor_erasures_unfinished", "piglor_erasure_oldest_age_seconds"):
+        check(gauge not in metrics, f"{gauge} is shown without Local erasure")
     owner = output("stat", "--format=%U %a", METRICS)
     check(owner == "pigloros 600\n", f"the metrics file is {owner}")
 
@@ -131,7 +141,7 @@ def serve_both_ways(mode: str, unit: str, profile: str, work: str) -> None:
     root("rm", "-rf", STATE)
     root("install", "-m", "0644", str(SYSTEMD / unit), f"{UNITS}/{UNIT}")
     root("systemctl", "daemon-reload")
-    serve_and_check(mode)
+    serve_and_check(mode, fork=False)
 
     root("systemctl", "start", PROVISION)
     shipped = (SYSTEMD / "drop-ins/local-fork-admission.conf").read_text(encoding="utf-8")
@@ -140,7 +150,7 @@ def serve_both_ways(mode: str, unit: str, profile: str, work: str) -> None:
     drop_in.write_text(shipped.replace("gateway-mode-local-v1", profile), encoding="utf-8")
     root("install", "-D", "-m", "0644", str(drop_in), DROP_IN)
     root("systemctl", "daemon-reload")
-    serve_and_check(f"{mode} with the Fork drop-in")
+    serve_and_check(f"{mode} with the Fork drop-in", fork=True)
     root("rm", DROP_IN)
 
 
@@ -154,9 +164,9 @@ def remove() -> None:
 
 
 def main() -> None:
-    gateway, credentials_tool = (str(pathlib.Path(a).resolve()) for a in sys.argv[1:3])
+    gateway = str(pathlib.Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory() as work:
-        install(gateway, credentials_tool, work)
+        install(gateway, work)
         try:
             for mode, unit, profile in MODES:
                 serve_both_ways(mode, unit, profile, work)

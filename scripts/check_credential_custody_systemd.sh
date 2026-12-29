@@ -155,6 +155,4 @@ refused 'the root ramfs shape of an unsupported host' provision_by_hand_as_root
 
 # The shipped serve units in both modes, without and with the Fork drop-in:
 # their lines reach the Gateway's own journal and the metrics file appears.
-cargo build -p pos-crypto --locked --example fork_admission_drill_credentials
-"$(dirname "$0")/check_gateway_telemetry_systemd.py" "${binary}" \
-  "$(dirname "${binary}")/examples/fork_admission_drill_credentials"
+"$(dirname "$0")/check_gateway_telemetry_systemd.py" "${binary}"

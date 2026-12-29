@@ -1,11 +1,8 @@
-//! Writes the Local Fork admission credentials that the systemd check of the
-//! serve units loads, under public test seeds. It isn't shipped.
-//!
-//! `fork_admission_drill_credentials <client-uid> <service-uid> <directory>`
-//! writes `FACR1.cbor`, `FAHK1.cbor` and `FCP1.cbor` into the directory.
+//! The Local Fork admission credentials that the systemd check of the serve
+//! units loads are the ones these public test seeds give.
 
 use std::error::Error;
-use std::path::Path;
+use std::fmt::Write as _;
 
 use ciborium::value::Value;
 use pos_core::fork_authentication::{
@@ -21,22 +18,22 @@ const ADAPTER: &str = "local-unix";
 const ADAPTER_SEED: [u8; 32] = [7; 32];
 const HOST_SEED: [u8; 32] = [8; 32];
 const REGISTRAR: &str = "piglor-gateway.local-fork-classifier/v1";
+/// The file the systemd check reads: the two user ids and each credential in
+/// hexadecimal.
+const COMMITTED: &str = include_str!("vectors/fork-admission-drill.json");
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [client, service, directory] = arguments.as_slice() else {
-        return Err(
-            "usage: fork_admission_drill_credentials <client-uid> <service-uid> <directory>".into(),
-        );
-    };
+/// The name of a credential file and the fields it encodes.
+type Credential = (&'static str, Vec<Value>);
+
+/// The three credentials for the accounts `client` and `service`.
+fn credentials(client: u32, service: u32) -> Result<[Credential; 3], Box<dyn Error>> {
     let principal = PrincipalRefV1::try_new([9; 16], "unix.test")?;
     let binding = LocalAccountBindingV1 {
-        uid: client.parse()?,
+        uid: client,
         principal: principal.clone(),
         owner: OwnerIdV1::from_static("owner"),
     };
-    let registry =
-        LocalAccountRegistryV1::new(ADAPTER.to_owned(), 2, vec![binding], service.parse()?)?;
+    let registry = LocalAccountRegistryV1::new(ADAPTER.to_owned(), 2, vec![binding], service)?;
     let adapter = ForkAuthenticationAdapterSigningKeyV1::from_seed(ADAPTER_SEED)?;
     let policy = ForkAuthenticationPolicyV1::new(vec![ForkAuthenticationAdapterPolicyV1 {
         adapter_id: ADAPTER.to_owned(),
@@ -54,7 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let number = |value: u32| Value::Integer(value.into());
     let bytes = |value: &[u8]| Value::Bytes(value.to_vec());
     let account = Value::Array(vec![
-        number(client.parse()?),
+        number(client),
         bytes(principal.encode()?.as_slice()),
         text("owner"),
     ]);
@@ -74,14 +71,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         text(REGISTRAR),
         Value::Array(vec![bytes(&source.to_canonical_cbor())]),
     ];
-    for (name, fields) in [
+    Ok([
         ("FACR1.cbor", facr1),
         ("FAHK1.cbor", fahk1),
         ("FCP1.cbor", fcp1),
-    ] {
+    ])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").ok();
+        text
+    })
+}
+
+#[test]
+fn the_committed_drill_credentials_are_current() -> Result<(), Box<dyn Error>> {
+    let committed: serde_json::Value = serde_json::from_str(COMMITTED)?;
+    let uid = |name: &str| committed[name].as_u64().map(u32::try_from);
+    let client = uid("client_uid").ok_or("no client uid")??;
+    let service = uid("service_uid").ok_or("no service uid")??;
+    for (name, fields) in credentials(client, service)? {
         let mut encoded = Vec::new();
         ciborium::into_writer(&Value::Array(fields), &mut encoded)?;
-        std::fs::write(Path::new(directory).join(name), encoded)?;
+        assert_eq!(
+            committed[name].as_str(),
+            Some(hex(&encoded).as_str()),
+            "{name}"
+        );
     }
     Ok(())
 }
