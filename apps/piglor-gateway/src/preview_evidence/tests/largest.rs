@@ -234,6 +234,19 @@ async fn a_fork_runs_and_is_checked_in_commands_that_let_others_in() -> TestResu
             times.of(name).sum::<Duration>(),
         )?;
     }
+    let slow: Vec<(usize, Duration)> = times
+        .of("check")
+        .enumerate()
+        .filter(|(_, took)| *took > CHECK_COMMAND)
+        .collect();
+    writeln!(
+        printed,
+        "{} of {checks} check calls took over {CHECK_COMMAND:?}, the first: {:?}",
+        slow.len(),
+        &slow[..slow.len().min(20)],
+    )?;
+    let slowest = slow.iter().max_by_key(|call| call.1);
+    writeln!(printed, "the slowest check call, by position: {slowest:?}")?;
     writeln!(printed, "another request waited at most {longest_wait:?}")?;
     writeln!(
         printed,

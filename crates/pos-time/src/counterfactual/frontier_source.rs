@@ -52,10 +52,8 @@ pub struct RecordedGraphScanV1 {
     step_rows: usize,
     read: usize,
     after: Option<DependencyPageCursorV1>,
-    edge_total: usize,
+    edge_total: Option<usize>,
     nodes: Vec<DependencyGraphNodeV1>,
-    /// Whether the nodes were checked.
-    checked: bool,
     edges_seen: usize,
     check: Option<DependencyEdgeCheckV1>,
     digest: Option<[u8; 32]>,
@@ -71,23 +69,11 @@ enum ScanNextV1 {
     Done([u8; 32]),
 }
 
-/// What one step has read and checked.
+/// What one step has read.
 #[derive(Default)]
 struct StepReadV1 {
     rows: usize,
     bytes: usize,
-}
-
-impl StepReadV1 {
-    /// Count the check of `node` in this step, unless the step is full.
-    const fn take(&mut self, node: &DependencyGraphNodeV1, step_rows: usize) -> bool {
-        let fits = self.rows < step_rows && self.bytes < MAX_GRAPH_SCAN_BYTES_V1;
-        if fits {
-            self.rows += 1;
-            self.bytes += node.node.owner_id.len() + 32 * node.input_digests.len() + NODE_ROW_BYTES;
-        }
-        fits
-    }
 }
 
 impl RecordedGraphScanV1 {
@@ -98,9 +84,8 @@ impl RecordedGraphScanV1 {
             step_rows: step_rows.clamp(1, MAX_GRAPH_SCAN_ROWS_V1),
             read: 0,
             after: None,
-            edge_total: 0,
+            edge_total: None,
             nodes: Vec::new(),
-            checked: false,
             edges_seen: 0,
             check: None,
             digest: None,
@@ -286,21 +271,19 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             return Ok(scan.digest);
         }
         let reads = scope_reads(plan, self.generation);
-        // Asked in every step, so that a step that reads no page still answers
-        // with the store's error.
-        let mut total = 0_u64;
-        for read in reads {
-            let edges = self.port.count_dependency_edges(read.scope)?;
-            total = total.saturating_add(edges);
+        if scan.edge_total.is_none() {
+            let mut total = 0_u64;
+            for read in reads {
+                let edges = self.port.count_dependency_edges(read.scope)?;
+                total = total.saturating_add(edges);
+            }
+            scan.edge_total = Some(usize::try_from(total).unwrap_or(usize::MAX));
         }
-        scan.edge_total = usize::try_from(total).unwrap_or(usize::MAX);
         let mut step = StepReadV1::default();
         loop {
             let read = reads[scan.read % reads.len()];
             let next = if scan.read < NODE_READS {
                 self.scan_nodes(read, scan, &mut step)?
-            } else if !scan.checked {
-                self.check_nodes(plan, scan, &mut step)?
             } else {
                 self.scan_edges(plan, read, scan, &mut step)?
             };
@@ -315,24 +298,6 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         }
     }
 
-    /// Check the next of the nodes read, as many as this step may still take.
-    fn check_nodes(
-        &self,
-        plan: &CounterfactualPlanV1,
-        scan: &mut RecordedGraphScanV1,
-        step: &mut StepReadV1,
-    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
-        let mut check = self.edge_check(plan, scan)?;
-        let step_rows = scan.step_rows;
-        scan.checked = check.check_nodes(plan, |node| step.take(node, step_rows))?;
-        scan.check = Some(check);
-        Ok(if scan.checked {
-            ScanNextV1::Page
-        } else {
-            ScanNextV1::Later
-        })
-    }
-
     /// The edge check of the nodes read, built once they are all there.
     fn edge_check(
         &self,
@@ -342,7 +307,8 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         scan.check.take().map_or_else(
             || {
                 let nodes = std::mem::take(&mut scan.nodes);
-                DependencyEdgeCheckV1::start(plan, self.bounds, nodes, scan.edge_total)
+                let total = scan.edge_total.unwrap_or_default();
+                DependencyEdgeCheckV1::start(plan, self.bounds, nodes, total)
             },
             Ok,
         )

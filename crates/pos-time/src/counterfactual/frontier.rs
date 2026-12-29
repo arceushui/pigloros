@@ -65,25 +65,29 @@ pub fn affected_presentation_outputs_v1(
 #[must_use]
 pub fn dependency_graph_digest_v1(graph: &ValidatedDependencyGraphV1) -> [u8; 32] {
     let edges = graph.edge_digests();
-    let mut hasher = dependency_graph_header(graph.plan_digest(), graph.nodes().len());
-    for node in graph.nodes() {
-        hash_node(&mut hasher, node);
-    }
-    hasher.update(&length(edges.len()));
+    let mut hasher = dependency_graph_hasher(graph.plan_digest(), graph.nodes(), edges.len());
     for digest in edges {
         hasher.update(digest);
     }
     *hasher.finalize().as_bytes()
 }
 
-/// The graph digest up to its nodes: [`hash_node`] adds each of the `nodes`
-/// nodes, and then the edge count and each edge digest follow, in edge order.
-pub(super) fn dependency_graph_header(plan_digest: [u8; 32], nodes: usize) -> blake3::Hasher {
+/// The graph digest up to its edges: each of the `edges` edge digests follows,
+/// in edge order.
+pub(super) fn dependency_graph_hasher(
+    plan_digest: [u8; 32],
+    nodes: &[DependencyGraphNodeV1],
+    edges: usize,
+) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DEPENDENCY_GRAPH_DIGEST_DOMAIN_V1);
     hasher.update(&[0]);
     hasher.update(&plan_digest);
-    hasher.update(&length(nodes));
+    hasher.update(&length(nodes.len()));
+    for node in nodes {
+        hash_node(&mut hasher, node);
+    }
+    hasher.update(&length(edges));
     hasher
 }
 
@@ -217,7 +221,7 @@ fn owner_frontier(node: &DependencyGraphNodeV1, affected: &BTreeSet<[u8; 32]>) -
     }
 }
 
-pub(super) fn hash_node(hasher: &mut blake3::Hasher, node: &DependencyGraphNodeV1) {
+fn hash_node(hasher: &mut blake3::Hasher, node: &DependencyGraphNodeV1) {
     // Node origin is omitted because the plan's parent cut tick determines it.
     let coordinate = &node.node;
     hasher.update(&coordinate.tick.to_be_bytes());
@@ -235,6 +239,6 @@ pub(super) fn hash_node(hasher: &mut blake3::Hasher, node: &DependencyGraphNodeV
     hasher.update(&node.provenance_digest);
 }
 
-pub(super) const fn length(count: usize) -> [u8; 8] {
+const fn length(count: usize) -> [u8; 8] {
     (count as u64).to_be_bytes()
 }
