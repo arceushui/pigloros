@@ -245,7 +245,7 @@ jobs:
       # proves its own unmutated scratch copy before reporting caught mutants.
       # Each mutant retains the owning-package test selection used on main;
       # One worker retains four harness threads without competing with another
-      # owning-package suite or compiler on this runner. At most sixteen shards
+      # owning-package suite or compiler on this runner. At most twenty-four shards
       # retain the full selection and unchanged watchdogs; at most eight run
       # together.
       # Run mutants in changed lines: --timeout also bounds each run's

@@ -108,7 +108,7 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "3f4e07a73639464dbc4d1ed5b0fc85270f685af3e97196ec7f88c468d654ec52"
+PLANNER_SHA256 = "e9df9dc1f5de5ea6e9ab569dbc830d66f1e61a7bf2194a250f2b2ef2165ed7fb"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
@@ -1308,7 +1308,7 @@ class ShardPlannerTests(unittest.TestCase):
     def check_plan(self, counts: dict[str, int]) -> list[list[tuple[str, int, int]]]:
         """Every mutant lands in exactly one slice of its own package."""
         shards = PLANNER.pack_shards(mutants_of(*counts.items()))
-        self.assertLessEqual(len(shards), 16)
+        self.assertLessEqual(len(shards), 24)
         covered: dict[str, list[int]] = {}
         for runs in shards:
             self.assertTrue(runs)
@@ -1342,18 +1342,18 @@ class ShardPlannerTests(unittest.TestCase):
     def test_small_packages_share_shards_beside_big_ones(self) -> None:
         for name, counts, shards, largest in (
             ("one big, fifteen small",
-             {"big": 150, **{f"p{i:02d}": 1 for i in range(15)}}, 15, 21),
+             {"big": 150, **{f"p{i:02d}": 1 for i in range(15)}}, 23, 16),
             ("two big, fourteen small",
-             {"a": 60, "b": 60, **{f"p{i:02d}": 2 for i in range(14)}}, 15, 21),
+             {"a": 60, "b": 60, **{f"p{i:02d}": 2 for i in range(14)}}, 19, 16),
             ("one package", {"a": 150}, 15, 16),
-            ("one large package", {"a": 1038}, 16, 71),
-            ("eighteen packages", {f"p{i:02d}": 5 for i in range(18)}, 9, 22),
-            ("forty-three packages", {f"p{i:02d}": 1 for i in range(43)}, 15, 21),
+            ("one large package", {"a": 1038}, 24, 50),
+            ("eighteen packages", {f"p{i:02d}": 5 for i in range(18)}, 18, 11),
+            ("forty-three packages", {f"p{i:02d}": 1 for i in range(43)}, 22, 14),
             # One package more than the shards: cut some, leave no shard idle.
-            ("seventeen of forty", {f"p{i:02d}": 40 for i in range(17)}, 16, 64),
-            ("seventeen of thirty", {f"p{i:02d}": 30 for i in range(17)}, 16, 53),
-            ("thirty-three of twenty-five",
-             {f"p{i:02d}": 25 for i in range(33)}, 16, 80),
+            ("twenty-five of forty", {f"p{i:02d}": 40 for i in range(25)}, 24, 64),
+            ("twenty-five of thirty", {f"p{i:02d}": 30 for i in range(25)}, 24, 53),
+            ("forty-nine of twenty-five",
+             {f"p{i:02d}": 25 for i in range(49)}, 24, 80),
         ):
             with self.subTest(case=name):
                 plan = self.check_plan(counts)
@@ -1361,16 +1361,16 @@ class ShardPlannerTests(unittest.TestCase):
                     (len(plan), max(self.load(runs, counts) for runs in plan)),
                     (shards, largest),
                 )
-                if len(plan) < 16:
+                if len(plan) < 24:
                     for runs in plan:
                         self.assertLessEqual(sum(
                             counts[package] > 10 * of for package, _, of in runs
                         ), 1)
 
-    def test_one_package_takes_one_shard_per_ten_mutants_up_to_sixteen(self) -> None:
+    def test_one_package_takes_one_shard_per_ten_mutants_up_to_the_limit(self) -> None:
         for total, shards in (
-            (1, 1), (10, 1), (11, 2), (21, 3), (150, 15), (160, 16), (161, 15),
-            (1038, 16),
+            (1, 1), (10, 1), (11, 2), (21, 3), (150, 15), (160, 16), (161, 17),
+            (240, 24), (241, 22), (1038, 24),
         ):
             with self.subTest(total=total):
                 self.assertEqual(len(self.check_plan({"a": total})), shards)
@@ -1382,29 +1382,29 @@ class ShardPlannerTests(unittest.TestCase):
                 f"p{index:02d}": generator.choice(
                     (1, 2, 9, 10, 11, generator.randint(1, 60), generator.randint(1, 400)),
                 )
-                for index in range(generator.randint(1, 45))
+                for index in range(generator.randint(1, 65))
             }
             total, packages = sum(counts.values()), len(counts)
-            # With every slice at most `size` mutants there are at most sixteen
+            # With every slice at most `size` mutants there are at most twenty-four
             # runs more than packages, and the heaviest-first spread ends within
             # one run of the even split.
-            size = max(10, -(-total // 16))
-            bound = -(-(total + 6 * packages) // 16) + size + 12
+            size = max(10, -(-total // 24))
+            bound = -(-(total + 6 * packages) // 24) + size + 12
             unsplit, _ = PLANNER.spread(
-                [(6 + count, package, 0, 1) for package, count in counts.items()], 16,
+                [(6 + count, package, 0, 1) for package, count in counts.items()], 24,
             )
             with self.subTest(trial=trial, counts=counts):
                 plan = self.check_plan(counts)
                 largest = max(self.load(runs, counts) for runs in plan)
                 self.assertLessEqual(largest, bound)
                 self.assertLessEqual(largest, max(16, unsplit))
-                # Leaving shards idle never costs load: sixteen would not help.
-                if len(plan) < 16:
+                # Leaving shards idle never costs load: twenty-four would not help.
+                if len(plan) < 24:
                     units = [
                         (self.load([run], counts), *run) for runs in plan for run in runs
                     ]
                     self.assertLessEqual(
-                        largest, max(16, PLANNER.spread(units, 16)[0]),
+                        largest, max(16, PLANNER.spread(units, 24)[0]),
                     )
 
     def test_plan_publishes_the_listing_and_the_matrix(self) -> None:
@@ -1467,7 +1467,7 @@ class ShardPlannerTests(unittest.TestCase):
                 self.assertEqual(outputs, {})
 
     def test_shards_together_write_every_planned_run(self) -> None:
-        counts = {f"p{index:02d}": 3 for index in range(19)}
+        counts = {f"p{index:02d}": 3 for index in range(27)}
         mutants = mutants_of(*counts.items())
         planned = PLANNER.pack_shards(mutants)
         self.assertTrue(any(len(runs) > 1 for runs in planned))
