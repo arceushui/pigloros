@@ -713,7 +713,7 @@ fn node_gaps<'g>(
         node.input_digests
             .iter()
             .zip(present)
-            .filter(|(_, &present)| !present)
+            .filter(|&(_, &present)| !present)
             .map(move |(source, _)| gap(node, Some(*source))),
     )
 }
