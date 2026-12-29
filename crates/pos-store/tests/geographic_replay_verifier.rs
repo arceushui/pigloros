@@ -355,6 +355,10 @@ fn sqlite_replay_verifier_refuses_each_altered_event_column() {
         ));
     };
 
+    // The schema holds only version 1, so the row is written around its check.
+    inspection
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .test_ok();
     change("UPDATE events SET schema_version = 2");
     refused();
     change("UPDATE events SET schema_version = 1");

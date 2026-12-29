@@ -2801,6 +2801,10 @@ fn sqlite_cell_retry_over_another_schema_version_has_an_unknown_outcome() {
         .is_accepted());
 
     let inspection = rusqlite::Connection::open(path).test_ok();
+    // The schema holds only version 1, so the row is written around its check.
+    inspection
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .test_ok();
     assert_eq!(
         inspection
             .execute("UPDATE events SET schema_version = 2", [])
