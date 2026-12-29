@@ -96,6 +96,14 @@ impl Served {
     pub fn exit(&mut self) -> Result<ExitStatus, Box<dyn std::error::Error>> {
         let deadline = Instant::now() + WAIT;
         while self.read_line(deadline)? {}
-        Ok(self.child.wait()?)
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err("waited too long for the Gateway to end".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
