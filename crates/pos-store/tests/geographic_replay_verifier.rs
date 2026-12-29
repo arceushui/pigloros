@@ -313,3 +313,52 @@ fn sqlite_replay_verifier_reports_altered_sealed_bytes_as_bad_evidence() {
         Err(pos_core::CoreError::GeographicAdmissionValidationFailed)
     ));
 }
+
+/// The schema version and the stored hash of the Event are each enough to
+/// refuse, with every other column as admitted.
+#[test]
+fn sqlite_replay_verifier_refuses_each_altered_event_column() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline_at(path, "altered-event-columns", entity);
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
+    pair(&mut store, timeline.id(), entity);
+    let admitted = request(timeline.id(), entity, ([4; 32], [5; 32]));
+    let payload_hash = pos_crypto::chain::hash_payload(admitted.payload());
+    let accepted = store.admit_geo_location(admitted).test_ok();
+    let event_id = accepted.event_id().test_ok();
+    let inspection = rusqlite::Connection::open(path).test_ok();
+    let snapshot_cbor: Vec<u8> = inspection
+        .query_row(
+            "SELECT snapshot_cbor FROM geographic_admission_snapshots WHERE event_id = ?1",
+            [event_id.to_string()],
+            |row| row.get(0),
+        )
+        .test_ok();
+    let evidence = GeoLocationReplayEvidenceV1::new(
+        timeline.id(),
+        event_id,
+        accepted.event_seq().test_ok(),
+        payload_hash,
+        pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(snapshot_cbor)),
+    );
+    let change = |sql: &str| {
+        assert_eq!(inspection.execute(sql, []).test_ok(), 1, "{sql}");
+    };
+    let refused = || {
+        assert!(matches!(
+            store.verify_v1_event_snapshot_link(evidence),
+            Err(pos_core::CoreError::GeographicAdmissionValidationFailed)
+        ));
+    };
+
+    change("UPDATE events SET schema_version = 2");
+    refused();
+    change("UPDATE events SET schema_version = 1");
+    store.verify_v1_event_snapshot_link(evidence).test_ok();
+    change("UPDATE events SET payload_hash = zeroblob(32)");
+    refused();
+}
