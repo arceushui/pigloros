@@ -463,6 +463,10 @@ PREFLIGHT_POLICY_STEPS = {
             "name": "Test the web package script and units",
             "run": "python scripts/test_package_web.py",
         },
+        {
+            "name": "Test the Gateway package script",
+            "run": "python scripts/test_package_gateway.py",
+        },
     ),
     "source-policies": (
         {

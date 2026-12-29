@@ -6,7 +6,7 @@
   "profiles": [
     {
       "mode_profile_id": "gateway-mode-air-gapped-v1",
-      "semantic_version": "2.0.0",
+      "semantic_version": "3.0.0",
       "mode": "air-gapped",
       "network_allowed": false,
       "ingress": [
@@ -19,11 +19,12 @@
         "network-features-granted",
         "no-network-ledger-source",
         "store-mode-binding",
-        "air-gapped-no-route"
+        "air-gapped-no-route",
+        "bundle-closure-verified"
       ],
       "revocation_freshness": "current-by-construction",
       "registration_profile_id": "live-air-gapped-v1",
-      "previous_mode_profile_digest": "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5"
+      "previous_mode_profile_digest": "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb"
     },
     {
       "mode_profile_id": "gateway-mode-local-v1",

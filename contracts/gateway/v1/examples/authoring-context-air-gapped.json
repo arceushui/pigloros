@@ -15,14 +15,14 @@
       "generation": 2,
       "redaction_generation": 0,
       "provenance": {
-        "digest": "392c77369bd78ac99aad19f9132066836f86852b3f20397122b722fe9217558b",
+        "digest": "66347065c11b2b9874f274665a9d2c4b99026ff1173137cec0f24c9826d83f68",
         "origin": "host-derived"
       },
       "mode_profile": {
         "profile_kind": "gateway-mode-v1",
         "mode_profile_id": "gateway-mode-air-gapped-v1",
         "mode": "air-gapped",
-        "mode_profile_digest": "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb",
+        "mode_profile_digest": "09d0fc3872c49eb16de3260541d298292504b484b7e9dde442d8a31643957bd1",
         "binding_epoch": 1
       },
       "execution_profile": {

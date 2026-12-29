@@ -46,8 +46,6 @@ PRINCIPAL_CREDENTIALS = (
     "pigloros.local-erasure-bundle-signature",
     "pigloros.release-trust",
 )
-# A public test seed, which no production host admits.
-OPERATOR_SEED = str(ROOT / "fixtures/conformance/trust/operator.seed")
 PASSPHRASE = "drill"
 ERASURE_CREDENTIALS = (
     "pigloros.local-erasure-bundle",
@@ -227,6 +225,9 @@ def set_up_local_erasure(
     def tool(*arguments: str) -> str:
         return run(signer_tool, *arguments, capture_output=True, text=True).stdout.split()[-1]
 
+    # A key of this run: the Gateway refuses the public test keys.
+    operator_seed = f"{work}/operator.seed"
+    pathlib.Path(operator_seed).write_text(f"{os.urandom(32).hex()}\n", encoding="ascii")
     bundle_key = f"{work}/bundle.pem"
     code, output = at_terminal(
         [signer_tool, "generate-key", "--out", bundle_key],
@@ -238,14 +239,14 @@ def set_up_local_erasure(
     valid_through = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 30 * 86400))
     genesis_digest = tool(
         "trust-snapshot",
-        *("--operator-key", OPERATOR_SEED),
+        *("--operator-key", operator_seed),
         *("--bundle-root", f"{root_id}={bundle_root}"),
         *("--policy-id", "pigloros-local", "--epoch", "1"),
         *("--valid-through", valid_through, "--out", genesis),
     )
     anchor = (
         'policy_id = "pigloros-local"\n'
-        f'operator_public_key = "{tool("public-key", "--key", OPERATOR_SEED)}"\n'
+        f'operator_public_key = "{tool("public-key", "--key", operator_seed)}"\n'
         f'genesis_digest = "{genesis_digest}"\n'
         f'deployment_scope = "{mode}"\n'
     )
