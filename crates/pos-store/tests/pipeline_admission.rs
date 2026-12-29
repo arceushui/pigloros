@@ -2511,6 +2511,18 @@ fn the_visible_prefix_alone_refuses_a_folded_declaration() {
         let third = scheduled_after(&second, 3, 7);
         let valid = folded_declaration(store.as_ref(), &third, Vec::new());
         let repeated = with_node(&valid, ingress);
+        // The node of the earlier Tick sorts first, which moves the fold nodes
+        // up by one, so the refusal is left to the recorded prefix alone.
+        let mut fold = valid.fold().clone();
+        let named = fold.checkpoints.iter_mut().chain(fold.history.iter_mut());
+        named.for_each(|index| *index += 1);
+        let repeated = FactualTickDependenciesV1::new(
+            repeated.tick(),
+            repeated.record().clone(),
+            repeated.output_bindings().to_vec(),
+            repeated.event_nodes().to_vec(),
+            fold,
+        );
         let case = "node repeated from an earlier Tick";
         assert_refused(name, case, store.as_mut(), &third, repeated, &invalid);
         commit_declared(store.as_mut(), &third, valid);
