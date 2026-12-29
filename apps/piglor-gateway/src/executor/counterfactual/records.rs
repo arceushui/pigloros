@@ -405,6 +405,9 @@ macro_rules! payload_methods {
     };
 }
 
+// Declared after `payload_methods`, which it uses.
+pub mod replay;
+
 pub(super) fn put_ulid(out: &mut Vec<u8>, ulid: &Ulid) {
     cbor::text(out, &ulid.to_string());
 }
