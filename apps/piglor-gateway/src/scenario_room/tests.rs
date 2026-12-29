@@ -496,6 +496,16 @@ mod served {
                 "admission-rejected",
             ),
             (
+                with(|d| {
+                    d["plugins"] = json!([
+                        {"plugin_id": "gateway-world-actions", "version": "0.1.0"},
+                        {"plugin_id": "society-area-a", "version": "0.2.0"},
+                    ]);
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "admission-rejected",
+            ),
+            (
                 with(|d| d["governance_ref"] = json!(ACTOR)),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "admission-rejected",

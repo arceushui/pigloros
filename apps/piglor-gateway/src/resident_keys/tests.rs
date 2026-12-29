@@ -1299,3 +1299,23 @@ fn a_database_that_is_held_alone_is_not_opened() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_newer_database_keeps_its_own_message() -> TestResult {
+    let directory = private_directory()?;
+    let path = directory.path().join("gateway.db");
+    let database = path.to_str().ok_or("a path that isn't text")?;
+    drop(SqliteStore::open(database)?);
+    rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 3")?;
+    let refused = open_database(database)
+        .err()
+        .ok_or("the newer database opened")?;
+    let message = "the database is newer than this program: its store version is 3";
+    assert_eq!(refused.to_string(), message);
+    // It is refused before anything is written.
+    assert!(matches!(
+        refused.refused(),
+        ResidentCommandErrorV1::Refused(_)
+    ));
+    Ok(())
+}

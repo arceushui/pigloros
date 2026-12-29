@@ -153,6 +153,19 @@ pub enum GatewayModeErrorV1 {
          omits it"
     )]
     PrincipalNetworkRefused,
+    /// The database has another store version.
+    #[error(transparent)]
+    StoreVersion(#[from] pos_core::StoreVersionRefusalV1),
+}
+
+impl GatewayModeErrorV1 {
+    /// A failed store open: a version refusal keeps its message.
+    pub(crate) fn from_open(error: pos_core::CoreError) -> Self {
+        error.into_store_version().map_or(
+            Self::Store(pos_core::GatewayModeBindingErrorV1::Unavailable),
+            Self::StoreVersion,
+        )
+    }
 }
 
 /// The closed set of compiled Gateway execution-mode profile identifiers.
@@ -1125,6 +1138,8 @@ pub(crate) const fn refuse_air_gapped(
 /// The non-blocking advisory lock on `<sqlite-path>.gateway-mode.lock`
 /// (ADR-134 §8): `serve` and every offline writer hold it shared for their
 /// lifetime; `migrate-mode` holds it exclusive. Neither waits.
+///
+/// Taking it refuses a database of another store version, and one whose version cannot be read.
 #[derive(Debug)]
 pub struct GatewayModeStoreLockV1 {
     _file: std::fs::File,
@@ -1135,8 +1150,11 @@ impl GatewayModeStoreLockV1 {
     ///
     /// # Errors
     /// Returns [`GatewayModeErrorV1::StoreLockUnavailable`] while
-    /// `migrate-mode` holds it or when the lock file cannot be opened, and
-    /// [`GatewayModeErrorV1::UnsupportedPlatform`] off Linux.
+    /// `migrate-mode` holds it or when the lock file cannot be opened,
+    /// [`GatewayModeErrorV1::UnsupportedPlatform`] off Linux,
+    /// [`GatewayModeErrorV1::StoreVersion`] for a database of another store
+    /// version, and [`GatewayModeErrorV1::Store`] when the version cannot be
+    /// read.
     pub fn shared(sqlite_path: &str) -> Result<Self, GatewayModeErrorV1> {
         Self::acquire(sqlite_path, false)
     }
@@ -1145,8 +1163,8 @@ impl GatewayModeStoreLockV1 {
     ///
     /// # Errors
     /// Returns [`GatewayModeErrorV1::StoreLockUnavailable`] while any
-    /// other holder exists or when the lock file cannot be opened, and
-    /// [`GatewayModeErrorV1::UnsupportedPlatform`] off Linux.
+    /// other holder exists or when the lock file cannot be opened, else the
+    /// other [`Self::shared`] refusals.
     pub fn exclusive(sqlite_path: &str) -> Result<Self, GatewayModeErrorV1> {
         Self::acquire(sqlite_path, true)
     }
@@ -1179,6 +1197,12 @@ impl GatewayModeStoreLockV1 {
                     locked.ok().map(|()| Self { _file: file })
                 })
                 .ok_or(GatewayModeErrorV1::StoreLockUnavailable)
+        })
+        .and_then(|lock| {
+            // Commands take this lock before the store, so they report the refusal.
+            pos_store::sqlite::SqliteStore::refuse_other_store_version(sqlite_path)
+                .map(|()| lock)
+                .map_err(GatewayModeErrorV1::from_open)
         })
     }
 }
@@ -1298,9 +1322,7 @@ pub fn migrate_gateway_mode_v1(
     .and_then(|()| GatewayModeMigrationV1::authorize(from, to))
     .and_then(|migration| {
         pos_store::sqlite::SqliteStore::open(sqlite_path)
-            .map_err(|_| {
-                GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unavailable)
-            })
+            .map_err(GatewayModeErrorV1::from_open)
             .and_then(|mut store| migration.apply(&mut store))
     });
     drop(lock);

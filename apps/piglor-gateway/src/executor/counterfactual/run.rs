@@ -31,6 +31,7 @@ use pos_core::{
     EntityId, Event, EventReadBounds, FactualPrefixReadPortV1, ForkGenerationV1, Hash,
     InvalidationConflictV1, Kind, Seq, SeqRange, TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1,
 };
+use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
     CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1,
@@ -68,24 +69,36 @@ pub(super) const PREFIX_READ_BOUNDS: EventReadBounds = EventReadBounds::new_with
 
 /// The registry consent gate of one Fork run.
 ///
-/// It refuses every draft once either claimed consent no longer stands, and
-/// while both stand it permits a draft only for an entity in its permitted
-/// set. It checks no modality and no expiry.
+/// It refuses every draft once either claimed consent no longer stands. While
+/// both stand it permits a draft about the acting entity, and a society area
+/// signal about one of the other participants it lists. It checks no modality
+/// and no expiry.
 #[derive(Debug)]
 pub struct ForkConsentGateV1 {
     standing: AtomicBool,
-    permitted: BTreeSet<EntityId>,
+    actor: EntityId,
+    others: BTreeSet<EntityId>,
 }
 
 impl ForkConsentGateV1 {
-    /// Build a gate that permits drafts about `permitted`, with both consents
-    /// standing.
+    /// Build a gate for drafts about `actor` and area signals about `others`,
+    /// with both consents standing.
     #[must_use]
-    pub fn new(permitted: impl IntoIterator<Item = EntityId>) -> Self {
+    pub fn new(actor: EntityId, others: impl IntoIterator<Item = EntityId>) -> Self {
         Self {
             standing: AtomicBool::new(true),
-            permitted: permitted.into_iter().collect(),
+            actor,
+            others: others.into_iter().collect(),
         }
+    }
+
+    /// Whether a draft of `event_type` about `subject` is permitted while both
+    /// consents stand.
+    fn permits(&self, subject: EntityId, event_type: &Kind) -> bool {
+        let area_signal = SocietyArea::all()
+            .iter()
+            .any(|area| area.event_type() == event_type.as_str());
+        subject == self.actor || (area_signal && self.others.contains(&subject))
     }
 
     /// Record whether both claimed consents stand, as the guarded check read
@@ -111,13 +124,13 @@ impl ConsentGate for ForkConsentGateV1 {
         &self,
         _timeline_id: TimelineId,
         subject: EntityId,
-        _event_type: &Kind,
+        event_type: &Kind,
         _timeline_head: u64,
         _now_secs: u64,
     ) -> Result<(), ConsentError> {
         if !self.standing.load(Ordering::SeqCst) {
             Err(ConsentError::Revoked)
-        } else if self.permitted.contains(&subject) {
+        } else if self.permits(subject, event_type) {
             Ok(())
         } else {
             Err(ConsentError::NoConsent)

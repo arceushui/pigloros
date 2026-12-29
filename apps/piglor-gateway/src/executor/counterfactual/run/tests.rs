@@ -25,6 +25,7 @@ use pos_core::{
     FactualPrefixReadPortV1, PipelineContractErrorV1, PipelineSecurityRevisionsV1, Plugin,
     PluginId, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, WallTime,
 };
+use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1, FrozenArtifactAvailabilityV1,
     InterventionDecisionV1, MAX_INTERVENTION_VALUE_BYTES_V1,
@@ -573,9 +574,8 @@ fn fork_lab(
 
 /// The lab over a store whose Fork `runtime` is restored for.
 fn lab_over(store: MemoryStore, runtime: PluginRegistry, fork: TimelineId) -> TestResult<Lab> {
-    let consent = Arc::new(ForkConsentGateV1::new([EntityId::from_ulid(Ulid::from(
-        ENTITY,
-    ))]));
+    let actor = EntityId::from_ulid(Ulid::from(ENTITY));
+    let consent = Arc::new(ForkConsentGateV1::new(actor, []));
     let registry = runtime.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&consent));
     Ok(Lab {
         values: Held::Assigned,
@@ -1187,19 +1187,36 @@ fn authorize(gate: &ForkConsentGateV1, subject: EntityId) -> Result<(), ConsentE
 
 #[test]
 fn the_gate_permits_a_listed_entity_while_the_consents_stand() {
-    let gate = ForkConsentGateV1::new([entity(1)]);
+    let gate = ForkConsentGateV1::new(entity(1), []);
     assert_eq!(authorize(&gate, entity(1)), Ok(()));
 }
 
 #[test]
+fn the_gate_permits_only_area_signals_about_another_participant() {
+    let gate = ForkConsentGateV1::new(entity(1), [entity(2)]);
+    let draft = |subject: EntityId, event_type: &str| {
+        gate.authorize_event(TimelineId::new(), subject, &Kind::new(event_type), 0, 0)
+    };
+    for area in SocietyArea::all() {
+        assert_eq!(draft(entity(2), area.event_type()), Ok(()));
+        let unlisted = draft(entity(3), area.event_type());
+        assert_eq!(unlisted, Err(ConsentError::NoConsent));
+    }
+    for other in ["society.signal", "agent.event"] {
+        assert_eq!(draft(entity(2), other), Err(ConsentError::NoConsent));
+        assert_eq!(draft(entity(1), other), Ok(()));
+    }
+}
+
+#[test]
 fn the_gate_refuses_an_entity_it_does_not_list() {
-    let gate = ForkConsentGateV1::new([entity(1)]);
+    let gate = ForkConsentGateV1::new(entity(1), []);
     assert_eq!(authorize(&gate, entity(2)), Err(ConsentError::NoConsent));
 }
 
 #[test]
 fn the_gate_refuses_every_draft_once_a_consent_is_gone() {
-    let gate = ForkConsentGateV1::new([entity(1)]);
+    let gate = ForkConsentGateV1::new(entity(1), []);
     gate.set_standing(false);
     assert_eq!(authorize(&gate, entity(1)), Err(ConsentError::Revoked));
     gate.set_standing(true);
@@ -1208,7 +1225,7 @@ fn the_gate_refuses_every_draft_once_a_consent_is_gone() {
 
 #[test]
 fn the_gate_never_issues_a_capability_token() {
-    let gate = ForkConsentGateV1::new([entity(1)]);
+    let gate = ForkConsentGateV1::new(entity(1), []);
     let issued = gate.check_consent(
         TimelineId::new(),
         entity(1),

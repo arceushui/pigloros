@@ -177,3 +177,21 @@ fn a_serving_store_refuses_changes_but_answers_status() -> TestResult {
     );
     Ok(())
 }
+
+/// The lock check can miss a refusal, when the database stays busy; the open then keeps it.
+#[test]
+fn a_refusal_the_lock_missed_keeps_its_message() -> TestResult {
+    let locked = tempfile::tempdir()?;
+    let lock = GatewayModeStoreLockV1::shared(&store_in(&locked, None)?);
+    let directory = tempfile::tempdir()?;
+    let newer = store_in(&directory, None)?;
+    rusqlite::Connection::open(&newer)?.execute_batch("PRAGMA user_version = 3")?;
+    let refused = super::bound_store(lock, &newer)
+        .err()
+        .ok_or("the newer database opened")?;
+    assert_eq!(
+        refused.to_string(),
+        "the database is newer than this program: its store version is 3"
+    );
+    Ok(())
+}
