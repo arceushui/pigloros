@@ -411,13 +411,16 @@ impl Gateway {
     ) -> Self {
         let ids = LaunchPluginIdsV1::fresh();
         let (gateway, launched) = self.composing_serve(ids, registration, bodies, profile_id, gate);
-        gateway.with_release_forks(launched)
-    }
-
-    /// Non-Linux builds serve no Forks.
-    #[cfg(not(target_os = "linux"))]
-    fn with_release_forks(self, _: Option<InstalledLaunchV1>) -> Self {
-        self
+        #[cfg(target_os = "linux")]
+        {
+            gateway.with_release_forks(launched)
+        }
+        // Non-Linux builds serve no Forks.
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(launched);
+            gateway
+        }
     }
 
     /// [`Self::with_launch_composition`] under the Plugin ids `ids`, with the
