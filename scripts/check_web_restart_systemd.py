@@ -226,8 +226,10 @@ def install(mode: str, gateway: str, pos: str, work: pathlib.Path) -> Host:
     root("install", "-m", "0755", gateway, GATEWAY_BINARY)
     root("install", "-m", "0755", pos, POS)
     root("install", "-d", "-m", "0755", SHARE, CLIENT)
-    for source in CLIENT_SOURCE.iterdir():
-        root("install", "-m", "0644", str(source), f"{CLIENT}/{source.name}")
+    for source in CLIENT_SOURCE.rglob("*"):
+        if source.is_file():
+            name = source.relative_to(CLIENT_SOURCE).as_posix()
+            root("install", "-D", "-m", "0644", str(source), f"{CLIENT}/{name}")
     for source in (serve_unit, PROVISION, f"web/{WEB}"):
         name = pathlib.Path(source).name
         root("install", "-m", "0644", str(UNIT_SOURCES / source), f"{UNITS}/{name}")
