@@ -263,8 +263,9 @@ runtime_credentials() {
   done
 }
 
-# The running runtime adds and removes files in its tree, so an entry that vanishes during the
-# listing is skipped. Any other error still stops the collector.
+# The running runtime adds and removes files in its tree, so a file that vanishes during the
+# listing is skipped. A directory that vanishes before it is opened, like any other error, still
+# stops the collector.
 runtime_tree() {
   find "${RUNTIME_ROOT}" -ignore_readdir_race -printf '%P\t%y\t%m\n' | sort
 }

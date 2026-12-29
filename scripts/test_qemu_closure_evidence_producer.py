@@ -457,7 +457,7 @@ class ProducerShellTests(unittest.TestCase):
         self.assertRegex(live, r"^live\t0\t[a-z]+$")
         self.assertRegex(reaped, r"^reaped\t[1-9][0-9]*\tcat: /proc/self/fd/[0-9]+/comm: No such (process|file or directory)$")
 
-    def test_the_runtime_tree_skips_an_entry_that_vanishes_during_the_listing(self):
+    def test_the_runtime_tree_skips_a_file_that_vanishes_during_the_listing(self):
         root = self.base / "run-pigloros"
         records = root / "records"
         records.mkdir(parents=True)
