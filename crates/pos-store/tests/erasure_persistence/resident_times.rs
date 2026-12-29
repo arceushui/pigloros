@@ -259,6 +259,13 @@ fn check_one_time_at_the_first_freeze<S: Store>(store: S, clock: &SetClock) -> T
         [stored(&local, Some(micros(5_000)), false, false)]
     );
     assert_eq!(first.highest_time, micros(5_000));
+    let request = local.identity.request;
+    assert_eq!(
+        store.borrow().resident_freeze_time(request),
+        Ok(Some(micros(5_000)))
+    );
+    let unknown = ErasureReferenceV1::from_digest([0xee; 32]);
+    assert_eq!(store.borrow().resident_freeze_time(unknown), Ok(None));
     clock.set(9_000);
     finish(&mut coordinator, &local)?;
     let last = facts(&store)?;

@@ -22,6 +22,8 @@ use axum::{
     Router,
 };
 use piglor_ledger::LedgerView;
+#[cfg(target_os = "linux")]
+use pos_core::WallTime;
 use pos_store::{open_store, StoreConfig};
 use tower::ServiceExt;
 
@@ -80,7 +82,12 @@ pub(crate) fn fixed(elapsed: fn(Instant) -> Duration) -> TelemetryV1 {
 
 /// The series of `telemetry` as written at the Unix epoch.
 pub(crate) fn series(telemetry: &TelemetryV1) -> String {
-    telemetry.0.metrics.render(0, telemetry.0.elapsed)
+    series_at(telemetry, 0)
+}
+
+/// The series of `telemetry` as written `written_at` seconds after the epoch.
+pub(crate) fn series_at(telemetry: &TelemetryV1, written_at: u64) -> String {
+    telemetry.0.metrics.render(written_at, telemetry.0.elapsed)
 }
 
 /// The receipt maintenance series of `telemetry`, without their prefix.
@@ -357,6 +364,11 @@ async fn each_unavailable_answer_is_counted_under_its_reason() -> TestResult {
         ),
         (
             false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(ProblemCodeV1::ErasureRepeatRequired),
+        ),
+        (
+            false,
             StatusCode::CONFLICT,
             Some(ProblemCodeV1::IncompatibleProfile),
         ),
@@ -377,6 +389,7 @@ async fn each_unavailable_answer_is_counted_under_its_reason() -> TestResult {
     let text = series(&telemetry);
     for reason in [
         "erasures-closed",
+        "erasure-repeat",
         "not-installed",
         "too-late",
         "busy",
@@ -387,6 +400,31 @@ async fn each_unavailable_answer_is_counted_under_its_reason() -> TestResult {
         assert!(text.contains(&expected), "{expected}{text}");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_oldest_erasure_has_an_age_in_whole_minutes() {
+    let telemetry = TelemetryV1::default();
+    // Before the first wake that is shown there is neither series.
+    let text = series(&telemetry);
+    assert!(!text.contains("piglor_erasures_unfinished"));
+    assert!(!text.contains("piglor_erasure_oldest_age_seconds"));
+    telemetry.erasures(2, Some(WallTime::from_micros(10_000_000)));
+    let text = series_at(&telemetry, 160);
+    assert!(text.contains("piglor_erasures_unfinished 2\n"));
+    assert!(text.contains("piglor_erasure_oldest_age_seconds 120\n"));
+    // The age rises from one write to the next without another wake.
+    let text = series_at(&telemetry, 190);
+    assert!(text.contains("piglor_erasure_oldest_age_seconds 180\n"));
+    // A freeze noted ahead of the clock is no age.
+    let text = series_at(&telemetry, 5);
+    assert!(text.contains("piglor_erasure_oldest_age_seconds 0\n"));
+    // A request without a freeze time counts but has no age.
+    telemetry.erasures(1, None);
+    let text = series_at(&telemetry, 160);
+    assert!(text.contains("piglor_erasures_unfinished 1\n"));
+    assert!(!text.contains("piglor_erasure_oldest_age_seconds"));
 }
 
 #[test]
@@ -401,10 +439,10 @@ fn the_series_start_at_zero_and_have_no_sum() {
     assert!(!text.contains("_sum"));
     let values = text.lines().filter(|line| !line.starts_with('#'));
     assert!(values.clone().all(|line| line.ends_with(" 0")), "{text}");
-    // Three histograms of 9, 9 and 8 lines, 12 labelled counters, three
+    // Three histograms of 9, 9 and 8 lines, 13 labelled counters, three
     // plain counters, the time of writing and 16 receipt maintenance
-    // samples, without an age.
-    assert_eq!(values.count(), 58);
+    // samples, without an age. The erasure gauges wait for the driver.
+    assert_eq!(values.count(), 59);
 }
 
 #[test]
