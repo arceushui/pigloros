@@ -80,7 +80,11 @@ fn provisioned() -> TestResult<Host> {
     )?;
     let world = erasure_world_provisioned(&provision, GatewayModeProfileIdV1::Local)?;
     let host = Host::over(world)?;
-    provision_body(&mut host.world.host(&ErasureCoordinatorCompositionV1::closed())?)?;
+    provision_body(
+        &mut host
+            .world
+            .host(&ErasureCoordinatorCompositionV1::closed())?,
+    )?;
     Ok(host)
 }
 
@@ -183,7 +187,9 @@ async fn stored(gateway: &Gateway, claim: Ulid) -> TestResult<Arc<StoredClaimV1>
         .store
         .run_on_host(move |host| stored_claim_of(host, claim))
         .await;
-    Ok(Arc::new(read.ok().flatten().ok_or("the claim did not read")?))
+    Ok(Arc::new(
+        read.ok().flatten().ok_or("the claim did not read")?,
+    ))
 }
 
 /// The release ports of `claim`, committing one Tick a suffix step.

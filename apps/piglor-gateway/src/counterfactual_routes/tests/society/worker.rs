@@ -74,12 +74,7 @@ async fn the_worker_commits_the_admitted_forks_and_ensembles_in_both_modes() -> 
         [-0.75, -0.375, 0.0],
         [-0.75, -0.375, -0.281_25],
     ]);
-    let expected = [
-        ordinary.clone(),
-        adversarial.clone(),
-        ordinary,
-        adversarial,
-    ];
+    let expected = [ordinary.clone(), adversarial.clone(), ordinary, adversarial];
     assert_eq!(Box::pin(worked(LOCAL_MODE)).await?, expected);
     assert_eq!(Box::pin(worked(AIR_GAPPED_MODE)).await?, expected);
     Ok(())
@@ -272,9 +267,7 @@ impl InstalledProfilesV1 for Counted {
 fn served_counting(stored: Stored, reads: &Arc<AtomicUsize>) -> TestResult<Town> {
     let reads = Arc::clone(reads);
     let count = |gateway: Gateway| match gateway.decision_previews.installed.clone() {
-        Some(inner) => {
-            gateway.with_installed_profiles_for_test(Arc::new(Counted { inner, reads }))
-        }
+        Some(inner) => gateway.with_installed_profiles_for_test(Arc::new(Counted { inner, reads })),
         None => gateway,
     };
     stored.served_with((PositiveRegistrationV1::Allowed, count))
