@@ -294,16 +294,19 @@ impl<'a> GatewayMemberPortsV1<'a> {
         }
     }
 
-    /// The inputs a Fork is opened with, when installed, read on a blocking
-    /// thread.
-    async fn inputs(&self) -> Option<MemberInputsV1> {
+    /// The inputs a Fork is opened with, read on a blocking thread.
+    ///
+    /// Answers [`NOT_INSTALLED`] when nothing is installed for them, and an
+    /// internal failure when the read did not finish.
+    async fn inputs(&self) -> Result<MemberInputsV1, FailureAnswerV1> {
         let setup = Arc::clone(&self.setup);
         let claim = Arc::clone(&self.claim);
         let member = self.member;
         let read = tokio::task::spawn_blocking(move || {
             setup.inputs.member_inputs(claim.claim_ref(), member)
         });
-        read.await.ok().flatten()
+        read.await
+            .map_or(Err(INTERNAL_ANSWER), |found| found.ok_or(NOT_INSTALLED))
     }
 
     /// Read the room unless the claim has, then take the fence and check.
@@ -443,7 +446,7 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn fork_step(&mut self) -> Result<Ulid, ForkRefusalV1> {
         let absent = ForkRefusalV1::Check(NOT_INSTALLED);
-        let inputs = self.inputs().await.ok_or(absent)?;
+        let inputs = self.inputs().await.map_err(ForkRefusalV1::Check)?;
         let opened = (inputs, ArtifactStateV1::Retained);
         self.open(opened, absent, ForkRefusalV1::Guard, fork_member)
             .await
@@ -557,7 +560,10 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
         let absent = ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(NOT_INSTALLED));
-        let inputs = self.inputs().await.ok_or(absent)?;
+        let inputs = self
+            .inputs()
+            .await
+            .map_err(|answer| ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(answer)))?;
         let at = self
             .committed
             .ok_or(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(

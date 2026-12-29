@@ -96,7 +96,7 @@ pub(crate) async fn send(
 /// ungoverned, so the room's consent is the one the preview checks, and a
 /// consent that governs no operation is not provisionable. `extra` adds
 /// ungoverned operations.
-fn provision(
+pub(crate) fn provision(
     extra: &[GatewayOperationV1],
     grants: Vec<LocalConsentGrantDraftV1>,
 ) -> TestResult<LocalPrincipalProvisionV1> {
