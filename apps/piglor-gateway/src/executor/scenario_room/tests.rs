@@ -32,6 +32,7 @@ fn host(bound: bool) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error
 
 fn admission() -> Result<RoomAdmissionV1, ulid::DecodeError> {
     Ok(RoomAdmissionV1 {
+        actor: None,
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: Some(entity(GOVERNANCE)?),
         max_events: 16,

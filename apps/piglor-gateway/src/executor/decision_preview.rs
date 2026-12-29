@@ -615,7 +615,9 @@ pub(super) fn bound_room(
 /// one, and a room the store cannot decode is the internal-failure arm.
 fn room_error(error: RoomStoreErrorV1) -> DecisionPreviewErrorV1 {
     match error {
-        RoomStoreErrorV1::NotFound => DecisionPreviewErrorV1::NotFound,
+        // A new request that names an erased room is told there is no such
+        // room.
+        RoomStoreErrorV1::NotFound | RoomStoreErrorV1::Deleted => DecisionPreviewErrorV1::NotFound,
         RoomStoreErrorV1::Store(error) => DecisionPreviewErrorV1::Store(error),
         _ => DecisionPreviewErrorV1::Internal,
     }

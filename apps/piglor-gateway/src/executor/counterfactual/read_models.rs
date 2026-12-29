@@ -910,13 +910,14 @@ fn read_resource(
     })
 }
 
-/// A room that no longer reads as the claim names it is lost. Its read says
-/// nothing about an erasure.
+/// A room whose content is gone is deleted; one that no longer reads as the
+/// claim names it is lost.
 pub(crate) fn room_error(error: RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
     match error {
         RoomStoreErrorV1::Store(CoreError::ConsentAuthority(error)) => {
             CounterfactualReadErrorV1::Authority(error)
         }
+        RoomStoreErrorV1::Deleted => CounterfactualReadErrorV1::Deleted,
         RoomStoreErrorV1::Store(error) => {
             CounterfactualReadErrorV1::Host(ErasureHostErrorV1::from(&error))
         }

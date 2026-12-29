@@ -622,6 +622,7 @@ fn each_refused_read_of_a_committed_member_has_its_answer() {
     let rooms = [
         (RoomSourcesErrorV1::NotFound, CORRUPT),
         (RoomSourcesErrorV1::Unreadable, CORRUPT),
+        (RoomSourcesErrorV1::Erased, deleted),
         (
             RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
             ResumeRefusalV1::Unread,
@@ -986,6 +987,10 @@ fn every_room_and_parent_failure_has_its_answer() {
     let cases = [
         (room(RoomSourcesErrorV1::NotFound), internal),
         (room(RoomSourcesErrorV1::Unreadable), internal),
+        (
+            room(RoomSourcesErrorV1::Erased),
+            PlanRebuildErrorV1::Answer(INPUT_DELETED),
+        ),
         (
             room(RoomSourcesErrorV1::Host(frozen)),
             PlanRebuildErrorV1::Host(frozen),

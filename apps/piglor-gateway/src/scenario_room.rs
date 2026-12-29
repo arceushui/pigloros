@@ -80,6 +80,7 @@ impl From<RoomStoreErrorV1> for ProblemV1 {
                 StatusCode::NOT_FOUND,
                 "not found or unavailable",
             ),
+            RoomStoreErrorV1::Deleted => (Code::Deleted, StatusCode::GONE, "deleted"),
             RoomStoreErrorV1::StaleParent => (
                 Code::AppendConflict,
                 StatusCode::CONFLICT,
@@ -433,8 +434,9 @@ fn claim(
 }
 
 impl Gateway {
-    fn room_admission(&self) -> RoomAdmissionV1 {
+    fn room_admission(&self, actor: Option<EntityId>) -> RoomAdmissionV1 {
         RoomAdmissionV1 {
+            actor,
             catalogue: room_catalogue(),
             governance_record: self
                 .authorization
@@ -449,9 +451,10 @@ impl Gateway {
     async fn room_operation(
         &self,
         operation: RoomOperationV1,
+        actor: Option<EntityId>,
     ) -> Result<RoomOutcomeV1, RoomFailureV1> {
         self.store
-            .scenario_room(operation, self.room_admission())
+            .scenario_room(operation, self.room_admission(actor))
             .await
             .map_err(|error| RoomFailureV1::Gateway(GatewayError::from(error)))?
             .map_err(RoomFailureV1::Store)
@@ -538,7 +541,18 @@ impl Gateway {
         if let Err(error) = self.require_person_data() {
             return Err(RoomFailureV1::Gateway(error));
         }
-        let outcome = self.telemetry.commit(self.room_operation(operation)).await;
+        let actor = permit.decision().map(|decision| decision.actor_entity_id());
+        // A creation gives its maker a key, without which no room of theirs
+        // can be stored.
+        if let (Some(maker), RoomOperationV1::Create { .. }) = (actor, &operation) {
+            if let Err(error) = self.assign_person_key(maker).await {
+                return Err(RoomFailureV1::Gateway(error));
+            }
+        }
+        let outcome = self
+            .telemetry
+            .commit(self.room_operation(operation, actor))
+            .await;
         drop(permit);
         outcome
     }
@@ -589,8 +603,9 @@ impl Gateway {
         &self,
         room_id: EntityId,
         revision: u64,
+        actor: Option<EntityId>,
     ) -> Result<RoomOutcomeV1, RoomFailureV1> {
-        self.room_operation(RoomOperationV1::Read { room_id, revision })
+        self.room_operation(RoomOperationV1::Read { room_id, revision }, actor)
             .await
     }
 }

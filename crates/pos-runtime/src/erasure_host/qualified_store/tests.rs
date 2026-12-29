@@ -212,7 +212,12 @@ fn a_host_over_the_view_serves_its_seams_and_closes() -> TestResult {
             store.list_timelines().map(|rows| rows.len())
         });
         assert!(matches!(seen, Ok(1)));
+        assert_eq!(sender.recorded_timeline_owner(id), Ok(None));
     }
+    assert_eq!(
+        host.room_request_mac(EntityId::new(), None, &[7; 32]),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
     {
         let mut sender = host.command_sender()?;
         let mut ran = false;

@@ -208,6 +208,53 @@ impl PersonSealerV1 {
             .and_then(|row| self.new_epoch(person, row.as_ref()))
     }
 
+    /// The keyed digest that stands for `digest` under `person`'s key of
+    /// `epoch`, or of their highest epoch without one, with that key's epoch.
+    fn request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        row: Option<&ResidentKeyRowV1>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        self.required_service().and_then(|service| {
+            service
+                .person_key(person, epoch, row)
+                .and_then(|key| {
+                    service
+                        .lend(&key)
+                        .and_then(|session| session.room_request_mac(digest))
+                        .map(|keyed| (key.epoch, keyed))
+                })
+                .map_err(person_seal_error)
+        })
+    }
+
+    /// [`Self::request_mac`] over the key row of the database.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_request_mac(
+        &self,
+        conn: &Connection,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        sqlite_person_key_row(conn, person, epoch)
+            .and_then(|row| self.request_mac(person, epoch, row.as_ref(), digest))
+    }
+
+    /// [`Self::sqlite_request_mac`] for the in-memory store.
+    pub(crate) fn memory_request_mac(
+        &self,
+        store: &MemoryStore,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        memory_person_key_row(store, person, epoch)
+            .and_then(|row| self.request_mac(person, epoch, row.as_ref(), digest))
+    }
+
     /// The service, without which nothing of a person can be stored or read.
     fn required_service(&self) -> Result<&Arc<dyn PersonSealPortV1>, CoreError> {
         self.service

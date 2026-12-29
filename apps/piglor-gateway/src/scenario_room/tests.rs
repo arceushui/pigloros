@@ -46,9 +46,11 @@ mod served {
     use piglor_ledger::LedgerView;
     use pos_core::{
         AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
-        EntityId, PrincipalRefV1,
+        EntityId, PrincipalRefV1, TimelineId,
     };
-    use pos_runtime::{ErasureCoordinatorCompositionV1, ScenarioRoomLimitV1};
+    use pos_runtime::{
+        ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ScenarioRoomLimitV1,
+    };
     use pos_store::{sqlite::SqliteStore, StoreConfig};
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -797,6 +799,150 @@ mod served {
         Ok(())
     }
 
+    /// Every value of every table in `directory` holds `needle` neither as
+    /// bytes nor as hex text.
+    fn assert_stored_nowhere(directory: &tempfile::TempDir, needle: &str) -> TestResult {
+        let bytes = hex_bytes(needle)?;
+        let connection = rusqlite::Connection::open(store_path(directory)?)?;
+        let mut tables =
+            connection.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")?;
+        let names = tables
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in names {
+            let mut rows = connection.prepare(&format!("SELECT * FROM \"{name}\""))?;
+            let columns = rows.column_count();
+            let mut rows = rows.query([])?;
+            while let Some(row) = rows.next()? {
+                for column in 0..columns {
+                    let stored = match row.get_ref(column)? {
+                        rusqlite::types::ValueRef::Text(value)
+                        | rusqlite::types::ValueRef::Blob(value) => value,
+                        _ => continue,
+                    };
+                    let found = stored.windows(bytes.len()).any(|at| at == bytes)
+                        || stored
+                            .windows(needle.len())
+                            .any(|at| at == needle.as_bytes());
+                    assert!(!found, "{name} holds {needle}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hex_bytes(hex: &str) -> TestResult<Vec<u8>> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| Ok(u8::from_str_radix(&hex[at..at + 2], 16)?))
+            .collect()
+    }
+
+    /// Run `operation` on the host of the served Gateway.
+    async fn on_room_host(
+        served: &Served,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<(), String> + Send + 'static,
+    ) -> TestResult {
+        crate::decision_preview::tests::on_host(&served.gateway, operation).await
+    }
+
+    /// Create a room under `key` and return its id and correlation id.
+    async fn new_room(served: &Served, key: &str) -> TestResult<(EntityId, String)> {
+        let body = json!({"descriptor": served.descriptor(1)});
+        let (status, created) = post(&served.app, "/v1/scenario-rooms", Some(key), &body).await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let correlation = created["correlation_id"].as_str().ok_or("correlation id")?;
+        Ok((
+            id(created["id"].as_str().ok_or("room id")?)?,
+            correlation.to_owned(),
+        ))
+    }
+
+    /// The maker of the room `room` is told it is deleted when they read it,
+    /// derive from it and repeat the request under `key` that made it, and
+    /// anybody else that there is no such room.
+    async fn assert_room_is_gone(served: &Served, key: &str, room: EntityId) -> TestResult {
+        let gone = (StatusCode::GONE, json!("deleted"));
+        let read = format!("/v1/scenario-rooms/{room}/revisions/1");
+        let (status, problem) = send(&served.app, "GET", &read, None, None).await?;
+        assert_eq!((status, problem["code"].clone()), gone);
+        let derive = format!("/v1/scenario-rooms/{room}/revisions");
+        let body = json!({"parent_revision": 1, "descriptor": served.descriptor(2)});
+        let (status, problem) = post(&served.app, &derive, Some("late"), &body).await?;
+        assert_eq!((status, problem["code"].clone()), gone);
+        let body = json!({"descriptor": served.descriptor(1)});
+        let (status, problem) = post(&served.app, "/v1/scenario-rooms", Some(key), &body).await?;
+        assert_eq!((status, problem["code"].clone()), gone);
+        for other in [Some(EntityId::new()), None] {
+            let answer = served.gateway.read_scenario_room(room, 1, other).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(RoomFailureV1::Store(RoomStoreErrorV1::NotFound))
+                ),
+                "{answer:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A creation's claim is keyed by its maker's key and the room is sealed
+    /// under it, so its random part is in no column. A room that an erasure
+    /// froze, or whose key is gone, is deleted for its maker only, and the
+    /// maker makes new rooms under a new key.
+    #[tokio::test]
+    async fn a_room_whose_content_is_gone_is_deleted_for_its_maker() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let served = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        let (frozen, correlation) = new_room(&served, "frozen").await?;
+        let (lost, _) = new_room(&served, "lost").await?;
+        let body = json!({"descriptor": served.descriptor(1)});
+        let (status, again) = post(&served.app, "/v1/scenario-rooms", Some("lost"), &body).await?;
+        assert_eq!(
+            (status, again["id"].as_str()),
+            (StatusCode::OK, Some(lost.to_string().as_str())),
+            "{again}"
+        );
+        let other = json!({"descriptor": served.descriptor(7)});
+        let (status, problem) =
+            post(&served.app, "/v1/scenario-rooms", Some("lost"), &other).await?;
+        assert_eq!(
+            (status, &problem["code"]),
+            (StatusCode::CONFLICT, &json!("idempotency-conflict"))
+        );
+        assert_stored_nowhere(&directory, &correlation)?;
+
+        let name = format!("scenario-room/{frozen}");
+        let timeline = rusqlite::Connection::open(store_path(&directory)?)?.query_row(
+            "SELECT id FROM timelines WHERE name = ?1",
+            [name],
+            |row| row.get::<_, String>(0),
+        )?;
+        let timeline = TimelineId::from_ulid(Ulid::from_string(&timeline)?);
+        on_room_host(&served, move |host| {
+            host.freeze_timeline_for_test(timeline);
+            Ok(())
+        })
+        .await?;
+        assert_room_is_gone(&served, "frozen", frozen).await?;
+
+        let actor = id(ACTOR)?;
+        on_room_host(&served, move |host| {
+            host.destroy_test_person_key(actor)
+                .and_then(|()| host.renew_test_person_key(actor))
+                .map_err(|error| format!("{error:?}"))
+        })
+        .await?;
+        assert_room_is_gone(&served, "lost", lost).await?;
+        let (made, _) = new_room(&served, "after").await?;
+        let read = format!("/v1/scenario-rooms/{made}/revisions/1");
+        let (status, answer) = send(&served.app, "GET", &read, None, None).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        served.gateway.shutdown().await?;
+        drop(served);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_store_without_an_erasure_host_cannot_hold_a_room() -> TestResult {
         let gateway = Gateway::new(pos_store::open_store(StoreConfig::Memory)?);
@@ -870,7 +1016,10 @@ mod served {
         open.shutdown().await?;
         drop(open);
         served.gateway.shutdown().await?;
-        let closed = served.gateway.read_scenario_room(EntityId::new(), 1).await;
+        let closed = served
+            .gateway
+            .read_scenario_room(EntityId::new(), 1, None)
+            .await;
         assert!(
             matches!(
                 closed,

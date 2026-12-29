@@ -3039,6 +3039,25 @@ impl ErasureExecutionHostV1 {
             .ok_or(ErasureHostErrorV1::AdapterFailure)
     }
 
+    /// The keyed digest that stands for the plain digest of a room request
+    /// under `person`'s key of `epoch`, or of their highest epoch without one,
+    /// with that key's epoch.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::AccessFrozen`] for a key that is not active, else
+    /// the payload-free error of a key that cannot be used.
+    pub fn room_request_mac(
+        &mut self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), ErasureHostErrorV1> {
+        self.store
+            .host_store()
+            .room_request_mac(person, epoch, digest)
+            .map_store_error()
+    }
+
     /// What the host's store does with what a person wrote.
     #[must_use]
     pub fn person_data_support(&mut self) -> PersonDataSupportV1 {
@@ -8524,6 +8543,23 @@ mod tests {
                 prefix,
             )
         }
+
+        fn recorded_timeline_owner(
+            &self,
+            permit: &pos_core::HostTimelineReadPermitV1,
+            timeline: TimelineId,
+        ) -> Result<Option<EntityId>, CoreError> {
+            person_data::PersonDataStoreV1::recorded_timeline_owner(&self.inner, permit, timeline)
+        }
+
+        fn room_request_mac(
+            &self,
+            person: EntityId,
+            epoch: Option<u64>,
+            digest: &[u8; 32],
+        ) -> Result<(u64, [u8; 32]), CoreError> {
+            person_data::PersonDataStoreV1::room_request_mac(&self.inner, person, epoch, digest)
+        }
     }
 
     impl ResidentKeyStoreAccessV1 for FaultStoreV1 {
@@ -11684,6 +11720,13 @@ mod tests {
         let permit = gate.host_timeline_read_permit();
         let named = PersonDataStoreV1::timeline_ids_with_name_prefix(&store, &permit, "kind/")?;
         assert!(named.is_empty());
+        let unknown = TimelineId::new();
+        let owner = PersonDataStoreV1::recorded_timeline_owner(&store, &permit, unknown)?;
+        assert_eq!(owner, None);
+        let person = EntityId::new();
+        let first = PersonDataStoreV1::room_request_mac(&store, person, None, &[7; 32])?;
+        let again = PersonDataStoreV1::room_request_mac(&store, person, Some(first.0), &[7; 32])?;
+        assert_eq!(first, again);
         Ok(())
     }
 

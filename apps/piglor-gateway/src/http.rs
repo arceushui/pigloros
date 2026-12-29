@@ -860,8 +860,9 @@ async fn get_scenario_room_revision(
 ) -> Result<Response, ProblemV1> {
     let room_id = crate::scenario_room::parse_room_id(&room_id)?;
     let outcome = authority
-        .run(&state.gateway, None, move |gateway| async move {
-            Ok(gateway.read_scenario_room(room_id, revision).await)
+        .run_as_actor(&state.gateway, None, move |gateway, actor| async move {
+            let actor = actor.map(crate::operation::AdmittedActorV1::entity_id);
+            Ok(gateway.read_scenario_room(room_id, revision, actor).await)
         })
         .await?;
     room_response(outcome)

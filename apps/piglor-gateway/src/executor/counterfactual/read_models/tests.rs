@@ -9,7 +9,10 @@ use super::*;
 use crate::executor::counterfactual::{
     claim_records::{ClaimRefV1, RESULT_EVENT_TYPE},
     commit::{
-        sources::tests::{must, parent, Sources},
+        sources::{
+            tests::{must, parent, Sources},
+            RoomSourcesErrorV1,
+        },
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
     held_member::tests::{
@@ -1611,6 +1614,14 @@ fn a_room_read_keeps_the_cause_that_may_pass() {
     assert_eq!(
         room_error(RoomStoreErrorV1::NotFound),
         CounterfactualReadErrorV1::Corrupt
+    );
+    assert_eq!(
+        room_error(RoomStoreErrorV1::Deleted),
+        CounterfactualReadErrorV1::Deleted
+    );
+    assert_eq!(
+        RoomSourcesErrorV1::from(RoomStoreErrorV1::Deleted),
+        RoomSourcesErrorV1::Erased
     );
 }
 

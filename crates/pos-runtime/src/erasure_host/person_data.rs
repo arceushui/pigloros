@@ -72,6 +72,22 @@ pub(super) trait PersonDataStoreV1 {
         permit: &HostTimelineReadPermitV1,
         prefix: &str,
     ) -> Result<Vec<TimelineId>, CoreError>;
+
+    /// The owner recorded for `timeline`, also for a frozen one.
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError>;
+
+    /// The keyed digest that stands for a room request's plain digest, and the
+    /// epoch of the key it is made with.
+    fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError>;
 }
 
 impl PersonDataStoreV1 for SqliteStore {
@@ -108,6 +124,23 @@ impl PersonDataStoreV1 for SqliteStore {
     ) -> Result<Vec<TimelineId>, CoreError> {
         self.timeline_ids_with_name_prefix(permit, prefix)
     }
+
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        self.room_request_mac(person, epoch, digest)
+    }
 }
 
 impl PersonDataStoreV1 for MemoryStore {
@@ -143,6 +176,23 @@ impl PersonDataStoreV1 for MemoryStore {
         prefix: &str,
     ) -> Result<Vec<TimelineId>, CoreError> {
         self.timeline_ids_with_name_prefix(permit, prefix)
+    }
+
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        self.room_request_mac(person, epoch, digest)
     }
 }
 
@@ -185,6 +235,25 @@ impl PersonDataStoreV1 for QualifiedHostStoreV1 {
         prefix: &str,
     ) -> Result<Vec<TimelineId>, CoreError> {
         self.timeline_ids_with_name_prefix(permit, prefix)
+    }
+
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn room_request_mac(
+        &self,
+        _person: EntityId,
+        _epoch: Option<u64>,
+        _digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        Err(CoreError::Storage(
+            "the owner store view takes no person key service".to_owned(),
+        ))
     }
 }
 

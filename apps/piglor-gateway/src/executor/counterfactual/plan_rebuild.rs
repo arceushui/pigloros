@@ -285,6 +285,9 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
         CommitSourcesErrorV1::Room(
             RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable,
         ) => PlanRebuildErrorV1::Answer(INTERNAL),
+        CommitSourcesErrorV1::Room(RoomSourcesErrorV1::Erased) => {
+            PlanRebuildErrorV1::Answer(INPUT_DELETED)
+        }
         CommitSourcesErrorV1::Room(RoomSourcesErrorV1::Host(error))
         | CommitSourcesErrorV1::Parent(
             ConsentSnapshotReadErrorV1::Host(error) | ConsentSnapshotReadErrorV1::Read(error),
@@ -417,6 +420,7 @@ const fn authority_answer(error: ConsentAuthorityErrorV1) -> ResumeRefusalV1 {
 const fn room_resume(error: RoomSourcesErrorV1) -> ResumeRefusalV1 {
     match error {
         RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => CORRUPT,
+        RoomSourcesErrorV1::Erased => ResumeRefusalV1::Claim(ClaimEndV1::InputDeleted),
         RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => ResumeRefusalV1::Unread,
         RoomSourcesErrorV1::Host(error) => read_answer(refusal_of(error)),
         RoomSourcesErrorV1::Authority(error) => authority_answer(error),

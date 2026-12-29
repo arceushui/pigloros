@@ -573,6 +573,7 @@ fn every_room_failure_has_its_answer() {
         ),
         (RoomSourcesErrorV1::NotFound, Ok(HeldMemberV1::Lost)),
         (RoomSourcesErrorV1::Unreadable, Ok(HeldMemberV1::Lost)),
+        (RoomSourcesErrorV1::Erased, Err(WriteRefusalV1::Erased)),
         (
             RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined),
             Err(WriteRefusalV1::Refused),

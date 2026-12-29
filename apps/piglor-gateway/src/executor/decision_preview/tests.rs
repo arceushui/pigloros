@@ -150,6 +150,7 @@ pub(crate) fn committed_room(
     catalogue: ScenarioRoomCatalogueV1,
 ) -> Result<PreviewRevisionRefV1, String> {
     let admission = RoomAdmissionV1 {
+        actor: None,
         catalogue,
         governance_record: Some(input.governance_ref),
         max_events: 16,
@@ -1362,6 +1363,10 @@ fn host_and_room_errors_map_to_their_preview_errors() {
             "{:?}",
             DecisionPreviewErrorV1::Store(pos_core::CoreError::ErasureAccessFrozen)
         )
+    );
+    assert_eq!(
+        format!("{:?}", room_error(RoomStoreErrorV1::Deleted)),
+        "NotFound"
     );
     assert_eq!(
         format!("{:?}", room_error(RoomStoreErrorV1::StaleParent)),

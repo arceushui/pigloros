@@ -153,6 +153,24 @@ impl ErasureReadSenderV1<'_> {
             .map_store_error()
     }
 
+    /// The owner recorded for `timeline`, also for one that an erasure has
+    /// frozen. No content is read.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn recorded_timeline_owner(
+        &mut self,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        let permit = self.host.gate.host_timeline_read_permit();
+        self.host
+            .store
+            .host_store()
+            .recorded_timeline_owner(&permit, timeline)
+            .map_store_error()
+    }
+
     /// The chain hash of `parent` at `fork_seq`, a Fork's parent cut digest.
     ///
     /// It opens no host ancestry fence of its own. The store adapters'

@@ -77,6 +77,8 @@ pub enum RoomSourcesErrorV1 {
     NotFound,
     /// The room revision did not decode.
     Unreadable,
+    /// The content of the room is gone.
+    Erased,
     /// The host refused or failed the room read.
     Host(ErasureHostErrorV1),
     /// The consent authority refused the room read.
@@ -109,6 +111,7 @@ impl From<RoomStoreErrorV1> for RoomSourcesErrorV1 {
     fn from(error: RoomStoreErrorV1) -> Self {
         match error {
             RoomStoreErrorV1::NotFound => Self::NotFound,
+            RoomStoreErrorV1::Deleted => Self::Erased,
             _ => Self::Unreadable,
         }
     }

@@ -73,6 +73,7 @@ fn create_room(
         ..input()
     };
     let admission = RoomAdmissionV1 {
+        actor: None,
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: Some(input.governance_ref),
         max_events: 16,

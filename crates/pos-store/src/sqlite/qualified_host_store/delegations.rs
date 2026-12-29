@@ -431,6 +431,18 @@ impl QualifiedHostStoreV1 {
         self.call(|store| store.person_key_epochs())
     }
 
+    /// [`SqliteStore::recorded_timeline_owner`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn recorded_timeline_owner(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<pos_core::EntityId>, CoreError> {
+        self.call(|store| store.recorded_timeline_owner(permit, timeline))
+    }
+
     /// [`SqliteStore::timeline_ids_with_name_prefix`] in one guarded call.
     ///
     /// # Errors
