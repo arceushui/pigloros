@@ -120,10 +120,7 @@ fn a_host_put_back_offers_only_the_erasure() -> TestResult {
     ])?;
     // A sign-in that failed says why, and nothing overwrites that.
     browser.holds("!t.text().includes('The host still asks')")?;
-    browser.run(&[
-        "t.click('Sign in again')",
-        "t.sees('Local mode')",
-    ])?;
+    browser.run(&["t.click('Sign in again')", "t.sees('Local mode')"])?;
     browser.holds("document.querySelector('#views').offsetParent !== null")?;
     assert_eq!(stub.seen("POST /v1/me/erasures").len(), 1);
     browser.assert_clean(&page.url);
@@ -574,7 +571,10 @@ fn a_host_put_back_shows_nothing_but_the_erasure() -> TestResult {
 fn a_second_rise_while_reading_again_is_read_too() -> TestResult {
     let stub = Stub::start()?;
     set_routes(&stub)?;
-    stub.on("GET /v1/authoring-context", [context_at(0)?, context_at(2)?]);
+    stub.on(
+        "GET /v1/authoring-context",
+        [context_at(0)?, context_at(2)?],
+    );
     stub.on("POST /v1/me/erasures", [example("erasure-admitted")?]);
     let status = format!("GET /v1/me/erasures/{ERASURE}");
     stub.on(&status, [erasure_read(0, 0)?]);

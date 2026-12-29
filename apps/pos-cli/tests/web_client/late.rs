@@ -2,8 +2,8 @@
 
 use super::{
     answers::{
-        author, example, preview, release, response, set_routes, signed_in, Reply, Stub,
-        ERASURE, PREFERENCE, PREVIEW, TIMELINE,
+        author, example, preview, release, response, set_routes, signed_in, Reply, Stub, ERASURE,
+        PREFERENCE, PREVIEW, TIMELINE,
     },
     rules::{erasure_read, ERASE, EXPORT},
     TestResult,
@@ -137,10 +137,7 @@ fn a_late_erasure_status_does_not_replace_a_later_one() -> TestResult {
     browser.run(&["t.sees('Holders that confirmed: 0 of 1.')"])?;
     let (status, mut earlier) = response("erasure-submitted")?;
     earlier["state"] = json!("partial-failure");
-    stub.on(
-        &route,
-        [Reply::Held(status, earlier), erasure_read(0, 0)?],
-    );
+    stub.on(&route, [Reply::Held(status, earlier), erasure_read(0, 0)?]);
     let asked = stub.seen(&route).len();
     browser.run(&["t.click('Check erasure status')"])?;
     stub.wait_for(&route, asked + 1)?;
