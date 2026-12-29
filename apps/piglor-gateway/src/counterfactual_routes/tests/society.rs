@@ -171,6 +171,8 @@ struct Town {
     mode: Mode,
     gateway: Gateway,
     preview_id: EventId,
+    /// The Tick of the factual cut, from which a Fork's Ticks are counted.
+    cut_tick: u64,
 }
 
 /// The release composition of the store at `directory`.
@@ -211,14 +213,15 @@ fn composed_over(
     Ok(gateway.with_composed_for_test())
 }
 
-/// The Interventions of `sets`, each aimed at `target`.
-fn interventions(sets: &[Set], target: &str) -> Vec<Value> {
+/// The Interventions of `sets` after a cut at `cut_tick`, each aimed at
+/// `target`.
+fn interventions(cut_tick: u64, sets: &[Set], target: &str) -> Vec<Value> {
     // Every set of a case starts at its own Tick.
     sets.iter()
         .map(|(tick, field, value_micro)| {
             json!({
                 "ordinal": 0,
-                "effective_tick": CUT_TICK + tick,
+                "effective_tick": cut_tick + tick,
                 "target_entity_id": target,
                 "field": field,
                 "operation": "set",
@@ -317,7 +320,8 @@ impl Town {
     ///
     /// The factual action is written directly. A Memory store stays bound to
     /// the authority writer of the host that provisioned its Principal, so
-    /// the served Gateway can't admit an action there.
+    /// the served Gateway can't admit an action there. An Event written this
+    /// way is no Tick, so the cut is at Tick 0.
     async fn in_memory(mode: Mode) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let deployment = deployed(mode)?;
@@ -341,8 +345,9 @@ impl Town {
         let request = strict_request(&served, mode).await?;
         let gateway = served.gateway.clone();
         drop(served);
-        let town = Self::previewed(directory, deployment, mode, gateway, request).await?;
+        let mut town = Self::previewed(directory, deployment, mode, gateway, request).await?;
         town.record_action().await?;
+        town.cut_tick = 0;
         Ok(town)
     }
 
@@ -387,6 +392,7 @@ impl Town {
             mode,
             gateway,
             preview_id,
+            cut_tick: CUT_TICK,
         })
     }
 
@@ -405,7 +411,7 @@ impl Town {
             "horizon_ticks": horizon,
             "profile_id": self.mode.strict.profile_id(),
             "label": key,
-            "interventions": interventions(sets, target),
+            "interventions": interventions(self.cut_tick, sets, target),
         });
         self.post("forks", key, &body).await
     }
@@ -430,7 +436,7 @@ impl Town {
             json!({
                 "label": condition,
                 "condition": condition,
-                "interventions": interventions(sets, SOCIETY),
+                "interventions": interventions(self.cut_tick, sets, SOCIETY),
             })
         };
         let parent = factual_timeline_id(self.preview_id);
@@ -766,6 +772,7 @@ impl Stored {
             deployment: self.deployment,
             mode: self.mode,
             preview_id: self.preview_id,
+            cut_tick: CUT_TICK,
         })
     }
 
