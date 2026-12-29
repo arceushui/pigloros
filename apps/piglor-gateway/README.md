@@ -636,7 +636,8 @@ ExecStart=
 ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --require-export-signer
 ```
 
-On an Air-Gapped host use `gateway-mode-air-gapped-v1` there.
+On an Air-Gapped host use `gateway-mode-air-gapped-v1` there and add
+`--bundle /usr/share/pigloros/closure`.
 
 ##### Resident keys
 
@@ -1413,7 +1414,8 @@ the [drop-in](../../deploy/systemd/drop-ins/local-fork-admission.conf) as
 `/etc/systemd/system/piglor-gateway.service.d/local-fork-admission.conf`. It
 loads three credentials and passes
 `--require-local-fork-authority`. It serves the Local profile: on an Air-Gapped
-host, change the profile in its `ExecStart`. To serve the Local erasure
+host, change the profile in its `ExecStart` and add
+`--bundle /usr/share/pigloros/closure`. To serve the Local erasure
 authority too, see [Serving with the Local erasure authority](#serving-with-the-local-erasure-authority).
 The unit, never a shell argument, selects the fixed socket pathname and
 credential directory. The binary requires `CREDENTIALS_DIRECTORY` to be the
