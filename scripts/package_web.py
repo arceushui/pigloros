@@ -3,6 +3,8 @@
 
 The package holds the `pos` program, the web unit, the client folder and its manifest, a
 CycloneDX SBOM, the licence notices and one digest list (`sha256sum --check SHA256SUMS`).
+The SBOM names the client as one component with the digest of its manifest and an empty
+dependency list: it has no outside code.
 
 It packages files that are already built:
 
@@ -28,6 +30,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from generate_pmf1_golden_vectors import blake3
+from write_web_manifest import names
+
 ROOT = Path(__file__).resolve().parent.parent
 CLIENT = ROOT / "deploy" / "web" / "client"
 UNITS = ROOT / "deploy" / "systemd" / "web"
@@ -35,6 +40,7 @@ UNIT_FILES = ("piglor-web.service", "piglor-web.service.d/air-gapped.conf")
 NOTICE_FILES = ("THIRD-PARTY-NOTICES.txt", "third-party-notices.json")
 DIGEST_LIST = "SHA256SUMS"
 PACKAGE = "pos-cli"
+CLIENT_COMPONENT = "pigloros-web-client"
 # The path segments `pos web` accepts, "." and ".." apart.
 SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
 
@@ -108,6 +114,30 @@ def listed_paths(client: Path) -> list[str]:
     return paths
 
 
+def check_complete(client: Path, listed: list[str]) -> None:
+    """Refuse a client folder that holds a file its manifest does not list."""
+    unlisted = sorted(set(names(client)) - set(listed))
+    if unlisted:
+        raise PackageError(f"the manifest does not list {', '.join(unlisted)}")
+
+
+def add_client(bill: dict, client: Path) -> None:
+    """Add the client folder to the SBOM, identified by the digest of its manifest."""
+    content = (client / "manifest.json").read_bytes()
+    bill["components"].append(
+        {
+            "type": "application",
+            "bom-ref": CLIENT_COMPONENT,
+            "name": CLIENT_COMPONENT,
+            "version": json.loads(content)["client_version"],
+            # The client is part of this workspace and under its licence.
+            "licenses": bill["metadata"]["component"]["licenses"],
+            "hashes": [{"alg": "BLAKE3", "content": blake3(content).hex()}],
+        }
+    )
+    bill["dependencies"] = [{"ref": CLIENT_COMPONENT, "dependsOn": []}]
+
+
 def check_client(pos: Path, client: Path) -> None:
     """Let the packaged program check the packaged client folder."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -127,6 +157,7 @@ def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Pat
         raise PackageError(f"{output} already exists")
     bill = sbom(json.loads(metadata.read_text(encoding="utf-8")))
     paths = listed_paths(client)
+    check_complete(client, paths)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         package = Path(scratch) / "package"
         package.mkdir()
@@ -139,6 +170,7 @@ def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Pat
         for name in ["manifest.json", *paths]:
             copy(client / name, package / "client" / name, 0o644)
         check_client(package / "bin" / "pos", package / "client")
+        add_client(bill, package / "client")
         (package / "sbom.cdx.json").write_text(
             json.dumps(bill, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

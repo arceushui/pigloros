@@ -1,6 +1,7 @@
 //! A headless browser against `pos web` and an in-process Gateway, in Local and in Air-Gapped
-//! mode: the client's own page creates a room and reads it back, and a page from a foreign
-//! address reaches neither the client nor the Gateway.
+//! mode: a stand-in page creates a room and reads it back, a page from a foreign address
+//! reaches neither the client nor the Gateway, and the committed client is driven through its
+//! views.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -8,6 +9,19 @@
 /// The fixture consent grants of the setup document, as the Gateway adapter records them.
 #[path = "../../pos-gateway-conformance-adapter/src/subject/grant_fixture.rs"]
 pub mod grant_fixture;
+
+#[path = "web_client/answers.rs"]
+pub mod answers;
+#[path = "web_client/cdp.rs"]
+pub mod cdp;
+#[path = "web_client/journey.rs"]
+mod journey;
+#[path = "web_client/late.rs"]
+mod late;
+#[path = "web_client/rules.rs"]
+pub mod rules;
+#[path = "web_client/sources.rs"]
+mod sources;
 
 use std::{
     collections::BTreeSet,
@@ -50,8 +64,8 @@ const REFUSED_PAGE: &str = "Open PiglorOS from its icon, or type the address.";
 
 #[test]
 fn the_page_creates_and_reads_a_room_in_local_mode() -> TestResult {
-    let host = Host::start(GatewayModeProfileIdV1::Local)?;
-    let web = Web::start(&committed_client(), host.gateway.address)?;
+    let host = Host::start(GatewayModeProfileIdV1::Local, &stand_in_client())?;
+    let web = Web::start(&stand_in_client(), host.gateway.address)?;
 
     let expected = "room read back: true, mode: local</output>";
     for name in ["localhost", "127.0.0.1"] {
@@ -82,8 +96,8 @@ fn the_page_creates_and_reads_a_room_in_air_gapped_mode() -> TestResult {
     in_air_gapped_namespace(
         "the_page_creates_and_reads_a_room_in_air_gapped_mode",
         || {
-            let host = Host::start(GatewayModeProfileIdV1::AirGapped)?;
-            let web = Web::start(&committed_client(), host.gateway.address)?;
+            let host = Host::start(GatewayModeProfileIdV1::AirGapped, &stand_in_client())?;
+            let web = Web::start(&stand_in_client(), host.gateway.address)?;
             let page = browse(&format!(
                 "http://localhost:{}/{}",
                 web.port,
@@ -241,11 +255,16 @@ fn committed_client() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/web/client")
 }
 
-/// A copy of the committed client with another page text and the manifest that fits it.
+/// The one-page client that only signs in and creates a room.
+fn stand_in_client() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/web_client/stand_in")
+}
+
+/// A copy of the stand-in client with another page text and the manifest that fits it.
 fn changed_client(directory: &Path) -> TestResult<PathBuf> {
     let folder = directory.join("changed");
     fs::create_dir(&folder)?;
-    let committed = committed_client();
+    let committed = stand_in_client();
     let mut manifest: Value = serde_json::from_slice(&fs::read(committed.join("manifest.json"))?)?;
     fs::copy(committed.join("app.js"), folder.join("app.js"))?;
     let index = fs::read_to_string(committed.join("index.html"))?
@@ -321,13 +340,12 @@ struct Host {
 }
 
 impl Host {
-    fn start(mode: GatewayModeProfileIdV1) -> TestResult<Self> {
+    fn start(mode: GatewayModeProfileIdV1, client: &Path) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let out = directory.path();
-        let client = committed_client();
-        pos(&["web", "setup-files"], &client, "--out", out)?;
+        pos(&["web", "setup-files"], client, "--out", out)?;
         let document = out.join("local-principal.toml");
-        pos(&["web", "check"], &client, "--setup", &document)?;
+        pos(&["web", "check"], client, "--setup", &document)?;
 
         let person = fs::read_to_string(out.join("person-id.txt"))?
             .trim()

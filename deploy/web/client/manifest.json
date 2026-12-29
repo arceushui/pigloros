@@ -1,32 +1,140 @@
 {
   "format_version": 1,
-  "client_version": "stand-in-1",
+  "client_version": "1.0.0",
   "gateway_release": "0.1.0",
   "operations": [
     "session.read",
     "scenario-room.create",
-    "scenario-room.read"
+    "scenario-room.derive",
+    "scenario-room.read",
+    "preference.create",
+    "preference.read",
+    "option-spec.create",
+    "option-spec.read",
+    "decision-preview.create",
+    "decision-preview.read",
+    "world.action.v1.submit",
+    "timeline.events.read",
+    "timeline.projection.read",
+    "export.create",
+    "export.read",
+    "export.member.read",
+    "consent.revoke",
+    "erasure.request",
+    "erasure.read"
   ],
   "consents": [
     {
       "purpose": "operation",
       "data_categories": [
-        "scenario-room"
+        "scenario-room",
+        "scenario-room.revision",
+        "preference",
+        "option-spec",
+        "decision-preview"
       ],
       "export_permitted": false,
+      "fork_permitted": false
+    },
+    {
+      "purpose": "operation",
+      "data_categories": [
+        "export"
+      ],
+      "export_permitted": true,
       "fork_permitted": false
     }
   ],
   "files": [
     {
-      "path": "index.html",
-      "size": 350,
-      "blake3": "6a12fc38bbab7ed8911c07d0b10f20c33d9b96528873772d4e83927177c8933a"
+      "path": "app.js",
+      "size": 19332,
+      "blake3": "0efc0c5664d8825354f26a004541bfb32cb4e33dd91960de533d3e59182ea772"
     },
     {
-      "path": "app.js",
-      "size": 1806,
-      "blake3": "15099c2510838498aeb7e0843cdb3829cd1171425c665e0840c686915ad766f8"
+      "path": "dom.js",
+      "size": 3856,
+      "blake3": "abd293d8b22357b684bd4902188bb968de7c2387df455471b1b1350e254b3640"
+    },
+    {
+      "path": "events.js",
+      "size": 796,
+      "blake3": "e3de1bc981dd75c64ba21d4fa80925587a372fd5c6d18c923c53be6c4f3a9f6b"
+    },
+    {
+      "path": "gateway.js",
+      "size": 4575,
+      "blake3": "a73f6a2a7f7f35ecd2092354837078617a2e527205023e56cbcf020266536e69"
+    },
+    {
+      "path": "index.html",
+      "size": 1395,
+      "blake3": "434ff56b28d40b14629d275a0c1c06cdaf5f3e6f62c64014c973e0818a23db6e"
+    },
+    {
+      "path": "requests.js",
+      "size": 5015,
+      "blake3": "c15e7d64288607540556325bbd2c38d7476d3491beff3c8ee9c66d411ea69b93"
+    },
+    {
+      "path": "states.js",
+      "size": 11149,
+      "blake3": "9d782cf1b77c545bd90627bb4b886a4dbd1a591571cf5e117954a51ac976f3a2"
+    },
+    {
+      "path": "style.css",
+      "size": 4611,
+      "blake3": "fb141c0db6090a31f55949686a7f69f83c7b6e9d3befb931f9d997f06545d74a"
+    },
+    {
+      "path": "things.js",
+      "size": 2418,
+      "blake3": "650b7b6d3d9539625b4095660da31a77e963f9120a3a24d1287bb690c2ffaa11"
+    },
+    {
+      "path": "viewport/stage-2d.js",
+      "size": 3717,
+      "blake3": "c77481bfb74ffeb4460e38f275a55c7de39ee9068ee8d0571f6a5a27fe2b403c"
+    },
+    {
+      "path": "viewport/world-viewport.js",
+      "size": 771,
+      "blake3": "6dfb638f5b0939a3482236a5bbf28c892bd3ecc746818d8ac954e2c22a83f6af"
+    },
+    {
+      "path": "views/author.js",
+      "size": 10360,
+      "blake3": "794e50ee111edfd3e1244c2a383160bd74ac82d49db0011d19cf19ab93cc8b20"
+    },
+    {
+      "path": "views/compare.js",
+      "size": 413,
+      "blake3": "a8c7b1348c2b720be7c4bd7f2d16101b78473403eb160b4757dd56666aa1c30f"
+    },
+    {
+      "path": "views/finish.js",
+      "size": 10710,
+      "blake3": "051ae591f28deeee11ea8cbac4a6e9b4a7ce460d7709177135c6f8b61e371397"
+    },
+    {
+      "path": "views/inspect.js",
+      "size": 430,
+      "blake3": "3189d2995b35f4ec179b90cf2c2d9ebca1ba85c825127bd671dbbfbe68f5b8ec"
+    },
+    {
+      "path": "views/repeat.js",
+      "size": 864,
+      "blake3": "0da8b87253a88209dcdbf11af455e56777d1f38d73d1698ba8a5b9ca4888d153"
+    },
+    {
+      "path": "views/shared.js",
+      "size": 4403,
+      "blake3": "de1ba6f104a41d1eb59849b7ab1ffa95a93726438fdceef2dda830150854483c"
+    },
+    {
+      "path": "views/stage.js",
+      "size": 11697,
+      "blake3": "0977fde7577ac46c0f925387abfa65afc3927342ca08e53c0c0debf9d2601901"
     }
   ]
 }
