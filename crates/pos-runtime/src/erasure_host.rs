@@ -6595,8 +6595,11 @@ const fn map_fork_replay_lineage_error(
     error: pos_store::ForkReplayLineageReadErrorV1,
 ) -> ErasureHostErrorV1 {
     match error {
+        pos_store::ForkReplayLineageReadErrorV1::Read(
+            pos_store::ForkReplayAuthorityReadErrorV1::Erased,
+        )
+        | pos_store::ForkReplayLineageReadErrorV1::AccessFrozen => ErasureHostErrorV1::AccessFrozen,
         pos_store::ForkReplayLineageReadErrorV1::Read(_) => ErasureHostErrorV1::AdapterFailure,
-        pos_store::ForkReplayLineageReadErrorV1::AccessFrozen => ErasureHostErrorV1::AccessFrozen,
         pos_store::ForkReplayLineageReadErrorV1::ContainmentUnavailable => {
             ErasureHostErrorV1::RecoveryUnavailable
         }
@@ -7491,6 +7494,10 @@ mod tests {
                 ErasureHostErrorV1::AdapterFailure,
             ),
             (LineageError::AccessFrozen, ErasureHostErrorV1::AccessFrozen),
+            (
+                LineageError::Read(ReadError::Erased),
+                ErasureHostErrorV1::AccessFrozen,
+            ),
             (
                 LineageError::ContainmentUnavailable,
                 ErasureHostErrorV1::RecoveryUnavailable,
