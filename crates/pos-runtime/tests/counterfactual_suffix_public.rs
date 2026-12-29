@@ -6084,15 +6084,16 @@ fn echo_step<B: RecordingBackend>(
     budget: NonZeroU64,
 ) -> TestResult<CounterfactualSuffixStepV1> {
     let mut stager = echo_stager(&setup.store, registry)?;
-    Ok(
-        CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix_step(
-            &suffix_request(&setup.fixture),
-            budget,
-            &mut stager,
-            &FixtureValues,
-            &mut GenericForksOnlyV1,
-        )?,
-    )
+    let mut kept = CounterfactualSuffixKeptV1::default();
+    let step = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix_step(
+        &suffix_request(&setup.fixture),
+        budget,
+        &mut stager,
+        &FixtureValues,
+        &mut GenericForksOnlyV1,
+        &mut kept,
+    )?;
+    Ok(step)
 }
 
 /// Call [`echo_step`] until the result is sealed.
@@ -6464,16 +6465,16 @@ fn classified_echo_step<B: ClassifiedBackend>(
         ..suffix_request(&world.setup.fixture)
     };
     let mut lender = Lender::new(&world.authority, &world.permit);
-    Ok(
-        CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix_step(
-            &request,
-            budget,
-            &mut stager,
-            &FixtureValues,
-            &mut lender,
-            &mut CounterfactualSuffixKeptV1::default(),
-        )?,
-    )
+    let mut kept = CounterfactualSuffixKeptV1::default();
+    let step = CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix_step(
+        &request,
+        budget,
+        &mut stager,
+        &FixtureValues,
+        &mut lender,
+        &mut kept,
+    )?;
+    Ok(step)
 }
 
 fn classified_echo_run<B: ClassifiedBackend>(
