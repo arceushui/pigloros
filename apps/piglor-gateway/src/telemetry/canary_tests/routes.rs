@@ -117,10 +117,21 @@ const CONTENT: [&str; 14] = [
     "canary-member-label",
 ];
 
-/// Every content value as bytes, the location as it is stored among them.
+/// The two coordinates of the reported location's cell, as they are stored.
+fn cell_values() -> TestResult<[[u8; 8]; 2]> {
+    let [latitude, longitude] = LOCATION;
+    let cell = |degrees: &str| -> TestResult<[u8; 8]> {
+        Ok(((degrees.parse::<f64>()? / 0.1).round() * 0.1).to_be_bytes())
+    };
+    Ok([cell(latitude)?, cell(longitude)?])
+}
+
+/// Every content value as bytes, the location among them as it is stored and
+/// as its cell alone.
 fn content() -> TestResult<Vec<Vec<u8>>> {
     let mut values: Vec<Vec<u8>> = CONTENT.map(|value| value.as_bytes().to_vec()).to_vec();
     values.push(location_cell()?);
+    values.extend(cell_values()?.map(|cell| cell.to_vec()));
     Ok(values)
 }
 
@@ -145,14 +156,83 @@ fn holds(files: &[u8], value: &[u8]) -> bool {
         || found(files, base64(value).as_bytes())
 }
 
-/// Check that the database at `path` holds no content value in any form.
+/// The tables that hold nothing of a person, by the start of their name.
+const UNUSED_TABLES: [&str; 12] = [
+    "adapter_recording_",
+    "artifact_registration",
+    "fork_publication_",
+    "geographic_cell_admission_",
+    "imported_fork_",
+    "local_cut_",
+    "recipient_",
+    "subject_data_append_receipts",
+    "subject_key_deletion_receipts",
+    "subject_key_staging",
+    "world_dependency_branches",
+    "world_key_evidence",
+];
+
+/// Check that no unused table of the database at `path` has a row.
+fn assert_unused_tables_empty(path: &str) -> TestResult {
+    let connection = rusqlite::Connection::open(path)?;
+    let tables = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables {
+        if UNUSED_TABLES.iter().any(|start| table.starts_with(start)) {
+            let rows: i64 =
+                connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(rows, 0, "{table}");
+        }
+    }
+    Ok(())
+}
+
+/// The plain digests of every payload that the database at `path` stores
+/// sealed, which somebody who guesses a payload can compute.
+fn guesses(path: &str) -> TestResult<Vec<[u8; 32]>> {
+    let connection = rusqlite::Connection::open(path)?;
+    let stored = connection
+        .prepare("SELECT payload FROM events")?
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let mut guesses = Vec::new();
+    for timeline in store.list_timelines()? {
+        for event in store.read(timeline.id(), SeqRange::all())? {
+            let payload = event.payload.as_slice();
+            if !stored.contains(payload) {
+                guesses.push(*blake3::hash(payload).as_bytes());
+            }
+        }
+    }
+    Ok(guesses)
+}
+
+/// Check that the database at `path` holds no content value and no plain
+/// digest of one, in any form, and that no unused table has a row.
 fn assert_sealed(path: &str) -> TestResult {
     let files = database_files(path)?;
     for value in content()? {
         let clear = String::from_utf8_lossy(&value);
         assert!(!holds(&files, &value), "{clear} is stored in {path}");
+        let digest = blake3::hash(&value);
+        assert!(
+            !holds(&files, digest.as_bytes()),
+            "a digest of {clear} is stored in {path}"
+        );
     }
-    Ok(())
+    for digest in guesses(path)? {
+        assert!(
+            !holds(&files, &digest),
+            "a payload digest is stored in {path}"
+        );
+    }
+    assert_unused_tables_empty(path)
 }
 
 /// The check finds each content value where nothing seals it: on a Timeline
@@ -173,6 +253,9 @@ fn the_database_check_finds_a_value_that_is_stored_in_clear() -> TestResult {
         );
         store.append(timeline.id(), &[draft])?;
         assert!(holds(&database_files(&path)?, &value));
+    }
+    for cell in cell_values()? {
+        assert!(holds(&location_cell()?, &cell));
     }
     assert!(holds(b"63616E617279", b"canary"));
     assert!(holds(base64(b"canary").as_bytes(), b"canary"));
