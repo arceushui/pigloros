@@ -7,8 +7,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pos_core::{
-    CoreError, EntityId, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PersonSealPortV1,
-    ServedPersonKeysPortV1, TimelineId,
+    CoreError, EntityId, HostTimelineReadPermitV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    PersonSealPortV1, ServedPersonKeysPortV1, TimelineId,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_store::sqlite::qualified_host_store::QualifiedHostStoreV1;
@@ -36,6 +36,16 @@ pub(super) trait PersonDataStoreV1 {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError>;
+
+    /// The highest data key epoch of every person that has a key row.
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError>;
+
+    /// The Timelines whose name starts with `prefix`, frozen ones included.
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError>;
 }
 
 impl PersonDataStoreV1 for SqliteStore {
@@ -56,6 +66,18 @@ impl PersonDataStoreV1 for SqliteStore {
     ) -> Result<StoredRowsPageV1, CoreError> {
         self.stored_rows_page(timeline, after, max_rows, max_bytes)
     }
+
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        self.person_key_epochs()
+    }
+
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.timeline_ids_with_name_prefix(permit, prefix)
+    }
 }
 
 impl PersonDataStoreV1 for MemoryStore {
@@ -75,6 +97,18 @@ impl PersonDataStoreV1 for MemoryStore {
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError> {
         self.stored_rows_page(timeline, after, max_rows, max_bytes)
+    }
+
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        self.person_key_epochs()
+    }
+
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.timeline_ids_with_name_prefix(permit, prefix)
     }
 }
 
@@ -101,6 +135,18 @@ impl PersonDataStoreV1 for QualifiedHostStoreV1 {
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError> {
         self.stored_rows_page(timeline, after, max_rows, max_bytes)
+    }
+
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        self.person_key_epochs()
+    }
+
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.timeline_ids_with_name_prefix(permit, prefix)
     }
 }
 

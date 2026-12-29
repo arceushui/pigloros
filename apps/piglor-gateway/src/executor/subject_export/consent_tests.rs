@@ -109,9 +109,13 @@ fn pinned_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Strin
     };
     let limits = ExportLimitsV1::SERVED;
     let mut budget = export_budget(&limits, Instant::now());
+    let roots = ResultsRootsV1::default();
     refusal_text(pinned_timeline_member(
         host,
-        EntityId::new(),
+        ExportSubjectV1 {
+            actor: EntityId::new(),
+            roots: &roots,
+        },
         &pinned,
         &mut budget,
         &limits,
@@ -139,9 +143,13 @@ fn member_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Strin
     recorded_meta(host, timeline).map_or_else(
         || "unrecorded".to_owned(),
         |meta| {
+            let roots = ResultsRootsV1::default();
             error_text(build_timeline_member(
                 host,
-                EntityId::new(),
+                ExportSubjectV1 {
+                    actor: EntityId::new(),
+                    roots: &roots,
+                },
                 &meta,
                 0,
                 &mut budget,

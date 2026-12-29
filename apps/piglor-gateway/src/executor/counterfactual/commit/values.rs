@@ -144,8 +144,9 @@ fn recorded_content_event(
     host: &mut ErasureExecutionHostV1,
     claim: &ClaimRecordV1,
 ) -> Result<Event, InterventionValuesErrorV1> {
-    content_root(claim)
-        .map_err(|_| InterventionValuesErrorV1::Corrupt)
+    content_root(host, claim)
+        .map_err(InterventionValuesErrorV1::from)
+        .and_then(|root| root.ok_or(InterventionValuesErrorV1::Corrupt))
         .and_then(|root| recorded_root(host, root))
         .and_then(|root| {
             read_content_event(host, root, claim).map_err(InterventionValuesErrorV1::from)

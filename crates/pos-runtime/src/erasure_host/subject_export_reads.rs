@@ -14,6 +14,7 @@
 //! totals are never reached, and after every chunk it charges the build's
 //! own read-byte total and checks the build's own deadline (ADR-142 P28).
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use pos_core::{
@@ -116,6 +117,39 @@ impl ErasureReadSenderV1<'_> {
             .store
             .host_store()
             .list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
+            .map_store_error()
+    }
+
+    /// The highest data key epoch of every person that has a key row, from
+    /// which the identities that carry an epoch follow. No key is read.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn person_key_epochs(&mut self) -> Result<BTreeMap<EntityId, u64>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        self.host
+            .store
+            .host_store()
+            .person_key_epochs()
+            .map_store_error()
+    }
+
+    /// The Timelines whose name starts with `prefix`, access-frozen ones
+    /// included, which [`Self::timelines`] hides. Only identities are read,
+    /// so an export can leave a kind of Timeline out by its name.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn timeline_ids_with_name_prefix(
+        &mut self,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        let permit = self.host.gate.host_timeline_read_permit();
+        self.host
+            .store
+            .host_store()
+            .timeline_ids_with_name_prefix(&permit, prefix)
             .map_store_error()
     }
 

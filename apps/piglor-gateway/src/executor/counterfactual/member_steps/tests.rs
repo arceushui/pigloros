@@ -569,7 +569,7 @@ fn a_frozen_fork_refuses_the_lending() {
 fn an_erased_content_record_ends_a_step_as_a_deleted_input() {
     let mut lab = Lab::new(StoreConfig::Memory);
     let (declared, admitted) = lab.admitted();
-    let root = actor_results_root(lab.fixture.committed.claim.actor_entity_id);
+    let root = actor_results_root(lab.fixture.committed.claim.actor_entity_id, 1);
     lab.fixture.sources.host.freeze_timeline_for_test(root);
     let deleted = GuardFailureV1::Step(INPUT_DELETED);
     assert_eq!(lab.read(false), Err(deleted));

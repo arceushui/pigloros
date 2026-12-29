@@ -890,7 +890,7 @@ async fn an_erased_content_record_ends_a_step_as_a_deleted_input() -> TestResult
         let mut member = lab.member(Script::default());
         must(member.fork_step().await);
         assert!(!member.host_poisoned().await);
-        let root = actor_results_root(lab.claim.record.actor_entity_id);
+        let root = actor_results_root(lab.claim.record.actor_entity_id, 1);
         lab.freeze(root).await?;
         let deleted = StepFailureV1::Terminal(FailureAnswerV1::Code {
             code: FailureCodeV1::InputDeleted,

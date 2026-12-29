@@ -28,8 +28,9 @@ use pos_core::{
     EventId, Kind, Seq, Timeline, TimelineId,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
-    ScenarioRoomErrorV1, ScenarioRoomInputV1, MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    ErasureExecutionHostV1, ErasureReadSenderV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1,
+    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
+    MAX_ROOM_DESCRIPTOR_BYTES_V1,
 };
 use tokio::sync::oneshot;
 
@@ -308,6 +309,14 @@ fn create_room(
                 }),
             })
         })
+}
+
+/// The Timelines of every room, those that an erasure has frozen included: what
+/// an export leaves out by name.
+pub(crate) fn room_timelines(
+    reads: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<TimelineId>, ErasureHostErrorV1> {
+    reads.timeline_ids_with_name_prefix(ROOM_TIMELINE_PREFIX)
 }
 
 fn room_timeline_name(room_id: EntityId) -> String {

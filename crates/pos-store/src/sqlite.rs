@@ -6170,6 +6170,24 @@ impl GeoLocationReplayVerifier for SqliteStore {
 }
 
 impl SqliteStore {
+    /// The Timelines whose name starts with `prefix`, for the erasure host,
+    /// also those that an erasure has frozen. Only identities are returned.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for Timelines that
+    /// can't be read.
+    pub fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        self.all_timelines_unfiltered()
+            .map(|timelines| crate::timeline_ids_named_from(timelines.iter(), prefix))
+    }
+
     fn ensure_host_transition_permit(
         &self,
         permit: &ErasureTopologyTransitionPermitV1,

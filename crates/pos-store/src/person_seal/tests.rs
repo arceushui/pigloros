@@ -9,11 +9,13 @@ use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSour
 use pos_core::{
     CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     ErasureContainmentGateV1, EventDraft, EventId, EventStore, Kind, PersonKeyColumnV1,
-    PersonKeyRefV1, PersonTickTableV1, ResidentKeyStorePortV1, ResidentPersonDestructionV1,
-    SchemaVersion, ServedPersonKeysPortV1, TimelineMeta, WallTime,
+    PersonKeyRefV1, PersonTickTableV1, ResidentKeyAssignmentV1, ResidentKeyStorePortV1,
+    ResidentPersonDestructionV1, SchemaVersion, ServedPersonKeysPortV1, TimelineMeta, WallTime,
 };
 #[cfg(feature = "sqlite")]
 use pos_core::{ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1};
+
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::fae1_fixture::{pin_policy, request_for, Port, Shape, Spec, World, PARENT_CUT};
@@ -829,4 +831,36 @@ fn a_memory_publication_read_names_the_key_state() -> TestResult {
 #[test]
 fn a_sqlite_publication_read_names_the_key_state() -> TestResult {
     a_publication_read_names_the_key_state(SqliteStore::open_in_memory()?)
+}
+
+/// Each person's highest epoch, destroyed keys included, and no other key.
+fn epochs_of_two_persons<S: ResidentKeyStorePortV1>(
+    store: &mut S,
+    read: impl Fn(&S) -> Result<BTreeMap<EntityId, u64>, CoreError>,
+) -> TestResult {
+    assert!(read(store)?.is_empty());
+    let (person, other) = (EntityId::new(), EntityId::new());
+    two_epochs(store, person)?;
+    let unread = WallTime::from_micros(0);
+    store.assign_resident_person_key([3; 16], other, Hash::from_bytes([3; 32]), unread)?;
+    let room = ResidentKeyAssignmentV1::RoomSpeech {
+        room: EntityId::new(),
+    };
+    store.assign_resident_key([4; 16], room, false, unread)?;
+    assert_eq!(read(store)?, BTreeMap::from([(person, 2), (other, 1)]));
+    Ok(())
+}
+
+#[test]
+fn the_memory_store_lists_each_persons_current_epoch() -> TestResult {
+    epochs_of_two_persons(&mut MemoryStore::new(), MemoryStore::person_key_epochs)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_store_lists_each_persons_current_epoch() -> TestResult {
+    epochs_of_two_persons(
+        &mut SqliteStore::open_in_memory()?,
+        SqliteStore::person_key_epochs,
+    )
 }

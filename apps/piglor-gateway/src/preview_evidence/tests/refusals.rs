@@ -456,7 +456,7 @@ async fn erased_request_content_is_gone_before_any_consent_answer() -> TestResul
     let lab = unrun(super::lab::OPERATIONS.to_vec()).await?;
     let consent = json!(lab.consent.to_string());
     assert_eq!(revoke(&lab, &consent).await?, StatusCode::CREATED);
-    let root = actor_results_root(actor()?.inner());
+    let root = actor_results_root(actor()?.inner(), 1);
     freeze(&lab, root).await?;
     assert_eq!(
         refusal_on(&lab.app, &lab.uri()).await?,

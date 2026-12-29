@@ -8496,6 +8496,24 @@ mod tests {
                 max_bytes,
             )
         }
+
+        fn person_key_epochs(
+            &self,
+        ) -> Result<std::collections::BTreeMap<EntityId, u64>, CoreError> {
+            person_data::PersonDataStoreV1::person_key_epochs(&self.inner)
+        }
+
+        fn timeline_ids_with_name_prefix(
+            &self,
+            permit: &pos_core::HostTimelineReadPermitV1,
+            prefix: &str,
+        ) -> Result<Vec<TimelineId>, CoreError> {
+            person_data::PersonDataStoreV1::timeline_ids_with_name_prefix(
+                &self.inner,
+                permit,
+                prefix,
+            )
+        }
     }
 
     impl ResidentKeyStoreAccessV1 for FaultStoreV1 {

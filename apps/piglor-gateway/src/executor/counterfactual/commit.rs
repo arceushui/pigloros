@@ -44,8 +44,9 @@ use super::{
         ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, RecordErrorV1,
         MAX_CONTENT_BYTES,
     },
-    timelines::{actor_results_root, CounterfactualTimelinesV1},
+    timelines::CounterfactualTimelinesV1,
 };
+use crate::host_timelines::ResultsRootsV1;
 
 /// The reserved Event type of a request content record.
 pub const CONTENT_EVENT_TYPE: &str = "gateway.counterfactual.request-content.v1";
@@ -355,14 +356,15 @@ pub fn lookup_claim(
         .transpose()
 }
 
-/// A claim names a content Event of its own actor's results root only.
-fn content_root(claim: &ClaimRecordV1) -> Result<TimelineId, CommitErrorV1> {
-    let root = actor_results_root(claim.actor_entity_id);
-    if claim.request_content_ref.timeline_id == root.inner() {
-        Ok(root)
-    } else {
-        Err(CommitErrorV1::Internal)
-    }
+/// The Timeline a claim names for its content, or none when it is no results
+/// root of the claim's own actor.
+fn content_root(
+    host: &mut ErasureExecutionHostV1,
+    claim: &ClaimRecordV1,
+) -> Result<Option<TimelineId>, ErasureHostErrorV1> {
+    let actor = EntityId::from_ulid(claim.actor_entity_id);
+    let named = TimelineId::from_ulid(claim.request_content_ref.timeline_id);
+    ResultsRootsV1::of_host(host).map(|roots| roots.is_results_root(actor, named).then_some(named))
 }
 
 /// The content record of an Event that is a content Event of the claim's entity.
@@ -392,7 +394,9 @@ pub(super) fn stored_content(
     entity: EntityId,
     claim: &ClaimRecordV1,
 ) -> Result<StoredContentV1, CommitErrorV1> {
-    let root = content_root(claim)?;
+    let root = content_root(host, claim)
+        .map_err(CommitErrorV1::from)
+        .and_then(|root| root.ok_or(CommitErrorV1::Internal))?;
     read_content_event(host, root, claim)?
         .ok_or(CommitErrorV1::Internal)
         .and_then(|event| bound_content(claim.kind, entity, &event))
@@ -405,8 +409,20 @@ struct ActorRoot {
     events: Vec<Event>,
 }
 
-fn actor_root(host: &mut ErasureExecutionHostV1, actor: Ulid) -> Result<ActorRoot, CommitErrorV1> {
-    let id = actor_results_root(actor);
+/// The results root that the actor's current key epoch writes to.
+fn current_root(
+    host: &mut ErasureExecutionHostV1,
+    actor: Ulid,
+) -> Result<TimelineId, CommitErrorV1> {
+    ResultsRootsV1::of_host(host)
+        .map(|roots| roots.current(EntityId::from_ulid(actor)))
+        .map_err(CommitErrorV1::from)
+}
+
+fn actor_root(
+    host: &mut ErasureExecutionHostV1,
+    id: TimelineId,
+) -> Result<ActorRoot, CommitErrorV1> {
     host.command_sender()
         .and_then(|mut commands| commands.records_timeline(id))
         .map_err(CommitErrorV1::from)
@@ -585,11 +601,12 @@ fn derive_request(
     inputs: &mut impl CommitInputsV1,
     command: &CommitCommandV1,
     entity: EntityId,
+    current: TimelineId,
 ) -> Result<DerivedRequest, CommitErrorV1> {
     let admitted = inputs.admit(host, &command.request)?;
     let content = build_content(&command.request, &command.requester, &admitted, entity)?;
     let unwritten = EventRefV1 {
-        timeline_id: actor_results_root(command.requester.actor).inner(),
+        timeline_id: current.inner(),
         event_id: Ulid::nil(),
     };
     let claim = claim_record(command, admitted, unwritten);
@@ -611,8 +628,9 @@ fn check_reservation(
     state: &CommitStateV1<'_>,
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
+    current: TimelineId,
 ) -> Result<ActorRoot, CommitErrorV1> {
-    let root = actor_root(host, command.requester.actor)?;
+    let root = actor_root(host, current)?;
     // A copy, so the ledger is not held across the root count. Commits run one
     // at a time and nothing else adds to the ledger, so it is never too lax.
     let ledger = state.quota().clone();
@@ -626,16 +644,18 @@ fn reserve(
     state: &CommitStateV1<'_>,
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
+    current: TimelineId,
 ) -> Result<ActorRoot, CommitErrorV1> {
     let actor = command.requester.actor;
-    let root = check_reservation(host, state, limits, command)?;
-    open_timelines(host, &root, actor)?;
-    // A session actor's root is hidden by its ID, so no lock spans its creation.
+    let root = check_reservation(host, state, limits, command, current)?;
+    // Recorded before it is created, so no client ever sees the root and no lock
+    // spans its creation.
     state
         .timelines
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert_actor(actor);
+        .insert_root(root.id);
+    open_timelines(host, &root, actor)?;
     Ok(root)
 }
 
@@ -677,17 +697,19 @@ fn commit_fresh(
     command: &CommitCommandV1,
     entity: EntityId,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
-    let derived = derive_request(host, inputs, command, entity)?;
-    let root = reserve(host, state, limits, command)?;
-    let committed = record(host, &root, limits, derived)?;
-    state.quota().admit_claim(
-        committed.claim_event_id,
-        committed.claim.principal_id,
-        committed.claim.actor_entity_id,
-        committed.claim.member_count,
-        command.now,
-    );
-    Ok(committed)
+    current_root(host, command.requester.actor).and_then(|current| {
+        let derived = derive_request(host, inputs, command, entity, current)?;
+        let root = reserve(host, state, limits, command, current)?;
+        let committed = record(host, &root, limits, derived)?;
+        state.quota().admit_claim(
+            committed.claim_event_id,
+            committed.claim.principal_id,
+            committed.claim.actor_entity_id,
+            committed.claim.member_count,
+            command.now,
+        );
+        Ok(committed)
+    })
 }
 
 #[cfg(test)]

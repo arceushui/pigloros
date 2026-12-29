@@ -2155,8 +2155,8 @@ pub mod tests {
 
     #[tokio::test]
     async fn listener_refuses_a_granted_actors_results_root_as_a_fork_parent() -> TestResult {
-        let granted = actor_results_root(fork_test_actor().inner());
-        let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]));
+        let granted = actor_results_root(fork_test_actor().inner(), 1);
+        let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]), 1);
         let (world, gateway, listener) =
             serving_world_with_results_roots([granted, ungranted]).await?;
         let [refused, admitted] = bind_and_fork(&world, [granted, ungranted])?;

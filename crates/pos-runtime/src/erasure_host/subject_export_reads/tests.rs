@@ -425,6 +425,52 @@ fn a_stale_sender_reads_no_subject_scope() {
     );
 }
 
+#[test]
+fn a_name_prefix_finds_the_open_and_the_frozen_timelines() {
+    let mut host = host();
+    let named = |host: &mut ErasureExecutionHostV1, name: &str| {
+        ok(ok(host.command_sender()).create_timeline(name)).meta.id
+    };
+    let open = named(&mut host, "kind/open");
+    let frozen = named(&mut host, "kind/frozen");
+    named(&mut host, "other kind/");
+    host.freeze_timeline_for_test(frozen);
+    let mut found = ok(ok(host.read_sender()).timeline_ids_with_name_prefix("kind/"));
+    found.sort();
+    let mut expected = [open, frozen];
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn the_current_key_epochs_follow_the_key_rows() {
+    let mut host = host();
+    let person = EntityId::new();
+    assert!(ok(ok(host.read_sender()).person_key_epochs()).is_empty());
+    ok(host.assign_test_person_key(person));
+    ok(host.destroy_test_person_key(person));
+    ok(host.renew_test_person_key(person));
+    let epochs = ok(ok(host.read_sender()).person_key_epochs());
+    assert_eq!(epochs.into_iter().collect::<Vec<_>>(), [(person, 2)]);
+}
+
+#[test]
+fn a_stale_sender_lists_no_names_and_no_key_epochs() {
+    let mut host = host();
+    let mut stale = ErasureReadSenderV1 {
+        host: &mut host,
+        generation: ErasureReferenceV1::from_digest([129; 32]),
+    };
+    assert_eq!(
+        stale.timeline_ids_with_name_prefix("kind/"),
+        Err(ErasureHostErrorV1::StaleGeneration)
+    );
+    assert_eq!(
+        stale.person_key_epochs(),
+        Err(ErasureHostErrorV1::StaleGeneration)
+    );
+}
+
 fn history(
     host: &mut ErasureExecutionHostV1,
     meta: &TimelineMeta,

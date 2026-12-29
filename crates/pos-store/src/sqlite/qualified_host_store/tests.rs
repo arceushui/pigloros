@@ -1150,6 +1150,12 @@ fn the_view_takes_the_key_service_and_shows_stored_rows() -> TestResult {
     pos_core::ServedPersonKeysPortV1::serve_person_keys(&mut view, None)?;
     let page = view.stored_rows_page(pos_core::TimelineId::new(), None, 1, 1)?;
     assert_eq!((page.next, page.keys.len()), (None, 0));
+    assert!(view.person_key_epochs()?.is_empty());
+    // A permit of another gate reads no names.
+    let permit = pos_core::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
+    assert!(view
+        .timeline_ids_with_name_prefix(&permit, "kind/")
+        .is_err());
     view.close()?;
     Ok(())
 }

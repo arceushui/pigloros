@@ -546,7 +546,7 @@ fn a_resumed_member_without_its_content_ends() {
     assert_eq!(missing.resume(), Err(UNEXPLAINED));
 
     let mut erased = Resumable::changed(|_| {});
-    let root = actor_results_root(Ulid::from(0x52_u128));
+    let root = actor_results_root(Ulid::from(0x52_u128), 1);
     erased.fixture.sources.host.freeze_timeline_for_test(root);
     assert_eq!(erased.resume(), Err(DELETED));
 }

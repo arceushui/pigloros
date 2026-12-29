@@ -46,6 +46,7 @@ use crate::{
         rebuild::{ClassifiedClaimV1, HostClaimV1, HostClassificationV1},
         timelines::CounterfactualTimelinesV1,
     },
+    host_timelines::ResultsRootsV1,
     local_erasure_composition::{LocalErasureDriverTaskV1, LocalErasureStartV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
     telemetry::{TaskStateV1, TaskV1, TelemetryV1},
@@ -261,7 +262,7 @@ pub enum CounterfactualStartErrorV1 {
     /// The host requests Timeline did not read.
     #[error("the counterfactual requests Timeline did not read: {0:?}")]
     Requests(RequestsErrorV1),
-    /// A Fork admission receipt lookup failed.
+    /// A Fork admission receipt lookup or the key rows failed to read.
     #[error("a Fork admission receipt did not read: {0:?}")]
     Lookup(ErasureHostErrorV1),
     /// A read of an open claim was refused at the closed-composition end.
@@ -314,10 +315,11 @@ fn restore_claims(
         host.command_sender()
             .and_then(|mut commands| commands.fork_admission_child(operation))
     })
+    .and_then(|timelines| ResultsRootsV1::of_host(host).map(|roots| (timelines, roots)))
     .map_err(CounterfactualStartErrorV1::Lookup)
-    .map(|mut timelines| {
-        for actor in actors {
-            timelines.insert_actor(actor.inner());
+    .map(|(mut timelines, roots)| {
+        for root in actors.iter().flat_map(|actor| roots.every(*actor)) {
+            timelines.insert_root(root);
         }
         restore_quota(
             host,

@@ -10,6 +10,8 @@
 #[doc(hidden)]
 pub mod person;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, local_erasure_id_v1,
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, ConsentRevokedV1, CoreError, EntityId,
@@ -136,6 +138,18 @@ pub(crate) fn person_row(
             })
             .max_by_key(|(at, _)| *at)
             .map(|(_, row)| row)
+    })
+}
+
+/// The highest data key epoch of every person that has a key row.
+pub(crate) fn person_epochs(records: &impl ResidentRecordsV1) -> Outcome<BTreeMap<EntityId, u64>> {
+    key_rows(records).map(|rows| {
+        let epochs = rows.into_iter().filter_map(|row| match row.assignment {
+            ResidentKeyAssignmentV1::PersonData { person, epoch } => Some((person, epoch)),
+            _ => None,
+        });
+        // Ascending, so each person keeps their highest epoch.
+        epochs.collect::<BTreeSet<_>>().into_iter().collect()
     })
 }
 

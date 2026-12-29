@@ -3,6 +3,8 @@
 //! One table sits beside the other host-owned records. A port write is one
 //! immediate transaction under `synchronous=FULL`.
 
+use std::collections::BTreeMap;
+
 use pos_core::{
     error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
     ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore, KeyIdentityV1,
@@ -18,7 +20,7 @@ use super::{
 use crate::resident_keys::person::{
     complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
 };
-use crate::resident_keys::{person_row, ResidentHostV1, ResidentRecordsV1};
+use crate::resident_keys::{person_epochs, person_row, ResidentHostV1, ResidentRecordsV1};
 
 /// The resident key record table, created and validated exactly.
 pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTable {
@@ -221,6 +223,15 @@ impl SqliteStore {
         epoch: Option<u64>,
     ) -> Result<Option<ResidentKeyRowV1>, CoreError> {
         person_row(&SqliteResidentRecords(conn), person, epoch)
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    /// The highest data key epoch of every person that has a key row.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] for key records that can't be read.
+    pub fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        person_epochs(&SqliteResidentRecords(&self.conn))
             .map_err(|error| CoreError::Storage(error.to_string()))
     }
 

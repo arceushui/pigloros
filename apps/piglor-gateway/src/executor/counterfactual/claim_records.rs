@@ -14,7 +14,6 @@ use super::{
     commit::{read_actor_root, GatewayInterventionValuesV1, InterventionValuesErrorV1},
     host::{append_terminal_marker, RequestsErrorV1},
     records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1},
-    timelines::actor_results_root,
 };
 
 /// The reserved Event type of a member result record.
@@ -88,8 +87,9 @@ const fn content_answer(
     }
 }
 
+/// The results root that the claim names, which its content was read from.
 fn root_of(claim: ClaimRefV1<'_>) -> TimelineId {
-    actor_results_root(claim.record.actor_entity_id)
+    TimelineId::from_ulid(claim.record.request_content_ref.timeline_id)
 }
 
 fn root_events(

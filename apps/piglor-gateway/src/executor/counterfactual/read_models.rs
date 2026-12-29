@@ -36,7 +36,7 @@ use super::{
         ConditionV1, CounterfactualKindV1, FailureV1, MemberResultV1, MemberStateV1, ParentCutV1,
         RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
     },
-    timelines::{actor_results_root, CounterfactualTimelinesV1},
+    timelines::CounterfactualTimelinesV1,
     worker::ensemble_state,
 };
 use crate::{
@@ -418,7 +418,8 @@ fn locate(
     if matches!(&marker, Ok(Some(marker)) if says_erased(marker)) {
         return Err(CounterfactualReadErrorV1::Deleted);
     }
-    let content = if records(host, actor_results_root(record.actor_entity_id))? {
+    let root = TimelineId::from_ulid(record.request_content_ref.timeline_id);
+    let content = if records(host, root)? {
         match stored_content(host, event.entity, &record) {
             Ok(content) => Some(content),
             Err(CommitErrorV1::Internal) => None,
@@ -536,7 +537,7 @@ fn member_results(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
 ) -> Result<BTreeMap<u8, MemberResultV1>, CounterfactualReadErrorV1> {
-    let root = actor_results_root(claim.record.actor_entity_id);
+    let root = TimelineId::from_ulid(claim.record.request_content_ref.timeline_id);
     let events = read_actor_root(host, root).map_err(CommitErrorV1::from)?;
     let results = claim_results(&events, claim).ok_or(CounterfactualReadErrorV1::Corrupt)?;
     let mut members = BTreeMap::new();

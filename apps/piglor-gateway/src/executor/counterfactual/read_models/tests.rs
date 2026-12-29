@@ -46,7 +46,7 @@ fn entity() -> EntityId {
 }
 
 fn root() -> TimelineId {
-    actor_results_root(Ulid::from(ACTOR))
+    actor_results_root(Ulid::from(ACTOR), 1)
 }
 
 fn cut() -> ParentCutV1 {
@@ -1395,7 +1395,7 @@ fn a_claim_without_an_actor_root_is_corrupt() {
     let fixture = Fixture::edited(StoreConfig::Memory, &content, |record| {
         let actor = Ulid::from(0x99_u128);
         record.actor_entity_id = actor;
-        record.request_content_ref.timeline_id = actor_results_root(actor).inner();
+        record.request_content_ref.timeline_id = actor_results_root(actor, 1).inner();
     });
     assert_corrupt(fixture);
 }

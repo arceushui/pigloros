@@ -81,7 +81,7 @@ fn content(plan_digest: [u8; 32]) -> ForkContentV1 {
 /// Write the claim's content Event, with `plan_digest`, to its actor root and
 /// answer its reference.
 fn write_content(sources: &mut Sources, plan_digest: [u8; 32]) -> EventRefV1 {
-    let root = actor_results_root(Ulid::from(ACTOR));
+    let root = actor_results_root(Ulid::from(ACTOR), 1);
     let draft = EventDraft::new(
         EntityId::from_ulid(Ulid::from(ENTITY)),
         Kind::new(CONTENT_EVENT_TYPE),

@@ -40,7 +40,7 @@ fn entity() -> EntityId {
 }
 
 fn root() -> TimelineId {
-    actor_results_root(Ulid::from(ACTOR))
+    actor_results_root(Ulid::from(ACTOR), 1)
 }
 
 fn content() -> ForkContentV1 {
