@@ -144,30 +144,34 @@ fn opened_candidate(
     let (seq, stored) = candidate_row(row)?;
     let person = row.get::<_, Option<String>>(3)?;
     let epoch = row.get::<_, Option<i64>>(4)?;
-    if person.is_none() && epoch.is_none() {
-        return Ok((seq, stored));
-    }
-    let event = row.get::<_, String>(2)?;
-    let kind = Kind::new(SUBJECT_DATA_EVENT_TYPE);
-    u64::try_from(seq)
-        .ok()
-        .zip(parse_event_id(&event).ok())
-        .and_then(|(local, event)| {
-            let header = PersonEventHeaderV1 {
-                timeline: member,
-                seq: Seq::from_u64(local),
-                event,
-                entity: subject,
-                event_type: &kind,
-                schema_version: SchemaVersion::V1,
-            };
-            person_key_of_columns(person.as_deref(), epoch)
-                .and_then(|at| store.sealer().sqlite_stored_key(&store.conn, member, at))
-                .and_then(|key| key.open_event(&header, &stored))
+    match person_key_of_columns(person.as_deref(), epoch) {
+        Ok(None) => Ok((seq, stored)),
+        Ok(Some(at)) => {
+            let event = row.get::<_, String>(2)?;
+            let kind = Kind::new(SUBJECT_DATA_EVENT_TYPE);
+            u64::try_from(seq)
                 .ok()
-        })
-        .map(|payload| (seq, payload.to_vec()))
-        .ok_or(rusqlite::Error::InvalidQuery)
+                .zip(parse_event_id(&event).ok())
+                .and_then(|(local, event)| {
+                    let header = PersonEventHeaderV1 {
+                        timeline: member,
+                        seq: Seq::from_u64(local),
+                        event,
+                        entity: subject,
+                        event_type: &kind,
+                        schema_version: SchemaVersion::V1,
+                    };
+                    store
+                        .sealer()
+                        .sqlite_stored_key(&store.conn, member, Some(at))
+                        .and_then(|key| key.open_event(&header, &stored))
+                        .ok()
+                })
+                .map(|payload| (seq, payload.to_vec()))
+                .ok_or(rusqlite::Error::InvalidQuery)
+        }
+        Err(_) => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {
