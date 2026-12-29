@@ -8,7 +8,7 @@ use axum::{body::Body, http::Request as HttpRequest, http::StatusCode};
 use pos_core::{
     store::SeqRange, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
     AuthorizationOutcomeV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
-    ConsentQuarantineCauseV1, ErasureRecoveryLimitsV1, EventDraft, Kind,
+    ErasureRecoveryLimitsV1, EventDraft, Kind,
 };
 use pos_plugin_society::{SocietyDimension, SocietySignal};
 use pos_runtime::{
@@ -1467,12 +1467,12 @@ async fn a_client_write_is_refused_while_the_owner_cannot_be_read() -> TestResul
             .command_sender()
             .and_then(|mut commands| commands.create_timeline("loose"))
             .map_err(|error| format!("{error:?}"))?;
-        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
-        host.bind_consent_read_authority(authority);
         Ok(created.id())
     })
     .await?;
+    let unreadable = "INSERT INTO timeline_owners(timeline_id, owner_id) VALUES (?1, 'no-id')";
+    rusqlite::Connection::open(store_path(&directory)?)?
+        .execute(unreadable, [loose.to_string()])?;
     let signal = SocietySignal {
         dimension: SocietyDimension::Trust,
         value: 0.5,

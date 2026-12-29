@@ -612,7 +612,26 @@ async fn erasing_the_room_maker_ends_the_running_fork_of_another_entity() -> Tes
         serving.stop().await.map(|()| (child, before))
     };
     let (child, before) = ran?;
-    released.ends_input_deleted(child, before).await?;
+    // The claim's actor isn't erased: the claim settles, and its member is
+    // recorded as failed for the deleted input.
+    let settled = {
+        let (serving, worker) = released.serve_working().await?;
+        assert_eq!(until_marked(&serving.gateway, 1).await.len(), 1);
+        let held = stored(&serving.gateway, claim).await?;
+        let results = results_of(&serving.gateway, &held).await;
+        let ended: Vec<(MemberStateV1, Option<&str>)> = results
+            .iter()
+            .map(|result| {
+                let code = result.failure.as_ref().map(|failure| failure.code.as_str());
+                (result.state, code)
+            })
+            .collect();
+        assert_eq!(ended, [(MemberStateV1::Failed, Some("input-deleted"))]);
+        assert!(released.fork_events(child)? <= before);
+        worker.stop().await;
+        serving.stop().await
+    };
+    settled?;
     Ok(())
 }
 

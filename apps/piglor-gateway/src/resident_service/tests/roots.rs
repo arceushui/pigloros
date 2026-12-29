@@ -89,12 +89,17 @@ async fn filled(host: &Host) -> TestResult<[String; 2]> {
     serving.person_key(actor()?).await?;
     let room_id = created(room(&serving, "old-room").await?)?;
     let first = created(timeline(&serving, "old-timeline").await?)?;
-    // The host began with one Timeline of the actor's.
-    for made in 3..MAX_TIMELINES {
-        created(timeline(&serving, &format!("fill-{made}")).await?)?;
+    // The host began with roots of its own, so it takes fewer than the limit.
+    for made in 0..MAX_TIMELINES {
+        let answer = timeline(&serving, &format!("fill-{made}")).await?;
+        if answer.0 != StatusCode::CREATED {
+            break;
+        }
     }
     refused_as_full(timeline(&serving, "one-too-many").await?);
     refused_as_full(room(&serving, "room-too-many").await?);
+    let roots = serving.gateway.store.root_count(MAX_TIMELINES).await?;
+    assert_eq!(roots, MAX_TIMELINES);
     serving.stop().await?;
     Ok([
         format!("/v1/scenario-rooms/{room_id}/revisions/1"),

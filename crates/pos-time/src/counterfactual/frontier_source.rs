@@ -52,7 +52,7 @@ pub struct RecordedGraphScanV1 {
     step_rows: usize,
     read: usize,
     after: Option<DependencyPageCursorV1>,
-    edge_total: Option<usize>,
+    edge_total: usize,
     nodes: Vec<DependencyGraphNodeV1>,
     /// Whether the nodes were checked.
     checked: bool,
@@ -98,7 +98,7 @@ impl RecordedGraphScanV1 {
             step_rows: step_rows.clamp(1, MAX_GRAPH_SCAN_ROWS_V1),
             read: 0,
             after: None,
-            edge_total: None,
+            edge_total: 0,
             nodes: Vec::new(),
             checked: false,
             edges_seen: 0,
@@ -286,14 +286,14 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             return Ok(scan.digest);
         }
         let reads = scope_reads(plan, self.generation);
-        if scan.edge_total.is_none() {
-            let mut total = 0_u64;
-            for read in reads {
-                let edges = self.port.count_dependency_edges(read.scope)?;
-                total = total.saturating_add(edges);
-            }
-            scan.edge_total = Some(usize::try_from(total).unwrap_or(usize::MAX));
+        // Asked in every step, so that a step that reads no page still answers
+        // with the store's error.
+        let mut total = 0_u64;
+        for read in reads {
+            let edges = self.port.count_dependency_edges(read.scope)?;
+            total = total.saturating_add(edges);
         }
+        scan.edge_total = usize::try_from(total).unwrap_or(usize::MAX);
         let mut step = StepReadV1::default();
         loop {
             let read = reads[scan.read % reads.len()];
@@ -342,8 +342,7 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         scan.check.take().map_or_else(
             || {
                 let nodes = std::mem::take(&mut scan.nodes);
-                let total = scan.edge_total.unwrap_or_default();
-                DependencyEdgeCheckV1::start(plan, self.bounds, nodes, total)
+                DependencyEdgeCheckV1::start(plan, self.bounds, nodes, scan.edge_total)
             },
             Ok,
         )

@@ -3000,6 +3000,9 @@ impl StoreExecutor {
     /// Whether the store records `timeline` without an owner; `false` for one
     /// it does not record, which a write refuses by itself.
     ///
+    /// Only the recorded owner is read, no content, so no consent or erasure
+    /// state of the Timeline is in the way of the write's own refusal.
+    ///
     /// # Errors
     /// The refusal of the read. A Timeline whose owner can't be read must not
     /// be written to.
@@ -3007,14 +3010,19 @@ impl StoreExecutor {
         &self,
         timeline: TimelineId,
     ) -> Result<bool, StoreExecutorError> {
-        const NO_HOST: consent_read::FencedReadErrorV1 =
-            pos_runtime::ConsentSnapshotReadErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable);
         let read = self
-            .run_on_host(move |host| host.read_fenced(|reads| reads.timeline(timeline)))
+            .run_on_host(move |host| {
+                host.read_sender().and_then(|mut reads| {
+                    if reads.recorded_timeline_owner(timeline)?.is_some() {
+                        return Ok(false);
+                    }
+                    let recorded = reads.timeline_ids_with_name_prefix("");
+                    recorded.map(|timelines| timelines.contains(&timeline))
+                })
+            })
             .await?;
-        read.unwrap_or(Err(NO_HOST))
-            .map(|found| found.is_some_and(|found| found.meta.owner.is_none()))
-            .map_err(consent_read::executor_error)
+        read.unwrap_or(Err(ErasureHostErrorV1::RecoveryUnavailable))
+            .map_err(|error| StoreExecutorError::Store(host_error_to_core(error)))
     }
 }
 

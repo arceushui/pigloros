@@ -20,6 +20,7 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventDraft, EventId, EventStore,
     GeoLocationAdmissionFenceV1, Kind, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
     PersonEventHeaderV1, PrincipalRefV1, SchemaVersion, Seq, SeqRange, TimelineId, TimelineMeta,
+    EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_crypto::consent_grant::{
     consent_purpose_plaintext, ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
@@ -253,7 +254,11 @@ fn assert_sealed(path: &str) -> TestResult {
 fn assert_purpose_under_a_person_key(path: &str) -> TestResult {
     let mut store = SqliteStore::open(path)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let grants = store.read(local_principal_consent_timeline(), SeqRange::all())?;
+    let consents = store.read(local_principal_consent_timeline(), SeqRange::all())?;
+    let grants: Vec<_> = consents
+        .into_iter()
+        .filter(|event| event.event_type.as_str() == EVENT_TYPE_CONSENT_GRANTED_V1)
+        .collect();
     assert!(!grants.is_empty());
     for grant in grants {
         let grant = ConsentGrantPayloadV1::from_bytes(grant.payload.as_slice())?;
