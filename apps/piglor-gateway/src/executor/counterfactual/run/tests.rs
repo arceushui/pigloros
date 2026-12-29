@@ -32,7 +32,7 @@ use pos_runtime::counterfactual::coordinator::{
 };
 use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::request_plan::intervention_value_digest_v1;
-use pos_runtime::counterfactual::suffix::CounterfactualSuffixRunV1;
+use pos_runtime::counterfactual::suffix::{CounterfactualSuffixKeptV1, CounterfactualSuffixRunV1};
 use pos_runtime::driver::InterventionTargetV1;
 use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, ErasureCoordinatorCompositionV1,
@@ -641,7 +641,7 @@ fn suffix(
 ) -> TestResult<Result<SuffixProgressV1, StepFailureV1>> {
     let values = lab.values;
     lab.lend(|ports, registry| {
-        let mut kept = Default::default();
+        let mut kept = CounterfactualSuffixKeptV1::default();
         run.suffix_step(
             ports,
             registry,

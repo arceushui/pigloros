@@ -13,7 +13,7 @@ use pos_core::{
     ErasureReplayClaimV1, EventDraft, ForkGenerationV1, Hash, Kind, Plugin, PluginId,
     RegisteredArtifactV1, ReplayClaimEvaluatorV1,
 };
-use pos_runtime::counterfactual::suffix::CounterfactualSuffixRunV1;
+use pos_runtime::counterfactual::suffix::{CounterfactualSuffixKeptV1, CounterfactualSuffixRunV1};
 use pos_runtime::driver::InterventionTargetV1;
 use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
@@ -347,7 +347,7 @@ impl Lab {
                 registry,
                 receipt,
                 NonZeroU64::MIN,
-                &mut Default::default(),
+                &mut CounterfactualSuffixKeptV1::default(),
             )
         })
     }
