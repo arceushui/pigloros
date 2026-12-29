@@ -129,10 +129,8 @@ async fn crash_after(town: &Town, claim: Ulid, steps: u8) -> TestResult {
 
 #[tokio::test]
 async fn a_fork_resumed_after_any_step_is_the_uninterrupted_one() -> TestResult {
-    let (claim, stored) = Town::new(LOCAL_MODE)
-        .await?
-        .stopped_with("crash", 3)
-        .await?;
+    // Every copy shares the Fork, whose identity the suffix digest covers.
+    let (claim, stored) = Town::new(LOCAL_MODE).await?.stopped_after_fork().await?;
     let straight = stored.copied()?.served()?;
     let uninterrupted = straight.complete(claim).await?;
     let expected = straight.emitted(&uninterrupted).await?;
@@ -319,10 +317,7 @@ async fn each_opened_member_reads_the_trust_policy_once() -> TestResult {
 
 #[tokio::test]
 async fn without_a_registered_profile_forks_are_refused_and_an_open_claim_ends() -> TestResult {
-    let (claim, stored) = Town::new(LOCAL_MODE)
-        .await?
-        .stopped_with("open", 1)
-        .await?;
+    let (claim, stored) = Town::new(LOCAL_MODE).await?.stopped_with("open", 1).await?;
     let town = stored.served_with((PositiveRegistrationV1::Refused, |gateway| gateway))?;
     let (status, answer) = town.post_fork("refused", 1, &ORDINARY, SOCIETY).await?;
     assert_eq!(

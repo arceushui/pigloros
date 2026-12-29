@@ -165,6 +165,7 @@ async fn admit(gateway: &Gateway, ensemble: bool) -> TestResult<Ulid> {
             {"label": "ordinary", "condition": "ordinary", "interventions": set(250_000)},
             {"label": "adversarial", "condition": "adversarial", "interventions": set(-750_000)},
         ]);
+        body["measures"] = json!([]);
         "ensembles"
     } else {
         body["label"] = json!("fork");

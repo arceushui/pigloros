@@ -41,6 +41,7 @@ impl Host {
             &principal()?,
             [actor()?, subject],
             [
+                GatewayOperationV1::CREATE_FORK,
                 GatewayOperationV1::CREATE_TIMELINE,
                 GatewayOperationV1::READ_EVENTS,
                 GatewayOperationV1::REQUEST_ERASURE,

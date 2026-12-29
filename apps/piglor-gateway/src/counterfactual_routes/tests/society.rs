@@ -318,6 +318,7 @@ impl Town {
                 condition("ordinary", &ORDINARY),
                 condition("adversarial", &ADVERSARIAL),
             ],
+            "measures": [],
         });
         let (status, answer) = self.post("ensembles", "ensemble", &body).await?;
         assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
