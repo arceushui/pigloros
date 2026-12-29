@@ -36,6 +36,10 @@ pub const MAX_GRAPH_SCAN_ROWS_V1: usize = 8_192;
 /// The most row bytes that one step of a [`RecordedGraphScanV1`] reads.
 pub const MAX_GRAPH_SCAN_BYTES_V1: usize = 8 * 1024 * 1024;
 
+/// The most node bytes that one step reads. A node row holds its inputs, and
+/// reading [`MAX_GRAPH_SCAN_BYTES_V1`] of them takes longer than a step should.
+const NODE_STEP_BYTES: usize = MAX_GRAPH_SCAN_BYTES_V1 / 2;
+
 /// The bytes of a node row besides its owner text and input digests.
 const NODE_ROW_BYTES: usize = 128;
 
@@ -124,11 +128,18 @@ impl RecordedGraphScanV1 {
         self
     }
 
-    /// The size of the next page, or `None` when this step has read enough.
-    fn page(&self, step: &StepReadV1, page_limit: usize, row_bytes: usize) -> Option<usize> {
+    /// The size of the next page, or `None` when this step has read enough: its
+    /// rows, or `step_bytes` of them.
+    fn page(
+        &self,
+        step: &StepReadV1,
+        page_limit: usize,
+        row_bytes: usize,
+        step_bytes: usize,
+    ) -> Option<usize> {
         let limit = page_limit
             .min(self.step_rows.saturating_sub(step.rows))
-            .min(MAX_GRAPH_SCAN_BYTES_V1.saturating_sub(step.bytes) / row_bytes);
+            .min(step_bytes.saturating_sub(step.bytes) / row_bytes);
         (limit > 0).then_some(limit)
     }
 }
@@ -373,7 +384,8 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         scan: &mut RecordedGraphScanV1,
         step: &mut StepReadV1,
     ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
-        let Some(limit) = scan.page(step, self.page_limit, MAX_NODE_ROW_BYTES) else {
+        let limit = scan.page(step, self.page_limit, MAX_NODE_ROW_BYTES, NODE_STEP_BYTES);
+        let Some(limit) = limit else {
             return Ok(ScanNextV1::Later);
         };
         let after = scan.after.clone();
@@ -400,7 +412,8 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         scan: &mut RecordedGraphScanV1,
         step: &mut StepReadV1,
     ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
-        let Some(limit) = scan.page(step, self.page_limit, MAX_DEPENDENCY_EDGE_BYTES_V1) else {
+        let (row_bytes, step_bytes) = (MAX_DEPENDENCY_EDGE_BYTES_V1, MAX_GRAPH_SCAN_BYTES_V1);
+        let Some(limit) = scan.page(step, self.page_limit, row_bytes, step_bytes) else {
             return Ok(ScanNextV1::Later);
         };
         let after = scan.after.clone();
