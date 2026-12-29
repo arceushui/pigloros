@@ -902,11 +902,13 @@ impl<'carrier> ReplayEventStagingV1<'carrier> {
     }
 
     /// How many Events the operation holds.
+    #[cfg(feature = "sqlite")]
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
 
     /// The Events pushed after the first `held`.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn after_mut(&mut self, held: usize) -> &mut [pos_core::Event] {
         &mut self.0[held..]
     }
