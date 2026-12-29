@@ -100,7 +100,7 @@ async fn a_build_with_nothing_installed_is_an_incompatible_profile() {
         setup(Box::new(UninstalledMemberPortsV1)),
     );
     assert!(UninstalledMemberPortsV1
-        .fork_registry(claim().claim_ref())
+        .fork_registry(claim().claim_ref(), &[])
         .is_none());
     assert_eq!(
         member.fork_step().await,
@@ -169,7 +169,7 @@ async fn a_step_whose_room_does_not_read_takes_no_fence() {
 }
 
 #[test]
-fn drivers_draft_about_the_actor_and_every_participant_but_personas() {
+fn drivers_draft_about_every_participant_but_personas() {
     use RoomParticipantKindV1::{Agent, Persona, Society, WorldBody};
     let entity = |id: u128| EntityId::from_ulid(Ulid::from(id));
     let participant = |(id, kind): (u128, RoomParticipantKindV1)| RoomParticipantV1 {
@@ -177,8 +177,11 @@ fn drivers_draft_about_the_actor_and_every_participant_but_personas() {
         kind,
     };
     let room = [(2, Persona), (3, Agent), (4, Society), (5, WorldBody)].map(participant);
-    let allowed: Vec<EntityId> = permitted(entity(1), &room).collect();
-    assert_eq!(allowed, [1, 3, 4, 5].map(entity));
+    let allowed: Vec<EntityId> = non_personas(&room).collect();
+    assert_eq!(allowed, [3, 4, 5].map(entity));
+    let read = RoomParticipantsV1::Listed(room.to_vec());
+    assert_eq!(listed(&read), &room[..]);
+    assert!(listed(&RoomParticipantsV1::Unavailable).is_empty());
 }
 
 #[test]
