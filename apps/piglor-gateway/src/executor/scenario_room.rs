@@ -920,11 +920,9 @@ fn create_root(
     root_count(host, admission).and_then(|roots| {
         if roots < admission.max_timelines {
             host.command_sender()
-                .and_then(|mut sender| {
-                    owner.map_or_else(
-                        || sender.create_timeline(name),
-                        |owner| sender.create_owned_timeline(name, owner),
-                    )
+                .and_then(|mut sender| match owner {
+                    Some(owner) => sender.create_owned_timeline(name, owner),
+                    None => sender.create_timeline(name),
                 })
                 .map_err(RoomStoreErrorV1::from)
         } else {
