@@ -738,10 +738,14 @@ where
     E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
 {
     find_root(host, &room_timeline_name(room_id))
-        .and_then(|timeline| match timeline {
-            Some(timeline) => Ok(timeline.id()),
-            None => absent_room::<E>(host, room_id)
-                .and_then(|()| Err(E::from(RoomStoreErrorV1::NotFound))),
+        .and_then(|timeline| {
+            timeline.map_or_else(
+                || {
+                    absent_room::<E>(host, room_id)
+                        .and_then(|()| Err(E::from(RoomStoreErrorV1::NotFound)))
+                },
+                |timeline| Ok(timeline.id()),
+            )
         })
         .and_then(|timeline| read_room_events(host, timeline).map(|events| (timeline, events)))
 }

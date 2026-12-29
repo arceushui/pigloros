@@ -539,7 +539,9 @@ impl Gateway {
             ));
         }
         self.require_person_data().map_err(RoomFailureV1::Gateway)?;
-        let actor = permit.decision().map(|decision| decision.actor_entity_id());
+        let actor = permit
+            .decision()
+            .map(crate::GatewayAuthorizationDecision::actor_entity_id);
         // A creation gives its maker a key, without which no room of theirs
         // can be stored.
         if let (Some(maker), RoomOperationV1::Create { .. }) = (actor, &operation) {
