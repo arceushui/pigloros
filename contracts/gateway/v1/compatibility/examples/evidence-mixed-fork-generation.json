@@ -5,7 +5,9 @@
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
-    "headers": {},
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
     "query": {
       "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
     }
