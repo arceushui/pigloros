@@ -6218,7 +6218,7 @@ impl ErasureReadSenderV1<'_> {
                 .store
                 .host_store()
                 .validate_fork_replay_authority(requirement, budget)
-                .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+                .map_err(map_fork_replay_authority_error)?;
             evidence.push(verified);
         }
         Ok(evidence)
@@ -6626,11 +6626,25 @@ const fn map_fork_replay_lineage_error(
     error: pos_store::ForkReplayLineageReadErrorV1,
 ) -> ErasureHostErrorV1 {
     match error {
-        pos_store::ForkReplayLineageReadErrorV1::Read(_) => ErasureHostErrorV1::AdapterFailure,
+        pos_store::ForkReplayLineageReadErrorV1::Read(error) => {
+            map_fork_replay_authority_error(error)
+        }
         pos_store::ForkReplayLineageReadErrorV1::AccessFrozen => ErasureHostErrorV1::AccessFrozen,
         pos_store::ForkReplayLineageReadErrorV1::ContainmentUnavailable => {
             ErasureHostErrorV1::RecoveryUnavailable
         }
+    }
+}
+
+const fn map_fork_replay_authority_error(
+    error: pos_store::ForkReplayAuthorityReadErrorV1,
+) -> ErasureHostErrorV1 {
+    match error {
+        pos_store::ForkReplayAuthorityReadErrorV1::Erased => ErasureHostErrorV1::AccessFrozen,
+        pos_store::ForkReplayAuthorityReadErrorV1::KeyUnavailable => {
+            ErasureHostErrorV1::RecoveryUnavailable
+        }
+        _ => ErasureHostErrorV1::AdapterFailure,
     }
 }
 
@@ -7522,6 +7536,14 @@ mod tests {
                 ErasureHostErrorV1::AdapterFailure,
             ),
             (LineageError::AccessFrozen, ErasureHostErrorV1::AccessFrozen),
+            (
+                LineageError::Read(ReadError::Erased),
+                ErasureHostErrorV1::AccessFrozen,
+            ),
+            (
+                LineageError::Read(ReadError::KeyUnavailable),
+                ErasureHostErrorV1::RecoveryUnavailable,
+            ),
             (
                 LineageError::ContainmentUnavailable,
                 ErasureHostErrorV1::RecoveryUnavailable,

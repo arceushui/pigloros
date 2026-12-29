@@ -303,6 +303,10 @@ pub enum ForkReplayAuthorityReadErrorV1 {
     /// erased.
     #[error("Fork Replay history is erased")]
     Erased,
+    /// The person-key service can't answer for the Fork's history. The store
+    /// itself is sound.
+    #[error("Fork Replay keys are unavailable")]
+    KeyUnavailable,
 }
 
 type ReadResult<T> = Result<T, ForkReplayAuthorityReadErrorV1>;

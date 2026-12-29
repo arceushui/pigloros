@@ -441,7 +441,7 @@ const PUBLICATION_KEY_FAILURES: [(
     (
         PersonSealErrorV1::Unavailable,
         ForkManifestPublicationErrorV1::Unavailable,
-        ForkReplayAuthorityReadErrorV1::StorageUnavailable,
+        ForkReplayAuthorityReadErrorV1::KeyUnavailable,
     ),
     (
         PersonSealErrorV1::KeyNotActive,
