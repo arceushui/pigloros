@@ -1,0 +1,290 @@
+"""golden-path: the contract's "From start to finish", one JSON line per step.
+
+Keys and the society entity are derived from --run-id, so running the same
+run again sends the same requests and cannot commit anything twice.
+"""
+import hashlib
+import re
+import secrets
+import sys
+
+from . import compare as comparing
+from . import export as exporting
+from .api import ProblemError
+from .errors import ClientError, UsageError, safe_text, EXIT_OK, EXIT_REFUSED, EXIT_UNFINISHED
+from .report import ADVERSARIAL_LABEL
+
+PLUGINS = ("gateway-world-actions", "society-area-a", "society-area-b", "society-area-c")
+HORIZON = 3
+
+
+def society_id(run_id):
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    digest = hashlib.sha256(("society:" + run_id).encode("utf-8")).digest()
+    return "0" + "".join(alphabet[b % 32] for b in digest[:25])
+
+
+def add_parser(groups, common):
+    p = groups.add_parser("golden-path", parents=[common],
+                          help="run the whole walkthrough, from session to erasure",
+                          description="Runs the whole walkthrough. It ENDS BY ERASING your private data "
+                                      "on the Gateway, including data made before this run.")
+    p.add_argument("--acknowledge-erasure", action="store_true")
+    p.add_argument("--acknowledge-external-copies", action="store_true")
+    p.add_argument("--consent", help="consent reference from the operator")
+    p.add_argument("--world-body")
+    p.add_argument("--run-id", help="repeat an interrupted run")
+    p.add_argument("--wait-timeout", type=float, default=60.0)
+    p.add_argument("--save-export", metavar="DIR",
+                   help="write the export to this new or empty directory, your only chance to keep a copy")
+    p.set_defaults(func=run)
+
+
+class Run:
+    def __init__(self, context, args):
+        self.client, self.out, self.args = context.client, context.out, args
+        self.steps = []
+
+    def key(self, step):
+        return "gp-%s-%s" % (self.args.run_id, step)
+
+    def done(self, step, operation, data, status="done", simulated=False, notes=(), made=None):
+        self.out.emit(operation, data, simulated=simulated, notes=notes, compact=True, step=step)
+        self.record(step, status, made)
+
+    def record(self, step, status, made=None):
+        row = {"step": step, "status": status}
+        if made:
+            row["id"] = made
+        self.steps.append(row)
+
+    def post(self, step, name, body, params=None, simulated=False, notes=()):
+        data = self.client.call(name, params, body=body, key=self.key(step)).data
+        self.done(step, name, data, simulated=simulated, notes=notes,
+                  made=data.get("request_id") or data.get("id") or data.get("event_id"))
+        return data
+
+    def stop(self, message):
+        raise ClientError("golden path stopped: " + message, EXIT_UNFINISHED)
+
+    # ----- the walkthrough ----------------------------------------------------
+    def walk(self):
+        client, args = self.client, self.args
+        actor = client.actor
+
+        session = client.call("getSession").data
+        self.done("session", "getSession", session)
+        mode = session["mode_profile"]["mode"]
+        if mode not in ("local", "air-gapped"):
+            self.stop("unknown execution mode, so no profile can be chosen")
+        profile = "deterministic-%s-v1" % mode
+        self.check_not_revoked(session)
+        consent = args.consent or self.only_consent(session)
+
+        context = client.call("getAuthoringContext").data
+        self.done("authoring-context", "getAuthoringContext", context)
+        plugins = [{"plugin_id": p["plugin_id"], "version": p["version"]}
+                   for p in context["admitted_plugins"] if p["plugin_id"] in PLUGINS]
+        if sorted(p["plugin_id"] for p in plugins) != sorted(PLUGINS):
+            self.stop("the host does not offer the four Plugins a Fork needs")
+        if not context["governance_record_id"]:
+            self.stop("the host has no governance record")
+        bodies = context["world_bodies"]
+        body_entity = args.world_body or (bodies[0] if bodies else None)
+        if body_entity not in bodies:
+            self.stop("no recorded World body to act on")
+
+        society = society_id(args.run_id)
+        room = self.post("room", "createScenarioRoom", {"descriptor": {
+            "schema_version": 1, "tick_duration_ms": 100, "max_ticks": 600, "scheduler_seed": "04" * 32,
+            "scheduler_policy": 0, "intervention_policy": 1, "plugins": plugins, "rules": [],
+            "participants": [{"entity_id": actor, "kind": "persona"}, {"entity_id": society, "kind": "society"}],
+            "initial_conditions": [], "governance_ref": context["governance_record_id"],
+            "privacy_export_ref": consent}})
+        preference = self.post("preference", "createPreference", {"schema_version": 1, "weights": [
+            {"dimension": "nature", "weight_micro": 800000}, {"dimension": "cost", "weight_micro": -400000}]})
+        options = self.post("option-spec", "createOptionSpec", {"schema_version": 1, "options": [
+            {"key": "coast", "label": "Move to the coast", "tags": ["nature", "quiet"]},
+            {"key": "city", "label": "Stay in the city", "tags": ["cost", "culture"]}]})
+
+        def ref(r, digest):
+            return {"id": r["id"], "revision": r["revision"], "digest": digest}
+
+        receipt = self.post("preview", "createDecisionPreview", {
+            "schema_version": 1, "scenario_room": ref(room, room["provenance"]["digest"]),
+            "preference": ref(preference, preference["digest"]), "option_spec": ref(options, options["digest"]),
+            "profile_id": profile}, simulated=True)
+        preview_id = receipt["request_id"]
+        preview = client.wait("getDecisionPreview", {"preview_id": preview_id},
+                              ("committed", "failed", "degraded"), args.wait_timeout, {"id": preview_id})
+        self.done("preview-result", "getDecisionPreview", preview, simulated=True,
+                  status="done" if preview["state"] == "committed" else "failed")
+        if preview["state"] != "committed":
+            self.stop("the preview is %s" % preview["state"])
+
+        def action(version, observed):
+            return {"entity_id": actor, "event_type": "world.action.v1", "capability": "world.action.v1.submit",
+                    "observed_seq": observed,
+                    "payload": {"actor_entity_id": actor, "body_entity_id": body_entity, "action_kind": "impulse",
+                                "params": [0.5, 0.25], "action_scope": 0, "catalogue_version": version, "tick": 1}}
+
+        params = {"preview_id": preview_id}
+        committed = self.post("action", "submitSimulatedAction", action(1, 0), params, simulated=True)
+        timeline, cut = committed["timeline_id"], committed["seq"]
+        self.refused_action(params, action(2, cut))
+
+        self.forks(preview_id, timeline, cut, society, profile)
+        self.export_revoke_erase(consent)
+
+    def check_not_revoked(self, session):
+        states = {c["consent_ref"]: c["state"] for c in session["consents"]}
+        revoked = states.get(self.args.consent) == "revoked" if self.args.consent else (
+            "revoked" in states.values() and "granted" not in states.values())
+        if revoked:
+            self.stop("the consent is already revoked. If this run revoked it, the export was done; "
+                      "finish with: erasure request --scope private-subject-data --impact-acknowledged "
+                      "--key %s" % self.key("erasure"))
+
+    def only_consent(self, session):
+        usable = [c["consent_ref"] for c in session["consents"]
+                  if c["state"] == "granted" and c["export_permitted"]]
+        if len(usable) != 1:
+            self.stop("name the consent with --consent (the Session does not say which of %d fits)" % len(usable))
+        return usable[0]
+
+    def refused_action(self, params, body):
+        """A deliberately unknown catalogue: the approver must refuse it."""
+        try:
+            self.client.call("submitSimulatedAction", params, body=body, key=self.key("refused-action"))
+        except ProblemError as e:
+            if e.code != "approval-rejected":
+                raise
+            if e.exit_code != EXIT_REFUSED:
+                # An earlier send got no answer, so this one proves nothing about it.
+                self.out.emit("submitSimulatedAction", None, simulated=True, compact=True, step="refused-action",
+                              ok=False, problem=e.as_dict(),
+                              notes=["Refused now, but whether the first send committed is unknown."])
+                self.record("refused-action", "outcome-unknown")
+                return
+            self.out.emit("submitSimulatedAction", None, simulated=True, compact=True, step="refused-action",
+                          ok=False, problem=e.as_dict(),
+                          notes=["Refused as intended: catalogue_version 2 does not exist. No action was committed."])
+            self.record("refused-action", "refused-as-intended")
+            return
+        self.stop("the action that had to be refused was accepted")
+
+    def forks(self, preview_id, timeline, cut, society, profile):
+        conditions = [("ordinary-fork", "Ordinary", 250000, []),
+                      ("adversarial-fork", "ADVERSARIAL stress case", -750000, [ADVERSARIAL_LABEL])]
+        ids = []
+        for step, label, value, notes in conditions:
+            body = {"parent_cut": {"timeline_id": timeline, "seq": cut}, "horizon_ticks": HORIZON,
+                    "profile_id": profile, "label": label,
+                    "interventions": [{"ordinal": 0, "effective_tick": 2, "target_entity_id": society,
+                                       "field": "signal_a", "operation": "set", "value_micro": value}]}
+            try:
+                receipt = self.post(step, "createFork", body, {"preview_id": preview_id},
+                                    simulated=True, notes=notes)
+            except ProblemError as e:
+                if e.exit_code != EXIT_REFUSED:
+                    raise  # not a plain refusal: the outcome is open
+                self.out.emit("createFork", None, simulated=True, compact=True, step=step, ok=False,
+                              problem=e.as_dict(), notes=notes + [
+                                  "The Fork was refused (the release composition refuses every one). "
+                                  "Skipping the Forks and finishing; the walkthrough counts as failed."])
+                self.record(step, "refused")
+                break
+            fork_id = receipt["request_id"]
+            fork = self.client.wait("getFork", {"fork_id": fork_id}, ("complete", "incomplete", "failed", "degraded"),
+                                    self.args.wait_timeout, {"id": fork_id})
+            complete = fork["state"] == "complete"
+            self.done(step + "-result", "getFork", fork, simulated=True, notes=notes,
+                      status="done" if complete else fork["state"], made=fork_id)
+            if fork["state"] in ("admitted", "forking"):
+                self.stop("the Fork has not finished; run again with the same --run-id before erasing anything")
+            if complete:
+                ids.append(fork_id)
+        if len(ids) != 2:
+            tried = {s["step"] for s in self.steps}
+            for step, *_ in conditions:
+                if step not in tried:
+                    self.record(step, "skipped")
+            self.record("comparison", "skipped")
+            return
+        data = comparing.compare(self.client, *ids)
+        self.done("comparison", "compareForks", data, simulated=True,
+                  notes=["The second Fork is the " + ADVERSARIAL_LABEL])
+
+    def read_members(self, export_id, export):
+        for member in export["members"]:
+            step = "export-member-%d" % member["index"]
+            if member["state"] == "evidence-missing":
+                self.record(step, "unavailable")
+                continue
+            data = self.client.call("getExportMember",
+                                    {"export_id": export_id, "member_index": member["index"]}).data
+            self.done(step, "getExportMember", {"member_index": member["index"], "byte_size": len(data)},
+                      simulated=True)
+
+    def export_revoke_erase(self, consent):
+        client = self.client
+        receipt = self.post("export", "createExport", {
+            "schema_version": 1, "include": ["events", "revisions"], "external_copy_acknowledged": True})
+        export_id = receipt["request_id"]
+        export = client.export(export_id)
+        self.done("export-status", "getExport", export, made=export_id)
+        if export["state"] not in ("exported", "degraded"):
+            self.stop("the export is %s" % export["state"])
+        if self.args.save_export:
+            report = exporting.save(client, export_id, self.args.save_export)
+            missing = report["missing"]
+            self.done("export-save", "saveExport", report, simulated=True, notes=exporting.notes(report),
+                      status="incomplete" if missing else "done", made=export_id)
+            if missing:
+                self.stop("the saved export is incomplete; nothing was revoked or erased")
+        else:
+            self.read_members(export_id, export)
+
+        self.post("consent-revocation", "revokeConsent", {"consent_ref": consent})
+        receipt = self.post("erasure", "requestErasure",
+                            {"scope": "private-subject-data", "impact_acknowledged": True})
+        erasure_id = receipt["request_id"]
+        erasure = client.wait("getErasure", {"erasure_id": erasure_id},
+                              ("complete", "partial-failure", "rejected"), self.args.wait_timeout, {"id": erasure_id})
+        finished = erasure["state"] in ("complete", "partial-failure")
+        self.done("erasure-status", "getErasure", erasure, made=erasure_id,
+                  status="done" if finished else erasure["state"])
+        if not finished:
+            self.stop("the erasure is %s; read it later with 'erasure status'" % erasure["state"])
+
+
+def run(context, args):
+    if not (args.acknowledge_erasure and args.acknowledge_external_copies):
+        raise UsageError("golden-path exports your data and then ERASES it, including data made before "
+                         "this run. Confirm with --acknowledge-erasure --acknowledge-external-copies")
+    if not context.client.actor:
+        raise UsageError("name the acting entity with --actor or PIGLOROS_ACTOR")
+    if args.save_export:
+        exporting.check_directory(args.save_export)
+    args.run_id = args.run_id or secrets.token_hex(8)
+    for value in (args.consent, args.world_body):
+        if value and not re.fullmatch(r"[0-7][0-9A-HJKMNP-TV-Z]{25}", value):
+            raise UsageError("--consent and --world-body must be ULIDs")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
+        raise UsageError("--run-id may hold 1 to 64 letters, digits, - and _")
+    print("golden path run id: %s (use --run-id to repeat it safely)" % args.run_id, file=sys.stderr)
+    walk = Run(context, args)
+    try:
+        walk.walk()
+    except ClientError:
+        summary(context, walk, "failed")
+        print("To continue safely: golden-path --run-id %s" % safe_text(args.run_id), file=sys.stderr)
+        raise
+    complete = all(s["status"] in ("done", "refused-as-intended") for s in walk.steps)
+    summary(context, walk, "complete" if complete else "failed")
+    return EXIT_OK if complete else EXIT_UNFINISHED
+
+
+def summary(context, walk, outcome):
+    context.out.emit("goldenPath", {"run_id": walk.args.run_id, "outcome": outcome, "steps": walk.steps},
+                     simulated=True, compact=True)
