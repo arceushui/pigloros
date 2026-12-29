@@ -4094,9 +4094,7 @@ impl Gateway {
             ),
         ) {
             Ok(decision) => {
-                if let Err(error) = self.require_client_write(timeline).await {
-                    return Err(error);
-                }
+                self.require_client_write(timeline).await?;
                 self.admit_when_ready((timeline, maximum), request, (&authorization, decision))
                     .await
             }

@@ -538,16 +538,14 @@ impl Gateway {
                 self.recorded_denial(&authorization, pending).await,
             ));
         }
-        if let Err(error) = self.require_person_data() {
-            return Err(RoomFailureV1::Gateway(error));
-        }
+        self.require_person_data().map_err(RoomFailureV1::Gateway)?;
         let actor = permit.decision().map(|decision| decision.actor_entity_id());
         // A creation gives its maker a key, without which no room of theirs
         // can be stored.
         if let (Some(maker), RoomOperationV1::Create { .. }) = (actor, &operation) {
-            if let Err(error) = self.assign_person_key(maker).await {
-                return Err(RoomFailureV1::Gateway(error));
-            }
+            self.assign_person_key(maker)
+                .await
+                .map_err(RoomFailureV1::Gateway)?;
         }
         let outcome = self
             .telemetry

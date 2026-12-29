@@ -964,7 +964,7 @@ mod tests {
         condition: Condition,
     ) -> Result<PairedHost, Box<dyn std::error::Error + Send + Sync>> {
         let directory = tempfile::tempdir()?;
-        let (host, timeline) = match backend {
+        let (mut host, timeline) = match backend {
             Backend::Memory => {
                 let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
                 let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();

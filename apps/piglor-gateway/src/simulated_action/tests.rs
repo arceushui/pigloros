@@ -1001,7 +1001,7 @@ async fn without_a_key_file_no_route_stores_what_a_person_wrote() -> TestResult 
         ledger_write: LedgerWriteMode::Disabled,
     });
     let actor = actor()?.inner().to_string();
-    let unknown = Ulid::new().to_string();
+    let unknown = Ulid::generate().to_string();
     let action = json!({
         "entity_id": actor,
         "event_type": "world.action.v1",
@@ -1466,7 +1466,8 @@ async fn a_client_names_no_stored_timeline_and_writes_only_to_an_owned_one() -> 
     assert!(status.is_success(), "{answer}");
     assert_eq!(answer["name"], "my own diary");
     let loose = on_host(&served.gateway, |host| {
-        host.create_timeline("loose")
+        host.command_sender()
+            .and_then(|mut commands| commands.create_timeline("loose"))
             .map_err(|error| format!("{error:?}"))
     })
     .await?;

@@ -943,6 +943,52 @@ mod served {
         Ok(())
     }
 
+    /// Without a key file a room write is refused and nothing is stored.
+    #[tokio::test]
+    async fn without_a_key_file_no_room_is_stored() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let keyed = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        let body = json!({"descriptor": keyed.descriptor(1)});
+        keyed.gateway.shutdown().await?;
+        drop(keyed);
+        let mut host = open_recovered_erasure_host(
+            StoreConfig::Sqlite {
+                path: store_path(&directory)?,
+            },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        host.serve_person_keys(None)?;
+        let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+        let gateway = local_gateway(
+            test_attach_host(host, &binding),
+            None,
+            &binding,
+            crate::PositiveRegistrationV1::Refused,
+        )?;
+        let app = router(AppState {
+            gateway: gateway.clone(),
+            ledger_view: LedgerView::default(),
+            ledger_write: LedgerWriteMode::Disabled,
+        });
+        let (status, problem) = post(&app, "/v1/scenario-rooms", Some("k"), &body).await?;
+        assert_eq!(
+            (status, &problem["code"]),
+            (StatusCode::CONFLICT, &json!("incompatible-profile")),
+            "{problem}"
+        );
+        gateway.shutdown().await?;
+        drop(app);
+        drop(gateway);
+        let rooms = rusqlite::Connection::open(store_path(&directory)?)?.query_row(
+            "SELECT COUNT(*) FROM timelines WHERE name LIKE 'scenario-room%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        assert_eq!(rooms, 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_store_without_an_erasure_host_cannot_hold_a_room() -> TestResult {
         let gateway = Gateway::new(pos_store::open_store(StoreConfig::Memory)?);
