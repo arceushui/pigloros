@@ -191,8 +191,8 @@ fn opened_bytes_are_counted_against_a_reads_bounds() -> TestResult {
 #[test]
 fn a_bounded_read_gives_a_sealed_payload_exactly_its_room() {
     let bounds = EventReadBounds::new_with_total_bytes(10, 128, 8, 8, 1024);
-    let room: usize = 168 + 128 + 16 + 128;
-    let stored = |payload| planned_event_bytes(room + 4 + payload, 4, true, bounds);
+    let room = 168 + 128 + 16 + 128;
+    let stored = |payload: usize| planned_event_bytes(room + 4 + payload, 4, true, bounds);
     assert!(matches!(stored(10), Ok(14)));
     assert!(matches!(
         stored(11),

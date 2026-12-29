@@ -1047,3 +1047,68 @@ fn sealed_payload_is_erased_once_the_person_key_is_destroyed() -> TestResult {
     }
     Ok(())
 }
+
+/// A `timeline-payload` effect saying that the content is destroyed is signed
+/// only while every person key of the subject is destroyed.
+#[test]
+fn the_signer_signs_a_destroyed_payload_only_without_a_live_person_key() -> TestResult {
+    let request = request_of(1)?;
+    let signer = signer_of(erasure_signer(), 1);
+    for (keyed, expected) in [
+        (false, Ok(())),
+        (true, Err(ErasureHostErrorV1::AuthorizationDenied)),
+    ] {
+        let store = LocalStore::new(&GrantShape::standard())?;
+        if keyed {
+            driver_content(&mut store.sqlite()?)?;
+        } else {
+            driver_timelines(&mut store.sqlite()?)?;
+        }
+        let mut host = store.host(&driver_case()?, 4_096)?;
+        submitted(&mut host, 1, ErasureScopeV1::PrivateSubjectData)?;
+        driven_steps(&mut host, |step| {
+            matches!(step, LocalErasureStepV1::Dispatched(_))
+        })?;
+        let destruction = host
+            .command_sender()?
+            .dispatched_owner_commands(request)?
+            .into_iter()
+            .map(|command| command.destruction)
+            .find(|destruction| {
+                class_of(destruction.owner).is_ok_and(|class| class == "timeline-payload")
+            })
+            .ok_or("no timeline-payload command")?;
+        let record = LocalErasureArtifactDispositionV1 {
+            request,
+            artifact_class: destruction.target.artifact_class,
+            artifact_digest: destruction.target.artifact_digest,
+            redaction: LocalErasureRedactionV1::Destroyed,
+            replay_claim_to: ErasureReplayClaimV1::StructuralOnly,
+        };
+        let prepared = PreparedLocalOwnerEffectV1::new(
+            LocalOwnerEffectV1::ArtifactDisposition(record.to_canonical_cbor()?),
+            LocalOwnerResultBindingV1 {
+                request,
+                attempt: destruction.provenance,
+                obligation: destruction.obligation,
+                command: destruction.command,
+                owner_ref: destruction.owner,
+                error: None,
+            },
+        )?;
+        let effect = prepared.effect_object().ok_or("no effect record")?;
+        store.retain(&[
+            effect.canonical_cbor().to_vec(),
+            prepared.owner_result().canonical_cbor().to_vec(),
+        ])?;
+        let owner_result = prepared.owner_result().reference();
+        let signed = signer
+            .sign(
+                &mut host,
+                LocalErasureSigningRequestV1::OwnerResult { owner_result },
+            )
+            .map(drop);
+        assert_eq!(signed, expected, "{keyed}");
+    }
+    Ok(())
+}
