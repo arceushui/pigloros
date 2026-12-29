@@ -27,7 +27,8 @@ use crate::{
     decision_preview::{
         tests::{
             lose_the_key_service, on_host, permit, restarted_unkeyed, seam, seed, send,
-            served_granting, served_with, store_path, table_rows, Served, OTHER_ACTOR,
+            served_consenting, served_granting, served_with, store_path, table_rows, Served,
+            OTHER_ACTOR,
         },
         DecisionPreviewStateV1, DecisionPreviewV1,
     },
@@ -971,18 +972,27 @@ async fn without_a_key_file_no_route_stores_what_a_person_wrote() -> TestResult 
         GatewayOperationV1::CREATE_FORK,
         GatewayOperationV1::CREATE_ENSEMBLE,
     ];
-    let grant = LocalConsentGrantDraftV1 {
-        purpose: "operation".to_owned(),
-        data_categories: ["timeline", "fork", "ensemble"].map(str::to_owned).to_vec(),
+    let grant = |purpose: &str, categories: &[&str]| LocalConsentGrantDraftV1 {
+        purpose: purpose.to_owned(),
+        data_categories: categories
+            .iter()
+            .map(|&category| category.to_owned())
+            .collect(),
         export_permitted: true,
         fork_permitted: true,
     };
+    let operation = ["timeline", "society.signal", "fork", "ensemble"];
+    let grants = vec![
+        grant("operation", &operation),
+        grant("action", &["world.action.v1"]),
+    ];
     let bodies = [entity(BODY)?];
     let catalogue = (
         &SeamActionCatalogueV1 as &dyn InstalledActionCatalogueV1,
         bodies.as_slice(),
     );
-    let served = served_granting(&directory, &operations, catalogue, None, grant).await?;
+    let mode = GatewayModeProfileIdV1::Local;
+    let served = served_consenting(mode, &directory, &operations, catalogue, None, grants).await?;
     let request = seed(&served).await?;
     let room = RoomRevisionRefV1 {
         room_id: request.scenario_room.id,
@@ -1438,7 +1448,7 @@ async fn a_client_names_no_stored_timeline_and_writes_only_to_an_owned_one() -> 
     let directory = tempfile::tempdir()?;
     let grant = LocalConsentGrantDraftV1 {
         purpose: "operation".to_owned(),
-        data_categories: vec!["timeline".to_owned()],
+        data_categories: ["timeline", "society.signal"].map(str::to_owned).to_vec(),
         export_permitted: true,
         fork_permitted: false,
     };

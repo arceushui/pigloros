@@ -98,7 +98,7 @@ pub(crate) async fn send(
 /// ungoverned operations.
 fn provision(
     extra: &[GatewayOperationV1],
-    grant: LocalConsentGrantDraftV1,
+    grants: Vec<LocalConsentGrantDraftV1>,
 ) -> TestResult<LocalPrincipalProvisionV1> {
     let actor = actor()?;
     Ok(LocalPrincipalProvisionV1::try_new_provisioned(
@@ -116,7 +116,7 @@ fn provision(
         Some(&LocalConsentDraftV1 {
             subject: actor,
             grantee: actor,
-            grants: vec![grant],
+            grants,
         }),
         None,
     )?)
@@ -220,6 +220,22 @@ pub(crate) async fn served_in(
     clock: Option<StoreClock>,
     grant: LocalConsentGrantDraftV1,
 ) -> TestResult<Served> {
+    let grants = vec![grant];
+    served_consenting(mode, directory, extra, catalogue, clock, grants).await
+}
+
+/// [`served_in`] whose consent holds `grants`.
+pub(crate) async fn served_consenting(
+    mode: GatewayModeProfileIdV1,
+    directory: &tempfile::TempDir,
+    extra: &[GatewayOperationV1],
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+    clock: Option<StoreClock>,
+    grants: Vec<LocalConsentGrantDraftV1>,
+) -> TestResult<Served> {
     let path = store_path(directory)?;
     bind_test_store(&mut SqliteStore::open(&path)?, mode)?;
     let host = || {
@@ -234,7 +250,7 @@ pub(crate) async fn served_in(
             |clock| clocked_host(&path, clock),
         )
     };
-    let provisioned = provision(extra, grant)?;
+    let provisioned = provision(extra, grants)?;
     provision_on_host(&mut host()?, &provisioned)?;
     seed_gateway_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;

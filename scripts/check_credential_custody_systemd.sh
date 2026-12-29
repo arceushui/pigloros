@@ -21,7 +21,7 @@ cat >"${work}/local-principal.toml" <<'TOML'
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
 actor_entity_ids = ["01JC0GATEWAYQ0CA1ACT0R0000"]
-operations = ["session.read", "timeline.create"]
+operations = ["session.read", "timeline.create", "timeline.signals.append"]
 TOML
 sudo systemd-creds encrypt --name="${name}" --with-key=host \
   "${work}/local-principal.toml" "${work}/local-principal.cred"
@@ -62,6 +62,28 @@ for user in "${invoker}" root; do
     echo "credential custody accepted: User=${user} ${load%%=*}"
   done
 done
+
+# A shipped build on a host without a key file takes no person's data: a
+# signal is refused before its Timeline is looked up.
+sudo systemd-run --unit="${bind}" --collect --service-type=exec \
+  -p User="${invoker}" -p KillSignal=SIGINT -- \
+  "${binary}" serve --profile gateway-mode-local-v1 "127.0.0.1:${port}" \
+  "${work}/${invoker}/gateway.db"
+for _ in $(seq 60); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+actor=01JC0GATEWAYQ0CA1ACT0R0000
+signal="{\"entity_id\":\"${actor}\",\"dimension\":\"trust\",\"value\":0.5,\"subject\":\"drill\"}"
+status="$(curl -sS -o "${work}/answer" -w '%{http_code}' \
+  -H 'content-type: application/json' -H "x-piglor-actor-entity: ${actor}" -d "${signal}" \
+  "http://127.0.0.1:${port}/v1/timelines/01JC0GATEWAYQ0CA1T1ME0000A/signals")"
+cat "${work}/answer"
+[[ "${status}" == 409 ]]
+grep -q '"code":"incompatible-profile"' "${work}/answer"
+sudo systemctl stop "${bind}.service"
 
 # The same root-owned shape made by hand is accepted when its ACL names only
 # the service, and refused once it also names another user.
