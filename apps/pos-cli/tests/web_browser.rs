@@ -19,7 +19,7 @@ mod journey;
 #[path = "web_client/late.rs"]
 mod late;
 #[path = "web_client/rules.rs"]
-mod rules;
+pub mod rules;
 #[path = "web_client/sources.rs"]
 mod sources;
 

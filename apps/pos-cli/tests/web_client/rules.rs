@@ -13,7 +13,7 @@ use super::{
 };
 
 pub(super) const EXPORT: &str = "01JC0GATEWAYW90EXP0RT00001";
-pub(super) const UNSETTLED: &str = "document.querySelectorAll('#unsettled li').length";
+const UNSETTLED: &str = "document.querySelectorAll('#unsettled li').length";
 
 /// Ask for an erasure under Finish.
 pub(super) const ERASE: [&str; 4] = [
