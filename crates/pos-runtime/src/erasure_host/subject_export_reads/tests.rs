@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use pos_core::{
     CanonicalBytes, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, LocalErasureCacheGenerationV1,
-    LocalOwnerEffectV1, LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, Seq, Timeline,
-    TimelineId, TimelineMeta,
+    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_store::StoreConfig;
 
@@ -247,23 +245,7 @@ fn a_store_read_error_is_a_host_error() {
 fn the_redaction_generation_starts_at_zero_and_follows_an_elcg1_commit() {
     let mut host = host();
     assert_eq!(ok(host.read_sender()).export_redaction_generation(), Ok(0));
-    let reference = |seed: u8| ErasureReferenceV1::from_digest([seed; 32]);
-    let elcg1 = LocalErasureCacheGenerationV1 {
-        request: reference(1),
-        scope_commitment: reference(2),
-        generation: 2,
-    };
-    let binding = LocalOwnerResultBindingV1 {
-        request: reference(1),
-        attempt: reference(3),
-        obligation: reference(4),
-        command: reference(5),
-        owner_ref: reference(6),
-        error: None,
-    };
-    let effect = LocalOwnerEffectV1::CacheGeneration(ok(elcg1.to_canonical_cbor()));
-    let prepared = ok(PreparedLocalOwnerEffectV1::new(effect, binding));
-    ok(host.store.host_store().commit_local_owner_effect(prepared));
+    ok(host.raise_redaction_generation_for_test());
     assert_eq!(ok(host.read_sender()).export_redaction_generation(), Ok(1));
 }
 

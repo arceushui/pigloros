@@ -137,6 +137,25 @@ impl MemoryStore {
         Ok(written)
     }
 
+    /// Turn every revision of the person that `choose` answers into its
+    /// tombstone and take the content of their export seals once its records
+    /// are kept, and answer how many revisions there were.
+    fn tombstone_person_revisions(
+        &mut self,
+        choose: impl FnOnce(
+            &mut MemoryResidentRecordsV1,
+            &mut MemoryResidentRegistryV1<'_>,
+        ) -> Result<Option<EntityId>, ResidentKeyStoreErrorV1>,
+    ) -> Result<usize, ResidentKeyStoreErrorV1> {
+        self.resident_person_write(|records, registry, _| choose(records, registry))
+            .map(|person| {
+                person.map_or(0, |person| {
+                    self.gateway_revisions.seals.erase_subject(person);
+                    self.gateway_revisions.erase_subject(person)
+                })
+            })
+    }
+
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
     }
@@ -347,7 +366,14 @@ mod tests {
             store.finish_resident_person_key_destruction([1; 16]),
             damaged
         );
-        assert_eq!(store.record_resident_person_key_lost([1; 16]), damaged);
+        assert_eq!(
+            store.record_resident_person_key_lost([1; 16]),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
+        assert_eq!(
+            store.tombstone_resident_person_revisions([1; 16]),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
     }
 
     #[test]

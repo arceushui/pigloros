@@ -13,24 +13,26 @@ use pos_core::{
     CounterfactualFactsV1, CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualTickOutcomeV1,
     DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
-    EntityId, ErasureAdmissionsStateV1, ErasureCasOutcomeV1, ErasureContainmentGateV1,
-    ErasureErrorV1, ErasureForkRecoveryV1, ErasureInventoryPersistencePortV1,
-    ErasurePersistenceInventorySnapshotV1, ErasureProtectedEffectDispositionV1,
-    ErasureProtectedEffectIntervalV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureStateV1,
-    ErasureTopologyTransitionPermitV1, ErasureVerifiedInventoryV1, Event, EventDraft, EventId,
-    EventReadBounds, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1,
-    FactualOwnerIdV1, ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1,
-    ForkAdmissionInitializeChallengeV1, ForkAdmissionOpenChallengeV1,
-    ForkAdmissionOperationResultV1, ForkAdmissionRecordV1, ForkAdmissionRecoveryProofV1,
-    ForkAppendSourceIdentityV1, ForkClassifierSourceV1, ForkGenerationV1, GatewayModeBindPermitV1,
-    GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1, GatewayModeBindingRecordV1,
-    GatewayModeMigrationPermitV1, GatewayModeProfileRefV1, GatewayModeRotationPermitV1,
-    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1,
-    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionStateV1,
-    GatewayRevisionTombstoneV1, Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1,
-    KeyIdentityV1, KeyRegistryStateV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1,
-    PipelineAdmissionBasisV1, PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1,
-    PipelineOutcomeV1, PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
+    EntityId, ErasedSubjectContentV1, ErasureAdmissionsStateV1, ErasureCasOutcomeV1,
+    ErasureContainmentGateV1, ErasureErrorV1, ErasureForkRecoveryV1,
+    ErasureInventoryPersistencePortV1, ErasurePersistenceInventorySnapshotV1,
+    ErasureProtectedEffectDispositionV1, ErasureProtectedEffectIntervalV1, ErasureRecoveryLimitsV1,
+    ErasureReferenceV1, ErasureStateV1, ErasureTopologyTransitionPermitV1,
+    ErasureVerifiedInventoryV1, Event, EventDraft, EventId, EventReadBounds, ExportSealDraftV1,
+    ExportSealErasurePermitV1, ExportSealErrorV1, ExportSealStateV1, FactualCutV1,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
+    ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1, ForkAdmissionInitializeChallengeV1,
+    ForkAdmissionOpenChallengeV1, ForkAdmissionOperationResultV1, ForkAdmissionRecordV1,
+    ForkAdmissionRecoveryProofV1, ForkAppendSourceIdentityV1, ForkClassifierSourceV1,
+    ForkGenerationV1, GatewayModeBindPermitV1, GatewayModeBindingErrorV1,
+    GatewayModeBindingHistoryEntryV1, GatewayModeBindingRecordV1, GatewayModeMigrationPermitV1,
+    GatewayModeProfileRefV1, GatewayModeRotationPermitV1, GatewayRevisionCommitV1,
+    GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
+    GatewayRevisionKeyV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
+    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1,
+    OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1, PipelineOutcomeV1,
+    PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
     PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, RecordedSetCountsV1, Seq, SeqRange,
     Signature, StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta,
     WallTime,
@@ -322,7 +324,8 @@ delegate! {
         exclusive assign_resident_person_key(key_id: [u8; 16], person: EntityId, material_digest: Hash, highest_time_read: WallTime) -> Result<u64, pos_core::ResidentKeyStoreErrorV1>;
         exclusive begin_resident_person_key_destruction(key_id: [u8; 16], destruction: pos_core::ResidentPersonDestructionV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive finish_resident_person_key_destruction(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
-        exclusive record_resident_person_key_lost(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
+        exclusive record_resident_person_key_lost(key_id: [u8; 16]) -> Result<usize, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive tombstone_resident_person_revisions(key_id: [u8; 16]) -> Result<usize, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_key(key_id: [u8; 16]) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_keys(holder: pos_core::ResidentHolderV1, state: pos_core::ResidentKeyStateV1) -> Result<Vec<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         exclusive note_resident_key_file(holder: pos_core::ResidentHolderV1, note: &pos_core::ResidentFileNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
@@ -335,6 +338,7 @@ delegate! {
         exclusive end_resident_erasure_to_repeat(request: pos_core::ErasureReferenceV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive end_resident_room_retention(room: EntityId) -> Result<pos_core::ResidentRetentionEndV1, pos_core::ResidentKeyStoreErrorV1>;
         exclusive append_resident_grant_ending(timeline: TimelineId, draft: &EventDraft, room: EntityId, cause: pos_core::ResidentEndCauseV1, permit: ConsentAppendPermit, cleanup_scope: AppendDedupScope) -> Result<Vec<Event>, CoreError>;
+        shared resident_stored_erasure(request: pos_core::ErasureReferenceV1) -> Result<Option<pos_core::ResidentStoredErasureV1>, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_start_facts(query: &pos_core::ResidentStartQueryV1) -> Result<pos_core::ResidentStartFactsV1, pos_core::ResidentKeyStoreErrorV1>;
         exclusive apply_resident_start(actions: &pos_core::ResidentStartActionsV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
     }
@@ -355,9 +359,17 @@ delegate! {
         shared last_committed_tick(at: ForkGenerationV1) -> Result<Option<u64>, CounterfactualStoreErrorV1>;
         shared read_generation_artifact(at: ForkGenerationV1, artifact_digest: Hash) -> Result<Option<Vec<u8>>, CounterfactualStoreErrorV1>;
     }
+    pos_core::ExportSealPortV1 => {
+        exclusive commit_export_seal(draft: ExportSealDraftV1) -> Result<(), ExportSealErrorV1>;
+        shared load_export_seal_of(seal_id: [u8; 16], subject: EntityId) -> Result<Option<ExportSealStateV1>, ExportSealErrorV1>;
+        shared export_seals_of_subject(subject: EntityId, maximum: usize) -> Result<Vec<[u8; 16]>, ExportSealErrorV1>;
+        exclusive erase_subject_content(revisions: Vec<GatewayRevisionErasurePermitV1>, seals: Vec<ExportSealErasurePermitV1>) -> Result<ErasedSubjectContentV1, ExportSealErrorV1>;
+    }
     pos_core::GatewayRevisionPortV1 => {
         exclusive commit_gateway_revision(draft: GatewayRevisionDraftV1) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>;
+        exclusive gateway_revision_of_request(draft: &GatewayRevisionDraftV1) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
         shared load_gateway_revision(key: GatewayRevisionKeyV1) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
+        shared load_gateway_revision_of(key: GatewayRevisionKeyV1, subject: EntityId) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
         shared gateway_revisions_of_subject(subject: EntityId, maximum: usize) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>;
         exclusive erase_gateway_revision(permit: GatewayRevisionErasurePermitV1) -> Result<Option<GatewayRevisionTombstoneV1>, GatewayRevisionErrorV1>;
         exclusive erase_gateway_revisions(permits: Vec<GatewayRevisionErasurePermitV1>) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1>;
@@ -388,5 +400,18 @@ delegate! {
     pos_core::CounterfactualDependencyRecordingPortV1 => {
         exclusive commit_counterfactual_invalidation_with_dependencies(command: &CounterfactualInvalidationCommandV1, record: &TickDependencyRecordV1) -> Result<CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1>;
         exclusive append_counterfactual_tick_with_dependencies(fork: TimelineId, expected: &CounterfactualBasisV1, drafts: &PipelineDraftBatchV1, record: &TickDependencyRecordV1) -> Result<CounterfactualTickOutcomeV1, CounterfactualStoreErrorV1>;
+    }
+}
+
+impl pos_core::ConsentGrantAppendPortV1 for QualifiedHostStoreV1 {
+    fn append_consent_grant(
+        &mut self,
+        _grant: &pos_core::ConsentGrantAppendV1<'_>,
+        _build: &mut pos_core::ConsentGrantBuildV1<'_>,
+        _sign: &mut pos_core::ConsentGrantSignV1<'_>,
+    ) -> Result<Event, CoreError> {
+        Err(CoreError::Storage(
+            "an owner signing store takes no consent grant here".to_owned(),
+        ))
     }
 }

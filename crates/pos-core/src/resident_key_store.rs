@@ -8,10 +8,12 @@ use std::{fmt, num::NonZeroU64};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
 use crate::{
     AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureReferenceV1, Event,
-    EventDraft, EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, TimelineId, WallTime,
+    EventDraft, EventId, GatewayRevisionKeyV1, Hash, KeyDestructionRequestV1, KeyIdentityV1,
+    TimelineId, WallTime,
 };
 
 /// Why a read or write of the resident key records was refused.
@@ -944,7 +946,10 @@ pub trait ResidentKeyStorePortV1 {
     ///
     /// The record goes through both steps of a destruction, under the digest
     /// of the lost key, or under the authorization that a pending record
-    /// already has. Recording it again changes nothing.
+    /// already has. In the same transaction the person's revision rows become
+    /// tombstones and their export seals lose their content, because no key
+    /// may open either; the answer is how many revision rows did. Recording
+    /// it again changes nothing.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
@@ -955,7 +960,27 @@ pub trait ResidentKeyStorePortV1 {
     fn record_resident_person_key_lost(
         &mut self,
         key_id: [u8; 16],
-    ) -> Result<(), ResidentKeyStoreErrorV1>;
+    ) -> Result<usize, ResidentKeyStoreErrorV1>;
+
+    /// Turn the revision rows of a person key's person into tombstones, take
+    /// the content of their export seals, and answer how many revision rows
+    /// there were.
+    ///
+    /// For a key that no key file has any more but that is destroyed later, by
+    /// its own authorization: the key's row and its registry record stay as
+    /// they are. The tombstones and erased seals are those of
+    /// [`Self::record_resident_person_key_lost`], in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NotPersonKey`] for another key,
+    /// [`ResidentKeyStoreErrorV1::Damaged`] if the row and the record differ
+    /// and [`ResidentKeyStoreErrorV1::BackwardState`] for a destroyed key,
+    /// whose person may have rows under a later one.
+    fn tombstone_resident_person_revisions(
+        &mut self,
+        key_id: [u8; 16],
+    ) -> Result<usize, ResidentKeyStoreErrorV1>;
 
     /// The row of one key.
     ///
@@ -1102,6 +1127,16 @@ pub trait ResidentKeyStorePortV1 {
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError>;
 
+    /// The frozen erasure of the ERQ1 request `request`; `None` for a
+    /// request that the store doesn't hold as frozen.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_stored_erasure(
+        &self,
+        request: ErasureReferenceV1,
+    ) -> Result<Option<ResidentStoredErasureV1>, ResidentKeyStoreErrorV1>;
+
     /// What the store knows for one holder's start check.
     ///
     /// # Errors
@@ -1203,8 +1238,89 @@ pub enum ResidentKeyRemovalErrorV1 {
     Unavailable,
 }
 
-/// The key file step of a person key's destruction, done by the holder of
-/// the key file.
+/// The kind code of an export seal's person row, which is no revision code.
+pub const EXPORT_SEAL_PERSON_ROW_KIND_V1: u8 = 3;
+
+/// What one person row holds, as the row names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersonRowKeyV1 {
+    /// A Preference or `OptionSpec` revision.
+    Revision(GatewayRevisionKeyV1),
+    /// The export seal of this ID.
+    ExportSeal([u8; 16]),
+}
+
+impl PersonRowKeyV1 {
+    /// The row's kind code: the revision's family, or 3 for an export seal.
+    #[must_use]
+    pub const fn kind_code(self) -> u8 {
+        match self {
+            Self::Revision(key) => key.kind().code(),
+            Self::ExportSeal(_) => EXPORT_SEAL_PERSON_ROW_KIND_V1,
+        }
+    }
+
+    /// The revision's resource ID, or the seal's ID.
+    #[must_use]
+    pub const fn resource_id(self) -> [u8; 16] {
+        match self {
+            Self::Revision(key) => key.resource_id(),
+            Self::ExportSeal(seal_id) => seal_id,
+        }
+    }
+
+    /// The revision number, which is 1 for an export seal.
+    #[must_use]
+    pub const fn revision(self) -> NonZeroU64 {
+        match self {
+            Self::Revision(key) => key.revision(),
+            Self::ExportSeal(_) => NonZeroU64::MIN,
+        }
+    }
+}
+
+impl From<GatewayRevisionKeyV1> for PersonRowKeyV1 {
+    fn from(key: GatewayRevisionKeyV1) -> Self {
+        Self::Revision(key)
+    }
+}
+
+/// The person key of one stored row and what the row holds.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ResidentPersonRowKeyV1 {
+    pub key_id: [u8; 16],
+    pub person: EntityId,
+    pub epoch: u64,
+    pub revision: PersonRowKeyV1,
+}
+
+/// The debug form shows the epoch and no id.
+impl fmt::Debug for ResidentPersonRowKeyV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentPersonRowKeyV1")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the holder of the key file did not seal or open a person row.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum ResidentPersonRowErrorV1 {
+    /// The row or its content doesn't fit its key and revision.
+    #[error("the person row is refused under its key")]
+    Refused,
+    /// The holder can't use the key now.
+    #[error("the key file is unavailable")]
+    Unavailable,
+}
+
+/// The work of the key file's holder with person keys: the key file step of a
+/// destruction, and the rows that are encrypted under them.
+///
+/// The host calls each method inside one store command. An implementation
+/// must not call the store or the erasure gate, or wait for anyone who does,
+/// and nobody may hold the key file holder's lock across a store command.
 pub trait ResidentKeyFilePortV1: Send + Sync {
     /// Write the key file without the key and with its log entry, and wipe
     /// the key from memory.
@@ -1215,10 +1331,7 @@ pub trait ResidentKeyFilePortV1: Send + Sync {
     /// copy is confirmed. A repeat succeeds the same way, also for a key that
     /// the file no longer holds.
     ///
-    /// The host calls this inside one store command, with the erasure fence
-    /// held. An implementation must not call the store or the erasure gate,
-    /// or wait for anyone who does, and nobody may hold the key file holder's
-    /// lock across a store command.
+    /// The host calls this with the erasure fence held.
     ///
     /// # Errors
     /// Returns [`ResidentKeyRemovalErrorV1`].
@@ -1226,4 +1339,51 @@ pub trait ResidentKeyFilePortV1: Send + Sync {
         &self,
         removal: &ResidentPersonKeyRemovalV1,
     ) -> Result<(), ResidentKeyRemovalErrorV1>;
+
+    /// Encrypt `content` as the `PersonRowV1` of `row`.
+    ///
+    /// # Errors
+    /// Returns [`ResidentPersonRowErrorV1`].
+    fn seal_person_row(
+        &self,
+        row: &ResidentPersonRowKeyV1,
+        content: &[u8],
+    ) -> Result<Vec<u8>, ResidentPersonRowErrorV1>;
+
+    /// Decrypt the stored `PersonRowV1` bytes `sealed` of `row`.
+    ///
+    /// # Errors
+    /// Returns [`ResidentPersonRowErrorV1`]; no plaintext is released then.
+    fn open_person_row(
+        &self,
+        row: &ResidentPersonRowKeyV1,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ResidentPersonRowErrorV1>;
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::GatewayRevisionKindV1;
+
+    #[test]
+    fn a_person_row_names_a_revision_or_an_export_seal() {
+        let number = NonZeroU64::MIN.saturating_add(8);
+        for (family, code) in [
+            (GatewayRevisionKindV1::Preference, 1),
+            (GatewayRevisionKindV1::OptionSpec, 2),
+        ] {
+            let revision = GatewayRevisionKeyV1::new(family, [4; 16], number);
+            let row = PersonRowKeyV1::from(revision);
+            assert_eq!(row, PersonRowKeyV1::Revision(revision));
+            assert_eq!(row.kind_code(), code);
+            assert_eq!(row.resource_id(), [4; 16]);
+            assert_eq!(row.revision(), number);
+        }
+        let seal = PersonRowKeyV1::ExportSeal([5; 16]);
+        assert_eq!(seal.kind_code(), 3);
+        assert_eq!(seal.resource_id(), [5; 16]);
+        assert_eq!(seal.revision(), NonZeroU64::MIN);
+    }
 }

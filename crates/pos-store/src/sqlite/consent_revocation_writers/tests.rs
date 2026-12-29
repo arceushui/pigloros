@@ -14,6 +14,7 @@ use pos_core::{
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
+    ConsentPurposeCiphertextV1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -152,7 +153,7 @@ fn insert_grant_row(
 
 fn grant_payload(subject: EntityId, grantee: EntityId, grant_seq: u64) -> Result<Vec<u8>, Failure> {
     let policy = grant_policy(subject, grantee, grant_seq);
-    let ciphertext = grant_ciphertext(&policy)?;
+    let ciphertext = ConsentPurposeCiphertextV1::Owner(grant_ciphertext(&policy)?);
     Ok(ConsentGrantPayloadV1::new(policy, ciphertext)?
         .as_bytes()
         .to_vec())

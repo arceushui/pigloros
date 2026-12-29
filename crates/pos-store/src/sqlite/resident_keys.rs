@@ -12,8 +12,8 @@ use pos_core::{
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    consent_commit_failure, finish_immediate_transaction_with, finish_transaction,
-    immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+    consent_commit_failure, export_seal::erase_subject_seals, finish_immediate_transaction_with,
+    finish_transaction, immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
 use crate::resident_keys::person::{
     complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
@@ -247,6 +247,39 @@ impl SqliteStore {
     ) -> Result<T, ResidentKeyStoreErrorV1> {
         self.resident_write(|records, store| {
             write(records, &mut SqliteResidentRegistry(store), store)
+        })
+    }
+
+    /// Turn every revision of the person that `choose` answers into its
+    /// tombstone and take the content of their export seals in the same
+    /// transaction, under `secure_delete`, and answer how many revisions
+    /// there were.
+    fn tombstone_person_revisions(
+        &mut self,
+        choose: impl FnOnce(
+            &mut SqliteResidentRecords<'_>,
+            &mut SqliteResidentRegistry<'_>,
+        ) -> Result<Option<EntityId>, ResidentKeyStoreErrorV1>,
+    ) -> Result<usize, ResidentKeyStoreErrorV1> {
+        self.erasing_securely(|store| {
+            store
+                .conn
+                .execute_batch("PRAGMA secure_delete=ON")
+                .or(Err(ResidentKeyStoreErrorV1::Unavailable))
+                .and_then(|()| {
+                    store.resident_person_write(|records, registry, store| {
+                        choose(records, registry).and_then(|person| {
+                            person.map_or(Ok(0), |person| {
+                                store
+                                    .tombstone_subject_revisions(person)
+                                    .and_then(|revisions| {
+                                        erase_subject_seals(&store.conn, person).map(|_| revisions)
+                                    })
+                                    .map_err(|error| storage_error(&error))
+                            })
+                        })
+                    })
+                })
         })
     }
 

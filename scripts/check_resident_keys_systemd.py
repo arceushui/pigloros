@@ -8,6 +8,7 @@ It installs the program and creates users, mounts and credentials, so it runs
 only on a throwaway CI runner with passwordless sudo.
 """
 
+import json
 import os
 import pathlib
 import pty
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BINARY = "/usr/bin/piglor-gateway"
@@ -32,6 +34,18 @@ PLACE = "/mnt/drill-keys"
 SOURCE = "drill-place"
 UNIT = "piglor-gateway-resident-keys"
 UNITS = "/etc/systemd/system"
+PRINCIPAL_UNIT = "piglor-gateway-local-principal-provision"
+ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
+SIGNER = "pigloros.gateway-revocation-signer"
+# What the Local Principal's unit holds once keys are on.
+PRINCIPAL_CREDENTIALS = (
+    "pigloros.local-principal",
+    SIGNER,
+    "pigloros.resident-keys",
+    "pigloros.local-erasure-bundle",
+    "pigloros.local-erasure-bundle-signature",
+    "pigloros.release-trust",
+)
 # A public test seed, which no production host admits.
 OPERATOR_SEED = str(ROOT / "fixtures/conformance/trust/operator.seed")
 PASSPHRASE = "drill"
@@ -40,12 +54,22 @@ ERASURE_CREDENTIALS = (
     "pigloros.local-erasure-bundle-signature",
     "pigloros.local-erasure-signer",
     "pigloros.release-trust",
+    "pigloros.gateway-export-signer",
 )
-LOCAL_PRINCIPAL = """\
+LOCAL_PRINCIPAL = f"""\
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
-actor_entity_ids = ["01JC0GATEWAYQ0CA1ACT0R0000"]
+actor_entity_ids = ["{ACTOR}"]
 operations = ["session.read", "timeline.create"]
+
+[consent]
+subject_entity_id = "{ACTOR}"
+grantee_entity_id = "{ACTOR}"
+
+[[consent.grants]]
+purpose = "operation"
+data_categories = ["timeline"]
+export_permitted = false
 """
 TYPE_IT = "Type the private recovery key (spaces don't matter): "
 TIMEOUT = 300
@@ -161,7 +185,7 @@ def gateway_command(*run_options: str, erasure: bool) -> list[str]:
     if erasure:
         for name in (*ERASURE_CREDENTIALS, "pigloros.resident-keys"):
             command.append(f"-pLoadCredentialEncrypted={name}:{CREDENTIALS}/{name}.cred")
-        options.append("--require-local-erasure")
+        options += ["--require-local-erasure", "--require-export-signer"]
     serve = ["serve", "--profile", "gateway-mode-local-v1", "127.0.0.1:18480", DATABASE]
     return [*command, "--", BINARY, *serve, *options]
 
@@ -225,6 +249,7 @@ def set_up_local_erasure(signer_tool: str, work: str) -> None:
     for name, content in (
         ("pigloros.release-trust", anchor.encode()),
         ("pigloros.local-erasure-signer", os.urandom(32)),
+        ("pigloros.gateway-export-signer", os.urandom(32)),
         ("pigloros.local-principal", LOCAL_PRINCIPAL.encode()),
     ):
         source = pathlib.Path(work, name)
@@ -235,7 +260,7 @@ def set_up_local_erasure(signer_tool: str, work: str) -> None:
     root("install", "-m", "0600", "-o", "pigloros", "-g", "pigloros", genesis, state_file)
     provisioning = [
         f"piglor-gateway-{step}-provision.service"
-        for step in ("trust-state", "local-principal", "local-erasure")
+        for step in ("trust-state", "local-principal", "local-erasure", "export-signer")
     ]
     for unit in provisioning:
         root("install", "-m", "0644", str(ROOT / "deploy/systemd" / unit), f"{UNITS}/{unit}")
@@ -336,6 +361,56 @@ def switching_on(signer_tool: str, work: str) -> None:
     keys("switch-on", DATABASE, code=80)
     check(before == (digest(KEY_FILE), digest(FINAL)), "a second switch-on changed something")
     check(not exists(NEW) and not exists(OLD), "a temporary credential is left")
+
+
+def consents() -> list:
+    request = urllib.request.Request(
+        "http://127.0.0.1:18480/v1/session", headers={"x-piglor-actor-entity": ACTOR}
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.load(response)["consents"]
+
+
+def recording_consents(work: str) -> None:
+    """Once keys are on, a second run of the shipped unit records the consent
+    that the first one left waiting. It is refused while the Gateway runs.
+    """
+    seed = pathlib.Path(work, SIGNER)
+    seed.write_bytes(os.urandom(32))
+    credential(SIGNER, str(seed))
+
+    # Starting the unit would stop the Gateway, so the program runs under the
+    # unit's name instead.
+    unit = f"{PRINCIPAL_UNIT}.service"
+    root("rm", f"{UNITS}/{unit}")
+    root("systemctl", "daemon-reload")
+    start_gateway(erasure=True)
+    check(consents() == [], "a consent was recorded before the second run")
+    loaded = [
+        f"-pLoadCredentialEncrypted={name}:{CREDENTIALS}/{name}.cred"
+        for name in PRINCIPAL_CREDENTIALS
+    ]
+    refused = subprocess.run(
+        [
+            "sudo", "systemd-run", f"--unit={PRINCIPAL_UNIT}", "--collect", "--wait", "--pipe",
+            "-pUser=pigloros", "-pStateDirectory=pigloros", "-pStateDirectoryMode=0700",
+            *loaded,
+            "--", BINARY, "provision-local-principal", DATABASE,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    check(refused.returncode != 0, "consents were recorded while the Gateway ran")
+    check("stop the Gateway" in refused.stdout + refused.stderr, "no reason for the refused run")
+    stop_gateway()
+
+    root("install", "-m", "0644", str(ROOT / "deploy/systemd" / unit), f"{UNITS}/{unit}")
+    root("systemctl", "daemon-reload")
+    root("systemctl", "start", unit)
+    start_gateway(erasure=True)
+    check(len(consents()) == 1, "the Session lists no consent")
+    stop_gateway()
 
 
 def stopped_before_step_3() -> None:
@@ -561,6 +636,7 @@ def main() -> None:
         private_key = ""
         try:
             switching_on(signer_tool, work)
+            recording_consents(work)
             stopped_before_step_3()
             one_command_at_a_time()
             while_the_town_runs()

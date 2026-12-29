@@ -23,6 +23,7 @@ pub mod community_lifecycle;
 pub mod composition_fallback;
 pub mod consent;
 pub mod consent_authority;
+pub mod consent_grant_append;
 pub mod consent_policy;
 pub mod counterfactual_dependency;
 pub mod counterfactual_store;
@@ -32,6 +33,7 @@ pub mod erasure;
 pub mod error;
 pub mod event;
 pub mod executable_budget;
+pub mod export_seal;
 pub mod factual_dependency;
 pub use canonical_length::CanonicalLengthErrorV1;
 
@@ -347,16 +349,18 @@ pub use repro_manifest_root::{
     MAX_REPRO_MANIFEST_LABEL_BYTES_V1, MAX_REPRO_MANIFEST_ROOT_BYTES_V1,
 };
 pub use resident_key_store::{
-    ensure_resident_id_v1, ensure_standalone_resident_role_v1, ResidentDestructionReasonV1,
-    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
-    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1,
-    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ensure_resident_id_v1, ensure_standalone_resident_role_v1, PersonRowKeyV1,
+    ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
     ResidentPersonErasurePortV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentRecordV1, ResidentRepeatNoteV1,
-    ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentPersonRowErrorV1,
+    ResidentPersonRowKeyV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    EXPORT_SEAL_PERSON_ROW_KIND_V1,
 };
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,
@@ -427,6 +431,9 @@ pub use consent_authority::{
     ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1, ConsentPermanentRefusalV1, ConsentQuarantineCauseV1,
 };
+pub use consent_grant_append::{
+    ConsentGrantAppendPortV1, ConsentGrantAppendV1, ConsentGrantBuildV1, ConsentGrantSignV1,
+};
 pub use consent_policy::ConsentGrantPolicyV1;
 pub use counterfactual_dependency::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
@@ -461,7 +468,7 @@ pub use erasure::{
     inspect_artifact_registration_graph_v1, local_erasure_body_digest_v1,
     local_erasure_bundle_signing_message_v1, local_erasure_coordinator_v1,
     local_erasure_executor_version_v1, local_erasure_export_recipient_v1,
-    local_erasure_fork_admission_v1, local_erasure_fork_scope_v1,
+    local_erasure_export_seals_v1, local_erasure_fork_admission_v1, local_erasure_fork_scope_v1,
     local_erasure_gateway_revision_keys_v1, local_erasure_gateway_revisions_target_v1,
     local_erasure_host_timeline_v1, local_erasure_id_v1, local_erasure_key_digest_v1,
     local_erasure_owner_ref_v1, local_erasure_receipt_body_reference_v1,
@@ -578,6 +585,12 @@ pub use executable_budget::{
     FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1, WorldCutMeterIdentityV1,
     MAX_EXECUTABLE_BUDGET_POLICY_BYTES_V1, MAX_PLUGIN_CPU_RESERVATIONS_V1,
 };
+pub use export_seal::{
+    ensure_export_seal_capacity_v1, export_seal_erasure_ids_v1, ErasedSubjectContentV1,
+    ExportSealDraftV1, ExportSealErasureHostV1, ExportSealErasurePermitV1, ExportSealErrorV1,
+    ExportSealPortV1, ExportSealStateV1, EXPORT_SEALS_PER_SUBJECT_MAX_V1, MAX_EXPORT_SEAL_BYTES,
+    MAX_EXPORT_SEAL_ROW_BYTES,
+};
 pub use factual_dependency::{
     assemble_factual_tick, assemble_provisional_tick, ensure_factual_set_headroom,
     factual_artifact_digest, factual_classification_bundle_bytes,
@@ -684,10 +697,11 @@ pub use gateway_mode_binding::{
 pub use gateway_revision::{
     admit_gateway_revision_v1, ensure_gateway_revision_capacity_v1,
     gateway_revision_erasure_keys_v1, gateway_revision_mode_v1, replay_gateway_revision_v1,
-    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
-    GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionRecordV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
+    GatewayRevisionBlindV1, GatewayRevisionCommitV1, GatewayRevisionDraftV1,
+    GatewayRevisionErasureHostV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
+    GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
+    GatewayRevisionPortV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
+    GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
     GATEWAY_REVISION_ERASURE_MAX_V1, MAX_GATEWAY_REVISION_CONTENT_BYTES,
 };
 pub use geo_access::{is_geographic_event_type, GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE};

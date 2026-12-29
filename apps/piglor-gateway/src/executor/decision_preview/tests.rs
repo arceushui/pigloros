@@ -6,11 +6,12 @@ use std::{error::Error, num::NonZeroU64};
 
 use pos_core::{
     ErasureRecoveryLimitsV1, GatewayModeBindingHostV1, GatewayModeProfileRefV1,
-    GatewayRevisionDraftV1, GatewayRevisionErasureHostV1, GatewayRevisionIdempotencyV1,
+    GatewayRevisionBlindV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
+    GatewayRevisionIdempotencyV1,
 };
 use pos_runtime::{
     ComputedRecommendationV1, OptionScoreV1, RoomParticipantV1, RoomPluginRefV1, RoomRuleV1,
-    ScenarioRoomInputV1,
+    ScenarioRoomCatalogueV1, ScenarioRoomInputV1,
 };
 use pos_store::StoreConfig;
 use serde::Serialize;
@@ -123,9 +124,18 @@ fn room(
         governance_ref: governance,
         privacy_export_ref: consent,
     };
+    committed_room(host, input, crate::scenario_room::room_catalogue())
+}
+
+/// Revision 1 of a new room of `input`, admitted against `catalogue`.
+pub(crate) fn committed_room(
+    host: &mut ErasureExecutionHostV1,
+    input: ScenarioRoomInputV1,
+    catalogue: ScenarioRoomCatalogueV1,
+) -> Result<PreviewRevisionRefV1, String> {
     let admission = RoomAdmissionV1 {
-        catalogue: crate::scenario_room::room_catalogue(),
-        governance_record: Some(governance),
+        catalogue,
+        governance_record: Some(input.governance_ref),
         max_events: 16,
         max_timelines: 16,
         host_timelines: HostTimelinesV1::new(None),
@@ -189,6 +199,9 @@ pub(crate) fn raw_revision(
         content,
     )
     .map_err(|error| error.to_string())?;
+    // The port encrypts the content, so the subject needs a person key.
+    host.assign_test_person_key(subject)
+        .map_err(|error| format!("{error:?}"))?;
     host.command_sender()
         .map_err(|error| error.to_string())?
         .with_gateway_revisions(|port| port.commit_gateway_revision(draft))
@@ -220,6 +233,7 @@ fn preference(
         None::<u64>,
         subject.to_string(),
         entries,
+        GatewayRevisionBlindV1::new([7; 32]),
     ))?;
     raw_revision(
         host,
@@ -262,6 +276,7 @@ fn option_spec(
         None::<u64>,
         subject.to_string(),
         entries,
+        GatewayRevisionBlindV1::new([7; 32]),
     ))?;
     raw_revision(
         host,

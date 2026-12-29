@@ -22,9 +22,10 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use pos_core::{
-    Hash, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    ResidentRoleV1, WallTime,
+    EntityId, Hash, PersonRowKeyV1, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRoleV1, TimelineEventEnvelopeInputV1, WallTime,
 };
+use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1, PersonRowV1};
 use pos_crypto::resident::key_file::{
     ResidentBackupV1, ResidentDeletionV1, ResidentFirstHeldV1, ResidentHostPartV1,
     ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1, ResidentSharedPartV1,
@@ -38,6 +39,8 @@ use pos_crypto::resident::record::{
     ResidentRecordContextV1, SealedResidentRecordV1,
 };
 use pos_crypto::resident::ResidentErrorV1;
+use pos_crypto::subject_ciphertext::SubjectCiphertextV2;
+use pos_crypto::subject_key::SubjectKeyUseV1;
 use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
@@ -193,6 +196,8 @@ pub struct ResidentStartDoneV1 {
     pub record: Option<ResidentKeyErrorV1>,
 }
 
+const CONSENT_PURPOSE_FIELD: &str = "purpose";
+
 /// Keys that are marked as handed out, lent to seal and open records. They
 /// can't be taken out.
 pub struct ResidentLentKeys {
@@ -234,6 +239,103 @@ impl ResidentLentKeys {
         record_id: &[u8],
     ) -> std::result::Result<OpenedResidentRecordV1, ResidentErrorV1> {
         open_resident_record_v1(bytes, self.context(record_type, record_id), &self.keys)
+    }
+
+    /// Encrypts the content of a revision or export seal as the row of
+    /// `person` at `epoch`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`PersonRowV1::encrypt`].
+    pub fn seal_person_row(
+        &self,
+        person: EntityId,
+        epoch: u64,
+        revision: impl Into<PersonRowKeyV1>,
+        content: &[u8],
+    ) -> std::result::Result<PersonRowV1, PersonRecordErrorV1> {
+        self.person_key(person, epoch)
+            .and_then(|key| PersonRowV1::encrypt(key, revision, content))
+    }
+
+    /// Opens the stored row of a revision or export seal of `person` at
+    /// `epoch`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`PersonRowV1::from_bytes`] and [`PersonRowV1::decrypt`].
+    pub fn open_person_row(
+        &self,
+        person: EntityId,
+        epoch: u64,
+        revision: impl Into<PersonRowKeyV1>,
+        row: &[u8],
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
+        self.person_key(person, epoch)
+            .and_then(|key| PersonRowV1::from_bytes(row).and_then(|row| row.decrypt(key, revision)))
+    }
+
+    /// Encrypts the purpose of a consent grant that `event` records, under
+    /// the person key of its entity at `epoch`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`SubjectCiphertextV2::encrypt`].
+    pub fn seal_consent_purpose(
+        &self,
+        epoch: u64,
+        event: &TimelineEventEnvelopeInputV1,
+        public_header: &[u8],
+        purpose: &[u8],
+    ) -> std::result::Result<SubjectCiphertextV2, PersonRecordErrorV1> {
+        self.person_key(event.entity_id, epoch).and_then(|key| {
+            SubjectCiphertextV2::encrypt(
+                key,
+                SubjectKeyUseV1::Bootstrap,
+                event,
+                public_header,
+                CONSENT_PURPOSE_FIELD,
+                purpose,
+            )
+        })
+    }
+
+    /// Opens the purpose of the consent grant that `event` records.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`SubjectCiphertextV2::decrypt`].
+    pub fn open_consent_purpose(
+        &self,
+        sealed: &SubjectCiphertextV2,
+        event: &TimelineEventEnvelopeInputV1,
+        public_header: &[u8],
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
+        self.person_key(event.entity_id, sealed.epoch())
+            .and_then(|key| {
+                sealed.decrypt(
+                    key,
+                    SubjectKeyUseV1::Bootstrap,
+                    event,
+                    public_header,
+                    CONSENT_PURPOSE_FIELD,
+                )
+            })
+    }
+
+    fn person_key(
+        &self,
+        person: EntityId,
+        epoch: u64,
+    ) -> std::result::Result<PersonKeyV1<'_>, PersonRecordErrorV1> {
+        match (self.role, self.keys.as_slice()) {
+            (ResidentRoleV1::PersonData, [key]) => Ok(PersonKeyV1 { key, person, epoch }),
+            _ => Err(PersonRecordErrorV1::ContextMismatch { ordinal: 3 }),
+        }
     }
 
     const fn context<'a>(
@@ -795,7 +897,11 @@ impl ResidentKeyHolder {
     }
 
     /// What the store must note about this file and its held entries.
-    fn store_note(&self) -> ResidentFileNoteV1 {
+    ///
+    /// A host asks again once a start is finished, since the plan of a start
+    /// is made before the entries that the start itself adds.
+    #[must_use]
+    pub fn store_note(&self) -> ResidentFileNoteV1 {
         let shared = &self.content.shared;
         let host = &self.content.host;
         let held = self.first_held();

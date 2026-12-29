@@ -24,7 +24,11 @@ pub mod composition;
 #[cfg(target_os = "linux")]
 pub mod credentials;
 pub mod deployment_trust;
+#[cfg(target_os = "linux")]
+pub mod export_signer;
 pub mod local_principal;
+#[cfg(target_os = "linux")]
+pub mod provision_credentials;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod revocation_signer;
 
@@ -44,6 +48,19 @@ pub const KEYLESS_CREDENTIAL_NAMES: [&str; 3] = [
     LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
     deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME,
 ];
+
+/// The credential of the Gateway's signing key: a raw Ed25519 seed.
+pub const GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME: &str = "pigloros.gateway-revocation-signer";
+
+pub const GATEWAY_REVOCATION_SIGNER_SEED_BYTES: usize = 32;
+
+/// The credential of the Gateway's export signing key: a raw Ed25519 seed.
+pub const GATEWAY_EXPORT_SIGNER_CREDENTIAL_NAME: &str = "pigloros.gateway-export-signer";
+
+pub const GATEWAY_EXPORT_SIGNER_SEED_BYTES: usize = 32;
+
+/// The credential of the file key that opens the Gateway's key file.
+pub const RESIDENT_KEYS_CREDENTIAL_NAME: &str = "pigloros.resident-keys";
 
 pub const CREDENTIALS_DIRECTORY_VARIABLE: &str = "CREDENTIALS_DIRECTORY";
 

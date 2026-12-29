@@ -1,6 +1,11 @@
 //! Restoring, starting again and confirming a database.
 
-use pos_core::{ResidentHolderV1, ResidentKeyStorePortV1 as _, ResidentStartFactsV1, WallTime};
+use std::collections::BTreeSet;
+
+use pos_core::{
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1 as _, ResidentStartFactsV1, WallTime,
+};
 use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
 use pos_resident_keys::{
     resident_start_query, ResidentFileStateV1, ResidentFinishedV1, ResidentKeyConfigV1,
@@ -59,12 +64,42 @@ fn with_facts<T>(
     act(&mut holder, &facts, &mut store)
 }
 
-/// Records the rows whose keys a new key file lacks, as lost. A key that
-/// the new log names is left to the next start.
+/// The person keys that the database doesn't record as destroyed and the new
+/// key file lacks.
+fn gone_person_keys(
+    store: &SqliteStore,
+    holder: &ResidentKeyHolder,
+) -> Result<Vec<[u8; 16]>, ResidentKeyStoreErrorV1> {
+    let facts = holder.facts();
+    let kept: BTreeSet<[u8; 16]> = facts.keys.iter().map(|key| key.key_id).collect();
+    [
+        ResidentKeyStateV1::Active,
+        ResidentKeyStateV1::DestructionPending,
+    ]
+    .into_iter()
+    .map(|state| store.resident_keys(ResidentHolderV1::Gateway, state))
+    .collect::<Result<Vec<_>, _>>()
+    .map(|rows| {
+        rows.into_iter()
+            .flatten()
+            .filter(|row| matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. }))
+            .map(|row| row.key_id)
+            .filter(|key_id| !kept.contains(key_id))
+            .collect()
+    })
+}
+
+/// Records in the database what a new key file lacks.
+///
+/// Its rows are recorded as lost and the revisions that no key opens now become
+/// tombstones; the answer is how many those were. A person key that the new log
+/// names, or that waits to be destroyed, keeps its row and its record for the
+/// next start, and only its revisions and the content of its export seals go.
 fn record_lost(
     store: &mut SqliteStore,
+    holder: &ResidentKeyHolder,
     started: &ResidentStartedAgainV1,
-) -> Result<(), ResidentCommandErrorV1> {
+) -> Result<usize, ResidentCommandErrorV1> {
     started
         .lost
         .iter()
@@ -73,7 +108,21 @@ fn record_lost(
             started
                 .with_registry
                 .iter()
-                .try_for_each(|action| store.record_resident_person_key_lost(action.key_id))
+                .try_fold(0, |revisions, action| {
+                    store
+                        .record_resident_person_key_lost(action.key_id)
+                        .map(|tombstoned| revisions + tombstoned)
+                })
+        })
+        // The keys recorded as lost are destroyed now, so these are the rest.
+        .and_then(|lost| {
+            gone_person_keys(store, holder).and_then(|left| {
+                left.iter().try_fold(lost, |revisions, key_id| {
+                    store
+                        .tombstone_resident_person_revisions(*key_id)
+                        .map(|tombstoned| revisions + tombstoned)
+                })
+            })
         })
         .or(Err(ResidentCommandErrorV1::LostNotRecorded))
 }
@@ -111,7 +160,7 @@ pub(super) fn start_again(
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     with_facts(host, database, |holder, facts, store| {
         let started = holder.start_again(facts, unknown_agreed, now)?;
-        record_lost(store, &started)?;
+        let revisions = record_lost(store, holder, &started)?;
         let backup = holder.status().checking_key.map_or_else(String::new, |checking_key| {
             format!(
                 "Checking key: {}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n",
@@ -121,7 +170,7 @@ pub(super) fn start_again(
         Ok(started_report(
             "Started again: a new key file under the same file key.",
             holder,
-            &started,
+            (&started, revisions),
             &backup,
         ))
     })
@@ -137,12 +186,12 @@ pub(super) fn start_again(
 fn started_report(
     what: &str,
     holder: &ResidentKeyHolder,
-    started: &ResidentStartedAgainV1,
+    (started, revisions): (&ResidentStartedAgainV1, usize),
     backup: &str,
 ) -> ResidentOutcomeV1 {
     let facts = holder.facts();
     ResidentOutcomeV1::done(format!(
-        "{what}\nKey file: id {}, number {}.\nRecorded in the database as gone: {} keys and {} person keys.\n{backup}{AFTER_STARTING_AGAIN}",
+        "{what}\nKey file: id {}, number {}.\nRecorded in the database as gone: {} keys and {} person keys.\nPreference and option revisions that no key opens, erased now: {revisions}.\n{backup}{AFTER_STARTING_AGAIN}",
         file_id_text(facts.file_id),
         facts.number,
         started.lost.len(),
@@ -180,7 +229,7 @@ pub(super) fn start_again_without_old_file(
     };
     let (holder, started) = write_anew(&store, key_file(), &given, replace_unreadable, now)
         .map_err(ResidentCommandErrorV1::refused)?;
-    record_lost(&mut store, &started)?;
+    let revisions = record_lost(&mut store, &holder, &started)?;
     let backup = holder.status().checking_key.map_or_else(
         || "It has no backup. Set one up with set-up-backup if you want one.\n".to_owned(),
         |checking_key| {
@@ -193,7 +242,7 @@ pub(super) fn start_again_without_old_file(
     let mut outcome = started_report(
         "Started again: a new key file under the new file key.",
         &holder,
-        &started,
+        (&started, revisions),
         &backup,
     );
     outcome.report.push('\n');

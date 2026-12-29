@@ -10,19 +10,23 @@ use std::time::Duration;
 use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthority, ConsentAuthorityErrorV1,
-    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentLeaseGenerationV1,
-    ConsentQuarantineCauseV1, CoreError, EntityId, ErasureErrorV1,
-    ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
+    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentGrantAppendPortV1,
+    ConsentGrantAppendV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, CoreError, EntityId,
+    ErasureErrorV1, ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
     ErasureProtectedEffectIntervalV1, ErasureVerifiedEmptyInventoryQueryV1,
-    ErasureVerifiedInventoryQueryV1, EventDraft, EventId, EventStore, GatewayModeBindingHostV1,
-    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, Kind,
-    PublicKey, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
-    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonErasurePortV1,
-    ResidentRepeatNoteV1, ResidentStartActionsV1, ResidentStartQueryV1, ResidentWithdrawnV1,
-    TimelineId, WallTime, ERASURE_MAX_INVENTORY_REQUESTS,
+    ErasureVerifiedInventoryQueryV1, EventDraft, EventId, EventStore, ExportSealDraftV1,
+    ExportSealErrorV1, ExportSealPortV1, ExportSealStateV1, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRegistryStateV1,
+    KeyRoleV1, Kind, PersonRowKeyV1, PublicKey, ResidentDestructionReasonV1, ResidentEndCauseV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ResidentPersonErasurePortV1, ResidentRepeatNoteV1, ResidentStartActionsV1,
+    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    ERASURE_MAX_INVENTORY_REQUESTS,
 };
+use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
+use pos_crypto::resident::keys::ResidentKeyV1;
 
 use super::{
     QualifiedHostStoreV1, Refusal, RefusedV1, StoreRefusalV1, StoreRetainedV1, BACKOFF_MILLIS,
@@ -187,6 +191,31 @@ fn backoff() -> Vec<Duration> {
 
 fn authority() -> ConsentAuthority {
     ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+}
+
+#[test]
+fn an_owner_signing_store_takes_no_consent_grant_through_the_view() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let registry = KeyRegistryStateV1::new();
+    let grant = ConsentGrantAppendV1 {
+        timeline: planted_timeline(),
+        expected_registry: &registry,
+        signer: KeyIdentityV1::new("piglor-gateway", KeyRoleV1::TimelineIntegritySigning, 1),
+        grantor: EntityId::new(),
+        person_key_epoch: 1,
+    };
+    let unreached = || CoreError::Storage("unreached".to_owned());
+    let refused = view.append_consent_grant(&grant, &mut |_| Err(unreached()), &mut |_, _, _| {
+        Err(unreached())
+    });
+    assert!(matches!(
+        refused,
+        Err(CoreError::Storage(message)) if message.contains("owner signing store")
+    ));
+    assert!(view.list_timelines()?.is_empty());
+    view.close()?;
+    Ok(())
 }
 
 #[test]
@@ -481,6 +510,37 @@ fn the_person_erasure_port_reaches_the_store_and_a_busy_hold_refuses_it() -> Tes
 const UNREAD: WallTime = WallTime::from_micros(0);
 
 #[test]
+fn the_export_seal_port_reaches_the_store_and_a_busy_hold_refuses_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let person = EntityId::new();
+    view.assign_resident_person_key([2; 16], person, Hash::from_bytes([3; 32]), UNREAD)?;
+    let data_key = ResidentKeyV1::new([1; 16], [2; 32])?;
+    let person_key = PersonKeyV1 {
+        key: &data_key,
+        person,
+        epoch: 1,
+    };
+    let seal_id = [4; 16];
+    let row = PersonRowV1::encrypt(person_key, PersonRowKeyV1::ExportSeal(seal_id), b"words")?;
+    let content = row.as_bytes().to_vec();
+    view.commit_export_seal(ExportSealDraftV1::try_new(
+        seal_id,
+        person,
+        content.clone(),
+    )?)?;
+    let present = ExportSealStateV1::Present(content.into());
+    assert_eq!(view.load_export_seal_of(seal_id, person), Ok(Some(present)));
+    assert_eq!(view.export_seals_of_subject(person, 1), Ok(vec![seal_id]));
+    let erased = view.erase_subject_content(Vec::new(), Vec::new())?;
+    assert!(erased.seals.is_empty());
+    let refused = fixture.while_busy(|| view.export_seals_of_subject(person, 1))?;
+    assert_eq!(refused, Err(ExportSealErrorV1::Unavailable));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
 fn the_resident_key_rows_of_rooms_reach_the_store() -> TestResult {
     let fixture = Fixture::new()?;
     let (mut view, _) = fixture.view()?;
@@ -524,6 +584,10 @@ fn the_resident_person_key_rows_reach_the_store() -> TestResult {
     assert_eq!(row.state, ResidentKeyStateV1::Destroyed);
     assert_eq!(
         view.record_resident_person_key_lost([9; 16]),
+        Err(ResidentKeyStoreErrorV1::NotFound)
+    );
+    assert_eq!(
+        view.tombstone_resident_person_revisions([9; 16]),
         Err(ResidentKeyStoreErrorV1::NotFound)
     );
     view.close()?;
@@ -991,6 +1055,10 @@ fn pinned_mappings() -> Vec<(String, String)> {
         ),
         both(&Mode::Unavailable, &Mode::Unavailable),
         both(&Revision::Unavailable, &Revision::Unavailable),
+        both(
+            &pos_core::ExportSealErrorV1::Unavailable,
+            &pos_core::ExportSealErrorV1::Unavailable,
+        ),
         both(&Authority::Unavailable, &Authority::Unavailable),
         both(&Adapter::StorageFailure, &Adapter::StorageFailure),
         both(&Artifact::StorageFailure, &Artifact::StorageFailure),

@@ -125,9 +125,11 @@ use crate::{
 #[cfg(target_os = "linux")]
 mod community_artifacts;
 mod composition_fallback_registry;
+mod consent_grant_append;
 mod counterfactual_store;
 #[cfg(target_os = "linux")]
 mod erasure_budget;
+mod export_seal;
 mod fork_attribution_authority_import;
 mod fork_attribution_issuer_policy;
 mod fork_code_two_read;
@@ -414,7 +416,8 @@ pub struct MemoryStore {
     /// Process-local Gateway mode binding and this instance's attached epoch
     /// (ADR-134 §8).
     mode_binding: gateway_mode_binding::MemoryGatewayModeStateV1,
-    /// Gateway-managed Preference and `OptionSpec` revisions (#304).
+    /// Gateway-managed Preference and `OptionSpec` revisions and the
+    /// export seals that are erased with them.
     gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1,
     /// The operator's Local erasure admissions record (#1408).
     erasure_admissions: pos_core::ErasureAdmissionsStateV1,

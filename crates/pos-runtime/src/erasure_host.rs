@@ -1,5 +1,6 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod consent_grants;
 mod consent_revocation;
 mod consent_snapshot;
 mod consent_snapshot_sender;
@@ -23,6 +24,8 @@ mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
 mod subject_export_reads;
+#[cfg(any(test, feature = "test-support"))]
+mod test_person_keys;
 mod world_replay_read;
 
 #[cfg(target_os = "linux")]
@@ -215,12 +218,10 @@ impl ErasureVerifiedInventoryQueryV1 for SingleUseVerifiedInventoryQueryV1 {
 
 /// The resident key rows of a host store.
 trait ResidentKeyStoreAccessV1 {
-    #[cfg(target_os = "linux")]
     fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1;
 }
 
 impl<T: pos_core::ResidentKeyStorePortV1> ResidentKeyStoreAccessV1 for T {
-    #[cfg(target_os = "linux")]
     fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
         self
     }
@@ -231,6 +232,7 @@ trait ErasureHostStore:
     + ResidentKeyStoreAccessV1
     + pos_core::GatewayModeBindingPortV1
     + pos_core::GatewayRevisionPortV1
+    + pos_core::ExportSealPortV1
     + pos_core::ResidentPersonErasurePortV1
     + ErasureInventoryPersistencePortV1
     + ErasureForkPersistencePortV1
@@ -246,6 +248,7 @@ trait ErasureHostStore:
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
     + consent_revocation::ConsentRevocationJournalPortV1
+    + pos_core::ConsentGrantAppendPortV1
     + qualified_store::QualifiedStorePortV1
     + CounterfactualHostPortsV1
 {
@@ -263,6 +266,7 @@ where
         + ResidentKeyStoreAccessV1
         + pos_core::GatewayModeBindingPortV1
         + pos_core::GatewayRevisionPortV1
+        + pos_core::ExportSealPortV1
         + pos_core::ResidentPersonErasurePortV1
         + ErasureInventoryPersistencePortV1
         + ErasureForkPersistencePortV1
@@ -278,6 +282,7 @@ where
         + fence_ready::ErasureFenceReadyPortV1
         + consent_snapshot::ConsentSnapshotPortV1
         + consent_revocation::ConsentRevocationJournalPortV1
+        + pos_core::ConsentGrantAppendPortV1
         + qualified_store::QualifiedStorePortV1
         + CounterfactualHostPortsV1,
 {
@@ -1385,6 +1390,25 @@ impl ErasureAuthorityStoreReadsV1 for RefCell<&mut dyn ErasureHostStore> {
                     &**store,
                     actor,
                     pos_core::GATEWAY_REVISION_ERASURE_MAX_V1,
+                )
+                .ok()
+            })
+            .ok_or(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing,
+            ))
+    }
+
+    fn export_seal_ids(
+        &self,
+        actor: pos_core::EntityId,
+    ) -> Result<Vec<[u8; 16]>, ErasureViewListErrorV1> {
+        self.try_borrow()
+            .ok()
+            .and_then(|store| {
+                pos_core::ExportSealPortV1::export_seals_of_subject(
+                    &**store,
+                    actor,
+                    pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1,
                 )
                 .ok()
             })
@@ -5484,7 +5508,28 @@ impl ErasureCommandSenderV1<'_> {
         operation: impl FnOnce(&mut dyn pos_core::GatewayRevisionPortV1) -> T,
     ) -> Result<T, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation).map(|()| {
-            let mut port = revision_fence::FencedRevisionPortV1 { sender: self };
+            let mut port = revision_fence::FencedRevisionPortV1::new(self);
+            operation(&mut port)
+        })
+    }
+
+    /// Run one export seal operation on the owned store.
+    ///
+    /// The closure receives the owned store only as
+    /// [`pos_core::ExportSealPortV1`], and the borrow cannot outlive it. A
+    /// seal is fenced as a revision is: no Timeline erasure fence applies, and
+    /// a commit of a subject that an erasure request holds at or past the
+    /// access freeze is refused with `SubjectFrozen`, and with `Unavailable`
+    /// when that cannot be read.
+    ///
+    /// # Errors
+    /// Returns a payload-free host error for a stale or unavailable sender.
+    pub fn with_export_seals<T>(
+        &mut self,
+        operation: impl FnOnce(&mut dyn pos_core::ExportSealPortV1) -> T,
+    ) -> Result<T, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation).map(|()| {
+            let mut port = revision_fence::FencedRevisionPortV1::new(self);
             operation(&mut port)
         })
     }
@@ -6720,6 +6765,8 @@ const fn is_non_poisoning_transition_error(error: ErasureErrorV1) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    mod revision_keys;
     mod world_replay_boundaries;
 
     use pos_core::trusted_clock::ScriptedGuardMonotonicSourceV1;
@@ -8346,7 +8393,6 @@ mod tests {
     }
 
     impl ResidentKeyStoreAccessV1 for FaultStoreV1 {
-        #[cfg(target_os = "linux")]
         fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
             &mut self.inner
         }
@@ -8430,6 +8476,22 @@ mod tests {
         }
     }
 
+    impl pos_core::ConsentGrantAppendPortV1 for FaultStoreV1 {
+        fn append_consent_grant(
+            &mut self,
+            grant: &pos_core::ConsentGrantAppendV1<'_>,
+            build: &mut pos_core::ConsentGrantBuildV1<'_>,
+            sign: &mut pos_core::ConsentGrantSignV1<'_>,
+        ) -> Result<Event, CoreError> {
+            pos_core::ConsentGrantAppendPortV1::append_consent_grant(
+                &mut self.inner,
+                grant,
+                build,
+                sign,
+            )
+        }
+    }
+
     impl super::qualified_store::QualifiedStorePortV1 for FaultStoreV1 {
         fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
             match self.currency.probe.load(Ordering::SeqCst) {
@@ -8441,6 +8503,10 @@ mod tests {
 
         fn take_store_busy(&self) -> bool {
             self.fault == FaultModeV1::StoreBusy || self.currency.busy.load(Ordering::SeqCst)
+        }
+
+        fn is_owner_store(&self) -> bool {
+            false
         }
 
         fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
@@ -8868,12 +8934,29 @@ mod tests {
             pos_core::GatewayRevisionPortV1::commit_gateway_revision(&mut self.inner, draft)
         }
 
+        fn gateway_revision_of_request(
+            &mut self,
+            draft: &pos_core::GatewayRevisionDraftV1,
+        ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
+        {
+            pos_core::GatewayRevisionPortV1::gateway_revision_of_request(&mut self.inner, draft)
+        }
+
         fn load_gateway_revision(
             &self,
             key: pos_core::GatewayRevisionKeyV1,
         ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
         {
             pos_core::GatewayRevisionPortV1::load_gateway_revision(&self.inner, key)
+        }
+
+        fn load_gateway_revision_of(
+            &self,
+            key: pos_core::GatewayRevisionKeyV1,
+            subject: pos_core::EntityId,
+        ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
+        {
+            pos_core::GatewayRevisionPortV1::load_gateway_revision_of(&self.inner, key, subject)
         }
 
         fn erase_gateway_revision(
@@ -8904,6 +8987,39 @@ mod tests {
             pos_core::GatewayRevisionErrorV1,
         > {
             pos_core::GatewayRevisionPortV1::erase_gateway_revisions(&mut self.inner, permits)
+        }
+    }
+
+    impl pos_core::ExportSealPortV1 for FaultStoreV1 {
+        fn commit_export_seal(
+            &mut self,
+            draft: pos_core::ExportSealDraftV1,
+        ) -> Result<(), pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::commit_export_seal(&mut self.inner, draft)
+        }
+
+        fn load_export_seal_of(
+            &self,
+            seal_id: [u8; 16],
+            subject: pos_core::EntityId,
+        ) -> Result<Option<pos_core::ExportSealStateV1>, pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::load_export_seal_of(&self.inner, seal_id, subject)
+        }
+
+        fn export_seals_of_subject(
+            &self,
+            subject: pos_core::EntityId,
+            maximum: usize,
+        ) -> Result<Vec<[u8; 16]>, pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::export_seals_of_subject(&self.inner, subject, maximum)
+        }
+
+        fn erase_subject_content(
+            &mut self,
+            revisions: Vec<pos_core::GatewayRevisionErasurePermitV1>,
+            seals: Vec<pos_core::ExportSealErasurePermitV1>,
+        ) -> Result<pos_core::ErasedSubjectContentV1, pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::erase_subject_content(&mut self.inner, revisions, seals)
         }
     }
 
@@ -11669,6 +11785,7 @@ mod tests {
         subject: EntityId,
     ) -> Result<Result<(), pos_core::GatewayRevisionErrorV1>, Box<dyn std::error::Error>> {
         let draft = revision_draft(subject)?;
+        host.assign_test_person_key(subject)?;
         Ok(host
             .command_sender()?
             .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)
@@ -11860,7 +11977,9 @@ mod tests {
     #[test]
     fn a_gateway_store_host_loads_a_committed_revision() -> Result<(), Box<dyn std::error::Error>> {
         let mut host = mode_bound_gateway_host()?;
-        let draft = revision_draft(EntityId::new())?;
+        let subject = EntityId::new();
+        host.assign_test_person_key(subject)?;
+        let draft = revision_draft(subject)?;
         let loaded = host.command_sender()?.with_gateway_revisions(|port| {
             port.commit_gateway_revision(draft)?;
             port.load_gateway_revision(revision_key())
@@ -13587,11 +13706,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sqlite_host_is_not_the_view_of_an_owner_store() {
+        let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+        let mut host = test_ok(ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::SqliteInMemory,
+            limits,
+        ));
+        assert!(host
+            .read_sender()
+            .is_ok_and(|sender| !sender.reads_owner_store()));
+    }
+
+    #[test]
     fn read_sender_exposes_generation_bound_events_and_metadata() {
         let limits = ErasureRecoveryLimitsV1::new(4, 4, 4)
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
         let mut host = ErasureExecutionHostV1::open_verified_empty(StoreConfig::Memory, limits)
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        assert!(host
+            .read_sender()
+            .is_ok_and(|sender| !sender.reads_owner_store()));
         let timeline = host
             .command_sender()
             .and_then(|mut sender| {

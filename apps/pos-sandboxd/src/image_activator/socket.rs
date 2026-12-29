@@ -4,7 +4,8 @@
 //! and drops the returned message flags. This socket replaces it: every
 //! `recvmsg` requests `MSG_CMSG_CLOEXEC`, rejects ancillary truncation and any
 //! non-descriptor control message, verifies `FD_CLOEXEC` on each received
-//! descriptor, and accepts descriptors in at most one read. It also bounds
+//! descriptor, and accepts descriptors in at most one read; zlink further
+//! rejects descriptors that arrive in the middle of a reply. It also bounds
 //! the reply to one NUL-terminated message and captures those exact bytes for
 //! the closed reply parser. Rejected reads drop their `OwnedFd`s at once;
 //! descriptors already handed to zlink are dropped with the connection.

@@ -13,6 +13,10 @@ mod tests {
         include_str!("../../../deploy/systemd/drop-ins/air-gapped-local-erasure.conf");
     const ERASURE_PROVISION: &str =
         include_str!("../../../deploy/systemd/piglor-gateway-local-erasure-provision.service");
+    const PRINCIPAL_PROVISION: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-local-principal-provision.service");
+    const EXPORT_SIGNER_PROVISION: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-export-signer-provision.service");
     const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
@@ -151,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn each_erasure_drop_in_keeps_its_profile_and_loads_four_credentials() {
+    fn each_erasure_drop_in_keeps_its_profile_and_requires_the_export_signer() {
         for (drop_in, serve) in [
             (ERASURE, LOCAL_SERVE),
             (AIR_GAPPED_ERASURE, AIR_GAPPED_SERVE),
@@ -164,14 +168,35 @@ mod tests {
                     "pigloros.local-erasure-bundle-signature",
                     "pigloros.local-erasure-signer",
                     "pigloros.release-trust",
+                    "pigloros.gateway-export-signer",
                 ],
             );
-            let serve = format!("{serve} --require-local-erasure");
+            let serve = format!("{serve} --require-local-erasure --require-export-signer");
             assert_eq!(
                 starting_with(drop_in, "ExecStart"),
                 ["ExecStart=", serve.as_str()]
             );
         }
+    }
+
+    #[test]
+    fn the_export_signer_unit_registers_its_credential_while_the_gateway_is_stopped() {
+        require(
+            EXPORT_SIGNER_PROVISION,
+            &[
+                "Conflicts=piglor-gateway.service",
+                "Before=piglor-gateway.service",
+                "Type=oneshot",
+                "User=pigloros",
+                "PrivateNetwork=yes",
+                "ReadWritePaths=/var/lib/pigloros",
+            ],
+        );
+        require_credentials(EXPORT_SIGNER_PROVISION, &["pigloros.gateway-export-signer"]);
+        assert_eq!(
+            starting_with(EXPORT_SIGNER_PROVISION, "ExecStart"),
+            ["ExecStart=/usr/bin/piglor-gateway provision-export-signer /var/lib/pigloros/gateway.db"]
+        );
     }
 
     #[test]
@@ -184,5 +209,43 @@ mod tests {
             starting_with(ERASURE_PROVISION, "ExecStart"),
             ["ExecStart=/usr/bin/piglor-gateway provision-local-erasure /var/lib/pigloros/gateway.db --issued-by ${PIGLOR_ERASURE_ROOT} --signer-owner pigloros.local-erasure-signer --out /var/lib/pigloros/local-erasure-bundle.elb1"]
         );
+    }
+
+    /// The document is loaded by its path, so it has to be there. The other
+    /// credentials are loaded by name, so the unit also runs before they exist.
+    #[test]
+    fn the_principal_unit_loads_the_document_and_the_credentials_that_come_later() {
+        let document = credential("pigloros.local-principal");
+        let later = [
+            "pigloros.gateway-revocation-signer",
+            "pigloros.resident-keys",
+            "pigloros.local-erasure-bundle",
+            "pigloros.local-erasure-bundle-signature",
+            "pigloros.release-trust",
+        ]
+        .map(|name| format!("LoadCredentialEncrypted={name}:{name}.cred"));
+        let mut expected = vec![document.as_str()];
+        expected.extend(later.iter().map(String::as_str));
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "LoadCredential"),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_principal_unit_stops_the_gateway_and_leaves_its_runtime_directory_alone() {
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "Conflicts="),
+            ["Conflicts=piglor-gateway.service"]
+        );
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "Before="),
+            ["Before=piglor-gateway.service"]
+        );
+        assert_eq!(
+            starting_with(PRINCIPAL_PROVISION, "ExecStart="),
+            ["ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db"]
+        );
+        assert!(starting_with(PRINCIPAL_PROVISION, "RuntimeDirectory").is_empty());
     }
 }

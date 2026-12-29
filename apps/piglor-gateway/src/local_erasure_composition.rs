@@ -187,6 +187,7 @@ fn serve_credential_names(directory: &Path, with_fork_authority: bool) -> Vec<&'
         .chain(alongside)
         .copied()
         .chain(crate::resident_keys::served_credential_name(directory))
+        .chain(crate::export_signer::served_export_signer_name(directory))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
