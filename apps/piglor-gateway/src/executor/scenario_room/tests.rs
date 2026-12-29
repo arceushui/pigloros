@@ -258,6 +258,7 @@ fn a_claim_finishes_its_interrupted_room() -> TestResult {
     let timeline = ok(create_root(
         &mut host,
         &room_timeline_name(room),
+        admission.actor,
         &admission,
     ))?;
     let finished = ok(create(&mut host, 2, 2, 2, &admission)?)?;
@@ -399,7 +400,7 @@ fn every_ceiling_refuses_before_the_claim() -> TestResult {
         ClaimPlace::Requests,
         |_| Ok(()),
     ))?;
-    drop(ok(create_root(&mut host, "other", &two))?);
+    drop(ok(create_root(&mut host, "other", None, &two))?);
     // The claim already exists, so its retry runs no headroom check and
     // meets the ceiling when it creates the room's Timeline.
     assert_eq!(

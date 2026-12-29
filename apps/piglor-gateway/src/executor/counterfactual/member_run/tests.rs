@@ -1082,6 +1082,7 @@ async fn a_restart_or_resolve_reaching_the_conclusion_ends_internal() {
             ports: &mut double,
             ctl: Ctl {
                 backoff: &mut pauses,
+                stop: Arc::default(),
                 ledger: AttemptLedgerV1::default(),
                 reads: AttemptLedgerV1::default(),
                 repeats: 0,
