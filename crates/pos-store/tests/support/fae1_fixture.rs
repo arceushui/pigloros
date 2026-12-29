@@ -668,6 +668,33 @@ impl World {
         Ok(())
     }
 
+    /// Create the destination parent of an owned world. Sealed Events keep a
+    /// chain of their own in each store, so an owned Timeline can't be copied
+    /// with its ids, and this one shares only the id and the owner.
+    ///
+    /// # Errors
+    /// Returns the store error, or an error for an unowned world.
+    pub fn seed_owned_destination(&self, store: &mut dyn EventStore) -> Fallible<()> {
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        store.save_key_registry(&self.registry)?;
+        let owner = self.owner.ok_or("an owned world")?;
+        let parent = store
+            .create_timeline_with_meta(TimelineMeta {
+                id: self.root,
+                ..TimelineMeta::root_owned("fae1-root", owner)
+            })?
+            .id();
+        let draft = EventDraft::new(
+            EntityId::new(),
+            Kind::new("fae1.import.test"),
+            CanonicalBytes::from_vec(b"root".to_vec()),
+        );
+        for _ in 0..PARENT_CUT {
+            store.append(parent, std::slice::from_ref(&draft))?;
+        }
+        Ok(())
+    }
+
     /// The Event evidence of `child`, with the requested deviation.
     fn evidence(child: &Child, spec: &Spec) -> Fallible<Vec<ForkEventEvidenceV1>> {
         let mut events = child.export.events.clone();

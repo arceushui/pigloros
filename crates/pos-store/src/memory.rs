@@ -782,6 +782,20 @@ impl TimelineState {
             commit_epochs: Vec::new(),
         }
     }
+
+    /// A copy of the head that holds none of the committed Events, to stage a
+    /// batch on: nothing is written until [`Self::install`].
+    fn scratch_head(&self) -> Self {
+        Self::new(self.timeline.clone(), self.chain_head)
+    }
+
+    /// Add the Events staged on a [`Self::scratch_head`] of this Timeline.
+    fn install(&mut self, staged: Self) {
+        self.chain_head = staged.chain_head;
+        self.timeline.head = staged.timeline.head;
+        self.events.extend(staged.events);
+        self.commit_epochs.extend(staged.commit_epochs);
+    }
 }
 
 impl MemoryStore {
@@ -1999,13 +2013,22 @@ impl MemoryStore {
                     self.mode_binding.append_mode(),
                 );
                 mutable_state(timelines, timeline).and_then(|state| {
+                    // The key service can stop at any draft of the batch.
+                    let mut staged = state.scratch_head();
                     drafts
                         .iter()
                         .map(|draft| {
-                            let hasher = hasher.as_ref();
-                            Self::append_one_to_state(state, draft, hasher, registry, mode, &key)
+                            Self::append_one_to_state(
+                                &mut staged,
+                                draft,
+                                hasher.as_ref(),
+                                registry,
+                                mode,
+                                &key,
+                            )
                         })
                         .collect::<Result<Vec<_>, _>>()
+                        .inspect(|_| state.install(staged))
                 })
             });
         committed

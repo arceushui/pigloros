@@ -253,10 +253,10 @@ fn an_import_fails_whole<S>(store: S, reopens: bool) -> TestResult
 where
     S: Port + KeyedStoreV1 + ForkAttributionIssuerPolicyInstallationPortV1,
 {
-    let mut store = gated(store)?;
+    let mut store = store;
     let world = World::new(Shape::Mixed, true)?;
     let built = world.build(&crate::fae1_fixture::Spec::default())?;
-    world.seed_destination(&mut store)?;
+    world.seed_owned_destination(&mut store)?;
     pin_policy(&mut store, &built.policy)?;
     let import = |store: &mut S| store.import_verified(&request_for(&world, &built));
     let (_, refused) = fails_whole(&mut store, seen, import)?;

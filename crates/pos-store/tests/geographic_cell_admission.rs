@@ -2594,11 +2594,16 @@ where
     let head = |store: &S| -> Result<pos_core::Seq, Box<dyn std::error::Error>> {
         Ok(store.protected_logical_head(timeline)?)
     };
-    let admit = |store: &mut S| store.admit(request(timeline, entity));
-    for expected in [pos_core::Seq::from_u64(1), pos_core::Seq::from_u64(1)] {
-        let (_, refused) = fails_whole(&mut store, head, admit).test_ok();
+    // An admission also fails by answering that its outcome is unknown.
+    let admit = |store: &mut S| match store.admit(request(timeline, entity)) {
+        Ok(outcome) if !outcome.is_outcome_unknown() => Ok(outcome),
+        other => Err(format!("{other:?}")),
+    };
+    for accepted in [true, false] {
+        let (outcome, refused) = fails_whole(&mut store, head, admit).test_ok();
         assert!(!refused.is_empty());
-        assert_eq!(head(&store).test_ok(), expected);
+        assert_eq!(outcome.is_accepted(), accepted);
+        assert_eq!(head(&store).test_ok(), pos_core::Seq::from_u64(1));
     }
 }
 

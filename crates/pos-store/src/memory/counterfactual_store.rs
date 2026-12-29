@@ -547,12 +547,7 @@ impl ForkEntriesV1<'_> {
         &self,
         drafts: &PipelineDraftBatchV1,
     ) -> Result<StagedTickV1, CounterfactualStoreErrorV1> {
-        let mut timeline = TimelineState {
-            timeline: self.timeline.timeline.clone(),
-            events: Vec::new(),
-            chain_head: self.timeline.chain_head,
-            commit_epochs: Vec::new(),
-        };
+        let mut timeline = self.timeline.scratch_head();
         drafts
             .drafts()
             .iter()
@@ -586,10 +581,7 @@ impl ForkEntriesV1<'_> {
         } = tick;
         self.event_ids
             .extend(staged.events.iter().map(|event| event.id));
-        self.timeline.chain_head = staged.chain_head;
-        self.timeline.timeline.head = staged.timeline.head;
-        self.timeline.events.extend(staged.events);
-        self.timeline.commit_epochs.extend(staged.commit_epochs);
+        self.timeline.install(staged);
         self.install_provenance(provenance);
     }
 

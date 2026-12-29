@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use pos_core::store::SeqRange;
 use pos_core::{
-    CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, Kind,
-    Seq, TimelineMeta,
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, CoreError, EntityId,
+    ErasureContainmentGateV1, EventDraft, EventStore, Kind, Seq, TimelineMeta,
 };
 
 use super::MemoryStore;
@@ -44,10 +44,11 @@ fn a_damaged_key_row_refuses_what_needs_the_key() -> TestResult {
         store.fork(root, Seq::from_u64(1), "child").map(drop),
         store.append(root, &[note()]).map(drop),
         store.read(root, SeqRange::all()).map(drop),
+        store.list_timelines().map(drop),
     ] {
         assert!(matches!(refused, Err(CoreError::Storage(_))), "{refused:?}");
     }
-    assert_eq!(store.list_timelines()?.len(), 1);
+    assert_eq!(store.timelines.len(), 1);
     Ok(())
 }
 
@@ -70,6 +71,9 @@ fn an_owner_without_a_key_epoch_is_refused() -> TestResult {
 #[test]
 fn the_consent_timeline_takes_an_owner_and_stays_readable() -> TestResult {
     let mut store = open()?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let permit = authority.serving_append_permit()?;
+    store.bind_consent_authority(permit)?;
     let consent = pos_core::local_principal_consent_timeline();
     store.create_timeline_with_meta(TimelineMeta {
         id: consent,
@@ -88,7 +92,8 @@ fn the_consent_timeline_takes_an_owner_and_stays_readable() -> TestResult {
             Kind::new(pos_core::EVENT_TYPE_CONSENT_REVOKED_V1),
             revocation.encode()?,
         );
-        store.append_bounded_with_boundary(consent, &[draft], u64::MAX, true, None, None)?;
+        let drafts = [draft];
+        store.append_bounded_with_boundary(consent, &drafts, u64::MAX, true, Some(permit), None)?;
     }
     let owner = store
         .get_timeline(consent)?

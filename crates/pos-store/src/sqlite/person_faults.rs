@@ -48,6 +48,7 @@ fn a_note_that_cannot_be_read_is_reported() -> TestResult {
     let timeline = TimelineId::new();
     let sealer = PersonSealerV1::new(None);
     let mut memory = crate::memory::MemoryStore::new();
+    memory.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let clear = memory.create_timeline("clear")?.id();
     let mut events = memory.append(clear, &[note()])?;
     let mut open_one = |conn: &Connection| {
@@ -203,7 +204,17 @@ fn a_stopped_database_never_answers_a_part_of_an_owned_timeline() -> TestResult 
 
 #[test]
 fn a_classified_append_that_cannot_be_written_leaves_no_event() -> TestResult {
-    for table in ["fork_event_origins", "fork_append_operations"] {
+    // A refused operation row reads as a repeated operation.
+    for (table, refusal) in [
+        (
+            "fork_event_origins",
+            ForkEventAuthorityErrorV1::StorageIndeterminate,
+        ),
+        (
+            "fork_append_operations",
+            ForkEventAuthorityErrorV1::Conflict,
+        ),
+    ] {
         let mut store = open()?;
         let authority = Authority::open(&mut store)?;
         let fork = authority.admit(&mut store, 0xb1)?;
@@ -219,11 +230,7 @@ fn a_classified_append_that_cannot_be_written_leaves_no_event() -> TestResult {
             hash(0x71),
             draft(30, TICK_KIND),
         );
-        assert_eq!(
-            appended.map(drop),
-            Err(ForkEventAuthorityErrorV1::StorageIndeterminate),
-            "{table}"
-        );
+        assert_eq!(appended.map(drop), Err(refusal), "{table}");
         assert_eq!(store.read(fork, SeqRange::all())?, before, "{table}");
     }
     Ok(())
