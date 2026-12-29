@@ -405,6 +405,22 @@ fn check_timelines(
     Ok(missing)
 }
 
+/// The content on the root that the claim names, none when the store has no
+/// such Timeline or no content there.
+fn claim_content(
+    host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
+    record: &ClaimRecordV1,
+) -> Result<Option<StoredContentV1>, CounterfactualReadErrorV1> {
+    let root = TimelineId::from_ulid(record.request_content_ref.timeline_id);
+    records(host, root).and_then(|recorded| {
+        match recorded.then(|| stored_content(host, entity, record)) {
+            None | Some(Err(CommitErrorV1::Internal)) => Ok(None),
+            Some(content) => Ok(content.map(Some)?),
+        }
+    })
+}
+
 fn locate(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
@@ -418,16 +434,7 @@ fn locate(
     if matches!(&marker, Ok(Some(marker)) if says_erased(marker)) {
         return Err(CounterfactualReadErrorV1::Deleted);
     }
-    let root = TimelineId::from_ulid(record.request_content_ref.timeline_id);
-    let content = if records(host, root)? {
-        match stored_content(host, event.entity, &record) {
-            Ok(content) => Some(content),
-            Err(CommitErrorV1::Internal) => None,
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        None
-    };
+    let content = claim_content(host, event.entity, &record)?;
     Ok(LocatedV1 {
         claim_digest: *blake3::hash(event.payload.as_slice()).as_bytes(),
         entity: event.entity,
