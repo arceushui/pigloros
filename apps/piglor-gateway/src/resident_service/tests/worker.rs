@@ -50,7 +50,7 @@ impl Host {
             None,
         )?;
         let local = GatewayModeProfileIdV1::Local;
-        Self::over(erasure_world_provisioned(&provision, local)?)
+        Self::hosting(erasure_world_provisioned(&provision, local)?)
     }
 
     /// A host whose database holds one open claim of each of `actors`.

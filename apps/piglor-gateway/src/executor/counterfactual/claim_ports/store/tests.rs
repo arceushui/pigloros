@@ -167,7 +167,7 @@ pub fn copy_claim_for(
     claim: &StoredClaimV1,
     actor: Ulid,
 ) -> Ulid {
-    let content = claim.record.request_content_ref;
+    let content = &claim.record.request_content_ref;
     let source = TimelineId::from_ulid(content.timeline_id);
     let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
     let events = must(must(host.read_sender()).read_bounded(source, SeqRange::all(), bounds));

@@ -79,7 +79,7 @@ fn provisioned() -> TestResult<Host> {
         None,
     )?;
     let world = erasure_world_provisioned(&provision, GatewayModeProfileIdV1::Local)?;
-    let host = Host::over(world)?;
+    let host = Host::hosting(world)?;
     provision_body(
         &mut host
             .world
@@ -379,7 +379,8 @@ impl Released {
             worker.stop().await;
             serving.stop().await
         };
-        ended
+        ended?;
+        Ok(())
     }
 }
 
@@ -523,10 +524,12 @@ async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestRe
         assert!(released.fork_events(first)? <= before[0]);
         assert!(released.fork_events(child)? <= before[1]);
         drop(second);
-        serving.stop().await.map(|()| (child, before[1]))
+        let stopped = serving.stop().await;
+        stopped.map(|()| (child, before[1]))
     };
     let (child, before) = forks?;
-    released.ends_input_deleted(child, before).await
+    released.ends_input_deleted(child, before).await?;
+    Ok(())
 }
 
 /// A Fork made after the erasure was asked for and before it froze is frozen
@@ -573,5 +576,6 @@ async fn a_fork_made_between_an_erasure_request_and_its_freeze_is_frozen_too() -
         serving.stop().await
     };
     covered?;
-    released.ends_input_deleted(fork, 0).await
+    released.ends_input_deleted(fork, 0).await?;
+    Ok(())
 }

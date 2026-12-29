@@ -15,7 +15,7 @@ use pos_conformance::{
 };
 use pos_core::{
     factual_classification_bundle_digest, EntityId, ErasureContainmentGateV1,
-    ErasureRecoveryLimitsV1, ErasureReferenceV1, EventId, PrincipalRefV1, TimelineId,
+    ErasureRecoveryLimitsV1, EventId, PrincipalRefV1, TimelineId,
 };
 use pos_experiment::society_scenario::SocietyScenarioV1;
 use pos_plugin_society::{SocietyArea, AREA_A_INTERVENTION_FIELD};
@@ -179,6 +179,8 @@ pub(super) fn trusted_read(installed: &InstalledAdmissionV1) -> InstalledEpf1V1 
         numeric_profile_digest: bindings.numeric_profile_digest,
         budget_digest: bindings.budget_digest,
         failure_policy_digest: bindings.failure_policy_digest,
+        evaluator_identity_digest: [0xa2; 32],
+        record: Arc::new(execution_profile("deterministic-local-v1")),
     };
     admitting(&profile, Some(values))
 }
@@ -611,7 +613,7 @@ impl<'a> ClaimRunPortsV1 for CutShort<'a> {
 async fn run_claim(
     lab: &LabV1,
     profile: &'static str,
-    (members, assignments): (u8, u16),
+    members: u8,
     cut_short: Option<u8>,
 ) -> TestResult {
     let claim = Arc::new(stored_claim(&lab.gateway, lab.ensemble_id).await?);
@@ -748,7 +750,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         mode,
     };
     if let Some(members) = run {
-        run_claim(&lab, profile, (members, assignments), cut_short).await?;
+        run_claim(&lab, profile, members, cut_short).await?;
     }
     Ok(lab)
 }
