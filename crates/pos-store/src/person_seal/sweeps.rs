@@ -381,3 +381,42 @@ fn a_memory_imported_suffix_read_reports_a_key_failure() -> TestResult {
 fn a_sqlite_imported_suffix_read_reports_a_key_failure() -> TestResult {
     an_imported_suffix_read_reports_key_failures(SqliteStore::open_in_memory()?)
 }
+
+/// An append that is not a repeat writes nothing when a key fails, and answers
+/// with the key failure and never with an unknown outcome.
+fn a_fresh_classified_append_reports_key_failures<S>(store: S) -> TestResult
+where
+    S: Host + KeyedStoreV1,
+{
+    let mut store = gated(store)?;
+    let authority = Authority::open(&mut store)?;
+    let fork = owned_fork(&mut store, &authority, 0x10)?;
+    let permit = authority.host_permit(&store, fork)?;
+    // Each failure ends with an accepted append, so the next one takes a new
+    // operation.
+    for (operation, (failure, expected)) in (0x71..).zip(HISTORY_KEY_FAILURES) {
+        let append = |store: &mut S| {
+            store.append_classified(
+                &authority.session,
+                &permit,
+                hash(operation),
+                draft(30, TICK_KIND),
+            )
+        };
+        let (_, refused) = fails_whole_with(&mut store, failure, seen, append)?;
+        assert!(!refused.is_empty());
+        assert_eq!(refused, vec![expected; refused.len()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_memory_fresh_classified_append_reports_a_key_failure() -> TestResult {
+    a_fresh_classified_append_reports_key_failures(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_fresh_classified_append_reports_a_key_failure() -> TestResult {
+    a_fresh_classified_append_reports_key_failures(SqliteStore::open_in_memory()?)
+}

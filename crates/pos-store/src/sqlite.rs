@@ -136,8 +136,8 @@ use crate::fork_delivery_journal::{
 };
 use crate::fork_event_authority::{
     classified_event_matches_operation, fork_append_request, history_key_error, history_open_error,
-    permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
-    AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
+    keyed_write_error, permitted_fork_admission, preflight_classifier_sources,
+    recover_classified_operation, AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
 use crate::fork_manifest_publication::{
     authorize_publication, publication_parent_head, publication_sources,
@@ -1923,7 +1923,7 @@ impl SqliteStore {
                     let local_seq = local_event.seq;
                     Self::logical_event(prefix, local_event).map(|event| (local_seq, event))
                 })
-                .map_err(|error| ForkEventAuthorityErrorV1::from(&error))
+                .map_err(|error| keyed_write_error(&error))
             })
             .and_then(|(local_seq, event)| {
                 ForkClassifiedProvenanceV1::derive(
@@ -14867,11 +14867,11 @@ fn persist_classified_append(
     let child = operation.child_timeline_id;
     let key = sealer
         .sqlite_timeline_key(conn, child)
-        .map_err(|error| ForkEventAuthorityErrorV1::from(&error))?;
+        .map_err(|error| keyed_write_error(&error))?;
     let (key_person, key_epoch) = key_columns(&key);
     let columns = |table: &str, row_key: PersonKeyColumnV1<'_>, record: Vec<u8>| {
         fork_row_columns(&key, child, table, row_key, record)
-            .map_err(|error| ForkEventAuthorityErrorV1::from(&error))
+            .map_err(|error| keyed_write_error(&error))
     };
     conn.execute(
         "INSERT INTO fork_event_origins (event_id, eor1_cbor)
