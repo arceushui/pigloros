@@ -205,6 +205,19 @@ pub(crate) trait InstalledProfilesV1: Send + Sync {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1>;
 }
 
+/// The installed EPF1 of `profile_id`, when the live row passes the same read
+/// of the trust policy.
+///
+/// It reads the trust state store, so it must not run on the async runtime.
+pub(crate) fn passing_epf1(
+    installed: &dyn InstalledProfilesV1,
+    profile_id: &str,
+) -> Option<InstalledEpf1V1> {
+    installed
+        .installed_epf1(profile_id)
+        .filter(|(_, _, live_passed, ..)| *live_passed)
+}
+
 /// The in-flight requests of each Principal, one counter per operation.
 pub(crate) type InFlightV1 = Arc<Mutex<HashMap<[u8; 16], usize>>>;
 

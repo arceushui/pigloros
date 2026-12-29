@@ -4,28 +4,16 @@
 
 use std::num::NonZeroU64;
 
-use pos_core::{
-    ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, EntityId, ErasureArtifactClassV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, EventId, EventReadBounds, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, SeqRange,
-};
+use pos_core::{EntityId, ErasureReferenceV1, EventId, EventReadBounds, SeqRange};
 use pos_plugin_society::{decode_signal, SocietyArea, SOCIETY_AREA_DRIVER_ORDER_V1};
 use pos_runtime::{ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, PluginRegistry};
-use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
 use super::*;
 use crate::{
     decision_preview::tests::served_in,
     executor::{
         counterfactual::{
-            claim_ports::{
-                member::{
-                    ForkRegistryPortV1, ForkRegistryV1, MemberInputsPortV1, MemberInputsV1,
-                    MemberRunSetupV1,
-                },
-                GatewayClaimRunV1, StoredClaimV1,
-            },
+            claim_ports::{store::tests::stored_claim_of, GatewayClaimRunV1, StoredClaimV1},
             claim_records::ParentCheckV1,
             claim_run::{
                 ClaimDispatcherV1, ClaimOutcomeV1, ClaimRunPortsV1, ClaimStorePortsV1, HostWorkV1,
@@ -33,19 +21,14 @@ use crate::{
             },
             commit::sources::tests::must,
             member_run::{BackoffV1, MemberPortsV1, SuffixOutcomeV1},
-            member_steps::MemberHostInputsV1,
-            rebuild::{HostClaimV1, HostClassificationV1},
             records::{MemberResultV1, MemberStateV1},
         },
         decision_preview::tests::{actor, entity, ACTOR, SOCIETY},
     },
     installed_profiles::tests::{AIR_GAPPED, VERIFIED_CLOSURE},
-    launch_composition::{
-        tests::{move_of, provision_body, BODY},
-        InstalledLaunchV1, LaunchPluginIdsV1,
-    },
+    launch_composition::tests::{move_of, provision_body, BODY},
     local_fork_service::tests::ForkTestAuthority,
-    local_principal::local_gateway_serving,
+    local_principal::local_gateway_over,
     mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1},
     simulated_action::{factual_timeline_id, SimulatedActionRequestV1},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
@@ -109,62 +92,7 @@ const AIR_GAPPED_MODE: Mode = Mode {
     strict: Row::DeterministicAirGapped,
 };
 
-/// The installed launch composition as the member run takes it.
-struct Registries(Arc<InstalledLaunchV1>);
-
-impl ForkRegistryPortV1 for Registries {
-    fn fork_registry(
-        &self,
-        claim: ClaimRefV1<'_>,
-        participants: &[RoomParticipantV1],
-    ) -> Option<ForkRegistryV1> {
-        self.0.fork_registry(claim, participants)
-    }
-}
-
-struct Inputs {
-    admitted: AdmittedInputsV1,
-    execution_profile: ExecutionProfileV1,
-    trust_policy: TrustPolicySnapshotV1,
-}
-
-impl MemberInputsPortV1 for Inputs {
-    fn member_inputs(&self, _: ClaimRefV1<'_>, _: u8) -> Option<MemberInputsV1> {
-        Some(MemberInputsV1 {
-            admitted: self.admitted.clone(),
-            host: MemberHostInputsV1 {
-                execution_profile: self.execution_profile.clone(),
-                trust_policy: self.trust_policy.clone(),
-                replay_claim: exact_evaluation(),
-                bounds: DependencyGraphBoundsV1 {
-                    max_nodes: 5_000,
-                    max_edges: 5_000,
-                },
-                evaluator_identity_digest: [0xa2; 32],
-            },
-        })
-    }
-}
-
-fn exact_evaluation() -> ReplayClaimEvaluationV1 {
-    let claim = ErasureReplayClaimV1::Exact;
-    must(ReplayClaimEvaluatorV1::evaluate(
-        claim,
-        &[ArtifactClaimInputV1 {
-            registration: RegisteredArtifactV1::new(
-                ErasureArtifactClassV1::Export,
-                ErasureReferenceV1::from_digest([201; 32]),
-                ArtifactDataClassV1::StructuralAuditMetadata,
-                None,
-                ErasureReferenceV1::from_digest([202; 32]),
-                ArtifactOptionalityV1::Required,
-                ArtifactTransitionRuleV1::PreserveExact,
-            ),
-            current_claim: claim,
-            state: ArtifactStateV1::Retained,
-        }],
-    ))
-}
+mod worker;
 
 struct NoPause;
 
@@ -181,19 +109,26 @@ impl ReplayHandlerV1 for NoReplay {
 }
 
 /// Run the whole claim over `ports` and give the result of its one member.
-async fn run_claim(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) -> TestResult<MemberResultV1> {
+async fn run_claim(ports: GatewayClaimRunV1<'_>, claim: Ulid) -> TestResult<MemberResultV1> {
+    let results = run_members(ports, claim, 1).await?;
+    Ok(results.into_iter().next().ok_or("no member result")?)
+}
+
+/// Run the claim's `members` to its marker and give their results.
+async fn run_members(
+    mut ports: GatewayClaimRunV1<'_>,
+    claim: Ulid,
+    members: u8,
+) -> TestResult<Vec<MemberResultV1>> {
     let work = HostWorkV1::Counterfactual {
         claim_event_id: claim,
-        members: 1,
+        members,
     };
     let outcome = ClaimDispatcherV1::<NoReplay>::new(None)
         .run(work, &mut ports, &mut NoPause)
         .await;
     assert_eq!(outcome, ClaimOutcomeV1::Marked);
-    Ok(must(ports.written_results().await)
-        .into_iter()
-        .next()
-        .ok_or("no member result")?)
+    Ok(must(ports.written_results().await))
 }
 
 /// The host of the store at `directory`, attached to its mode binding, under
@@ -217,77 +152,60 @@ fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExec
 /// A served Gateway with the release launch composition over one store.
 struct Town {
     directory: tempfile::TempDir,
-    deployment: Deployment,
+    deployment: Arc<Deployment>,
     mode: Mode,
     gateway: Gateway,
-    launch: Arc<InstalledLaunchV1>,
-    request: PreviewRequestV1,
     preview_id: EventId,
 }
 
-/// The release composition of the store at `directory` under the Plugin ids
-/// `ids`, with the installed launch composition when every entry registered.
+/// The release composition of the store at `directory`.
 fn composed(
     directory: &tempfile::TempDir,
     mode: Mode,
     deployment: &Deployment,
-    ids: LaunchPluginIdsV1,
-) -> TestResult<(Gateway, Option<InstalledLaunchV1>)> {
+) -> TestResult<Gateway> {
+    let allowed = PositiveRegistrationV1::Allowed;
+    composed_with(directory, mode, deployment, (allowed, |gateway| gateway))
+}
+
+/// [`composed`] under `registration`, with `wrap` applied to the installed
+/// profiles before the launch composition takes them.
+fn composed_with(
+    directory: &tempfile::TempDir,
+    mode: Mode,
+    deployment: &Deployment,
+    (registration, wrap): (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
+) -> TestResult<Gateway> {
     let binding = test_binding(mode.id, []);
     let tuples = deployment.tuples(&Row::ALL);
-    let mut launched = None;
-    let gateway = local_gateway_serving(
+    let install = |gateway: Gateway| {
+        let closure = Some(VERIFIED_CLOSURE);
+        wrap(gateway.with_table_profiles(&tuples, &deployment.path(), mode.scope, closure))
+    };
+    let gateway = local_gateway_over(
         reopened(directory, mode)?,
         None,
         &binding,
-        |gateway, bodies, gate| {
-            let profile_id = binding.registration_profile_id();
-            let closure = Some(VERIFIED_CLOSURE);
-            let (gateway, installed) = gateway
-                .with_table_profiles(&tuples, &deployment.path(), mode.scope, closure)
-                .composing_serve(
-                    ids,
-                    PositiveRegistrationV1::Allowed,
-                    bodies,
-                    profile_id,
-                    gate,
-                );
-            launched = installed;
-            gateway
-        },
+        (registration, install),
     )?;
-    Ok((gateway, launched))
+    Ok(gateway.with_composed_for_test())
 }
 
-/// The room revision `request` names.
-fn room_of(request: &PreviewRequestV1) -> RoomRevisionRefV1 {
-    RoomRevisionRefV1 {
-        room_id: request.scenario_room.id,
-        revision: request.scenario_room.revision.get(),
-        provenance_digest: request.scenario_room.digest,
-    }
-}
-
-/// `gateway` with the admission inputs of the areas its action registry
-/// declares, for the room `request` names.
-async fn admitting_areas(
-    gateway: Gateway,
-    mode: Mode,
-    request: &PreviewRequestV1,
-) -> TestResult<Gateway> {
-    let room = room_of(request);
-    let mut inputs = on_host(&gateway, move |host| Ok(installed_for(host, &room))).await?;
-    mode.strict
-        .profile_id()
-        .clone_into(&mut inputs.bindings.execution_profile.profile_id);
-    inputs.targets = gateway
-        .action_registry
-        .declared_intervention_targets()
-        .into_iter()
-        .map(|target| (target.target_schema_id, target.target_field))
-        .collect();
-    inputs.tick_events = 3;
-    Ok(gateway.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true))
+/// The Interventions of `sets`, each aimed at `target`.
+fn interventions(sets: &[Set], target: &str) -> Vec<Value> {
+    // Every set of a case starts at its own Tick.
+    sets.iter()
+        .map(|(tick, field, value_micro)| {
+            json!({
+                "ordinal": 0,
+                "effective_tick": CUT_TICK + tick,
+                "target_entity_id": target,
+                "field": field,
+                "operation": "set",
+                "value_micro": value_micro,
+            })
+        })
+        .collect()
 }
 
 impl Town {
@@ -296,6 +214,7 @@ impl Town {
     async fn new(mode: Mode) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let deployment = Deployment::provisioned_with(mode.scope, "full-suffix-from-cut")?;
+        let deployment = Arc::new(deployment);
         let grant = LocalConsentGrantDraftV1 {
             purpose: "operation".to_owned(),
             data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
@@ -320,9 +239,8 @@ impl Town {
             mode.scope,
             deployment.bytes(mode.live).to_vec(),
         );
-        let ids = LaunchPluginIdsV1::fresh();
-        let (gateway, launched) = composed(&directory, mode, &deployment, ids)?;
-        let launch = Arc::new(launched.ok_or("the launch composition did not register")?);
+        let gateway = composed(&directory, mode, &deployment)?;
+        assert!(gateway.registration_active());
         let permit = preview_permit(&gateway).await?;
         let preview_id = gateway
             .create_decision_preview(permit, "preview", request.clone())
@@ -339,14 +257,11 @@ impl Town {
             .submit_simulated_action(action)
             .await
             .map_err(failed)?;
-        let gateway = admitting_areas(gateway, mode, &request).await?;
         Ok(Self {
             directory,
             deployment,
             mode,
             gateway,
-            launch,
-            request,
             preview_id,
         })
     }
@@ -360,37 +275,55 @@ impl Town {
         sets: &[Set],
         target: &str,
     ) -> TestResult<(StatusCode, Value)> {
-        // Every set of a case starts at its own Tick.
-        let interventions: Vec<Value> = sets
-            .iter()
-            .map(|(tick, field, value_micro)| {
-                json!({
-                    "ordinal": 0,
-                    "effective_tick": CUT_TICK + tick,
-                    "target_entity_id": target,
-                    "field": field,
-                    "operation": "set",
-                    "value_micro": value_micro,
-                })
-            })
-            .collect();
         let parent = factual_timeline_id(self.preview_id);
         let body = json!({
             "parent_cut": {"timeline_id": parent.inner().to_string(), "seq": 1},
             "horizon_ticks": horizon,
             "profile_id": self.mode.strict.profile_id(),
             "label": key,
-            "interventions": interventions,
+            "interventions": interventions(sets, target),
         });
+        self.post("forks", key, &body).await
+    }
+
+    /// The answer of `POST /v1/decision-previews/{preview_id}/{route}`.
+    async fn post(&self, route: &str, key: &str, body: &Value) -> TestResult<(StatusCode, Value)> {
         let app = crate::router(crate::AppState {
             gateway: self.gateway.clone(),
             ledger_view: piglor_ledger::LedgerView::default(),
             ledger_write: crate::LedgerWriteMode::Disabled,
         });
-        let uri = format!("/v1/decision-previews/{}/forks", self.preview_id);
-        let answer = send(&app, "POST", &uri, Some(key), Some(&body)).await?;
+        let uri = format!("/v1/decision-previews/{}/{route}", self.preview_id);
+        let answer = send(&app, "POST", &uri, Some(key), Some(body)).await?;
         drop(app);
         Ok(answer)
+    }
+
+    /// The claim of an admitted ensemble of an ordinary and an adversarial
+    /// Fork of the society over three Ticks.
+    async fn ensemble(&self) -> TestResult<Ulid> {
+        let condition = |condition: &str, sets: &[Set]| {
+            json!({
+                "label": condition,
+                "condition": condition,
+                "interventions": interventions(sets, SOCIETY),
+            })
+        };
+        let parent = factual_timeline_id(self.preview_id);
+        let body = json!({
+            "parent_cut": {"timeline_id": parent.inner().to_string(), "seq": 1},
+            "horizon_ticks": 3,
+            "profile_id": self.mode.strict.profile_id(),
+            "conditions": [
+                condition("ordinary", &ORDINARY),
+                condition("adversarial", &ADVERSARIAL),
+            ],
+            "measures": [],
+        });
+        let (status, answer) = self.post("ensembles", "ensemble", &body).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let id = answer["request_id"].as_str().ok_or("no request_id")?;
+        Ok(Ulid::from_string(id)?)
     }
 
     /// The claim of an admitted Fork of the society with `sets`.
@@ -418,7 +351,7 @@ impl Town {
     /// routes: the Events it committed past the cut must be the published ones.
     async fn published_fork(&self) -> TestResult<Vec<Emitted>> {
         let claim = self.fork("ordinary", 3, &ORDINARY).await?;
-        let result = self.complete(claim, &ORDINARY).await?;
+        let result = self.complete(claim).await?;
         let fork = self.get(&format!("/v1/forks/{claim}")).await?;
         assert_eq!(fork["state"], json!("complete"), "{fork}");
         let timeline = fork["timeline_id"].as_str().ok_or("no timeline_id")?;
@@ -446,83 +379,16 @@ impl Town {
     }
 
     async fn claim(&self, claim: Ulid) -> TestResult<Arc<StoredClaimV1>> {
-        let events = on_host(&self.gateway, |host| {
-            scan_requests(host)
-                .map(|scan| scan.events)
-                .map_err(|error| format!("{error:?}"))
-        })
-        .await?;
-        let entity = events
-            .iter()
-            .find(|event| event.id.inner() == claim)
-            .ok_or("no claim Event")?
-            .entity;
-        let record = HostClassificationV1::of(&events)
-            .claims
-            .into_iter()
-            .find(|classified| classified.claim_event_id == claim)
-            .and_then(|classified| match classified.claim {
-                HostClaimV1::Readable(record) => Some(*record),
-                HostClaimV1::Corrupt | HostClaimV1::Replay => None,
-            })
-            .ok_or("no readable claim")?;
-        Ok(Arc::new(StoredClaimV1 {
-            claim_event_id: claim,
-            entity,
-            record,
-        }))
+        let stored = on_host(&self.gateway, move |host| Ok(stored_claim_of(host, claim))).await?;
+        Ok(Arc::new(stored))
     }
 
-    /// What the members of a claim with `sets` run under, committing at most
-    /// `budget` Ticks a suffix step.
-    async fn setup(&self, sets: &[Set], budget: u64) -> TestResult<Arc<MemberRunSetupV1>> {
-        let profile_id = self.mode.strict.profile_id().to_owned();
-        let installed = self
-            .gateway
-            .gated_admission(profile_id)
-            .await
-            .ok_or("no gated admission")?;
-        let mut bindings = installed.bindings;
-        bindings.parent_cut_tick = CUT_TICK;
-        let schemas = sets
-            .iter()
-            .map(|(_, field, _)| {
-                SocietyArea::all()
-                    .into_iter()
-                    .find(|area| area.intervention_field() == *field)
-                    .map(SocietyArea::intervention_schema_id)
-                    .ok_or("no area declares the field")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let inputs = Inputs {
-            admitted: AdmittedInputsV1 {
-                bindings,
-                room: room_of(&self.request),
-                mode_profile_digest: [1; 32],
-                profile_digest: installed.profile_digest,
-                schema_ids: vec![schemas],
-            },
-            execution_profile: ExecutionProfileV1::from_canonical_cbor(
-                self.deployment.bytes(self.mode.strict),
-            )?,
-            trust_policy: TrustPolicySnapshotV1::from_canonical_cbor(self.deployment.genesis())?,
-        };
-        Ok(Arc::new(MemberRunSetupV1 {
-            registries: Box::new(Registries(Arc::clone(&self.launch))),
-            inputs: Box::new(inputs),
-            timelines: self.gateway.counterfactual_timelines(),
-            tick_budget: NonZeroU64::new(budget).ok_or("an empty budget")?,
-        }))
-    }
-
-    async fn ports(
-        &self,
-        claim: Ulid,
-        sets: &[Set],
-        budget: u64,
-    ) -> TestResult<GatewayClaimRunV1<'_>> {
+    /// The release ports of a claim, committing at most `budget` Ticks a
+    /// suffix step.
+    async fn ports(&self, claim: Ulid, budget: u64) -> TestResult<GatewayClaimRunV1<'_>> {
         let stored = self.claim(claim).await?;
-        let setup = self.setup(sets, budget).await?;
+        let budget = NonZeroU64::new(budget).ok_or("an empty budget")?;
+        let setup = Arc::new(self.gateway.counterfactual.member_setup(budget));
         Ok(GatewayClaimRunV1::new(
             &self.gateway,
             stored,
@@ -531,9 +397,9 @@ impl Town {
         ))
     }
 
-    async fn complete(&self, claim: Ulid, sets: &[Set]) -> TestResult<MemberResultV1> {
+    async fn complete(&self, claim: Ulid) -> TestResult<MemberResultV1> {
         let ran = {
-            let ports = self.ports(claim, sets, 8).await?;
+            let ports = self.ports(claim, 8).await?;
             run_claim(ports, claim).await
         };
         let result = ran?;
@@ -548,7 +414,12 @@ impl Town {
 
     /// The area Events of the Fork of `result`, in Timeline order.
     async fn emitted(&self, result: &MemberResultV1) -> TestResult<Vec<Emitted>> {
-        let fork = TimelineId::from_ulid(result.timeline_id.ok_or("no Fork")?);
+        self.emitted_on(result.timeline_id.ok_or("no Fork")?).await
+    }
+
+    /// The area Events of the Fork Timeline `fork`, in Timeline order.
+    async fn emitted_on(&self, fork: Ulid) -> TestResult<Vec<Emitted>> {
+        let fork = TimelineId::from_ulid(fork);
         let events = on_host(&self.gateway, move |host| {
             host.read_fenced(|reads| {
                 let bounds = EventReadBounds::new(1_024, 64, 1, usize::MAX);
@@ -574,7 +445,7 @@ impl Town {
     /// Fork, run the member and give its Events.
     async fn run(&self, key: &str, horizon: u64, sets: &[Set]) -> TestResult<Vec<Emitted>> {
         let claim = self.fork(key, horizon, sets).await?;
-        let result = self.complete(claim, sets).await?;
+        let result = self.complete(claim).await?;
         assert_eq!(result.committed_through_tick, Some(CUT_TICK + horizon));
         self.emitted(&result).await
     }
@@ -700,7 +571,7 @@ async fn a_value_set_from_the_fourth_tick_replaces_that_areas_reaction() -> Test
 
 /// Admit the claim's member and commit one Tick of its suffix.
 async fn stop_mid_suffix(town: &Town, claim: Ulid) -> TestResult {
-    let mut ports = town.ports(claim, &ORDINARY, 1).await?;
+    let mut ports = town.ports(claim, 1).await?;
     let mut member = ports.member_ports(0);
     drop(ports);
     must(member.fork_step().await);
@@ -719,9 +590,8 @@ async fn stop_mid_suffix(town: &Town, claim: Ulid) -> TestResult {
 /// What outlives the Gateway of a [`Town`].
 struct Stored {
     directory: tempfile::TempDir,
-    deployment: Deployment,
+    deployment: Arc<Deployment>,
     mode: Mode,
-    request: PreviewRequestV1,
     preview_id: EventId,
 }
 
@@ -734,7 +604,6 @@ impl Town {
             directory: self.directory,
             deployment: self.deployment,
             mode: self.mode,
-            request: self.request,
             preview_id: self.preview_id,
         })
     }
@@ -745,7 +614,7 @@ impl Town {
     /// stopped Gateway.
     async fn stopped_after_fork(self) -> TestResult<(Ulid, Stored)> {
         let claim = self.fork("restart", 3, &ORDINARY).await?;
-        let mut ports = self.ports(claim, &ORDINARY, 1).await?;
+        let mut ports = self.ports(claim, 1).await?;
         let mut member = ports.member_ports(0);
         drop(ports);
         must(member.fork_step().await);
@@ -757,18 +626,21 @@ impl Town {
 
 impl Stored {
     /// A Gateway composed over the store, as after a restart.
-    async fn served(self) -> TestResult<Town> {
-        let ids = LaunchPluginIdsV1::fresh();
-        let (gateway, launched) = composed(&self.directory, self.mode, &self.deployment, ids)?;
-        let launch = Arc::new(launched.ok_or("the launch composition did not register")?);
-        let gateway = admitting_areas(gateway, self.mode, &self.request).await?;
+    fn served(self) -> TestResult<Town> {
+        let allowed = PositiveRegistrationV1::Allowed;
+        self.served_with((allowed, |gateway| gateway))
+    }
+
+    /// [`Self::served`], composed as [`composed_with`] composes.
+    fn served_with(
+        self,
+        composition: (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
+    ) -> TestResult<Town> {
         Ok(Town {
-            gateway,
-            launch,
+            gateway: composed_with(&self.directory, self.mode, &self.deployment, composition)?,
             directory: self.directory,
             deployment: self.deployment,
             mode: self.mode,
-            request: self.request,
             preview_id: self.preview_id,
         })
     }
@@ -785,9 +657,11 @@ impl Stored {
         }
         Ok(Self {
             directory,
-            deployment: Deployment::provisioned_with(self.mode.scope, "full-suffix-from-cut")?,
+            deployment: Arc::new(Deployment::provisioned_with(
+                self.mode.scope,
+                "full-suffix-from-cut",
+            )?),
             mode: self.mode,
-            request: self.request.clone(),
             preview_id: self.preview_id,
         })
     }
@@ -796,12 +670,12 @@ impl Stored {
 #[tokio::test]
 async fn a_suffix_stopped_by_a_restart_seals_the_uninterrupted_digest() -> TestResult {
     let (claim, stored) = Town::new(LOCAL_MODE).await?.stopped_after_fork().await?;
-    let straight = stored.copied()?.served().await?;
-    let restarted = stored.served().await?;
-    let uninterrupted = straight.complete(claim, &ORDINARY).await?;
+    let straight = stored.copied()?.served()?;
+    let restarted = stored.served()?;
+    let uninterrupted = straight.complete(claim).await?;
     stop_mid_suffix(&restarted, claim).await?;
-    let restarted = restarted.stopped().await?.served().await?;
-    let resumed = restarted.complete(claim, &ORDINARY).await?;
+    let restarted = restarted.stopped().await?.served()?;
+    let resumed = restarted.complete(claim).await?;
     assert!(resumed.suffix_digest.is_some());
     assert_eq!(resumed.suffix_digest, uninterrupted.suffix_digest);
     assert_eq!(
@@ -834,7 +708,10 @@ async fn the_fork_registry_is_the_installed_composition_whoever_the_society_is()
     };
     let room = [participant(RoomParticipantKindV1::Society)];
     let fork = town
-        .launch
+        .gateway
+        .counterfactual
+        .member_setup(NonZeroU64::MIN)
+        .registries
         .fork_registry(stored.claim_ref(), &room)
         .ok_or("no Fork registry")?;
     assert_eq!(fork.installed, town.gateway.action_registry.composition());

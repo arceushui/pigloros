@@ -16,7 +16,8 @@ use pos_conformance::{
     budget_digest_v1, check_execution_profile_v1, counterfactual::plan::PlanExecutionProfileRefV1,
     draft_execution_profile_bytes_v1, numeric_profile_digest_v1, scheduler_digest_v1,
     CheckedExecutionProfileV1, DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileRowV1,
-    ExecutionProfileRuleErrorV1, ReleaseTupleV1, UnknownEdgePolicyV1, COMPILED_RELEASE_TABLE_V1,
+    ExecutionProfileRuleErrorV1, ExecutionProfileV1, ReleaseTupleV1, UnknownEdgePolicyV1,
+    COMPILED_RELEASE_TABLE_V1,
 };
 use pos_local_erasure_loader::deployment_trust::{
     AIR_GAPPED_DRIFT_MARGIN_SECONDS, DEPLOYMENT_TRUST_STATE_PATH,
@@ -95,6 +96,9 @@ pub(crate) struct ProfilePlanValuesV1 {
     pub(crate) numeric_profile_digest: [u8; 32],
     pub(crate) budget_digest: [u8; 32],
     pub(crate) failure_policy_digest: [u8; 32],
+    pub(crate) evaluator_identity_digest: [u8; 32],
+    /// The whole record, which a Fork is admitted under.
+    pub(crate) record: Arc<ExecutionProfileV1>,
 }
 
 impl ProfilePlanValuesV1 {
@@ -106,10 +110,14 @@ impl ProfilePlanValuesV1 {
         execution_profile
             .zip(values.classification_bundle)
             .zip(values.unknown_edge_policy.zip(values.failure_policy))
+            .zip(values.evaluator_identity)
             .map(
                 |(
-                    (execution_profile, classification_bundle_digest),
-                    (unknown_edge_policy, failure_policy_digest),
+                    (
+                        (execution_profile, classification_bundle_digest),
+                        (unknown_edge_policy, failure_policy_digest),
+                    ),
+                    evaluator_identity_digest,
                 )| Self {
                     execution_profile,
                     classification_bundle_digest,
@@ -118,6 +126,8 @@ impl ProfilePlanValuesV1 {
                     numeric_profile_digest: numeric_profile_digest_v1(profile),
                     budget_digest: budget_digest_v1(profile),
                     failure_policy_digest,
+                    evaluator_identity_digest,
+                    record: Arc::new(profile.clone()),
                 },
             )
     }

@@ -409,11 +409,15 @@ impl Gateway {
         profile_id: &str,
         gate: Arc<dyn ErasureGate>,
     ) -> Self {
-        // The installed composition is dropped: the counterfactual worker gets
-        // no member ports while the erasure-repeat gate does not cover it.
         let ids = LaunchPluginIdsV1::fresh();
-        self.composing_serve(ids, registration, bodies, profile_id, gate)
-            .0
+        let (gateway, launched) = self.composing_serve(ids, registration, bodies, profile_id, gate);
+        gateway.with_release_forks(launched)
+    }
+
+    /// Non-Linux builds serve no Forks.
+    #[cfg(not(target_os = "linux"))]
+    fn with_release_forks(self, _: Option<InstalledLaunchV1>) -> Self {
+        self
     }
 
     /// [`Self::with_launch_composition`] under the Plugin ids `ids`, with the

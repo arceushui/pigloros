@@ -71,10 +71,10 @@ fn gateway() -> Gateway {
     must(Gateway::unprotected_for_harness(host))
 }
 
-fn setup(registries: Box<dyn ForkRegistryPortV1>) -> Arc<MemberRunSetupV1> {
+fn setup(registries: Arc<dyn ForkRegistryPortV1>) -> Arc<MemberRunSetupV1> {
     Arc::new(MemberRunSetupV1 {
         registries,
-        inputs: Box::new(UninstalledMemberPortsV1),
+        inputs: Arc::new(UninstalledMemberPortsV1),
         timelines: Arc::new(RwLock::default()),
         tick_budget: NonZeroU64::MIN,
     })
@@ -97,7 +97,7 @@ async fn a_build_with_nothing_installed_is_an_incompatible_profile() {
         Some(committed()),
         None,
         ClaimRoomV1::default(),
-        setup(Box::new(UninstalledMemberPortsV1)),
+        setup(Arc::new(UninstalledMemberPortsV1)),
     );
     assert!(UninstalledMemberPortsV1
         .fork_registry(claim().claim_ref(), &[])
@@ -127,7 +127,7 @@ async fn a_step_without_the_fence_runs_no_store_command() {
         None,
         None,
         ClaimRoomV1::default(),
-        setup(Box::new(UninstalledMemberPortsV1)),
+        setup(Arc::new(UninstalledMemberPortsV1)),
     );
     assert_eq!(
         member.load_receipt(1).await,
@@ -158,7 +158,7 @@ async fn a_step_whose_room_does_not_read_takes_no_fence() {
         None,
         None,
         ClaimRoomV1::default(),
-        setup(Box::new(UninstalledMemberPortsV1)),
+        setup(Arc::new(UninstalledMemberPortsV1)),
     );
     assert_eq!(
         member.verify_recorded_graph().await,

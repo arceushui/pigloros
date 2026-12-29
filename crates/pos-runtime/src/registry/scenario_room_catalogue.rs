@@ -12,7 +12,7 @@ use crate::error::RuntimeError;
 use crate::scenario_room::PluginDriverViewV1;
 use crate::scenario_room::{
     capability_set_hash_v1, plugin_composition_hash, RoomPluginEvidenceV1, RoomPluginRefV1,
-    RoomPluginTrustV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
+    RoomPluginTrustV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1, ScenarioRoomErrorV1,
     MAX_ROOM_PLUGIN_MAY_WRITE_V1,
 };
 
@@ -37,6 +37,24 @@ impl PluginRegistry {
                 })
                 .map(catalogued),
         )
+    }
+
+    /// The composition hash of a Scenario Room that names every Plugin this
+    /// registry offers.
+    ///
+    /// # Errors
+    /// `PluginNotBundled` when two of them share a name and version.
+    pub fn room_composition_hash_v1(&self) -> Result<pos_core::Hash, ScenarioRoomErrorV1> {
+        let catalogue = self.scenario_room_catalogue_v1();
+        let mut plugins: Vec<RoomPluginRefV1> = catalogue
+            .plugins()
+            .map(|(plugin_id, version, _)| RoomPluginRefV1 {
+                plugin_id: plugin_id.to_owned(),
+                version: version.to_owned(),
+            })
+            .collect();
+        plugins.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
+        plugin_composition_hash(&plugins, &catalogue)
     }
 
     /// Describe the Plugins `room` names against the installed registry.
@@ -255,6 +273,24 @@ mod tests {
             factory: std::marker::PhantomData,
         };
         assert!(entry.scenario_room_catalogue_v1(&()).is_ok());
+    }
+
+    #[test]
+    fn a_registry_composition_hash_is_that_of_a_room_naming_all_it_offers(
+    ) -> Result<(), RuntimeError> {
+        let mut registry = PluginRegistry::new();
+        let empty = registry.room_composition_hash_v1();
+        registry.register_generated(&DescribedPlugin(PluginId::new()), None, None)?;
+        let named = [RoomPluginRefV1 {
+            plugin_id: "described-actions".to_owned(),
+            version: "0.1.0".to_owned(),
+        }];
+        let catalogue = registry.scenario_room_catalogue_v1();
+        let composed = registry.room_composition_hash_v1();
+        assert!(composed.is_ok());
+        assert_eq!(composed, plugin_composition_hash(&named, &catalogue));
+        assert_ne!(composed, empty);
+        Ok(())
     }
 
     /// An entry whose reviewed source accepts its product describes that

@@ -65,7 +65,7 @@ use piglor_gateway::resident_keys::{
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_service::{prepare_resident_serve, ResidentPathsV1};
 #[cfg(target_os = "linux")]
-use piglor_gateway::startup::bind_with_counterfactual_worker;
+use piglor_gateway::startup::bind_with_counterfactual_rebuild;
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
@@ -1543,7 +1543,7 @@ async fn serve_gateway(
         mode,
     );
     #[cfg(target_os = "linux")]
-    let bound = bind_with_counterfactual_worker(&gateway, &erasure, mode).await;
+    let bound = bind_with_counterfactual_rebuild(&gateway, &erasure, mode).await;
     // A build without the counterfactual executor has no worker to start.
     #[cfg(not(target_os = "linux"))]
     let bound = tokio::net::TcpListener::bind(addr)
@@ -1558,6 +1558,9 @@ async fn serve_gateway(
     // metrics writers outlive the drain.
     let sinks = start_sinks(&gateway);
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
+    // The driver bound the repeat gate, so the worker can start behind it.
+    #[cfg(target_os = "linux")]
+    let worker = worker.spawn(&driver);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(listener.local_addr().unwrap_or(addr));
     let serve_result = axum::serve(listener, app)

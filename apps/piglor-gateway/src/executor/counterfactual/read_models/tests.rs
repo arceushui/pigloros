@@ -16,7 +16,11 @@ use crate::executor::counterfactual::{
         admission_provenance, fork_host, invalidation, invalidation_of, rcf1_fields, Admitted,
     },
     host::open_requests_timeline,
-    plan_rebuild::{rebuild_committed_member_plan, tests::installed, ResumeRefusalV1},
+    plan_rebuild::{
+        rebuild_committed_member_plan,
+        tests::{admission_of, installed},
+        ResumeRefusalV1,
+    },
     records::{
         fork_operation, ConsentRefsV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1,
         EventRefV1, ForkContentV1, ForkProvenanceV1, ForkRequestV1, InterventionRequestV1,
@@ -1635,7 +1639,7 @@ fn rebuilt_over(provenance: impl FnOnce(&mut Fixture) -> [u8; 32]) -> Option<Res
         entity: entity(),
         record: &fixture.record,
     };
-    let bindings = installed(&fixture.sources);
+    let bindings = admission_of(installed(&fixture.sources), "price");
     let at = ForkGenerationV1 {
         fork: child,
         generation: 1,
