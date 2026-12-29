@@ -344,6 +344,21 @@
                 "$ref": "#/components/headers/CacheControl"
               }
             }
+          },
+          "409": {
+            "description": "`incompatible-profile`: the host has no resident key file, so it takes no person's data. Nothing is recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "parameters": [
@@ -877,6 +892,21 @@
                 "$ref": "#/components/headers/CacheControl"
               }
             }
+          },
+          "409": {
+            "description": "`incompatible-profile`: the host has no resident key file, so it takes no person's data. Nothing is recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -961,6 +991,36 @@
           },
           "401": {
             "description": "`unauthenticated`: no Basic credential, or one that matches no active pairing.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`incompatible-profile`: the host has no resident key file, so it takes no person's data. Nothing is recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: the person's key cannot be used at the moment; retryable.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1574,6 +1634,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "410": {
+            "description": "`deleted`: an exact retry of a creation whose room an erasure of its maker reached, or whose key is lost.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -1781,6 +1856,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "410": {
+            "description": "`deleted`: the room's maker erased it, or its key is lost; answered only to its maker.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -1918,6 +2008,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "410": {
+            "description": "`deleted`: the room's maker erased it, or its key is lost; answered only to its maker.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
