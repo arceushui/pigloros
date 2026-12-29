@@ -2782,6 +2782,40 @@ fn sqlite_cell_retry_over_altered_sealed_bytes_has_an_unknown_outcome() {
     );
 }
 
+/// A repeated admission over an Event of another schema version is not called
+/// a duplicate.
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_cell_retry_over_another_schema_version_has_an_unknown_outcome() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let mut store = gated(SqliteStore::open(path).test_ok());
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "other-schema-cell-retry", entity).id();
+    store
+        .install_geo_cell_admission_fence(timeline, entity, admission_fence(timeline, entity, 13))
+        .test_ok();
+    assert!(store
+        .admit(request(timeline, entity))
+        .test_ok()
+        .is_accepted());
+
+    let inspection = rusqlite::Connection::open(path).test_ok();
+    assert_eq!(
+        inspection
+            .execute("UPDATE events SET schema_version = 2", [])
+            .test_ok(),
+        1
+    );
+    // A handle that saw the outside write would refuse to admit at all.
+    drop(store);
+    let retried = gated(SqliteStore::open(path).test_ok()).admit(request(timeline, entity));
+    assert!(
+        matches!(retried, Ok(GeographicAdmissionOutcome::OutcomeUnknown)),
+        "{retried:?}"
+    );
+}
+
 /// Cell bytes that were altered after sealing, with the stored hash following
 /// them, are bad evidence: only the key can tell.
 #[cfg(feature = "sqlite")]

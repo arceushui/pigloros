@@ -783,6 +783,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_operation_is_taken_up_to_its_sealed_room() -> Fallible<()> {
+        let (_directory, store, world, _built) = fixture(Shape::Mixed)?;
+        let key = world.child_at(0)?.id.to_string();
+        let bound = MAX_FORK_EVENT_APPEND_OPERATION_BYTES_V1 + SEALED_RECORD_ROOM;
+        for (length, taken) in [(bound, true), (bound + 1, false)] {
+            store.conn.execute(
+                "UPDATE fork_append_operations SET fop1_cbor = ?1
+                 WHERE child_id = ?2 AND local_seq = 1",
+                params![Value::Blob(vec![0; length]), key],
+            )?;
+            let row = next_row(
+                &store.conn,
+                &store.sealer(),
+                &key,
+                None,
+                &mut NativeReadContextV1::ordinary(),
+            );
+            assert_eq!(row.is_ok(), taken, "{length}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_event_id_redaction_refuses_suffix_length_before_materialization() -> Fallible<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::{

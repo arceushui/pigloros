@@ -193,6 +193,17 @@ mod sqlite {
         Ok(())
     }
 
+    /// A database need not have every listed table.
+    #[test]
+    fn a_table_that_the_database_lacks_holds_no_rows() -> TestResult {
+        let file = FileStoreV1::new(3)?;
+        file.other
+            .execute("DROP TABLE fork_intervention_admissions", [])?;
+        let read = pages(|after| file.store.stored_rows_page(file.owned, after, 8, 1 << 20))?;
+        sealed_pages(&read, 1, file.person);
+        Ok(())
+    }
+
     #[test]
     fn a_page_resumes_within_a_table_keyed_by_bytes() -> TestResult {
         let file = FileStoreV1::new(1)?;

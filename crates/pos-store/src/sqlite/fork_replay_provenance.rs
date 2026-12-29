@@ -562,6 +562,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_intervention_is_taken_up_to_its_sealed_room() -> Fallible<()> {
+        let (_directory, store, closure) = fixture()?;
+        let operation = closure
+            .append_operations()
+            .get(2)
+            .ok_or("intervention operation")?;
+        let event = operation.input().event_id;
+        let bound = MAX_FORK_INTERVENTION_ADMISSION_BYTES_V1 + SEALED_RECORD_ROOM;
+        for (length, expected) in [
+            (bound, Ok(Some(bound))),
+            (bound + 1, Err(Error::CorruptAuthority)),
+        ] {
+            store.conn.execute(
+                "UPDATE fork_intervention_admissions SET fia1_cbor = ?1 WHERE event_id = ?2",
+                params![Value::Blob(vec![0; length]), event.to_string()],
+            )?;
+            let taken = stored_record(
+                &store.conn,
+                event,
+                ProvenanceRecordV1::Intervention,
+                &mut NativeReadContextV1::ordinary(),
+            );
+            let taken = taken.map(|found| found.map(|(bytes, _, _)| bytes.len()));
+            assert_eq!(taken, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_and_mismatched_classified_bindings_preserve_ordinary_rejection() -> Fallible<()> {
         let (_directory, store, closure) = fixture()?;
         let operation = closure

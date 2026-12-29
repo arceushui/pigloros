@@ -20,7 +20,7 @@ use super::{
 };
 use crate::erasure_host::{
     map_erasure_error,
-    person_data::{person_key_destroyed, person_keys_destroyed},
+    person_data::{erased_key_destroyed, person_keys_destroyed},
     ErasureHostStore, LocalOwnerRunV1,
 };
 
@@ -151,8 +151,7 @@ fn next_page(
                             .entry(obligation)
                             .or_default()
                             .take(page, |person, epoch| {
-                                person == erased
-                                    && person_key_destroyed(registry.as_ref(), person, epoch)
+                                erased_key_destroyed(registry.as_ref(), erased, (person, epoch))
                             })
                     })
                     .and_then(|read| {

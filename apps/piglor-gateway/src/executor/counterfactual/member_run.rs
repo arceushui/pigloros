@@ -871,8 +871,9 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
                 boxed(async move { ports.verify_recorded_graph().await.map_err(plain) })
             })
             .await?;
-            if checked == RecordedGraphCheckV1::Verified {
-                return Ok(());
+            match checked {
+                RecordedGraphCheckV1::Verified => return Ok(()),
+                RecordedGraphCheckV1::Unfinished => {}
             }
         }
     }

@@ -186,6 +186,20 @@ fn opened_bytes_are_counted_against_a_reads_bounds() -> TestResult {
     Ok(())
 }
 
+/// The room of a sealed payload is the widest header of 168 bytes, a block of
+/// padding, the tag of 16 bytes and a block of spare.
+#[test]
+fn a_bounded_read_gives_a_sealed_payload_exactly_its_room() {
+    let bounds = EventReadBounds::new_with_total_bytes(10, 128, 8, 8, 1024);
+    let room = 168 + 128 + 16 + 128;
+    let stored = |payload| planned_event_bytes(room + 4 + payload, 4, true, bounds);
+    assert!(matches!(stored(10), Ok(14)));
+    assert!(matches!(
+        stored(11),
+        Err(CoreError::PayloadTooLarge { size: 11 })
+    ));
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn a_stored_payload_that_does_not_match_its_hash_is_not_opened() -> TestResult {
