@@ -14890,6 +14890,9 @@ fn persist_classified_append(
     .map_err(|error| fork_event_insert_error(&error))
 }
 
+/// The record's own column and the `sealed` column of a fork table row.
+pub(super) type ForkRowColumnsV1 = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// What the two byte columns of a fork table row of `child` store: a clear row
 /// holds the record in its own column, a sealed row in `sealed`.
 pub(super) fn fork_row_columns(
@@ -14898,7 +14901,7 @@ pub(super) fn fork_row_columns(
     table: &str,
     row_key: PersonKeyColumnV1<'_>,
     record: Vec<u8>,
-) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), CoreError> {
+) -> Result<ForkRowColumnsV1, CoreError> {
     if key.at().is_none() {
         return Ok((Some(record), None));
     }

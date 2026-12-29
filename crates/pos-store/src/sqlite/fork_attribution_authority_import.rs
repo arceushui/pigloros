@@ -298,7 +298,7 @@ fn fork_row(row: &Row<'_>, child: TimelineId) -> rusqlite::Result<StoredForkRowV
 
 /// The rows of an owned child are sealed, so the `FOP1` and `FIA1` bytes are
 /// opened before they are compared.
-fn opening_failure(error: &CoreError) -> ImportError {
+const fn opening_failure(error: &CoreError) -> ImportError {
     core_failure(error, ImportError::CorruptAuthority)
 }
 
@@ -465,7 +465,7 @@ fn insert_event_rows(
     }
     for record in closure.intervention_admissions() {
         let id = record.input().event_id.to_string();
-        let (clear, sealed) = fork_row_columns(
+        let (clear, stored) = fork_row_columns(
             &key,
             child,
             "fork_intervention_admissions",
@@ -477,12 +477,12 @@ fn insert_event_rows(
             "INSERT INTO fork_intervention_admissions
              (event_id, fia1_cbor, sealed, key_person, key_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, clear, sealed, key_person, key_epoch],
+            params![id, clear, stored, key_person, key_epoch],
         )?;
     }
     let sequences = plan.local_sequences();
     for (record, local_seq) in closure.append_operations().iter().zip(sequences) {
-        let (clear, sealed) = fork_row_columns(
+        let (clear, stored) = fork_row_columns(
             &key,
             child,
             "fork_append_operations",
@@ -501,7 +501,7 @@ fn insert_event_rows(
                 sql_int(local_seq),
                 event_key(record.input().event_id),
                 clear,
-                sealed,
+                stored,
                 key_person,
                 key_epoch,
             ],
