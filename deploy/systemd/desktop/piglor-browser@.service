@@ -1,7 +1,7 @@
 # The browser of an Air-Gapped host, in the Gateway's network. The instance is
 # the user id of the desktop session that shows the window. The browser runs as
-# a user of its own, and of the host's sockets it reaches that session's
-# compositor and no other: no D-Bus, no X11, no user service manager.
+# a user of its own for that person, and of the host's sockets it reaches that
+# session's compositor and no other: no D-Bus, no X11, no user service manager.
 [Unit]
 Description=PiglorOS browser on an Air-Gapped host
 BindsTo=piglor-gateway.service
@@ -11,21 +11,38 @@ JoinsNamespaceOf=piglor-gateway.service
 
 [Service]
 Type=exec
-User=piglor-browser
-Group=piglor-browser
+User=piglor-browser-%i
+Group=piglor-browser-%i
+UMask=0077
 PrivateNetwork=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-TemporaryFileSystem=/run:ro /var:ro /tmp
-BindReadOnlyPaths=/run/user/%i/wayland-0:/run/piglor-wayland/wayland-0
+TemporaryFileSystem=/run:ro /var:ro /tmp:mode=1777
+# The person can change their runtime directory at any time, so it is never a
+# mount source: the helper pins the checked socket where only root can write.
+ExecStartPre=+/usr/bin/piglor-browser-socket pin %i
+ExecStopPost=+/usr/bin/piglor-browser-socket release %i
+BindReadOnlyPaths=/run/piglor-browser-socket/%i/wayland-0:/run/piglor-wayland/wayland-0
 BindReadOnlyPaths=-/var/cache/fontconfig
 PrivateDevices=yes
 PrivateIPC=yes
 ProtectSystem=strict
 ProtectHome=yes
 ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# No RestrictNamespaces= or MemoryDenyWriteExecute=: Firefox builds its own
+# sandbox from namespaces and compiles scripts to machine code.
 # The profile and the downloads, kept between starts.
 StateDirectory=piglor-browser/%i
 StateDirectoryMode=0700

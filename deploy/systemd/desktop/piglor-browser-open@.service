@@ -1,9 +1,34 @@
 # What the icon starts; the instance is the desktop user's name. The browser
 # unit is bound to the Gateway, so starting it directly would also start a
-# stopped Gateway. This starts it only beside a running one.
+# stopped Gateway. Requisite= refuses this one while the Gateway is not running,
+# and --job-mode=fail keeps it from replacing a stop that is under way.
 [Unit]
 Description=Open the PiglorOS browser
+Requisite=piglor-gateway.service
+After=piglor-gateway.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'systemctl is-active --quiet piglor-gateway.service && exec systemctl start "piglor-browser@$$(id -u -- "$$1").service"' sh %i
+ExecStart=/bin/sh -c 'uid=$$(id -u -- "$$1") && exec systemctl --job-mode=fail start "piglor-browser@$$uid.service"' sh %i
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

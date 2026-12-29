@@ -6,8 +6,14 @@ from __future__ import annotations
 import configparser
 import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
 import io
 import json
+import os
+import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,6 +107,8 @@ class PackageWebTest(unittest.TestCase):
                 "client/manifest.json",
                 "desktop/49-piglor-client.rules",
                 "desktop/firefox-policies.json",
+                "desktop/piglor-browser-socket",
+                "desktop/piglor-copy-downloads",
                 "desktop/piglor-open-client",
                 "desktop/pigloros-air-gapped.desktop",
                 "desktop/pigloros-local.desktop",
@@ -113,7 +121,8 @@ class PackageWebTest(unittest.TestCase):
                 "systemd/piglor-web.service.d/air-gapped.conf",
             ],
         )
-        for program in ("bin/pos", "desktop/piglor-open-client"):
+        programs = ("piglor-open-client", "piglor-browser-socket", "piglor-copy-downloads")
+        for program in ("bin/pos", *(f"desktop/{name}" for name in programs)):
             self.assertEqual((self.output / program).stat().st_mode & 0o777, 0o755, program)
 
     def test_the_sbom_lists_only_what_pos_links(self) -> None:
@@ -236,49 +245,281 @@ class WebUnitTest(unittest.TestCase):
 
         self.assertLessEqual(families(web), families(gateway.splitlines()))
 
+def directives(name: str) -> list[str]:
+    """Every setting of a browser unit, in order, each with its section.
+
+    Unlike a search for lines, the whole list shows a reset, a repeat or a
+    setting in the wrong section.
+    """
+    section = ""
+    found = []
+    for line in (package_web.BROWSER_UNITS / name).read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.endswith("\\") or line != line.strip():
+            raise ValueError(f"{name}: unexpected form: {line!r}")
+        if line.startswith("["):
+            section = line
+        else:
+            found.append(f"{section}{line}")
+    return found
+
+
+def section(name: str, lines: str) -> list[str]:
+    return [f"[{name}]{line}" for line in lines.strip().splitlines()]
+
+
+def desktop(name: str) -> str:
+    return (package_web.DESKTOP / name).read_text(encoding="utf-8")
+
+
+def code(text: str, comment: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.startswith(comment))
+
+
 class BrowserTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.browser = (package_web.BROWSER_UNITS / "piglor-browser@.service").read_text(
-            encoding="utf-8"
-        )
-        self.lines = self.browser.splitlines()
+    maxDiff = None
 
-    def test_the_browser_is_in_the_gateway_network_with_no_capability(self) -> None:
-        for required in (
-            "BindsTo=piglor-gateway.service",
-            "JoinsNamespaceOf=piglor-gateway.service",
-            "PrivateNetwork=yes",
-            "User=piglor-browser",
-            "NoNewPrivileges=yes",
-            "CapabilityBoundingSet=",
-            "AmbientCapabilities=",
-            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
-        ):
-            self.assertIn(required, self.lines)
-
-    def test_the_compositor_is_the_only_host_socket_the_browser_is_given(self) -> None:
-        self.assertIn("TemporaryFileSystem=/run:ro /var:ro /tmp", self.lines)
+    def test_the_browser_unit_holds_exactly_these_settings(self) -> None:
         self.assertEqual(
-            [line for line in self.lines if line.startswith(("BindPaths=", "BindReadOnlyPaths="))],
-            [
-                "BindReadOnlyPaths=/run/user/%i/wayland-0:/run/piglor-wayland/wayland-0",
-                "BindReadOnlyPaths=-/var/cache/fontconfig",
-            ],
+            directives("piglor-browser@.service"),
+            section(
+                "Unit",
+                """
+Description=PiglorOS browser on an Air-Gapped host
+BindsTo=piglor-gateway.service
+After=piglor-gateway.service piglor-web.service
+JoinsNamespaceOf=piglor-gateway.service
+""",
+            )
+            + section(
+                "Service",
+                """
+Type=exec
+User=piglor-browser-%i
+Group=piglor-browser-%i
+UMask=0077
+PrivateNetwork=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TemporaryFileSystem=/run:ro /var:ro /tmp:mode=1777
+ExecStartPre=+/usr/bin/piglor-browser-socket pin %i
+ExecStopPost=+/usr/bin/piglor-browser-socket release %i
+BindReadOnlyPaths=/run/piglor-browser-socket/%i/wayland-0:/run/piglor-wayland/wayland-0
+BindReadOnlyPaths=-/var/cache/fontconfig
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+StateDirectory=piglor-browser/%i
+StateDirectoryMode=0700
+RuntimeDirectory=piglor-browser/%i
+RuntimeDirectoryMode=0700
+Environment=HOME=%S/piglor-browser/%i XDG_RUNTIME_DIR=%t/piglor-browser/%i
+Environment=WAYLAND_DISPLAY=/run/piglor-wayland/wayland-0 MOZ_ENABLE_WAYLAND=1
+Environment=PIGLOR_CLIENT_URL=http://localhost:8081/
+ExecStart=/usr/bin/firefox --no-remote --profile %S/piglor-browser/%i ${PIGLOR_CLIENT_URL}
+TimeoutStopSec=15
+""",
+            ),
         )
-        # JoinsNamespaceOf= would share the Gateway's /tmp.
-        self.assertNotIn("PrivateTmp=yes", self.lines)
 
-    def test_the_icon_does_not_start_a_stopped_gateway(self) -> None:
-        opener = (package_web.BROWSER_UNITS / "piglor-browser-open@.service").read_text(
-            encoding="utf-8"
+    def test_the_opener_unit_holds_exactly_these_settings(self) -> None:
+        self.assertEqual(
+            directives("piglor-browser-open@.service"),
+            section(
+                "Unit",
+                """
+Description=Open the PiglorOS browser
+Requisite=piglor-gateway.service
+After=piglor-gateway.service
+""",
+            )
+            + section(
+                "Service",
+                """
+Type=oneshot
+ExecStart=/bin/sh -c 'uid=$$(id -u -- "$$1") && exec systemctl --job-mode=fail start "piglor-browser@$$uid.service"' sh %i
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+""",
+            ),
         )
-        self.assertIn("systemctl is-active --quiet piglor-gateway.service && ", opener)
-        self.assertNotIn("BindsTo=", opener)
-        rules = (package_web.DESKTOP / "49-piglor-client.rules").read_text(encoding="utf-8")
-        self.assertIn('"piglor-browser-open@" + subject.user + ".service"', rules)
-        self.assertNotIn('"piglor-browser@', rules)
-        icon = (package_web.DESKTOP / "piglor-open-client").read_text(encoding="utf-8")
-        self.assertIn('exec systemctl start "piglor-browser-open@$(id -un).service"', icon)
+
+    def test_the_polkit_rule_is_exactly_this(self) -> None:
+        self.assertEqual(
+            code(desktop("49-piglor-client.rules"), "//"),
+            """polkit.addRule(function (action, subject) {
+  if (action.id === "org.freedesktop.systemd1.manage-units" &&
+      subject.local && subject.active && subject.user !== "" &&
+      action.lookup("unit") === "piglor-browser-open@" + subject.user + ".service" &&
+      action.lookup("verb") === "start" &&
+      subject.isInGroup("piglor-client")) {
+    return polkit.Result.YES;
+  }
+});""",
+        )
+
+    def test_the_icon_commands_are_exactly_these(self) -> None:
+        self.assertEqual(
+            code(desktop("piglor-open-client"), "#"),
+            """set -eu
+[ "${WAYLAND_DISPLAY:-wayland-0}" = wayland-0 ]
+user=$(id -un)
+exec systemctl start "piglor-browser-open@$user.service\"""",
+        )
+        for name, command in (
+            ("pigloros-local.desktop", "/usr/bin/firefox http://localhost:8081/"),
+            ("pigloros-air-gapped.desktop", "/usr/bin/piglor-open-client"),
+        ):
+            self.assertEqual(
+                desktop(name).splitlines(),
+                [
+                    "[Desktop Entry]",
+                    "Type=Application",
+                    "Name=PiglorOS",
+                    f"Exec={command}",
+                    "Icon=firefox",
+                    "Terminal=false",
+                ],
+            )
+
+    def test_the_firefox_policies_are_exactly_these(self) -> None:
+        self.assertEqual(
+            json.loads(desktop("firefox-policies.json")),
+            {
+                "policies": {
+                    "CaptivePortal": False,
+                    "DNSOverHTTPS": {"Enabled": False, "Locked": True},
+                    "DisableAppUpdate": True,
+                    "DisableFirefoxStudies": True,
+                    "DisableTelemetry": True,
+                    "DontCheckDefaultBrowser": True,
+                    "OverrideFirstRunPage": "",
+                    "OverridePostUpdatePage": "",
+                }
+            },
+        )
+
+
+def load_program(name: str):
+    loader = importlib.machinery.SourceFileLoader(
+        name.replace("-", "_"), str(package_web.DESKTOP / name)
+    )
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+class CompositorSocketTest(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self.helper = load_program("piglor-browser-socket")
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        self.socket = self.scratch / "wayland-0"
+        listener.bind(str(self.socket))
+
+    def test_a_socket_of_the_user_is_opened(self) -> None:
+        found = self.helper.open_socket(str(self.socket), os.getuid())
+        self.addCleanup(os.close, found)
+        self.assertEqual(os.fstat(found).st_ino, self.socket.stat().st_ino)
+
+    def test_a_link_a_plain_file_and_another_users_socket_are_refused(self) -> None:
+        link = self.scratch / "link"
+        link.symlink_to(self.socket)
+        plain = self.scratch / "plain"
+        plain.touch()
+        for path, uid in (
+            (link, os.getuid()),
+            (plain, os.getuid()),
+            (self.socket, os.getuid() + 1),
+        ):
+            with self.subTest(path=path, uid=uid), self.assertRaises(ValueError):
+                self.helper.open_socket(str(path), uid)
+
+    def test_only_a_pin_or_release_of_an_ordinary_user_is_run(self) -> None:
+        for arguments in ([], ["pin"], ["mount", "1001"], ["pin", "0"]):
+            with self.subTest(arguments=arguments):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(self.helper.main(arguments), 2)
+
+
+class CopyDownloadsTest(unittest.TestCase):
+    def test_only_plain_files_are_copied_and_never_over_a_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            downloads = root / "1001" / "Downloads"
+            (downloads / "sub").mkdir(parents=True)
+            (downloads / "sub" / "-report.txt").write_text("report", encoding="utf-8")
+            (root / "secret").write_text("secret", encoding="utf-8")
+            (downloads / "secret").symlink_to(root / "secret")
+            os.mkfifo(downloads / "pipe")
+            tools = root / "tools"
+            tools.mkdir()
+            # Stand-ins: the test has one user, and its own folder of downloads.
+            (tools / "id").write_text("#!/bin/sh\necho 1001\n", encoding="utf-8")
+            (tools / "runuser").write_text(
+                f"""#!{sys.executable}
+import os, sys
+assert sys.argv[1] == "-u" and sys.argv[3] == "--", sys.argv
+command = [a.replace("/var/lib/piglor-browser", {str(root)!r}) for a in sys.argv[4:]]
+os.execvp(command[0], command)
+""",
+                encoding="utf-8",
+            )
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            into = root / "copied"
+            command = [str(package_web.DESKTOP / "piglor-copy-downloads"), "tester", str(into)]
+            environment = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+            first = subprocess.run(command, env=environment, capture_output=True, check=False)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(
+                sorted(str(path.relative_to(into)) for path in into.rglob("*")),
+                ["sub", "sub/-report.txt"],
+            )
+            second = subprocess.run(command, env=environment, capture_output=True, check=False)
+            self.assertNotEqual(second.returncode, 0)
 
 
 if __name__ == "__main__":

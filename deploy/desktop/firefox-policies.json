@@ -1,5 +1,10 @@
 {
   "policies": {
+    "CaptivePortal": false,
+    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+    "DisableAppUpdate": true,
+    "DisableFirefoxStudies": true,
+    "DisableTelemetry": true,
     "DontCheckDefaultBrowser": true,
     "OverrideFirstRunPage": "",
     "OverridePostUpdatePage": ""

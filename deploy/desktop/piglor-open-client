@@ -1,6 +1,7 @@
 #!/bin/sh
-# The icon of an Air-Gapped host: let the browser's user reach this session's
-# compositor, then ask for the browser.
+# The icon of an Air-Gapped host: ask for the browser. It is given the
+# compositor socket named wayland-0, so a session with another name opens none.
 set -eu
-setfacl -m u:piglor-browser:rw -- "/run/user/$(id -u)/wayland-0"
-exec systemctl start "piglor-browser-open@$(id -un).service"
+[ "${WAYLAND_DISPLAY:-wayland-0}" = wayland-0 ]
+user=$(id -un)
+exec systemctl start "piglor-browser-open@$user.service"

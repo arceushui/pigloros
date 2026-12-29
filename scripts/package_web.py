@@ -2,7 +2,8 @@
 """Assemble the web package a hardened host is given, beside the Gateway bundle.
 
 The package holds the `pos` program, the web unit, the client folder and its manifest, the
-desktop files that open the client, a CycloneDX SBOM, the licence notices and one digest list (`sha256sum --check SHA256SUMS`).
+desktop files that open the client, a CycloneDX SBOM, the licence notices and one digest list
+(`sha256sum --check SHA256SUMS`).
 
 It packages files that are already built:
 
@@ -38,6 +39,8 @@ BROWSER_UNIT_FILES = ("piglor-browser@.service", "piglor-browser-open@.service")
 # Each desktop file with its mode.
 DESKTOP_FILES = (
     ("piglor-open-client", 0o755),
+    ("piglor-browser-socket", 0o755),
+    ("piglor-copy-downloads", 0o755),
     ("49-piglor-client.rules", 0o644),
     ("pigloros-local.desktop", 0o644),
     ("pigloros-air-gapped.desktop", 0o644),

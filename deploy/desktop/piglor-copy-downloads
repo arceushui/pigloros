@@ -1,0 +1,14 @@
+#!/bin/sh
+# Copy what one person's browser downloaded into a new folder of theirs. The
+# files are read as the browser's user and written as the person, never as root,
+# and only plain files are copied, so no link leads anywhere.
+set -eu
+if [ "$#" -ne 2 ]; then
+  echo "usage: piglor-copy-downloads <user> <new folder>" >&2
+  exit 2
+fi
+uid=$(id -u -- "$1")
+runuser -u "piglor-browser-$uid" -- \
+  sh -c 'cd -- "$1" && find . -type f -print0 | tar --null -T - -c' \
+  sh "/var/lib/piglor-browser/$uid/Downloads" |
+  runuser -u "$1" -- sh -c 'mkdir -m 0700 -- "$1" && tar -C "$1" -x' sh "$2"
