@@ -7,8 +7,10 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.parse
@@ -105,16 +107,22 @@ class Secrets:
 
 class Target:
     def __init__(self, url):
-        parts = urllib.parse.urlsplit(url)
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname
+        except ValueError:
+            raise UsageError("the Gateway URL cannot be read; write http://host:port or https://host:port") from None
         try:
             port = parts.port
         except ValueError:
-            raise UsageError("the Gateway URL has a bad port") from None
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+            port = 0
+        if port == 0 or parts.netloc.endswith(":"):
+            raise UsageError("the Gateway URL has a bad port: give 1 to 65535, or leave the colon out")
+        if parts.scheme not in ("http", "https") or not host or not re.fullmatch(r"[a-z0-9._:-]{1,255}", host):
             raise UsageError("the Gateway URL must be http://host:port or https://host:port")
         if parts.username or parts.password or parts.query or parts.fragment or parts.path not in ("", "/"):
             raise UsageError("the Gateway URL must hold only scheme, host and port")
-        self.scheme, self.host = parts.scheme, parts.hostname
+        self.scheme, self.host = parts.scheme, host
         self.port = port or (443 if parts.scheme == "https" else 80)
         self.url = "%s://%s:%d" % (self.scheme, "[%s]" % self.host if ":" in self.host else self.host, self.port)
 
@@ -151,15 +159,17 @@ class Log:
             os.close(self.open())
 
     def write(self, entry):
+        """Never raises: the request has been sent and its outcome must still be reported."""
         if not self.path:
             return
         line = self.secrets.redact(json.dumps(entry, ensure_ascii=True)) + "\n"
-        fd = self.open()
         try:
-            with os.fdopen(fd, "a", encoding="ascii") as handle:
+            with os.fdopen(self.open(), "a", encoding="ascii") as handle:
                 handle.write(line)
-        except OSError as e:
-            raise ClientError("cannot write the log file: %s" % e.strerror, EXIT_USAGE) from None
+        except (OSError, ClientError) as e:
+            why = e.strerror if isinstance(e, OSError) else str(e)
+            print("warning: the log is incomplete (%s). %s was sent all the same; its outcome follows."
+                  % (why, entry["operation"]), file=sys.stderr)
 
 
 def redact_path(path):
@@ -185,7 +195,7 @@ def exchange(target, method, path, headers, body, timeout, limit):
     try:
         try:
             conn.connect()
-        except (OSError, ssl.SSLError) as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             raise TransportError("cannot connect: %s" % type(e).__name__, False) from None
         sock = conn.sock
 

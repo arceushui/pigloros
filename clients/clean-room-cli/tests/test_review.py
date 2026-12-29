@@ -2,9 +2,13 @@
 import copy
 import json
 import os
+import shutil
+import unittest
 from unittest import mock
 
-from pigloros_client import api, blake3
+from pigloros_client import api, blake3, transport
+from pigloros_client.errors import ClientError
+from pigloros_client.pending import Pending
 from pigloros_client.export import MANIFEST_DOMAIN, MEMBER_DOMAIN
 
 from .stub import StubCase, example, from_example
@@ -123,6 +127,77 @@ class LocalFiles(StubCase):
         self.assertEqual(self.run_cli("pending", "drop", entry["key"]).code, 0)
         self.assertEqual(self.run_cli(*CREATE).code, 0)
 
+    def test_no_unusable_record_lets_the_request_go_out_under_a_new_key(self):
+        def cut_short(path):
+            with open(path, "r+") as handle:
+                handle.truncate(20)
+
+        def emptied(path):
+            os.truncate(path, 0)
+
+        def linked(path):
+            os.replace(path, os.path.join(self.tmp, "moved"))
+            os.symlink(os.path.join(self.tmp, "moved"), path)
+
+        def dangling(path):
+            os.remove(path)
+            os.symlink(os.path.join(self.tmp, "nowhere"), path)
+
+        def writable(path):
+            os.chmod(path, 0o622)
+
+        def unreadable(path):
+            os.chmod(path, 0)
+
+        def directory(path):
+            os.remove(path)
+            os.mkdir(path)
+
+        def moved_elsewhere(path):
+            with open(path) as handle:
+                entry = json.load(handle)
+            with open(path, "w") as handle:
+                json.dump(dict(entry, path="/v1/option-specs"), handle)
+
+        for damage in (cut_short, emptied, linked, dangling, writable, unreadable, directory, moved_elsewhere):
+            with self.subTest(damage=damage.__name__):
+                shutil.rmtree(os.path.join(self.tmp, "state"), ignore_errors=True)
+                self.stub.requests.clear()
+                _, path = self.leave_unsettled()
+                damage(path)
+                for argv in (CREATE, CREATE + ["--key", "another"], ERASE):
+                    result = self.run_cli(*argv)
+                    self.assertEqual(result.code, 2, result.err)
+                    self.assertIn("may be this request", result.err)
+                self.assertEqual([r.method for r in self.stub.requests if r.method == "POST"], ["POST"])
+
+    def test_a_state_folder_that_is_a_link_or_open_to_others_is_refused(self):
+        real = os.path.join(self.tmp, "real")
+        os.mkdir(real, 0o700)
+        state = os.path.join(self.tmp, "state")
+        os.symlink(real, state)
+        for given in (state, state + "/", state + "/.", state + "/x/.."):
+            with self.subTest(given=given[len(self.tmp):]):
+                for argv in (["pending", "list"], CREATE):
+                    result = self.run_cli(*argv, "--state-dir", given)
+                    self.assertEqual(result.code, 2, result.err)
+        os.remove(state)
+        os.mkdir(state)
+        os.chmod(state, 0o777)
+        self.assertEqual(self.run_cli("pending", "list").code, 2)
+        self.assertEqual(self.run_cli(*CREATE).code, 2)
+        self.assertEqual(self.stub.requests, [])
+        self.assertEqual(os.listdir(real) + os.listdir(state), [])
+
+    def test_the_state_folder_is_made_private_under_any_umask(self):
+        old = os.umask(0o002)
+        try:
+            self.leave_unsettled()
+        finally:
+            os.umask(old)
+        self.assertEqual(self.mode(os.path.join(self.tmp, "state")), 0o700)
+        self.assertEqual(len(self.rows()), 1)
+
     def test_erasure_removes_damaged_and_half_written_files_but_not_link_targets(self):
         folder, _ = self.leave_unsettled()
         outside = self.file("outside", "keep me")
@@ -191,7 +266,8 @@ class SavingExports(StubCase):
         readable = os.path.join(self.tmp, "readable")
         os.mkdir(readable)
         os.chmod(readable, 0o755)
-        for path in (self.dir, self.dir + "/", readable):
+        for path in (self.dir, self.dir + "/", self.dir + "/.", self.dir + "//./", self.dir + "/sub/..",
+                     readable):
             with self.subTest(path=path[len(self.tmp):]):
                 self.assertEqual(self.save(path).code, 2)
         self.assertEqual(self.stub.requests, [])
@@ -276,6 +352,39 @@ class Gateway(StubCase):
             self.assertEqual(result.code, 9, result.err)
             self.assertEqual(len(self.stub.sent("getProjection")), 1)
             self.assertIn("INCOMPLETE", " ".join(result.doc["notes"]))
+
+
+class UrlsAndLogs(StubCase):
+    def test_unusable_urls_are_usage_errors(self):
+        for url in ("http://[::1", "http://[abc]", "http://127.0.0.1:0", "http://127.0.0.1:",
+                    "http://127.0.0.1:70000", "http://127.0.0.1:x", "http://local host", "ftp://localhost"):
+            with self.subTest(url=url):
+                result = self.run_cli("--url", url, "session", "show", retries=0)
+                self.assertEqual(result.code, 2, result.err)
+                self.assertNotIn("internal", result.err)
+
+    def full_disk(self):
+        """Opening the log works; every write to it fails as on a full disk."""
+        return mock.patch.object(transport.Log, "open", lambda log: os.open("/dev/full", os.O_WRONLY))
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_a_log_that_cannot_be_written_does_not_hide_the_answer(self):
+        log = os.path.join(self.tmp, "log")
+        for argv, member in ((["timeline", "create"], "id"), (CREATE, "id")):
+            with self.subTest(argv=argv[0]), self.full_disk():
+                result = self.run_cli("--log", log, *argv)
+                self.assertEqual(result.code, 0, result.err)
+                self.assertTrue(result.doc["data"][member])
+                self.assertIn("the log is incomplete", result.err)
+        self.assertEqual(self.pending(), [])
+
+    def test_a_record_that_cannot_be_removed_does_not_hide_the_answer(self):
+        fault = ClientError("cannot remove the record", 2)
+        with mock.patch.object(Pending, "drop", side_effect=fault):
+            result = self.run_cli(*CREATE)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertTrue(result.doc["data"]["id"])
+        self.assertIn("succeeded, but", result.err)
 
 
 class Walkthrough(StubCase):

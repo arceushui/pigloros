@@ -217,7 +217,7 @@ class Client:
         entry, earlier_unknown = None, False
         if op.keyed:
             actor = self.actor or ""
-            self.pending.refuse_doubtful(self.target.url, actor, key, name, path)
+            self.pending.refuse_doubtful()
             if key is None:
                 found = self.pending.find_same(self.target.url, actor, name, path, text)
                 if found:
@@ -372,9 +372,14 @@ class Client:
                 # An identical request cannot change which versions are supported.
                 again = again and p["code"] != "unsupported-version"
             else:
-                if entry:
-                    self.pending.drop(entry)
-                self._observe(name, a.data)
+                # The Gateway has answered: no local fault may now hide what it said.
+                try:
+                    if entry:
+                        self.pending.drop(entry)
+                    self._observe(name, a.data)
+                except (ClientError, OSError) as e:
+                    print("warning: %s succeeded, but the state directory could not be updated: %s"
+                          % (name, safe_text(e, 300)), file=sys.stderr)
                 return Result(a.status, a.data, a.size)
 
             if again and number <= self.retries:
@@ -396,7 +401,7 @@ class Client:
             p = a.problem
             # A 4xx settles only while every send of this key was answered.
             if entry and not unknown:
-                self.pending.drop(entry)
+                self._forget(entry)
             note = "Retry after %d seconds." % a.retry_after if a.retry_after is not None else ""
             if write and unknown:
                 code = EXIT_UNKNOWN
@@ -413,13 +418,20 @@ class Client:
         if write and unknown:
             note = " " + self._unknown_note(op, entry)
         elif entry:
-            self.pending.drop(entry)  # nothing was ever sent
+            self._forget(entry)  # nothing was ever sent
         if a.version:
             raise ClientError("%s: %s.%s" % (name, a.bad, note), EXIT_UNSUPPORTED)
         if a.bad:
             raise ClientError("%s: unacceptable answer: %s.%s" % (name, a.bad, note), EXIT_BAD_ANSWER)
         code = EXIT_UNKNOWN if write and unknown else EXIT_UNREACHABLE
         raise ClientError("%s: %s.%s" % (name, a.transport, note), code)
+
+    def _forget(self, entry):
+        """Drop a settled record; failing to must not replace the outcome being reported."""
+        try:
+            self.pending.drop(entry)
+        except ClientError as e:
+            print("warning: %s" % e, file=sys.stderr)
 
     def _unknown_note(self, op, entry):
         if entry:

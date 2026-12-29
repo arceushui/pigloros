@@ -18,7 +18,7 @@ The operator gives you two ids: your **actor id** and, for rooms, a **consent re
     python3 -I pigloros.py session context
 
 The Gateway address is `http://127.0.0.1:8080`; change it with `--url` or `PIGLOROS_URL`. It must
-be on this computer (`localhost`, `127.0.0.1` or `::1`): the API has no login, so the client sends
+be on this computer (`localhost`, `127.0.0.1` or `::1`; a port, if given, is 1 to 65535): the API has no login, so the client sends
 nothing to another host, over HTTP or HTTPS. Only `host health` and `ledger show`, which are public
 and name nobody, may ask another host.
 
@@ -158,16 +158,21 @@ the command afterwards could then do it twice.
 Unsettled requests are kept in `~/.local/state/pigloros-client/pending/` (or `--state-dir`),
 readable only by you. They hold what you sent, never a credential or an answer. Records that are
 links, too large, or changed since the client wrote them are not used. `pending list` shows them as
-`damaged`; while one might be the request you are making, nothing is sent. Check whether it was
-committed, then `pending drop` its key or file name. `pending retry` also refuses records written
-by an earlier version of this client; run the original command again instead, which reuses the key.
+`damaged`. While there is **any** such record, no request with an Idempotency-Key is sent, whatever
+it is: the record may be that very request, and a new key could do it twice. Check whether it was
+committed, then `pending drop` its file name (or key, if `pending list` can show it).
+`pending retry` also refuses records written by an earlier version of this client; run the original command again instead, which reuses the key.
+
+The state folder must be yours, not a symbolic link and not writable by others (`chmod go-w`);
+otherwise every command stops with exit 2 before anything is sent. Neither it nor an export folder
+may be written with `..` after a name.
 
 **After an erasure** reports that clients must drop their copies, **every** unsettled request is
-dropped, whoever it was for, with any damaged or half-written file beside it. To notice an erasure
+dropped, whoever it was for, with any damaged or half-written file beside it. One of them may
+have been committed, so repeating its command can do it twice. To notice an erasure
 made between two runs, the state folder keeps one number per Gateway, the last
 `redaction_generation` seen (`seen.json`). It is noticed when you run `session context`,
-`erasure status` or `export get`. One of them may have been committed, so repeating its command can do
-it twice.
+`erasure status` or `export get`.
 
 ## Privacy and credentials
 
@@ -181,7 +186,9 @@ it twice.
   answers of protected operations, so for those the log holds the request's method, path,
   headers and size, and the answer's status and size (plus the id and revision of what you made).
   Full bodies are logged only for `host health` and `ledger show`. The log must be a new file or
-  your own file that others cannot read (`chmod 600`), not a link; otherwise nothing is sent.
+  your own file that others cannot read (`chmod 600`), not a link; otherwise nothing is sent. If
+  writing it fails later (a full disk), a warning says the log is incomplete, and the command still
+  prints the answer and ends with its usual exit code.
 - The only answers the client saves are those you ask for with `export save`. `export member`
   prints one member as base64.
 

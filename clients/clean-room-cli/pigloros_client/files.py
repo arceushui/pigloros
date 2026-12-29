@@ -7,6 +7,23 @@ class Unsafe(Exception):
     """The path is not a file or directory this client will trust. The text says why."""
 
 
+def plain(path):
+    """path without the endings that make lstat() follow a link: "x/", "x/.", "x/y/..".
+
+    Raises Unsafe for a ".." after a name, which can lead through a link unseen.
+    """
+    if not path:
+        raise Unsafe("the path is empty")
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    named = False
+    for part in parts:
+        if part != "..":
+            named = True
+        elif named:
+            raise Unsafe('the path has ".." after a name; write it without')
+    return ("/" if path.startswith("/") else "") + "/".join(parts) or "."
+
+
 def check(info, kind, forbidden):
     if stat.S_ISLNK(info.st_mode):
         raise Unsafe("it is a symbolic link")

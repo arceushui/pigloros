@@ -20,8 +20,8 @@ GONE = ("deleted", "not-found-or-unavailable")
 
 def check_directory(directory):
     """Refuse before any request: nothing overwritten, nothing written where others look."""
-    directory = directory.rstrip("/") or "/"  # a trailing slash would follow a link
     try:
+        directory = files.plain(directory)
         files.check(os.lstat(directory), stat.S_ISDIR, 0o077)
         if os.listdir(directory):
             raise UsageError("the export directory must be new or empty")
@@ -76,7 +76,7 @@ def _read(client, export_id, listed):
 
 def _write(directory, fetched):
     try:
-        directory = directory.rstrip("/") or "/"
+        directory = files.plain(directory)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         # Check again what is open now, and write inside exactly that directory.
         folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

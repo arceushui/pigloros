@@ -36,7 +36,27 @@ class Pending:
         ident = "\0".join([entry["base"], entry["actor"] or "", entry["key"]])
         return os.path.join(self.directory, hashlib.sha256(ident.encode("utf-8", "replace")).hexdigest() + ".json")
 
+    def check(self):
+        """Refuse a state directory that is a link, not ours, or that others can write."""
+        try:
+            self.state = files.plain(self.state)
+            self.directory = os.path.join(self.state, "pending")
+            files.check(os.lstat(self.state), stat.S_ISDIR, 0o022)
+        except FileNotFoundError:
+            return
+        except files.Unsafe as e:
+            raise ClientError("not using the state directory: %s" % e, EXIT_USAGE) from None
+        except OSError as e:
+            raise ClientError("cannot use the state directory: %s" % e.strerror, EXIT_USAGE) from None
+
+    def _make(self, directory):
+        # One at a time: makedirs gives only the last directory the mode asked for.
+        os.makedirs(self.state, mode=0o700, exist_ok=True)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        self.check()
+
     def _names(self):
+        self.check()
         try:
             files.check(os.lstat(self.directory), stat.S_ISDIR, 0o022)
             return sorted(os.listdir(self.directory))
@@ -88,16 +108,17 @@ class Pending:
     def entries(self):
         return self.scan()[0]
 
-    def refuse_doubtful(self, base, actor, key, op, path):
-        """A damaged record may be this very request: a new key could commit it twice."""
-        wanted = os.path.basename(self._path({"base": base, "actor": actor, "key": key})) if key else None
-        for name, entry, wrong in self.scan()[1]:
-            same = entry is not None and (entry["base"], entry["actor"]) == (base, actor) and (
-                (entry["op"], entry["path"]) == (op, path))
-            if same or name == wanted:
-                raise ClientError("not sent: pending record %s may be this request, but %s. Check whether "
-                                  "it committed, then 'pending drop %s'." % (safe_text(name, 80), wrong,
-                                                                          safe_text(name, 80)), EXIT_USAGE)
+    def refuse_doubtful(self):
+        """Send no keyed request while a record cannot be trusted.
+
+        It may be this very request, and a new key would commit it twice. Its
+        content cannot say that it is not: it is unreadable or was changed.
+        """
+        for name, _, wrong in self.scan()[1]:
+            name = safe_text(name, 80)
+            raise ClientError("not sent: pending record %s cannot be used (%s) and may be this request. "
+                              "Check whether it committed, then 'pending drop %s'."
+                              % (name, wrong, name), EXIT_USAGE)
 
     def find_same(self, base, actor, op, path, body):
         for e in self.entries():
@@ -122,7 +143,7 @@ class Pending:
                               "(see 'pending list')", EXIT_USAGE)
         entry["check"] = checksum(entry)
         try:
-            os.makedirs(self.directory, mode=0o700, exist_ok=True)
+            self._make(self.directory)
             self._names()  # the folder itself must be trustworthy
             self._write(self._path(entry), entry)
         except OSError as e:
@@ -148,6 +169,9 @@ class Pending:
             os.remove(os.path.join(self.directory, name))
         except FileNotFoundError:
             pass
+        except OSError as e:
+            raise ClientError("cannot remove %s from the pending folder: %s"
+                              % (safe_text(name, 80), e.strerror), EXIT_USAGE) from None
 
     def drop(self, entry):
         self.remove(os.path.basename(self._path(entry)))
@@ -164,9 +188,8 @@ class Pending:
                 try:
                     self.remove(name)
                     count += 1
-                except OSError as e:
-                    print("warning: could not remove %s from the state directory: %s"
-                          % (safe_text(name, 80), e.strerror), file=sys.stderr)
+                except ClientError as e:
+                    print("warning: %s" % e, file=sys.stderr)
         return count
 
     # ----- the last redaction_generation seen ----------------------------------
@@ -196,7 +219,7 @@ class Pending:
             return
         seen[base] = generation
         try:
-            os.makedirs(self.state, mode=0o700, exist_ok=True)
+            self._make(self.state)
             self._write(os.path.join(self.state, "seen.json"), seen)
         except OSError as e:
             print("warning: cannot write to the state directory: %s" % e.strerror, file=sys.stderr)

@@ -728,6 +728,7 @@ def run(argv, secrets):
                     transport.Log(option("log", None), secrets), secrets,
                     timeout=timeout, retries=retries, max_wait=option("max_wait", 60.0))
     client.log.check()
+    client.pending.check()
     context = Context(client, Output(client, secrets, sys.stdout))
     try:
         return args.func(context, args)
