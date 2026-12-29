@@ -604,18 +604,18 @@ async fn an_export_of_sealed_events_is_built_within_its_budget() {
         append_notes(&gateway, count - held).await;
         held = count;
         let key = format!("k-{count}");
-        let permit = consented(&gateway).await;
         let started = Instant::now();
-        let admitted = gateway.admit_subject_export(permit, &key, EVENTS).await;
+        let admitted = gateway
+            .admit_subject_export(consented(&gateway).await, &key, EVENTS)
+            .await;
         let admitting = started.elapsed();
         let mut reading = Duration::ZERO;
         let mut read = Err("not admitted".to_owned());
         if let Ok(receipt) = &admitted {
-            let permit = rooted(&gateway).await;
             let started = Instant::now();
             read = admitted_export(
                 gateway
-                    .read_subject_export(permit, receipt.export_id, None)
+                    .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
                     .await,
             )
             .map(drop);

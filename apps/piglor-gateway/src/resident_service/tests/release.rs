@@ -705,14 +705,14 @@ async fn works_anew_after(gone: Gone) -> TestResult {
         let serving = released.serve()?;
         let claim = stored(&serving.gateway, old).await?;
         let parent = claim.record.parent_cut.timeline_id;
-        if let Gone::Erased = gone {
+        if matches!(gone, Gone::Erased) {
             let receipt = erase(&serving.app).await?;
             frozen(&serving.app, &receipt).await?;
         }
         serving.stop().await.map(|()| parent)
     };
     let parent = TimelineId::from_ulid(asked?);
-    if let Gone::KeyFileLost = gone {
+    if matches!(gone, Gone::KeyFileLost) {
         fs::remove_file(released.host.key_file_path())?;
         let database = &released.host.world.fixture.path;
         released

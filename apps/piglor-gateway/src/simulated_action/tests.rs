@@ -1548,6 +1548,7 @@ async fn a_client_write_after_a_migration_is_answered_as_a_stale_binding() -> Te
         .header("idempotency-key", "signal")
         .body(Body::from(signal.to_string()))?;
     let response = served.app.clone().oneshot(request).await?;
+    drop(served);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let marked = response.extensions().get::<ModeBindingStaleResponseV1>();
     assert!(marked.is_some());

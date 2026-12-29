@@ -153,7 +153,7 @@ async fn run_member(lab: &LabV1, size: SizeV1) -> TestResult<TimesV1> {
         match must(times.timed("suffix", member.suffix_step()).await) {
             SuffixOutcomeV1::Paused { .. } => {}
             SuffixOutcomeV1::Completed(_) => break,
-            other => return Err(format!("{other:?}").into()),
+            other @ SuffixOutcomeV1::Failed { .. } => return Err(format!("{other:?}").into()),
         }
     }
     if let Some(rows) = size.graph_rows {
@@ -207,6 +207,7 @@ async fn a_fork_runs_and_is_checked_in_commands_that_let_others_in() -> TestResu
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let pages = payload_pages(&lab.path()?, fork_timeline(&lab, 0)?)?;
+    drop(lab);
 
     // Another request is served between two commands of the final check.
     let checks = times.of("check").count();

@@ -85,22 +85,26 @@ fn refused_as_full((status, answer): (StatusCode, Value)) {
 /// Fill the store: a room, a Timeline and as many Timelines as it then takes.
 /// Gives the uris that read the room and the first Timeline.
 async fn filled(host: &Host) -> TestResult<[String; 2]> {
-    let serving = host.serve()?;
-    serving.person_key(actor()?).await?;
-    let room_id = created(room(&serving, "old-room").await?)?;
-    let first = created(timeline(&serving, "old-timeline").await?)?;
-    // The host began with roots of its own, so it takes fewer than the limit.
-    for made in 0..MAX_TIMELINES {
-        let answer = timeline(&serving, &format!("fill-{made}")).await?;
-        if answer.0 != StatusCode::CREATED {
-            break;
+    let filling = {
+        let serving = host.serve()?;
+        let person = actor()?;
+        serving.person_key(person).await?;
+        let room_id = created(room(&serving, "old-room").await?)?;
+        let first = created(timeline(&serving, "old-timeline").await?)?;
+        // The host began with roots of its own, so it takes fewer than the limit.
+        for made in 0..MAX_TIMELINES {
+            let answer = timeline(&serving, &format!("fill-{made}")).await?;
+            if answer.0 != StatusCode::CREATED {
+                break;
+            }
         }
-    }
-    refused_as_full(timeline(&serving, "one-too-many").await?);
-    refused_as_full(room(&serving, "room-too-many").await?);
-    let roots = serving.gateway.store.root_count(MAX_TIMELINES).await?;
-    assert_eq!(roots, MAX_TIMELINES);
-    serving.stop().await?;
+        refused_as_full(timeline(&serving, "one-too-many").await?);
+        refused_as_full(room(&serving, "room-too-many").await?);
+        let roots = serving.gateway.store.root_count(MAX_TIMELINES).await?;
+        assert_eq!(roots, MAX_TIMELINES);
+        serving.stop().await.map(|()| (room_id, first))
+    };
+    let (room_id, first) = filling?;
     Ok([
         format!("/v1/scenario-rooms/{room_id}/revisions/1"),
         format!("/v1/timelines/{first}/events"),
@@ -110,7 +114,8 @@ async fn filled(host: &Host) -> TestResult<[String; 2]> {
 /// The old room and Timeline answer as erased ones, and a new room and a new
 /// Timeline can be made.
 async fn makes_anew(serving: &Serving, [old_room, old_timeline]: &[String; 2]) -> TestResult {
-    serving.person_key(actor()?).await?;
+    let person = actor()?;
+    serving.person_key(person).await?;
     for (uri, status) in [
         (old_room, StatusCode::GONE),
         (old_timeline, StatusCode::FORBIDDEN),
