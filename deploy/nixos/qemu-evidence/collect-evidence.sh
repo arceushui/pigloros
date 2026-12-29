@@ -263,6 +263,12 @@ runtime_credentials() {
   done
 }
 
+# The running runtime adds and removes files in its tree, so an entry that vanishes during the
+# listing is skipped. Any other error still stops the collector.
+runtime_tree() {
+  find "${RUNTIME_ROOT}" -ignore_readdir_race -printf '%P\t%y\t%m\n' | sort
+}
+
 # Start the runtime unit for the executable BINARY and wait for READY=1.
 start_runtime() { # BINARY
   systemd-run --quiet --unit="${RUNTIME_UNIT}" --service-type=notify \
@@ -506,7 +512,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     # line itself), and does not stop the collector before it writes the stop status and the log.
     runtime_credentials >"${dir}/runtime-credentials"
     readlink "/proc/$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")/exe" >"${dir}/runtime-exe" || true
-    find "${RUNTIME_ROOT}" -printf '%P\t%y\t%m\n' | sort >"${dir}/runtime-tree"
+    runtime_tree >"${dir}/runtime-tree"
     if [[ ${dir} == daemon/start ]]; then
       capture_describe "${dir}" "${exports}" "$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
     fi

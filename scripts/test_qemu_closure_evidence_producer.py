@@ -457,6 +457,35 @@ class ProducerShellTests(unittest.TestCase):
         self.assertRegex(live, r"^live\t0\t[a-z]+$")
         self.assertRegex(reaped, r"^reaped\t[1-9][0-9]*\tcat: /proc/self/fd/[0-9]+/comm: No such (process|file or directory)$")
 
+    def test_the_runtime_tree_skips_an_entry_that_vanishes_during_the_listing(self):
+        root = self.base / "run-pigloros"
+        records = root / "records"
+        records.mkdir(parents=True)
+        away = self.base / "away"
+        away.mkdir()
+        # The listing exceeds the pipe's buffer, so `find` still has entries to read when `sort`
+        # has its first line.
+        count = 4000
+        for index in range(count):
+            (records / f"{index:0100}").touch()
+        self.shell.stub("sort", f'IFS= read -r line\nmv "{records}"/* "{away}"\n'
+                                '{ printf "%s\\n" "${line}"; cat; } | /usr/bin/sort')
+        listed = self.shell.out(f'RUNTIME_ROOT="{root}"; runtime_tree', COLLECTOR).splitlines()
+        self.assertEqual(len(list(away.iterdir())), count)
+        self.assertRegex(listed[0], r"^\td\t[0-7]+$")
+        self.assertLess(len(listed), count)
+
+    def test_the_runtime_tree_fails_on_a_missing_or_unreadable_directory(self):
+        root = self.base / "run-pigloros"
+        listing = f'RUNTIME_ROOT="{root}"; runtime_tree'
+        self.assertNotEqual(self.shell.run(listing, COLLECTOR).returncode, 0)
+        closed = root / "closed"
+        closed.mkdir(parents=True)
+        self.shell.out(listing, COLLECTOR)
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        self.assertNotEqual(self.shell.run(listing, COLLECTOR).returncode, 0)
+
     def test_a_missing_sysctl_file_stops_the_daemon_case_and_the_boot_record(self):
         missing = self.base / "no-such-sysctl"
         present = self.base / "present-sysctl"
