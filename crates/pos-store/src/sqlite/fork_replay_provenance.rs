@@ -8,6 +8,7 @@ use rusqlite::Connection;
 
 use super::fork_replay_row::{selected_field_with_context, SelectedRowV1};
 use super::{open_fork_intervention, StoredForkRowV1};
+use crate::fork_event_authority::history_open_error;
 use crate::person_seal::{PersonSealerV1, SEALED_RECORD_ROOM};
 use crate::{fork_replay::NativeReadContextV1, ForkEventAuthorityErrorV1 as Error};
 
@@ -172,7 +173,7 @@ pub(super) fn intervention_with_context(
                         child: child.to_string(),
                     };
                     open_fork_intervention(conn, sealer, &event.to_string(), row)
-                        .map_err(|_| Error::CorruptAuthority)
+                        .map_err(|error| history_open_error(&error))
                 })
                 .transpose()
         });

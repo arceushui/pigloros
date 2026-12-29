@@ -2652,3 +2652,146 @@ fn a_sqlite_cell_admission_fails_whole_when_the_key_is_destroyed() {
         &pos_core::CoreError::ErasureAccessFrozen,
     );
 }
+
+/// A key that is destroyed, or a service that is down, at any step of a cell
+/// replay check is answered as such and never as bad evidence. Sealed bytes
+/// that the key refuses to open are bad evidence.
+fn assert_cell_replay_checks_report_key_failures<S>(mut store: S)
+where
+    S: EventStore
+        + GeographicAdmissionAdmin
+        + GeographicAdmissionStore
+        + GeographicReplayVerifier
+        + GeoLocationAdmissionStore
+        + KeyedStoreV1,
+{
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "cell-replay-keys", entity).id();
+    store
+        .install_geo_cell_admission_fence(timeline, entity, admission_fence(timeline, entity, 13))
+        .test_ok();
+    let accepted = store.admit(request(timeline, entity)).test_ok();
+    let GeographicAdmissionOutcome::Accepted {
+        persisted_event,
+        event_id,
+        event_seq,
+        snapshot_id,
+        snapshot_hash,
+    } = accepted
+    else {
+        std::panic::resume_unwind(Box::new("the cell was not admitted"));
+    };
+    let evidence = GeographicReplayEvidenceV1::new(
+        timeline,
+        event_id,
+        event_seq,
+        persisted_event.payload_hash,
+        snapshot_id,
+        snapshot_hash,
+    );
+    let head = |store: &S| -> Result<pos_core::Seq, Box<dyn std::error::Error>> {
+        Ok(store.protected_logical_head(timeline)?)
+    };
+    let verify = |store: &mut S| store.verify_geo_cell_event(evidence.clone());
+    for (failure, expected) in [
+        (
+            PersonSealErrorV1::Unavailable,
+            pos_core::CoreError::ErasureContainmentUnavailable,
+        ),
+        (
+            PersonSealErrorV1::KeyNotActive,
+            pos_core::CoreError::ErasureAccessFrozen,
+        ),
+    ] {
+        let ((), refused) = fails_whole_with(&mut store, failure, head, verify).test_ok();
+        assert!(!refused.is_empty());
+        for error in &refused {
+            assert_eq!(
+                std::mem::discriminant(error),
+                std::mem::discriminant(&expected),
+                "{error:?}"
+            );
+        }
+    }
+    // The last use of the key opens the Event.
+    let refusal = PersonSealErrorV1::Refused;
+    let ((), refused) = fails_whole_with(&mut store, refusal, head, verify).test_ok();
+    assert!(matches!(
+        refused.last(),
+        Some(pos_core::CoreError::GeographicAdmissionValidationFailed)
+    ));
+}
+
+#[test]
+fn a_memory_cell_replay_check_reports_a_key_failure() {
+    assert_cell_replay_checks_report_key_failures(MemoryStore::new());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_cell_replay_check_reports_a_key_failure() {
+    assert_cell_replay_checks_report_key_failures(SqliteStore::open_in_memory().test_ok());
+}
+
+/// Cell bytes that were altered after sealing, with the stored hash following
+/// them, are bad evidence: only the key can tell.
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_cell_replay_check_reports_altered_sealed_bytes_as_bad_evidence() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let mut store = gated(SqliteStore::open(path).test_ok());
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "altered-cell-bytes", entity).id();
+    store
+        .install_geo_cell_admission_fence(timeline, entity, admission_fence(timeline, entity, 13))
+        .test_ok();
+    let accepted = store.admit(request(timeline, entity)).test_ok();
+    let GeographicAdmissionOutcome::Accepted {
+        persisted_event,
+        event_id,
+        event_seq,
+        snapshot_id,
+        snapshot_hash,
+    } = accepted
+    else {
+        std::panic::resume_unwind(Box::new("the cell was not admitted"));
+    };
+    let evidence = GeographicReplayEvidenceV1::new(
+        timeline,
+        event_id,
+        event_seq,
+        persisted_event.payload_hash,
+        snapshot_id,
+        snapshot_hash,
+    );
+    store.verify_geo_cell_event(evidence.clone()).test_ok();
+
+    let inspection = rusqlite::Connection::open(path).test_ok();
+    let mut payload: Vec<u8> = inspection
+        .query_row(
+            "SELECT payload FROM events WHERE event_id = ?1",
+            [event_id.to_string()],
+            |row| row.get(0),
+        )
+        .test_ok();
+    let last = payload.last_mut().test_ok();
+    *last ^= 1;
+    let altered = pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(payload.clone()));
+    assert_eq!(
+        inspection
+            .execute(
+                "UPDATE events SET payload = ?1, payload_hash = ?2 WHERE event_id = ?3",
+                rusqlite::params![payload, altered.as_bytes().as_slice(), event_id.to_string()],
+            )
+            .test_ok(),
+        1
+    );
+    assert!(matches!(
+        store.verify_geo_cell_event(evidence),
+        Err(pos_core::CoreError::GeographicAdmissionValidationFailed)
+    ));
+}

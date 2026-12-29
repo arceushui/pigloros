@@ -1811,6 +1811,10 @@ type NodeListV1 = Result<Vec<Option<DependencyNodeRecordV1>>, CoreError>;
 /// One entry per requested digest, or the store's fault.
 type BoundListV1 = Result<Vec<Option<BoundFactualNodeV1>>, CoreError>;
 
+/// A node row with its request index and the `seq` and key columns of its
+/// Event binding, if it is bound.
+type BoundRowV1 = (usize, NodeRowV1, Option<(i64, KeyColumnsV1)>);
+
 /// Reads one row of a statement.
 type RowReaderV1<T> = fn(&Row<'_>) -> rusqlite::Result<T>;
 
@@ -1840,7 +1844,7 @@ const SPLIT_SQL: &str = "SELECT tick FROM (
 /// `ON` clause it is still an inner join.
 const EVENT_NODES_SQL: &str = "SELECT n.tick, n.scheduler_position, n.owner_id,
             n.output_ordinal, n.schema_id, n.artifact_digest, n.class, n.origin,
-            n.sealed, n.record_tick, n.record_position, j.key
+            n.sealed, n.record_tick, n.record_position, j.key, e.key_person, e.key_epoch
      FROM json_each(?1) AS j
      CROSS JOIN counterfactual_dependency_event_nodes AS e
        ON e.timeline_id = ?2 AND e.seq = j.value AND e.tick <= ?3
@@ -1858,7 +1862,8 @@ const EVENT_NODES_SQL: &str = "SELECT n.tick, n.scheduler_position, n.owner_id,
 /// build.
 const DIGEST_NODES_SQL: &str = "SELECT n.tick, n.scheduler_position, n.owner_id,
             n.output_ordinal, n.schema_id, n.artifact_digest, n.class, n.origin,
-            n.sealed, n.record_tick, n.record_position, j.key, b.seq
+            n.sealed, n.record_tick, n.record_position, j.key, b.seq,
+            b.key_person, b.key_epoch
      FROM json_each(?1) AS j
      CROSS JOIN counterfactual_dependency_nodes AS n
        ON n.timeline_id = ?2 AND n.generation = ?4
@@ -2217,9 +2222,27 @@ fn indexed_node_row(row: &Row<'_>) -> rusqlite::Result<(usize, NodeRowV1)> {
         .and_then(|slot| node_row(row).map(|node| (slot as usize, node)))
 }
 
-/// A node row with its request index and the bound `seq`, if any.
-fn bound_node_row(row: &Row<'_>) -> rusqlite::Result<(usize, NodeRowV1, Option<i64>)> {
-    indexed_node_row(row).and_then(|(slot, node)| row.get(12).map(|seq| (slot, node, seq)))
+/// The key columns of the Event binding that a statement joined, from
+/// `first`.
+fn binding_key(row: &Row<'_>, first: usize) -> rusqlite::Result<KeyColumnsV1> {
+    row.get(first)
+        .and_then(|person| row.get(first + 1).map(|epoch| (person, epoch)))
+}
+
+/// A node row with its request index and the key columns of its binding.
+fn event_node_row(row: &Row<'_>) -> rusqlite::Result<(usize, NodeRowV1, KeyColumnsV1)> {
+    indexed_node_row(row)
+        .and_then(|(slot, node)| binding_key(row, 12).map(|named| (slot, node, named)))
+}
+
+/// A node row with its request index and, if it is bound, the `seq` and the
+/// key columns of its binding.
+fn bound_node_row(row: &Row<'_>) -> rusqlite::Result<BoundRowV1> {
+    indexed_node_row(row).and_then(|(slot, node)| {
+        row.get::<_, Option<i64>>(12).and_then(|seq| {
+            binding_key(row, 13).map(|named| (slot, node, seq.map(|seq| (seq, named))))
+        })
+    })
 }
 
 /// The nodes bound to the requested `seq`s in a segment, by one statement.
@@ -2235,11 +2258,13 @@ fn event_batch(
     let list = json_array(texts);
     let (timeline, bound) = (&segment.set.timeline, segment.tick_bound);
     let query = (list, timeline, bound, PREFIX_GENERATION);
-    all_rows(read.conn, EVENT_NODES_SQL, query, indexed_node_row).and_then(|stored| {
+    all_rows(read.conn, EVENT_NODES_SQL, query, event_node_row).and_then(|stored| {
         stored
             .into_iter()
-            .map(|(slot, row)| {
-                decode_factual_node(read, &segment.set, row).map(|node| (slot, node))
+            .map(|(slot, row, named)| {
+                read.row_key(segment.set.owner, &named)
+                    .and_then(|_| decode_factual_node(read, &segment.set, row))
+                    .map(|node| (slot, node))
             })
             .collect()
     })
@@ -2273,9 +2298,14 @@ fn digest_batch(
     stored.and_then(|stored| {
         stored
             .into_iter()
-            .map(|(slot, row, seq)| {
+            .map(|(slot, row, binding)| {
                 let node = decode_factual_node(read, &segment.set, row);
-                let bound_at = seq.map(stored_seq).transpose();
+                let bound_at = binding
+                    .map(|(seq, named)| {
+                        read.row_key(segment.set.owner, &named)
+                            .and_then(|_| stored_seq(seq))
+                    })
+                    .transpose();
                 node.and_then(|held| bound_at.map(|at| (slot, (held, at))))
             })
             .collect()

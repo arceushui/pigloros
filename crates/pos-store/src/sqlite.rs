@@ -135,7 +135,7 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, history_key_error,
+    classified_event_matches_operation, fork_append_request, history_key_error, history_open_error,
     permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
     AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
@@ -1954,7 +1954,9 @@ impl SqliteStore {
         request_digest: Hash,
     ) -> Result<Option<ForkClassifiedAppendReceiptV1>, ForkEventAuthorityErrorV1> {
         sqlite_fork_append_operation(&self.conn, &self.sealer(), operation_id)
-            .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)
+            .map_err(|error| {
+                history_key_error(&error).unwrap_or(ForkEventAuthorityErrorV1::StorageIndeterminate)
+            })
             .and_then(|operation| {
                 operation
                     .map(|operation| {
@@ -5849,7 +5851,8 @@ impl GeographicAdmissionStore for SqliteStore {
 impl GeographicReplayVerifier for SqliteStore {
     #[allow(clippy::too_many_lines)]
     fn verify_geo_cell_event(&self, evidence: GeographicReplayEvidenceV1) -> Result<(), CoreError> {
-        let events = self.read_own_events(
+        let events = Self::read_own_events_on(
+            &self.conn,
             evidence.timeline(),
             evidence.event_seq(),
             Some(evidence.event_seq()),
@@ -5860,14 +5863,23 @@ impl GeographicReplayVerifier for SqliteStore {
         else {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
+        // The stored columns are checked before the payload is opened.
         if event.event_type.as_str() != pos_core::GEOGRAPHIC_CELL_EVENT_TYPE
             || event.schema_version != SchemaVersion::V1
-            || event.payload_hash != evidence.event_payload_hash()
             || self.hasher.hash_payload(&event.payload) != event.payload_hash
         {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
-        let observation = GeographicObservationV1::decode(&event.payload)
+        let header = event_header(evidence.timeline(), &event);
+        let Some(payload) =
+            Self::open_event_row_on(&self.conn, &self.sealer(), &header, &event.payload)?
+        else {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        };
+        if self.hasher.hash_payload(&payload) != evidence.event_payload_hash() {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        }
+        let observation = GeographicObservationV1::decode(&payload)
             .map_err(|_| CoreError::GeographicAdmissionValidationFailed)?;
         if observation.snapshot_id() != evidence.snapshot_id()
             || observation.snapshot_hash() != evidence.snapshot_hash()
@@ -13244,7 +13256,9 @@ impl ForkEventProvenanceAuthorityPortV1 for SqliteStore {
         sqlite_validate_classified_permit(&self.conn, self.hasher.as_ref(), permit)?;
         let sealer = self.sealer();
         let Some(operation) = sqlite_fork_append_operation(&self.conn, &sealer, operation_id)
-            .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)?
+            .map_err(|error| {
+                history_key_error(&error).unwrap_or(ForkEventAuthorityErrorV1::StorageIndeterminate)
+            })?
         else {
             return Ok(None);
         };
@@ -14200,7 +14214,7 @@ fn sqlite_fork_suffix_rows(
                             })
                             .transpose()
                             .map(|fop1| (event_id, local_seq, fop1))
-                            .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
+                            .map_err(|error| history_open_error(&error))
                     },
                 )
                 .collect()
@@ -14779,30 +14793,40 @@ fn sqlite_classified_event(
     let child_timeline_id = operation.input().child_timeline_id;
     let logical_seq = operation.input().logical_seq;
     // Any unreadable prefix or Event row, and any Event not exactly bound to
-    // this FOP1, is corrupt authority.
+    // this FOP1, is corrupt authority. A key that is gone or can't be used
+    // keeps its own error.
     read_origin_prefix(conn, child_timeline_id)
         .ok()
         .and_then(|prefix| {
-            logical_seq.checked_sub(prefix).and_then(|local_seq| {
-                SqliteStore::read_own_events_limited_on(
-                    conn,
-                    child_timeline_id,
-                    Seq::from_u64(local_seq),
-                    Some(Seq::from_u64(local_seq)),
-                    Some(1),
-                    None,
-                    u64::MAX,
-                )
-                .and_then(|events| {
-                    SqliteStore::open_own_events_on(conn, sealer, hasher, child_timeline_id, events)
-                })
-                .ok()
-                .and_then(|mut events| events.pop())
-                .and_then(|event| SqliteStore::logical_event(prefix, event).ok())
+            logical_seq
+                .checked_sub(prefix)
+                .map(|local_seq| (prefix, Seq::from_u64(local_seq)))
+        })
+        .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+        .and_then(|(prefix, local_seq)| {
+            SqliteStore::read_own_events_limited_on(
+                conn,
+                child_timeline_id,
+                local_seq,
+                Some(local_seq),
+                Some(1),
+                None,
+                u64::MAX,
+            )
+            .and_then(|events| {
+                SqliteStore::open_own_events_on(conn, sealer, hasher, child_timeline_id, events)
+            })
+            .map_err(|error| history_open_error(&error))
+            .and_then(|mut events| {
+                events
+                    .pop()
+                    .and_then(|event| SqliteStore::logical_event(prefix, event).ok())
+                    .filter(|event| {
+                        event.id == operation.input().event_id && event.seq.as_u64() == logical_seq
+                    })
+                    .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
             })
         })
-        .filter(|event| event.id == operation.input().event_id && event.seq.as_u64() == logical_seq)
-        .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
 }
 
 /// Read the committed Event for one FOP1 and revalidate its full provenance.
@@ -14980,7 +15004,7 @@ fn sqlite_scoped_intervention(
         fork_replay_provenance::intervention_with_context(conn, sealer, child, event, context)
     } else {
         sqlite_intervention_admission(conn, sealer, child, event)
-            .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
+            .map_err(|error| history_open_error(&error))
     }
 }
 

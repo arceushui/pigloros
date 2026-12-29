@@ -3501,3 +3501,45 @@ fn a_corrupt_stored_tick_is_not_a_last_committed_tick() {
         Err(StoreError::CorruptState)
     );
 }
+
+/// An Event binding of an owned Timeline that names another key, or none, is
+/// refused by both reads that join it.
+#[test]
+fn a_binding_that_does_not_name_its_timelines_key_is_refused() {
+    let other = EntityId::new().to_string();
+    for change in [
+        "key_person = NULL, key_epoch = NULL".to_owned(),
+        format!("key_person = '{other}'"),
+        "key_epoch = 2".to_owned(),
+    ] {
+        let directory = ok(tempdir());
+        let path = directory.path().join("owned.db");
+        let mut store = open(&path);
+        let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+        let root = ok(store.create_timeline_with_meta(meta)).id();
+        let events: Vec<EventDraft> = (0..4).map(|value| draft(value, "factual")).collect();
+        assert_ok(store.append(root, &events));
+        let ticks = [seeded_tick(ROOT_LANE, 1, OWNER_A, 2, 4)];
+        assert_ok(store.seed_factual_prefix(root, &ticks));
+        let seqs = seq_list(&[2]);
+        let digests = [seeded_digest(ROOT_LANE, 1, 1)];
+        assert_eq!(ok(store.nodes_for_committed_events(root, &seqs)).len(), 1);
+        assert_eq!(ok(store.nodes_by_digest(root, &digests)).len(), 1);
+        drop(store);
+
+        corrupt(&path, "event_nodes", &change, "WHERE seq = 2");
+        let store = open(&path);
+        let by_seq = store.nodes_for_committed_events(root, &seqs).map(drop);
+        let by_digest = store.nodes_by_digest(root, &digests).map(drop);
+        for refused in [by_seq, by_digest] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CoreError::Storage(message))
+                        if message == "a stored row does not name its Timeline's key"
+                ),
+                "{change}: {refused:?}"
+            );
+        }
+    }
+}

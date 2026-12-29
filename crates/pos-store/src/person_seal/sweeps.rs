@@ -11,18 +11,22 @@ use pos_core::{
     CanonicalBytes, CounterfactualDependencyReadPortV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualTickOutcomeV1, DependencyPageRequestV1, DependencyReadScopeV1, EntityId,
     ErasureContainmentGateV1, Event, EventDraft, EventStore, ForkAdmissionOperationResultV1, Kind,
-    Seq, Timeline, TimelineId, TimelineMeta, WallTime, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    PersonSealErrorV1, Seq, Timeline, TimelineId, TimelineMeta, WallTime,
+    MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 
 use crate::classified_fork_fixture::{
     batch, draft, facts, hash, node_record, Authority, Host, Spec, PARENT_CUT, TICK_KIND,
 };
 use crate::fae1_fixture::{pin_policy, request_for, Port, Shape, World};
-use crate::failing_keys::{fails_whole, KeyedStoreV1};
+use crate::failing_keys::{fails_whole, fails_whole_with, KeyedStoreV1};
 use crate::memory::MemoryStore;
 #[cfg(feature = "sqlite")]
 use crate::sqlite::SqliteStore;
-use crate::{ClassifiedCounterfactualStorePortV1, ForkAttributionIssuerPolicyInstallationPortV1};
+use crate::{
+    ClassifiedCounterfactualStorePortV1, ForkAttributionIssuerPolicyInstallationPortV1,
+    ForkEventAuthorityErrorV1,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -275,4 +279,105 @@ fn a_memory_import_fails_whole_when_the_key_service_stops() -> TestResult {
 #[test]
 fn a_sqlite_import_fails_whole_when_the_key_service_stops() -> TestResult {
     an_import_fails_whole(SqliteStore::open_in_memory()?)
+}
+
+/// Each way a key fails, and what a Fork's history answers for it.
+const HISTORY_KEY_FAILURES: [(PersonSealErrorV1, ForkEventAuthorityErrorV1); 2] = [
+    (
+        PersonSealErrorV1::Unavailable,
+        ForkEventAuthorityErrorV1::Unavailable,
+    ),
+    (
+        PersonSealErrorV1::KeyNotActive,
+        ForkEventAuthorityErrorV1::Erased,
+    ),
+];
+
+/// `run`, failing at each of its key uses, answers every time with the key
+/// failure and never with corrupt authority.
+fn reports_key_failures<S, T>(
+    store: &mut S,
+    mut run: impl FnMut(&mut S) -> Result<T, ForkEventAuthorityErrorV1>,
+) -> TestResult
+where
+    S: EventStore + KeyedStoreV1,
+{
+    for (failure, expected) in HISTORY_KEY_FAILURES {
+        let (_, refused) = fails_whole_with(store, failure, seen, &mut run)?;
+        assert!(!refused.is_empty());
+        assert_eq!(refused, vec![expected; refused.len()]);
+    }
+    Ok(())
+}
+
+/// The suffix read of a classified Fork, the repeat of an append and its
+/// recovery all report a key failure as such.
+fn classified_history_reads_report_key_failures<S>(store: S) -> TestResult
+where
+    S: Host + KeyedStoreV1,
+{
+    let mut store = gated(store)?;
+    let authority = Authority::open(&mut store)?;
+    let fork = owned_fork(&mut store, &authority, 0x10)?;
+    let permit = authority.host_permit(&store, fork)?;
+    let append = |store: &mut S| {
+        store.append_classified(
+            &authority.session,
+            &permit,
+            hash(0x71),
+            draft(30, TICK_KIND),
+        )
+    };
+    append(&mut store)?;
+    reports_key_failures(&mut store, |store: &mut S| {
+        store.read_fork_event_suffix(fork, PARENT_CUT + 1)
+    })?;
+    reports_key_failures(&mut store, append)?;
+    reports_key_failures(&mut store, |store: &mut S| {
+        store.recover_classified_append(
+            &authority.session,
+            &permit,
+            hash(0x71),
+            &draft(30, TICK_KIND),
+        )
+    })
+}
+
+#[test]
+fn a_memory_classified_history_read_reports_a_key_failure() -> TestResult {
+    classified_history_reads_report_key_failures(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_classified_history_read_reports_a_key_failure() -> TestResult {
+    classified_history_reads_report_key_failures(SqliteStore::open_in_memory()?)
+}
+
+/// The suffix read of an imported Fork reports a key failure as such.
+fn an_imported_suffix_read_reports_key_failures<S>(store: S) -> TestResult
+where
+    S: Port + KeyedStoreV1 + ForkAttributionIssuerPolicyInstallationPortV1,
+{
+    let mut store = store;
+    let world = World::new(Shape::Mixed, true)?;
+    let built = world.build(&crate::fae1_fixture::Spec::default())?;
+    world.seed_sealed_destination(&mut store)?;
+    pin_policy(&mut store, &built.policy)?;
+    store.import_verified(&request_for(&world, &built))?;
+    let child = world.child_at(0)?.id;
+    reports_key_failures(&mut store, |store: &mut S| {
+        store.read_fork_event_suffix(child, PARENT_CUT + 1)
+    })
+}
+
+#[test]
+fn a_memory_imported_suffix_read_reports_a_key_failure() -> TestResult {
+    an_imported_suffix_read_reports_key_failures(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_imported_suffix_read_reports_a_key_failure() -> TestResult {
+    an_imported_suffix_read_reports_key_failures(SqliteStore::open_in_memory()?)
 }

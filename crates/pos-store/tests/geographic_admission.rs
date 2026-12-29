@@ -1012,7 +1012,8 @@ fn a_sqlite_admission_fails_whole_when_the_key_service_stops() {
 }
 
 /// A key that is destroyed, or a service that is down, at any step of a replay
-/// check is answered as such and never as bad evidence.
+/// check is answered as such and never as bad evidence. Sealed bytes that the
+/// key refuses to open are bad evidence.
 fn assert_replay_checks_report_key_failures<S>(mut store: S)
 where
     S: EventStore
@@ -1065,6 +1066,14 @@ where
             );
         }
     }
+    // The last use of the key opens the Event.
+    let verify = |store: &mut S| store.verify_v1_event_snapshot_link(evidence);
+    let refusal = PersonSealErrorV1::Refused;
+    let ((), refused) = fails_whole_with(&mut store, refusal, head, verify).test_ok();
+    assert!(matches!(
+        refused.last(),
+        Some(CoreError::GeographicAdmissionValidationFailed)
+    ));
 }
 
 #[test]
