@@ -117,7 +117,7 @@ fn starter_world_js_binder_enforces_fail_closed_security_invariants() -> TestRes
     let browser = &mut page.browser;
 
     browser.holds(
-        r#"(async () => {
+        r"(async () => {
             const { parseAndVerifyTemplate, listGallery } = await import('/starter-worlds/templates.js');
             const { bindTemplate } = await import('/starter-worlds/bind.js');
             const codeOf = (fn) => { try { fn(); return null; } catch (e) { return e.code; } };
@@ -164,7 +164,7 @@ fn starter_world_js_binder_enforces_fail_closed_security_invariants() -> TestRes
             if (bindTemplate(wb, session, ctx).scenario_room_draft.descriptor.participants[2].entity_id !== '01JC0GATEWAYF1XTVREB0DY000') return false;
             if (codeOf(() => bindTemplate(wb, session, { ...ctx, world_bodies: [] })) !== 'missing-world-body') return false;
             return true;
-        })()"#,
+        })()",
     )?;
 
     browser.assert_clean(&page.url);
