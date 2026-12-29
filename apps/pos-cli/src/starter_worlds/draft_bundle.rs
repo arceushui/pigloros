@@ -7,6 +7,7 @@ use std::{
 };
 
 use jsonschema::{Retrieve, Uri, Validator};
+use pos_runtime::MAX_ROOM_DESCRIPTOR_BYTES_V1;
 use serde_json::{json, Value as JsonValue};
 
 use super::{
@@ -382,6 +383,27 @@ fn check_descriptor_participants_and_conditions(
     Ok(())
 }
 
+fn check_descriptor_byte_limit(descriptor: &JsonValue) -> Result<(), StarterWorldError> {
+    const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let mut wire = descriptor.clone();
+    wire["room_id"] = json!("00000000000000000000000000");
+    wire["revision"] = json!(1);
+    wire["correlation_id"] = json!("00000000000000000000000000000000");
+    wire["plugin_composition_hash"] = json!(ZERO_DIGEST);
+    wire["rule_set_hash"] = json!(ZERO_DIGEST);
+    wire["descriptor_hash"] = json!(ZERO_DIGEST);
+    let encoded_len = serde_json::to_string(&wire).unwrap_or_default().len();
+    if encoded_len > MAX_ROOM_DESCRIPTOR_BYTES_V1 {
+        return Err(StarterWorldError::new(
+            "schema-validation-failed",
+            format!(
+                "canonical Scenario Room descriptor length {encoded_len} exceeds {MAX_ROOM_DESCRIPTOR_BYTES_V1} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn check_scenario_room_semantics(
     bundle: &JsonValue,
     context: Option<&GatewayBindingContext>,
@@ -398,6 +420,7 @@ fn check_scenario_room_semantics(
     }
     check_descriptor_plugins_and_rules(descriptor)?;
     check_descriptor_participants_and_conditions(descriptor)?;
+    check_descriptor_byte_limit(descriptor)?;
     let Some(ctx) = context else {
         return Ok(());
     };
@@ -412,7 +435,6 @@ fn check_plugins_admitted(
     let admitted: BTreeSet<(&str, &str)> = ctx
         .admitted_plugins
         .iter()
-        .filter(|plugin| parse_strict_semver(&plugin.version).is_some())
         .map(|plugin| (plugin.plugin_id.as_str(), plugin.version.as_str()))
         .collect();
     for plugin in descriptor["plugins"].as_array().into_iter().flatten() {

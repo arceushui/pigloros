@@ -114,6 +114,17 @@ impl GatewayBindingContext {
         validate_authoring_context_snapshot(&authoring_value)?;
 
         let session_id = session_value["id"].as_str().unwrap_or_default();
+        let principal_id = session_value["principal"]["principal_id"]
+            .as_str()
+            .unwrap_or_default();
+        if session_id != principal_id {
+            return Err(StarterWorldError::new(
+                "invalid-session-context",
+                format!(
+                    "Session id {session_id} does not match principal.principal_id {principal_id}"
+                ),
+            ));
+        }
         let authoring_id = authoring_value["id"].as_str().unwrap_or_default();
         if session_id != authoring_id {
             return Err(StarterWorldError::new(
@@ -178,8 +189,9 @@ fn select_single_id(
     available: &[String],
     codes: &IdSelectionCodes,
 ) -> Result<String, StarterWorldError> {
+    let unique: BTreeSet<&str> = available.iter().map(String::as_str).collect();
     if let Some(chosen) = selected {
-        if available.iter().any(|id| id == chosen) {
+        if unique.contains(chosen) {
             return Ok(chosen.to_owned());
         }
         return Err(StarterWorldError::new(
@@ -187,13 +199,14 @@ fn select_single_id(
             format!("selected {} {chosen} is not available", codes.label),
         ));
     }
-    match available {
-        [sole] => Ok(sole.clone()),
-        [] => Err(StarterWorldError::new(
+    let mut iter = unique.iter().copied();
+    match (iter.next(), iter.next()) {
+        (Some(sole), None) => Ok(sole.to_owned()),
+        (None, _) => Err(StarterWorldError::new(
             codes.missing,
             format!("no {} is available in Gateway context", codes.label),
         )),
-        _ => Err(StarterWorldError::new(
+        (Some(_), Some(_)) => Err(StarterWorldError::new(
             codes.ambiguous,
             format!(
                 "multiple {} entries exist; select one explicitly",

@@ -60,6 +60,17 @@ struct BundledTemplateSpec {
     raw_json: &'static str,
 }
 
+impl BundledTemplateSpec {
+    fn load(&self) -> Result<GalleryEntry, StarterWorldError> {
+        parse_and_verify_template(self.raw_json.as_bytes()).map(|template| GalleryEntry {
+            title: self.title,
+            summary: self.summary,
+            raw_json: self.raw_json,
+            template,
+        })
+    }
+}
+
 const BUNDLED_TEMPLATES: [BundledTemplateSpec; 4] = [
     BundledTemplateSpec {
         template_id: "housing-zoning-reform",
@@ -100,14 +111,7 @@ struct GalleryEntry {
 fn list_gallery() -> Result<Vec<GalleryEntry>, StarterWorldError> {
     BUNDLED_TEMPLATES
         .iter()
-        .map(|spec| {
-            parse_and_verify_template(spec.raw_json.as_bytes()).map(|template| GalleryEntry {
-                title: spec.title,
-                summary: spec.summary,
-                raw_json: spec.raw_json,
-                template,
-            })
-        })
+        .map(BundledTemplateSpec::load)
         .collect()
 }
 
@@ -122,10 +126,5 @@ fn find_bundled_template(template_id: &str) -> Result<GalleryEntry, StarterWorld
                 format!("unknown starter world template: {template_id}"),
             )
         })?;
-    parse_and_verify_template(spec.raw_json.as_bytes()).map(|template| GalleryEntry {
-        title: spec.title,
-        summary: spec.summary,
-        raw_json: spec.raw_json,
-        template,
-    })
+    spec.load()
 }

@@ -202,19 +202,19 @@ pub(super) fn parse_strict_json(bytes: &[u8]) -> Result<StrictJsonValue, Starter
 fn write_head(out: &mut Vec<u8>, major: u8, value: u64) {
     let prefix = major << 5;
     match u8::try_from(value) {
-        Ok(small) if small < 24 => out.push(prefix | small),
-        Ok(byte) => out.extend_from_slice(&[prefix | 0x18, byte]),
+        Ok(small) if small < 24 => out.push(prefix + small),
+        Ok(byte) => out.extend_from_slice(&[prefix + 0x18, byte]),
         Err(_) => match u16::try_from(value) {
             Ok(short) => {
-                out.push(prefix | 0x19);
+                out.push(prefix + 0x19);
                 out.extend_from_slice(&short.to_be_bytes());
             }
             Err(_) => {
                 if let Ok(word) = u32::try_from(value) {
-                    out.push(prefix | 0x1a);
+                    out.push(prefix + 0x1a);
                     out.extend_from_slice(&word.to_be_bytes());
                 } else {
-                    out.push(prefix | 0x1b);
+                    out.push(prefix + 0x1b);
                     out.extend_from_slice(&value.to_be_bytes());
                 }
             }
@@ -250,7 +250,7 @@ fn encode_value(out: &mut Vec<u8>, value: &StrictJsonValue) {
             let mut encoded_entries: Vec<(Vec<u8>, &StrictJsonValue)> = entries
                 .iter()
                 .map(|(key, val)| {
-                    let mut key_cbor = Vec::with_capacity(key.len() + 9);
+                    let mut key_cbor = Vec::new();
                     encode_tstr(&mut key_cbor, key);
                     (key_cbor, val)
                 })

@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, error::Error, fs};
 
+use pos_runtime::MAX_ROOM_DESCRIPTOR_BYTES_V1;
 use serde_json::{json, Value as JsonValue};
 
 use super::{
@@ -191,10 +192,12 @@ fn strict_json_rejects_floats_negative_zero_overflow_duplicates_and_deep_nesting
         "json-depth-exceeded",
     );
 
-    let mut deep_obj = String::from("0");
-    for _ in 0..=MAX_JSON_DEPTH {
-        deep_obj = format!("{{\"a\":{deep_obj}}}");
+    let mut ok_obj = String::from("0");
+    for _ in 0..MAX_JSON_DEPTH {
+        ok_obj = format!("{{\"a\":{ok_obj}}}");
     }
+    assert!(parse_strict_json(ok_obj.as_bytes()).is_ok());
+    let deep_obj = format!("{{\"a\":{ok_obj}}}");
     assert_code(
         parse_strict_json(deep_obj.as_bytes()),
         "json-depth-exceeded",
@@ -242,9 +245,15 @@ fn template_validation_checks_identifiers_and_headers() -> TestResult {
     assert!(!is_hex64("short"));
     assert!(!is_hex64(&"A".repeat(64)));
     assert!(is_canonical_ulid(ACTOR_A));
+    assert!(is_canonical_ulid("7ZZZZZZZZZZZZZZZZZZZZZZZZZ"));
     assert!(!is_canonical_ulid(""));
+    assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R0"));
+    assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R000"));
     assert!(!is_canonical_ulid("81JC0GATEWAYF1XTVREACT0R00"));
     assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R0I"));
+    assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R0L"));
+    assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R0O"));
+    assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R0U"));
     assert!(!is_canonical_ulid("01jc0gatewayf1xtvreact0r00"));
 
     assert_code(parse_and_verify_template(b"{"), "invalid-json");
@@ -367,6 +376,9 @@ fn gateway_context_validates_schemas_and_principal_identity() -> TestResult {
     let parsed = GatewayBindingContext::from_gateway_json(&session_bytes, &context_bytes)?;
     assert_eq!(parsed.actor_entity_ids, vec![ACTOR_A]);
     assert_eq!(parsed.governance_record_id.as_deref(), Some(GOVERNANCE));
+    assert_eq!(parsed.consents.len(), 1);
+    assert_eq!(parsed.admitted_plugins.len(), 4);
+    assert_eq!(parsed.world_bodies, vec![BODY_A]);
 
     assert_code(
         GatewayBindingContext::from_gateway_json(b"{", &context_bytes),
@@ -383,6 +395,16 @@ fn gateway_context_validates_schemas_and_principal_identity() -> TestResult {
     assert_code(
         GatewayBindingContext::from_gateway_json(&session_bytes, b"{}"),
         "invalid-authoring-context",
+    );
+
+    let mut mismatched_session_principal = session;
+    mismatched_session_principal["principal"]["principal_id"] = json!("01JC0GATEWAYW90PR1NC1PA1B2");
+    assert_code(
+        GatewayBindingContext::from_gateway_json(
+            &serde_json::to_vec(&mismatched_session_principal)?,
+            &context_bytes,
+        ),
+        "invalid-session-context",
     );
 
     let mut other_principal_context = context;
@@ -419,6 +441,10 @@ fn bind_resolves_gallery_and_actor_governance_rules() -> TestResult {
     }
 
     let entry = find_bundled_template("housing-zoning-reform")?;
+    let mut dup_actor = sample_context();
+    dup_actor.actor_entity_ids = vec![ACTOR_A.to_owned(), ACTOR_A.to_owned()];
+    assert!(bind_template(&entry.template, &dup_actor, &BindOptions::default()).is_ok());
+
     let mut multi_actor = sample_context();
     multi_actor.actor_entity_ids = vec![ACTOR_A.to_owned(), ACTOR_B.to_owned()];
     assert_code(
@@ -577,7 +603,9 @@ fn bind_enforces_consent_rules() -> TestResult {
 fn bind_enforces_semver_plugin_rules() -> TestResult {
     let entry = find_bundled_template("housing-zoning-reform")?;
     let mut semver_ctx = sample_context();
-    for version in ["1.2.0", "1.10.0", "01.99.0", "9.9", "9.9.9.9", "9.a.0"] {
+    for version in [
+        "1.10.0", "1.2.0", "1.9.0", "01.99.0", "9.9", "9.9.9.9", "9.a.0",
+    ] {
         semver_ctx.admitted_plugins.push(AdmittedPlugin {
             plugin_id: "society-area-a".to_owned(),
             version: version.to_owned(),
@@ -601,11 +629,11 @@ fn bind_enforces_semver_plugin_rules() -> TestResult {
 }
 
 #[test]
-fn bind_enforces_world_body_placeholder_and_policy_rules() -> TestResult {
+fn bind_enforces_placeholder_and_policy_rules() -> TestResult {
     let entry = find_bundled_template("housing-zoning-reform")?;
     let raw_doc: JsonValue = serde_json::from_str(entry.raw_json)?;
 
-    // Undeclared plugin placeholder.
+    // Undeclared Plugin placeholder.
     let mut undeclared_body = raw_doc["body"].clone();
     undeclared_body["scenario_room_template"]["descriptor"]["plugins"][0]["version"] =
         json!("$ADMITTED_PLUGIN_VERSION:unlisted-plugin");
@@ -640,7 +668,7 @@ fn bind_enforces_world_body_placeholder_and_policy_rules() -> TestResult {
         "unknown-placeholder",
     );
 
-    // Hardcoded undeclared plugin fails closed even if admitted by the host.
+    // Hardcoded undeclared Plugin fails closed even if admitted by the host.
     let mut hardcoded_plugin_body = raw_doc["body"].clone();
     hardcoded_plugin_body["required_plugins"] =
         json!(["gateway-world-actions", "society-area-a", "society-area-b"]);
@@ -823,10 +851,74 @@ fn draft_bundle_validator_enforces_schema_provenance_and_bounds() -> TestResult 
         "schema-validation-failed",
     );
 
-    let mut bad_policy = base_bundle;
-    bad_policy["scenario_room_draft"]["descriptor"]["intervention_policy"] = json!(2);
+    let mut zero_policy = base_bundle.clone();
+    zero_policy["scenario_room_draft"]["descriptor"]["intervention_policy"] = json!(0);
+    assert!(validate_draft_bundle(&zero_policy, None).is_ok());
+
+    for bad_bits in [2, 3] {
+        let mut bad_policy = base_bundle.clone();
+        bad_policy["scenario_room_draft"]["descriptor"]["intervention_policy"] = json!(bad_bits);
+        assert_code(
+            validate_draft_bundle(&bad_policy, None),
+            "schema-validation-failed",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn draft_bundle_validator_enforces_exact_descriptor_byte_limit() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
+    let ctx = sample_context();
+    let mut bundle = bind_template(&entry.template, &ctx, &BindOptions::default())?;
+
+    let wire_len = |candidate: &JsonValue| -> TestResult<usize> {
+        const ZERO_DIGEST: &str =
+            "0000000000000000000000000000000000000000000000000000000000000000";
+        let mut wire = candidate["scenario_room_draft"]["descriptor"].clone();
+        wire["room_id"] = json!("00000000000000000000000000");
+        wire["revision"] = json!(1);
+        wire["correlation_id"] = json!("00000000000000000000000000000000");
+        wire["plugin_composition_hash"] = json!(ZERO_DIGEST);
+        wire["rule_set_hash"] = json!(ZERO_DIGEST);
+        wire["descriptor_hash"] = json!(ZERO_DIGEST);
+        Ok(serde_json::to_string(&wire)?.len())
+    };
+
+    let mut idx = 0_usize;
+    while MAX_ROOM_DESCRIPTOR_BYTES_V1.saturating_sub(wire_len(&bundle)?) > 140 {
+        let rule_id = format!("gateway-world-actions.pad{idx:02}.{}", "a".repeat(80));
+        bundle["scenario_room_draft"]["descriptor"]["rules"]
+            .as_array_mut()
+            .ok_or("rules array")?
+            .push(json!({"rule_id": rule_id, "value_micro": 0}));
+        idx += 1;
+    }
+
+    let remaining = MAX_ROOM_DESCRIPTOR_BYTES_V1 - wire_len(&bundle)?;
+    // Adding `{"rule_id":"gateway-world-actions.fin.","value_micro":0}` adds 57 bytes plus padding.
+    let prefix = "gateway-world-actions.fin.";
+    let overhead = ",{\"rule_id\":\"\",\"value_micro\":0}".len() + prefix.len();
+    let pad_len = remaining - overhead;
+    let exact_rule = format!("{prefix}{}", "b".repeat(pad_len));
+    bundle["scenario_room_draft"]["descriptor"]["rules"]
+        .as_array_mut()
+        .ok_or("rules array")?
+        .push(json!({"rule_id": exact_rule, "value_micro": 0}));
+    assert_eq!(wire_len(&bundle)?, MAX_ROOM_DESCRIPTOR_BYTES_V1);
+    assert!(validate_draft_bundle(&bundle, None).is_ok());
+
+    let mut over = bundle;
+    if let Some(last) = over["scenario_room_draft"]["descriptor"]["rules"]
+        .as_array_mut()
+        .and_then(|rules| rules.last_mut())
+    {
+        let extended = format!("{}c", last["rule_id"].as_str().unwrap_or_default());
+        last["rule_id"] = json!(extended);
+    }
+    assert_eq!(wire_len(&over)?, MAX_ROOM_DESCRIPTOR_BYTES_V1 + 1);
     assert_code(
-        validate_draft_bundle(&bad_policy, None),
+        validate_draft_bundle(&over, None),
         "schema-validation-failed",
     );
     Ok(())
@@ -873,7 +965,7 @@ fn draft_bundle_validator_enforces_admission_and_context_invariants() -> TestRes
         "schema-validation-failed",
     );
 
-    // Plugin ID with dot, duplicate plugin ID, non-strict SemVer, duplicate rule, unknown rule owner.
+    // Plugin ID with dot, duplicate Plugin ID, non-strict SemVer, duplicate rule, unknown rule owner.
     let mut dot_plugin = base_bundle.clone();
     dot_plugin["scenario_room_draft"]["descriptor"]["plugins"][0]["plugin_id"] =
         json!("gateway.world.actions");
@@ -1013,7 +1105,7 @@ fn draft_bundle_validator_enforces_context_invariants() -> TestResult {
 }
 
 #[test]
-fn cli_handles_all_subcommands_flags_and_errors() -> TestResult {
+fn cli_handles_list_show_and_verify() -> TestResult {
     let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
     assert!(handle_cli(&args(&["list"])).is_ok());
@@ -1031,32 +1123,59 @@ fn cli_handles_all_subcommands_flags_and_errors() -> TestResult {
     fs::write(&tpl_path, entry.raw_json)?;
     let tpl_str = tpl_path.to_str().ok_or("UTF-8 path")?;
 
+    // Exact MAX_TEMPLATE_BYTES file passes through read_bounded_file; +1 byte fails closed.
+    let exact_tpl = dir.path().join("exact.json");
+    let mut exact_bytes = entry.raw_json.as_bytes().to_vec();
+    exact_bytes.resize(MAX_TEMPLATE_BYTES, b' ');
+    fs::write(&exact_tpl, &exact_bytes)?;
+    let exact_tpl_str = exact_tpl.to_str().ok_or("UTF-8 exact path")?;
+
     let oversized_tpl = dir.path().join("oversized.json");
-    fs::write(&oversized_tpl, vec![b' '; MAX_TEMPLATE_BYTES + 1])?;
+    exact_bytes.push(b' ');
+    fs::write(&oversized_tpl, &exact_bytes)?;
     let oversized_tpl_str = oversized_tpl.to_str().ok_or("UTF-8 oversized path")?;
 
+    let invalid_tpl = dir.path().join("invalid.json");
+    fs::write(&invalid_tpl, b"{}")?;
+    let invalid_tpl_str = invalid_tpl.to_str().ok_or("UTF-8 invalid path")?;
+
     assert!(handle_cli(&args(&["verify", tpl_str])).is_ok());
+    assert!(handle_cli(&args(&["verify", exact_tpl_str])).is_ok());
     assert!(handle_cli(&args(&["verify"])).is_err());
     assert!(handle_cli(&args(&["verify", "/nonexistent/template.json"])).is_err());
     assert!(handle_cli(&args(&["verify", dir_str])).is_err());
+    assert!(handle_cli(&args(&["verify", invalid_tpl_str])).is_err());
     let over_err = handle_cli(&args(&["verify", oversized_tpl_str])).err();
     assert!(over_err
         .as_ref()
         .is_some_and(|err| err.to_string().contains("template-too-large")));
+    Ok(())
+}
+
+#[test]
+fn cli_handles_bind_flags_and_errors() -> TestResult {
+    let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let dir = tempfile::tempdir()?;
 
     let (session, context) = sample_gateway_snapshots()?;
     let session_path = dir.path().join("session.json");
     let context_path = dir.path().join("context.json");
     let bad_json_path = dir.path().join("bad.json");
     let huge_ctx_path = dir.path().join("huge-ctx.json");
+    let no_gov_path = dir.path().join("no-gov-ctx.json");
+    let mut no_gov_ctx = context.clone();
+    no_gov_ctx["governance_record_id"] = JsonValue::Null;
+
     fs::write(&session_path, serde_json::to_vec(&session)?)?;
     fs::write(&context_path, serde_json::to_vec(&context)?)?;
     fs::write(&bad_json_path, b"{")?;
     fs::write(&huge_ctx_path, vec![b' '; MAX_CONTEXT_FILE_BYTES + 1])?;
+    fs::write(&no_gov_path, serde_json::to_vec(&no_gov_ctx)?)?;
     let session_str = session_path.to_str().ok_or("UTF-8 session path")?;
     let context_str = context_path.to_str().ok_or("UTF-8 context path")?;
     let bad_json_str = bad_json_path.to_str().ok_or("UTF-8 bad path")?;
     let huge_ctx_str = huge_ctx_path.to_str().ok_or("UTF-8 huge path")?;
+    let no_gov_str = no_gov_path.to_str().ok_or("UTF-8 no-gov path")?;
 
     assert!(handle_cli(&args(&[
         "bind",
@@ -1079,6 +1198,18 @@ fn cli_handles_all_subcommands_flags_and_errors() -> TestResult {
     for bad_bind in [
         vec!["bind"],
         vec!["bind", "civic-trust-misinformation"],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            session_str,
+        ],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--context",
+            context_str,
+        ],
         vec!["bind", "civic-trust-misinformation", "--session"],
         vec!["bind", "civic-trust-misinformation", "--context"],
         vec!["bind", "civic-trust-misinformation", "--actor"],
@@ -1124,6 +1255,14 @@ fn cli_handles_all_subcommands_flags_and_errors() -> TestResult {
             bad_json_str,
             "--context",
             context_str,
+        ],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            session_str,
+            "--context",
+            no_gov_str,
         ],
     ] {
         assert!(

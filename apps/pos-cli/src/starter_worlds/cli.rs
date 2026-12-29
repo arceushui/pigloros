@@ -97,16 +97,14 @@ fn read_bounded_file(
     max_bytes: usize,
     too_large_code: &'static str,
 ) -> Result<Vec<u8>, StarterWorldError> {
-    let file = File::open(path).map_err(|error| {
-        StarterWorldError::new("io-error", format!("failed to read {label}: {error}"))
-    })?;
+    let io_err =
+        |error| StarterWorldError::new("io-error", format!("failed to read {label}: {error}"));
+    let file = File::open(path).map_err(io_err)?;
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).map_err(|error| {
-        StarterWorldError::new("io-error", format!("failed to read {label}: {error}"))
-    })?;
+    file.take(limit).read_to_end(&mut bytes).map_err(io_err)?;
     if bytes.len() > max_bytes {
         return Err(StarterWorldError::new(
             too_large_code,
