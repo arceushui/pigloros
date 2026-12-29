@@ -16,10 +16,10 @@ use std::{
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
 use pos_core::{
-    ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventId,
-    EventStore, GeoLocationAdmissionFenceV1, Kind, OwnTracksEnrollmentRequestV1,
-    OwnTracksEnrollmentStore, PersonEventHeaderV1, PrincipalRefV1, SchemaVersion, Seq, SeqRange,
-    TimelineId, TimelineMeta,
+    CanonicalBytes, ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1,
+    ErasureRecoveryLimitsV1, EventDraft, EventId, EventStore, GeoLocationAdmissionFenceV1, Kind,
+    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, PersonEventHeaderV1, PrincipalRefV1,
+    SchemaVersion, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -98,6 +98,86 @@ const REFUSALS: [&str; 6] = [
     "route=/v1/bridges/owntracks status=503 code=temporarily-unavailable",
     "route=/v1/timelines/{timeline_id}/signals status=503 code=temporarily-unavailable",
 ];
+
+/// What the routes send as a person's content, besides the location.
+const CONTENT: [&str; 14] = [
+    "canary-timeline-name",
+    "canary-signal-subject",
+    "canary_preference_dimension",
+    "canary-option-label",
+    "canary-option-tag",
+    "canary_room_dimension",
+    "canary_derived_dimension",
+    "canary_reused_key_dimension",
+    "canary_stale_dimension",
+    "canary-world-timeline",
+    "canary-action-kind",
+    "canary-rationale",
+    "canary-fork-label",
+    "canary-member-label",
+];
+
+/// Every content value as bytes, the location as it is stored among them.
+fn content() -> TestResult<Vec<Vec<u8>>> {
+    let mut values: Vec<Vec<u8>> = CONTENT.map(|value| value.as_bytes().to_vec()).to_vec();
+    values.push(location_cell()?);
+    Ok(values)
+}
+
+/// The database at `path` with its logs.
+fn database_files(path: &str) -> TestResult<Vec<u8>> {
+    let mut files = fs::read(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        files.extend(fs::read(format!("{path}{suffix}")).unwrap_or_default());
+    }
+    Ok(files)
+}
+
+/// Whether `files` holds `value` in clear, hex or Base64.
+fn holds(files: &[u8], value: &[u8]) -> bool {
+    let found = |files: &[u8], form: &[u8]| files.windows(form.len()).any(|at| at == form);
+    let hex = value.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").ok();
+        hex
+    });
+    found(files, value)
+        || found(&files.to_ascii_lowercase(), hex.as_bytes())
+        || found(files, base64(value).as_bytes())
+}
+
+/// Check that the database at `path` holds no content value in any form.
+fn assert_sealed(path: &str) -> TestResult {
+    let files = database_files(path)?;
+    for value in content()? {
+        let clear = String::from_utf8_lossy(&value);
+        assert!(!holds(&files, &value), "{clear} is stored in {path}");
+    }
+    Ok(())
+}
+
+/// The check finds each content value where nothing seals it: on a Timeline
+/// that nobody owns.
+#[test]
+fn the_database_check_finds_a_value_that_is_stored_in_clear() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let mut store = SqliteStore::open(&path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let timeline = store.create_timeline("unowned")?;
+    for value in content()? {
+        assert!(!holds(&database_files(&path)?, &value));
+        let draft = EventDraft::new(
+            EntityId::new(),
+            Kind::new("canary.event"),
+            CanonicalBytes::from_vec(value.clone()),
+        );
+        store.append(timeline.id(), &[draft])?;
+        assert!(holds(&database_files(&path)?, &value));
+    }
+    assert!(holds(b"63616E617279", b"canary"));
+    assert!(holds(base64(b"canary").as_bytes(), b"canary"));
+    Ok(())
+}
 
 /// The unpadded standard Base64 of `bytes`.
 fn base64(bytes: &[u8]) -> String {
@@ -594,6 +674,7 @@ async fn world_canaries(telemetry: &TelemetryV1) -> TestResult<String> {
     assert_named(&path, "client")?;
     drop(app);
     drop(gateway);
+    assert_sealed(&path)?;
     Ok(timeline)
 }
 
@@ -686,6 +767,7 @@ async fn preview_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     drop((app, plain));
     drop(seamed);
     drop(served);
+    assert_sealed(&store_path(&directory)?)?;
     Ok(ids)
 }
 
@@ -906,6 +988,7 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     .await?;
     drop(app);
     drop(gateway);
+    assert_sealed(&path)?;
     Ok(vec![timeline.to_string(), entity.to_string()])
 }
 
@@ -1015,7 +1098,8 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     identifiers.push(room_canaries(served, &consent).await?);
     identifiers.extend(subject_canaries(served, &consent).await?);
     refused_canaries(&app).await?;
-    assert_named(&world.fixture.path, "canary-timeline-name")?;
+    // The store keeps a fixed name for a client's Timeline.
+    assert_named(&world.fixture.path, "client")?;
     identifiers.push(world_canaries(&telemetry).await?);
     identifiers.extend(preview_canaries(&telemetry).await?);
     identifiers.extend(owntracks_canaries(&telemetry).await?);
@@ -1051,6 +1135,7 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     assert_outputs([&log.text(), &written], &identifiers, &telemetry);
     drop(app);
     drop(gateway);
+    assert_sealed(&world.fixture.path)?;
     drop(world);
     Ok(())
 }
