@@ -82,6 +82,13 @@ pub(crate) fn history_open_error(error: &pos_core::CoreError) -> ForkEventAuthor
     history_key_error(error).unwrap_or(ForkEventAuthorityErrorV1::CorruptAuthority)
 }
 
+/// The authority error of a classified-append write step that uses a person
+/// key. Nothing is committed yet, so a key that is gone or can't be used keeps
+/// its own error; any other failure is that of a write step.
+pub(crate) fn keyed_write_error(error: &pos_core::CoreError) -> ForkEventAuthorityErrorV1 {
+    history_key_error(error).unwrap_or_else(|| error.into())
+}
+
 /// The authority error of a failed classified-append write step: a stale
 /// mode binding committed nothing and keeps its own error; any other step
 /// failure leaves the outcome indeterminate.

@@ -105,7 +105,7 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, history_open_error,
+    classified_event_matches_operation, fork_append_request, history_open_error, keyed_write_error,
     permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
     AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
@@ -2816,7 +2816,7 @@ impl MemoryStore {
         let mode = self.mode_binding.append_mode();
         let key = self
             .timeline_key(request.child_timeline_id)
-            .map_err(|error| ForkEventAuthorityErrorV1::from(&error))?;
+            .map_err(|error| keyed_write_error(&error))?;
         // Every fallible step precedes the first mutation, matching SQLite's
         // all-or-nothing transaction.
         let (event, provenance) = self
@@ -2840,7 +2840,7 @@ impl MemoryStore {
                             .map(|event| (local_event, chain_head, event))
                     })
                     .and_then(|prepared| mode.commit_epoch().map(|epoch| (prepared, epoch)))
-                    .map_err(|error| ForkEventAuthorityErrorV1::from(&error))
+                    .map_err(|error| keyed_write_error(&error))
                     .and_then(|((local_event, chain_head, event), epoch)| {
                         ForkClassifiedProvenanceV1::derive(
                             request,
