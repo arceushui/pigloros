@@ -1,7 +1,25 @@
 # pos-cli
 
-The `pos` program: command-line access to stores, Timelines and experiments, and the loopback
-server of the web client.
+The `pos` program: command-line access to stores, Timelines, experiments, curated starter-world
+templates, and the loopback server of the web client.
+
+## Curated starter-world gallery
+
+```bash
+pos starter-worlds list [--json]
+pos starter-worlds show <template-id>
+pos starter-worlds verify <template-file>
+pos starter-worlds bind <template-id> --session <session.json> --context <authoring-context.json> \
+  [--actor <ulid>] [--consent <ulid>] [--world-body <ulid>] \
+  [--require-export-consent] [--strict-single-consent]
+```
+
+`pos starter-worlds` operates offline with zero network calls and zero mutating Gateway HTTP calls.
+Every bundled template carries explicit `starter-template` provenance and a canonical CBOR BLAKE3
+`template_digest` verified over its `body`. `bind` resolves runtime placeholders strictly from
+saved `GET /v1/session` and `GET /v1/authoring-context` snapshots and validates the resulting
+`DraftBundleV1` against the closed Gateway v1 JSON Schemas before printing it for explicit review
+and commit.
 
 ## The web client server
 

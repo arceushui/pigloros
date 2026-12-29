@@ -31,6 +31,7 @@ hyper-util = { version = "0.1", default-features = false, features = [
 tokio = { workspace = true }
 toml = { workspace = true }
 blake3 = { workspace = true }
+jsonschema = { workspace = true }
 ulid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -55,6 +56,7 @@ piglor-gateway = { path = "../piglor-gateway" }
 # The browser test serves the Gateway in process and seeds the consent its room names.
 piglor-ledger = { path = "../piglor-ledger" }
 pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
+pos-runtime = { path = "../../crates/pos-runtime", features = ["test-support"] }
 pos-conformance = { path = "../../crates/pos-conformance" }
 # The key-less store fixture builds its own credential directories.
 pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", features = [
