@@ -67,6 +67,14 @@ class PackageGatewayTest(unittest.TestCase):
         self.evaluator = self.scratch / "evaluator"
         for name in package_gateway.EVALUATOR_FILES:
             self.write(self.evaluator / name, name)
+        self.write(
+            self.evaluator / "BLAKE3SUMS",
+            "".join(
+                f"{blake3(name.encode()).hex()}  {name}\n"
+                for name in package_gateway.EVALUATOR_FILES
+                if name != "BLAKE3SUMS"
+            ),
+        )
         (self.evaluator / "bin/pos-reference-evaluator").chmod(0o755)
         self.gateway = self.write(self.scratch / "piglor-gateway", "program")
         self.metadata = self.write(self.scratch / "metadata.json", json.dumps(metadata()))
@@ -243,6 +251,22 @@ class PackageGatewayTest(unittest.TestCase):
     def test_a_partial_evaluator_package_is_refused(self) -> None:
         (self.evaluator / "provenance.json").unlink()
         self.refused("the evaluator package misses provenance.json")
+
+    def test_an_extra_evaluator_file_is_refused(self) -> None:
+        self.write(self.evaluator / "bin/another", "")
+        self.refused("the evaluator package also holds bin/another")
+
+    def test_a_changed_evaluator_file_is_refused(self) -> None:
+        self.write(self.evaluator / "licences.json", "changed")
+        self.refused("the evaluator package does not match its BLAKE3SUMS")
+
+    def test_a_left_out_name_is_left_out_at_any_depth(self) -> None:
+        for name in ("inputs/trust/nested.seed", "inputs/SHA256SUMS", "inputs/BLAKE3SUMS"):
+            self.write(self.root / "fixtures/conformance" / name, name)
+        code, errors = self.run_packager()
+        self.assertEqual(code, 0, errors)
+        inputs = self.output / "closure/fixtures/inputs"
+        self.assertEqual(sorted(path.name for path in inputs.iterdir()), ["case.json"])
 
     def test_a_bundle_version_has_three_numbers(self) -> None:
         for version in ("1.0", "01.0.0", "1.0.0-rc.1", "1000000000.0.0"):

@@ -788,6 +788,7 @@ For an Air-Gapped host, from an unpacked [release bundle](#release-bundle):
 ```bash
 install -o root -g root -m 0644 air-gapped/piglor-gateway.service /etc/systemd/system/
 install -d -o root -g root -m 0755 /usr/share/pigloros
+rm -rf /usr/share/pigloros/closure
 cp -r <bundle>/closure /usr/share/pigloros/closure
 chmod -R u=rwX,go=rX /usr/share/pigloros/closure
 piglor-gateway verify-bundle /usr/share/pigloros/closure

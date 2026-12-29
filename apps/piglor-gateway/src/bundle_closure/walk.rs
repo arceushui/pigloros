@@ -108,14 +108,18 @@ fn open_member(folder: &fs::File, path: &str) -> Result<fs::File, BundleClosureE
 
 /// `manifest.json` of `folder`: its exact bytes and the record they hold.
 fn read_manifest(folder: &fs::File) -> Result<(Vec<u8>, ManifestV1), BundleClosureErrorV1> {
-    open_member(folder, MANIFEST_NAME).and_then(|file| {
-        let mut text = Vec::new();
-        // A read that fails leaves a cut record, which the parser refuses.
-        file.take(MAX_MANIFEST_BYTES as u64 + 1)
-            .read_to_end(&mut text)
-            .ok();
-        parse_manifest(&text).map(|manifest| (text, manifest))
-    })
+    open_member(folder, MANIFEST_NAME)
+        .and_then(manifest_bytes)
+        .and_then(|text| parse_manifest(&text).map(|manifest| (text, manifest)))
+}
+
+/// The bytes of `manifest.json`, read no further than one byte past its limit.
+fn manifest_bytes(file: fs::File) -> Result<Vec<u8>, BundleClosureErrorV1> {
+    let mut text = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| refused(MANIFEST_NAME, "cannot be read"))
+        .map(|_| text)
 }
 
 /// The record of `text`, if it is a valid manifest in its one byte form.

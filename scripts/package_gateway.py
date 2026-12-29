@@ -52,9 +52,11 @@ FAILURE_POLICY = "docs/counterfactual-failure-policy.md"
 PLUGINS = "deploy/gateway/plugins.json"
 LICENCE = "LICENSE"
 UNITS = "deploy/systemd"
-# What the evaluator refuses to run without, as its package script writes it.
+# What the evaluator refuses to run without, as its package script writes it. Its digest
+# list names the others in this order.
+EVALUATOR_DIGESTS = "BLAKE3SUMS"
 EVALUATOR_FILES = (
-    "BLAKE3SUMS",
+    EVALUATOR_DIGESTS,
     "Cargo.lock",
     "bin/pos-reference-evaluator",
     "licences.json",
@@ -76,7 +78,7 @@ SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def files_below(folder: Path, left_out: tuple[str, ...] = ()) -> list[str]:
-    """The files below `folder`, apart from the entries of `folder` named in `left_out`."""
+    """The files below `folder`, apart from the entries at any depth named in `left_out`."""
     if folder.is_symlink() or not folder.is_dir():
         raise PackageError(f"{folder} is not a plain directory")
     found = []
@@ -85,7 +87,7 @@ def files_below(folder: Path, left_out: tuple[str, ...] = ()) -> list[str]:
         if name in left_out:
             continue
         if path.is_dir() and not path.is_symlink():
-            found.extend(f"{name}/{below}" for below in files_below(path))
+            found.extend(f"{name}/{below}" for below in files_below(path, left_out))
         elif path.is_file() and not path.is_symlink():
             found.append(name)
         else:
@@ -104,11 +106,27 @@ def copy_tree(source: Path, target: Path, left_out: tuple[str, ...] = ()) -> Non
         copy_file(source / name, target / name)
 
 
-def copy_members(root: Path, notices: Path, evaluator: Path, closure: Path) -> None:
-    """Copy every member of the closure but its SBOM into `closure`."""
-    missing = sorted(set(EVALUATOR_FILES) - set(files_below(evaluator)))
+def check_evaluator(evaluator: Path) -> None:
+    """Refuse an evaluator package that is not exactly what its package script writes."""
+    found = set(files_below(evaluator))
+    missing = sorted(set(EVALUATOR_FILES) - found)
     if missing:
         raise PackageError(f"the evaluator package misses {', '.join(missing)}")
+    extra = sorted(found - set(EVALUATOR_FILES))
+    if extra:
+        raise PackageError(f"the evaluator package also holds {', '.join(extra)}")
+    listed = "".join(
+        f"{member(evaluator / name)['blake3']}  {name}\n"
+        for name in EVALUATOR_FILES
+        if name != EVALUATOR_DIGESTS
+    )
+    if (evaluator / EVALUATOR_DIGESTS).read_bytes() != listed.encode("ascii"):
+        raise PackageError(f"the evaluator package does not match its {EVALUATOR_DIGESTS}")
+
+
+def copy_members(root: Path, notices: Path, evaluator: Path, closure: Path) -> None:
+    """Copy every member of the closure but its SBOM into `closure`."""
+    check_evaluator(evaluator)
     policy = root / FAILURE_POLICY
     if not policy.is_file() or policy.stat().st_mode & 0o111:
         raise PackageError(f"{policy} is not a plain document")

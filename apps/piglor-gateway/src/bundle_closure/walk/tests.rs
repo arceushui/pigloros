@@ -220,6 +220,18 @@ fn the_manifest_is_read_no_further_than_one_byte_past_its_limit() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn a_manifest_that_cannot_be_read_says_so() -> TestResult {
+    let (_directory, root) = closure()?;
+    // A folder opens as a file, but reading it fails.
+    let unreadable = fs::File::open(root)?;
+    assert_eq!(
+        manifest_bytes(unreadable),
+        Err(refused(MANIFEST_NAME, "cannot be read"))
+    );
+    Ok(())
+}
+
 fn reason_of(text: &str) -> Option<&'static str> {
     parse_manifest(text.as_bytes())
         .err()

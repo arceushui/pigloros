@@ -723,6 +723,8 @@ jobs:
             --evaluator "${RUNNER_TEMP}/reference-evaluator" \
             "${package}"
           (cd "${package}" && sha256sum --quiet --check SHA256SUMS)
+          (cd "${RUNNER_TEMP}/gateway-bundle" \
+            && sha256sum --quiet --check "pigloros-gateway-${version}.tar.gz.sha256")
           "${package}/piglor-gateway" verify-bundle "${package}/closure"
       - name: Upload the Gateway release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
