@@ -186,6 +186,7 @@ fn opened_bytes_are_counted_against_a_reads_bounds() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn a_stored_payload_that_does_not_match_its_hash_is_not_opened() -> TestResult {
     let sealer = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)));

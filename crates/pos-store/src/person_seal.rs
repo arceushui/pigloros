@@ -37,6 +37,7 @@ pub(crate) const SEALED_PAYLOAD_ROOM: usize =
     MAX_PERSON_EVENT_BYTES - MAX_PERSON_EVENT_TYPE_BYTES - MAX_PERSON_EVENT_PAYLOAD_BYTES + 128;
 
 /// How much longer than its one value a row record can be.
+#[cfg(feature = "sqlite")]
 pub(crate) const SEALED_RECORD_ROOM: usize = 128;
 
 /// Count the opened bytes of a bounded read of sealed rows, which SQL could
@@ -333,6 +334,7 @@ pub struct PersonStoreKeyV1 {
 }
 
 /// What a row of `events` stores of one Event's payload.
+#[cfg(feature = "sqlite")]
 pub(crate) struct PersonStoredEventV1 {
     /// The bytes that the row and the chain hold.
     pub(crate) payload: CanonicalBytes,
@@ -502,6 +504,7 @@ impl PersonStoreKeyV1 {
     ///
     /// # Errors
     /// Returns [`CoreError`] if the payload can't be sealed.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn stored_event(
         &self,
         hasher: &dyn Hasher,
@@ -533,6 +536,7 @@ impl PersonStoreKeyV1 {
     /// # Errors
     /// Returns [`CoreError`] for stored bytes that don't match their hash or
     /// can't be opened.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn open_stored(
         &self,
         hasher: &dyn Hasher,
