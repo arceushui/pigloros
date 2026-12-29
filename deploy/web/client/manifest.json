@@ -118,8 +118,8 @@
     },
     {
       "path": "views/inspect.js",
-      "size": 443,
-      "blake3": "b4a7b986cd39f66e71baa925933da582ee12729aeea5eaf2dbbce485a8f15eb9"
+      "size": 430,
+      "blake3": "3189d2995b35f4ec179b90cf2c2d9ebca1ba85c825127bd671dbbfbe68f5b8ec"
     },
     {
       "path": "views/repeat.js",

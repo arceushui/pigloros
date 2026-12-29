@@ -9,7 +9,7 @@ export function render(root) {
       "p",
       { class: "unavailable" },
       "Not available yet. This view will show the causal trace of a Decision Preview and what ",
-      "each inhabitant knew. That evidence is still a draft in the Gateway's contract.",
+      "each inhabitant knew. This client does not read that evidence yet.",
     ),
   );
 }

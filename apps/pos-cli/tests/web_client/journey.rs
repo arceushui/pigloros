@@ -205,7 +205,7 @@ fn is_served(request: &str) -> TestResult<bool> {
 fn a_draft_operation_is_not_a_served_one() -> TestResult {
     assert!(is_served("GET /v1/session")?);
     assert!(!is_served("POST /v1/replays")?);
-    assert!(!is_served("GET /v1/decision-previews/any/evidence")?);
+    assert!(!is_served("GET /v1/replays/any")?);
     Ok(())
 }
 
