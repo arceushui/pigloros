@@ -1,8 +1,11 @@
 //! The clean-room command-line client, run unchanged as its own process against the
 //! in-process Gateway in Local and in Air-Gapped mode.
 //!
-//! The client is code this project did not write, so both runs are in a network namespace
-//! that holds only loopback: the Gateway of the test is all it can reach.
+//! The client is code this project did not write. The Gateway runs in a child of the test,
+//! in a network namespace that holds only loopback. Each client command joins that
+//! namespace, where the Gateway is all it can reach, under `confine.py`: its own mount and
+//! PID namespaces, a root that holds only Python, the client and one temporary folder, the
+//! caller's user with no supplementary group and no capability. It needs `sudo -n`.
 //!
 //! This host has no resident keys, so it stores no `Preference` and no `OptionSpec`. The
 //! walkthrough therefore stops at step 4, and nothing that needs a committed Decision
@@ -12,44 +15,131 @@
 
 use std::{
     fs,
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, ChildStdout, Command, Stdio},
 };
 
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
 use serde_json::{json, Value};
 
-use super::{committed_client, in_air_gapped_namespace, stand_in_client, Host, TestResult};
+use super::{committed_client, stand_in_client, Host, TestResult, INSIDE};
 
 /// An id that names nothing on the host.
 const UNKNOWN: &str = "01JC0GATEWAYW90PREV1EW0099";
+/// Starts the line on which the child test says where its Gateway is.
+const SERVING: &str = "clean-room gateway: ";
 
 #[test]
 fn the_clean_room_client_works_against_the_gateway_in_local_mode() -> TestResult {
-    in_air_gapped_namespace(
+    works_against(
+        GatewayModeProfileIdV1::Local,
         "clean_room::the_clean_room_client_works_against_the_gateway_in_local_mode",
-        || drive(GatewayModeProfileIdV1::Local),
     )
 }
 
 #[test]
 fn the_clean_room_client_works_against_the_gateway_in_air_gapped_mode() -> TestResult {
-    in_air_gapped_namespace(
+    works_against(
+        GatewayModeProfileIdV1::AirGapped,
         "clean_room::the_clean_room_client_works_against_the_gateway_in_air_gapped_mode",
-        || drive(GatewayModeProfileIdV1::AirGapped),
     )
 }
 
-fn drive(mode: GatewayModeProfileIdV1) -> TestResult {
-    // The header line alone: no route leads out of the namespace.
-    let routes = fs::read_to_string("/proc/net/route")?;
-    assert_eq!(routes.lines().count(), 1, "{routes}");
+/// Drive the client against a Gateway that `test`, run again in its namespace, serves.
+fn works_against(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
+    if std::env::var_os(INSIDE).is_some() {
+        return serve(mode);
+    }
+    let served = Served::start(test)?;
+    drive(mode, &served.host)?;
+    served.stop()
+}
+
+/// Serve a new host until the parent closes the standard input.
+fn serve(mode: GatewayModeProfileIdV1) -> TestResult {
     let setup = tempfile::tempdir()?;
     let host = Host::start(mode, &client_that_owns_timelines(setup.path())?)?;
-    let cli = Cli::new(&host)?;
+    let serving = json!({
+        "process": std::process::id(),
+        "address": host.gateway.address.to_string(),
+        "person": host.person,
+        "governance": host.governance,
+    });
+    let mut output = std::io::stdout();
+    writeln!(output, "\n{SERVING}{serving}")?;
+    output.flush()?;
+    std::io::stdin().read_to_end(&mut Vec::new())?;
+    Ok(())
+}
+
+/// The child test that serves the Gateway. It ends when its standard input closes, so a
+/// failed assertion leaves nothing behind.
+struct Served {
+    child: Child,
+    output: BufReader<ChildStdout>,
+    host: ServedHost,
+}
+
+/// What the client and the test need to know of the served host.
+struct ServedHost {
+    process: u64,
+    address: String,
+    person: String,
+    governance: String,
+}
+
+impl Served {
+    fn start(test: &str) -> TestResult<Self> {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
+        let mut child = Command::new(script)
+            .arg(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(INSIDE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut output = BufReader::new(child.stdout.take().ok_or("a piped output")?);
+        let mut line = String::new();
+        let serving: Value = loop {
+            line.clear();
+            if output.read_line(&mut line)? == 0 {
+                return Err(format!("{test} served nothing: {}", child.wait()?).into());
+            }
+            if let Some((_, serving)) = line.split_once(SERVING) {
+                break serde_json::from_str(serving)?;
+            }
+        };
+        let host = ServedHost {
+            process: serving["process"].as_u64().ok_or("a process id")?,
+            address: text(&serving["address"])?,
+            person: text(&serving["person"])?,
+            governance: text(&serving["governance"])?,
+        };
+        Ok(Self {
+            child,
+            output,
+            host,
+        })
+    }
+
+    fn stop(mut self) -> TestResult {
+        drop(self.child.stdin.take());
+        self.output.read_to_end(&mut Vec::new())?;
+        let status = self.child.wait()?;
+        assert!(status.success(), "the served Gateway: {status}");
+        Ok(())
+    }
+}
+
+fn drive(mode: GatewayModeProfileIdV1, host: &ServedHost) -> TestResult {
+    let cli = Cli::new(host)?;
+    cli.assert_confined()?;
     walkthrough(&cli)?;
     let consent = export_consent(&cli, mode)?;
-    authoring(&cli, &host, &consent)?;
+    authoring(&cli, host, &consent)?;
     let profile = match mode {
         GatewayModeProfileIdV1::Local => "deterministic-local-v1",
         GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",
@@ -91,6 +181,8 @@ fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
 /// The client as a user of this host runs it.
 struct Cli {
     directory: tempfile::TempDir,
+    /// The process whose network namespace holds the Gateway.
+    served_by: u64,
     gateway: String,
     actor: String,
 }
@@ -104,10 +196,11 @@ struct Ran {
 }
 
 impl Cli {
-    fn new(host: &Host) -> TestResult<Self> {
+    fn new(host: &ServedHost) -> TestResult<Self> {
         Ok(Self {
             directory: tempfile::tempdir()?,
-            gateway: format!("http://{}", host.gateway.address),
+            served_by: host.process,
+            gateway: format!("http://{}", host.address),
             actor: host.person.clone(),
         })
     }
@@ -122,16 +215,79 @@ impl Cli {
         Ok(path.to_str().ok_or("a UTF-8 path")?.to_owned())
     }
 
-    fn run(&self, arguments: &[&str]) -> TestResult<Ran> {
-        let client =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/clean-room-cli/pigloros.py");
-        let log = self.path("requests.log");
-        // The client gets no environment, and one that hangs ends the test.
-        let output = Command::new("/usr/bin/timeout")
+    /// `python3 arguments`, confined, in the Gateway's network namespace.
+    fn python(&self, arguments: &[&str]) -> TestResult<Command> {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let owner = fs::metadata(self.directory.path())?;
+        let mut command = Command::new("/usr/bin/sudo");
+        // A client that hangs ends the test.
+        command
             .env_clear()
-            .current_dir(self.directory.path())
-            .args(["--kill-after=5", "60", "/usr/bin/python3", "-I", "-B"])
-            .arg(client)
+            .args(["-n", "/usr/bin/timeout", "--kill-after=5", "60"])
+            .arg("/usr/bin/nsenter")
+            .arg(format!("--net=/proc/{}/ns/net", self.served_by))
+            .args([
+                "/usr/bin/unshare",
+                "--mount",
+                "--pid",
+                "--fork",
+                "--kill-child",
+            ])
+            .args(["/usr/bin/python3", "-I", "-B"])
+            .arg(here.join("tests/web_client/confine.py"))
+            .args([owner.uid().to_string(), owner.gid().to_string()])
+            .arg(here.join("../../clients/clean-room-cli"))
+            .arg(self.directory.path())
+            .args(arguments);
+        Ok(command)
+    }
+
+    /// What a program in the client's place sees: nothing of the host but Python.
+    fn assert_confined(&self) -> TestResult {
+        let output = self.python(&["-c", include_str!("probe.py")])?.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut seen: Value = serde_json::from_slice(&output.stdout)?;
+        let programs = seen["programs"].take();
+        let programs = programs.as_array().ok_or("the programs")?;
+        assert_eq!(programs.len(), 1, "{programs:?}");
+        assert!(text(&programs[0])?.starts_with("python3"), "{programs:?}");
+        // No `/run`, `/var`, `/home`, `/etc` or `/dev`: no socket, checkout or runner file.
+        let top = self
+            .directory
+            .path()
+            .components()
+            .nth(1)
+            .ok_or("an absolute temporary folder")?;
+        let mut root = ["client", "proc", "usr"].map(str::to_owned).to_vec();
+        root.push(top.as_os_str().to_string_lossy().into_owned());
+        root.sort();
+        let none = "0000000000000000";
+        assert_eq!(
+            seen,
+            json!({
+                "root": root,
+                "programs": null,
+                "processes": ["1"],
+                "user": fs::metadata(self.directory.path())?.uid(),
+                "groups": [],
+                "capabilities": [none, none],
+                "no_new_privs": "1",
+                "environment": [],
+                "routes": 0,
+                "writable": [self.directory.path()],
+            })
+        );
+        Ok(())
+    }
+
+    fn run(&self, arguments: &[&str]) -> TestResult<Ran> {
+        let log = self.path("requests.log");
+        let output = self
+            .python(&["/client/pigloros.py"])?
             .args(["--url", &self.gateway, "--actor", &self.actor])
             .arg("--state-dir")
             .arg(self.path("state"))
@@ -261,7 +417,7 @@ fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String>
     text(&consent["consent_ref"])
 }
 
-fn authoring(cli: &Cli, host: &Host, consent: &str) -> TestResult {
+fn authoring(cli: &Cli, host: &ServedHost, consent: &str) -> TestResult {
     let context = cli.data(&["session", "context"])?;
     let plugins: Vec<Value> = context["admitted_plugins"]
         .as_array()

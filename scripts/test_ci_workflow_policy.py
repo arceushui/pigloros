@@ -3274,6 +3274,16 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_test_shards_keep_no_checkout_credential(self) -> None:
+        checkout = load_workflow(CI_WORKFLOW_PATH)["jobs"]["test-shard"]["steps"][0]
+        self.assertEqual(
+            checkout,
+            {
+                "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "with": {"persist-credentials": False},
+            },
+        )
+
     def test_core_headroom_rejects_missing_duplicate_or_late_setup(self) -> None:
         for job_name in ("test-shard", "coverage"):
             for change in ("missing", "duplicate", "before-checkout", "after-cache"):
