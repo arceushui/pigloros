@@ -177,7 +177,8 @@ codegen-units = 1
 # every curve25519-dalek SIMD intrinsic is an out-of-line call. Optimizing
 # only these dependencies cut workspace test time substantially for a small
 # cold-build cost (measurements in #649). Workspace crates stay unoptimized
-# for coverage and debugging; the test profile inherits these overrides.
+# for coverage and debugging, except pos-crypto below; the test profile
+# inherits these overrides.
 # Cargo only warns if a listed crate leaves the dependency graph.
 
 # Ed25519 signatures.
@@ -279,6 +280,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.pbkdf2]
+opt-level = 3
+
+# The one workspace crate here: the AEAD calls that seal a person's Events are
+# generic, so they are compiled with pos-crypto's own level, and under
+# AddressSanitizer an unoptimized one spends a subject export's build deadline.
+[profile.dev.package.pos-crypto]
 opt-level = 3
 
 # P-256 (WebAuthn) and its arithmetic stack.
