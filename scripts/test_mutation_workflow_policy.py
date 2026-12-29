@@ -81,7 +81,7 @@ if [[ "${{ needs.mutation-changes.outputs.relevant }}" = true ]]; then
       test "$total" = 0
       test "${{ needs.mutation.result }}" = skipped
       ;;
-    [1-9] | 1[0-6])
+    [1-9] | 1[0-9] | 2[0-4])
       [[ "$total" =~ ^[1-9][0-9]*$ ]]
       test "${{ needs.mutation.result }}" = success
       ;;
@@ -1163,7 +1163,7 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
         }
         no_mutants = {"shards": "skipped", "total": "0", "count": "0"}
         for passing in (
-            {}, {"total": "1", "count": "1"}, {"total": "500", "count": "16"},
+            {}, {"total": "1", "count": "1"}, {"total": "500", "count": "24"},
             irrelevant, no_mutants,
         ):
             with self.subTest(passing=passing):
@@ -1183,7 +1183,7 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
             {"total": "0"},
             {"total": ""},
             {"count": ""},
-            {"count": "17"},
+            {"count": "25"},
             {"count": "-1"},
             {"count": "all"},
             {**irrelevant, "plan": "success"},
@@ -1347,7 +1347,7 @@ class ShardPlannerTests(unittest.TestCase):
              {"a": 60, "b": 60, **{f"p{i:02d}": 2 for i in range(14)}}, 19, 16),
             ("one package", {"a": 150}, 15, 16),
             ("one large package", {"a": 1038}, 24, 50),
-            ("eighteen packages", {f"p{i:02d}": 5 for i in range(18)}, 18, 11),
+            ("twenty-six packages", {f"p{i:02d}": 5 for i in range(26)}, 13, 22),
             ("forty-three packages", {f"p{i:02d}": 1 for i in range(43)}, 22, 14),
             # One package more than the shards: cut some, leave no shard idle.
             ("twenty-five of forty", {f"p{i:02d}": 40 for i in range(25)}, 24, 64),

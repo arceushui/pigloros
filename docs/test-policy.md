@@ -288,12 +288,12 @@ key file took about 30% of the shard time. It sets `opt-level = 3` for
 `pos-crypto`, because sealing and opening records is generic code compiled with
 that crate's level, and at level 1 reading an 8 MiB record took longer than the
 store's 2 s read limit on a loaded runner. The three project crates forbid
-unsafe code, debug assertions and overflow checks stay on, and
-every other workspace crate stays unoptimized. In one hosted run the build took
-about 20 minutes, as before, and the slowest shard job 18 minutes; in three
-earlier full runs that job took 26 to 38. `opt-level = 1` for all crates, or
-for all outside libraries, more than doubled the build to 43 or 44 minutes, so
-the job took longer.
+unsafe code, debug assertions and overflow checks stay on, and every other
+workspace crate stays unoptimized. In one hosted run with all of them at level
+1 the build took about 20 minutes, as before, and the slowest shard job 18
+minutes; in three earlier full runs that job took 26 to 38. `opt-level = 1` for
+all crates, or for all outside libraries, more than doubled the build to 43 or
+44 minutes, so the job took longer.
 
 Hosted measurements of the thread cap and the archive split, on the 4-vCPU,
 16 GB ubuntu-24.04 runner, with one archive of all tests outside
