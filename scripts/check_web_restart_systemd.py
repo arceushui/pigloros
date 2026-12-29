@@ -251,7 +251,7 @@ def install(mode: str, gateway: str, pos: str, work: pathlib.Path) -> Host:
     setup = str(work / mode)
     root("mkdir", "-m", "0700", setup)
     root(POS, "web", "setup-files", CLIENT, "--out", setup)
-    document = said("cat", f"{setup}/local-principal.toml")
+    document = read("cat", f"{setup}/local-principal.toml")
     person = tomllib.loads(document)["actor_entity_ids"][0]
     root("mkdir", "-p", "-m", "0700", str(pathlib.Path(CREDENTIAL).parent))
     root(
@@ -277,7 +277,7 @@ def known(database: str) -> bool:
 def preflight(*binaries: str) -> None:
     """Refuses a host on which removing what install() makes would lose something."""
     for binary in binaries:
-        check(os.access(binary, os.X_OK), f"{binary} is not a program")
+        check(os.path.isfile(binary) and os.access(binary, os.X_OK), f"{binary} is not a program")
     # Without this a refused sudo would read as "nothing is there".
     root("true")
     for path in INSTALLED:
