@@ -287,9 +287,10 @@ optimization. The archive build therefore sets `opt-level = 1` for `std`,
 the largest key file took about 30% of the shard time. The three project
 crates forbid unsafe code, debug assertions and overflow checks stay on, and
 every other workspace crate stays unoptimized. In one hosted run the build took
-about 20 minutes, as before, and the slowest shard 18 minutes instead of about
-25. `opt-level = 1` for all crates, or for all outside libraries, more than
-doubled the build to 43 or 44 minutes, so the job took longer.
+about 20 minutes, as before, and the slowest shard job 18 minutes; in three
+earlier full runs that job took 26 to 38. `opt-level = 1` for all crates, or
+for all outside libraries, more than doubled the build to 43 or 44 minutes, so
+the job took longer.
 
 Hosted measurements of the thread cap and the archive split, on the 4-vCPU,
 16 GB ubuntu-24.04 runner, with one archive of all tests outside
