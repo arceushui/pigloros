@@ -342,7 +342,7 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
     ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
         let mut check = self.edge_check(plan, scan)?;
         let check_bytes = scan.check_bytes;
-        scan.checked = check.check_nodes(plan, |node| step.take(node, check_bytes))?;
+        scan.checked = check.check_nodes(|node| step.take(node, check_bytes))?;
         scan.check = Some(check);
         Ok(if scan.checked {
             ScanNextV1::Page
@@ -363,7 +363,7 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
                 let total = scan.edge_total.unwrap_or_default();
                 DependencyEdgeCheckV1::start(plan, self.bounds, nodes, total)
             },
-            Ok,
+            |check| check.of(plan),
         )
     }
 
@@ -423,11 +423,11 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             .map(RecordedRowV1::convert)
             .collect::<Result<Vec<_>, _>>()?;
         let mut check = self.edge_check(plan, scan)?;
-        check.edges(plan, edges)?;
+        check.edges(edges)?;
         scan.edges_seen += within;
         advance(scan, &page, within);
         if scan.read == ALL_READS {
-            return Ok(ScanNextV1::Done(check.finish(plan, scan.edges_seen)?));
+            return Ok(ScanNextV1::Done(check.finish(scan.edges_seen)?));
         }
         scan.check = Some(check);
         Ok(ScanNextV1::Page)

@@ -176,7 +176,11 @@ pub fn validate_dependency_graph_v1(
     edges: Vec<InputDependencyV1>,
 ) -> Result<ValidatedDependencyGraphV1, DependencyGraphErrorV1> {
     check_work_bounds(bounds, &nodes, edges.len())?;
-    let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+    let places = intervention_places(plan).map_err(DependencyGraphErrorV1::Plan)?;
+    let bindings = PlanBindings {
+        plan,
+        places: &places,
+    };
     let by_digest = validate_nodes(&bindings, &nodes)?;
     let EdgeScan {
         edge_digests,
@@ -207,6 +211,10 @@ pub fn validate_dependency_graph_v1(
 /// edges fed in pages, for a graph that isn't checked at once. It accepts the
 /// graphs that one accepts and finishes with their digest.
 pub(super) struct DependencyEdgeCheckV1 {
+    /// The plan the check started with. Validating it and digesting its
+    /// Interventions costs as much as many pages of edges, so it is done once.
+    plan: CounterfactualPlanV1,
+    places: BTreeMap<[u8; 32], usize>,
     nodes: Vec<DependencyGraphNodeV1>,
     /// How many of the nodes were checked.
     checked: usize,
@@ -229,10 +237,12 @@ impl DependencyEdgeCheckV1 {
         expected: usize,
     ) -> Result<Self, DependencyGraphErrorV1> {
         check_work_bounds(bounds, &nodes, expected)?;
-        PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        let places = intervention_places(plan).map_err(DependencyGraphErrorV1::Plan)?;
         check_node_order(&nodes)?;
         let hasher = dependency_graph_header(plan.plan_digest, nodes.len());
         Ok(Self {
+            plan: plan.clone(),
+            places,
             nodes,
             checked: 0,
             by_digest: BTreeMap::new(),
@@ -244,15 +254,28 @@ impl DependencyEdgeCheckV1 {
         })
     }
 
+    /// The check, when `plan` is the one it started with.
+    pub(super) fn of(self, plan: &CounterfactualPlanV1) -> Result<Self, DependencyGraphErrorV1> {
+        if self.plan == *plan {
+            Ok(self)
+        } else {
+            Err(DependencyGraphErrorV1::Plan(
+                CounterfactualPlanContractErrorV1::DigestMismatch,
+            ))
+        }
+    }
+
     /// Check the next nodes for as long as `take` accepts them, and answer
     /// whether that was the last of them. No edge is checked before that, and
     /// it is not called again after.
     pub(super) fn check_nodes(
         &mut self,
-        plan: &CounterfactualPlanV1,
         mut take: impl FnMut(&DependencyGraphNodeV1) -> bool,
     ) -> Result<bool, DependencyGraphErrorV1> {
-        let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        let bindings = PlanBindings {
+            plan: &self.plan,
+            places: &self.places,
+        };
         while let Some(node) = self.nodes.get(self.checked) {
             if !take(node) {
                 return Ok(false);
@@ -270,10 +293,12 @@ impl DependencyEdgeCheckV1 {
     /// Check the edges that follow those checked before.
     pub(super) fn edges(
         &mut self,
-        plan: &CounterfactualPlanV1,
         edges: Vec<InputDependencyV1>,
     ) -> Result<(), DependencyGraphErrorV1> {
-        let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        let bindings = PlanBindings {
+            plan: &self.plan,
+            places: &self.places,
+        };
         for edge in edges {
             let last = self.last.take();
             let digest = edge
@@ -296,15 +321,11 @@ impl DependencyEdgeCheckV1 {
     }
 
     /// The graph digest, once `seen` edges were checked.
-    pub(super) fn finish(
-        self,
-        plan: &CounterfactualPlanV1,
-        seen: usize,
-    ) -> Result<[u8; 32], DependencyGraphErrorV1> {
+    pub(super) fn finish(self, seen: usize) -> Result<[u8; 32], DependencyGraphErrorV1> {
         if seen != self.expected {
             return Err(DependencyGraphErrorV1::FieldOutOfBounds);
         }
-        let policy = plan.unknown_edge_policy;
+        let policy = self.plan.unknown_edge_policy;
         missing_edges(policy, &self.nodes, &self.present, self.first_error)
             .map(|_| *self.hasher.finalize().as_bytes())
     }
@@ -355,25 +376,27 @@ struct RootBinding {
     provenance_digest: [u8; 32],
 }
 
-struct PlanBindings<'p> {
-    plan: &'p CounterfactualPlanV1,
-    interventions: BTreeMap<[u8; 32], &'p InterventionV1>,
+/// Where each Intervention of `plan` is, by its digest. Only a valid plan
+/// answers.
+fn intervention_places(
+    plan: &CounterfactualPlanV1,
+) -> Result<BTreeMap<[u8; 32], usize>, CounterfactualPlanContractErrorV1> {
+    plan.validate()?;
+    plan.interventions
+        .iter()
+        .enumerate()
+        .map(|(place, intervention)| intervention.digest().map(|id| (id, place)))
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .map_err(CounterfactualPlanContractErrorV1::Intervention)
 }
 
-impl<'p> PlanBindings<'p> {
-    fn new(plan: &'p CounterfactualPlanV1) -> Result<Self, CounterfactualPlanContractErrorV1> {
-        plan.validate()?;
-        plan.interventions
-            .iter()
-            .map(|intervention| intervention.digest().map(|id| (id, intervention)))
-            .collect::<Result<BTreeMap<_, _>, _>>()
-            .map_err(CounterfactualPlanContractErrorV1::Intervention)
-            .map(|interventions| Self {
-                plan,
-                interventions,
-            })
-    }
+/// A valid plan and the [`intervention_places`] in it.
+struct PlanBindings<'p> {
+    plan: &'p CounterfactualPlanV1,
+    places: &'p BTreeMap<[u8; 32], usize>,
+}
 
+impl PlanBindings<'_> {
     fn root_binding(&self, node: &DependencyGraphNodeV1) -> Option<RootBinding> {
         let coordinate = &node.node;
         match node.class {
@@ -384,8 +407,9 @@ impl<'p> PlanBindings<'p> {
                 descriptor_binding(&self.plan.fixed_policy_descriptors, coordinate)
             }
             DependencyClassV1::InterventionAssigned => self
-                .interventions
+                .places
                 .get(&coordinate.artifact_digest)
+                .map(|&place| &self.plan.interventions[place])
                 .filter(|intervention| {
                     intervention.effective_tick == coordinate.tick
                         && intervention.target_schema_id == coordinate.schema_id
