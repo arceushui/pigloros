@@ -749,7 +749,7 @@ impl Gateway {
             actor_root_events: self.limits.max_events_per_timeline,
             requests_events: self.limits.max_events_per_timeline,
         };
-        self.commit_keyed(admission, command, limits).await
+        Box::pin(self.commit_keyed(admission, command, limits)).await
     }
 
     /// Give the actor a key if the commit appends, then commit.

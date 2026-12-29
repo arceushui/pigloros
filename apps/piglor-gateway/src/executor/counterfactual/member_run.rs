@@ -831,7 +831,7 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
             .progress(generation, tick, Some(result.result_digest));
         let record = complete_result(self.ctl.claim, self.ctl.member, generation, result)
             .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))?;
-        self.verify_whole_graph().await?;
+        Box::pin(self.verify_whole_graph()).await?;
         Ok(record)
     }
 

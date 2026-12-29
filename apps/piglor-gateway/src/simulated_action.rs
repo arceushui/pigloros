@@ -531,7 +531,7 @@ impl Gateway {
             registry,
             limits: self.simulated_limits(),
         };
-        self.commit_keyed_action(commit, Instant::now()).await
+        Box::pin(self.commit_keyed_action(commit, Instant::now())).await
     }
 
     /// Give the actor a key if the commit writes, then commit.
