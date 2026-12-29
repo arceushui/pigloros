@@ -100,12 +100,10 @@ fn class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRule
 /// a positive acknowledgement the content is gone and the structure stays, with
 /// nothing to disclose.
 fn payload_class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRuleV1, bool)> {
-    (ack_class == "timeline-payload").then(|| {
-        if positive {
-            (ArtifactTransitionRuleV1::RetainStructure, false)
-        } else {
-            (ArtifactTransitionRuleV1::PreserveExact, true)
-        }
+    (ack_class == "timeline-payload").then_some(if positive {
+        (ArtifactTransitionRuleV1::RetainStructure, false)
+    } else {
+        (ArtifactTransitionRuleV1::PreserveExact, true)
     })
 }
 
