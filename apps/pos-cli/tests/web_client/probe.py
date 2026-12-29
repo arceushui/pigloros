@@ -1,7 +1,10 @@
 """Report, from inside the client's confinement, what a program there can see and do."""
 
+import errno
 import json
 import os
+import socket
+import sys
 
 
 def writable(folder: str) -> bool:
@@ -12,6 +15,15 @@ def writable(folder: str) -> bool:
         return False
     os.remove(folder + "/probe")
     return True
+
+
+def vsock() -> str:
+    """What comes of a socket to the hypervisor, which no network namespace holds back."""
+    try:
+        socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM).close()
+    except OSError as error:
+        return errno.errorcode[error.errno]
+    return "open"
 
 
 def status(name: str) -> str:
@@ -31,12 +43,14 @@ print(
             "groups": os.getgroups(),
             "capabilities": [status("CapPrm"), status("CapEff")],
             "no_new_privs": status("NoNewPrivs"),
+            "seccomp": status("Seccomp"),
+            "vsock": vsock(),
             # The interpreter sets this one itself for an empty environment.
             "environment": sorted(set(os.environ) - {"LC_CTYPE"}),
             "routes": routes,
             "writable": [
                 folder
-                for folder in ("/", "/client", "/usr/lib", os.getcwd())
+                for folder in ("/", "/client", "/usr/lib", sys.argv[1], os.getcwd())
                 if writable(folder)
             ],
         }

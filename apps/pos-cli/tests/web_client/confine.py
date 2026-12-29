@@ -3,21 +3,23 @@
 
 Test-only. Root runs it as the first process of new mount and PID namespaces:
 
-    confine.py UID GID CLIENT_DIR WORK_DIR PYTHON_ARGUMENT...
+    confine.py UID GID CLIENT_DIR INPUT_DIR WORK_DIR PYTHON_ARGUMENT...
 
-The client folder appears read-only at `/client` and the work folder, the only writable
-place, at its own path. The interpreter then runs as UID and GID with no supplementary
-group, no capability, `no_new_privs` and an empty environment.
+The client folder appears read-only at `/client`, the input folder read-only and the work
+folder, the only writable place, each at its own path. The interpreter then runs as UID and
+GID with no supplementary group, no capability, `no_new_privs`, the socket address-family
+filter of the Air-Gapped test shape and an empty environment.
 """
 
-import ctypes
+import importlib.util
 import os
+import platform
 import subprocess
 import sys
 
 # A folder every host has; the tmpfs on it is seen in this mount namespace only.
 ROOT = "/run"
-PR_SET_NO_NEW_PRIVS = 38
+FILTER = os.path.join(os.path.dirname(__file__), "../../../../scripts/air_gapped_seccomp_exec.py")
 
 
 def mount(*arguments: str) -> None:
@@ -38,11 +40,19 @@ def bind(source: str, target: str, mode: str = "ro") -> None:
     mount("-o", f"remount,bind,{mode},nosuid,nodev", inside)
 
 
+def seccomp_filter():
+    """The module that installs the filter `air-gapped-namespace.sh` runs programs under."""
+    spec = importlib.util.spec_from_file_location("seccomp_filter", FILTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main(arguments: list[str]) -> None:
     user, group = int(arguments[0]), int(arguments[1])
-    client, work, program = arguments[2], arguments[3], arguments[4:]
+    client, inputs, work, program = arguments[2], arguments[3], arguments[4], arguments[5:]
     interpreter = os.path.realpath("/usr/bin/python3")
-    libc = ctypes.CDLL(None, use_errno=True)
+    sockets, machine = seccomp_filter(), platform.machine()
 
     os.umask(0o022)
     mount("-t", "tmpfs", "-o", "mode=755,nosuid,nodev", "confined", ROOT)
@@ -53,6 +63,7 @@ def main(arguments: list[str]) -> None:
             bind(folder, folder)
     bind(interpreter, interpreter)
     bind(client, "/client")
+    bind(inputs, inputs)
     bind(work, work, "rw")
     os.mkdir(ROOT + "/proc")
     mount("-t", "proc", "-o", "nosuid,nodev,noexec", "proc", ROOT + "/proc")
@@ -63,8 +74,8 @@ def main(arguments: list[str]) -> None:
     os.setgroups([])
     os.setresgid(group, group, group)
     os.setresuid(user, user, user)
-    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "no_new_privs")
+    # Sets `no_new_privs` too.
+    sockets.install(machine)
     os.execve(interpreter, [interpreter, "-I", "-B", *program], {})
 
 

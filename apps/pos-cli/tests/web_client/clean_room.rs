@@ -4,8 +4,10 @@
 //! The client is code this project did not write. The Gateway runs in a child of the test,
 //! in a network namespace that holds only loopback. Each client command joins that
 //! namespace, where the Gateway is all it can reach, under `confine.py`: its own mount and
-//! PID namespaces, a root that holds only Python, the client and one temporary folder, the
-//! caller's user with no supplementary group and no capability. It needs `sudo -n`.
+//! PID namespaces, a root that holds only Python, the client, a read-only folder of the
+//! test's input files and one folder it can write, the caller's user with no supplementary
+//! group and no capability, and the Air-Gapped test shape's socket filter. It needs
+//! `sudo -n`. What the client wrote is read only if it is no link.
 //!
 //! This host has no resident keys, so it stores no `Preference` and no `OptionSpec`. The
 //! walkthrough therefore stops at step 4, and nothing that needs a committed Decision
@@ -175,6 +177,9 @@ fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
 
 /// The client as a user of this host runs it.
 struct Cli {
+    /// Input files the test writes; the client can only read them.
+    inputs: tempfile::TempDir,
+    /// The only folder the client can write.
     directory: tempfile::TempDir,
     /// The process whose network namespace holds the Gateway.
     served_by: u64,
@@ -193,6 +198,7 @@ struct Ran {
 impl Cli {
     fn new(host: &ServedHost) -> TestResult<Self> {
         Ok(Self {
+            inputs: tempfile::tempdir()?,
             directory: tempfile::tempdir()?,
             served_by: host.process,
             gateway: format!("http://{}", host.address),
@@ -205,7 +211,7 @@ impl Cli {
     }
 
     fn file(&self, name: &str, body: &Value) -> TestResult<String> {
-        let path = self.path(name);
+        let path = self.inputs.path().join(name);
         fs::write(&path, serde_json::to_vec(body)?)?;
         Ok(path.to_str().ok_or("a UTF-8 path")?.to_owned())
     }
@@ -232,6 +238,7 @@ impl Cli {
             .arg(here.join("tests/web_client/confine.py"))
             .args([owner.uid().to_string(), owner.gid().to_string()])
             .arg(here.join("../../clients/clean-room-cli"))
+            .arg(self.inputs.path())
             .arg(self.directory.path())
             .args(arguments);
         Ok(command)
@@ -239,7 +246,10 @@ impl Cli {
 
     /// What a program in the client's place sees: nothing of the host but Python.
     fn assert_confined(&self) -> TestResult {
-        let output = self.python(&["-c", include_str!("probe.py")])?.output()?;
+        let inputs = self.inputs.path().to_str().ok_or("a UTF-8 path")?;
+        let output = self
+            .python(&["-c", include_str!("probe.py"), inputs])?
+            .output()?;
         assert!(
             output.status.success(),
             "{}",
@@ -271,6 +281,8 @@ impl Cli {
                 "groups": [],
                 "capabilities": [none, none],
                 "no_new_privs": "1",
+                "seccomp": "2",
+                "vsock": "EAFNOSUPPORT",
                 "environment": [],
                 "routes": 0,
                 "writable": [self.directory.path()],
@@ -291,11 +303,19 @@ impl Cli {
             .args(arguments)
             .output()?;
         let stdout = String::from_utf8(output.stdout)?;
+        // The command's processes have ended, so the entry cannot change under this read.
+        let logged = match fs::symlink_metadata(&log) {
+            Ok(entry) => {
+                assert!(entry.is_file(), "the client's log is no ordinary file");
+                fs::read_to_string(&log)?
+            }
+            Err(_) => String::new(),
+        };
         let report = format!(
             "{arguments:?} -> {:?}\n{stdout}{}{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr),
-            fs::read_to_string(&log).unwrap_or_default(),
+            logged,
         );
         fs::remove_file(log).ok();
         let documents = serde_json::Deserializer::from_str(&stdout)
@@ -596,8 +616,11 @@ fn export_and_erasure(cli: &Cli, consent: &str) -> TestResult {
     let report = cli.data(&["export", "save", &id, "--dir", directory])?;
     assert_eq!(report["files"], json!(["0.cbor", "1.cbor"]));
     assert_eq!(report["missing"], json!([]));
-    assert!(saved.join("0.cbor").is_file());
-    assert!(saved.join("1.cbor").is_file());
+    // The client wrote these, so a link out of its folder does not count.
+    assert!(fs::symlink_metadata(&saved)?.is_dir());
+    for name in ["0.cbor", "1.cbor"] {
+        assert!(fs::symlink_metadata(saved.join(name))?.is_file());
+    }
     let revoked = cli.data(&["consent", "revoke", consent])?;
     assert_eq!(revoked["state"], "revoked");
     cli.refused(3, "revoked", &create)?;
