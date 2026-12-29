@@ -4,7 +4,7 @@
 //! may submit World actions, the seam installed-profile port of ADR-140 for
 //! its committed previews, and the release or the seam World catalogue.
 
-use axum::{body::Body, http::Request as HttpRequest, http::StatusCode};
+use axum::{http::StatusCode, response::IntoResponse as _};
 use pos_core::{
     store::SeqRange, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
     AuthorizationOutcomeV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
@@ -17,7 +17,6 @@ use pos_runtime::{
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use serde_json::json;
-use tower::ServiceExt as _;
 
 use super::{
     test_seam::{SeamActionCatalogueV1, UnboundActionCatalogueV1},
@@ -36,14 +35,13 @@ use crate::{
     },
     executor::{
         counterfactual::{admission::tests::installed_for, records::RoomRevisionRefV1},
-        decision_preview::tests::{actor, entity, erase, raw, ACTOR, PRINCIPAL},
+        decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
         simulated_action::last_action_bounds,
     },
     local_principal::LocalConsentGrantDraftV1,
     mode_profile::{
         migrate_gateway_mode_v1, test_binding, GatewayModeProfileIdV1, ModeBindingStaleResponseV1,
     },
-    operation::ACTOR_ENTITY_HEADER,
     router, AppState, GatewayOperationV1, LedgerWriteMode, EVENT_TYPE_ACTION,
     MAX_EVENT_PAYLOAD_BYTES, MAX_TIMELINES,
 };
@@ -1533,22 +1531,22 @@ async fn a_client_write_after_a_migration_is_answered_as_a_stale_binding() -> Te
         GatewayModeProfileIdV1::AirGapped,
     )
     .map_err(|error| format!("{error:?}"))?;
-    let signal = json!({
-        "entity_id": owner.inner().to_string(),
-        "dimension": "trust",
-        "value": 0.5,
-    });
+    let signal = SocietySignal {
+        dimension: SocietyDimension::Trust,
+        value: 0.5,
+        subject: None,
+        object: None,
+    };
     let timeline = created["id"].as_str().ok_or("the Timeline has an id")?;
-    let request = HttpRequest::builder()
-        .header("host", "localhost")
-        .method("POST")
-        .uri(format!("/v1/timelines/{timeline}/signals"))
-        .header(ACTOR_ENTITY_HEADER, ACTOR)
-        .header("content-type", "application/json")
-        .header("idempotency-key", "signal")
-        .body(Body::from(signal.to_string()))?;
-    let response = served.app.clone().oneshot(request).await?;
+    let refused = served
+        .gateway
+        .append_signal(timeline, &owner.inner().to_string(), &signal)
+        .await;
     drop(served);
+    let response = refused
+        .err()
+        .ok_or("the write was accepted")?
+        .into_response();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let marked = response.extensions().get::<ModeBindingStaleResponseV1>();
     assert!(marked.is_some());
