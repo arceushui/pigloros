@@ -3727,6 +3727,15 @@
           },
           {
             "$ref": "#/components/parameters/PageCursor"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. Without it the read is `401 unauthenticated`."
           }
         ],
         "responses": {
@@ -5489,6 +5498,15 @@
               "$ref": "#/components/schemas/PageCursor"
             },
             "description": "Continuation of `knowledge` from `knowledge_next_cursor`."
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. Without it the read is `401 unauthenticated`."
           }
         ],
         "responses": {

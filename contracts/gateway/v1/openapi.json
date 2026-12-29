@@ -5,7 +5,7 @@
     "title": "PiglorOS Gateway",
     "version": "1.0.0-draft",
     "summary": "Local HTTP API for PiglorOS.",
-    "description": "Canonical v1 contract for the local Gateway. The current contract version is 1.0.0-draft. Every failure is an RFC 9457 `application/problem+json` body whose `code` is registered in `problem-types.json`. That registry is open: a later v1 revision may add a problem type, so a client handles an unknown `code` by its HTTP status and `retryable`; a registered code is never removed or renamed within v1. Every retry-safe mutation carries an `Idempotency-Key`. Events are ordered by Timeline sequence, never wall time. Response schemas are closed so this revision detects drift; clients must ignore unknown members because later v1 revisions may add optional members. No operation creates a real-world effect. Operations marked `x-pigloros-status: draft` are not registered by the current Gateway router; their golden examples validate contract shape only. `x-pigloros-limits` states request and response limits and how a served limit may move within v1. The API major is the first path segment; another major and unknown required schema or Event versions fail closed. Within v1, changes must preserve backward compatibility: add optional members or accept more request values, but do not weaken response guarantees, change schema identity or change declared unknown-member handling. Open request objects ignore unknown members, closed request objects reject them, and a schema-less value such as `EventView.payload` is preserved verbatim.",
+    "description": "Canonical v1 contract for the local Gateway. The current contract version is 1.0.0-draft. Every failure is an RFC 9457 `application/problem+json` body whose `code` is registered in `problem-types.json`. That registry is open: a later v1 revision may add a problem type, so a client handles an unknown `code` by its HTTP status and `retryable`; a registered code is never removed or renamed within v1. The protected API has no access token, login or separate credential: reaching the loopback listener is the trust boundary, and the only security scheme is the OwnTracks bridge's. Every retry-safe mutation carries an `Idempotency-Key`. Events are ordered by Timeline sequence, never wall time. Response schemas are closed so this revision detects drift; clients must ignore unknown members because later v1 revisions may add optional members. No operation creates a real-world effect. Operations marked `x-pigloros-status: draft` are not registered by the current Gateway router; their golden examples validate contract shape only. `x-pigloros-limits` states request and response limits and how a served limit may move within v1. The API major is the first path segment; another major and unknown required schema or Event versions fail closed. Within v1, changes must preserve backward compatibility: add optional members or accept more request values, but do not weaken response guarantees, change schema identity or change declared unknown-member handling. Open request objects ignore unknown members, closed request objects reject them, and a schema-less value such as `EventView.payload` is preserved verbatim.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -3222,6 +3222,15 @@
           },
           {
             "$ref": "#/components/parameters/PageCursor"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. Without it the read is `401 unauthenticated`."
           }
         ],
         "responses": {
@@ -4789,6 +4798,15 @@
               "$ref": "#/components/schemas/PageCursor"
             },
             "description": "Continuation of `knowledge` from `knowledge_next_cursor`."
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. Without it the read is `401 unauthenticated`."
           }
         ],
         "responses": {
@@ -5895,7 +5913,7 @@
         "tags": [
           "export"
         ],
-        "description": "Receive the bytes of one member of one of the acting subject's own exports under the `export.member.read` grant. The `200` body is the member's canonical CBOR (`application/cbor`), whose BLAKE3 digest under the domain the README states is the `digest` the current page lists for that index; index 0 is the manifest. A malformed `export_id` or `member_index` is `400` before the authority decision. An unknown export, another caller's export and an index at or beyond `member_count` answer the same `404`. The consent the export was created under is re-checked: a consent the store no longer holds is `403 consent-invalid` and a revoked one `403 revoked`. A member without evidence has no bytes: `403 deleted`, or `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence. The body is bounded by `export_member_bytes`, not by `response_body_bytes`.",
+        "description": "Receive the bytes of one member of one of the acting subject's own exports under the `export.member.read` grant. The `200` body is the member's canonical CBOR (`application/cbor`), whose BLAKE3 digest under the domain the README states is the `digest` the current page lists for that index; index 0 is the manifest. A malformed `export_id` or `member_index` is `400` before the authority decision. An unknown export, another caller's export and an index at or beyond `member_count` answer the same `404`. The consent the export was created under is re-checked: a consent the store no longer holds is `403 consent-invalid` and a revoked one `403 revoked`. A member without evidence has no bytes: `403 deleted`, or `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence. The body is bounded by `export_member_bytes`, not by `response_body_bytes`. A client may write these bytes to a file the person names: a saved export is the exception to the rule against persisting protected bodies (README, *Client cache*).",
         "parameters": [
           {
             "$ref": "#/components/parameters/ExportId"

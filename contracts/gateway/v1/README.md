@@ -1210,9 +1210,10 @@ has run (see *Erasure*), so neither is retryable.
 
 Not every registered code is the `code` of an HTTP answer. `artifact-missing`,
 `artifact-untrusted` and `dependency-graph-incomplete` reach a client only as the `failure.code`
-of a Fork or an ensemble member (see the `ensemble-dependency-graph-incomplete` example) or of a
-Draft Replay, and `mixed-fork-generation` belongs to the Draft `getPreviewEvidence`. The
-`erasure-repeat-required` example shows that problem.
+of a Fork or an ensemble member (see the `fork-failed-artifact-missing`,
+`fork-failed-artifact-untrusted` and `ensemble-dependency-graph-incomplete` examples) or of a
+Draft Replay. The `evidence-mixed-fork-generation` and `erasure-repeat-required` examples show
+those two problems.
 
 Every route of the loopback listener, unrouted paths included, first checks what the request
 addresses. Its `Host` must be `localhost`, `127.0.0.1`, `[::1]` or a name the operator listed with
@@ -1290,7 +1291,15 @@ lets a retry finish, so the retry returns the first result or finishes the reque
 it twice, within the key's lifetime. This holds after a `500` on every keyed operation. A retry
 can also be refused before the key is looked up (`401`, `403`, `404`, `429`, `503`, `504`), and a
 resource erased since the first send answers `403 deleted` or `410 deleted`: none of these shows
-that the first send committed nothing.
+that the first send committed nothing. So once an answer was lost, only a `200`, `201` or `202`
+settles the request; no error answer to a later send proves that the first one committed nothing.
+
+**A permanent error on an unsettled request.** A `500` carries `retryable: false`. That does not
+settle an unsettled request or show that nothing committed, so the client may still send the same
+key and body again, as above. When an unsettled keyed request keeps getting a permanent error
+(`retryable: false`), the client tells the person that the outcome is unknown, and stops tracking
+the request only when the person says so. The erasure drop rule of [Client cache](#client-cache)
+is unchanged, and so is the limit under **Key lifetime** on resending `submitAction`.
 
 **Key lifetime.** The keys of `submitAction` and `submitSimulatedAction` are kept for seven days
 from the commit (`action_idempotency_window`); the other keyed operations set no expiry and keep
