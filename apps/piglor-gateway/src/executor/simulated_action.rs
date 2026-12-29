@@ -222,10 +222,10 @@ pub(crate) fn simulated_action_needs_key(
             let checked = windows.check(commit.request.principal_id, now);
             drop(windows);
             checked.map_err(quota_exceeded)?;
-            if !recorded {
-                require_factual_room(host, commit, &events)?;
+            if recorded {
+                return Ok(true);
             }
-            Ok(true)
+            require_factual_room(host, commit, &events).map(|()| true)
         })
         .unwrap_or(false)
 }
