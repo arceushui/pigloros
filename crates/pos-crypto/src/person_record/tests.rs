@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 use ciborium::Value;
 use pos_core::{
     CorrelationId, EntityId, EventId, GatewayRevisionKeyV1, GatewayRevisionKindV1, KeyIdentityV1,
-    KeyRoleV1, Kind, PersonRowKeyV1, Seq, TimelineEventEnvelopeInputV1, TimelineId, WallTime,
-    MAX_EXPORT_SEAL_BYTES, MAX_EXPORT_SEAL_ROW_BYTES,
+    KeyRoleV1, Kind, PersonRecordSaltV1, PersonRowKeyV1, Seq, TimelineEventEnvelopeInputV1,
+    TimelineId, WallTime, MAX_EXPORT_SEAL_BYTES, MAX_EXPORT_SEAL_ROW_BYTES,
 };
 use ulid::Ulid;
 
@@ -125,8 +125,8 @@ fn person() -> EntityId {
     EntityId::from_ulid(Ulid::from_bytes(run(0)))
 }
 
-fn salt() -> [u8; 32] {
-    run(0x60)
+fn salt() -> PersonRecordSaltV1 {
+    PersonRecordSaltV1::from_stored_bytes(run(0x60))
 }
 
 fn material() -> Result<ResidentKeyV1, ResidentErrorV1> {

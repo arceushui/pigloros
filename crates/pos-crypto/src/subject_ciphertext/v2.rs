@@ -1,7 +1,7 @@
 //! `SDC2`: `SDC1` under a key that the host holds, with a salt per record where
 //! `SDC1` has a counter nonce.
 
-use pos_core::{EntityId, EventId, TimelineEventEnvelopeInputV1, TimelineId};
+use pos_core::{EntityId, EventId, PersonRecordSaltV1, TimelineEventEnvelopeInputV1, TimelineId};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -23,7 +23,7 @@ const VERSION: u64 = 2;
 pub struct SubjectCiphertextV2 {
     header: Header,
     context_digest: [u8; 32],
-    salt: [u8; 32],
+    salt: PersonRecordSaltV1,
     ciphertext_and_tag: Vec<u8>,
     bytes: Vec<u8>,
 }
@@ -87,7 +87,7 @@ impl SubjectCiphertextV2 {
         event: &TimelineEventEnvelopeInputV1,
         public_header: &[u8],
         field_tag: &str,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
         plaintext: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         key.check()?;
@@ -226,8 +226,12 @@ impl SubjectCiphertextV2 {
     }
 }
 
-fn associated_data(header: &Header, context_digest: &[u8; 32], salt: &[u8; 32]) -> Vec<u8> {
+fn associated_data(
+    header: &Header,
+    context_digest: &[u8; 32],
+    salt: &PersonRecordSaltV1,
+) -> Vec<u8> {
     let mut output = header_fields(MAGIC, VERSION, header, context_digest);
-    subject_cbor::byte_string(&mut output, salt);
+    subject_cbor::byte_string(&mut output, salt.as_slice());
     output
 }

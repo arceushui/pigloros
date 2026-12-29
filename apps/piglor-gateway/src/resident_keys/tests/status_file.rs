@@ -200,6 +200,28 @@ fn each_state_has_its_words() -> TestResult {
 }
 
 #[test]
+fn a_backup_that_is_not_proven_is_warned_about() {
+    let checking_key = Some(ResidentSigningSeedV1::from_bytes([3; 32]).checking_key());
+    for (checking_key, confirmed_number, check_code_entered, warned) in [
+        (None, None, false, true),
+        (checking_key, None, false, true),
+        (checking_key, Some(8), false, true),
+        (checking_key, None, true, true),
+        (checking_key, Some(8), true, false),
+    ] {
+        let status = ResidentStatusV1 {
+            checking_key,
+            confirmed_number,
+            check_code_entered,
+            ..bare()
+        };
+        let text = resident_status_text(&status, ResidentTpmBindingV1::NotBound, None);
+        let warning = "No proven backup of the key file. If the key file is lost, everything people did on this host becomes unreadable for good.";
+        assert_eq!(text.lines().any(|line| line == warning), warned, "{text}");
+    }
+}
+
+#[test]
 fn each_answer_of_a_look_has_its_words() -> TestResult {
     for (answer, words) in [
         (ResidentPlaceAnswerV1::Away, "it can't be used"),
