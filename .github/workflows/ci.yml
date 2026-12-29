@@ -1094,6 +1094,13 @@ jobs:
         run: cargo build -p piglor-gateway --locked
       - name: Load credentials through systemd as a non-root user and as root
         run: scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway
+      # Before the resident key drill, which needs a host with no Gateway on it.
+      - name: Build the web server
+        run: cargo build -p pos-cli --locked
+      - name: Restart the Gateway and web units under systemd
+        run: >
+          scripts/check_web_restart_systemd.py target/debug/piglor-gateway
+          target/debug/pos
       # The example seals the copy that the running Gateway will write.
       - name: Build the drill's sealer of key file copies
         run: cargo build -p pos-resident-keys --locked --example resident_drill_copy
