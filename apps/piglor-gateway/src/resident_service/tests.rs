@@ -173,6 +173,12 @@ impl Host {
             GatewayOperationV1::CREATE_PREFERENCE,
             GatewayOperationV1::READ_PREFERENCE,
         ])?;
+        Self::over(world)
+    }
+
+    /// The switched-off host over `world`, in which the fixture actor owns a
+    /// Timeline.
+    fn over(world: World) -> TestResult<Self> {
         {
             let mut host = world.host(&ErasureCoordinatorCompositionV1::closed())?;
             host.command_sender()?

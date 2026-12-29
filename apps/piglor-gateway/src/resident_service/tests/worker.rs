@@ -12,15 +12,50 @@ use crate::executor::counterfactual::claim_ports::StoredClaimV1;
 use crate::executor::counterfactual::claim_records::ParentCheckV1;
 use crate::executor::counterfactual::claim_run::{ClaimStorePortsV1 as _, HeldMemberV1};
 use crate::executor::counterfactual::records::{MemberStateV1, TerminalMarkerV1};
+use crate::local_erasure_composition::tests::{erasure_world_provisioned, principal};
 use crate::local_fork_service::tests::served_managed_for_test;
+use crate::local_principal::{
+    LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+};
 
 /// Long enough for a worker that is not held to have run its claims.
 const SETTLE: Duration = Duration::from_millis(500);
 
 impl Host {
+    /// A switched-off host whose Principal holds a consent of the other actor.
+    /// The worker answers for a claim only when the Principal has consents.
+    fn consented() -> TestResult<Self> {
+        let subject = other_actor()?;
+        let grant = LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec!["fork".to_owned()],
+            export_permitted: false,
+            fork_permitted: true,
+        };
+        let consent = LocalConsentDraftV1 {
+            subject,
+            grantee: subject,
+            grants: vec![grant],
+        };
+        let provision = LocalPrincipalProvisionV1::try_new_provisioned(
+            &principal()?,
+            [actor()?, subject],
+            [
+                GatewayOperationV1::CREATE_TIMELINE,
+                GatewayOperationV1::READ_EVENTS,
+                GatewayOperationV1::REQUEST_ERASURE,
+                GatewayOperationV1::READ_ERASURE,
+            ],
+            Some(&consent),
+            None,
+        )?;
+        let local = GatewayModeProfileIdV1::Local;
+        Self::over(erasure_world_provisioned(&provision, local)?)
+    }
+
     /// A host whose database holds one open claim of each of `actors`.
     fn with_claims(actors: &[Ulid]) -> TestResult<(Self, Vec<StoredClaimV1>)> {
-        let host = Self::switched_off()?;
+        let host = Self::consented()?;
         let claims = {
             let closed = ErasureCoordinatorCompositionV1::closed();
             let mut opened = host.world.host(&closed)?;

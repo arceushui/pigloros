@@ -2,8 +2,8 @@
 //! claims whose Forks then meet erasures, older databases and persons nobody
 //! can ask for.
 
-use pos_core::{ErasureReferenceV1, EventReadBounds, SeqRange};
-use pos_runtime::{ErasureCoordinatorAuthorityV1, PreviewRequestV1};
+use pos_core::{EventReadBounds, SeqRange};
+use pos_runtime::PreviewRequestV1;
 
 use super::*;
 use crate::counterfactual_service::tests::{markers_of, results_of, settles, until_marked};
@@ -23,7 +23,6 @@ use crate::executor::decision_preview::tests::{actor as persona, SOCIETY};
 use crate::installed_profiles::tests::{Deployment, Row, LOCAL, VERIFIED_CLOSURE};
 use crate::launch_composition::tests::{move_of, provision_body, BODY};
 use crate::local_erasure_composition::tests::{erasure_world_provisioned, principal};
-use crate::local_fork_service::tests::ForkTestAuthority;
 use crate::local_principal::{
     local_gateway_over, LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
 };
@@ -80,21 +79,8 @@ fn provisioned() -> TestResult<Host> {
         None,
     )?;
     let world = erasure_world_provisioned(&provision, GatewayModeProfileIdV1::Local)?;
-    {
-        let mut opened = world.host(&ErasureCoordinatorCompositionV1::closed())?;
-        opened
-            .command_sender()?
-            .create_owned_timeline("owned", actor()?)?;
-        provision_body(&mut opened)?;
-    }
-    let host = Host {
-        world,
-        state: private(None)?,
-        other: private(None)?,
-        commands: private(None)?,
-        place: private(Some("/dev/shm"))?,
-    };
-    credential(host.commands.path(), &KEY)?;
+    let host = Host::over(world)?;
+    provision_body(&mut host.world.host(&ErasureCoordinatorCompositionV1::closed())?)?;
     Ok(host)
 }
 
@@ -276,8 +262,8 @@ fn input_deleted(claim: Ulid) -> TerminalMarkerV1 {
     }
 }
 
-/// A host whose database holds one admitted claim of the persona, made before
-/// the resident keys were switched on.
+/// A host with resident keys whose database holds one admitted claim of the
+/// persona.
 struct Released {
     host: Host,
     deployment: Deployment,
@@ -295,35 +281,39 @@ impl Released {
             LOCAL,
             deployment.bytes(Row::LiveLocal).to_vec(),
         );
-        let authority: Arc<dyn ErasureCoordinatorAuthorityV1> =
-            Arc::new(ForkTestAuthority::default());
-        let coordinator = ErasureReferenceV1::from_digest([30; 32]);
-        let composition = ErasureCoordinatorCompositionV1::new(authority, coordinator)?;
-        let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-        let gateway = release_gateway(host.world.host(&composition)?, &binding, &deployment)?;
-        let claim = admit(&gateway, ensemble).await?;
-        let copy = match stranger {
-            Some(actor) => {
-                let actor = actor.inner();
-                let copied = gateway
-                    .store
-                    .run_on_host(move |host| {
-                        let admitted = stored_claim_of(host, claim);
-                        copy_claim_for(host, &admitted, actor)
-                    })
-                    .await;
-                copied.ok().flatten()
-            }
-            None => None,
-        };
-        gateway.shutdown().await?;
-        drop(gateway);
         host.command(&["switch-on", &host.world.fixture.path])?;
-        Ok(Self {
+        let unadmitted = Self {
             host,
             deployment,
+            claim: Ulid::nil(),
+            copy: None,
+        };
+        let admitted = {
+            let serving = unadmitted.serve()?;
+            serving.person_key(persona()?).await?;
+            let claim = admit(&serving.gateway, ensemble).await?;
+            let copy = match stranger {
+                Some(actor) => {
+                    let actor = actor.inner();
+                    let copied = serving
+                        .gateway
+                        .store
+                        .run_on_host(move |host| {
+                            let admitted = stored_claim_of(host, claim);
+                            copy_claim_for(host, &admitted, actor)
+                        })
+                        .await;
+                    copied.ok().flatten()
+                }
+                None => None,
+            };
+            serving.stop().await.map(|()| (claim, copy))
+        };
+        let (claim, copy) = admitted?;
+        Ok(Self {
             claim,
             copy,
+            ..unadmitted
         })
     }
 
@@ -567,7 +557,7 @@ async fn a_fork_made_between_an_erasure_request_and_its_freeze_is_frozen_too() -
             .store
             .run_on_host(move |host| {
                 host.read_fenced(|reads| {
-                    let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+                    let bounds = EventReadBounds::new(1_024, 64, 1, usize::MAX);
                     reads.read_bounded(child, SeqRange::all(), bounds)
                 })
                 .is_err()
