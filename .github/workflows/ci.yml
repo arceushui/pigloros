@@ -1105,6 +1105,12 @@ jobs:
           scripts/check_resident_keys_systemd.py target/debug/piglor-gateway
           target/debug/examples/resident_drill_copy
           target/debug/sign-conformance-report
+      - name: Test the Gateway database script
+        run: python3 scripts/test_gateway_database.py
+      - name: Back up, restore and roll back an installed Gateway under systemd
+        run: >
+          scripts/check_gateway_restore_systemd.py target/debug/piglor-gateway
+          target/debug/sign-conformance-report
       - name: Refuse a release build of the hand-built credential feature
         run: |
           set -euo pipefail

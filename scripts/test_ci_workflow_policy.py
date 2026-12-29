@@ -2981,7 +2981,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-6:], [
+        self.assertEqual(job["steps"][-8:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
@@ -2993,6 +2993,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             {"name": "Run the resident key script and its units under systemd",
              "run": "scripts/check_resident_keys_systemd.py target/debug/piglor-gateway "
                     "target/debug/examples/resident_drill_copy "
+                    "target/debug/sign-conformance-report\n"},
+            {"name": "Test the Gateway database script",
+             "run": "python3 scripts/test_gateway_database.py"},
+            {"name": "Back up, restore and roll back an installed Gateway under systemd",
+             "run": "scripts/check_gateway_restore_systemd.py target/debug/piglor-gateway "
                     "target/debug/sign-conformance-report\n"},
             {"name": "Refuse a release build of the hand-built credential feature",
              "run": "set -euo pipefail\n"
