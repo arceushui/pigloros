@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Assemble the web package a hardened host is given, beside the Gateway bundle.
 
-The package holds the `pos` program, the web unit, the client folder and its manifest, a
-CycloneDX SBOM, the licence notices and one digest list (`sha256sum --check SHA256SUMS`).
+The package holds the `pos` program, the web unit, the client folder and its manifest, the
+desktop files that open the client, a CycloneDX SBOM, the licence notices and one digest list (`sha256sum --check SHA256SUMS`).
 
 It packages files that are already built:
 
@@ -32,6 +32,17 @@ ROOT = Path(__file__).resolve().parent.parent
 CLIENT = ROOT / "deploy" / "web" / "client"
 UNITS = ROOT / "deploy" / "systemd" / "web"
 UNIT_FILES = ("piglor-web.service", "piglor-web.service.d/air-gapped.conf")
+DESKTOP = ROOT / "deploy" / "desktop"
+BROWSER_UNITS = ROOT / "deploy" / "systemd" / "desktop"
+BROWSER_UNIT_FILES = ("piglor-browser@.service", "piglor-browser-open@.service")
+# Each desktop file with its mode.
+DESKTOP_FILES = (
+    ("piglor-open-client", 0o755),
+    ("49-piglor-client.rules", 0o644),
+    ("pigloros-local.desktop", 0o644),
+    ("pigloros-air-gapped.desktop", 0o644),
+    ("firefox-policies.json", 0o644),
+)
 NOTICE_FILES = ("THIRD-PARTY-NOTICES.txt", "third-party-notices.json")
 DIGEST_LIST = "SHA256SUMS"
 PACKAGE = "pos-cli"
@@ -134,6 +145,10 @@ def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Pat
         copy(pos, package / "bin" / "pos", 0o755)
         for name in UNIT_FILES:
             copy(UNITS / name, package / "systemd" / name, 0o644)
+        for name in BROWSER_UNIT_FILES:
+            copy(BROWSER_UNITS / name, package / "systemd" / name, 0o644)
+        for name, mode in DESKTOP_FILES:
+            copy(DESKTOP / name, package / "desktop" / name, mode)
         for name in NOTICE_FILES:
             copy(notices / name, package / "notices" / name, 0o644)
         for name in ["manifest.json", *paths]:

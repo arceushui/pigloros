@@ -1,0 +1,9 @@
+# What the icon starts; the instance is the desktop user's name. The browser
+# unit is bound to the Gateway, so starting it directly would also start a
+# stopped Gateway. This starts it only beside a running one.
+[Unit]
+Description=Open the PiglorOS browser
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'systemctl is-active --quiet piglor-gateway.service && exec systemctl start "piglor-browser@$$(id -u -- "$$1").service"' sh %i

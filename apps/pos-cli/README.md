@@ -64,7 +64,8 @@ The folder in [`deploy/web/client`](../../deploy/web/client) is a test page, not
 The web server is added to a host set up as in
 [Installing on a host](../piglor-gateway/README.md#installing-on-a-host).
 `scripts/package_web.py` assembles its package from a release build: `bin/pos`, the unit, the
-client folder, an SBOM, the licence notices and `SHA256SUMS`. It goes beside the Gateway bundle.
+client folder, the [desktop files](#desktop-browser-and-icon), an SBOM, the licence notices and
+`SHA256SUMS`. It goes beside the Gateway bundle.
 
 1. Check the package with `sha256sum --check SHA256SUMS`.
 2. As root, install `bin/pos` to `/usr/bin/pos`, `client/` to `/usr/share/pigloros-web/client`
@@ -78,3 +79,77 @@ client folder, an SBOM, the licence notices and `SHA256SUMS`. It goes beside the
    provisioning run has recorded it.
 4. `systemctl enable --now piglor-web.service`. It starts whenever the Gateway starts.
 5. Compare the manifest digest in the unit's log with the published one.
+
+## Desktop, browser and icon
+
+Each Gateway host gets a desktop, a browser that is not a snap package, and an icon, so the
+person types no command. Do steps 1 and 2 while the host still has its network adapter. Run them
+as root; `<user>` is the account the person signs in to the desktop with.
+
+1. Add [Mozilla's package repository](https://support.mozilla.org/en-US/kb/install-firefox-linux)
+   and prefer it, so that `firefox` is not Ubuntu's snap package:
+
+   ```bash
+   install -d -m 0755 /etc/apt/keyrings
+   wget -qO /etc/apt/keyrings/packages.mozilla.org.asc https://packages.mozilla.org/apt/repo-signing-key.gpg
+   gpg --show-keys --with-fingerprint /etc/apt/keyrings/packages.mozilla.org.asc
+   echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+     > /etc/apt/sources.list.d/mozilla.list
+   printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
+     > /etc/apt/preferences.d/mozilla
+   ```
+
+   The fingerprint shown must be `35BA A0B3 3E9E B396 F59C  A838 C0BA 5CE6 DC63 15A3`.
+
+2. Install the desktop and the browser. Then `snap list firefox` must find nothing, and
+   `apt-cache policy firefox` must show `packages.mozilla.org`:
+
+   ```bash
+   apt-get update
+   apt-get install --allow-downgrades ubuntu-desktop-minimal firefox acl
+   ```
+
+3. From the web package, on both hosts:
+
+   ```bash
+   install -D -m 0644 desktop/firefox-policies.json /etc/firefox/policies/policies.json
+   ```
+
+4. **Local host.** The icon opens the browser in the person's own session:
+
+   ```bash
+   install -o <user> -g <user> -m 0755 desktop/pigloros-local.desktop \
+     /home/<user>/Desktop/pigloros.desktop
+   ```
+
+5. **Air-Gapped host.** The icon starts the browser inside the Gateway's network:
+
+   ```bash
+   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin piglor-browser
+   groupadd --system piglor-client
+   usermod -a -G piglor-client <user>
+   install -m 0644 systemd/piglor-browser@.service systemd/piglor-browser-open@.service \
+     /etc/systemd/system/
+   install -m 0755 desktop/piglor-open-client /usr/bin/
+   install -m 0644 desktop/49-piglor-client.rules /etc/polkit-1/rules.d/
+   install -o <user> -g <user> -m 0755 desktop/pigloros-air-gapped.desktop \
+     /home/<user>/Desktop/pigloros.desktop
+   systemctl daemon-reload
+   ```
+
+6. Sign in as `<user>`, right-click the icon and choose **Allow Launching**, once.
+
+### The Air-Gapped client
+
+The browser is a client that joins the Gateway's network with no capabilities. It runs as a user
+of its own. Of the host's sockets it is given the Wayland compositor of the person's session and
+no other, so it needs a Wayland session. What the person copies can be pasted into it. Its
+profile and downloads are in `/var/lib/piglor-browser/<user id>`, which only root and the browser
+read.
+
+It closes when the Gateway stops. While the Gateway is stopped the icon does nothing; after a
+start, the person opens the icon again. A second click while the browser is open does nothing.
+
+To try the icon before there is a client, show the Gateway's own health answer: with
+`systemctl edit piglor-browser@.service`, set
+`Environment=PIGLOR_CLIENT_URL=http://127.0.0.1:8080/health` under `[Service]`.

@@ -1,0 +1,38 @@
+# The browser of an Air-Gapped host, in the Gateway's network. The instance is
+# the user id of the desktop session that shows the window. The browser runs as
+# a user of its own, and of the host's sockets it reaches that session's
+# compositor and no other: no D-Bus, no X11, no user service manager.
+[Unit]
+Description=PiglorOS browser on an Air-Gapped host
+BindsTo=piglor-gateway.service
+After=piglor-gateway.service piglor-web.service
+# It must not share the Gateway's /tmp, so it sets no PrivateTmp=.
+JoinsNamespaceOf=piglor-gateway.service
+
+[Service]
+Type=exec
+User=piglor-browser
+Group=piglor-browser
+PrivateNetwork=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TemporaryFileSystem=/run:ro /var:ro /tmp
+BindReadOnlyPaths=/run/user/%i/wayland-0:/run/piglor-wayland/wayland-0
+BindReadOnlyPaths=-/var/cache/fontconfig
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+# The profile and the downloads, kept between starts.
+StateDirectory=piglor-browser/%i
+StateDirectoryMode=0700
+RuntimeDirectory=piglor-browser/%i
+RuntimeDirectoryMode=0700
+Environment=HOME=%S/piglor-browser/%i XDG_RUNTIME_DIR=%t/piglor-browser/%i
+Environment=WAYLAND_DISPLAY=/run/piglor-wayland/wayland-0 MOZ_ENABLE_WAYLAND=1
+Environment=PIGLOR_CLIENT_URL=http://localhost:8081/
+ExecStart=/usr/bin/firefox --no-remote --profile %S/piglor-browser/%i ${PIGLOR_CLIENT_URL}
+TimeoutStopSec=15

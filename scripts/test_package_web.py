@@ -99,14 +99,22 @@ class PackageWebTest(unittest.TestCase):
                 "client/app.js",
                 "client/index.html",
                 "client/manifest.json",
+                "desktop/49-piglor-client.rules",
+                "desktop/firefox-policies.json",
+                "desktop/piglor-open-client",
+                "desktop/pigloros-air-gapped.desktop",
+                "desktop/pigloros-local.desktop",
                 "notices/THIRD-PARTY-NOTICES.txt",
                 "notices/third-party-notices.json",
                 "sbom.cdx.json",
+                "systemd/piglor-browser-open@.service",
+                "systemd/piglor-browser@.service",
                 "systemd/piglor-web.service",
                 "systemd/piglor-web.service.d/air-gapped.conf",
             ],
         )
-        self.assertEqual((self.output / "bin" / "pos").stat().st_mode & 0o777, 0o755)
+        for program in ("bin/pos", "desktop/piglor-open-client"):
+            self.assertEqual((self.output / program).stat().st_mode & 0o777, 0o755, program)
 
     def test_the_sbom_lists_only_what_pos_links(self) -> None:
         self.assertEqual(self.run_packager()[0], 0)
@@ -227,6 +235,51 @@ class WebUnitTest(unittest.TestCase):
             return set(line.partition("=")[2].split())
 
         self.assertLessEqual(families(web), families(gateway.splitlines()))
+
+class BrowserTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.browser = (package_web.BROWSER_UNITS / "piglor-browser@.service").read_text(
+            encoding="utf-8"
+        )
+        self.lines = self.browser.splitlines()
+
+    def test_the_browser_is_in_the_gateway_network_with_no_capability(self) -> None:
+        for required in (
+            "BindsTo=piglor-gateway.service",
+            "JoinsNamespaceOf=piglor-gateway.service",
+            "PrivateNetwork=yes",
+            "User=piglor-browser",
+            "NoNewPrivileges=yes",
+            "CapabilityBoundingSet=",
+            "AmbientCapabilities=",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        ):
+            self.assertIn(required, self.lines)
+
+    def test_the_compositor_is_the_only_host_socket_the_browser_is_given(self) -> None:
+        self.assertIn("TemporaryFileSystem=/run:ro /var:ro /tmp", self.lines)
+        self.assertEqual(
+            [line for line in self.lines if line.startswith(("BindPaths=", "BindReadOnlyPaths="))],
+            [
+                "BindReadOnlyPaths=/run/user/%i/wayland-0:/run/piglor-wayland/wayland-0",
+                "BindReadOnlyPaths=-/var/cache/fontconfig",
+            ],
+        )
+        # JoinsNamespaceOf= would share the Gateway's /tmp.
+        self.assertNotIn("PrivateTmp=yes", self.lines)
+
+    def test_the_icon_does_not_start_a_stopped_gateway(self) -> None:
+        opener = (package_web.BROWSER_UNITS / "piglor-browser-open@.service").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("systemctl is-active --quiet piglor-gateway.service && ", opener)
+        self.assertNotIn("BindsTo=", opener)
+        rules = (package_web.DESKTOP / "49-piglor-client.rules").read_text(encoding="utf-8")
+        self.assertIn('"piglor-browser-open@" + subject.user + ".service"', rules)
+        self.assertNotIn('"piglor-browser@', rules)
+        icon = (package_web.DESKTOP / "piglor-open-client").read_text(encoding="utf-8")
+        self.assertIn('exec systemctl start "piglor-browser-open@$(id -un).service"', icon)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,6 @@
+#!/bin/sh
+# The icon of an Air-Gapped host: let the browser's user reach this session's
+# compositor, then ask for the browser.
+set -eu
+setfacl -m u:piglor-browser:rw -- "/run/user/$(id -u)/wayland-0"
+exec systemctl start "piglor-browser-open@$(id -un).service"
