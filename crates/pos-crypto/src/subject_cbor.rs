@@ -8,27 +8,27 @@ use zeroize::Zeroizing;
 pub(crate) const VERSION: u64 = 1;
 pub(crate) const ROLE: u8 = KeyRoleV1::SubjectDataEncryption.code();
 
-pub(crate) fn head(output: &mut Vec<u8>, major: u8, value: u64) {
+/// The head of an item, and how many of the bytes it takes.
+pub(crate) fn head_bytes(major: u8, value: u64) -> ([u8; 9], usize) {
     // The major type occupies the top three bits and the additional
     // information the low five, so adding them composes the initial byte.
     let bytes = value.to_be_bytes();
-    let tag = major << 5;
-    match value {
-        0..=23 => output.push(tag + bytes[7]),
-        24..=0xff => output.extend_from_slice(&[tag + 24, bytes[7]]),
-        0x100..=0xffff => {
-            output.push(tag + 25);
-            output.extend_from_slice(&bytes[6..]);
-        }
-        0x1_0000..=0xffff_ffff => {
-            output.push(tag + 26);
-            output.extend_from_slice(&bytes[4..]);
-        }
-        _ => {
-            output.push(tag + 27);
-            output.extend_from_slice(&bytes);
-        }
-    }
+    let (information, width) = match value {
+        0..=23 => (bytes[7], 0),
+        24..=0xff => (24, 1),
+        0x100..=0xffff => (25, 2),
+        0x1_0000..=0xffff_ffff => (26, 4),
+        _ => (27, 8),
+    };
+    let mut head = [0; 9];
+    head[0] = (major << 5) + information;
+    head[1..=width].copy_from_slice(&bytes[8 - width..]);
+    (head, 1 + width)
+}
+
+pub(crate) fn head(output: &mut Vec<u8>, major: u8, value: u64) {
+    let (head, length) = head_bytes(major, value);
+    output.extend_from_slice(&head[..length]);
 }
 
 pub(crate) fn unsigned(output: &mut Vec<u8>, value: u64) {
