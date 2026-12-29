@@ -584,7 +584,7 @@ fn an_event_row_that_does_not_name_its_timelines_key_is_refused() -> TestResult 
         let mut store = SqliteStore::open(text)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let (root, event) = owned_root(&mut store, EntityId::new())?;
-        let hash = store.event_hasher().hash_payload(&forged);
+        let hash = pos_crypto::chain::Blake3Hasher.hash_payload(&forged);
         Connection::open(text)?.execute(
             &format!("UPDATE events SET payload = ?1, payload_hash = ?2, {change}"),
             rusqlite::params![forged.as_slice(), hash.as_bytes().as_slice()],
@@ -706,7 +706,8 @@ fn replay_reads_fail_when_the_key_service_stops<S: SealingStoreV1>(
     for calls in 0..64 {
         let left = AtomicUsize::new(calls);
         store.serve_person_keys(Some(Arc::new(FailingKeysV1 { left })))?;
-        match read(&store, child)? {
+        let outcome = read(&store, child)?;
+        match outcome {
             Ok(events) => answered = events.len(),
             Err(error) => refused.push(error),
         }

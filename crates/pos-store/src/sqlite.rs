@@ -14034,6 +14034,7 @@ fn open_fork_record(
 ) -> Result<Vec<u8>, CoreError> {
     let at = person_key_of_columns(row.key_person.as_deref(), row.key_epoch)?;
     let timeline = parse_timeline_id(&row.child)?;
+    let stored = row.record;
     sealer
         .sqlite_stored_key(conn, timeline, at)
         .and_then(|key| {
@@ -14043,7 +14044,7 @@ fn open_fork_record(
                     table,
                     row_key: &[row_key],
                 },
-                &row.record,
+                &stored,
             )
             .map(|record| record.to_vec())
         })

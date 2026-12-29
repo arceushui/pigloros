@@ -720,6 +720,23 @@ impl Gateway {
             .and_then(|(inputs, read)| bound_to_gate(inputs, read))
     }
 
+    /// Whether committing the request would append, decided on the store
+    /// worker without writing.
+    async fn commit_appends(
+        &self,
+        admission: AdmissionV1,
+        command: CommitCommandV1,
+        limits: CommitLimitsV1,
+    ) -> Result<bool, CounterfactualErrorV1> {
+        let state = self.counterfactual.clone();
+        self.counterfactual_command(move |host| {
+            Ok(state.commit_with(|ledger| {
+                commit_admitted_appends(host, &admission, ledger, &limits, &command)
+            }))
+        })
+        .await
+    }
+
     /// Commit the request on the store worker, under the host's ceilings.
     async fn commit_counterfactual(
         &self,
@@ -735,19 +752,8 @@ impl Gateway {
         let state = self.counterfactual.clone();
         // The actor gets a person key only for a commit that appends, so a
         // retry or a refusal needs none.
-        let checked = (
-            state.clone(),
-            admission.clone(),
-            command.clone(),
-            limits.clone(),
-        );
         let appends = self
-            .counterfactual_command(move |host| {
-                let (state, admission, command, limits) = checked;
-                Ok(state.commit_with(|ledger| {
-                    commit_admitted_appends(host, &admission, ledger, &limits, &command)
-                }))
-            })
+            .commit_appends(admission.clone(), command.clone(), limits.clone())
             .await?;
         if appends {
             // The actor's results root is their own Timeline.
