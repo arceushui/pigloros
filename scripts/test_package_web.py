@@ -330,6 +330,7 @@ RuntimeDirectory=piglor-browser/%i
 RuntimeDirectoryMode=0700
 Environment=HOME=%S/piglor-browser/%i XDG_RUNTIME_DIR=%t/piglor-browser/%i
 Environment=WAYLAND_DISPLAY=/run/piglor-wayland/wayland-0 MOZ_ENABLE_WAYLAND=1
+Environment=MOZ_DISABLE_AUTO_SAFE_MODE=1
 Environment=PIGLOR_CLIENT_URL=http://localhost:8081/
 ExecStart=/usr/bin/firefox --no-remote --profile %S/piglor-browser/%i ${PIGLOR_CLIENT_URL}
 TimeoutStopSec=15
