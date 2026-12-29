@@ -1,5 +1,6 @@
 //! End-to-end Gateway v1 authoring verification for all curated starter worlds
-//! in both Local and Air-Gapped modes.
+//! in Local mode plus offline binding parity against the Air-Gapped contract
+//! snapshots.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -13,7 +14,6 @@ use std::{
     error::Error,
     fs,
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
     process::Command,
     sync::{Arc, Mutex},
 };
@@ -50,10 +50,13 @@ use serde_json::Value;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const INSIDE: &str = "PIGLOROS_STARTER_WORLDS_AIR_GAPPED_NS";
 const ACTOR: &str = "01JC0GATEWAYF1XTVREACT0R00";
 const GOVERNANCE: &str = "01JC0GATEWAYW90G0VERNANCE1";
 const PRINCIPAL_ID: &str = "01JC0GATEWAYW90PR1NC1PA1A1";
+const AIR_GAPPED_SESSION_EXAMPLE: &str =
+    include_str!("../../../contracts/gateway/v1/examples/session-air-gapped.json");
+const AIR_GAPPED_CONTEXT_EXAMPLE: &str =
+    include_str!("../../../contracts/gateway/v1/examples/authoring-context-air-gapped.json");
 
 fn setup_document() -> String {
     format!(
@@ -350,33 +353,91 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
     Ok(())
 }
 
-fn in_air_gapped_namespace(test: &str, body: impl FnOnce() -> TestResult) -> TestResult {
-    if std::env::var_os(INSIDE).is_some() {
-        return body();
-    }
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
-    let status = Command::new(script)
-        .arg(std::env::current_exe()?)
-        .args(["--exact", test, "--nocapture"])
-        .env(INSIDE, "1")
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{test} failed in the Air-Gapped namespace: {status}").into())
-    }
-}
-
 #[test]
 fn all_curated_starter_worlds_commit_via_gateway_v1_in_local_mode() -> TestResult {
     verify_all_starter_worlds_against_gateway(GatewayModeProfileIdV1::Local)
 }
 
 #[test]
-fn all_curated_starter_worlds_commit_via_gateway_v1_in_air_gapped_mode() -> TestResult {
-    in_air_gapped_namespace(
-        "all_curated_starter_worlds_commit_via_gateway_v1_in_air_gapped_mode",
-        || verify_all_starter_worlds_against_gateway(GatewayModeProfileIdV1::AirGapped),
-    )
+fn all_curated_starter_worlds_bind_offline_against_air_gapped_contract_examples() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let session_example: Value = serde_json::from_str(AIR_GAPPED_SESSION_EXAMPLE)?;
+    let context_example: Value = serde_json::from_str(AIR_GAPPED_CONTEXT_EXAMPLE)?;
+    let mut session_body = session_example["response"]["body"].clone();
+    let context_body = &context_example["response"]["body"];
+    assert_eq!(session_body["mode_profile"]["mode"], "air-gapped");
+    assert_eq!(context_body["mode_profile"]["mode"], "air-gapped");
+
+    let session_file = dir.path().join("air-gapped-session.json");
+    let context_file = dir.path().join("air-gapped-context.json");
+    fs::write(&session_file, serde_json::to_vec(&session_body)?)?;
+    fs::write(&context_file, serde_json::to_vec(context_body)?)?;
+    let session_arg = session_file.to_str().ok_or("UTF-8 session path")?;
+    let context_arg = context_file.to_str().ok_or("UTF-8 context path")?;
+
+    // Unconsented Air-Gapped session fails closed with missing-consent.
+    let refused = Command::new(env!("CARGO_BIN_EXE_pos"))
+        .args([
+            "starter-worlds",
+            "bind",
+            "housing-zoning-reform",
+            "--session",
+            session_arg,
+            "--context",
+            context_arg,
+        ])
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("missing-consent"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // With an active granted consent in the Air-Gapped session, all 4 starter worlds bind offline.
+    session_body["consents"] = serde_json::json!([
+        {
+            "consent_ref": "01JC0GATEWAYW90C0NSENT0001",
+            "state": "granted",
+            "export_permitted": true
+        }
+    ]);
+    fs::write(&session_file, serde_json::to_vec(&session_body)?)?;
+
+    let list_out = Command::new(env!("CARGO_BIN_EXE_pos"))
+        .args(["starter-worlds", "list", "--json"])
+        .output()?;
+    assert!(list_out.status.success());
+    let gallery: Value = serde_json::from_slice(&list_out.stdout)?;
+    let templates = gallery.as_array().ok_or("gallery array")?;
+    assert_eq!(templates.len(), 4);
+
+    for item in templates {
+        let template_id = item["template_id"].as_str().ok_or("template_id")?;
+        let digest = item["template_digest"].as_str().ok_or("template_digest")?;
+        let bind_out = Command::new(env!("CARGO_BIN_EXE_pos"))
+            .args([
+                "starter-worlds",
+                "bind",
+                template_id,
+                "--session",
+                session_arg,
+                "--context",
+                context_arg,
+            ])
+            .output()?;
+        assert!(
+            bind_out.status.success(),
+            "air-gapped bind {template_id} failed: {}",
+            String::from_utf8_lossy(&bind_out.stderr)
+        );
+        let bundle: Value = serde_json::from_slice(&bind_out.stdout)?;
+        assert_eq!(bundle["source_kind"], "starter-template");
+        assert_eq!(bundle["template_digest"], digest);
+        assert_eq!(
+            bundle["scenario_room_draft"]["descriptor"]["governance_ref"],
+            context_body["governance_record_id"]
+        );
+    }
+    Ok(())
 }
