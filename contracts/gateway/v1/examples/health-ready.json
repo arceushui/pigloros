@@ -1,0 +1,12 @@
+{
+  "name": "health-ready",
+  "operation_id": "getHealth",
+  "request": {},
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  }
+}

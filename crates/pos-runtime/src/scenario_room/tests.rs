@@ -133,6 +133,20 @@ const fn limit(limit: ScenarioRoomLimitV1) -> ScenarioRoomErrorV1 {
 }
 
 #[test]
+fn catalogues_collect_into_one_in_their_order() {
+    let one = |name: &'static str| {
+        ScenarioRoomCatalogueV1::from_registered(std::iter::once((
+            name,
+            "0.1.0",
+            Hash::from_bytes([1; 32]),
+        )))
+    };
+    let collected: ScenarioRoomCatalogueV1 = [one("b"), one("a")].into_iter().collect();
+    let names: Vec<&str> = collected.plugins().map(|(name, ..)| name).collect();
+    assert_eq!(names, ["b", "a"]);
+}
+
+#[test]
 fn the_first_revision_matches_the_independent_golden_encoding() -> TestResult {
     let descriptor =
         ScenarioRoomDescriptorV1::admit_first(room_id()?, correlation()?, input()?, &catalogue())?;

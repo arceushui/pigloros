@@ -195,7 +195,7 @@ pub(super) fn society_registry(society: EntityId) -> PluginRegistry {
 struct SocietyRegistries(EntityId);
 
 impl ForkRegistryPortV1 for SocietyRegistries {
-    fn fork_registry(&self, _: ClaimRefV1<'_>) -> Option<ForkRegistryV1> {
+    fn fork_registry(&self, _: ClaimRefV1<'_>, _: &[RoomParticipantV1]) -> Option<ForkRegistryV1> {
         let registry = society_registry(self.0);
         Some(ForkRegistryV1 {
             installed: registry.composition(),
