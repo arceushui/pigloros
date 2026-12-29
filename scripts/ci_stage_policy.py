@@ -166,12 +166,13 @@ MATERIALIZE_IF = _condition(
 )
 # The ruleset's code_scanning rule needs an analysis for every pull-request
 # head that can merge, so documentation-only pull requests run CodeQL whatever
-# core reports; a draft cannot merge and gets its analysis once marked ready.
-# A tested push still publishes main's code scanning result.
+# preflight reports; a draft cannot merge and gets its analysis once marked ready.
+# A tested push still publishes main's code scanning result. CodeQL uses no core
+# job's output, so it starts with the core jobs.
 CODEQL_IF = _condition(
     SCOPE_SUCCEEDED,
     NOT_QUICK,
-    f"({TESTED} || (({CORE_PASSED}) || {RUST_SCOPE} == 'false'))",
+    f"({TESTED} || (({PREFLIGHT_PASSED}) || {RUST_SCOPE} == 'false'))",
 )
 # The ASan build and mutation testing use no core job's output, so they start
 # with the core jobs; a quick run skips them here and not through coverage.
@@ -219,7 +220,7 @@ STAGE_CONSUMERS = {
     },
     "materialize-conformance-bundles": ("core", CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": ("core", CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
-    "codeql": ("core", CORE_STAGE_NEEDS, CODEQL_IF),
+    "codeql": ("preflight", PREFLIGHT_STAGE_NEEDS, CODEQL_IF),
     "mutation-checks": ("preflight", PREFLIGHT_STAGE_NEEDS, MUTATION_IF),
     "asan-build": ("preflight", PREFLIGHT_STAGE_NEEDS, ASAN_BUILD_IF),
     "asan": ("preflight", ASAN_NEEDS, ASAN_IF),

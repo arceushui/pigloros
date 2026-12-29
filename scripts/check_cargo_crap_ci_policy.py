@@ -233,7 +233,7 @@ CODEQL_CONDITION = CODEQL_IF
 
 
 def check_codeql_job(jobs: dict) -> None:
-    """CodeQL waits for the core set on Rust PRs but always runs for docs-only PRs.
+    """CodeQL waits for preflight on Rust PRs but always runs for docs-only PRs.
 
     The main ruleset's code_scanning rule needs an uploaded analysis for every
     pull-request head, so a Rust-scope skip would make documentation-only pull
@@ -242,14 +242,14 @@ def check_codeql_job(jobs: dict) -> None:
     job = jobs.get("codeql")
     require(isinstance(job, dict), "missing codeql job")
     require(
-        job.get("needs") == CORE_STAGE_NEEDS,
+        job.get("needs") == PREFLIGHT_STAGE_NEEDS,
         "codeql direct dependencies changed",
     )
     condition = job.get("if")
     require(isinstance(condition, str), "codeql must have a job condition")
     require(
         " ".join(condition.split()) == CODEQL_CONDITION,
-        "codeql must run once the core set passes, and always for documentation-only pull requests",
+        "codeql must run once preflight passes, and always for documentation-only pull requests",
     )
 
 

@@ -1079,7 +1079,7 @@ def assert_workspace_coverage_floor_contract(
         )
 
 
-STANDARD_STAGE_RUNNER_CAP = 7
+STANDARD_STAGE_RUNNER_CAP = 6
 CARGO_CRAP_CONSUMERS = ["ci-gate", "depgraph", "modules-structure"]
 # Heavy jobs released by the complete core set. Browser parity follows WASM packaging on
 # the same budget. cargo-crap starts earlier, from coverage, and compiles
@@ -1092,7 +1092,6 @@ STANDARD_STAGE_JOBS = frozenset(
         "reference-evaluator-release",
         "materialize-conformance-bundles",
         "audit",
-        "codeql",
         "docker-build",
         "world-client-wasm",
     }
@@ -1131,7 +1130,7 @@ def assert_standard_stage_runner_cap(workflow: dict) -> None:
     if started != STANDARD_STAGE_JOBS:
         raise AssertionError("standard stage must start exactly the counted jobs")
     if len(started) > STANDARD_STAGE_RUNNER_CAP:
-        raise AssertionError("standard stage must start at most seven runners")
+        raise AssertionError("standard stage must start at most six runners")
     for name in sorted(started):
         if "strategy" in jobs[name]:
             raise AssertionError(f"standard stage job {name} must use one runner")
@@ -1186,11 +1185,11 @@ STAGE_REFERENCE = {
         "(needs.preflight-stage.result == 'success' && " + IN_SCOPE + ")) }}",
     ),
     "codeql": (
-        ["ci_change_scope", "core-stage"],
+        ["ci_change_scope", "preflight-stage"],
         "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
         + stages.NOT_QUICK + " && "
         "(needs.ci_change_scope.outputs.tested == 'true' || "
-        "needs.core-stage.result == 'success' || "
+        "needs.preflight-stage.result == 'success' || "
         "needs.ci_change_scope.outputs.rust == 'false') }}",
     ),
     # No status function: GitHub adds an implicit success() of every need.
@@ -2717,7 +2716,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         workflow = load_workflow(CI_WORKFLOW_PATH)
         jobs = workflow["jobs"]
         condition = jobs["codeql"]["if"]
-        self.assertEqual(jobs["codeql"]["needs"], stages.CORE_STAGE_NEEDS)
+        self.assertEqual(jobs["codeql"]["needs"], stages.PREFLIGHT_STAGE_NEEDS)
         self.assertEqual(condition, stages.CODEQL_IF)
         self.assertTrue(condition.endswith(
             "|| needs.ci_change_scope.outputs.rust == 'false')) }}"))
@@ -3923,7 +3922,10 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 {"if": "${{ !cancelled() && " + IN_SCOPE + " }}"}
             ),
             "codeql does not start although": lambda jobs: jobs["codeql"].update(
-                {"if": stages.CORE_STAGE_IF}
+                {"if": stages.ASAN_BUILD_IF}
+            ),
+            "codeql direct dependencies changed": lambda jobs: jobs["codeql"].update(
+                needs=list(stages.CORE_STAGE_NEEDS)
             ),
             "audit direct dependencies changed": lambda jobs: jobs["audit"].update(
                 needs=[*stages.CORE_STAGE_NEEDS, "cargo-crap"]
