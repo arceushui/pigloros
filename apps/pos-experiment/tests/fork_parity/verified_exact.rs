@@ -8,7 +8,9 @@
 //!
 //! The stream is built as a recomputed run builds it: a fixed Timeline id and
 //! zero Event ids. The engine's checkpoint Events are left out, because their
-//! payloads cover the plan and so differ between the profiles.
+//! payloads cover the plan and so differ between the profiles. The first Tick
+//! is committed by admission and has none, so there is one fewer than there
+//! are Ticks.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
@@ -264,7 +266,7 @@ fn both_profiles_are_verified_exact<B: Backend>() -> TestResult {
             .iter()
             .filter(|event| event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1)
             .count();
-        assert_eq!(checkpoints, ACCEPTED.len());
+        assert_eq!(checkpoints, ACCEPTED.len() - 1);
         assert_eq!(events.len(), case()?.events.len() + checkpoints);
         assert_eq!(verdict(row, &events)?, VerificationOutcomeV1::VerifiedExact);
     }

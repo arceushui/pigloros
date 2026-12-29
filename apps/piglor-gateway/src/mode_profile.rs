@@ -420,8 +420,7 @@ pub(crate) fn installed_gateway_mode_profile_v1(
 /// These are predicates 1 to 4, the pure configuration checks, and, for a
 /// profile that declares them, predicate 6 `air-gapped-no-route` over this
 /// process's `/proc/self` facts and predicate 7 `bundle-closure-verified` over
-/// the `--bundle` folder; they run before any lock, store, ledger or listener
-/// (ADR-134 §4, ADR-135 §4).
+/// the `--bundle` folder; they run before any lock, store, ledger or listener.
 ///
 /// # Errors
 /// Returns the first refused predicate.

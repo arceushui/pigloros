@@ -809,7 +809,7 @@ mod tests {
         let store = ScratchStore::new();
         let mut host = store_host(&store, &ErasureCoordinatorCompositionV1::closed())
             .ok_or("the store host")?;
-        bind_mode(&mut host, GatewayModeProfileIdV1::Local).ok_or("the mode binding")?;
+        bind_mode(&mut host, GatewayModeProfileIdV1::Local, None).ok_or("the mode binding")?;
         drop(host);
         provision_phase(&store, &provision).ok_or("the first phase")?;
         record_consent_grants(&store.path_text(), &consent).ok_or("the grants record")?;

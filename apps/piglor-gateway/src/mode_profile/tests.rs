@@ -14,9 +14,8 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const DECLARATION: &str =
     include_str!("../../../../contracts/gateway/v1/execution-mode-profiles.json");
 const LOCAL_GMP1_HEX: &str = "8c64474d50310175676174657761792d6d6f64652d6c6f63616c2d763165312e302e3001f583010203850102030405026d6c6976652d6c6f63616c2d763101f6";
-/// GMP1 `gateway-mode-air-gapped-v1` 3.0.0, the exact 109 bytes of ADR-135
-/// §7.3: tags 6 and 7 in field 7, `live-air-gapped-v1` in field 9 and the 2.0.0
-/// digest in field 11.
+/// GMP1 `gateway-mode-air-gapped-v1` 3.0.0, its exact 109 bytes: tags 6 and 7
+/// in field 7, `live-air-gapped-v1` in field 9 and the 2.0.0 digest in field 11.
 const AIR_GAPPED_GMP1_HEX: &str = "8c64474d503101781a676174657761792d6d6f64652d6169722d6761707065642d763165332e302e3002f4820103870102030405060701726c6976652d6169722d6761707065642d7631015820d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb";
 const LOCAL_DIGEST_HEX: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 const AIR_GAPPED_DIGEST_HEX: &str =
@@ -285,7 +284,7 @@ fn a_reviewed_revision_carries_its_previous_digest_in_field_eleven() -> TestResu
     assert!(hex(local).ends_with(&format!("5820{previous}")));
     let decoded = decode_gmp1(local).ok_or("revision does not decode")?;
     assert_eq!(decoded.previous_mode_profile_digest, Some([0xab; 32]));
-    // Air-Gapped 3.0.0 names the 2.0.0 digest it replaces (ADR-135 §7.3).
+    // Air-Gapped 3.0.0 names the 2.0.0 digest it replaces.
     let air_gapped = profile(GatewayModeProfileIdV1::AirGapped).record;
     assert_eq!(air_gapped.semantic_version, "3.0.0");
     assert_eq!(
@@ -297,8 +296,8 @@ fn a_reviewed_revision_carries_its_previous_digest_in_field_eleven() -> TestResu
     Ok(())
 }
 
-/// ADR-135 §7.6: a store bound to Air-Gapped 2.0.0 rotates one hop to 3.0.0
-/// at its first bind under this release.
+/// A store bound to Air-Gapped 2.0.0 rotates one hop to 3.0.0 at its first
+/// bind under this release.
 #[test]
 fn an_air_gapped_2_0_0_store_rotates_one_hop_to_3_0_0() -> TestResult {
     let mut previous_digest = [0; 32];
@@ -339,7 +338,7 @@ fn record_validation_names_each_broken_rule() {
         .is_err_and(|error| error.contains("unknown")));
     let air_gapped = profile(GatewayModeProfileIdV1::AirGapped).record;
     assert_eq!(air_gapped.validate(), Ok(()));
-    // Tags 6 and 7 belong to the Air-Gapped profile alone (ADR-135 §7.1).
+    // Tags 6 and 7 belong to the Air-Gapped profile alone.
     for (record, predicates) in [
         (&valid, vec![1, 2, 3, 4]),
         (&valid, vec![1, 2, 3, 4, 5, AIR_GAPPED_NO_ROUTE]),
@@ -576,7 +575,7 @@ fn a_fork_socket_outside_the_ingress_is_refused() {
     let mut narrowed = profile(GatewayModeProfileIdV1::Local);
     narrowed.record.ingress = vec![INGRESS_LOOPBACK_HTTP];
     let mut fork = loopback();
-    assert_eq!(verify_predicates(&narrowed, &fork), Ok(()));
+    assert_eq!(verify_predicates(&narrowed, &fork), Ok(None));
     fork.fork_admission_socket = Some(PathBuf::from("/run/pigloros/fork.sock"));
     assert_eq!(
         verify_predicates(&narrowed, &fork),
