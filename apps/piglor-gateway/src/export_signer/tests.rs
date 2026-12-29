@@ -249,8 +249,15 @@ fn a_manifest_signature_binds_the_key_identity_and_the_digest() -> TestResult {
     let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
     let message = signed_message("piglor-gateway", 11, 1, [7; 32])?;
     public_key.verify_strict(&message, &signature)?;
-    let other = signed_message("piglor-gateway", 11, 1, [8; 32])?;
-    assert!(public_key.verify_strict(&other, &signature).is_err());
+    for (owner, role, epoch, digest) in [
+        ("piglor-gateway", 11, 1, [8; 32]),
+        ("piglor-ledger", 11, 1, [7; 32]),
+        ("piglor-gateway", 10, 1, [7; 32]),
+        ("piglor-gateway", 11, 2, [7; 32]),
+    ] {
+        let other = signed_message(owner, role, epoch, digest)?;
+        assert!(public_key.verify_strict(&other, &signature).is_err());
+    }
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 
 use pos_conformance::{
     DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1, ReplayClaimV1,
-    ReproducibilityClassV1, VerificationOutcomeV1,
+    ReproducibilityClassV1, SafeErrorCodeV1, VerificationErrorV1, VerificationOutcomeV1,
 };
 
 use super::*;
@@ -257,6 +257,95 @@ fn a_claim_or_request_outside_its_values_is_refused() {
     assert_eq!(ReplayClaimRecordV1::from_payload(&longer), Err(CORRUPT));
 }
 
+type Decoder = fn(&[u8]) -> Option<RecordErrorV1>;
+
+/// The vector of each record with its decoder.
+fn vectors() -> [(Vec<u8>, Decoder); 4] {
+    [
+        (unhex(CLAIM), |bytes| {
+            ReplayClaimRecordV1::from_payload(bytes).err()
+        }),
+        (unhex(REQUEST), |bytes| {
+            ReplayRequestV1::from_bytes(bytes).err()
+        }),
+        (unhex(CONTENT), |bytes| {
+            ReplayContentV1::from_payload(bytes).err()
+        }),
+        (unhex(FAILED), result_error),
+    ]
+}
+
+/// `payload` with its first `from` bytes replaced by `to`.
+fn spliced(payload: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = payload
+        .windows(from.len())
+        .position(|window| window == from)
+        .unwrap_or_default();
+    [&payload[..at], to, &payload[at + from.len()..]].concat()
+}
+
+/// `payload` behind another first byte and with `tail` after it.
+fn reheaded(payload: &[u8], head: &[u8], tail: &[u8]) -> Vec<u8> {
+    [head, payload.get(1..).unwrap_or_default(), tail].concat()
+}
+
+#[test]
+fn a_non_canonical_head_or_a_wrong_array_length_is_refused() {
+    for (payload, decode) in vectors() {
+        assert_eq!(decode(&payload), None);
+        let head = payload.first().copied().unwrap_or_default();
+        for other in [
+            reheaded(&payload, &[0x98, head & 0x1f], &[]),
+            spliced(&payload, &[0x78, 0x1a], &[0x79, 0x00, 0x1a]),
+            reheaded(&payload, &[0x9f], &[0xff]),
+            reheaded(&payload, &[head + 1], &[0xf6]),
+            reheaded(&payload, &[head - 1], &[]),
+        ] {
+            assert_eq!(decode(&other), Some(CORRUPT));
+        }
+    }
+}
+
+#[test]
+fn another_version_is_refused() {
+    let [claim, _, content, result] = vectors();
+    for (magic, (payload, decode)) in [("RRQ1", claim), ("RRC1", content), ("RRS1", result)] {
+        let from = [magic.as_bytes(), &[1]].concat();
+        let to = [magic.as_bytes(), &[2]].concat();
+        assert_eq!(decode(&spliced(&payload, &from, &to)), Some(CORRUPT));
+    }
+}
+
+#[test]
+fn a_non_canonical_ulid_is_refused() {
+    for ((payload, decode), letter) in vectors().into_iter().zip(["A", "C", "C", "K"]) {
+        let canonical = ulid(letter).to_string();
+        let other = replaced(&payload, &canonical, &canonical.to_lowercase());
+        assert_eq!(decode(&other), Some(CORRUPT));
+    }
+}
+
+#[test]
+fn an_uppercase_digest_is_refused() {
+    let lower = "ab".repeat(32);
+    let upper = lower.to_uppercase();
+    let mut record = claim();
+    record.profile_digest = [0xab; 32];
+    let payload = record.to_payload().unwrap_or_default();
+    assert_eq!(ReplayClaimRecordV1::from_payload(&payload), Ok(record));
+    let other = replaced(&payload, &lower, &upper);
+    assert_eq!(ReplayClaimRecordV1::from_payload(&other), Err(CORRUPT));
+    let mut array = request();
+    array.expected_manifest_digest = [0xab; 32];
+    let bytes = array.to_bytes().unwrap_or_default();
+    assert_eq!(ReplayRequestV1::from_bytes(&bytes), Ok(array));
+    let other = replaced(&bytes, &lower, &upper);
+    assert_eq!(ReplayRequestV1::from_bytes(&other), Err(CORRUPT));
+    let upper = REQUEST_DIGEST.to_uppercase();
+    let other = replaced(&unhex(CONTENT), REQUEST_DIGEST, &upper);
+    assert_eq!(ReplayContentV1::from_payload(&other), Err(CORRUPT));
+}
+
 #[test]
 fn a_content_record_holds_only_an_exact_record_claim() {
     let payload = unhex(CONTENT);
@@ -265,12 +354,14 @@ fn a_content_record_holds_only_an_exact_record_claim() {
         ReplayContentV1::from_payload(&exact).map(|content| content.replay_claim),
         Ok(RequestedClaimV1::Exact)
     );
-    let weaker = replaced(
-        &payload,
-        "exact-authoritative-with-redacted-views",
+    for claim in [
         "structural-only",
-    );
-    assert_eq!(ReplayContentV1::from_payload(&weaker), Err(CORRUPT));
+        "unverifiable-artifacts-missing",
+        "incompatible-profile",
+    ] {
+        let weaker = replaced(&payload, "exact-authoritative-with-redacted-views", claim);
+        assert_eq!(ReplayContentV1::from_payload(&weaker), Err(CORRUPT));
+    }
 }
 
 #[test]
@@ -324,6 +415,50 @@ fn a_result_whose_records_disagree_is_refused() -> Result<(), pos_core::CoreErro
     Ok(())
 }
 
+/// The largest `VRR1` its codec accepts: every optional field that may be set
+/// beside an error, and each number and byte string at its bound.
+fn largest_vrr1() -> Result<Vec<u8>, pos_core::CoreError> {
+    let mut result = VerificationResultV1 {
+        request_digest: [1; 32],
+        manifest_digest: [2; 32],
+        execution_profile_digest: [3; 32],
+        trust_policy_snapshot_digest: [4; 32],
+        artifact_closure_digest: [5; 32],
+        fixture_digest: Some([9; 32]),
+        evaluator_digest: [6; 32],
+        reproducibility_class: ReproducibilityClassV1::RecordedReplay,
+        verification_outcome: VerificationOutcomeV1::InvalidManifest,
+        replay_claim: ReplayClaimV1::Exact,
+        authoritative_result_digest: Some([7; 32]),
+        divergence_report_digest: None,
+        first_error: Some(VerificationErrorV1 {
+            code: SafeErrorCodeV1::DigestMismatch,
+            field_ordinal: Some(u16::MAX),
+            canonical_coordinate: Some(vec![0xff; 128]),
+            related_digest: Some([10; 32]),
+        }),
+        checked_artifact_count: 65_536,
+        provenance_digest: [8; 32],
+        result_digest: [0; 32],
+    };
+    result.result_digest = result.digest()?;
+    result.to_canonical_cbor()
+}
+
+#[test]
+fn the_largest_verification_result_is_far_below_its_field_limit() -> Result<(), pos_core::CoreError>
+{
+    let largest = largest_vrr1()?;
+    assert_eq!(largest.len(), 525);
+    let record = complete(largest, None);
+    let payload = record.to_payload();
+    assert_eq!(
+        payload.and_then(|bytes| ReplayResultRecordV1::from_payload(&bytes)),
+        Ok(record)
+    );
+    Ok(())
+}
+
 #[test]
 fn a_result_outside_its_state_table_is_corrupt() -> Result<(), pos_core::CoreError> {
     let exact = vrr1(None)?;
@@ -348,6 +483,22 @@ fn a_result_outside_its_state_table_is_corrupt() -> Result<(), pos_core::CoreErr
         None
     );
     Ok(())
+}
+
+#[test]
+fn the_result_size_limit_is_exact() {
+    // A record of 8,192 bytes passes the size check and fails on its content.
+    for (length, size, error) in [
+        (8_143, MAX_REPLAY_RESULT_BYTES, OUT_OF_BOUNDS),
+        (8_144, MAX_REPLAY_RESULT_BYTES + 1, RecordErrorV1::TooLarge),
+    ] {
+        let vrr1 = vec![0; length];
+        assert_eq!(
+            result_bytes("complete", Some(&vrr1), None, None).len(),
+            size
+        );
+        assert_eq!(complete(vrr1, None).to_payload(), Err(error));
+    }
 }
 
 #[test]

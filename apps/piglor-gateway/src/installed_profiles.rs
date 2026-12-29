@@ -383,7 +383,7 @@ impl DeploymentProfilesV1 {
 
 impl DeploymentProfilesV1 {
     /// The answer of the installed Replay row under the trust policy current
-    /// at `now`, with the policy before it from the same hold of the store.
+    /// at `now`, with the policy before it from the same read of the store.
     fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
         let (_, claim, _) = self
             .installed
@@ -391,15 +391,9 @@ impl DeploymentProfilesV1 {
             .find(|(row, ..)| is_replay_row(*row))?;
         let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         registry
-            .verify_current_epf1s(&[claim.request()], now)
+            .verify_current_epf1_with_previous_epoch(claim.request(), now)
             .ok()
-            .filter(|(_, verdicts)| verdicts.iter().all(Result::is_ok))
-            .and_then(|(current, _)| {
-                registry
-                    .previous_policy_epoch(&current)
-                    .ok()
-                    .and_then(|epoch| replay_answer(claim, &current, epoch))
-            })
+            .and_then(|(current, epoch)| replay_answer(claim, &current, epoch))
     }
 }
 

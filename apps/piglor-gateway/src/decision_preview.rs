@@ -217,7 +217,8 @@ impl crate::Gateway {
     /// What the installed release answers for a replayable export.
     ///
     /// That is its Replay profile, the current trust policy and the one before
-    /// it, and its evaluator identity, all from one hold of the trust state.
+    /// it, and its evaluator identity; both policies come from one read of the
+    /// trust state.
     ///
     /// `None` when no Replay profile of this mode is installed, the current
     /// trust policy refuses it, or the trust state can't be read. It reads
