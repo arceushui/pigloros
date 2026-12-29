@@ -26,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use pos_core::WallTime;
 use rand::RngExt;
 use tokio::task::JoinError;
 use ulid::Ulid;
@@ -172,6 +174,13 @@ impl TelemetryV1 {
             TaskStateV1::Stopped
         };
         self.task(task, state, 0);
+    }
+
+    /// Show the erasures a wake of the driver left `unfinished`, the oldest
+    /// of them frozen at `frozen`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn erasures(&self, unfinished: usize, frozen: Option<WallTime>) {
+        self.0.metrics.erasures.show(unfinished, frozen);
     }
 
     /// Count one receipt maintenance pass and log a change of its outcome.
