@@ -76,7 +76,7 @@ impl ResultsRootsV1 {
     }
 
     /// Every root of `actor`, the oldest epoch first.
-    pub(crate) fn every(&self, actor: EntityId) -> impl Iterator<Item = TimelineId> {
+    pub(crate) fn every(&self, actor: EntityId) -> impl Iterator<Item = TimelineId> + use<> {
         (1..=self.current_epoch(actor)).map(move |epoch| actor_results_root(actor.inner(), epoch))
     }
 
