@@ -54,6 +54,7 @@ struct Cli {
 /// One run of the client.
 struct Ran {
     code: Option<i32>,
+    lines: usize,
     documents: Vec<Value>,
     report: String,
 }
@@ -104,6 +105,7 @@ impl Cli {
             .collect::<Result<_, _>>()?;
         Ok(Ran {
             code: output.status.code(),
+            lines: stdout.lines().count(),
             documents,
             report,
         })
@@ -154,29 +156,40 @@ fn walkthrough(cli: &Cli) -> TestResult {
             "--acknowledge-external-copies",
         ],
     )?;
+    // One line for each step, the refused one included, then the summary.
+    assert_eq!(ran.lines, ran.documents.len(), "{}", ran.report);
     assert_eq!(
         each(&ran.documents, "operation"),
         [
             "getSession",
             "getAuthoringContext",
             "createScenarioRoom",
-            "goldenPath",
             "createPreference",
+            "goldenPath",
         ],
         "{}",
         ran.report
     );
-    let summary = &ran.documents[3]["data"];
+    let refused = &ran.documents[3];
+    assert_eq!(refused["step"], "preference", "{}", ran.report);
+    assert_eq!(refused["ok"], false, "{}", ran.report);
+    assert_eq!(
+        refused["problem"]["code"], "incompatible-profile",
+        "{}",
+        ran.report
+    );
+    let summary = &ran.documents[4]["data"];
     assert_eq!(summary["outcome"], "failed", "{}", ran.report);
     let steps = summary["steps"].as_array().ok_or("the steps")?;
     assert_eq!(
         each(steps, "step"),
-        ["session", "authoring-context", "room"],
+        ["session", "authoring-context", "room", "preference"],
         "{}",
         ran.report
     );
     assert_eq!(
-        ran.documents[4]["problem"]["code"], "incompatible-profile",
+        each(steps, "status"),
+        ["done", "done", "done", "refused"],
         "{}",
         ran.report
     );
