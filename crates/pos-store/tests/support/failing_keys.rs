@@ -48,9 +48,10 @@ impl BudgetV1 {
     }
 
     fn note(&self, table: &str, key: Vec<i64>) {
-        let held = self.sealings.lock();
-        let mut sealings = held.unwrap_or_else(PoisonError::into_inner);
-        sealings.push((table.to_owned(), key));
+        self.sealings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((table.to_owned(), key));
     }
 }
 
