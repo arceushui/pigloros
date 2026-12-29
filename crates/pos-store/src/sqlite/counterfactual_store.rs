@@ -935,6 +935,7 @@ fn read_artifact_state(
     sealer
         .sqlite_timeline_key(conn, fork)
         .and_then(|key| key.seal_column(PersonColumnV1::Artifact(fork), artifact_digest.as_bytes()))
+        .and_then(|digest| require_quarantine_keys(conn, sealer, fork, &digest).map(|()| digest))
         .and_then(|digest| {
             conn.query_row(
                 "SELECT forks.generation,
@@ -965,6 +966,33 @@ fn read_artifact_state(
                 })
             })
         })
+}
+
+/// Every quarantine row of the artifact whose stored digest is `digest` names
+/// the Fork's key.
+fn require_quarantine_keys(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    fork: TimelineId,
+    digest: &[u8],
+) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "SELECT DISTINCT key_person, key_epoch FROM counterfactual_quarantine
+         WHERE fork_id = ?1 AND artifact_digest = ?2",
+    )
+    .and_then(|mut statement| {
+        statement
+            .query_map(params![fork.to_string(), digest], |row| {
+                <KeyColumnsV1>::try_from(row)
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+    })
+    .map_err(SqliteStore::into_storage_error)
+    .and_then(|named| {
+        named
+            .iter()
+            .try_for_each(|columns| stored_row_key(sealer, conn, fork, columns).map(drop))
+    })
 }
 
 /// Open the latest bytes of the artifact whose stored digest is `digest`.

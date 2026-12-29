@@ -18,7 +18,7 @@ use pos_core::{
 use super::{fork_attribution_authority_import::ImportedAttributionV1, MemoryStore};
 use crate::{
     fork_event_authority::{
-        history_key_error, imported_admission_matches, imported_graph_matches,
+        history_key_error, history_open_error, imported_admission_matches, imported_graph_matches,
         AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedGraphV1, ValidatedImportV1,
         ValidatedOriginV1,
     },
@@ -501,7 +501,7 @@ impl MemoryStore {
                     .map_err(|_| AuthorityError::CorruptAuthority)?;
                 let mut committed = event.clone();
                 self.open_events(child_timeline_id, std::slice::from_mut(&mut committed))
-                    .map_err(|_| AuthorityError::CorruptAuthority)?;
+                    .map_err(|error| history_open_error(&error))?;
                 committed.seq = Seq::from_u64(logical_seq);
                 let (origin, intervention) = self.validate_classified_records_with_context(
                     operation,

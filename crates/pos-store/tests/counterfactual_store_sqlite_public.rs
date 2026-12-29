@@ -2300,3 +2300,36 @@ fn a_stale_or_unattached_handle_installs_no_tick() {
         assert_eq!(written_rows(&path, fork), committed);
     }
 }
+
+/// A quarantine row of an owned Fork that names another key, or none, is
+/// refused by the read that looks its digest up.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_quarantine_row_that_does_not_name_its_key_is_refused() {
+    let other = EntityId::new().to_string();
+    for change in [
+        "key_person = NULL, key_epoch = NULL".to_owned(),
+        format!("key_person = '{other}'"),
+        "key_epoch = 2".to_owned(),
+    ] {
+        let owned = committed_fixture(Some(EntityId::new()));
+        let current = at(owned.fork, 1);
+        assert_eq!(
+            open(&owned.path).read_generation_artifact(current, hash(10)),
+            Ok(None)
+        );
+        ok(execute(
+            &owned.path,
+            &format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 DROP TRIGGER counterfactual_quarantine_immutable;
+                 UPDATE counterfactual_quarantine SET {change};"
+            ),
+        ));
+        assert_eq!(
+            open(&owned.path).read_generation_artifact(current, hash(10)),
+            Err(StoreError::StorageFailure),
+            "{change}"
+        );
+    }
+}

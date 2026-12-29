@@ -105,9 +105,9 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, permitted_fork_admission,
-    preflight_classifier_sources, recover_classified_operation, AuthorityValidatorV1,
-    ValidatedAdmissionV1, ValidatedOriginV1,
+    classified_event_matches_operation, fork_append_request, history_open_error,
+    permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
+    AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
 use crate::fork_manifest_publication::{
     authorize_publication, publication_parent_head, publication_sources,
@@ -878,6 +878,19 @@ impl MemoryStore {
     /// The key of one Timeline, held for one store command.
     pub(crate) fn timeline_key(&self, timeline: TimelineId) -> Result<PersonStoreKeyV1, CoreError> {
         self.sealer().memory_timeline_key(self, timeline)
+    }
+
+    /// Open the payload of one Event copied out of `timeline`'s own segment:
+    /// false for bytes that its key refuses or that don't match their hash. A
+    /// key that is gone or can't be used is an error.
+    fn open_evidence(&self, timeline: TimelineId, event: &mut Event) -> Result<bool, CoreError> {
+        self.timeline_key(timeline).and_then(|key| {
+            match key.open_held(self.hasher.as_ref(), timeline, event) {
+                Ok(()) => Ok(true),
+                Err(CoreError::Storage(_)) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
     }
 
     /// Open the payloads of Events copied out of `timeline`'s own segment,
@@ -2848,8 +2861,11 @@ impl MemoryStore {
     ) -> Result<Event, ForkEventAuthorityErrorV1> {
         let input = operation.input();
         self.committed_logical_event(input.child_timeline_id, input.logical_seq)
-            .filter(|event| event.id == input.event_id)
-            .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+            .and_then(|event| {
+                (event.id == input.event_id)
+                    .then_some(event)
+                    .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+            })
     }
 
     /// The child's committed Event at one logical sequence, in logical form.
@@ -2860,8 +2876,9 @@ impl MemoryStore {
         &self,
         child_timeline_id: TimelineId,
         logical_seq: u64,
-    ) -> Option<Event> {
-        let state = self.timelines.get(&child_timeline_id)?;
+    ) -> Result<Event, ForkEventAuthorityErrorV1> {
+        let corrupt = ForkEventAuthorityErrorV1::CorruptAuthority;
+        let state = self.timelines.get(&child_timeline_id).ok_or(corrupt)?;
         let prefix = state
             .timeline
             .meta
@@ -2872,11 +2889,12 @@ impl MemoryStore {
             .events
             .binary_search_by_key(&local_seq, |event| event.seq.as_u64())
             .ok()
-            .and_then(|index| state.events.get(index))?;
+            .and_then(|index| state.events.get(index))
+            .ok_or(corrupt)?;
         let mut event = event.clone();
         self.open_events(child_timeline_id, std::slice::from_mut(&mut event))
-            .ok()?;
-        Self::logical_event(prefix, event).ok()
+            .map_err(|error| history_open_error(&error))?;
+        Self::logical_event(prefix, event).or(Err(corrupt))
     }
 
     fn validate_classified_provenance(
@@ -5318,8 +5336,9 @@ impl GeoLocationReplayVerifier for MemoryStore {
         {
             return validation_failure();
         }
-        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
-        if self.hasher.hash_payload(&event.payload) != event.payload_hash {
+        if !self.open_evidence(evidence.timeline(), &mut event)?
+            || self.hasher.hash_payload(&event.payload) != event.payload_hash
+        {
             return validation_failure();
         }
         let Some(snapshot) = self
@@ -5577,11 +5596,12 @@ impl MemoryStore {
         else {
             return Ok(None);
         };
-        match self.open_events(record.timeline, std::slice::from_mut(&mut event)) {
-            Ok(()) => Ok(self.matched_geo_cell_duplicate(record, &event)),
-            Err(CoreError::Storage(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
+        self.open_evidence(record.timeline, &mut event)
+            .map(|opened| {
+                opened
+                    .then(|| self.matched_geo_cell_duplicate(record, &event))
+                    .flatten()
+            })
     }
 
     /// The duplicate that the opened Event and its private evidence describe.
@@ -5661,8 +5681,9 @@ impl GeographicReplayVerifier for MemoryStore {
         {
             return fail();
         }
-        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
-        if self.hasher.hash_payload(&event.payload) != event.payload_hash {
+        if !self.open_evidence(evidence.timeline(), &mut event)?
+            || self.hasher.hash_payload(&event.payload) != event.payload_hash
+        {
             return fail();
         }
         let Ok(observation) =

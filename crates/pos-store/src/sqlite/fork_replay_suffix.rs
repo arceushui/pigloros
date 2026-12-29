@@ -13,7 +13,7 @@ use super::{
     open_fork_operation, ForkEventSuffixV1, SqliteStore, StoredForkRowV1,
 };
 use crate::{
-    fork_event_authority::AuthorityValidatorV1,
+    fork_event_authority::{history_open_error, AuthorityValidatorV1},
     fork_replay::NativeReadContextV1,
     person_seal::{PersonSealerV1, SEALED_RECORD_ROOM},
     ForkEventAuthorityErrorV1 as Error,
@@ -213,20 +213,26 @@ fn next_row(
                         )
                     })
                     .and_then(|row| row.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
-                    .and_then(|(id, seq, operation)| {
-                        operation
-                            .map(|(operation_id, stored)| {
-                                open_fork_operation(conn, sealer, &operation_id, stored)
-                                    .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
-                            })
-                            .transpose()
-                            .map(|fop1| (id, seq, fop1))
-                    })
                     .map(|row| (probe.seq, row))
             })
             .transpose()
     })
     .map_err(|_| Error::CorruptAuthority)
+    .and_then(|found| {
+        // The operation is opened last, so that a key failure keeps its own
+        // error.
+        found
+            .map(|(at, (id, seq, operation))| {
+                operation
+                    .map(|(operation_id, stored)| {
+                        open_fork_operation(conn, sealer, &operation_id, stored)
+                            .map_err(|error| history_open_error(&error))
+                    })
+                    .transpose()
+                    .map(|fop1| (at, (id, seq, fop1)))
+            })
+            .transpose()
+    })
 }
 
 fn retain(
@@ -394,6 +400,7 @@ mod tests {
     use super::*;
     use crate::{
         fae1_fixture::{pin_policy, request_for, Built, Fallible, Shape, Spec, World},
+        failing_keys::fails_whole_with,
         ForkAttributionAuthorityImportPortV1, ForkEventProvenanceAuthorityPortV1,
         ForkReplayReadBudgetV1, ForkReplayReadLimitsV1,
     };
@@ -401,7 +408,7 @@ mod tests {
         store::{EventStore, SeqRange},
         trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1},
         ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
-        ForkAppendSourceIdentityV1, ForkAttributionImportClosureV1,
+        ForkAppendSourceIdentityV1, ForkAttributionImportClosureV1, PersonSealErrorV1,
     };
     use rusqlite::{params, types::Value};
     use std::time::Duration;
@@ -456,6 +463,39 @@ mod tests {
             shape.events()
         );
         Ok((directory, store, world, built))
+    }
+
+    #[test]
+    fn a_protected_suffix_read_reports_a_key_failure() -> Fallible<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sealed-suffix.sqlite3");
+        let mut store = SqliteStore::open(path.to_str().ok_or("fixture path")?)?;
+        let world = World::new(Shape::Mixed, true)?;
+        let built = world.build(&Spec::default())?;
+        world.seed_sealed_destination(&mut store)?;
+        pin_policy(&mut store, &built.policy)?;
+        store.import_verified(&request_for(&world, &built))?;
+        let child = world.child_at(0)?.id;
+        let interval = store.begin_protected_effect_interval()?;
+        let protected = |store: &mut SqliteStore| {
+            read(store, child, 1, 1_024, 1_024, 1 << 20)
+                .and_then(|(result, _, _)| result.map_err(Box::<dyn std::error::Error>::from))
+        };
+        for (failure, expected) in [
+            (PersonSealErrorV1::Unavailable, Error::Unavailable),
+            (PersonSealErrorV1::KeyNotActive, Error::Erased),
+        ] {
+            let (_, refused) = fails_whole_with(&mut store, failure, |_| Ok(()), protected)?;
+            assert!(!refused.is_empty());
+            for error in &refused {
+                assert_eq!(error.downcast_ref::<Error>(), Some(&expected), "{error}");
+            }
+        }
+        store.finish_protected_effect_interval(
+            interval,
+            ErasureProtectedEffectDispositionV1::Rollback,
+        )?;
+        Ok(())
     }
 
     fn event_cost(event: &pos_core::Event) -> usize {

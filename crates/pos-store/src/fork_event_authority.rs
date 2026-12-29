@@ -76,6 +76,12 @@ pub(crate) const fn history_key_error(
     }
 }
 
+/// The authority error of stored history that did not open: the key failure,
+/// or corrupt authority for a failure of another kind.
+pub(crate) fn history_open_error(error: &pos_core::CoreError) -> ForkEventAuthorityErrorV1 {
+    history_key_error(error).unwrap_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+}
+
 /// The authority error of a failed classified-append write step: a stale
 /// mode binding committed nothing and keeps its own error; any other step
 /// failure leaves the outcome indeterminate.

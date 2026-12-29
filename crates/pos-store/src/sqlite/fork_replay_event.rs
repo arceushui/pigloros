@@ -14,7 +14,10 @@ use super::{
     fork_replay_row::{selected_field_with_context, SelectedRowV1},
     fork_segment_length, BoundedForkSegment, Hasher,
 };
-use crate::{fork_replay::NativeReadContextV1, person_seal::PersonSealerV1};
+use crate::{
+    fork_event_authority::history_open_error, fork_replay::NativeReadContextV1,
+    person_seal::PersonSealerV1,
+};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -574,35 +577,36 @@ pub(super) fn classified_event_with_context<'event>(
                             context,
                         )
                     })
-                    .and_then(|event| {
-                        // The protected read takes stored bytes; open them
-                        // under the key that the row names.
-                        let child = input.child_timeline_id;
-                        super::SqliteStore::event_row_key_on(conn, child, event.0.seq)
-                            .and_then(|at| sealer.sqlite_stored_key(conn, child, at))
-                            .and_then(|key| key.open_stored(hasher, child, event.0))
-                            .map(|()| event)
-                            .map_err(|_| Error::CorruptAuthority)
-                    })
-                    .and_then(|event| {
-                        prefix
-                            .checked_add(event.0.seq.as_u64())
-                            .ok_or(Error::CorruptAuthority)
-                            .and_then(|logical| {
-                                event.0.seq = Seq::from_u64(logical);
-                                if event.0.id == input.event_id && logical == input.logical_seq {
-                                    context
-                                        .check()
-                                        .map(|()| event)
-                                        .map_err(|_| Error::CorruptAuthority)
-                                } else {
-                                    Err(Error::CorruptAuthority)
-                                }
-                            })
-                    })
+                    .map(|event| (prefix, event))
                 })
         })
         .map_err(|_| crate::ForkEventAuthorityErrorV1::CorruptAuthority)
+        .and_then(|(prefix, event)| {
+            // The protected read takes stored bytes; open them under the key
+            // that the row names.
+            let child = input.child_timeline_id;
+            super::SqliteStore::event_row_key_on(conn, child, event.0.seq)
+                .and_then(|at| sealer.sqlite_stored_key(conn, child, at))
+                .and_then(|key| key.open_stored(hasher, child, event.0))
+                .map(|()| (prefix, event))
+                .map_err(|error| history_open_error(&error))
+        })
+        .and_then(|(prefix, event)| {
+            prefix
+                .checked_add(event.0.seq.as_u64())
+                .ok_or(crate::ForkEventAuthorityErrorV1::CorruptAuthority)
+                .and_then(|logical| {
+                    event.0.seq = Seq::from_u64(logical);
+                    if event.0.id == input.event_id && logical == input.logical_seq {
+                        context
+                            .check()
+                            .map(|()| event)
+                            .map_err(|_| crate::ForkEventAuthorityErrorV1::CorruptAuthority)
+                    } else {
+                        Err(crate::ForkEventAuthorityErrorV1::CorruptAuthority)
+                    }
+                })
+        })
 }
 
 fn next_event<'event>(
