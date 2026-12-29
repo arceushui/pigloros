@@ -302,6 +302,7 @@ impl Released {
             let claim = admit(&serving.gateway, ensemble).await?;
             let copy = match stranger {
                 Some(actor) => {
+                    serving.person_key(actor).await?;
                     let actor = actor.inner();
                     let copied = serving
                         .gateway
@@ -447,22 +448,22 @@ async fn older_database_after(stage: Stage) -> TestResult {
 
 #[tokio::test]
 async fn an_older_database_with_an_open_claim_writes_nothing() -> TestResult {
-    older_database_after(Stage::Claim).await
+    Box::pin(older_database_after(Stage::Claim)).await
 }
 
 #[tokio::test]
 async fn an_older_database_with_a_fork_writes_nothing() -> TestResult {
-    older_database_after(Stage::Fork).await
+    Box::pin(older_database_after(Stage::Fork)).await
 }
 
 #[tokio::test]
 async fn an_older_database_after_the_first_tick_writes_nothing() -> TestResult {
-    older_database_after(Stage::FirstTick).await
+    Box::pin(older_database_after(Stage::FirstTick)).await
 }
 
 #[tokio::test]
 async fn an_older_database_in_the_suffix_writes_nothing() -> TestResult {
-    older_database_after(Stage::MidSuffix).await
+    Box::pin(older_database_after(Stage::MidSuffix)).await
 }
 
 /// An erasure of a person nobody here can ask for leaves the gate open. The
