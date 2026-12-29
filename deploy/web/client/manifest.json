@@ -77,14 +77,34 @@
       "blake3": "c15e7d64288607540556325bbd2c38d7476d3491beff3c8ee9c66d411ea69b93"
     },
     {
+      "path": "starter-worlds/bind.js",
+      "size": 8384,
+      "blake3": "56f117e48d68ea99114f5ce6e0d2243779520c7c7162e5ac838fc48a57282173"
+    },
+    {
+      "path": "starter-worlds/blake3.js",
+      "size": 5036,
+      "blake3": "1db4e6d9eb106f8d92e2e07150c94b66039436f5c3a8ececa9547fe951aca2ed"
+    },
+    {
+      "path": "starter-worlds/cbor.js",
+      "size": 12789,
+      "blake3": "b07f7429d58c9893b5243513fc1c5b21bd1bba60e8abb5a401a61221dcedbd27"
+    },
+    {
+      "path": "starter-worlds/templates.js",
+      "size": 27259,
+      "blake3": "41293cec8f428bd36b72dfb506319d49f0c1150f1c1c3b777e3074192f1fe95b"
+    },
+    {
       "path": "states.js",
       "size": 11149,
       "blake3": "9d782cf1b77c545bd90627bb4b886a4dbd1a591571cf5e117954a51ac976f3a2"
     },
     {
       "path": "style.css",
-      "size": 4611,
-      "blake3": "fb141c0db6090a31f55949686a7f69f83c7b6e9d3befb931f9d997f06545d74a"
+      "size": 4730,
+      "blake3": "003b0035483b6c97af92782b9aa7cd8a1dc14824f4cc1c04008d6c385e40b55e"
     },
     {
       "path": "things.js",
@@ -103,8 +123,8 @@
     },
     {
       "path": "views/author.js",
-      "size": 10360,
-      "blake3": "794e50ee111edfd3e1244c2a383160bd74ac82d49db0011d19cf19ab93cc8b20"
+      "size": 14130,
+      "blake3": "7b8bbb74ef1e9a42b69f8bd832711fed0e340fd1f856d2fe4a82158a73a5806c"
     },
     {
       "path": "views/compare.js",

@@ -22,6 +22,8 @@ mod late;
 pub mod rules;
 #[path = "web_client/sources.rs"]
 mod sources;
+#[path = "web_client/starter_worlds.rs"]
+mod starter_worlds;
 
 use std::{
     collections::BTreeSet,
