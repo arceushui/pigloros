@@ -3,7 +3,7 @@
 //! layouts, not by this code.
 
 use ciborium::Value;
-use pos_core::{EntityId, EventId, Seq, TimelineId};
+use pos_core::{EntityId, EventId, PersonRecordSaltV1, Seq, TimelineId};
 use ulid::Ulid;
 
 use super::row::check_row_length;
@@ -41,14 +41,14 @@ const ROW_RECORD: &str = "
 const ROW_KEY: &str = "8461742242010219012c";
 const ROW_TEST_SALT: &str = "7c6418b928e0881d68e70345cf9762c83177111de8fa00da110ee3c61f5f8443";
 const NODE_COLUMN: &str = "
-    9ee8404e85573ad37385e6d95cddf424494340070a961f98a403e6e2caf0555af710
-    c952a9e806588652a1a7154bdc15";
+    188ebae9aaac26038b8ba4dffdd213bcd6429cdc1ece13eb857db9ba1f7ab644d326
+    2f1fc82caf2a897e0562614e7a5a";
 const ARTIFACT_COLUMN: &str = "
-    5384e0f19eefbea02d2fe387b5f5f30a3de95fdada577e257cfdd59d412e2a112d46
-    57c3e7fda5bc17a85c23427fdad3";
+    3579265af194af66d55f41697a348c4c919ab8bcbcd7a5858b21cb45e5992994c4bb
+    40772236414092f6ce1b25bfbce2";
 const LOCATION_COLUMN: &str = "
-    e45c93f848a80b26ae4fdc8bb49bfb11d96c57ce1803707ac8916fe48ecdb753d22f
-    0ee0f69ec8b156df9a833ea8fcd8";
+    71a601e86b3325b1dd6c234ad9d82d6f21f8ff4b8c7c90d389e97eab36efbd637b56
+    51983e65ba0543d06d61f367f4d9";
 const ROOM_MAC: &str = "54e1bdae5bbcd759df8cd9871549e6a3ff81adf4b24c7f234bdd1b8f71730e74";
 const NODE_ROW: &str = "337ae466f40d1b3ae07c5ccce26c0127f3b9fbe71195";
 const EDGE_ROW: &str = "d9a2070fa342f4e21fc7092f1fa612de103749e607b5";
@@ -367,7 +367,7 @@ fn plaintext(length: u32, size: usize, last: u8) -> Vec<u8> {
 #[test]
 fn a_padding_that_no_sealing_writes_is_refused() -> TestResult {
     let key = resident(0x11)?;
-    let salt = [0x50; 32];
+    let salt = PersonRecordSaltV1::from_stored_bytes([0x50; 32]);
     for padding in [
         Vec::new(),
         plaintext(125, 128, 0),
@@ -766,7 +766,7 @@ fn the_tick_row_vectors_seal_and_open() -> TestResult {
     let nodes = PersonTickTableV1::Nodes;
     let edges = PersonTickTableV1::Edges;
     let mut sealer = PersonTickSealerV1::new_with_entropy(person_key(&key), tick(), FIXED_SALT)?;
-    assert_eq!(sealer.salt(), [0x50; 32]);
+    assert_eq!(sealer.salt().as_slice(), [0x50; 32]);
     let node = sealer.seal_row(nodes, &row_key, 0, VALUES)?;
     let edge = sealer.seal_row(edges, &row_key, 300, VALUES)?;
     assert_eq!(node, hex(NODE_ROW));
@@ -853,7 +853,11 @@ fn a_tick_row_opens_only_at_its_own_place() -> TestResult {
         let wrong = PersonTickOpenerV1::new(wrong, tick(), &salt)?;
         assert_eq!(wrong.open_row(nodes, &own_key, 3, &sealed), refused);
     }
-    let wrong = PersonTickOpenerV1::new(person_key(&key), tick(), &[0; 32])?;
+    let wrong = PersonTickOpenerV1::new(
+        person_key(&key),
+        tick(),
+        &PersonRecordSaltV1::from_stored_bytes([0; 32]),
+    )?;
     assert_eq!(wrong.open_row(nodes, &own_key, 3, &sealed), refused);
     Ok(())
 }
@@ -873,7 +877,12 @@ fn a_tick_key_is_refused_for_what_no_reader_accepts() -> TestResult {
         ..tick()
     };
     assert_eq!(
-        PersonTickOpenerV1::new(person_key(&key), nil_timeline, &[0; 32]).err(),
+        PersonTickOpenerV1::new(
+            person_key(&key),
+            nil_timeline,
+            &PersonRecordSaltV1::from_stored_bytes([0; 32])
+        )
+        .err(),
         invalid(5)
     );
     assert_eq!(

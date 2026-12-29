@@ -7,7 +7,7 @@ use std::hint::black_box;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use pos_core::{EntityId, EventId, Seq, TimelineId};
+use pos_core::{EntityId, EventId, PersonRecordSaltV1, Seq, TimelineId};
 use pos_crypto::person_event::{
     open_person_column, seal_person_column, PersonColumnV1, PersonEventContextV1, PersonEventV1,
     PersonRowPlaceV1, PersonRowRecordV1, PersonTickOpenerV1, PersonTickSealerV1, PersonTickTableV1,
@@ -153,7 +153,7 @@ struct Row {
 struct Rows {
     table: PersonTickTableV1,
     entries: Vec<Row>,
-    salts: Vec<[u8; 32]>,
+    salts: Vec<PersonRecordSaltV1>,
     bytes: usize,
 }
 

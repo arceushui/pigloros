@@ -177,7 +177,12 @@ fn a_session_refuses_what_a_form_refuses() -> TestResult {
         ..tick()
     };
     assert_eq!(session.seal_tick(&nil).err(), refused);
-    assert_eq!(Rc::clone(&session).open_tick(&nil, &[7; 32]).err(), refused);
+    assert_eq!(
+        Rc::clone(&session)
+            .open_tick(&nil, &PersonRecordSaltV1::from_stored_bytes([7; 32]))
+            .err(),
+        refused
+    );
     let mut writer = session.seal_tick(&tick())?;
     let row = tick_row(PersonTickTableV1::Nodes);
     let sealed = writer.seal(&row, b"row")?;

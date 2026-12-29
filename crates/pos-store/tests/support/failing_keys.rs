@@ -13,8 +13,8 @@ use std::sync::{
 
 use pos_core::{
     EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyRefV1, PersonRecordRefV1,
-    PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1,
-    PersonTickWriterV1, ResidentKeyRowV1,
+    PersonRecordSaltV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1,
+    PersonTickReaderV1, PersonTickRefV1, PersonTickWriterV1, ResidentKeyRowV1,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
@@ -169,7 +169,7 @@ impl PersonSealSessionV1 for FailingSessionV1 {
     fn open_tick(
         self: Rc<Self>,
         tick: &PersonTickRefV1,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
     ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1> {
         self.budget
             .take()

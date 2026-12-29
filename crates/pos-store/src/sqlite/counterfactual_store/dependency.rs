@@ -203,7 +203,7 @@ use pos_core::{
     DependencyPagedRowV1, DependencyReadScopeV1, ErasureProtectedOperationV1, Event, FactualCutV1,
     FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
     FactualPrefixReadPortV1, Hash, Hasher, Kind, PersonColumnV1, PersonKeyColumnV1,
-    PersonRecordRefV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
+    PersonRecordRefV1, PersonRecordSaltV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
     PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
     RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
 };
@@ -1329,7 +1329,7 @@ fn insert_record_row(
     set: &DependencySetV1,
     tick: i64,
     record: &TickDependencyRecordV1,
-    salt: Option<[u8; 32]>,
+    salt: Option<PersonRecordSaltV1>,
 ) -> Result<(), CoreError> {
     let (person, epoch) = key_columns(key);
     conn.execute(
@@ -1344,7 +1344,7 @@ fn insert_record_row(
             sql_count(record.nodes().len()),
             sql_count(record.edges().len()),
             sql_count(record.declared_input_count()),
-            salt.map(|salt| salt.to_vec()),
+            salt.map(|salt| salt.as_slice().to_vec()),
             person,
             epoch
         ],

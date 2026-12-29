@@ -8,9 +8,9 @@
 //! the store or waits for anyone who does, and holds its own lock for one call
 //! at the longest.
 
-use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::{borrow::Borrow, fmt};
 
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -32,6 +32,40 @@ pub enum PersonSealErrorV1 {
     /// The bytes or their context don't fit the key; nothing is released.
     #[error("refused under the person key")]
     Refused,
+}
+
+/// The salt of one person record, stored in clear with it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PersonRecordSaltV1([u8; 32]);
+
+impl PersonRecordSaltV1 {
+    /// A new salt from the random generator that `fill` reads.
+    ///
+    /// # Errors
+    /// Returns the error of `fill`.
+    pub fn drawn<E>(fill: fn(&mut [u8]) -> Result<(), E>) -> Result<Self, E> {
+        let mut bytes = [0; 32];
+        fill(&mut bytes).map(|()| Self(bytes))
+    }
+
+    /// The salt that a stored record holds. A test-support store also builds
+    /// the salt that it computes from a row's identity this way.
+    #[must_use]
+    pub const fn from_stored_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The bytes to store and to encode.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Borrow<[u8; 32]> for PersonRecordSaltV1 {
+    fn borrow(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// The person key that something is stored under, without any key byte.
@@ -263,14 +297,14 @@ pub trait PersonSealSessionV1 {
     fn open_tick(
         self: Rc<Self>,
         tick: &PersonTickRefV1,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
     ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1>;
 }
 
 /// The rows of one Tick's record that are being written.
 pub trait PersonTickWriterV1 {
     /// The salt to store with the record.
-    fn salt(&self) -> [u8; 32];
+    fn salt(&self) -> PersonRecordSaltV1;
 
     /// Seal one row. A table's positions must ascend.
     ///
@@ -364,6 +398,20 @@ mod tests {
                 Err(PersonSealErrorV1::Refused)
             );
         }
+    }
+
+    #[test]
+    fn a_record_salt_keeps_the_bytes_that_it_was_built_from() {
+        let stored = PersonRecordSaltV1::from_stored_bytes([0x50; 32]);
+        assert_eq!(stored.as_slice(), [0x50; 32]);
+        let borrowed: &[u8; 32] = stored.borrow();
+        assert_eq!(borrowed, &[0x50; 32]);
+        let drawn = PersonRecordSaltV1::drawn(|bytes| {
+            bytes.fill(0x50);
+            Ok::<(), ()>(())
+        });
+        assert_eq!(drawn, Ok(stored));
+        assert_eq!(PersonRecordSaltV1::drawn(|_| Err(7)), Err(7));
     }
 
     #[test]

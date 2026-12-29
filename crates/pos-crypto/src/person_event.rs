@@ -19,7 +19,7 @@ pub use row::{
 };
 pub use tick::{PersonTickOpenerV1, PersonTickSealerV1, PersonTickTableV1, PersonTickV1};
 
-use pos_core::{EntityId, EventId, Seq, TimelineId};
+use pos_core::{EntityId, EventId, PersonRecordSaltV1, Seq, TimelineId};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -86,7 +86,7 @@ pub struct PersonEventV1 {
     entity: [u8; 16],
     event_type: String,
     schema_version: u32,
-    salt: [u8; 32],
+    salt: PersonRecordSaltV1,
     ciphertext_start: usize,
     bytes: Vec<u8>,
 }
@@ -124,7 +124,7 @@ impl PersonEventV1 {
         payload: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         let person = key.person.inner().to_bytes();
-        let salt = row_salt(&event_fields(&person, key.epoch, context, &[0; 32]));
+        let salt = row_salt(&event_fields(&person, key.epoch, context, &identity_salt()));
         Self::seal_with_salt(key, context, &salt, payload)
     }
 
@@ -140,7 +140,7 @@ impl PersonEventV1 {
     fn seal_with_salt(
         key: PersonKeyV1<'_>,
         context: &PersonEventContextV1<'_>,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
         payload: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         key.check()?;
@@ -231,7 +231,7 @@ impl PersonEventV1 {
         let event_type = reader.text(MAX_PERSON_EVENT_TYPE_BYTES)?.to_owned();
         let schema_version = read_schema_version(&mut reader)?;
         reader.at(11);
-        let salt = reader.bytes()?;
+        let salt = PersonRecordSaltV1::from_stored_bytes(reader.bytes()?);
         reader.at(12);
         let sealed = reader.byte_string(MAX_CIPHERTEXT_BYTES)?.len();
         if sealed < TAG_BYTES {
@@ -276,7 +276,7 @@ fn event_fields(
     person: &[u8; 16],
     epoch: u64,
     context: &PersonEventContextV1<'_>,
-    salt: &[u8; 32],
+    salt: &PersonRecordSaltV1,
 ) -> Vec<u8> {
     let mut output = vec![0x8c];
     subject_cbor::byte_string(&mut output, &EVENT_MAGIC);
@@ -290,7 +290,7 @@ fn event_fields(
     subject_cbor::byte_string(&mut output, &context.entity.inner().to_bytes());
     subject_cbor::text(&mut output, context.event_type);
     subject_cbor::unsigned(&mut output, u64::from(context.schema_version));
-    subject_cbor::byte_string(&mut output, salt);
+    subject_cbor::byte_string(&mut output, salt.as_slice());
     output
 }
 
@@ -374,8 +374,17 @@ fn unpadded(mut padded: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, Person
     .ok_or(PersonRecordErrorV1::InvalidField { ordinal: 12 })
 }
 
+/// What stands in the salt's place in the identity of a test record's row.
+#[cfg(any(test, feature = "test-support"))]
+const fn identity_salt() -> PersonRecordSaltV1 {
+    PersonRecordSaltV1::from_stored_bytes([0; 32])
+}
+
 /// The salt of a test record, from the fields that name its row.
 #[cfg(any(test, feature = "test-support"))]
-fn row_salt(identity: &[u8]) -> [u8; 32] {
-    blake3::derive_key("PiglorOS.PersonTestRowSalt.v1", identity)
+fn row_salt(identity: &[u8]) -> PersonRecordSaltV1 {
+    PersonRecordSaltV1::from_stored_bytes(blake3::derive_key(
+        "PiglorOS.PersonTestRowSalt.v1",
+        identity,
+    ))
 }

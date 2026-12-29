@@ -251,7 +251,7 @@ fn insert_tick(
             fork,
             template.generation,
             stored_tick,
-            sealer.salt().map(|salt| salt.to_vec())
+            sealer.salt().map(|salt| salt.as_slice().to_vec())
         ],
     )?;
     assert_eq!(recorded, 1);

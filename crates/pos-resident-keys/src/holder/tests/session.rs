@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use pos_core::{
     EventId, Kind, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
-    PersonSealErrorV1, PersonSealSessionV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
-    SchemaVersion, Seq, TimelineId,
+    PersonRecordSaltV1, PersonSealErrorV1, PersonSealSessionV1, PersonTickRefV1,
+    PersonTickRowRefV1, PersonTickTableV1, SchemaVersion, Seq, TimelineId,
 };
 use pos_crypto::person_record::PersonRecordErrorV1;
 
@@ -180,7 +180,9 @@ fn a_session_refuses_what_another_key_sealed() -> TestResult {
     };
     assert_eq!(session.seal_tick(&zero).err(), refused);
     assert_eq!(
-        Rc::clone(&session).open_tick(&zero, &[7; 32]).err(),
+        Rc::clone(&session)
+            .open_tick(&zero, &PersonRecordSaltV1::from_stored_bytes([7; 32]))
+            .err(),
         refused
     );
     Ok(())

@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, Event, EventReadBounds, Hash, Hasher, PersonColumnV1,
-    PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1,
-    PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1, PersonTickRowRefV1,
-    PersonTickWriterV1, ResidentKeyRowV1, Seq, TimelineId,
+    PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1, PersonRecordSaltV1,
+    PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1,
+    PersonTickRowRefV1, PersonTickWriterV1, ResidentKeyRowV1, Seq, TimelineId,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::Connection;
@@ -649,14 +649,15 @@ impl PersonStoreKeyV1 {
     pub fn open_tick(
         &self,
         tick: &PersonTickRefV1,
-        salt: Option<&[u8]>,
+        stored: Option<&[u8]>,
     ) -> Result<PersonStoreTickOpenerV1, CoreError> {
         let Some(held) = self.held.as_ref() else {
             return Ok(PersonStoreTickOpenerV1 { reader: None });
         };
-        stored_digest(salt.unwrap_or_default()).and_then(|salt| {
+        stored_digest(stored.unwrap_or_default()).and_then(|bytes| {
+            let record = PersonRecordSaltV1::from_stored_bytes(*bytes.as_bytes());
             Rc::clone(&held.session)
-                .open_tick(tick, salt.as_bytes())
+                .open_tick(tick, &record)
                 .map(|reader| PersonStoreTickOpenerV1 {
                     reader: Some(reader),
                 })
@@ -674,7 +675,7 @@ impl PersonStoreTickSealerV1<'_> {
     /// The salt that the record's `_records` row stores, none for rows that
     /// aren't sealed.
     #[must_use]
-    pub fn salt(&self) -> Option<[u8; 32]> {
+    pub fn salt(&self) -> Option<PersonRecordSaltV1> {
         self.writer.as_ref().map(|writer| writer.salt())
     }
 

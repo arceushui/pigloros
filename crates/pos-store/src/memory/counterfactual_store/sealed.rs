@@ -9,7 +9,8 @@ use std::rc::Rc;
 
 use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1};
 use pos_core::{
-    CoreError, CounterfactualStoreErrorV1, Hash, PersonRecordRefV1, PersonTickRefV1, TimelineId,
+    CoreError, CounterfactualStoreErrorV1, Hash, PersonRecordRefV1, PersonRecordSaltV1,
+    PersonTickRefV1, TimelineId,
 };
 
 use crate::memory::MemoryStore;
@@ -102,7 +103,7 @@ pub(super) struct SealedTickV1 {
     /// The set's generation; -1 for a committed prefix.
     pub(super) generation: i64,
     pub(super) at: Option<PersonKeyAtV1>,
-    pub(super) salt: Option<[u8; 32]>,
+    pub(super) salt: Option<PersonRecordSaltV1>,
 }
 
 impl SealedTickV1 {
@@ -161,8 +162,11 @@ impl<'a> MemoryReadV1<'a> {
         sealer_of(self.store)
             .memory_row_key(self.store, sealed.at)
             .and_then(|key| {
-                key.open_tick(&reference, sealed.salt.as_ref().map(<[u8; 32]>::as_slice))
-                    .map(|rows| OpenTickV1 { key, rows })
+                key.open_tick(
+                    &reference,
+                    sealed.salt.as_ref().map(PersonRecordSaltV1::as_slice),
+                )
+                .map(|rows| OpenTickV1 { key, rows })
             })
     }
 }
