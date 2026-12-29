@@ -87,6 +87,7 @@ use crate::resident_keys::terminal::ResidentTerminalV1;
 use crate::resident_keys::{
     ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1, ResidentStoppedCommandV1,
 };
+use crate::telemetry::tests::series;
 use crate::{Gateway, LedgerWriteMode};
 
 /// The file key of the test hosts.
@@ -1203,6 +1204,10 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
             );
         }
         assert_eq!(serving.status_of("/health").await?, StatusCode::OK);
+        // The metrics count each refusal of the gate by its own reason.
+        let text = series(&serving.gateway.telemetry);
+        let counted = "piglor_unavailable_total{reason=\"erasure-repeat\"} 4\n";
+        assert!(text.contains(counted), "{text}");
         let spectator = spectator_router(state_of(&serving.gateway));
         let (status, _) = call(&spectator, "GET", "/v1/ledger", None).await?;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
