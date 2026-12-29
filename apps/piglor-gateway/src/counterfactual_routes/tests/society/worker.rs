@@ -35,6 +35,30 @@ impl Town {
         let id = fork["timeline_id"].as_str().ok_or("no timeline_id")?;
         values(&self.emitted_on(Ulid::from_string(id)?).await?)
     }
+
+    /// The claim of an admitted Fork `key` of [`ORDINARY`] over `horizon`
+    /// Ticks, on a stopped Gateway.
+    async fn stopped_with(self, key: &str, horizon: u64) -> TestResult<(Ulid, Stored)> {
+        let claim = self.fork(key, horizon, &ORDINARY).await?;
+        let stored = self.stopped().await?;
+        Ok((claim, stored))
+    }
+
+    /// [`Self::stopped_with`], after the member committed part of its suffix.
+    async fn stopped_mid_suffix(self, key: &str) -> TestResult<(Ulid, Stored)> {
+        let claim = self.fork(key, 3, &ORDINARY).await?;
+        stop_mid_suffix(&self, claim).await?;
+        let stored = self.stopped().await?;
+        Ok((claim, stored))
+    }
+
+    /// The claims of an admitted ensemble and of a Fork stopped mid suffix,
+    /// on a stopped Gateway.
+    async fn stopped_with_both(self) -> TestResult<(Ulid, Ulid, Stored)> {
+        let ensemble = self.ensemble().await?;
+        let (resumed, stored) = self.stopped_mid_suffix("resumed").await?;
+        Ok((ensemble, resumed, stored))
+    }
 }
 
 /// What the worker committed under `mode` for an ordinary Fork, an adversarial
@@ -105,9 +129,10 @@ async fn crash_after(town: &Town, claim: Ulid, steps: u8) -> TestResult {
 
 #[tokio::test]
 async fn a_fork_resumed_after_any_step_is_the_uninterrupted_one() -> TestResult {
-    let town = Town::new(LOCAL_MODE).await?;
-    let claim = town.fork("crash", 3, &ORDINARY).await?;
-    let stored = town.stopped().await?;
+    let (claim, stored) = Town::new(LOCAL_MODE)
+        .await?
+        .stopped_with("crash", 3)
+        .await?;
     let straight = stored.copied()?.served()?;
     let uninterrupted = straight.complete(claim).await?;
     let expected = straight.emitted(&uninterrupted).await?;
@@ -221,10 +246,10 @@ async fn a_new_trust_policy_between_members_ends_the_later_one() -> TestResult {
 
 #[tokio::test]
 async fn a_new_trust_policy_leaves_a_committed_member_incomplete_after_a_restart() -> TestResult {
-    let town = Town::new(LOCAL_MODE).await?;
-    let claim = town.fork("committed", 3, &ORDINARY).await?;
-    stop_mid_suffix(&town, claim).await?;
-    let stored = town.stopped().await?;
+    let (claim, stored) = Town::new(LOCAL_MODE)
+        .await?
+        .stopped_mid_suffix("committed")
+        .await?;
     stored.deployment.advance(|_| {})?;
     let town = stored.served()?;
     let results = run_members(town.ports(claim, 8).await?, claim, 1).await?;
@@ -275,17 +300,13 @@ fn served_counting(stored: Stored, reads: &Arc<AtomicUsize>) -> TestResult<Town>
 
 #[tokio::test]
 async fn each_opened_member_reads_the_trust_policy_once() -> TestResult {
-    let town = Town::new(LOCAL_MODE).await?;
-    let ensemble = town.ensemble().await?;
-    let resumed = town.fork("resumed", 3, &ORDINARY).await?;
-    stop_mid_suffix(&town, resumed).await?;
+    let (ensemble, resumed, stored) = Town::new(LOCAL_MODE).await?.stopped_with_both().await?;
     let reads = Arc::new(AtomicUsize::new(0));
-    let town = served_counting(town.stopped().await?, &reads)?;
+    let town = served_counting(stored, &reads)?;
 
     for (claim, members) in [(ensemble, 2), (resumed, 1)] {
         let before = reads.load(Ordering::SeqCst);
-        let ports = town.ports(claim, 8).await?;
-        let results = run_members(ports, claim, members).await?;
+        let results = run_members(town.ports(claim, 8).await?, claim, members).await?;
         let complete = vec![(MemberStateV1::Complete, None); usize::from(members)];
         assert_eq!(ends(&results), complete);
         let read = reads.load(Ordering::SeqCst) - before;
@@ -298,9 +319,10 @@ async fn each_opened_member_reads_the_trust_policy_once() -> TestResult {
 
 #[tokio::test]
 async fn without_a_registered_profile_forks_are_refused_and_an_open_claim_ends() -> TestResult {
-    let town = Town::new(LOCAL_MODE).await?;
-    let claim = town.fork("open", 1, &ORDINARY).await?;
-    let stored = town.stopped().await?;
+    let (claim, stored) = Town::new(LOCAL_MODE)
+        .await?
+        .stopped_with("open", 1)
+        .await?;
     let town = stored.served_with((PositiveRegistrationV1::Refused, |gateway| gateway))?;
     let (status, answer) = town.post_fork("refused", 1, &ORDINARY, SOCIETY).await?;
     assert_eq!(

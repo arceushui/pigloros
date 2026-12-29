@@ -122,9 +122,8 @@ async fn previewed(gateway: &Gateway) -> TestResult<EventId> {
         ..seed(&served).await?
     };
     drop(served);
-    let permit = permit(gateway).await?;
     let preview_id = gateway
-        .create_decision_preview(permit, "preview", request)
+        .create_decision_preview(permit(gateway).await?, "preview", request)
         .await
         .map_err(|error| format!("{error:?}"))?
         .preview_id;
@@ -295,8 +294,7 @@ impl Released {
             copy: None,
         };
         let admitted = {
-            let serving = unadmitted.serve()?;
-            serving.person_key(persona()?).await?;
+            let serving = unadmitted.serve_keyed().await?;
             let claim = admit(&serving.gateway, ensemble).await?;
             let copy = match stranger {
                 Some(actor) => {
@@ -343,11 +341,21 @@ impl Released {
         })
     }
 
+    /// [`Self::serve`], once the persona has a person key.
+    async fn serve_keyed(&self) -> TestResult<Serving> {
+        let serving = self.serve()?;
+        serving.person_key(persona()?).await?;
+        Ok(serving)
+    }
+
     /// Serve with the worker, as the serve paths do.
     async fn serve_working(&self) -> TestResult<(Serving, CounterfactualWorkerTaskV1)> {
         let (gateway, started, mode) = self.composed()?;
-        let rebuilt = rebuild_counterfactual_state(&gateway, &started, &mode).await?;
-        let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
+        // The rebuild, then the driver, then the worker.
+        let (rebuilt, driver) = (
+            rebuild_counterfactual_state(&gateway, &started, &mode).await?,
+            LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK),
+        );
         let worker = rebuilt.spawn(&driver);
         let serving = Serving {
             app: router(state_of(&gateway)),
@@ -391,14 +399,12 @@ impl Released {
 async fn older_database_after(stage: Stage) -> TestResult {
     let released = Released::admitted(false, None).await?;
     let claim = released.claim;
-    let person = persona()?;
-    let fork = {
-        let serving = released.serve()?;
-        serving.person_key(person).await?;
-        let fork = run_to(&serving.gateway, claim, 0, stage).await;
-        serving.stop().await?;
-        fork?
+    let worked = {
+        let serving = released.serve_keyed().await?;
+        let fork = run_to(&serving.gateway, claim, 0, stage).await?;
+        serving.stop().await.map(|()| fork)
     };
+    let fork = worked?;
     let backup = released.host.back_up_database()?;
     let erased = {
         let serving = released.serve()?;
@@ -502,10 +508,8 @@ async fn a_person_nobody_here_can_ask_for_gets_no_fork_from_the_release_worker()
 async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestResult {
     let released = Released::admitted(true, None).await?;
     let claim = released.claim;
-    let person = persona()?;
     let forks = {
-        let serving = released.serve()?;
-        serving.person_key(person).await?;
+        let serving = released.serve_keyed().await?;
         let first = run_to(&serving.gateway, claim, 0, Stage::Complete).await?;
         let mut claim_ports = ports(&serving.gateway, claim).await?;
         let mut second = claim_ports.member_ports(1);
@@ -513,19 +517,20 @@ async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestRe
         let child = Some(must(second.fork_step().await));
         let read = must(second.guarded_read(false).await);
         let declared = must(second.declare(&read.snapshot).await);
+        let epoch = read.revocation_epoch;
+        drop(read);
         let before = [released.fork_events(first)?, released.fork_events(child)?];
 
         let receipt = erase(&serving.app).await?;
         frozen(&serving.app, &receipt).await?;
-        let published = second.publish(&declared, read.revocation_epoch).await;
+        let published = second.publish(&declared, epoch).await;
         assert!(published.is_err());
-        let admitted = second.admit(&declared, read.revocation_epoch).await;
+        let admitted = second.admit(&declared, epoch).await;
         assert!(admitted.is_err());
         assert!(released.fork_events(first)? <= before[0]);
         assert!(released.fork_events(child)? <= before[1]);
         drop(second);
-        let stopped = serving.stop().await;
-        stopped.map(|()| (child, before[1]))
+        serving.stop().await.map(|()| (child, before[1]))
     };
     let (child, before) = forks?;
     released.ends_input_deleted(child, before).await?;
@@ -538,15 +543,12 @@ async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestRe
 async fn a_fork_made_between_an_erasure_request_and_its_freeze_is_frozen_too() -> TestResult {
     let released = Released::admitted(false, None).await?;
     let claim = released.claim;
-    let person = persona()?;
     let asked = {
-        let serving = released.serve()?;
-        serving.person_key(person).await?;
         let Serving {
             gateway,
             driver,
             app,
-        } = serving;
+        } = released.serve_keyed().await?;
         // Nothing freezes the erasure while no driver runs.
         driver.stop().await;
         let receipt = erase(&app).await?;
