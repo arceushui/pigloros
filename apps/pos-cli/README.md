@@ -75,7 +75,20 @@ nobody else has any permission on it (`chmod 600`), as it holds the person's id.
 what the manifest needs), `world-bodies.toml` and `person-id.txt`, readable by their owner only.
 It replaces no file.
 
-The folder in [`deploy/web/client`](../../deploy/web/client) is a test page, not the web client.
+The folder in [`deploy/web/client`](../../deploy/web/client) is the web client: plain HTML, CSS
+and JavaScript modules, with no build step and no outside code. It signs a person in with their
+id, writes Scenario Rooms, Preferences and OptionSpecs, shows a Decision Preview with its factual
+Timeline and a map of the three areas, proposes a simulated action, makes an export, takes back a
+consent and asks for an erasure. Comparing Forks, evidence and Replay are not there yet, and the
+areas show no value until Forks are compared.
+
+- Only `gateway.js` calls the Gateway, and `viewport/` is the replaceable world stage.
+- The browser keeps the list of what a person made and the requests whose outcome is not
+  settled, and no answer of the Gateway. "Forget me" removes both.
+- On a host put back to an older copy, which refuses the sign-in until an erasure is requested
+  again, the client offers only that request and its status.
+- After a change to a file there, run `python3 scripts/write_web_manifest.py`, which writes the
+  digests into `manifest.json`.
 
 ## Installing on a hardened host
 

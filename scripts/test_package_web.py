@@ -8,11 +8,13 @@ import contextlib
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 import package_web
+import write_web_manifest
 
 
 def metadata() -> dict:
@@ -96,9 +98,10 @@ class PackageWebTest(unittest.TestCase):
             sorted(listed),
             [
                 "bin/pos",
-                "client/app.js",
-                "client/index.html",
-                "client/manifest.json",
+                *sorted(
+                    f"client/{name}"
+                    for name in ["manifest.json", *write_web_manifest.names(package_web.CLIENT)]
+                ),
                 "notices/THIRD-PARTY-NOTICES.txt",
                 "notices/third-party-notices.json",
                 "sbom.cdx.json",
@@ -108,12 +111,64 @@ class PackageWebTest(unittest.TestCase):
         )
         self.assertEqual((self.output / "bin" / "pos").stat().st_mode & 0o777, 0o755)
 
+    def client_copy(self) -> Path:
+        client = self.scratch / "client"
+        shutil.copytree(package_web.CLIENT, client)
+        return client
+
+    def test_the_committed_manifest_lists_every_client_file_with_its_digest(self) -> None:
+        self.assertEqual(write_web_manifest.main(["--check"]), 0)
+
+    def test_the_manifest_writer_rewrites_a_stale_list(self) -> None:
+        client = self.client_copy()
+        (client / "extra.js").write_text("export {};\n", encoding="utf-8")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            stale = write_web_manifest.main(["--check", "--client", str(client)])
+        self.assertEqual(stale, 1)
+        self.assertIn("does not match the folder", errors.getvalue())
+        self.assertEqual(write_web_manifest.main(["--client", str(client)]), 0)
+        manifest = json.loads((client / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn(
+            {
+                "path": "extra.js",
+                "size": 11,
+                # The BLAKE3 digest of the file, computed outside this repository's code.
+                "blake3": "ca24cdd0e8dc3986a5b6c0de7822e205d4eb160b40360403bd4af93a4622a6fd",
+            },
+            manifest["files"],
+        )
+
+    def test_a_file_the_manifest_does_not_list_stops_the_package(self) -> None:
+        client = self.client_copy()
+        (client / "views" / "extra.js").write_text("export {};\n", encoding="utf-8")
+        code, errors = self.run_packager("--client", str(client))
+        self.assertEqual(code, 1)
+        self.assertIn("the manifest does not list views/extra.js", errors)
+        self.assertFalse(self.output.exists())
+
+    def test_the_sbom_names_the_client_with_no_dependencies(self) -> None:
+        self.assertEqual(self.run_packager()[0], 0)
+        bill = json.loads((self.output / "sbom.cdx.json").read_text(encoding="utf-8"))
+        (client,) = [part for part in bill["components"] if part["name"] == "pigloros-web-client"]
+        manifest = (self.output / "client" / "manifest.json").read_bytes()
+        self.assertEqual(client["version"], json.loads(manifest)["client_version"])
+        self.assertEqual(client["licenses"], [{"expression": "MIT"}])
+        self.assertEqual(
+            client["hashes"], [{"alg": "BLAKE3", "content": package_web.blake3(manifest).hex()}]
+        )
+        self.assertEqual(bill["dependencies"], [{"ref": client["bom-ref"], "dependsOn": []}])
+
     def test_the_sbom_lists_only_what_pos_links(self) -> None:
         self.assertEqual(self.run_packager()[0], 0)
         bill = json.loads((self.output / "sbom.cdx.json").read_text(encoding="utf-8"))
         self.assertEqual(bill["metadata"]["component"]["name"], "pos-cli")
         self.assertEqual(
-            [(part["name"], part["licenses"]) for part in bill["components"]],
+            [
+                (part["name"], part["licenses"])
+                for part in bill["components"]
+                if part["type"] == "library"
+            ],
             [("linked", [{"expression": "Apache-2.0"}]), ("transitive", [])],
         )
 
