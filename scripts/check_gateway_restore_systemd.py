@@ -52,7 +52,6 @@ ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0001"
 # A name that only the content of a Preference holds.
 SEALED_WORD = "sealed-drill-dimension"
-# A name of a Timeline, which the database holds in clear.
 # The name stored for every Timeline that a client creates: clear text of a backup.
 CLEAR_WORD = "client"
 TIMELINE_NAME = "named-drill-timeline"
@@ -397,6 +396,10 @@ def without_resident_keys(gateway: Gateway) -> None:
     refused = gateway.answer(409, "POST", "/v1/timelines", {"name": "refused"})
     check(refused["code"] == "incompatible-profile", f"refused as {refused['code']}")
     kept = gateway.erase("before-the-backup")
+    status_beside_the_gateway(gateway, kept)
+    # The receipt is written after the erasure empties the log, so only a backup
+    # that holds the log gives it back.
+    receipt = gateway.answer(200, "GET", kept)
     backup = crash_leaves_a_whole_backup(gateway)
     gateway.start()
     later = gateway.erase("no-keys")
@@ -408,7 +411,7 @@ def without_resident_keys(gateway: Gateway) -> None:
     check("there is no resident key file" in refused, "restored without a key file")
     restore_as_on_a_lost_host(backup)
     gateway.start()
-    gateway.answer(200, "GET", kept)
+    check(gateway.answer(200, "GET", kept) == receipt, "the erasure didn't come back as it was")
     gateway.answer(404, "GET", later)
     gateway.answer(200, "GET", "/v1/session")
     gateway.stop()
