@@ -22,6 +22,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualHostPreflightV1, CounterfactualPendingCommitV1,
 };
 use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
+use pos_runtime::counterfactual::suffix::CounterfactualSuffixKeptV1;
 use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
@@ -346,7 +347,8 @@ impl MemberStepsV1<'_> {
         }
     }
 
-    /// Commit at most `tick_budget` more Ticks of the admitted generation.
+    /// Commit at most `tick_budget` more Ticks of the admitted generation,
+    /// going on from `kept`.
     ///
     /// # Errors
     /// The refusal of the value read, the lending or the suffix step.
@@ -356,12 +358,13 @@ impl MemberStepsV1<'_> {
         registry: &mut PluginRegistry,
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         let values = self.values(host)?;
         let targets = DeclaredTargetsV1::default();
         lend(host, self.forked.timeline_id, |ports| {
             self.with_execution(UNREAD_EPOCH, &targets, &values, |execution| {
-                execution.suffix_step(ports, registry, receipt, tick_budget, &values)
+                execution.suffix_step(ports, registry, receipt, tick_budget, &values, kept)
             })
             .and_then(suffix_outcome)
         })

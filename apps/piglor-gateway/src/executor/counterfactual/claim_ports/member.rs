@@ -18,6 +18,7 @@ use pos_core::{
 };
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualHostPortsV1};
+use pos_runtime::counterfactual::suffix::CounterfactualSuffixKeptV1;
 use pos_runtime::{
     ErasureExecutionHostV1, OpenedDataHoldV1, PluginComposition, PluginRegistry,
     RoomParticipantKindV1, RoomParticipantV1, TimelineHistorySegment,
@@ -134,6 +135,15 @@ pub struct MemberRunSetupV1 {
     pub tick_budget: NonZeroU64,
 }
 
+/// What the suffix steps of one member go on from.
+#[derive(Default)]
+struct SuffixFromV1 {
+    /// The receipt of the admission.
+    receipt: Option<CounterfactualGenerationReceiptV1>,
+    /// What the last step rebuilt, with its opened Events.
+    kept: CounterfactualSuffixKeptV1,
+}
+
 /// What one member keeps between its steps once its Fork is open.
 struct LiveMemberV1 {
     forked: ForkedMemberV1,
@@ -141,7 +151,7 @@ struct LiveMemberV1 {
     replay_claim: ReplayClaimEvaluationV1,
     registry: PluginRegistry,
     gate: Arc<ForkConsentGateV1>,
-    receipt: Option<CounterfactualGenerationReceiptV1>,
+    suffix: SuffixFromV1,
     /// The Timeline of the claim's room.
     room: TimelineId,
     /// Held while the member's opened data is in memory.
@@ -260,7 +270,7 @@ fn open_live(
                     replay_claim,
                     registry,
                     gate,
-                    receipt: None,
+                    suffix: SuffixFromV1::default(),
                     room,
                     _holds: holds,
                 })
@@ -442,7 +452,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
                 &mut ErasureExecutionHostV1,
                 &MemberStepsV1<'_>,
                 &mut PluginRegistry,
-                &mut Option<CounterfactualGenerationReceiptV1>,
+                &mut SuffixFromV1,
                 &MemberGuardV1,
             ) -> Result<T, GuardFailureV1>
             + Send
@@ -470,7 +480,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
                                 inputs: &live.inputs,
                                 replay_claim: &live.replay_claim,
                             };
-                            command(host, &steps, &mut live.registry, &mut live.receipt, &guard)
+                            command(host, &steps, &mut live.registry, &mut live.suffix, &guard)
                         },
                     );
                 drop(guard);
@@ -599,11 +609,11 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         read_epoch: u64,
     ) -> Result<AdmittedV1, GuardFailureV1> {
         let declared = Arc::clone(declared);
-        self.step(move |host, steps, registry, receipt, guard| {
+        self.step(move |host, steps, registry, suffix, guard| {
             let admitted = guard
                 .revocation_epoch()
                 .and_then(|epoch| steps.admit(host, registry, &declared, read_epoch, epoch));
-            keep(receipt, admitted)
+            keep(&mut suffix.receipt, admitted)
         })
         .await
     }
@@ -612,8 +622,8 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         &mut self,
         pending: CounterfactualPendingCommitV1,
     ) -> Result<AdmittedV1, GuardFailureV1> {
-        self.step(move |host, steps, _, receipt, _| {
-            keep(receipt, steps.resolve_pending(host, pending))
+        self.step(move |host, steps, _, suffix, _| {
+            keep(&mut suffix.receipt, steps.resolve_pending(host, pending))
         })
         .await
     }
@@ -644,12 +654,13 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn load_receipt(&mut self, generation: u64) -> Result<(), ResumeStepRefusalV1> {
         let loaded = self
-            .step(move |host, steps, _, receipt, _| {
+            .step(move |host, steps, _, suffix, _| {
                 let at = ForkGenerationV1 {
                     fork: steps.forked.timeline_id,
                     generation,
                 };
-                Ok(reload_receipt(host, steps.claim, at).map(|found| *receipt = Some(found)))
+                let read = reload_receipt(host, steps.claim, at);
+                Ok(read.map(|found| suffix.receipt = Some(found)))
             })
             .await;
         loaded
@@ -659,10 +670,11 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         let tick_budget = self.setup.tick_budget;
-        self.step(move |host, steps, registry, receipt, _| {
-            (*receipt)
+        self.step(move |host, steps, registry, suffix, _| {
+            let kept = &mut suffix.kept;
+            (suffix.receipt)
                 .ok_or(GuardFailureV1::Step(INTERNAL))
-                .and_then(|receipt| steps.suffix_step(host, registry, receipt, tick_budget))
+                .and_then(|receipt| steps.suffix_step(host, registry, receipt, tick_budget, kept))
         })
         .await
     }

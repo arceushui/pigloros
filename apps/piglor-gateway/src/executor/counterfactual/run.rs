@@ -51,8 +51,9 @@ use pos_runtime::counterfactual::host_ports::{
 };
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::suffix::{
-    CounterfactualSuffixErrorV1, CounterfactualSuffixFailureV1, CounterfactualSuffixRequestV1,
-    CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1, CounterfactualSuffixStepV1,
+    CounterfactualSuffixErrorV1, CounterfactualSuffixFailureV1, CounterfactualSuffixKeptV1,
+    CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
+    CounterfactualSuffixStepV1,
 };
 use pos_runtime::{CounterfactualInterventionValueReadPortV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
@@ -991,6 +992,10 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// [`SuffixProgressV1::Failed`], with that Tick's step failure and the
     /// sealed result.
     ///
+    /// The step goes on from what `kept` holds, when it was built for this
+    /// receipt, Fork head and epochs, and leaves there what the next step
+    /// needs.
+    ///
     /// `registry` must already be restored over the parent prefix with
     /// `restore_driver_state`; otherwise a pass with a subscribing Driver is
     /// refused.
@@ -1005,6 +1010,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
         values: &dyn CounterfactualInterventionValueReadPortV1,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<SuffixProgressV1, StepFailureV1> {
         let plan = self.request.plan;
         let mut stager = registry_stager(&*ports, registry, plan, self.request.fork)?;
@@ -1021,6 +1027,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
             &mut stager,
             values,
             &mut GenericForksOnlyV1,
+            kept,
         )?;
         suffix_progress(step)
     }

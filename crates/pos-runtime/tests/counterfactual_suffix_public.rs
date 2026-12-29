@@ -82,8 +82,8 @@ use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1 as SuffixError, CounterfactualSuffixFailureV1 as Failure,
-    CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
-    CounterfactualSuffixStepV1, SUFFIX_STATE_OWNER_V1,
+    CounterfactualSuffixKeptV1, CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1,
+    CounterfactualSuffixRunV1, CounterfactualSuffixStepV1, SUFFIX_STATE_OWNER_V1,
 };
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 use pos_runtime::{
@@ -1781,11 +1781,26 @@ const fn budget_of(ticks_beyond_one: u64) -> NonZeroU64 {
 /// The Ticks between the frontier and the horizon.
 const REMAINING_TICKS: u64 = HORIZON_TICK - FRONTIER_TICK;
 
-/// Run one bounded step of `budget` Ticks with `stager`.
+/// Run one bounded step of `budget` Ticks with `stager`, from the store.
 fn step<B: RecordingBackend>(
     setup: &mut Setup<B>,
     stager: &mut Stager,
     budget: NonZeroU64,
+) -> Result<CounterfactualSuffixStepV1, SuffixError> {
+    step_keeping(
+        setup,
+        stager,
+        budget,
+        &mut CounterfactualSuffixKeptV1::default(),
+    )
+}
+
+/// [`step`] that goes on from what `kept` holds.
+fn step_keeping<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    stager: &mut Stager,
+    budget: NonZeroU64,
+    kept: &mut CounterfactualSuffixKeptV1,
 ) -> Result<CounterfactualSuffixStepV1, SuffixError> {
     let mut declaring = DeclaringStager {
         inner: std::mem::take(stager),
@@ -1798,6 +1813,7 @@ fn step<B: RecordingBackend>(
         &mut declaring,
         &FixtureValues,
         &mut GenericForksOnlyV1,
+        kept,
     );
     *stager = declaring.inner;
     result
@@ -2134,6 +2150,85 @@ fn bounded_steps_resume_to_the_unbounded_result<B: RecordingBackend>() -> TestRe
     Ok(())
 }
 both_backends!(bounded_steps_resume_to_the_unbounded_result);
+
+/// Steps that keep their rebuilt state end as one unbounded call does. None
+/// after the first reads the dependency nodes, which a rebuild does.
+fn kept_steps_resume_without_rebuilding<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    let mut setup = prepare::<Faulty<B>>()?;
+    let mut stager = Stager::default();
+    let mut kept = CounterfactualSuffixKeptV1::default();
+    let budget = budget_of(3);
+    let ticks = budget.get();
+    assert_eq!(
+        step_keeping(&mut setup, &mut stager, budget, &mut kept)?,
+        resume_after(FRONTIER_TICK + ticks)
+    );
+    setup.store.fault = StoreFault::DependencyNodesRead;
+    assert_eq!(
+        step_keeping(&mut setup, &mut stager, budget, &mut kept)?,
+        resume_after(FRONTIER_TICK + 2 * ticks)
+    );
+    assert_eq!(
+        step_keeping(&mut setup, &mut stager, budget, &mut kept)?,
+        CounterfactualSuffixStepV1::Sealed(reference)
+    );
+    assert_eq!(head(&setup)?, committed_head(HORIZON_TICK));
+    Ok(())
+}
+both_backends!(kept_steps_resume_without_rebuilding);
+
+/// A state kept for an earlier Fork head isn't used: another step committed
+/// Ticks in between.
+fn a_kept_state_of_an_earlier_head_is_rebuilt<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    let mut setup = prepare::<Faulty<B>>()?;
+    let mut stager = Stager::default();
+    let mut kept = CounterfactualSuffixKeptV1::default();
+    let budget = budget_of(3);
+    step_keeping(&mut setup, &mut stager, budget, &mut kept)?;
+    step(&mut setup, &mut stager, budget)?;
+    setup.store.fault = StoreFault::DependencyNodesRead;
+    assert_eq!(
+        step_keeping(&mut setup, &mut stager, budget, &mut kept),
+        Err(STORAGE)
+    );
+    setup.store.fault = StoreFault::None;
+    assert_eq!(
+        step_keeping(&mut setup, &mut stager, budget, &mut kept)?,
+        CounterfactualSuffixStepV1::Sealed(reference)
+    );
+    Ok(())
+}
+both_backends!(a_kept_state_of_an_earlier_head_is_rebuilt);
+
+/// A state kept under other epochs isn't used, and the step answers as one
+/// that kept nothing.
+fn a_kept_state_of_an_earlier_epoch_is_rebuilt<B: RecordingBackend>() -> TestResult {
+    let answered = |keeping: bool, fault: StoreFault| -> TestResult<_> {
+        let mut setup = prepare::<Faulty<B>>()?;
+        let mut stager = Stager::default();
+        let mut kept = CounterfactualSuffixKeptV1::default();
+        step_keeping(&mut setup, &mut stager, budget_of(3), &mut kept)?;
+        setup
+            .store
+            .republish(fork_id(), |facts| facts.revocation_epoch += 1)?;
+        if !keeping {
+            kept = CounterfactualSuffixKeptV1::default();
+        }
+        setup.store.fault = fault;
+        let answer = step_keeping(&mut setup, &mut stager, budget_of(3), &mut kept);
+        Ok((answer, head(&setup)?))
+    };
+    let (rebuilt, _) = answered(true, StoreFault::DependencyNodesRead)?;
+    assert_eq!(rebuilt, Err(STORAGE));
+    assert_eq!(
+        answered(true, StoreFault::None)?,
+        answered(false, StoreFault::None)?
+    );
+    Ok(())
+}
+both_backends!(a_kept_state_of_an_earlier_epoch_is_rebuilt);
 
 fn a_budget_reaching_the_horizon_seals_in_one_step<B: RecordingBackend>() -> TestResult {
     let reference = reference()?;
@@ -4468,6 +4563,7 @@ fn reordering_the_registration_of_two_drivers_is_refused() -> TestResult {
             &mut stager,
             &FixtureValues,
             &mut GenericForksOnlyV1,
+            &mut CounterfactualSuffixKeptV1::default(),
         ),
         Err(SuffixError::DeclaredObservationMismatch)
     );
@@ -6375,6 +6471,7 @@ fn classified_echo_step<B: ClassifiedBackend>(
             &mut stager,
             &FixtureValues,
             &mut lender,
+            &mut CounterfactualSuffixKeptV1::default(),
         )?,
     )
 }

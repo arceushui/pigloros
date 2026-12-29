@@ -640,7 +640,17 @@ fn suffix(
     receipt: CounterfactualGenerationReceiptV1,
 ) -> TestResult<Result<SuffixProgressV1, StepFailureV1>> {
     let values = lab.values;
-    lab.lend(|ports, registry| run.suffix_step(ports, registry, receipt, NonZeroU64::MIN, &values))
+    lab.lend(|ports, registry| {
+        let mut kept = Default::default();
+        run.suffix_step(
+            ports,
+            registry,
+            receipt,
+            NonZeroU64::MIN,
+            &values,
+            &mut kept,
+        )
+    })
 }
 
 fn step(

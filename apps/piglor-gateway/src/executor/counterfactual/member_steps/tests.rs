@@ -342,7 +342,13 @@ impl Lab {
         receipt: CounterfactualGenerationReceiptV1,
     ) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         self.run(|steps, host, registry| {
-            steps.suffix_step(host, registry, receipt, NonZeroU64::MIN)
+            steps.suffix_step(
+                host,
+                registry,
+                receipt,
+                NonZeroU64::MIN,
+                &mut Default::default(),
+            )
         })
     }
 
