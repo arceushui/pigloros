@@ -1,0 +1,26 @@
+{
+  "name": "prediction-created",
+  "operation_id": "createPrediction",
+  "request": {
+    "headers": {
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "title": "Test",
+      "statement": "Something will happen",
+      "predicted_outcome": "Yes",
+      "confidence": 0.75,
+      "made_at": "2026-07-26T12:00:00Z",
+      "resolve_by": "2026-08-01",
+      "osf_link": "https://osf.io/test"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 201,
+    "body": {
+      "prediction_id": "01JC0GATEWAYW90PRED1CT0001"
+    }
+  }
+}
