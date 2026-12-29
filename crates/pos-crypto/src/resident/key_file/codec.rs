@@ -27,16 +27,27 @@ pub(super) fn write_shared(out: &mut Out, shared: &ResidentSharedPartV1) {
     out.byte_string(&shared.file_id);
     out.unsigned(shared.number);
     write_keys(out, &shared.keys);
-    let mut log: Vec<&ResidentLogEntryV1> = shared.log.iter().collect();
-    log.sort_by_cached_key(|entry| log_order(entry));
-    out.array(log.len());
-    for entry in log {
-        write_entry(out, entry);
-    }
+    write_log(out, &shared.log);
     out.unsigned(shared.dropped_through);
     write_optional(out, shared.check_code.as_ref(), |out, code| {
         out.byte_string(code);
     });
+}
+
+fn write_log(out: &mut Out, log: &[ResidentLogEntryV1]) {
+    out.array(log.len());
+    if out.bytes.is_none() {
+        // The order doesn't change the length.
+        for entry in log {
+            write_entry(out, entry);
+        }
+    } else {
+        let mut sorted: Vec<(u64, Vec<u8>)> = log.iter().map(log_order).collect();
+        sorted.sort_unstable();
+        for (_, entry) in &sorted {
+            out.raw(entry);
+        }
+    }
 }
 
 pub(super) fn read_shared(reader: &mut Cbor<'_>) -> Result<ResidentSharedPartV1, ResidentErrorV1> {
@@ -158,9 +169,18 @@ fn read_keys(reader: &mut Cbor<'_>) -> Result<Vec<ResidentKeyEntryV1>, ResidentE
 }
 
 fn write_ids(out: &mut Out, ids: &[[u8; 16]]) {
+    out.array(ids.len());
+    if out.bytes.is_none() {
+        // Each id takes a head of one byte and its own 16.
+        out.length += 17 * ids.len();
+    } else {
+        write_sorted_ids(out, ids);
+    }
+}
+
+fn write_sorted_ids(out: &mut Out, ids: &[[u8; 16]]) {
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
-    out.array(sorted.len());
     for id in &sorted {
         out.byte_string(id);
     }

@@ -16,10 +16,10 @@ use std::{io, path::Path, sync::Arc};
 
 use pos_core::{
     subject_exports_timeline, KeyIdentityV1, KeyRegistrationV1, KeyRegistryErrorV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PublicKey,
+    KeyRegistrySigningPortV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PublicKey, Signature,
 };
-use pos_crypto::key_roles::SigningKeyMaterial;
-use pos_runtime::ErasureExecutionHostV1;
+use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
+use pos_runtime::{export_manifest_signature_payload_v1, ErasureExecutionHostV1};
 use rand::RngExt as _;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -93,6 +93,21 @@ impl ExportSignerV1 {
     #[must_use]
     pub const fn public_verification_key(&self) -> PublicKey {
         self.material.public_verification_key()
+    }
+
+    /// Sign the export manifest with `manifest_digest`, as this key.
+    ///
+    /// The signature binds the key's owner, role and epoch.
+    ///
+    /// # Errors
+    /// The refusal of `registry` when it does not authorize this key now.
+    pub fn sign_export_manifest<R: KeyRegistrySigningPortV1>(
+        &self,
+        registry: &mut R,
+        manifest_digest: [u8; 32],
+    ) -> Result<Signature, KeyRegistryErrorV1> {
+        let payload = export_manifest_signature_payload_v1(manifest_digest);
+        sign_for_registered_role(registry, &self.material, self.identity, &payload)
     }
 }
 

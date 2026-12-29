@@ -9769,9 +9769,9 @@ checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zlink"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f32e3e6b51b1c83b9eb8d39149d8ccea2f3d04ba4cc3d44f7dd4fe6616098aa"
+checksum = "f2c6d6982b8a0a7e251c497d6a6879625b7a3461b1445a5fff000f2ac667bd9e"
 dependencies = [
  "zlink-core",
  "zlink-smol",
@@ -9781,9 +9781,9 @@ dependencies = [
 
 [[package]]
 name = "zlink-core"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01e8835f350a4c1e109a520162496ce3e12ef110789bb4b0591078bd4abdfc01"
+checksum = "1e5b14225480fa95469d89afc459fb1deef8e6f1497be909356be19479667cdb"
 dependencies = [
  "futures-util",
  "itoa",
@@ -9801,9 +9801,9 @@ dependencies = [
 
 [[package]]
 name = "zlink-macros"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a635b6c79319b97fab17e92f0237702e65c881ad503fbadea0035847f88211"
+checksum = "b8af75327660e1a56c6f2b4e90265d09d33f75f25210d773af8ece1d5dfd7269"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9824,9 +9824,9 @@ dependencies = [
 
 [[package]]
 name = "zlink-smol"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df9c5ab317c823c50103f9b41fdf17233c6a146170f27a3e4009550fb402c90c"
+checksum = "50f5b3515d18af580ae80e531519b9db556712de6a97ed5ec13a0ccee084d3ba"
 dependencies = [
  "async-broadcast",
  "async-io",
@@ -9836,9 +9836,9 @@ dependencies = [
 
 [[package]]
 name = "zlink-tokio"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f59bacb5a58c14f495d11922e90c6587bc6ed3e77afea1dc9e2586d54a3298d9"
+checksum = "bb63efdf585f5c573fe34c3bd77cad01fe665092480ad5da3bb1bf15cf66c6a9"
 dependencies = [
  "tokio",
  "tokio-stream",
@@ -9847,9 +9847,9 @@ dependencies = [
 
 [[package]]
 name = "zlink-zruntime"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5872e0be3f6b68ab5136ab4881fa506565213660f35d9e72dd00c05107ce40b1"
+checksum = "e8c59e4d489997ae3096a56a56e87ac4558be46b3ab6128342ce194240145e8f"
 dependencies = [
  "futures-util",
  "zlink-core",
