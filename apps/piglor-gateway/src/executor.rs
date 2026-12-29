@@ -36,7 +36,7 @@ use pos_core::{
 };
 use pos_runtime::{
     ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
-    HumanActionReceiptV1, LocationRefusalV1, PluginRegistry,
+    HumanActionReceiptV1, LocationRefusalV1, PersonDataSupportV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -807,6 +807,16 @@ impl ExecutorStore {
 }
 
 impl ExecutorStore {
+    /// What this store does with a person's data. The test-only stores are
+    /// in memory.
+    fn person_data_support(&mut self) -> PersonDataSupportV1 {
+        match self {
+            Self::Host(host, _) => host.person_data_support(),
+            #[cfg(test)]
+            Self::Generic(_) | Self::Gateway(_) => PersonDataSupportV1::InMemory,
+        }
+    }
+
     #[cfg(test)]
     fn bind_test_erasure_gate(&mut self) {
         match self {
@@ -1264,6 +1274,8 @@ struct ExecutorControl {
     /// The host Timelines of the owned store, read before the worker took
     /// the host.
     host_timelines: HostTimelinesV1,
+    /// What the owned store does with a person's data, read at the same time.
+    person_data: PersonDataSupportV1,
 }
 
 pub(crate) struct CommandEnvelope {
@@ -1483,6 +1495,8 @@ impl StoreExecutor {
     ) -> Self {
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
         let (join_completion, _join_receiver) = watch::channel(None);
+        let mut store = store;
+        let person_data = store.person_data_support();
         let control = Arc::new(ExecutorControl {
             tx,
             global_budget: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
@@ -1498,6 +1512,7 @@ impl StoreExecutor {
             command_deadline,
             shutdown_deadline,
             host_timelines,
+            person_data,
         });
         let worker_state = Arc::clone(&control.state);
         let worker_shutdown = Arc::clone(&control.shutdown);
@@ -1545,6 +1560,7 @@ impl StoreExecutor {
                 command_deadline,
                 shutdown_deadline,
                 host_timelines: HostTimelinesV1::new(None),
+                person_data: PersonDataSupportV1::InMemory,
             }),
         }
     }
@@ -1571,6 +1587,7 @@ impl StoreExecutor {
                 command_deadline: deadline,
                 shutdown_deadline: control.shutdown_deadline,
                 host_timelines: control.host_timelines,
+                person_data: control.person_data,
             }),
         }
     }
@@ -1973,6 +1990,10 @@ impl StoreExecutor {
     /// took ownership of the host.
     pub(crate) fn host_timelines(&self) -> HostTimelinesV1 {
         self.control.host_timelines
+    }
+
+    pub(crate) fn person_data_support(&self) -> PersonDataSupportV1 {
+        self.control.person_data
     }
     /// Count the client root Timelines, leaving out the host Timelines.
     pub(crate) async fn root_count(&self, maximum: usize) -> Result<usize, StoreExecutorError> {

@@ -589,7 +589,9 @@ async fn world_canaries(telemetry: &TelemetryV1) -> TestResult<String> {
     action["payload"]["action_kind"] = json!("canary-action-kind");
     let (status, _) = post(&app, &actions, "canary-refused-key", &action).await?;
     assert!(status.is_client_error());
-    assert_named(&path, "canary-world-timeline")?;
+    // The answer carries the client's name; the store keeps a fixed one.
+    assert_eq!(member(&created, "name")?, "canary-world-timeline");
+    assert_named(&path, "client")?;
     drop(app);
     drop(gateway);
     Ok(timeline)

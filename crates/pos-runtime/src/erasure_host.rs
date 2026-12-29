@@ -12,7 +12,7 @@ pub use consent_revocation::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
 };
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
-pub use person_data::OpenedDataHoldV1;
+pub use person_data::{OpenedDataHoldV1, PersonDataSupportV1};
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 pub use qualified_store::ErasureHostCloseErrorV1;
 #[cfg(target_os = "linux")]
@@ -3037,6 +3037,12 @@ impl ErasureExecutionHostV1 {
             .hand_person_keys(service)
             .ok()
             .ok_or(ErasureHostErrorV1::AdapterFailure)
+    }
+
+    /// What the host's store does with what a person wrote.
+    #[must_use]
+    pub fn person_data_support(&mut self) -> PersonDataSupportV1 {
+        self.store.host_store().person_data_support()
     }
 
     /// Say that a run now holds opened data of `timeline` in memory, until
@@ -8469,6 +8475,10 @@ mod tests {
     }
 
     impl person_data::PersonDataStoreV1 for FaultStoreV1 {
+        fn person_data_support(&self) -> PersonDataSupportV1 {
+            person_data::PersonDataStoreV1::person_data_support(&self.inner)
+        }
+
         fn hand_person_keys(
             &mut self,
             service: Option<Arc<dyn pos_core::PersonSealPortV1>>,

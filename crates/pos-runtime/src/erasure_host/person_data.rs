@@ -16,8 +16,34 @@ use pos_store::sqlite::qualified_host_store::QualifiedHostStoreV1;
 use pos_store::StoredRowsPageV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
+/// What a host store does with what a person wrote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersonDataSupportV1 {
+    /// The store writes nothing to disk.
+    InMemory,
+    /// The store writes to disk, sealed under the person's own key.
+    Sealed,
+    /// The store writes to disk and was handed no key service, so it takes no
+    /// person's data.
+    Refused,
+}
+
+impl PersonDataSupportV1 {
+    /// The support of a database whose store has a key service when `served`.
+    const fn of_database(served: bool) -> Self {
+        if served {
+            Self::Sealed
+        } else {
+            Self::Refused
+        }
+    }
+}
+
 /// A host store that holds what people sealed under their own keys.
 pub(super) trait PersonDataStoreV1 {
+    /// What the store does with a person's data.
+    fn person_data_support(&self) -> PersonDataSupportV1;
+
     /// Hand the store the service that holds person keys, none on a host
     /// without a key file.
     fn hand_person_keys(
@@ -49,6 +75,10 @@ pub(super) trait PersonDataStoreV1 {
 }
 
 impl PersonDataStoreV1 for SqliteStore {
+    fn person_data_support(&self) -> PersonDataSupportV1 {
+        PersonDataSupportV1::of_database(self.person_keys().is_some())
+    }
+
     fn hand_person_keys(
         &mut self,
         service: Option<Arc<dyn PersonSealPortV1>>,
@@ -81,6 +111,10 @@ impl PersonDataStoreV1 for SqliteStore {
 }
 
 impl PersonDataStoreV1 for MemoryStore {
+    fn person_data_support(&self) -> PersonDataSupportV1 {
+        PersonDataSupportV1::InMemory
+    }
+
     fn hand_person_keys(
         &mut self,
         service: Option<Arc<dyn PersonSealPortV1>>,
@@ -115,6 +149,10 @@ impl PersonDataStoreV1 for MemoryStore {
 /// The view of an installed owner store takes no key service.
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 impl PersonDataStoreV1 for QualifiedHostStoreV1 {
+    fn person_data_support(&self) -> PersonDataSupportV1 {
+        PersonDataSupportV1::Refused
+    }
+
     fn hand_person_keys(
         &mut self,
         service: Option<Arc<dyn PersonSealPortV1>>,
@@ -340,6 +378,17 @@ mod tests {
         // A Timeline with no row holds nothing in clear.
         let empty = PersonDataStoreV1::stored_rows_page(&store, TimelineId::new(), None, 1, 1)?;
         assert!(!empty.clear);
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_takes_person_data_only_with_a_key_service() -> Result<(), CoreError> {
+        let memory = MemoryStore::new();
+        assert_eq!(memory.person_data_support(), PersonDataSupportV1::InMemory);
+        let mut database = SqliteStore::open_in_memory()?;
+        assert_eq!(database.person_data_support(), PersonDataSupportV1::Sealed);
+        database.hand_person_keys(None)?;
+        assert_eq!(database.person_data_support(), PersonDataSupportV1::Refused);
         Ok(())
     }
 

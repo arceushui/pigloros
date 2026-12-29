@@ -38,7 +38,7 @@ use super::super::person_data::PersonDataStoreV1;
 use super::super::{
     consent_revocation::ConsentRevocationJournalStoreV1, consent_snapshot::ConsentSnapshotPortV1,
     fence_ready::ErasureFenceReadyPortV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
-    ErasureHostCloseErrorV1, ErasureHostStatusV1,
+    ErasureHostCloseErrorV1, ErasureHostStatusV1, PersonDataSupportV1,
 };
 use super::QualifiedStorePortV1;
 
@@ -200,6 +200,8 @@ fn a_host_over_the_view_serves_its_seams_and_closes() -> TestResult {
     let generation = generation.ok_or("a leased composition carries a generation")?;
     let mut host = open(view)?;
     assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    // The view takes no person key service, so it takes no person's data.
+    assert_eq!(host.person_data_support(), PersonDataSupportV1::Refused);
     let timeline = host.command_sender()?.create_timeline("alpha")?;
     let id = timeline.id();
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);

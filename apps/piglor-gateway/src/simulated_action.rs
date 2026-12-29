@@ -363,6 +363,8 @@ impl Gateway {
         let (authority, registry) = self
             .simulated_action_gated(&authorization, &request)
             .await?;
+        self.require_person_data()
+            .map_err(SimulatedActionErrorV1::Gateway)?;
         let composed = registry.is_some();
         let outcome = self
             .admit_simulated_action(&authorization, authority, registry, request)

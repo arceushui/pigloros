@@ -94,7 +94,7 @@ pub use erasure_host::{
     ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
     ErasureFenceReadyV1, ErasureHostStatusV1, ErasureReadSenderV1, LocalErasureAdmittedV1,
     LocalErasureSubmissionBindingV1, LocalErasureSubmissionV1, LocalErasureSubmitErrorV1,
-    LocalFreezePreparationV1, LocationRefusalV1, OpenedDataHoldV1,
+    LocalFreezePreparationV1, LocationRefusalV1, OpenedDataHoldV1, PersonDataSupportV1,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use erasure_host::{

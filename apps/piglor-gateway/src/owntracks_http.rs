@@ -127,6 +127,11 @@ fn unserved_problem(failure: Option<&GatewayError>) -> ProblemV1 {
         Some(GatewayError::Store(CoreError::ErasureAccessFrozen)) => {
             ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted")
         }
+        Some(GatewayError::IncompatibleProfile) => ProblemV1::new(
+            ProblemCodeV1::IncompatibleProfile,
+            StatusCode::CONFLICT,
+            "incompatible-profile",
+        ),
         _ => ProblemV1::new(
             ProblemCodeV1::TemporarilyUnavailable,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -819,6 +824,8 @@ mod tests {
         WrongCredential,
         FrozenTimeline,
         FailingEventWrite,
+        /// A database host that was handed no person key service.
+        NoKeyFile,
     }
 
     /// What the sender, the Timeline and a subscriber get from one location.
@@ -973,6 +980,9 @@ mod tests {
         if matches!(condition, Condition::FrozenTimeline) {
             host.freeze_timeline_for_test(timeline);
         }
+        if matches!(condition, Condition::NoKeyFile) {
+            host.serve_person_keys(None).test_ok()?;
+        }
         let gateway =
             Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([7; 32]), None)
                 .test_ok()?;
@@ -1060,6 +1070,52 @@ mod tests {
             head,
             notified,
         })
+    }
+
+    /// Without a key service a location is `409 incompatible-profile`, on the
+    /// served route and on the privileged path, and nothing is stored.
+    #[tokio::test]
+    async fn a_database_without_a_key_file_takes_no_location(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let person = EntityId::new();
+        let meta = TimelineMeta::root_owned("unkeyed", person);
+        let PairedHost {
+            gateway,
+            timeline,
+            _directory,
+        } = paired_host(Backend::Sqlite, meta, person, Condition::NoKeyFile)?;
+        let token = gateway.record_grant_for_test(timeline, &consent_grant(person));
+        let headers = authenticated_headers("application/json")?;
+        let response = post_owntracks(gateway.clone(), headers, location_body()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let problem = response.extensions().get::<ProblemV1>().cloned();
+        assert_eq!(
+            problem.map(|problem| problem.code()),
+            Some(ProblemCodeV1::IncompatibleProfile)
+        );
+        let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
+            timeline,
+            person,
+            CanonicalBytes::from_static(b"payload"),
+            1,
+            ([1; 32], 2, [2; 32]),
+            (1, false, 4),
+            ([4; 32], [5; 32]),
+        ));
+        let refusal = gateway
+            .admit_geo_location_with_consent(request, &token, 0)
+            .await;
+        assert!(
+            matches!(refusal, Err(GatewayError::IncompatibleProfile)),
+            "{refusal:?}"
+        );
+        gateway.shutdown().await.test_ok()?;
+        drop(gateway);
+        let database = rusqlite::Connection::open(_directory.path().join("owntracks.db"))?;
+        let events: i64 =
+            database.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+        assert_eq!(events, 0);
+        Ok(())
     }
 
     #[tokio::test]

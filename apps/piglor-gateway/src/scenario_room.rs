@@ -535,6 +535,9 @@ impl Gateway {
                 self.recorded_denial(&authorization, pending).await,
             ));
         }
+        if let Err(error) = self.require_person_data() {
+            return Err(RoomFailureV1::Gateway(error));
+        }
         let outcome = self.telemetry.commit(self.room_operation(operation)).await;
         drop(permit);
         outcome

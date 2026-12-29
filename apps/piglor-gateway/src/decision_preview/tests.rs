@@ -4,7 +4,7 @@
 //! consent, and the release or the seam installed-profile port. The fixtures
 //! are shared with the route tests of [`super::route`].
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use piglor_ledger::LedgerView;
@@ -12,7 +12,8 @@ use pos_core::{
     decision_previews_timeline,
     store::{EventReadBounds, SeqRange},
     AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
-    PrincipalRefV1, TimelineId,
+    PersonKeyRefV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PrincipalRefV1,
+    ResidentKeyRowV1, TimelineId,
 };
 use pos_runtime::ErasureCoordinatorCompositionV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -260,6 +261,72 @@ pub(crate) async fn restarted_on(
     // key file.
     host.assign_test_person_key(actor()?)?;
     composed_on(GatewayModeProfileIdV1::Local, host, catalogue).await
+}
+
+/// [`restarted_on`] as a host without a key file starts.
+pub(crate) async fn restarted_unkeyed(
+    directory: &tempfile::TempDir,
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+) -> TestResult<Served> {
+    let mut host = open_recovered_erasure_host(
+        StoreConfig::Sqlite {
+            path: store_path(directory)?,
+        },
+        GatewayHostStoreV1::Standard,
+        &ErasureCoordinatorCompositionV1::closed(),
+    )?;
+    host.serve_person_keys(None)?;
+    composed_on(GatewayModeProfileIdV1::Local, host, catalogue).await
+}
+
+/// A key service that can't use any key now.
+pub(crate) struct UnreadableKeysV1;
+
+impl PersonSealPortV1 for UnreadableKeysV1 {
+    fn person_key(
+        &self,
+        _person: EntityId,
+        _epoch: Option<u64>,
+        _row: Option<&ResidentKeyRowV1>,
+    ) -> Result<PersonKeyRefV1, PersonSealErrorV1> {
+        Err(PersonSealErrorV1::Unavailable)
+    }
+
+    fn lend(
+        &self,
+        _key: &PersonKeyRefV1,
+    ) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
+        Err(PersonSealErrorV1::Unavailable)
+    }
+}
+
+/// Hand the store of `gateway` a key service that can't use any key.
+pub(crate) async fn lose_the_key_service(gateway: &Gateway) -> TestResult {
+    on_host(gateway, |host| {
+        host.serve_person_keys(Some(Arc::new(UnreadableKeysV1)))
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await
+}
+
+/// Every table of the store in `directory`, with its number of rows.
+pub(crate) fn table_rows(directory: &tempfile::TempDir) -> TestResult<Vec<(String, i64)>> {
+    let connection = rusqlite::Connection::open(store_path(directory)?)?;
+    let mut statement =
+        connection.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let counted = names.into_iter().map(|name| {
+        let counting = format!("SELECT COUNT(*) FROM \"{name}\"");
+        connection
+            .query_row(&counting, [], |row| row.get(0))
+            .map(|count| (name, count))
+    });
+    Ok(counted.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// The served Gateway over the provisioned `host`.

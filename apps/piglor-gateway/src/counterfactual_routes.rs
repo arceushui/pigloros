@@ -425,6 +425,8 @@ impl Gateway {
         if !self.counterfactual.composed() {
             return Err(CounterfactualErrorV1::NotComposed);
         }
+        self.require_person_data()
+            .map_err(CounterfactualErrorV1::Gateway)?;
         let (permit, committed) = self
             .claimed_or_admitted(permit, &acting, idempotency_key, request)
             .await?;

@@ -23,17 +23,25 @@ use super::{
 };
 use crate::{
     authorization::GatewayAuthorizationAudit,
+    counterfactual_routes::tests::serving_forks,
     decision_preview::{
-        tests::{on_host, permit, seam, seed, send, served_with, store_path, Served, OTHER_ACTOR},
+        tests::{
+            lose_the_key_service, on_host, permit, restarted_unkeyed, seam, seed, send,
+            served_granting, served_with, store_path, table_rows, Served, OTHER_ACTOR,
+        },
         DecisionPreviewStateV1, DecisionPreviewV1,
     },
     executor::{
+        counterfactual::{admission::tests::installed_for, records::RoomRevisionRefV1},
         decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
         simulated_action::last_action_bounds,
     },
+    local_principal::LocalConsentGrantDraftV1,
     mode_profile::{test_binding, GatewayModeProfileIdV1},
-    GatewayOperationV1, EVENT_TYPE_ACTION, MAX_EVENT_PAYLOAD_BYTES, MAX_TIMELINES,
+    router, AppState, GatewayOperationV1, LedgerWriteMode, EVENT_TYPE_ACTION,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_TIMELINES,
 };
+use piglor_ledger::LedgerView;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -878,10 +886,10 @@ fn assert_rejected_and_opened(attempts: &[(EventId, String, bool)]) {
     }
 }
 
-/// ADR-141 P36 and D18: a Principal's previews hold at most sixteen factual
-/// Timelines, each opened by a first attempt even when the approver
-/// refused it; another Principal's do not count, a frozen one still does,
-/// and the seventeenth is refused for good and nothing is opened.
+/// A Principal's previews hold at most sixteen factual Timelines, each
+/// opened by a first attempt even when the approver refused it; another
+/// Principal's do not count. The seventeenth is refused and nothing is
+/// opened, until an erasure freezes one, whose place is then free again.
 #[tokio::test]
 async fn the_seventeenth_factual_timeline_is_refused() {
     let directory = must(tempfile::tempdir());
@@ -895,13 +903,165 @@ async fn the_seventeenth_factual_timeline_is_refused() {
         attempts.push(first_attempt(&served, &request, index).await);
     }
     assert_rejected_and_opened(&attempts);
-    freeze_factual(&served.gateway, attempts[0].0).await;
     let (_, refusal, opened) =
         first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
     assert_eq!(refusal, "Refused(FactualTimelineLimit)");
     assert!(!opened);
+    freeze_factual(&served.gateway, attempts[0].0).await;
+    let after = first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL + 1).await;
+    assert_rejected_and_opened(&[after]);
+    let (_, refusal, opened) =
+        first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL + 2).await;
+    assert_eq!(refusal, "Refused(FactualTimelineLimit)");
+    assert!(!opened);
     must(served.gateway.shutdown().await);
     drop(served);
+}
+
+/// A factual Timeline whose owner's key is gone holds no place. While the key
+/// service can't be read, no place is taken as free.
+#[tokio::test]
+async fn a_lost_key_frees_a_factual_place_and_an_unread_one_does_not() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let request = must(seed(&served).await);
+    let owner = must(actor());
+    on_host_must(&served.gateway, move |host| {
+        host.assign_test_person_key(owner)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await;
+    let mut attempts = Vec::new();
+    for index in 0..MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
+        attempts.push(first_attempt(&served, &request, index).await);
+    }
+    assert_rejected_and_opened(&attempts);
+    on_host_must(&served.gateway, move |host| {
+        host.destroy_test_person_key(owner)
+            .and_then(|()| host.renew_test_person_key(owner))
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await;
+    let after = first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
+    assert_rejected_and_opened(&[after]);
+
+    let key = "p-unread";
+    let preview_id = must(committed_of(&served, key, request.clone()).await);
+    must(lose_the_key_service(&served.gateway).await);
+    let attempt = must(rejected_request(preview_id, "a-1"));
+    let refusal = refused(served.gateway.submit_simulated_action(attempt).await);
+    assert!(
+        refusal.contains("ErasureContainmentUnavailable"),
+        "{refusal}"
+    );
+    assert!(must(factual(&served.gateway, preview_id).await).is_none());
+    must(served.gateway.shutdown().await);
+    drop(served);
+}
+
+/// Without a key service no route that stores what a person wrote does
+/// anything: each answers `409 incompatible-profile`, before any Timeline is
+/// looked up, and no table gains a row.
+#[tokio::test]
+async fn without_a_key_file_no_route_stores_what_a_person_wrote() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let operations = [
+        GatewayOperationV1::APPEND_SIGNAL,
+        GatewayOperationV1::SUBMIT_WORLD_ACTION,
+        GatewayOperationV1::CREATE_FORK,
+        GatewayOperationV1::CREATE_ENSEMBLE,
+    ];
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: ["timeline", "fork", "ensemble"].map(str::to_owned).to_vec(),
+        export_permitted: true,
+        fork_permitted: true,
+    };
+    let bodies = [entity(BODY)?];
+    let catalogue = (
+        &SeamActionCatalogueV1 as &dyn InstalledActionCatalogueV1,
+        bodies.as_slice(),
+    );
+    let served = served_granting(&directory, &operations, catalogue, None, grant).await?;
+    let request = seed(&served).await?;
+    let room = RoomRevisionRefV1 {
+        room_id: request.scenario_room.id,
+        revision: request.scenario_room.revision.get(),
+        provenance_digest: request.scenario_room.digest,
+    };
+    let installed = on_host(&served.gateway, move |host| Ok(installed_for(host, &room))).await?;
+    served.gateway.shutdown().await?;
+    drop(served);
+
+    let unkeyed = restarted_unkeyed(&directory, catalogue).await?;
+    let gateway = serving_forks(&unkeyed.gateway, installed)?;
+    let app = router(AppState {
+        gateway: gateway.clone(),
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    });
+    let actor = actor()?.inner().to_string();
+    let unknown = Ulid::new().to_string();
+    let action = json!({
+        "entity_id": actor,
+        "event_type": "world.action.v1",
+        "capability": "world.action.v1.submit",
+        "payload": {
+            "actor_entity_id": actor,
+            "body_entity_id": BODY,
+            "action_kind": "impulse",
+            "params": [0.5, 0.25],
+            "action_scope": 0,
+            "catalogue_version": 1,
+            "tick": 1,
+        },
+    });
+    let mut simulated = action.clone();
+    simulated["observed_seq"] = json!(0);
+    let intervention = json!({
+        "ordinal": 0,
+        "effective_tick": 5,
+        "target_entity_id": actor,
+        "field": "price",
+        "operation": "set",
+        "value_micro": 1,
+    });
+    let claim = json!({
+        "parent_cut": {"timeline_id": unknown, "seq": 2},
+        "horizon_ticks": 10,
+        "profile_id": "deterministic-local-v1",
+    });
+    let mut fork = claim.clone();
+    fork["label"] = json!("fork");
+    fork["interventions"] = json!([intervention]);
+    let condition =
+        |name: &str| json!({"label": "member", "condition": name, "interventions": [intervention]});
+    let mut ensemble = claim;
+    ensemble["conditions"] = json!([condition("ordinary"), condition("adversarial")]);
+    ensemble["measures"] = json!([]);
+    let preview = format!("/v1/decision-previews/{unknown}");
+    let routes = [
+        ("/v1/timelines".to_owned(), json!({"name": "unkeyed"})),
+        (
+            format!("/v1/timelines/{unknown}/signals"),
+            json!({"entity_id": actor, "dimension": "trust", "value": 0.5, "subject": "s"}),
+        ),
+        (format!("/v1/timelines/{unknown}/actions"), action),
+        (format!("{preview}/actions"), simulated),
+        (format!("{preview}/forks"), fork),
+        (format!("{preview}/ensembles"), ensemble),
+    ];
+    let before = table_rows(&directory)?;
+    for (uri, body) in routes {
+        let (status, answer) = send(&app, "POST", &uri, Some("unkeyed"), Some(&body)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {answer}");
+        assert_eq!(answer["code"], "incompatible-profile", "{uri}: {answer}");
+    }
+    assert_eq!(table_rows(&directory)?, before);
+    drop(app);
+    drop(gateway);
+    unkeyed.gateway.shutdown().await?;
+    Ok(())
 }
 
 /// ADR-141 P15: a claim on the `decision-previews` Timeline that does not
@@ -1269,4 +1429,71 @@ async fn the_committed_action_event_fits_the_last_action_bounds() {
     assert_eq!(events[0].entity, must(actor()));
     stop_served(&served).await;
     drop(served);
+}
+
+/// A Timeline is stored under a fixed name whatever the client called it, and
+/// a client writes only to a Timeline that has an owner.
+#[tokio::test]
+async fn a_client_names_no_stored_timeline_and_writes_only_to_an_owned_one() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: vec!["timeline".to_owned()],
+        export_permitted: true,
+        fork_permitted: false,
+    };
+    let catalogue = (
+        &SeamActionCatalogueV1 as &dyn InstalledActionCatalogueV1,
+        &[] as &[EntityId],
+    );
+    let operations = [GatewayOperationV1::APPEND_SIGNAL];
+    let served = served_granting(&directory, &operations, catalogue, None, grant).await?;
+    let owner = actor()?;
+    on_host(&served.gateway, move |host| {
+        host.assign_test_person_key(owner)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let named = json!({"name": "my own diary"});
+    let (status, answer) = send(
+        &served.app,
+        "POST",
+        "/v1/timelines",
+        Some("named"),
+        Some(&named),
+    )
+    .await?;
+    assert!(status.is_success(), "{answer}");
+    assert_eq!(answer["name"], "my own diary");
+    let loose = on_host(&served.gateway, |host| {
+        host.create_timeline("loose")
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let signal = json!({
+        "entity_id": owner.inner().to_string(),
+        "dimension": "trust",
+        "value": 0.5,
+        "subject": "s",
+    });
+    let owned = answer["id"].as_str().ok_or("the Timeline has an id")?;
+    let uri = format!("/v1/timelines/{owned}/signals");
+    let (status, answer) = send(&served.app, "POST", &uri, Some("owned"), Some(&signal)).await?;
+    assert!(status.is_success(), "{answer}");
+    let uri = format!("/v1/timelines/{}/signals", loose.id().inner());
+    let (status, answer) = send(&served.app, "POST", &uri, Some("unowned"), Some(&signal)).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    served.gateway.shutdown().await?;
+    drop(served);
+    let connection = rusqlite::Connection::open(store_path(&directory)?)?;
+    let count = |name: &str| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM timelines WHERE name = ?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(count("my own diary")?, 0);
+    assert_eq!(count("client")?, 1);
+    Ok(())
 }

@@ -173,7 +173,7 @@ use pos_plugin_world::{
 use pos_runtime::{
     counterfactual::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1, ActionRejectionOriginV1,
     ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
-    HumanActionAdmissionErrorV1, PluginRegistry,
+    HumanActionAdmissionErrorV1, PersonDataSupportV1, PluginRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1526,6 +1526,8 @@ pub const MAX_EVENTS_PER_TIMELINE: u64 = 10_000;
 
 /// Default broadcast channel capacity for live event fan-out.
 pub const EVENT_BUS_CAPACITY: usize = 256;
+/// The name stored for every Timeline that a client creates.
+const CLIENT_TIMELINE_NAME: &str = "client";
 
 const CONSENT_LOCK_STRIPES: usize = 64;
 const CONSENT_LOCK_STRIPES_U64: u64 = 64;
@@ -3324,6 +3326,7 @@ impl Gateway {
         token: &ConsentCapabilityToken,
         now_secs: u64,
     ) -> Result<GeoLocationAdmissionOutcome, GatewayError> {
+        self.require_person_data()?;
         let consent_timeline_guard = self.lock_consent_timeline(request.timeline()).await;
         let timeline_head = self
             .store
@@ -3356,6 +3359,7 @@ impl Gateway {
             return Ok(OwnTracksIngressResult::RateLimited);
         };
         let request = (*prepared).into_admission_request();
+        self.require_person_data()?;
         let timeline = request.timeline();
         let entity = request.entity();
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
@@ -3455,6 +3459,9 @@ impl Gateway {
 
     /// Create a root Timeline, owned by `owner` when one is given.
     ///
+    /// The store keeps one fixed name for every Timeline a client creates, so
+    /// a name is never stored; the returned Timeline carries `name`.
+    ///
     /// The owner is recorded at creation. It is only ever the
     /// actor a decision admitted ([`operation::AdmittedActorV1`]): a
     /// protected composition passes it, and an unprotected one creates an
@@ -3464,12 +3471,14 @@ impl Gateway {
     /// root-Timeline ceiling.
     ///
     /// # Errors
-    /// Returns [`GatewayError::Store`] on backend failure.
+    /// Returns [`GatewayError::IncompatibleProfile`] on a database without a
+    /// person key service, and [`GatewayError::Store`] on backend failure.
     pub async fn create_timeline(
         &self,
         name: &str,
         owner: Option<operation::AdmittedActorV1>,
     ) -> Result<Timeline, GatewayError> {
+        self.require_person_data()?;
         let root_count = self.store.root_count(self.limits.max_timelines).await?;
         if root_count >= self.limits.max_timelines {
             return Err(GatewayError::TimelineLimitReached {
@@ -3480,8 +3489,44 @@ impl Gateway {
         if let Some(person) = owner {
             self.assign_person_key(person).await?;
         }
-        let created = self.store.create(name.to_owned(), owner);
-        Ok(self.telemetry.commit(created).await?)
+        let created = self.store.create(CLIENT_TIMELINE_NAME.to_owned(), owner);
+        let mut timeline = self.telemetry.commit(created).await?;
+        timeline.meta.name = Some(name.to_owned());
+        Ok(timeline)
+    }
+
+    /// Refuse a request that stores what a person wrote on a database that
+    /// holds no key for it, before anything is looked up or stored.
+    pub(crate) fn require_person_data(&self) -> Result<(), GatewayError> {
+        if self.store.person_data_support() == PersonDataSupportV1::Refused {
+            Err(GatewayError::IncompatibleProfile)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`Self::require_person_data`], then refuse a client's write to a
+    /// Timeline without an owner: nothing would seal it on disk.
+    async fn require_client_write(&self, timeline: TimelineId) -> Result<(), GatewayError> {
+        self.require_person_data()?;
+        let sealed = self.store.person_data_support() == PersonDataSupportV1::Sealed;
+        if !(sealed && self.authorization_required) {
+            return Ok(());
+        }
+        let read = self
+            .store
+            .run_on_host(move |host| host.read_fenced(|reads| reads.timeline(timeline)))
+            .await?;
+        // A Timeline that can't be read is left to the write to refuse.
+        let unowned = read
+            .and_then(Result::ok)
+            .flatten()
+            .is_some_and(|found| found.meta.owner.is_none());
+        if unowned {
+            Err(GatewayError::ResourceUnavailable)
+        } else {
+            Ok(())
+        }
     }
 
     /// Give `person` a key before the first write of theirs that needs one,
@@ -4049,6 +4094,9 @@ impl Gateway {
             ),
         ) {
             Ok(decision) => {
+                if let Err(error) = self.require_client_write(timeline).await {
+                    return Err(error);
+                }
                 self.admit_when_ready((timeline, maximum), request, (&authorization, decision))
                     .await
             }
@@ -4304,6 +4352,7 @@ impl Gateway {
             .and_then(|timeline| parse_entity_id(entity_id).map(|entity| (timeline, entity)))?;
         let draft = draft_signal(entity, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
+        self.require_client_write(timeline).await?;
         self.append_draft(timeline, draft).await
     }
 
