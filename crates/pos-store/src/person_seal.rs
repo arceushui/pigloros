@@ -43,7 +43,7 @@ pub(crate) const SEALED_RECORD_ROOM: usize = 128;
 /// Bound one Event of a bounded read before it is opened, and answer what it
 /// adds to the total. A sealed payload counts the least that it can open to;
 /// the opened bytes are bounded after they are opened.
-pub(crate) fn planned_event_bytes(
+pub(crate) const fn planned_event_bytes(
     stored_size: usize,
     event_type_size: usize,
     sealed: bool,

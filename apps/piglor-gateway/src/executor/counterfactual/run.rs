@@ -85,11 +85,11 @@ pub struct RecordedGraphProgressV1 {
 impl RecordedGraphProgressV1 {
     fn keep_unfinished(
         &mut self,
-        checked: &Result<bool, StepFailureV1>,
+        checked: Result<bool, StepFailureV1>,
         basis: CounterfactualBasisV1,
         scan: RecordedGraphScanV1,
     ) {
-        if *checked != Ok(true) {
+        if checked != Ok(true) {
             self.open = Some((basis, scan));
         }
     }
@@ -905,7 +905,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     ) -> Result<bool, StepFailureV1> {
         let (basis, mut scan) = self.open_check(ports, progress)?;
         let checked = self.checked_part(ports, &basis, &mut scan);
-        progress.keep_unfinished(&checked, basis, scan);
+        progress.keep_unfinished(checked, basis, scan);
         checked
     }
 
