@@ -148,7 +148,8 @@ profile and downloads are in `/var/lib/piglor-browser/<user id>`, which only roo
 read.
 
 It closes when the Gateway stops. While the Gateway is stopped the icon does nothing; after a
-start, the person opens the icon again. A second click while the browser is open does nothing.
+start, the person opens the icon again. A restart of the Gateway restarts an open browser. A second
+click while the browser is open does nothing.
 
 To try the icon before there is a client, show the Gateway's own health answer: with
 `systemctl edit piglor-browser@.service`, set
