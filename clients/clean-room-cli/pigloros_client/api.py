@@ -24,6 +24,12 @@ from .errors import (ClientError, UsageError, safe_text, EXIT_BAD_ANSWER, EXIT_R
 # Stop a day early: after expiry the same request could commit a second time.
 ACTION_RESEND_LIMIT = 6 * 24 * 3600
 KEY_PATTERN = re.compile(r"[!-~]{1,128}\Z")
+# A non-loopback listener serves only the public Ledger; everything else is unauthenticated.
+PUBLIC_LISTENER = ("getHealth", "getLedger")
+# What --all may collect in memory, counted in answer bytes.
+MAX_COLLECTED_BYTES = 32 * 1048576
+# 503 codes by which the contract says nothing was done ("Erasure"): (code, operation or any).
+NOTHING_DONE = (("erasure-admissions-closed", "requestErasure"), ("erasure-repeat-required", None))
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,11 @@ class ProblemError(ClientError):
 class Result:
     status: int
     data: object
+    size: int = 0
+
+
+class _Changed(Exception):
+    """Two pages of one read describe different things."""
 
 
 @dataclass
@@ -123,6 +134,7 @@ class _Answer:
     bad: str | None = None
     version: bool = False
     retry_after: int | None = None
+    size: int = 0
 
 
 def _mode_name(mode):
@@ -137,7 +149,8 @@ class Client:
         self.timeout, self.retries, self.max_wait, self.sleep = timeout, retries, max_wait, sleep
         self.mode = None
         self._mode_tried = False
-        self._redaction = None
+        self.max_collected = MAX_COLLECTED_BYTES
+        self.hide_server_text = False  # set when a secret is too short to redact
 
     # ----- mode -------------------------------------------------------------
     def mode_label(self):
@@ -163,11 +176,9 @@ class Client:
                 print("warning: the Gateway's mode changed from %s to %s" % (self.mode, mode), file=sys.stderr)
             self.mode = mode
         # README "Client cache" rule 3: after an erasure, drop every copy.
-        erased = False
-        generation = data.get("redaction_generation")
-        if isinstance(generation, int):
-            erased = self._redaction is not None and generation > self._redaction
-            self._redaction = max(generation, self._redaction or 0)
+        # An Export's generation is the store's redaction generation too.
+        generation = data.get("generation" if op == "getExport" else "redaction_generation")
+        erased = type(generation) is int and self.pending.rose(self.target.url, generation)
         if op == "getErasure":
             erased = erased or any(
                 c.get("class") == "client-cache-signal" and c.get("positive", 0) > 0
@@ -177,8 +188,15 @@ class Client:
             if dropped:
                 print("erasure reported: dropped %d unsettled request(s). Any of them may have "
                       "committed, so repeating its command can do it twice." % dropped, file=sys.stderr)
+        if type(generation) is int:
+            self.pending.remember(self.target.url, generation)  # after the drop, in case of a crash
 
     # ----- calls ------------------------------------------------------------
+    def require_loopback(self, name):
+        if not self.target.loopback and name not in PUBLIC_LISTENER:
+            raise UsageError("not sent: %s is only for a Gateway on this computer (localhost, 127.0.0.1 "
+                             "or ::1). The API has no login, so nothing about you goes to another host." % name)
+
     def _path(self, op, params, query):
         values = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
         path = op.path.format(**values)
@@ -189,6 +207,7 @@ class Client:
 
     def call(self, name, params=None, query=None, body=None, key=None, expect=None, auth=None):
         op = OPERATIONS[name]
+        self.require_loopback(name)
         path = self._path(op, params or {}, query or {})
         text = None
         if body is not None:
@@ -198,6 +217,7 @@ class Client:
         entry, earlier_unknown = None, False
         if op.keyed:
             actor = self.actor or ""
+            self.pending.refuse_doubtful(self.target.url, actor, key, name, path)
             if key is None:
                 found = self.pending.find_same(self.target.url, actor, name, path, text)
                 if found:
@@ -224,6 +244,11 @@ class Client:
         op = OPERATIONS.get(name)
         if op is None or not op.keyed:
             raise UsageError("the recorded request names an unknown operation")
+        self.require_loopback(name)
+        if "check" not in entry:
+            raise UsageError("this record cannot be verified (an earlier version wrote it, or it was "
+                             "edited). Run the original command again: it reuses the key if the request "
+                             "is the same.")
         template = re.sub(r"\\\{\w+\\\}", "[0-9A-Z]{26}", re.escape(op.path))
         if not re.fullmatch(template, entry["path"]):
             raise UsageError("the recorded request has an unexpected path")
@@ -258,7 +283,7 @@ class Client:
         try:
             status, got, raw = transport.exchange(self.target, op.method, path, headers, body,
                                                   self.timeout, limit)
-            answer.status = status
+            answer.status, answer.size = status, len(raw)
             retry_after = got.get("retry-after", "")
             if re.fullmatch(r"[0-9]{1,9}", retry_after):
                 answer.retry_after = int(retry_after)
@@ -319,7 +344,8 @@ class Client:
                         value = data.get(member)
                         # Redact before cutting, or half a secret could survive.
                         answer.problem[member] = (self.secrets.redact(value)[:size]
-                                                  if isinstance(value, str) else None)
+                                                  if isinstance(value, str) and not self.hide_server_text
+                                                  else None)
         else:
             answer.bad = "unexpected HTTP status %d (redirects are not followed)" % status
 
@@ -337,15 +363,19 @@ class Client:
                 again = not a.version and not a.bad.startswith("the answer does not") and (not write or op.keyed)
             elif a.problem:
                 p = a.problem
-                unknown = unknown or (write and a.status >= 500)
+                nothing_done = a.status == 503 and any(
+                    p["code"] == code and only in (None, name) for code, only in NOTHING_DONE)
+                unknown = unknown or (write and a.status >= 500 and not nothing_done)
                 # A 500 is "retryable: false", yet the same key may be sent again.
                 again = p["retryable"] or (op.keyed and a.status == 500)
                 again = again and (not write or op.keyed)
+                # An identical request cannot change which versions are supported.
+                again = again and p["code"] != "unsupported-version"
             else:
                 if entry:
                     self.pending.drop(entry)
                 self._observe(name, a.data)
-                return Result(a.status, a.data)
+                return Result(a.status, a.data, a.size)
 
             if again and number <= self.retries:
                 # --max-wait bounds what the server may ask for, and our own backoff.
@@ -404,10 +434,13 @@ class Client:
         """Yield pages from from_seq until the Timeline is exhausted.
 
         Pages are followed by next_from_seq, which (unlike a cursor) cannot go stale.
+        Stops after max_collected bytes: the last page's next_from_seq is then not null.
         """
+        size = 0
         for _ in range(max_pages):
-            page = self.call("listEvents", {"timeline_id": timeline_id},
-                             {"from_seq": from_seq, "limit": limit}).data
+            result = self.call("listEvents", {"timeline_id": timeline_id},
+                               {"from_seq": from_seq, "limit": limit})
+            page, size = result.data, size + result.size
             last = from_seq - 1
             for event in page["events"]:
                 if event["seq"] <= last:
@@ -420,15 +453,18 @@ class Client:
             if following <= max(last, from_seq):
                 raise ClientError("listEvents: paging does not advance", EXIT_BAD_ANSWER)
             from_seq = following
+            if size >= self.max_collected:
+                return
         raise ClientError("listEvents: more pages than any Timeline can hold", EXIT_BAD_ANSWER)
 
     def projection(self, timeline_id, at_seq=None, limit=None, cursor=None, follow=True):
         """All entries of one Projection Cut; withheld pointers are renumbered."""
-        entries, withheld, seen, first = [], [], set(), None
+        entries, withheld, seen, first, size = [], [], set(), None, 0
         while True:
-            page = self.call("getProjection", {"timeline_id": timeline_id},
-                             {"at_seq": at_seq, "limit": limit, "cursor": cursor},
-                             expect={"timeline_id": timeline_id}).data
+            result = self.call("getProjection", {"timeline_id": timeline_id},
+                               {"at_seq": at_seq, "limit": limit, "cursor": cursor},
+                               expect={"timeline_id": timeline_id})
+            page, size = result.data, size + result.size
             if first is None:
                 first = page
             elif page["at_seq"] != first["at_seq"]:
@@ -440,30 +476,44 @@ class Client:
             cursor = page["next_cursor"]
             if cursor is None or not follow:
                 break
-            if cursor in seen or not page["entries"] or len(entries) > 100000:
+            if cursor in seen or not page["entries"]:
                 raise ClientError("getProjection: paging does not advance", EXIT_BAD_ANSWER)
             seen.add(cursor)
             at_seq = first["at_seq"]
+            if size >= self.max_collected:
+                break
         return dict(first, entries=entries, next_cursor=cursor,
                     availability=_availability(first, withheld))
 
+    def _collected(self, name, size):
+        if size >= self.max_collected:
+            raise ClientError("%s: more than %d bytes of pages; read one page at a time with the cursor "
+                              "options" % (name, self.max_collected), EXIT_UNFINISHED)
+
     def export(self, export_id, cursor=None, follow=True):
-        """One export with every member page; a stale cursor restarts the read."""
+        """One export with every member page; a stale cursor or a change restarts the read."""
         for restart in range(3):
             try:
                 return self._export_once(export_id, cursor, follow)
             except ProblemError as e:
                 if e.code != "append-conflict" or not follow or restart == 2:
                     raise
-                print("an erasure changed the export: reading it again from the first page", file=sys.stderr)
-                cursor = None
+            except _Changed:
+                pass
+            print("the export changed: reading it again from the first page", file=sys.stderr)
+            cursor = None
+        raise ClientError("getExport: the export kept changing between pages", EXIT_RETRY_LATER)
 
     def _export_once(self, export_id, cursor, follow):
-        members, withheld, first, last = [], [], None, -1
+        members, withheld, first, last, size = [], [], None, -1, 0
+        same = ("generation", "repro_manifest", "provenance", "state", "replay_claim", "member_count")
         while True:
-            page = self.call("getExport", {"export_id": export_id}, {"cursor": cursor},
-                             expect={"id": export_id}).data
+            result = self.call("getExport", {"export_id": export_id}, {"cursor": cursor},
+                               expect={"id": export_id})
+            page, size = result.data, size + result.size
             first = first or page
+            if any(page.get(k) != first.get(k) for k in same):
+                raise _Changed
             for member in page["members"]:
                 if member["index"] <= last:
                     raise ClientError("getExport: paging does not advance", EXIT_BAD_ANSWER)
@@ -475,6 +525,7 @@ class Client:
                 break
             if not page["members"]:
                 raise ClientError("getExport: paging does not advance", EXIT_BAD_ANSWER)
+            self._collected("getExport", size)
         return dict(first, members=members, next_cursor=cursor,
                     availability=_availability(first, withheld))
 
@@ -494,12 +545,15 @@ class Client:
 
     def _evidence_once(self, preview_id, ensemble_id, cursor, knowledge_cursor, follow):
         lists = {"reactions": ["next_cursor", cursor, []], "knowledge": ["knowledge_next_cursor", knowledge_cursor, []]}
-        open_lists, first, withheld, seen = set(lists), None, [], set()
+        # Each list has its own cursors, so each remembers its own.
+        open_lists, first, withheld, size = set(lists), None, [], 0
+        seen = {name: set() for name in lists}
         while True:
-            page = self.call("getPreviewEvidence", {"preview_id": preview_id},
-                             {"ensemble_id": ensemble_id, "cursor": lists["reactions"][1],
-                              "knowledge_cursor": lists["knowledge"][1]},
-                             expect={"id": preview_id, "preview_id": preview_id, "ensemble_id": ensemble_id}).data
+            result = self.call("getPreviewEvidence", {"preview_id": preview_id},
+                               {"ensemble_id": ensemble_id, "cursor": lists["reactions"][1],
+                                "knowledge_cursor": lists["knowledge"][1]},
+                               expect={"id": preview_id, "preview_id": preview_id, "ensemble_id": ensemble_id})
+            page, size = result.data, size + result.size
             if first is None:
                 first = page
             elif (page["provenance"], page["claims"]) != (first["provenance"], first["claims"]):
@@ -513,12 +567,13 @@ class Client:
                 if following is None:
                     open_lists.discard(name)
                 elif follow:
-                    if following in seen or not page[name]:
+                    if following in seen[name] or not page[name]:
                         raise ClientError("getPreviewEvidence: paging does not advance", EXIT_BAD_ANSWER)
-                    seen.add(following)
+                    seen[name].add(following)
                 lists[name][1] = following
             if not follow or not open_lists:
                 break
+            self._collected("getPreviewEvidence", size)
         result = dict(first, availability=_availability(first, withheld))
         for name, (member, following, items) in lists.items():
             result[name], result[member] = items, following

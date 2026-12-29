@@ -31,6 +31,8 @@ def fork_ticks(client, fork):
             values.append(value)
         if len(values) > 3 * horizon:
             raise ClientError("the Fork has more area Events than its horizon allows", EXIT_BAD_ANSWER)
+    if page["next_from_seq"] is not None:
+        raise ClientError("the Fork Timeline is too large to read in one run: not compared", EXIT_UNFINISHED)
     if len(values) != 3 * horizon:
         raise ClientError("the Fork lists %d of %d area Events: incomplete, not compared"
                           % (len(values), 3 * horizon), EXIT_UNFINISHED)

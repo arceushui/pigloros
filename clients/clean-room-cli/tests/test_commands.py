@@ -1,6 +1,7 @@
 """Every command against the stub."""
 import base64
 import json
+import os
 import subprocess
 import sys
 
@@ -117,7 +118,7 @@ class Commands(StubCase):
         self.ok("timeline", "signal", TIMELINE, "--dimension", "trust", "--value", "0.5", operation="appendSignal")
 
     def test_owntracks_secret_stays_secret(self):
-        log = self.file("log", "")
+        log = os.path.join(self.tmp, "log")
         result = self.run_cli("--log", log, "owntracks", "send", "--credential-file", "-", "--lat", "1",
                               "--lon", "2", "--tst", "3", stdin="abcd1234:topsecretvalue\n")
         self.assertEqual(result.code, 0, result.err)

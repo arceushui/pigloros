@@ -3,7 +3,7 @@ import glob
 import unittest
 
 from pigloros_client import problems, shapes
-from pigloros_client.api import OPERATIONS, DRAFT_OPERATIONS
+from pigloros_client.api import OPERATIONS, DRAFT_OPERATIONS, PUBLIC_LISTENER
 
 from .stub import CONTRACT, OPENAPI, load
 
@@ -22,6 +22,11 @@ class OperationTable(unittest.TestCase):
         # A later contract may add operations, and may start serving a draft one.
         self.assertLessEqual(set(OPERATIONS), served)
         self.assertLessEqual(set(DRAFT_OPERATIONS), served | draft)
+
+    def test_only_public_listener_operations_may_leave_this_computer(self):
+        public = {o["operationId"] for _, _, o in contract_operations()
+                  if "public" in o.get("x-pigloros-listeners", [])}
+        self.assertLessEqual(set(PUBLIC_LISTENER), public)
 
     def test_actor_header_is_sent_exactly_where_it_is_declared(self):
         for _, _, operation in contract_operations():

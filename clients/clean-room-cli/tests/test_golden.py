@@ -4,7 +4,7 @@ import json
 import os
 
 from pigloros_client import blake3
-from pigloros_client.export import MANIFEST_DOMAIN
+from pigloros_client.export import MANIFEST_DOMAIN, MEMBER_DOMAIN
 
 from .stub import StubCase, example, from_example, ACTOR
 from .test_commands import CONSENT
@@ -185,6 +185,7 @@ class GoldenPath(StubCase):
         body["repro_manifest"]["digest"] = blake3.hexdigest(MANIFEST_DOMAIN + manifest)
         for member in body["members"]:
             member["byte_size"] = len(manifest)
+            member["digest"] = blake3.hexdigest(MEMBER_DOMAIN + manifest)
         self.stub.always["getExport"] = (200, body)
 
     def test_walkthrough_can_save_the_export(self):

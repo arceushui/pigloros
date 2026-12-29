@@ -17,7 +17,10 @@ The operator gives you two ids: your **actor id** and, for rooms, a **consent re
     python3 -I pigloros.py session show
     python3 -I pigloros.py session context
 
-The Gateway address is `http://127.0.0.1:8080`; change it with `--url` or `PIGLOROS_URL`.
+The Gateway address is `http://127.0.0.1:8080`; change it with `--url` or `PIGLOROS_URL`. It must
+be on this computer (`localhost`, `127.0.0.1` or `::1`): the API has no login, so the client sends
+nothing to another host, over HTTP or HTTPS. Only `host health` and `ledger show`, which are public
+and name nobody, may ask another host.
 
 ## The whole walkthrough
 
@@ -82,9 +85,10 @@ read. That is not a claim of cause.
     python3 -I pigloros.py export save <EXPORT> --dir my-export
 
 writes each member as `<index>.cbor`, readable only by you; member 0 is the manifest. The
-directory must be new or empty. Nothing is written unless member 0 matches the manifest digest
-(if an erasure came in between, the client starts again, up to three times). The digests of the
-other members are not checked. A member that is listed but cannot be read makes the save
+directory must be new, or empty, yours and closed to others (`chmod 700`); a symbolic link is
+refused. Nothing is written unless **every** member matches its digest (member 0 the manifest's).
+If one does not, for instance because an erasure came in between, the client starts again, and
+after three tries saves nothing (exit 6). A member that is listed but cannot be read makes the save
 incomplete (exit 9). **A saved export is your copy: an erasure cannot recall it.**
 
 A Fork from the command line:
@@ -105,6 +109,10 @@ A Fork from the command line:
   Calibration that does not exist is shown as unavailable, never as a score.
 - One page is read by default for events, Projections and exports; `--all` follows every page. A
   note says when more follows.
+- `--all` collects at most 32 MiB of answers. Events and Projections then print what they have,
+  say where to continue, and exit 9; exports and evidence stop with exit 9.
+- If the pages of an export describe different versions of it, they are not mixed: the read starts
+  again, and after three tries ends with exit 4.
 - Members the client does not know are left out, as the contract requires.
 
 ## Exit codes
@@ -130,6 +138,9 @@ down before sending it, and every retry sends the same key and the same bytes, s
 does it only once. It retries by itself up to `--retries` times (3), also after a server error
 (500), and sits out a `Retry-After` of at most `--max-wait` seconds (60).
 
+- A `503` that says erasure admissions are closed, or that an erasure has to be repeated, means
+  nothing was done: on a first send it is a plain refusal (exit 3).
+- An unsupported version is never retried (exit 7).
 - A refusal of the **first** send means nothing was committed (a refused simulated action may
   still leave an empty Timeline that counts against your limit).
 - Once an answer was lost or was a server error, **only a success settles it**. A later refusal
@@ -145,10 +156,17 @@ the command afterwards could then do it twice.
   contract. They are sent **once**. If the answer is lost, check before repeating.
 
 Unsettled requests are kept in `~/.local/state/pigloros-client/pending/` (or `--state-dir`),
-readable only by you. They hold what you sent, never a credential or an answer.
+readable only by you. They hold what you sent, never a credential or an answer. Records that are
+links, too large, or changed since the client wrote them are not used. `pending list` shows them as
+`damaged`; while one might be the request you are making, nothing is sent. Check whether it was
+committed, then `pending drop` its key or file name. `pending retry` also refuses records written
+by an earlier version of this client; run the original command again instead, which reuses the key.
 
 **After an erasure** reports that clients must drop their copies, **every** unsettled request is
-dropped, whoever it was for. One of them may have been committed, so repeating its command can do
+dropped, whoever it was for, with any damaged or half-written file beside it. To notice an erasure
+made between two runs, the state folder keeps one number per Gateway, the last
+`redaction_generation` seen (`seen.json`). It is noticed when you run `session context`,
+`erasure status` or `export get`. One of them may have been committed, so repeating its command can do
 it twice.
 
 ## Privacy and credentials
@@ -156,12 +174,14 @@ it twice.
 - **There is no access token and no login.** The Gateway and this client run on the same
   computer, and anything on that computer that can reach the Gateway is trusted by it.
 - The only credential is for the OwnTracks bridge: `owntracks send --credential-file` reads one
-  line, `handle:secret`, from a file or `-`. It is never printed, and is sent over plain HTTP
-  only to `localhost`, `127.0.0.1` or `::1`.
+  line, `handle:secret`, from a file or `-`. It is never printed, and is sent only to this
+  computer. If the secret is shorter than 8 characters, it cannot be blanked out of text without
+  ruining it, so the Gateway's error wording is not shown for that request.
 - `--log FILE` appends one JSON line per attempt. The contract forbids a client from saving the
   answers of protected operations, so for those the log holds the request's method, path,
   headers and size, and the answer's status and size (plus the id and revision of what you made).
-  Full bodies are logged only for `host health` and `ledger show`.
+  Full bodies are logged only for `host health` and `ledger show`. The log must be a new file or
+  your own file that others cannot read (`chmod 600`), not a link; otherwise nothing is sent.
 - The only answers the client saves are those you ask for with `export save`. `export member`
   prints one member as base64.
 

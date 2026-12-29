@@ -5,7 +5,7 @@ import json
 import os
 
 from pigloros_client import blake3
-from pigloros_client.export import MANIFEST_DOMAIN
+from pigloros_client.export import MANIFEST_DOMAIN, MEMBER_DOMAIN
 
 from .stub import CONTRACT, StubCase, example
 from .test_commands import EXPORT
@@ -43,7 +43,7 @@ class Save(StubCase):
         body["members"] = body["members"][:2]
         body["member_count"] = 2
         body["members"][0]["byte_size"] = len(manifest)
-        body["members"][1]["byte_size"] = len(DATA)
+        body["members"][1].update(byte_size=len(DATA), digest=blake3.hexdigest(MEMBER_DOMAIN + DATA))
         return 200, body
 
     def members(self, request):

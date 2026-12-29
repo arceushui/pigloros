@@ -4,6 +4,7 @@ import os
 import time
 
 from pigloros_client import api
+from pigloros_client.pending import checksum
 
 from .stub import StubCase, example
 from .test_commands import PREVIEW, BODY, TIMELINE
@@ -115,7 +116,8 @@ class Retries(StubCase):
         self.assertEqual(self.pending(), [])
 
     def test_a_permanent_503_is_not_hammered_but_stays_open(self):
-        self.stub.always["requestErasure"] = "erasure-admissions-closed"
+        status, body, _ = problem("temporarily-unavailable", 503, False)
+        self.stub.always["requestErasure"] = (status, body)
         result = self.run_cli("erasure", "request", "--scope", "private-subject-data", "--impact-acknowledged")
         self.assertEqual(result.code, 5, result.err)
         self.assertEqual(len(self.stub.sent("requestErasure")), 1)
@@ -154,7 +156,7 @@ class Retries(StubCase):
             entry = json.load(handle)
         entry["created"] -= api.ACTION_RESEND_LIMIT + 60
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump(entry, handle)
+            json.dump(dict(entry, check=checksum(entry)), handle)
         count = len(self.stub.sent("submitAction"))
         self.stub.always["submitAction"] = None
         for attempt in (argv, ["pending", "retry", entry["key"]]):

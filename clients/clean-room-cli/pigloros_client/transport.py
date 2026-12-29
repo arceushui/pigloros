@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 
+from . import files
 from .errors import ClientError, UsageError, EXIT_USAGE
 
 MAX_JSON_BYTES = 1048576       # response_body_bytes
@@ -91,6 +92,8 @@ class Secrets:
         self._values = set()
 
     def add(self, value):
+        if len(value) < 8:  # replacing something so short would mangle all output
+            return
         self._values.add(value)
         self._values.add(json.dumps(value)[1:-1])
 
@@ -116,9 +119,9 @@ class Target:
         self.url = "%s://%s:%d" % (self.scheme, "[%s]" % self.host if ":" in self.host else self.host, self.port)
 
     @property
-    def secret_safe(self):
-        """Whether the OwnTracks credential may be sent: TLS, or it stays on this machine."""
-        return self.scheme == "https" or self.host in LOOPBACK_NAMES
+    def loopback(self):
+        """Whether the Gateway is on this computer, under a name its Host check accepts."""
+        return self.host in LOOPBACK_NAMES
 
 
 class Log:
@@ -133,12 +136,26 @@ class Log:
         self.path = path
         self.secrets = secrets
 
+    def open(self):
+        """A descriptor to append to; only a private regular file of ours will do."""
+        try:
+            return files.open_own(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o077)
+        except files.Unsafe as e:
+            raise ClientError("not using the log file: %s" % e, EXIT_USAGE) from None
+        except OSError as e:
+            raise ClientError("cannot write the log file: %s" % e.strerror, EXIT_USAGE) from None
+
+    def check(self):
+        """Refuse an unsuitable log before anything is sent."""
+        if self.path:
+            os.close(self.open())
+
     def write(self, entry):
         if not self.path:
             return
         line = self.secrets.redact(json.dumps(entry, ensure_ascii=True)) + "\n"
+        fd = self.open()
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             with os.fdopen(fd, "a", encoding="ascii") as handle:
                 handle.write(line)
         except OSError as e:

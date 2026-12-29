@@ -26,7 +26,7 @@ def society_id(run_id):
     return "0" + "".join(alphabet[b % 32] for b in digest[:25])
 
 
-def add_parser(groups, common):
+def add_parser(groups, common, seconds):
     p = groups.add_parser("golden-path", parents=[common],
                           help="run the whole walkthrough, from session to erasure",
                           description="Runs the whole walkthrough. It ENDS BY ERASING your private data "
@@ -36,7 +36,7 @@ def add_parser(groups, common):
     p.add_argument("--consent", help="consent reference from the operator")
     p.add_argument("--world-body")
     p.add_argument("--run-id", help="repeat an interrupted run")
-    p.add_argument("--wait-timeout", type=float, default=60.0)
+    p.add_argument("--wait-timeout", type=seconds, default=60.0)
     p.add_argument("--save-export", metavar="DIR",
                    help="write the export to this new or empty directory, your only chance to keep a copy")
     p.set_defaults(func=run)
@@ -101,14 +101,17 @@ class Run:
         self.at("authoring-context", "getAuthoringContext")
         context = client.call("getAuthoringContext").data
         self.done("authoring-context", "getAuthoringContext", context)
-        self.at("room", "createScenarioRoom")
+        # Checks on what was just read: a failure here is not a request for a room.
+        self.at("mode-check", "getSession")
         mode = session["mode_profile"]["mode"]
         if mode not in ("local", "air-gapped"):
             self.stop("unknown execution mode, so no profile can be chosen")
         profile = "deterministic-%s-v1" % mode
+        self.at("consent", "getSession")
         self.check_not_revoked(session)
         consent = args.consent or self.only_consent(session)
 
+        self.at("host-check", "getAuthoringContext")
         plugins = [{"plugin_id": p["plugin_id"], "version": p["version"]}
                    for p in context["admitted_plugins"] if p["plugin_id"] in PLUGINS]
         if sorted(p["plugin_id"] for p in plugins) != sorted(PLUGINS):
@@ -158,6 +161,10 @@ class Run:
         params = {"preview_id": preview_id}
         committed = self.post("action", "submitSimulatedAction", action(1, 0), params, simulated=True)
         timeline, cut = committed["timeline_id"], committed["seq"]
+        # The first action is one Tick (cut Tick 1), so the Forks' Ticks start at 2.
+        self.at("action-receipt", "submitSimulatedAction", True)
+        if cut != 1:
+            self.stop("the first action's receipt says seq %d, not 1, so the Forks' Ticks are not known" % cut)
         self.refused_action(params, action(2, cut))
 
         self.forks(preview_id, timeline, cut, society, profile)
@@ -300,6 +307,7 @@ def run(context, args):
                          "this run. Confirm with --acknowledge-erasure --acknowledge-external-copies")
     if not context.client.actor:
         raise UsageError("name the acting entity with --actor or PIGLOROS_ACTOR")
+    context.client.require_loopback("golden-path")
     if args.save_export:
         exporting.check_directory(args.save_export)
     args.run_id = args.run_id or secrets.token_hex(8)

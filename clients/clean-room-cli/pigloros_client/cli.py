@@ -85,6 +85,13 @@ def finite(text):
     return value
 
 
+def seconds(text):
+    value = finite(text)
+    if value < 0:
+        raise ValueError
+    return value
+
+
 # ----- input -----------------------------------------------------------------
 class Context:
     def __init__(self, client, out):
@@ -197,8 +204,8 @@ def cmd_owntracks(c, a):
     handle, colon, secret = credential.partition(":")
     if not colon or not handle or not secret:
         raise UsageError("the credential file must hold handle:secret")
-    if not c.client.target.secret_safe:
-        raise UsageError("refusing to send a credential unencrypted to a host that is not loopback")
+    c.client.require_loopback("ingestOwnTracksLocation")
+    c.client.hide_server_text = len(secret) < 8  # it could echo a secret too short to redact
     header = transport.basic_header(handle, secret)
     for value in (credential, secret, header.split()[1]):
         c.client.secrets.add(value)
@@ -226,14 +233,12 @@ def cmd_events(c, a):
     for page in pages:
         events += page["events"]
         last = page
-        if len(events) > 200000:
-            raise ClientError("too many Events for one run; page with --from-seq", EXIT_UNFINISHED)
     notes = []
     if last["next_from_seq"] is not None:
         notes.append("INCOMPLETE: more Events follow; continue with --from-seq %d or use --all"
                      % last["next_from_seq"])
     c.out.emit("listEvents", dict(last, events=events), simulated=True, notes=notes)
-    return EXIT_OK
+    return EXIT_UNFINISHED if a.all and notes else EXIT_OK  # --all stopped at the size limit
 
 
 def cmd_projection(c, a):
@@ -242,7 +247,7 @@ def cmd_projection(c, a):
     if data["next_cursor"] is not None:
         notes.append("INCOMPLETE: more entries follow; use --cursor or --all")
     c.out.emit("getProjection", data, simulated=True, notes=notes)
-    return EXIT_OK
+    return EXIT_UNFINISHED if a.all and notes else EXIT_OK
 
 
 def cmd_session(c, a):
@@ -461,8 +466,14 @@ def cmd_erasure_status(c, a):
 
 
 def cmd_pending_list(c, a):
-    rows = [{"key": e["key"], "operation": e["op"], "path": e["path"], "actor": e["actor"],
-             "gateway": e["base"], "first_sent": e["created"]} for e in c.client.pending.entries()]
+    good, bad = c.client.pending.scan()
+
+    def row(e):
+        return {"key": e["key"], "operation": e["op"], "path": e["path"], "actor": e["actor"],
+                "gateway": e["base"], "first_sent": e["created"]}
+
+    rows = [row(e) for e in good]
+    rows += [dict(row(e) if e else {}, file=name, damaged=wrong) for name, e, wrong in bad]
     c.out.emit("pendingRequests", rows)
     return EXIT_OK
 
@@ -485,7 +496,13 @@ def cmd_pending_retry(c, a):
 
 
 def cmd_pending_drop(c, a):
-    c.client.pending.drop(find_pending(c, a.pending_key))
+    # A damaged record is named by its file, or by its key if that can still be read.
+    damaged = [name for name, e, _ in c.client.pending.scan()[1]
+               if a.pending_key == name or (e and e["key"] == a.pending_key and e["base"] == c.client.target.url)]
+    for name in damaged:
+        c.client.pending.remove(name)
+    if not damaged:
+        c.client.pending.drop(find_pending(c, a.pending_key))
     c.out.emit("pendingDrop", {"key": a.pending_key},
                notes=["Forgotten. If it was committed, repeating the command would commit it again."])
     return EXIT_OK
@@ -520,7 +537,7 @@ def build_parser():
 
     def waiting(add):
         add("--wait", action="store_true", help="poll until it is finished")
-        add("--wait-timeout", type=finite, default=60.0)
+        add("--wait-timeout", type=seconds, default=60.0)
 
     s = group("host", "health")
     command(s, "health", cmd_health, "is the Gateway up")
@@ -678,7 +695,7 @@ def build_parser():
     command(s, "retry", cmd_pending_retry, "send one again, same key and body")("pending_key")
     command(s, "drop", cmd_pending_drop, "forget one")("pending_key")
 
-    golden.add_parser(groups, common)
+    golden.add_parser(groups, common, seconds)
     return root
 
 
@@ -710,6 +727,7 @@ def run(argv, secrets):
     client = Client(target, actor, Pending(option("state_dir", None) or default_state_dir()),
                     transport.Log(option("log", None), secrets), secrets,
                     timeout=timeout, retries=retries, max_wait=option("max_wait", 60.0))
+    client.log.check()
     context = Context(client, Output(client, secrets, sys.stdout))
     try:
         return args.func(context, args)
