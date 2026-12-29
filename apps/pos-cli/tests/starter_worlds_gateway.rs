@@ -88,15 +88,13 @@ fork_permitted = true
 }
 
 fn open_host(store: &str) -> TestResult<ErasureExecutionHostV1> {
-    let mut host = open_recovered_erasure_host(
+    Ok(open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store.to_owned(),
         },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
-    )?;
-    host.assign_test_person_key(EntityId::from_ulid(ACTOR.parse()?))?;
-    Ok(host)
+    )?)
 }
 
 fn bind_mode(
@@ -153,6 +151,7 @@ impl RunningGateway {
     fn start(store: &str, mode: GatewayModeProfileIdV1) -> TestResult<Self> {
         let mut host = open_host(store)?;
         let binding = bind_mode(&mut host, mode)?;
+        host.assign_test_person_key(EntityId::from_ulid(ACTOR.parse()?))?;
         let runtime = tokio::runtime::Runtime::new()?;
         let listener = runtime.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
         let address = listener.local_addr()?;
@@ -227,6 +226,70 @@ impl RunningGateway {
     }
 }
 
+fn commit_and_verify_bundle(
+    gateway: &RunningGateway,
+    idx: usize,
+    template_id: &str,
+    bundle: &Value,
+) -> TestResult {
+    let pref_key = format!("starter-{idx}-pref");
+    let (status, pref) = gateway.call(
+        Method::POST,
+        "/v1/preferences",
+        Some(&pref_key),
+        Some(&bundle["preference_draft"]),
+    )?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{template_id} preference: {pref}"
+    );
+
+    let option_specs = bundle["option_spec_drafts"]
+        .as_array()
+        .ok_or("option_spec_drafts")?;
+    for (opt_idx, opt_draft) in option_specs.iter().enumerate() {
+        let opt_key = format!("starter-{idx}-opt-{opt_idx}");
+        let (status, opt) = gateway.call(
+            Method::POST,
+            "/v1/option-specs",
+            Some(&opt_key),
+            Some(opt_draft),
+        )?;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{template_id} option_spec: {opt}"
+        );
+    }
+
+    let room_key = format!("starter-{idx}-room");
+    let (status, room) = gateway.call(
+        Method::POST,
+        "/v1/scenario-rooms",
+        Some(&room_key),
+        Some(&bundle["scenario_room_draft"]),
+    )?;
+    assert_eq!(status, StatusCode::CREATED, "{template_id} room: {room}");
+    assert_eq!(room["provenance"]["origin"], "principal-authored");
+    assert_eq!(
+        room["descriptor"]["plugins"].as_array().map(Vec::len),
+        Some(4)
+    );
+
+    let room_id = room["id"].as_str().ok_or("room id")?;
+    let (status, fetched) = gateway.call(
+        Method::GET,
+        &format!("/v1/scenario-rooms/{room_id}/revisions/1"),
+        None,
+        None,
+    )?;
+    assert_eq!(status, StatusCode::OK, "{template_id} read room: {fetched}");
+    assert_eq!(fetched["id"], room["id"]);
+    gateway.take_seen();
+    Ok(())
+}
+
 fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = dir.path().join("store.sqlite");
@@ -234,7 +297,6 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
     provision(store_str, mode)?;
     let gateway = RunningGateway::start(store_str, mode)?;
 
-    // Read live Session and AuthoringContext over public read-only Gateway v1 routes.
     let (status, session) = gateway.call(Method::GET, "/v1/session", None, None)?;
     assert_eq!(status, StatusCode::OK, "session: {session}");
     let (status, context) = gateway.call(Method::GET, "/v1/authoring-context", None, None)?;
@@ -261,7 +323,6 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
     let templates = gallery.as_array().ok_or("gallery array")?;
     assert_eq!(templates.len(), 4);
 
-    // Clear seen log before binding to prove `pos starter-worlds bind` performs zero Gateway calls.
     gateway.take_seen();
 
     for (idx, item) in templates.iter().enumerate() {
@@ -292,64 +353,7 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
         let bundle: Value = serde_json::from_slice(&bind_out.stdout)?;
         assert_eq!(bundle["source_kind"], "starter-template");
         assert_eq!(bundle["template_digest"], digest);
-
-        // Explicit commit strictly through standard public Gateway v1 POST routes with fresh Idempotency-Keys.
-        let pref_key = format!("starter-{idx}-pref");
-        let (status, pref) = gateway.call(
-            Method::POST,
-            "/v1/preferences",
-            Some(&pref_key),
-            Some(&bundle["preference_draft"]),
-        )?;
-        assert_eq!(
-            status,
-            StatusCode::CREATED,
-            "{template_id} preference: {pref}"
-        );
-
-        let option_specs = bundle["option_spec_drafts"]
-            .as_array()
-            .ok_or("option_spec_drafts")?;
-        for (opt_idx, opt_draft) in option_specs.iter().enumerate() {
-            let opt_key = format!("starter-{idx}-opt-{opt_idx}");
-            let (status, opt) = gateway.call(
-                Method::POST,
-                "/v1/option-specs",
-                Some(&opt_key),
-                Some(opt_draft),
-            )?;
-            assert_eq!(
-                status,
-                StatusCode::CREATED,
-                "{template_id} option_spec: {opt}"
-            );
-        }
-
-        let room_key = format!("starter-{idx}-room");
-        let (status, room) = gateway.call(
-            Method::POST,
-            "/v1/scenario-rooms",
-            Some(&room_key),
-            Some(&bundle["scenario_room_draft"]),
-        )?;
-        assert_eq!(status, StatusCode::CREATED, "{template_id} room: {room}");
-        assert_eq!(room["provenance"]["origin"], "principal-authored");
-        assert_eq!(
-            room["descriptor"]["plugins"].as_array().map(Vec::len),
-            Some(4)
-        );
-
-        // Verify read-back of the committed room revision.
-        let room_id = room["id"].as_str().ok_or("room id")?;
-        let (status, fetched) = gateway.call(
-            Method::GET,
-            &format!("/v1/scenario-rooms/{room_id}/revisions/1"),
-            None,
-            None,
-        )?;
-        assert_eq!(status, StatusCode::OK, "{template_id} read room: {fetched}");
-        assert_eq!(fetched["id"], room["id"]);
-        gateway.take_seen();
+        commit_and_verify_bundle(&gateway, idx, template_id, &bundle)?;
     }
     Ok(())
 }
@@ -359,43 +363,59 @@ fn all_curated_starter_worlds_commit_via_gateway_v1_in_local_mode() -> TestResul
     verify_all_starter_worlds_against_gateway(GatewayModeProfileIdV1::Local)
 }
 
+fn run_bind(
+    template_id: &str,
+    session_arg: &str,
+    context_arg: &str,
+) -> TestResult<std::process::Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_pos"))
+        .args([
+            "starter-worlds",
+            "bind",
+            template_id,
+            "--session",
+            session_arg,
+            "--context",
+            context_arg,
+        ])
+        .output()?)
+}
+
 #[test]
 fn all_curated_starter_worlds_bind_offline_against_air_gapped_contract_examples() -> TestResult {
     let dir = tempfile::tempdir()?;
     let session_example: Value = serde_json::from_str(AIR_GAPPED_SESSION_EXAMPLE)?;
     let context_example: Value = serde_json::from_str(AIR_GAPPED_CONTEXT_EXAMPLE)?;
     let mut session_body = session_example["response"]["body"].clone();
-    let context_body = &context_example["response"]["body"];
+    let mut context_body = context_example["response"]["body"].clone();
     assert_eq!(session_body["mode_profile"]["mode"], "air-gapped");
     assert_eq!(context_body["mode_profile"]["mode"], "air-gapped");
 
     let session_file = dir.path().join("air-gapped-session.json");
     let context_file = dir.path().join("air-gapped-context.json");
     fs::write(&session_file, serde_json::to_vec(&session_body)?)?;
-    fs::write(&context_file, serde_json::to_vec(context_body)?)?;
+    fs::write(&context_file, serde_json::to_vec(&context_body)?)?;
     let session_arg = session_file.to_str().ok_or("UTF-8 session path")?;
     let context_arg = context_file.to_str().ok_or("UTF-8 context path")?;
 
-    // Unconsented Air-Gapped session fails closed with missing-consent.
-    let refused = Command::new(env!("CARGO_BIN_EXE_pos"))
-        .args([
-            "starter-worlds",
-            "bind",
-            "housing-zoning-reform",
-            "--session",
-            session_arg,
-            "--context",
-            context_arg,
-        ])
-        .output()?;
-    assert!(!refused.status.success());
+    let no_gov = run_bind("housing-zoning-reform", session_arg, context_arg)?;
+    assert!(!no_gov.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("missing-consent"),
+        String::from_utf8_lossy(&no_gov.stderr).contains("missing-governance-record"),
         "{}",
-        String::from_utf8_lossy(&refused.stderr)
+        String::from_utf8_lossy(&no_gov.stderr)
     );
 
-    // With an active granted consent in the Air-Gapped session, all 4 starter worlds bind offline.
+    context_body["governance_record_id"] = serde_json::json!(GOVERNANCE);
+    fs::write(&context_file, serde_json::to_vec(&context_body)?)?;
+    let no_consent = run_bind("housing-zoning-reform", session_arg, context_arg)?;
+    assert!(!no_consent.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_consent.stderr).contains("missing-consent"),
+        "{}",
+        String::from_utf8_lossy(&no_consent.stderr)
+    );
+
     session_body["consents"] = serde_json::json!([
         {
             "consent_ref": "01JC0GATEWAYW90C0NSENT0001",
@@ -416,17 +436,7 @@ fn all_curated_starter_worlds_bind_offline_against_air_gapped_contract_examples(
     for item in templates {
         let template_id = item["template_id"].as_str().ok_or("template_id")?;
         let digest = item["template_digest"].as_str().ok_or("template_digest")?;
-        let bind_out = Command::new(env!("CARGO_BIN_EXE_pos"))
-            .args([
-                "starter-worlds",
-                "bind",
-                template_id,
-                "--session",
-                session_arg,
-                "--context",
-                context_arg,
-            ])
-            .output()?;
+        let bind_out = run_bind(template_id, session_arg, context_arg)?;
         assert!(
             bind_out.status.success(),
             "air-gapped bind {template_id} failed: {}",
