@@ -131,9 +131,8 @@ impl Out {
     }
 
     fn head(&mut self, major: u8, value: u64) {
-        let mut head = Vec::with_capacity(9);
-        subject_cbor::head(&mut head, major, value);
-        self.raw(&head);
+        let (head, length) = subject_cbor::head_bytes(major, value);
+        self.raw(&head[..length]);
     }
 
     fn array(&mut self, members: usize) {

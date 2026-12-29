@@ -533,6 +533,29 @@ class AsanCiPolicyTests(unittest.TestCase):
 
                 self.assert_rejected(weaken_build)
 
+    def test_archive_builds_reject_another_optimization_scope(self) -> None:
+        names = ("cargo nextest archive with ASan", "cargo nextest archive for conformance shards")
+        for name in names:
+            for kept, changed in (
+                ("opt-level=1", "opt-level=3"),
+                ("in std core", "in std pos-sandboxd core"),
+                ('package.${crate}.opt-level', "opt-level"),
+                ('"${light[@]}" ', ""),
+            ):
+                with self.subTest(step=name, changed=changed):
+                    def change_scope(
+                        workflow: dict, name: str = name, kept: str = kept, changed: str = changed
+                    ) -> None:
+                        (step,) = [
+                            step
+                            for step in workflow["jobs"]["asan-build"]["steps"]
+                            if step.get("name") == name
+                        ]
+                        self.assertIn(kept, step["run"])
+                        step["run"] = step["run"].replace(kept, changed)
+
+                    self.assert_rejected(change_scope)
+
     def test_archive_build_rejects_extra_environment(self) -> None:
         self.assert_rejected(
             lambda workflow: self.build_step(workflow)["env"].update(
