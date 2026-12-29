@@ -4,6 +4,7 @@ use pos_core::{EventId, Kind, SchemaVersion, Seq, TimelineId};
 use ulid::Ulid;
 
 use super::*;
+use crate::person_event::seal_person_column;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -114,6 +115,16 @@ fn a_session_hands_each_form_the_coordinates_it_was_given() -> TestResult {
         let sealed = session.seal_column(of, &[5; 32])?;
         assert_eq!(sealed, seal_person_column(key, form, &[5; 32])?);
         assert_eq!(session.open_column(of, &sealed)?, [5; 32]);
+    }
+    // The key kept from the last value serves the next one of its column only.
+    let node = (PersonColumnV1::Node(timeline()), Column::Node(timeline()));
+    let artifact = (
+        PersonColumnV1::Artifact(timeline()),
+        Column::Artifact(timeline()),
+    );
+    for (value, (of, form)) in (6..).zip([node, node, artifact, artifact, node]) {
+        let sealed = session.seal_column(of, &[value; 32])?;
+        assert_eq!(sealed, seal_person_column(key, form, &[value; 32])?);
     }
     assert_eq!(
         session.room_request_mac(&[6; 32])?,

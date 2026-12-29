@@ -1,6 +1,7 @@
 //! One person key lent for the sealing and opening of one store command, over
 //! the forms of [`crate::person_event`].
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -12,7 +13,7 @@ use pos_core::{
 use zeroize::Zeroizing;
 
 use crate::person_event::{
-    open_person_column, person_room_request_mac, seal_person_column, PersonColumnV1 as Column,
+    open_person_column, person_room_request_mac, PersonColumnSealerV1, PersonColumnV1 as Column,
     PersonEventContextV1, PersonEventV1, PersonRowPlaceV1, PersonRowRecordV1, PersonTickOpenerV1,
     PersonTickSealerV1, PersonTickTableV1 as Table, PersonTickV1, SealedRowKeyColumnV1,
     SealedRowKeyV1,
@@ -70,6 +71,9 @@ pub struct PersonKeySessionV1 {
     person: EntityId,
     epoch: u64,
     salts: PersonSaltsV1,
+    /// The sealer of the column sealed last. A command seals many values of
+    /// one column in a row.
+    column: RefCell<Option<(Column, PersonColumnSealerV1)>>,
 }
 
 impl fmt::Debug for PersonKeySessionV1 {
@@ -91,6 +95,7 @@ impl PersonKeySessionV1 {
             person,
             epoch,
             salts,
+            column: RefCell::new(None),
         }
     }
 
@@ -217,7 +222,15 @@ impl PersonSealSessionV1 for PersonKeySessionV1 {
         of: PersonColumnV1,
         digest: &[u8; 32],
     ) -> Result<[u8; 48], PersonSealErrorV1> {
-        seal_person_column(self.key(), column(of), digest).map_err(refusal)
+        let of = column(of);
+        let mut last = self.column.borrow_mut();
+        let sealer = match last.take().filter(|(sealed, _)| *sealed == of) {
+            Some((_, sealer)) => Ok(sealer),
+            None => PersonColumnSealerV1::new(self.key(), of),
+        };
+        sealer
+            .and_then(|sealer| last.insert((of, sealer)).1.seal(digest))
+            .map_err(refusal)
     }
 
     fn open_column(
