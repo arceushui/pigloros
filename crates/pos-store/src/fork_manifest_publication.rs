@@ -318,10 +318,18 @@ impl PublicationSourceErrorV1 {
         invalid: ForkManifestPublicationErrorV1,
     ) -> ForkManifestPublicationErrorV1 {
         match self {
-            Self::Storage => ForkManifestPublicationErrorV1::StorageIndeterminate,
             Self::Invalid => invalid,
+            Self::Storage | Self::Erased | Self::Unavailable => self.fixed_answer(),
+        }
+    }
+
+    /// The answer that is the same for every caller. `classify` answers an
+    /// invalid source itself.
+    const fn fixed_answer(self) -> ForkManifestPublicationErrorV1 {
+        match self {
             Self::Erased => ForkManifestPublicationErrorV1::Erased,
             Self::Unavailable => ForkManifestPublicationErrorV1::Unavailable,
+            Self::Storage | Self::Invalid => ForkManifestPublicationErrorV1::StorageIndeterminate,
         }
     }
 

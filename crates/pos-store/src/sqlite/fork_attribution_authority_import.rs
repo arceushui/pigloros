@@ -21,7 +21,7 @@ use pos_core::{
 use rusqlite::{params, types::Value, Connection, OptionalExtension, Row};
 
 use super::{
-    counterfactual_store::sealed_row::key_columns, fork_row_columns, immediate_begin_sql,
+    fork_row_columns, immediate_begin_sql, insert_fork_intervention_row, insert_fork_operation_row,
     open_fork_intervention, open_fork_operation, SqliteStore, StoredForkRowV1,
 };
 use crate::fork_attribution_authority_import::{
@@ -30,7 +30,7 @@ use crate::fork_attribution_authority_import::{
     ForkAttributionAuthorityImportRequestV1, ImportBackendV1, InstallPlanV1, InstalledRowsV1,
     StoredImportV1,
 };
-use crate::person_seal::PersonSealerV1;
+use crate::person_seal::{PersonSealerV1, PersonStoreKeyV1};
 
 const STORED_IMPORT_SQL: &str = "SELECT ifa1_cbor, fae1_cbor, full_envelope_digest
     FROM imported_fork_attribution_admissions WHERE import_operation_id = ?1";
@@ -308,17 +308,20 @@ fn read_operations(
     child: TimelineId,
 ) -> Result<Vec<Vec<u8>>, ImportError> {
     let mut statement = conn.prepare(OPERATIONS_SQL)?;
-    let rows = statement
+    statement
         .query_map(params![child_key(child)], |row| {
             fork_row(row, child).and_then(|stored| row.get::<_, Vec<u8>>(3).map(|id| (id, stored)))
         })
-        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)?;
-    rows.into_iter()
-        .map(|(operation_id, stored)| {
-            open_fork_operation(conn, sealer, &operation_id, stored)
-                .map_err(|error| opening_failure(&error))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(ImportError::from)
+        .and_then(|rows| {
+            rows.into_iter()
+                .map(|(operation_id, stored)| {
+                    open_fork_operation(conn, sealer, &operation_id, stored)
+                        .map_err(|error| opening_failure(&error))
+                })
+                .collect()
         })
-        .collect()
 }
 
 fn read_interventions(
@@ -453,7 +456,6 @@ fn insert_event_rows(
     let key = sealer
         .sqlite_timeline_key(conn, child)
         .map_err(|error| opening_failure(&error))?;
-    let (key_person, key_epoch) = key_columns(&key);
     for record in closure.event_origins() {
         conn.execute(
             "INSERT INTO fork_event_origins (event_id, eor1_cbor) VALUES (?1, ?2)",
@@ -463,49 +465,43 @@ fn insert_event_rows(
             ],
         )?;
     }
+    insert_keyed_event_rows(conn, &key, plan)
+}
+
+/// Insert the `FIA1` and `FOP1` rows of an imported child under its key.
+fn insert_keyed_event_rows(
+    conn: &Connection,
+    key: &PersonStoreKeyV1,
+    plan: &InstallPlanV1<'_>,
+) -> Result<(), ImportError> {
+    let closure = plan.closure();
+    let child = plan.child();
     for record in closure.intervention_admissions() {
         let id = record.input().event_id.to_string();
-        let (clear, stored) = fork_row_columns(
-            &key,
+        let columns = fork_row_columns(
+            key,
             child,
             "fork_intervention_admissions",
             PersonKeyColumnV1::Text(&id),
             record.to_canonical_cbor(),
         )
         .map_err(|error| opening_failure(&error))?;
-        conn.execute(
-            "INSERT INTO fork_intervention_admissions
-             (event_id, fia1_cbor, sealed, key_person, key_epoch)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, clear, stored, key_person, key_epoch],
-        )?;
+        insert_fork_intervention_row(conn, key, &id, columns)?;
     }
     let sequences = plan.local_sequences();
     for (record, local_seq) in closure.append_operations().iter().zip(sequences) {
-        let (clear, stored) = fork_row_columns(
-            &key,
+        let operation_id = record.input().operation_id;
+        let columns = fork_row_columns(
+            key,
             child,
             "fork_append_operations",
-            PersonKeyColumnV1::Blob(record.input().operation_id.as_bytes()),
+            PersonKeyColumnV1::Blob(operation_id.as_bytes()),
             record.to_canonical_cbor(),
         )
         .map_err(|error| opening_failure(&error))?;
-        conn.execute(
-            "INSERT INTO fork_append_operations
-             (operation_id, child_id, local_seq, event_id, fop1_cbor, sealed, key_person,
-              key_epoch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                blob(record.input().operation_id),
-                child_key(child),
-                sql_int(local_seq),
-                event_key(record.input().event_id),
-                clear,
-                stored,
-                key_person,
-                key_epoch,
-            ],
-        )?;
+        let event_id = record.input().event_id.to_string();
+        let row = (operation_id.as_bytes().as_slice(), event_id.as_str());
+        insert_fork_operation_row(conn, key, row, (child, sql_int(local_seq)), columns)?;
     }
     Ok(())
 }

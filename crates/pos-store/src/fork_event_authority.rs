@@ -76,6 +76,16 @@ pub(crate) const fn history_key_error(
     }
 }
 
+/// Refuses a suffix read whose history the person keys don't allow. A failure
+/// of another kind is left to the read.
+pub(crate) fn refuse_unkeyed_history(
+    keys: Result<(), pos_core::CoreError>,
+) -> Result<(), ForkEventAuthorityErrorV1> {
+    keys.err()
+        .and_then(|error| history_key_error(&error))
+        .map_or(Ok(()), Err)
+}
+
 /// The authority error of stored history that did not open: the key failure,
 /// or corrupt authority for a failure of another kind.
 pub(crate) fn history_open_error(error: &pos_core::CoreError) -> ForkEventAuthorityErrorV1 {

@@ -156,19 +156,20 @@ fn next_row(
     after: Option<i64>,
     context: &mut NativeReadContextV1<'_, '_>,
 ) -> Result<Option<(i64, super::SqliteForkSuffixRowV1)>> {
+    use pos_core::ForkAdmissionErrorV1::CorruptAuthority;
     selected_field_with_context(
         conn,
         SelectedRowV1::SuffixProbe(key, after),
         context,
         SuffixProbeV1::read,
     )
-    .and_then(|probe| probe.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
+    .and_then(|probe| probe.ok_or(CorruptAuthority))
     .and_then(|probe| {
         probe
             .map(|probe| {
                 context
                     .require_bytes(probe.fop_bytes.unwrap_or(0).checked_add(ulid::ULID_LEN))
-                    .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
+                    .map_err(|_| CorruptAuthority)
                     .and_then(|()| {
                         selected_field_with_context(
                             conn,
@@ -182,27 +183,22 @@ fn next_row(
                                 };
                                 fop_visit
                                     .and_then(|()| context.bytes(ulid::ULID_LEN))
-                                    .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
+                                    .map_err(|_| CorruptAuthority)
                                     .and_then(|()| {
-                                        row.get::<_, String>(0).map_err(|_| {
-                                            pos_core::ForkAdmissionErrorV1::CorruptAuthority
-                                        })
+                                        row.get::<_, String>(0).map_err(|_| CorruptAuthority)
                                     })
                                     .and_then(|id| {
-                                        row.get::<_, i64>(1).map(|seq| (id, seq)).map_err(|_| {
-                                            pos_core::ForkAdmissionErrorV1::CorruptAuthority
-                                        })
+                                        row.get::<_, i64>(1)
+                                            .map(|seq| (id, seq))
+                                            .map_err(|_| CorruptAuthority)
                                     })
                                     .and_then(|(id, seq)| {
                                         context
                                             .bytes(probe.fop_bytes.unwrap_or(0))
-                                            .map_err(|_| {
-                                                pos_core::ForkAdmissionErrorV1::CorruptAuthority
-                                            })
+                                            .map_err(|_| CorruptAuthority)
                                             .and_then(|()| {
-                                                row.get::<_, Option<Vec<u8>>>(2).map_err(|_| {
-                                                    pos_core::ForkAdmissionErrorV1::CorruptAuthority
-                                                })
+                                                row.get::<_, Option<Vec<u8>>>(2)
+                                                    .map_err(|_| CorruptAuthority)
                                             })
                                             .and_then(|bytes| {
                                                 stored_operation(row, key, bytes)
@@ -212,7 +208,7 @@ fn next_row(
                             },
                         )
                     })
-                    .and_then(|row| row.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
+                    .and_then(|row| row.ok_or(CorruptAuthority))
                     .map(|row| (probe.seq, row))
             })
             .transpose()

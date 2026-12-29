@@ -3479,20 +3479,33 @@ impl Gateway {
         name: &str,
         owner: Option<operation::AdmittedActorV1>,
     ) -> Result<Timeline, GatewayError> {
-        let root_count = self.person_root_count().await?;
+        let owner = owner.map(operation::AdmittedActorV1::entity_id);
+        self.admit_person_root(owner).await?;
+        let created = self.store.create(CLIENT_TIMELINE_NAME.to_owned(), owner);
+        let mut timeline = self.telemetry.commit(created).await?;
+        timeline.meta.name = Some(name.to_owned());
+        Ok(timeline)
+    }
+
+    /// [`Self::admit_root`] on a database that takes what a person writes.
+    async fn admit_person_root(&self, owner: Option<EntityId>) -> Result<(), GatewayError> {
+        self.require_person_data()?;
+        self.admit_root(owner).await
+    }
+
+    /// Refuse a root past the ceiling, and give its owner a key before the
+    /// Timeline is created.
+    async fn admit_root(&self, owner: Option<EntityId>) -> Result<(), GatewayError> {
+        let root_count = self.store.root_count(self.limits.max_timelines).await?;
         if root_count >= self.limits.max_timelines {
             return Err(GatewayError::TimelineLimitReached {
                 maximum: self.limits.max_timelines,
             });
         }
-        let owner = owner.map(operation::AdmittedActorV1::entity_id);
         if let Some(person) = owner {
             self.assign_person_key(person).await?;
         }
-        let created = self.store.create(CLIENT_TIMELINE_NAME.to_owned(), owner);
-        let mut timeline = self.telemetry.commit(created).await?;
-        timeline.meta.name = Some(name.to_owned());
-        Ok(timeline)
+        Ok(())
     }
 
     /// The head that a location of `subject` on `timeline` is written after,
@@ -3504,13 +3517,6 @@ impl Gateway {
     ) -> Result<Seq, GatewayError> {
         self.require_person_data()?;
         Ok(self.store.location_writer_head(timeline, subject).await?)
-    }
-
-    /// The root Timelines a new one adds to, on a database that takes what a
-    /// person writes.
-    async fn person_root_count(&self) -> Result<usize, GatewayError> {
-        self.require_person_data()?;
-        Ok(self.store.root_count(self.limits.max_timelines).await?)
     }
 
     /// Refuse a request that stores what a person wrote on a database that

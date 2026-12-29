@@ -89,22 +89,24 @@ fn class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRule
         "export-recipient" | "local-replica" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, false))
         }
-        "timeline-payload" => Some(payload_rule(positive)),
         "host-record" | "local-backup-inventory" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         }
-        other => revision_class_rule(other),
+        other => revision_class_rule(other).or_else(|| payload_class_rule(other, positive)),
     }
 }
 
-/// The rule of a `timeline-payload` row. With a positive acknowledgement the
-/// content is gone and the structure stays, with nothing to disclose.
-const fn payload_rule(positive: bool) -> (ArtifactTransitionRuleV1, bool) {
-    if positive {
-        (ArtifactTransitionRuleV1::RetainStructure, false)
-    } else {
-        (ArtifactTransitionRuleV1::PreserveExact, true)
-    }
+/// The rule of the `timeline-payload` class, `None` for any other class. With
+/// a positive acknowledgement the content is gone and the structure stays, with
+/// nothing to disclose.
+fn payload_class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRuleV1, bool)> {
+    (ack_class == "timeline-payload").then(|| {
+        if positive {
+            (ArtifactTransitionRuleV1::RetainStructure, false)
+        } else {
+            (ArtifactTransitionRuleV1::PreserveExact, true)
+        }
+    })
 }
 
 /// The rule of the `gateway-revision` class, `None` for any other class.

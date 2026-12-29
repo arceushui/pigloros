@@ -605,11 +605,12 @@ impl DependencyRowsV1 {
     /// Whether the set already holds the position key or the sealed artifact
     /// digest of a node of the sealed rows.
     fn records_any(&self, added: &Self) -> bool {
-        added
+        let digests = added
             .digest_rows
             .keys()
-            .any(|digest| self.digest_rows.contains_key(digest))
-            || added.nodes.keys().any(|key| self.nodes.contains_key(key))
+            .map(|digest| self.digest_rows.contains_key(digest));
+        let positions = added.nodes.keys().map(|key| self.nodes.contains_key(key));
+        digests.chain(positions).any(|recorded| recorded)
     }
 
     /// The recorded node at a row key, opened.
@@ -1798,16 +1799,19 @@ impl MemoryStore {
         timeline: TimelineId,
         ticks: &[SeededFactualTickV1],
     ) -> Result<(), CoreError> {
-        self.timeline(timeline)?;
-        let key = timeline_key(self, timeline)?;
-        let sealed = ticks
-            .iter()
-            .map(|seeded| {
-                let range = (seeded.first_seq, seeded.last_seq);
-                let bindings = &seeded.event_nodes;
-                sealed_factual_tick(&key, timeline, &seeded.record, range, bindings, None)
-            })
-            .collect::<Result<Vec<_>, CoreError>>()?;
+        let sealed = self
+            .timeline(timeline)
+            .and_then(|_| timeline_key(self, timeline))
+            .and_then(|key| {
+                ticks
+                    .iter()
+                    .map(|seeded| {
+                        let range = (seeded.first_seq, seeded.last_seq);
+                        let bindings = &seeded.event_nodes;
+                        sealed_factual_tick(&key, timeline, &seeded.record, range, bindings, None)
+                    })
+                    .collect::<Result<Vec<_>, CoreError>>()
+            })?;
         for rows in sealed {
             self.install_planned_factual_tick(timeline, rows);
         }

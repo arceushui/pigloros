@@ -40,6 +40,29 @@ pub(crate) const SEALED_PAYLOAD_ROOM: usize =
 #[cfg(feature = "sqlite")]
 pub(crate) const SEALED_RECORD_ROOM: usize = 128;
 
+/// Bound one Event of a bounded read before it is opened, and answer what it
+/// adds to the total. A sealed payload counts the least that it can open to;
+/// the opened bytes are bounded after they are opened.
+pub(crate) fn planned_event_bytes(
+    stored_size: usize,
+    event_type_size: usize,
+    sealed: bool,
+    bounds: EventReadBounds,
+) -> Result<usize, CoreError> {
+    let room = SEALED_PAYLOAD_ROOM.saturating_add(event_type_size);
+    let payload_size = stored_size.saturating_sub(if sealed { room } else { 0 });
+    if payload_size > bounds.max_payload_bytes() {
+        return Err(CoreError::PayloadTooLarge { size: payload_size });
+    }
+    if event_type_size > bounds.max_event_type_bytes() {
+        return Err(CoreError::EventMetadataTooLarge {
+            field: "event_type",
+            size: event_type_size,
+        });
+    }
+    Ok(payload_size.saturating_add(event_type_size))
+}
+
 /// Count the opened bytes of a bounded read of sealed rows, which SQL could
 /// only bound from above.
 pub(crate) fn ensure_opened_bytes_bound(

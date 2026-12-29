@@ -757,6 +757,16 @@ impl Gateway {
             actor_root_events: self.limits.max_events_per_timeline,
             requests_events: self.limits.max_events_per_timeline,
         };
+        self.commit_keyed(admission, command, limits).await
+    }
+
+    /// Give the actor a key if the commit appends, then commit.
+    async fn commit_keyed(
+        &self,
+        admission: AdmissionV1,
+        command: CommitCommandV1,
+        limits: CommitLimitsV1,
+    ) -> Result<CommittedClaimV1, CounterfactualErrorV1> {
         let state = self.counterfactual.clone();
         // The actor gets a person key only for a commit that appends, so a
         // retry or a refusal needs none.

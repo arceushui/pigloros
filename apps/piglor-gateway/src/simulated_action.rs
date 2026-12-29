@@ -541,7 +541,15 @@ impl Gateway {
             registry,
             limits: self.simulated_limits(),
         };
-        let now = Instant::now();
+        self.commit_keyed_action(commit, Instant::now()).await
+    }
+
+    /// Give the actor a key if the commit writes, then commit.
+    async fn commit_keyed_action(
+        &self,
+        commit: SimulatedCommitV1,
+        now: Instant,
+    ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
         let (writes, commit) = self
             .simulated_command(move |host| {
                 Ok((simulated_action_needs_key(host, &commit, now), commit))

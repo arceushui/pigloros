@@ -2736,6 +2736,49 @@ fn a_sqlite_cell_replay_check_reports_a_key_failure() {
     assert_cell_replay_checks_report_key_failures(SqliteStore::open_in_memory().test_ok());
 }
 
+/// A repeated admission over altered sealed bytes is not called a duplicate.
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_cell_retry_over_altered_sealed_bytes_has_an_unknown_outcome() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let mut store = gated(SqliteStore::open(path).test_ok());
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "altered-cell-retry", entity).id();
+    store
+        .install_geo_cell_admission_fence(timeline, entity, admission_fence(timeline, entity, 13))
+        .test_ok();
+    let accepted = store.admit(request(timeline, entity)).test_ok();
+    let GeographicAdmissionOutcome::Accepted { event_id, .. } = accepted else {
+        std::panic::resume_unwind(Box::new("the cell was not admitted"));
+    };
+
+    let inspection = rusqlite::Connection::open(path).test_ok();
+    let mut payload: Vec<u8> = inspection
+        .query_row(
+            "SELECT payload FROM events WHERE event_id = ?1",
+            [event_id.to_string()],
+            |row| row.get(0),
+        )
+        .test_ok();
+    let last = payload.last_mut().test_ok();
+    *last ^= 1;
+    let altered = pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(payload.clone()));
+    assert_eq!(
+        inspection
+            .execute(
+                "UPDATE events SET payload = ?1, payload_hash = ?2 WHERE event_id = ?3",
+                rusqlite::params![payload, altered.as_bytes().as_slice(), event_id.to_string()],
+            )
+            .test_ok(),
+        1
+    );
+    assert!(matches!(
+        store.admit(request(timeline, entity)),
+        Ok(GeographicAdmissionOutcome::OutcomeUnknown)
+    ));
+}
+
 /// Cell bytes that were altered after sealing, with the stored hash following
 /// them, are bad evidence: only the key can tell.
 #[cfg(feature = "sqlite")]
