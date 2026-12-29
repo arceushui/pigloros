@@ -252,8 +252,11 @@ async fn the_owner_store_serve_admits_its_principal_and_ends_with_a_clean_close(
         "POST /v1/timelines HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-piglor-actor-entity: {}\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{{\"name\":\"local\"}}",
         store.actor
     );
+    // The owner store holds no person key, so the admitted principal is
+    // refused a Timeline that they would own.
     let created = exchange(addr, admitted).await?;
-    assert!(created.starts_with("HTTP/1.1 201 Created"), "{created}");
+    assert!(created.starts_with("HTTP/1.1 409 Conflict"), "{created}");
+    assert!(created.contains("incompatible-profile"), "{created}");
     let anonymous = exchange(addr, ANONYMOUS_CREATE.to_owned()).await?;
     assert!(
         anonymous.starts_with("HTTP/1.1 401 Unauthorized"),

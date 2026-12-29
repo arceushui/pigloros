@@ -2899,10 +2899,10 @@ mod tests {
             &[admitted.as_str(), CREATE_TIMELINE_REQUEST],
         )
         .await?;
-        // The host has no key file. The principal is admitted, and the store
-        // then refuses a Timeline it would own, which stores nothing.
-        assert!(responses[0].starts_with("HTTP/1.1 500"), "{}", responses[0]);
-        assert!(responses[0].contains("internal-safe-failure"));
+        // The host has no key file. The principal is admitted, and the request
+        // is then refused before a Timeline they would own is stored.
+        assert!(responses[0].starts_with("HTTP/1.1 409"), "{}", responses[0]);
+        assert!(responses[0].contains("incompatible-profile"));
         assert!(responses[1].starts_with("HTTP/1.1 401 Unauthorized"));
         let stored = pos_store::sqlite::SqliteStore::open(&path)?.list_timelines()?;
         assert!(stored.iter().all(|held| held.meta.owner != Some(actor)));
@@ -3924,9 +3924,9 @@ mod erasure_gate_coverage_tests {
             exchange(addr, "POST", "/v1/timelines", actor, r#"{"name":"stale"}"#)
         })
         .await??;
-        // The host has no key file, so it serves the request and the store
-        // refuses a Timeline that the principal would own.
-        assert!(created.starts_with("HTTP/1.1 500"), "{created}");
+        // The host has no key file, so it serves the request and refuses a
+        // Timeline that the principal would own.
+        assert!(created.starts_with("HTTP/1.1 409"), "{created}");
 
         let mut other_process = pos_store::sqlite::SqliteStore::open(&path)?;
         let local = other_process

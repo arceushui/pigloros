@@ -943,6 +943,8 @@ async fn a_lost_key_frees_a_factual_place_and_an_unread_one_does_not() {
             .map_err(|error| format!("{error:?}"))
     })
     .await;
+    // The inputs under the lost key are gone too.
+    let request = must(seed(&served).await);
     let after = first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
     assert_rejected_and_opened(&[after]);
 

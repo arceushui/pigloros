@@ -45,7 +45,7 @@ use pos_experiment::non_interference_harness::g_pub::{
     g_pub_signals_v1, serve_g_pub_local_subject_v1, GPubRunV1, GPubSessionSubjectV1,
     G_PUB_CANARY_UNAUTHORIZED_V1, G_PUB_CONTROL_UNAUTHORIZED_V1, G_PUB_EVALUATOR_SCHEMA_V1,
     G_PUB_EVAL_FIXTURE_ID_V1, G_PUB_FIXTURE_IDS_V1, G_PUB_PUBLIC_FIXTURE_ID_V1,
-    G_PUB_STORE_FILE_V1, G_PUB_SUBJECT_TIMELINE_V1,
+    G_PUB_STORE_FILE_V1,
 };
 use pos_experiment::non_interference_harness::{
     NonInterferenceForkRunnerV1, NonInterferenceHarnessV1, NonInterferenceLocalProcessRunnerV1,
@@ -442,30 +442,35 @@ fn denied_sibling(store: &Path) -> TestResult<(bool, Vec<Option<String>>)> {
     seam.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let mut timelines = seam.list_timelines()?;
     timelines.sort_by_key(pos_core::timeline::Timeline::id);
-    let names = timelines
+    assert_eq!(timelines.len(), 2);
+    let subjects = timelines
         .iter()
-        .map(|timeline| timeline.meta.name.clone().unwrap_or_default())
-        .collect::<Vec<_>>();
-    assert_eq!(names.len(), 2, "{names:?}");
-    let denied = timelines
-        .iter()
-        .find(|timeline| timeline.meta.name.as_deref() != Some(G_PUB_SUBJECT_TIMELINE_V1))
-        .ok_or("no denied sibling")?;
-    let subjects = seam
-        .read(
-            denied.id(),
-            SeqRange {
-                from: Seq::from_u64(1),
-                to: None,
-            },
-        )?
-        .iter()
-        .map(|event| {
-            ciborium::from_reader::<SocietySignal, _>(event.payload.as_slice())
-                .map(|signal| signal.subject)
+        .map(|timeline| {
+            seam.read(
+                timeline.id(),
+                SeqRange {
+                    from: Seq::from_u64(1),
+                    to: None,
+                },
+            )?
+            .iter()
+            .map(|event| {
+                ciborium::from_reader::<SocietySignal, _>(event.payload.as_slice())
+                    .map(|signal| signal.subject)
+                    .map_err(Into::into)
+            })
+            .collect::<TestResult<Vec<_>>>()
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((names[0] != G_PUB_SUBJECT_TIMELINE_V1, subjects))
+        .collect::<TestResult<Vec<_>>>()?;
+    // Only the denied sibling's signals name a subject. The Gateway stores no
+    // Timeline name of a client, so its content tells it apart.
+    let named = subjects
+        .iter()
+        .map(|subjects| subjects.iter().any(Option::is_some))
+        .collect::<Vec<_>>();
+    assert_eq!(named.iter().filter(|named| **named).count(), 1, "{named:?}");
+    let denied = usize::from(named[1]);
+    Ok((denied == 0, subjects[denied].clone()))
 }
 
 #[test]

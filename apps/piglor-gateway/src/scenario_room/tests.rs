@@ -851,7 +851,9 @@ mod served {
         let body = json!({"descriptor": served.descriptor(1)});
         let (status, created) = post(&served.app, "/v1/scenario-rooms", Some(key), &body).await?;
         assert_eq!(status, StatusCode::CREATED, "{created}");
-        let correlation = created["correlation_id"].as_str().ok_or("correlation id")?;
+        let correlation = created["descriptor"]["correlation_id"]
+            .as_str()
+            .ok_or("correlation id")?;
         Ok((
             id(created["id"].as_str().ok_or("room id")?)?,
             correlation.to_owned(),

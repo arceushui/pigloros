@@ -1460,14 +1460,14 @@ fn a_lost_room_is_corrupt_for_a_fork_and_not_read_for_an_ensemble() {
     assert_eq!(read, Ok(LifecycleV1::Admitted));
 }
 
-/// The host's Timeline listing leaves a frozen room out, so it reads as a lost
-/// one and says nothing about an erasure.
+/// An erasure of its maker freezes a room, so its claim reads as deleted.
 #[test]
-fn a_frozen_room_is_lost_and_no_erasure() {
-    let fixture = Fixture::fork();
+fn a_frozen_room_reads_as_deleted() {
+    let mut fixture = Fixture::fork();
     let room = fixture.sources.room_timeline;
     fixture.sources.host.freeze_timeline_for_test(room);
-    assert_corrupt(fixture);
+    let read = fixture.read_fork().err();
+    assert_eq!(read, Some(CounterfactualReadErrorV1::Deleted));
 }
 
 #[test]

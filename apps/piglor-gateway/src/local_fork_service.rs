@@ -1829,15 +1829,33 @@ pub mod tests {
         ErasureCoordinatorCompositionV1,
     )> {
         let (world, parents) = provisioned_world(parents)?;
+        let (authority, composition) = freeze_first(&world, &parents)?;
+        Ok((world, parents, authority, composition))
+    }
+
+    /// An erasure request that froze the first of `parents`, and its
+    /// authority.
+    fn freeze_first(
+        world: &World,
+        parents: &[TimelineId],
+    ) -> TestResult<(Arc<ForkTestAuthority>, ErasureCoordinatorCompositionV1)> {
         let authority = Arc::new(ForkTestAuthority::default());
-        for parent in &parents {
+        for parent in parents {
             authority.track(*parent);
         }
         authority.scope(parents[0]);
         let composition = test_composition(&authority)?;
-        authorize_request(&world, &composition)?;
-        freeze_request(&world, &composition)?;
-        Ok((world, parents, authority, composition))
+        authorize_request(world, &composition)?;
+        freeze_request(world, &composition)?;
+        Ok((authority, composition))
+    }
+
+    /// A root Timeline that the test actor owns, so that the actor may write
+    /// to it through the HTTP routes.
+    fn owned_root(world: &World, name: &str) -> TestResult<TimelineId> {
+        let mut store = SqliteStore::open(world.path()?)?;
+        let meta = TimelineMeta::root_owned(name, fork_test_actor());
+        Ok(store.create_timeline_with_meta(meta)?.id())
     }
 
     #[tokio::test]
@@ -2241,11 +2259,10 @@ pub mod tests {
     #[tokio::test]
     async fn listener_writes_leave_http_protected_operations_available() -> TestResult {
         assert_single_host_connection_structure();
-        let (world, parents, _authority, composition) = frozen_world(&[
-            "a4 frozen parent",
-            "a4 unaffected parent",
-            "a4 http timeline",
-        ])?;
+        let (world, mut parents) =
+            provisioned_world(&["a4 frozen parent", "a4 unaffected parent"])?;
+        parents.push(owned_root(&world, "a4 http timeline")?);
+        let (_authority, composition) = freeze_first(&world, &parents)?;
         let (frozen, unaffected, timeline) = (parents[0], parents[1], parents[2]);
         let (gateway, listener) = start(&world, &composition)?;
         assert_http(&gateway, timeline).await?;
