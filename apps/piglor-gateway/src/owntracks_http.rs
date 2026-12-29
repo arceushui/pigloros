@@ -1082,7 +1082,7 @@ mod tests {
         let PairedHost {
             gateway,
             timeline,
-            _directory,
+            _directory: directory,
         } = paired_host(Backend::Sqlite, meta, person, Condition::NoKeyFile)?;
         let token = gateway.record_grant_for_test(timeline, &consent_grant(person));
         let headers = authenticated_headers("application/json")?;
@@ -1111,7 +1111,7 @@ mod tests {
         );
         gateway.shutdown().await.test_ok()?;
         drop(gateway);
-        let database = rusqlite::Connection::open(_directory.path().join("owntracks.db"))?;
+        let database = rusqlite::Connection::open(directory.path().join("owntracks.db"))?;
         let events: i64 =
             database.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
         assert_eq!(events, 0);

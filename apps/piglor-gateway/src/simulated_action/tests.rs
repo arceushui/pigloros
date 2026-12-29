@@ -962,6 +962,61 @@ async fn a_lost_key_frees_a_factual_place_and_an_unread_one_does_not() {
     drop(served);
 }
 
+/// A request of each route that stores what `actor` wrote, on identifiers
+/// that name nothing.
+fn writing_requests(actor: &str) -> [(String, Value); 6] {
+    let unknown = Ulid::generate().to_string();
+    let action = json!({
+        "entity_id": actor,
+        "event_type": "world.action.v1",
+        "capability": "world.action.v1.submit",
+        "payload": {
+            "actor_entity_id": actor,
+            "body_entity_id": BODY,
+            "action_kind": "impulse",
+            "params": [0.5, 0.25],
+            "action_scope": 0,
+            "catalogue_version": 1,
+            "tick": 1,
+        },
+    });
+    let mut simulated = action.clone();
+    simulated["observed_seq"] = json!(0);
+    let intervention = json!({
+        "ordinal": 0,
+        "effective_tick": 5,
+        "target_entity_id": actor,
+        "field": "price",
+        "operation": "set",
+        "value_micro": 1,
+    });
+    let claim = json!({
+        "parent_cut": {"timeline_id": unknown, "seq": 2},
+        "horizon_ticks": 10,
+        "profile_id": "deterministic-local-v1",
+    });
+    let mut fork = claim.clone();
+    fork["label"] = json!("fork");
+    fork["interventions"] = json!([intervention]);
+    let condition =
+        |name: &str| json!({"label": "member", "condition": name, "interventions": [intervention]});
+    let mut ensemble = claim;
+    ensemble["conditions"] = json!([condition("ordinary"), condition("adversarial")]);
+    ensemble["measures"] = json!([]);
+    let preview = format!("/v1/decision-previews/{unknown}");
+    [
+        ("/v1/timelines".to_owned(), json!({"name": "unkeyed"})),
+        (
+            format!("/v1/timelines/{unknown}/signals"),
+            json!({"entity_id": actor, "dimension": "trust", "value": 0.5, "subject": "s"}),
+        ),
+        (format!("/v1/timelines/{unknown}/actions"), action),
+        (format!("{preview}/actions"), simulated),
+        (format!("{preview}/forks"), fork),
+        (format!("{preview}/ensembles"), ensemble),
+    ]
+}
+
 /// Without a key service no route that stores what a person wrote does
 /// anything: each answers `409 incompatible-profile`, before any Timeline is
 /// looked up, and no table gains a row.
@@ -1012,57 +1067,7 @@ async fn without_a_key_file_no_route_stores_what_a_person_wrote() -> TestResult 
         ledger_view: LedgerView::default(),
         ledger_write: LedgerWriteMode::Disabled,
     });
-    let actor = actor()?.inner().to_string();
-    let unknown = Ulid::generate().to_string();
-    let action = json!({
-        "entity_id": actor,
-        "event_type": "world.action.v1",
-        "capability": "world.action.v1.submit",
-        "payload": {
-            "actor_entity_id": actor,
-            "body_entity_id": BODY,
-            "action_kind": "impulse",
-            "params": [0.5, 0.25],
-            "action_scope": 0,
-            "catalogue_version": 1,
-            "tick": 1,
-        },
-    });
-    let mut simulated = action.clone();
-    simulated["observed_seq"] = json!(0);
-    let intervention = json!({
-        "ordinal": 0,
-        "effective_tick": 5,
-        "target_entity_id": actor,
-        "field": "price",
-        "operation": "set",
-        "value_micro": 1,
-    });
-    let claim = json!({
-        "parent_cut": {"timeline_id": unknown, "seq": 2},
-        "horizon_ticks": 10,
-        "profile_id": "deterministic-local-v1",
-    });
-    let mut fork = claim.clone();
-    fork["label"] = json!("fork");
-    fork["interventions"] = json!([intervention]);
-    let condition =
-        |name: &str| json!({"label": "member", "condition": name, "interventions": [intervention]});
-    let mut ensemble = claim;
-    ensemble["conditions"] = json!([condition("ordinary"), condition("adversarial")]);
-    ensemble["measures"] = json!([]);
-    let preview = format!("/v1/decision-previews/{unknown}");
-    let routes = [
-        ("/v1/timelines".to_owned(), json!({"name": "unkeyed"})),
-        (
-            format!("/v1/timelines/{unknown}/signals"),
-            json!({"entity_id": actor, "dimension": "trust", "value": 0.5, "subject": "s"}),
-        ),
-        (format!("/v1/timelines/{unknown}/actions"), action),
-        (format!("{preview}/actions"), simulated),
-        (format!("{preview}/forks"), fork),
-        (format!("{preview}/ensembles"), ensemble),
-    ];
+    let routes = writing_requests(&actor()?.inner().to_string());
     let before = table_rows(&directory)?;
     for (uri, body) in routes {
         let (status, answer) = send(&app, "POST", &uri, Some("unkeyed"), Some(&body)).await?;
@@ -1489,8 +1494,8 @@ async fn a_client_names_no_stored_timeline_and_writes_only_to_an_owned_one() -> 
         "value": 0.5,
         "subject": "s",
     });
-    let owned = answer["id"].as_str().ok_or("the Timeline has an id")?;
-    let uri = format!("/v1/timelines/{owned}/signals");
+    let created = answer["id"].as_str().ok_or("the Timeline has an id")?;
+    let uri = format!("/v1/timelines/{created}/signals");
     let (status, answer) = send(&served.app, "POST", &uri, Some("owned"), Some(&signal)).await?;
     assert!(status.is_success(), "{answer}");
     let uri = format!("/v1/timelines/{}/signals", loose.id().inner());

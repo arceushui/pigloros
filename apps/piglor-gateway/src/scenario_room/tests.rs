@@ -52,6 +52,7 @@ mod served {
         ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ScenarioRoomLimitV1,
     };
     use pos_store::{sqlite::SqliteStore, StoreConfig};
+    use rusqlite::types::ValueRef;
     use serde_json::{json, Value};
     use tower::ServiceExt;
     use ulid::Ulid;
@@ -815,10 +816,9 @@ mod served {
             let mut rows = rows.query([])?;
             while let Some(row) = rows.next()? {
                 for column in 0..columns {
-                    let stored = match row.get_ref(column)? {
-                        rusqlite::types::ValueRef::Text(value)
-                        | rusqlite::types::ValueRef::Blob(value) => value,
-                        _ => continue,
+                    let (ValueRef::Text(stored) | ValueRef::Blob(stored)) = row.get_ref(column)?
+                    else {
+                        continue;
                     };
                     let found = stored.windows(bytes.len()).any(|at| at == bytes)
                         || stored

@@ -368,7 +368,7 @@ struct Endless;
 
 impl BackoffV1 for Endless {
     async fn pause(&mut self, _: u32) {
-        std::future::pending().await
+        std::future::pending().await;
     }
 }
 
