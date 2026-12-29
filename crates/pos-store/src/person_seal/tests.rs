@@ -63,6 +63,8 @@ fn unchanged_through(key: &PersonStoreKeyV1) -> TestResult {
     };
     assert_eq!(key.seal_record(&record, VALUES)?, VALUES);
     assert_eq!(key.open_record(&record, VALUES)?.as_slice(), VALUES);
+    assert_eq!(key.seal_one(&record, VALUES)?, VALUES);
+    assert_eq!(key.open_one(&record, VALUES)?.as_slice(), VALUES);
 
     let column = PersonColumnV1::Node(timeline);
     assert_eq!(key.seal_column(column, &[6; 32])?, [6; 32]);
@@ -137,6 +139,66 @@ fn a_named_key_needs_the_service() -> TestResult {
     let stored = key.seal_column(column, &[6; 32])?;
     assert_ne!(stored, [6; 32]);
     assert_eq!(key.open_column(column, &stored)?, Hash::from_bytes([6; 32]));
+    Ok(())
+}
+
+#[test]
+fn a_record_of_one_value_holds_one_value() -> TestResult {
+    let sealer = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)));
+    let key = sealer.memory_row_key(&MemoryStore::new(), Some(named()))?;
+    let record = PersonRecordRefV1 {
+        timeline: TimelineId::new(),
+        table: "events",
+        row_key: &[PersonKeyColumnV1::Integer(1)],
+    };
+    let sealed = key.seal_one(&record, VALUES)?;
+    assert_eq!(key.open_one(&record, &sealed)?.as_slice(), VALUES);
+    let other = key.seal_record(&record, VALUES)?;
+    assert!(matches!(
+        key.open_one(&record, &other),
+        Err(CoreError::Storage(text)) if text == "a row record does not hold one value"
+    ));
+    Ok(())
+}
+
+#[test]
+fn opened_bytes_are_counted_against_a_reads_bounds() -> TestResult {
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let timeline = store.create_timeline("bounded")?.id();
+    let events = store.append(timeline, &[draft(b"eight by".to_vec())])?;
+    let size = events
+        .iter()
+        .map(|event| event.payload.len() + event.event_type.as_str().len())
+        .sum::<usize>();
+    let bounds = |payload, total| EventReadBounds::new_with_total_bytes(payload, 128, 8, 8, total);
+    ensure_opened_bytes_bound(&events, bounds(8, size))?;
+    assert!(matches!(
+        ensure_opened_bytes_bound(&events, bounds(7, size)),
+        Err(CoreError::PayloadTooLarge { size: 8 })
+    ));
+    assert!(matches!(
+        ensure_opened_bytes_bound(&events, bounds(8, size - 1)),
+        Err(CoreError::ReadBytesTooLarge { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_stored_payload_that_does_not_match_its_hash_is_not_opened() -> TestResult {
+    let sealer = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)));
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let key = sealer.memory_row_key(&store, Some(named()))?;
+    let timeline = store.create_timeline("clear")?.id();
+    let mut events = store.append(timeline, &[draft(VALUES.to_vec())])?;
+    let event = events.first_mut().ok_or("no Event")?;
+    event.payload_hash = Hash::from_bytes([9; 32]);
+    let refused = key.open_stored(&pos_crypto::chain::Blake3Hasher, timeline, event);
+    assert!(matches!(
+        refused,
+        Err(CoreError::Storage(text)) if text == "a sealed payload does not match its stored hash"
+    ));
     Ok(())
 }
 

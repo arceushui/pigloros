@@ -12,6 +12,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1};
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, Event, EventReadBounds, Hash, Hasher, PersonColumnV1,
     PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1, PersonRecordSaltV1,
@@ -307,25 +308,10 @@ pub(crate) const fn event_header(timeline: TimelineId, event: &Event) -> PersonE
     }
 }
 
-/// The values of a row record with one byte-string column.
-fn one_value(value: &[u8]) -> Result<Vec<u8>, CoreError> {
-    let mut values = Vec::new();
-    ciborium::into_writer(
-        &ciborium::Value::Array(vec![ciborium::Value::Bytes(value.to_vec())]),
-        &mut values,
-    )
-    .map(|()| values)
-    .map_err(|error| CoreError::Serialization(error.to_string()))
-}
-
-/// The column that [`one_value`] encoded.
+/// The column of a row record with one byte-string column.
 fn the_one_value(values: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    ciborium::from_reader::<ciborium::Value, _>(values)
-        .ok()
-        .and_then(|value| value.into_array().ok())
-        .and_then(|columns| <[ciborium::Value; 1]>::try_from(columns).ok())
-        .and_then(|[column]| column.into_bytes().ok())
-        .map(Zeroizing::new)
+    decode_row_values_v1::<1>(values)
+        .map(|[column]| Zeroizing::new(column))
         .ok_or_else(|| CoreError::Storage("a row record does not hold one value".to_owned()))
 }
 
@@ -445,7 +431,7 @@ impl PersonStoreKeyV1 {
         if self.held.is_none() {
             return Ok(value.to_vec());
         }
-        one_value(value).and_then(|values| self.seal_record(record, &values))
+        self.seal_record(record, &encode_row_values_v1(&[value]))
     }
 
     /// The value that [`Self::seal_one`] stored.
