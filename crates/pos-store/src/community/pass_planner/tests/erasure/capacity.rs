@@ -330,7 +330,7 @@ fn one_timeline_runs_the_r13_3_passes_before_its_refusal() -> TestResult {
     // I142, first column: no new Event, the first pass minting the empty
     // cut; 163 passes at n = 1 and the floor's 64 at n = 3. The next pass's
     // State and F_p still fit and only its recording does not, which
-    // R13.1(3) refuses with 19.
+    // the planner refuses with 19.
     let empty = minted_sources(0)?;
     for (members, expected) in [
         (1, (163, Error::RecordingUnavailable)),
