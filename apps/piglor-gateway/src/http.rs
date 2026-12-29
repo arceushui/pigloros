@@ -2808,7 +2808,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 20] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 21] {
         [
             (
                 GatewayError::DependencySetExhausted,
