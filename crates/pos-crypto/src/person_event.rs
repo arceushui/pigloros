@@ -376,7 +376,7 @@ fn unpadded(mut padded: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, Person
 
 /// What stands in the salt's place in the identity of a test record's row.
 #[cfg(any(test, feature = "test-support"))]
-fn identity_salt() -> PersonRecordSaltV1 {
+const fn identity_salt() -> PersonRecordSaltV1 {
     PersonRecordSaltV1::from_stored_bytes([0; 32])
 }
 
