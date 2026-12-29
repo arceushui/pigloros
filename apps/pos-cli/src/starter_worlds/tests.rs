@@ -151,20 +151,30 @@ fn strict_json_rejects_floats_negative_zero_overflow_duplicates_and_deep_nesting
     assert_code(parse_strict_json(b"{"), "invalid-json");
     assert_code(parse_strict_json(b"1 2"), "invalid-json");
 
-    let ok_array = format!("{}{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
+    let ok_array = format!(
+        "{}{}",
+        "[".repeat(MAX_JSON_DEPTH),
+        "]".repeat(MAX_JSON_DEPTH)
+    );
     assert!(parse_strict_json(ok_array.as_bytes()).is_ok());
     let deep_array = format!(
         "{}{}",
         "[".repeat(MAX_JSON_DEPTH + 1),
         "]".repeat(MAX_JSON_DEPTH + 1)
     );
-    assert_code(parse_strict_json(deep_array.as_bytes()), "json-depth-exceeded");
+    assert_code(
+        parse_strict_json(deep_array.as_bytes()),
+        "json-depth-exceeded",
+    );
 
     let mut deep_obj = String::from("0");
     for _ in 0..=MAX_JSON_DEPTH {
         deep_obj = format!("{{\"a\":{deep_obj}}}");
     }
-    assert_code(parse_strict_json(deep_obj.as_bytes()), "json-depth-exceeded");
+    assert_code(
+        parse_strict_json(deep_obj.as_bytes()),
+        "json-depth-exceeded",
+    );
 
     // Exercise StrictJsonValue::Object directly with empty map.
     let empty_obj = StrictJsonValue::Object(BTreeMap::new());
@@ -776,12 +786,7 @@ fn cli_handles_all_subcommands_flags_and_usage_errors() -> TestResult {
     .is_ok());
     assert!(handle_cli(&args(&["bind"])).is_err());
     assert!(handle_cli(&args(&["bind", "civic-trust-misinformation"])).is_err());
-    assert!(handle_cli(&args(&[
-        "bind",
-        "civic-trust-misinformation",
-        "--session"
-    ]))
-    .is_err());
+    assert!(handle_cli(&args(&["bind", "civic-trust-misinformation", "--session"])).is_err());
     assert!(handle_cli(&args(&[
         "bind",
         "civic-trust-misinformation",

@@ -192,10 +192,9 @@ pub(super) fn parse_strict_json(bytes: &[u8]) -> Result<StrictJsonValue, Starter
             "non-safe-integer",
             "numbers must be JSON-safe integers without fractional parts, exponents, or -0",
         ),
-        Some(ParseFailure::DuplicateKey) => StarterWorldError::new(
-            "duplicate-json-key",
-            "JSON object contains a duplicate key",
-        ),
+        Some(ParseFailure::DuplicateKey) => {
+            StarterWorldError::new("duplicate-json-key", "JSON object contains a duplicate key")
+        }
         None => StarterWorldError::new("invalid-json", format!("malformed JSON: {error}")),
     })
 }

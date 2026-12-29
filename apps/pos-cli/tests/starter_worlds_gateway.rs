@@ -297,7 +297,11 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
             Some(&pref_key),
             Some(&bundle["preference_draft"]),
         )?;
-        assert_eq!(status, StatusCode::CREATED, "{template_id} preference: {pref}");
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{template_id} preference: {pref}"
+        );
 
         let option_specs = bundle["option_spec_drafts"]
             .as_array()
@@ -310,7 +314,11 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
                 Some(&opt_key),
                 Some(opt_draft),
             )?;
-            assert_eq!(status, StatusCode::CREATED, "{template_id} option_spec: {opt}");
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{template_id} option_spec: {opt}"
+            );
         }
 
         let room_key = format!("starter-{idx}-room");
@@ -322,7 +330,10 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
         )?;
         assert_eq!(status, StatusCode::CREATED, "{template_id} room: {room}");
         assert_eq!(room["provenance"]["origin"], "principal-authored");
-        assert_eq!(room["descriptor"]["plugins"].as_array().map(Vec::len), Some(4));
+        assert_eq!(
+            room["descriptor"]["plugins"].as_array().map(Vec::len),
+            Some(4)
+        );
 
         // Verify read-back of the committed room revision.
         let room_id = room["id"].as_str().ok_or("room id")?;

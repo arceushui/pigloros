@@ -77,8 +77,9 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn read_bounded_file(path: &Path, label: &str) -> Result<Vec<u8>, StarterWorldError> {
-    fs::read(path)
-        .map_err(|error| StarterWorldError::new("io-error", format!("failed to read {label}: {error}")))
+    fs::read(path).map_err(|error| {
+        StarterWorldError::new("io-error", format!("failed to read {label}: {error}"))
+    })
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), Box<dyn Error>> {

@@ -95,9 +95,7 @@ fn expect_exact_object<'a>(
             format!("{context} must be a JSON object"),
         ));
     };
-    if map.len() != expected_keys.len()
-        || !expected_keys.iter().all(|key| map.contains_key(*key))
-    {
+    if map.len() != expected_keys.len() || !expected_keys.iter().all(|key| map.contains_key(*key)) {
         return Err(StarterWorldError::new(
             "invalid-template",
             format!("{context} must contain exactly the required closed fields"),

@@ -291,7 +291,9 @@ fn handle_web_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         Some("web") => web::handle_web(&args[2..]),
         Some("starter-worlds") => starter_worlds::handle_cli(&args[2..]),
         _ => {
-            output_stderr!("Usage: pos <store|timeline|events|experiment|starter-worlds|web|version>");
+            output_stderr!(
+                "Usage: pos <store|timeline|events|experiment|starter-worlds|web|version>"
+            );
             Ok(())
         }
     }

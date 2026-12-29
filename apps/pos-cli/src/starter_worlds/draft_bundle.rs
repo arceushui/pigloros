@@ -189,7 +189,9 @@ fn check_scenario_room_semantics(
     context: Option<&GatewayBindingContext>,
 ) -> Result<(), StarterWorldError> {
     let descriptor = &bundle["scenario_room_draft"]["descriptor"];
-    let policy = descriptor["intervention_policy"].as_u64().unwrap_or(u64::MAX);
+    let policy = descriptor["intervention_policy"]
+        .as_u64()
+        .unwrap_or(u64::MAX);
     if (policy & !1) != 0 {
         return Err(StarterWorldError::new(
             "schema-validation-failed",
@@ -241,7 +243,9 @@ fn check_authority_refs(
             "governance_ref does not match AuthoringContext.governance_record_id",
         ));
     }
-    let consent = descriptor["privacy_export_ref"].as_str().unwrap_or_default();
+    let consent = descriptor["privacy_export_ref"]
+        .as_str()
+        .unwrap_or_default();
     let consent_granted = ctx
         .consents
         .iter()
