@@ -84,19 +84,17 @@ function chunkOutput(bytes, start, end, counter) {
   let cv = Uint32Array.from(IV);
   const total = end - start;
   const blockCount = Math.max(1, Math.ceil(total / BLOCK_LEN));
-  for (let blockIndex = 0; blockIndex < blockCount; blockIndex += 1) {
+  for (let blockIndex = 0; blockIndex < blockCount - 1; blockIndex += 1) {
     const offset = start + blockIndex * BLOCK_LEN;
-    const length = Math.min(BLOCK_LEN, Math.max(0, end - offset));
-    const words = readBlockWords(bytes, offset, length);
-    const flags =
-      (blockIndex === 0 ? CHUNK_START : 0) |
-      (blockIndex === blockCount - 1 ? CHUNK_END : 0);
-    if (blockIndex === blockCount - 1) {
-      return { cv, words, counter, blockLen: length, flags };
-    }
+    const words = readBlockWords(bytes, offset, BLOCK_LEN);
+    const flags = blockIndex === 0 ? CHUNK_START : 0;
     cv = compress(cv, words, counter, BLOCK_LEN, flags).subarray(0, 8);
   }
-  throw new Error("unreachable chunk state");
+  const lastBlock = blockCount - 1;
+  const offset = start + lastBlock * BLOCK_LEN;
+  const length = Math.min(BLOCK_LEN, Math.max(0, end - offset));
+  const flags = (lastBlock === 0 ? CHUNK_START : 0) | CHUNK_END;
+  return { cv, words: readBlockWords(bytes, offset, length), counter, blockLen: length, flags };
 }
 
 function parentOutput(left, right) {
@@ -116,9 +114,16 @@ function chainingValue(output) {
   ).subarray(0, 8);
 }
 
-// Compute the 32-byte unkeyed BLAKE3 digest of `input` (Uint8Array).
+// Compute the 32-byte unkeyed BLAKE3 digest of `input` (Uint8Array or ArrayBuffer).
 export function blake3(input) {
-  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  let bytes;
+  if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (input instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input);
+  } else {
+    throw new TypeError("blake3 input must be a Uint8Array or ArrayBuffer");
+  }
   const chunkCount = Math.max(1, Math.ceil(bytes.length / CHUNK_LEN));
   const stack = [];
   for (let counter = 0; counter < chunkCount - 1; counter += 1) {

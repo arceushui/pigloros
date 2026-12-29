@@ -21,7 +21,7 @@ import {
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const SOCIETY_TRUST = "0.6";
 const CALIBRATION_DISCLOSURE =
-  "Starter templates never author calibration claims. Calibration Reports are derived by the host only from resolved predictions.";
+  "Example template only — not real-world predictive truth. Starter templates never author calibration claims; Calibration Reports are derived by the host only from resolved predictions.";
 
 // A new ULID, for a society that takes part in a room.
 function newUlid() {
@@ -57,7 +57,15 @@ function startFrom(ctx, kind, empty, request, fill, place) {
       }
     }
   });
-  return chooser;
+  return {
+    element: chooser,
+    reset() {
+      // Advance the turn counter so any in-flight earlier revision read is ignored.
+      turn();
+      chooser.value = "";
+      replace(place);
+    },
+  };
 }
 
 function saved(ctx, chooser, data, status) {
@@ -125,7 +133,10 @@ function starterWorldSection(ctx, forms) {
         h("p", { class: "hint digest" }, `Template digest: ${bundle.template_digest}`),
       );
     } catch (error) {
-      replace(status, h("p", { role: "alert", class: "problem" }, error.message));
+      replace(
+        status,
+        h("p", { role: "alert", class: "problem" }, h("span", { "aria-hidden": "true" }, "⚠ "), error.message),
+      );
     }
   };
 
@@ -181,8 +192,7 @@ function roomForm(ctx) {
   const read = h("div", {});
   const fill = (descriptor, resetSource = false) => {
     if (resetSource) {
-      source.value = "";
-      replace(read);
+      source.reset();
     }
     tick.value = descriptor.tick_duration_ms;
     ticks.value = descriptor.max_ticks;
@@ -195,7 +205,10 @@ function roomForm(ctx) {
     conditions.set(
       descriptor.initial_conditions.map((each) => ({ ...each, value: fromMicro(each.value_micro) })),
     );
-    if (descriptor.privacy_export_ref) {
+    if (
+      descriptor.privacy_export_ref &&
+      [...consent.options].some((option) => option.value === descriptor.privacy_export_ref)
+    ) {
       consent.value = descriptor.privacy_export_ref;
     }
   };
@@ -208,8 +221,8 @@ function roomForm(ctx) {
     read,
   );
   // A room that starts from nothing gets its own seed.
-  source.addEventListener("change", () => {
-    if (source.value === "") {
+  source.element.addEventListener("change", () => {
+    if (source.element.value === "") {
       seed.value = newSeed();
     }
   });
@@ -243,13 +256,13 @@ function roomForm(ctx) {
         governance_ref: context?.governance_record_id,
         privacy_export_ref: consent.value,
       };
-      const from = chosenThing(ctx, "room", source);
+      const from = chosenThing(ctx, "room", source.element);
       const spec = from
         ? requests.deriveRoom(from.id, from.revision, descriptor)
         : requests.createRoom(descriptor);
       const room = await change(ctx, spec, "Save a Scenario Room", status);
       if (room) {
-        source.value = thingKey(room);
+        source.element.value = thingKey(room);
         done(
           status,
           "committed",
@@ -257,7 +270,7 @@ function roomForm(ctx) {
         );
       }
     },
-    field("Start from", source),
+    field("Start from", source.element),
     read,
     field("Tick length in milliseconds", tick),
     field("Number of Ticks", ticks),
@@ -295,8 +308,7 @@ function preferenceForm(ctx) {
   const read = h("div", {});
   const fill = (preference, resetSource = false) => {
     if (resetSource) {
-      source.value = "";
-      replace(read);
+      source.reset();
     }
     weights.set(
       preference.weights.map((each) => ({ dimension: each.dimension, weight: fromMicro(each.weight_micro) })),
@@ -314,7 +326,7 @@ function preferenceForm(ctx) {
     "Preference",
     "Save Preference",
     async (status) => {
-      const from = chosenThing(ctx, "preference", source);
+      const from = chosenThing(ctx, "preference", source.element);
       const value = {
         schema_version: 1,
         weights: weights.read().map(({ dimension, weight }) => ({
@@ -325,10 +337,10 @@ function preferenceForm(ctx) {
       };
       const preference = await change(ctx, requests.createPreference(value), "Save a Preference", status);
       if (preference) {
-        saved(ctx, source, preference, status);
+        saved(ctx, source.element, preference, status);
       }
     },
-    field("Start from", source),
+    field("Start from", source.element),
     read,
     weights.element,
   );
@@ -342,12 +354,11 @@ function optionForm(ctx) {
     [{}, {}],
   );
   const read = h("div", {});
-  // Coordinates are not edited here, so a derived revision keeps those it had.
+  // Coordinates are not edited here, so a derived revision or starter world keeps those it had.
   let places = new Map();
   const fill = (spec, resetSource = false) => {
     if (resetSource) {
-      source.value = "";
-      replace(read);
+      source.reset();
     }
     places = new Map(spec.options.map((option) => [option.key, option.coordinates]));
     options.set(
@@ -367,11 +378,16 @@ function optionForm(ctx) {
     fill,
     read,
   );
+  source.element.addEventListener("change", () => {
+    if (source.element.value === "") {
+      places = new Map();
+    }
+  });
   const element = form(
     "OptionSpec",
     "Save OptionSpec",
     async (status) => {
-      const from = chosenThing(ctx, "option-spec", source);
+      const from = chosenThing(ctx, "option-spec", source.element);
       const value = {
         schema_version: 1,
         options: options.read().map(({ key, label, tags, lean }) => ({
@@ -379,16 +395,16 @@ function optionForm(ctx) {
           label,
           tags: tags.split(",").map((tag) => tag.trim()).filter(Boolean),
           ...(lean !== "" && { lean_hint_micro: micro(lean, "A lean hint") }),
-          ...(from && places.get(key) && { coordinates: places.get(key) }),
+          ...(places.get(key) && { coordinates: places.get(key) }),
         })),
         ...(from && { parent: { id: from.id, revision: from.revision } }),
       };
       const spec = await change(ctx, requests.createOptionSpec(value), "Save an OptionSpec", status);
       if (spec) {
-        saved(ctx, source, spec, status);
+        saved(ctx, source.element, spec, status);
       }
     },
-    field("Start from", source),
+    field("Start from", source.element),
     read,
     options.element,
   );

@@ -1,6 +1,12 @@
 // Curated offline starter-world gallery and closed StarterWorldTemplateV1 verification.
 
-import { astToPlain, parseStrictJson, StarterWorldError, templateBodyDigest } from "./cbor.js";
+import {
+  astToPlain,
+  compareByteArrays,
+  parseStrictJson,
+  StarterWorldError,
+  templateBodyDigest,
+} from "./cbor.js";
 
 export const MAX_TEMPLATE_BYTES = 131072;
 export const TEMPLATE_SCHEMA_VERSION = 1;
@@ -41,15 +47,7 @@ function expectString(map, key, context) {
 }
 
 function compareUtf8Bytes(left, right) {
-  const a = UTF8.encode(left);
-  const b = UTF8.encode(right);
-  const limit = Math.min(a.length, b.length);
-  for (let i = 0; i < limit; i += 1) {
-    if (a[i] !== b[i]) {
-      return a[i] - b[i];
-    }
-  }
-  return a.length - b.length;
+  return compareByteArrays(UTF8.encode(left), UTF8.encode(right));
 }
 
 function parseRequiredPlugins(value) {
@@ -156,6 +154,9 @@ function parseHeader(value, computedDigest) {
 
 // Parse, validate, and digest-verify raw StarterWorldTemplateV1 JSON text.
 export function parseAndVerifyTemplate(rawText) {
+  if (typeof rawText !== "string") {
+    throw new StarterWorldError("invalid-json", "template input must be a string");
+  }
   const byteLen = UTF8.encode(rawText).length;
   if (byteLen > MAX_TEMPLATE_BYTES) {
     throw new StarterWorldError(
@@ -165,6 +166,10 @@ export function parseAndVerifyTemplate(rawText) {
   }
   const rootValue = parseStrictJson(rawText);
   const root = expectExactObject(rootValue, ["header", "body"], "template");
+  const headerValue = root.get("header");
+  if (headerValue instanceof Map && headerValue.get("schema_version") !== TEMPLATE_SCHEMA_VERSION) {
+    throw new StarterWorldError("unsupported-template-version", "header.schema_version must be 1");
+  }
   const bodyValue = root.get("body");
   const bodyMap = expectExactObject(
     bodyValue,
@@ -182,7 +187,7 @@ export function parseAndVerifyTemplate(rawText) {
     "body.scenario_room_template",
   );
   const computedDigest = templateBodyDigest(bodyValue);
-  const header = parseHeader(root.get("header"), computedDigest);
+  const header = parseHeader(headerValue, computedDigest);
   return {
     header,
     body: {
@@ -233,7 +238,6 @@ export function listGallery() {
       template_digest: template.header.template_digest,
       required_plugins: template.body.required_plugins,
       rawJson: spec.rawJson,
-      template,
     };
   });
 }

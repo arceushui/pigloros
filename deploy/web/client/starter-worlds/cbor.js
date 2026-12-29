@@ -112,8 +112,22 @@ export function parseStrictJson(text) {
             throw new StarterWorldError("invalid-json", "invalid escape character");
         }
       } else {
-        out += text[pos];
-        pos += 1;
+        if (code >= 0xd800 && code <= 0xdbff) {
+          if (pos + 1 >= len) {
+            throw new StarterWorldError("invalid-json", "unpaired high surrogate");
+          }
+          const low = text.charCodeAt(pos + 1);
+          if (low < 0xdc00 || low > 0xdfff) {
+            throw new StarterWorldError("invalid-json", "unpaired high surrogate");
+          }
+          out += text.slice(pos, pos + 2);
+          pos += 2;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          throw new StarterWorldError("invalid-json", "unpaired low surrogate");
+        } else {
+          out += text[pos];
+          pos += 1;
+        }
       }
     }
     throw new StarterWorldError("invalid-json", "unterminated string");
@@ -345,7 +359,7 @@ function encodeTstr(text) {
   return out;
 }
 
-function compareByteArrays(left, right) {
+export function compareByteArrays(left, right) {
   const limit = Math.min(left.length, right.length);
   for (let i = 0; i < limit; i += 1) {
     if (left[i] !== right[i]) {
