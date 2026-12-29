@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=PiglorOS
+Exec=/usr/bin/piglor-open-client
+Icon=firefox
+Terminal=false

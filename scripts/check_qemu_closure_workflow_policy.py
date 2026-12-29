@@ -40,7 +40,7 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_a
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
     "scripts/qemu_timeout_proof.py": "503e70fda573694d2188b8acb3fb37f7ab086bcdc215d5589d15fd9426323def",
-    "scripts/check_asan_ci_policy.py": "7e4e6c0baefa795bb75059758ecdf8e6ef7ecab64af6fc0ece48080ecb2e20b9",
+    "scripts/check_asan_ci_policy.py": "2c9d75d0c30f88f0d98d85e767c2cf636fba26ae630ecdf286dac4e0ccaba46f",
     "scripts/ci_stage_policy.py": "d93e1e1de9f6c8ca814c8d3a292952613cef1c9af84fae9ac9dd69116c02568f",
     "scripts/check_owner_runtime_custody_policy.py": "197909dece41e34e1f7c04cfc4eccbc69c4648a8b47e5d7b791c268a0814cd90",
     "scripts/install-pinned-nix.sh": "7c569d190b58481aa073f4bbe0ad2bb96b0a480dbaed8b1b15d1b41799ac0bf2",
@@ -58,7 +58,7 @@ PRODUCER_SHA256 = {
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/rust-programs.nix": "7be967176752bff8f7ebd1dda289f7cded69c9bb475cbc28a3c7f6da40b400a4",
     "deploy/nixos/qemu-evidence/guest.nix": "a3d491ff02147bb384f2ac83341e3934566b7dc33629d73f8e810df2b101dbb2",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "3ba78b461f2781a963c78900b6f6330a44a73fef0be40b7b5e19ec9f78b68637",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "ac5fff6813085f22cd8f3ca2709f85ab92ad2754b282e3cda26aa32be4353ff8",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
