@@ -249,30 +249,30 @@ fn sqlite_classified_commands_fail_whole_when_the_key_service_stops() -> TestRes
 
 /// An imported Fork of an owned Timeline is sealed as a whole, and a second
 /// import of it opens what the first one stored.
-fn an_import_fails_whole<S>(store: S, reopens: bool) -> TestResult
+fn an_import_fails_whole<S>(store: S) -> TestResult
 where
     S: Port + KeyedStoreV1 + ForkAttributionIssuerPolicyInstallationPortV1,
 {
     let mut store = store;
     let world = World::new(Shape::Mixed, true)?;
     let built = world.build(&crate::fae1_fixture::Spec::default())?;
-    world.seed_owned_destination(&mut store)?;
+    world.seed_sealed_destination(&mut store)?;
     pin_policy(&mut store, &built.policy)?;
     let import = |store: &mut S| store.import_verified(&request_for(&world, &built));
     let (_, refused) = fails_whole(&mut store, seen, import)?;
     assert!(!refused.is_empty());
     let (_, refused) = fails_whole(&mut store, seen, import)?;
-    assert_eq!(!refused.is_empty(), reopens);
+    assert!(!refused.is_empty());
     Ok(())
 }
 
 #[test]
 fn a_memory_import_fails_whole_when_the_key_service_stops() -> TestResult {
-    an_import_fails_whole(MemoryStore::new(), false)
+    an_import_fails_whole(MemoryStore::new())
 }
 
 #[cfg(feature = "sqlite")]
 #[test]
 fn a_sqlite_import_fails_whole_when_the_key_service_stops() -> TestResult {
-    an_import_fails_whole(SqliteStore::open_in_memory()?, true)
+    an_import_fails_whole(SqliteStore::open_in_memory()?)
 }

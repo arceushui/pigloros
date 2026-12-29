@@ -800,7 +800,7 @@ where
     let shape = Shape::Mixed;
     let world = World::new(shape, true)?;
     let built = world.build(&Spec::default())?;
-    world.seed_owned_destination(&mut store)?;
+    world.seed_sealed_destination(&mut store)?;
     pin_policy(&mut store, &built.policy)?;
     store.import_verified(&request_for(&world, &built))?;
     let child = world.child_at(0)?.id;

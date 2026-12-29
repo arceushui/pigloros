@@ -6729,13 +6729,19 @@ fn the_gateway_revision_owner_erases_the_subjects_revisions_before_the_cache_sig
     for command in host.command_sender()?.dispatched_owner_commands(request)? {
         outbox.push(class_of(command.destruction.owner)?);
     }
+    // The payload and the host record share one rank, so the ids of this run
+    // decide which of the two comes first.
+    outbox
+        .get_mut(2..4)
+        .ok_or("a short outbox")?
+        .sort_unstable();
     assert_eq!(
         outbox,
         [
             "key-registry",
             "gateway-revision",
-            "timeline-payload",
             "host-record",
+            "timeline-payload",
             "client-cache-signal",
             "local-backup-inventory",
             "local-replica",
