@@ -754,17 +754,16 @@ impl Gateway {
         // The actor gets a person key only for a commit that appends, so a
         // retry or a refusal needs none. The store worker decides it without
         // writing.
-        let deciding = (
-            state.clone(),
-            admission.clone(),
-            command.clone(),
-            limits.clone(),
-        );
+        // Each clone is its own binding, so that all of them move into the
+        // closure and none lives to the end of this function.
+        let dry_state = state.clone();
+        let dry_admission = admission.clone();
+        let dry_command = command.clone();
+        let dry_limits = limits.clone();
         let appends = self
             .counterfactual_command(move |host| {
-                let (state, admission, command, limits) = deciding;
-                Ok(state.commit_with(|ledger| {
-                    commit_admitted_appends(host, &admission, ledger, &limits, &command)
+                Ok(dry_state.commit_with(|ledger| {
+                    commit_admitted_appends(host, &dry_admission, ledger, &dry_limits, &dry_command)
                 }))
             })
             .await?;
