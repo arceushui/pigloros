@@ -193,6 +193,26 @@ mod sqlite {
         Ok(())
     }
 
+    /// The node and edge rows of the dependency graph have no column for
+    /// content in clear, so a page reads neither: a read of one would fail.
+    #[test]
+    fn a_page_reads_no_row_of_the_dependency_graph() -> TestResult {
+        let file = FileStoreV1::new(3)?;
+        for table in [
+            "counterfactual_dependency_nodes",
+            "counterfactual_dependency_edges",
+        ] {
+            file.other.execute_batch(&format!(
+                "DROP TABLE IF EXISTS {table};
+                 CREATE TABLE {table} (unreadable);
+                 INSERT INTO {table} VALUES (x'00');"
+            ))?;
+        }
+        let read = pages(|after| file.store.stored_rows_page(file.owned, after, 8, 1 << 20))?;
+        sealed_pages(&read, 1, file.person);
+        Ok(())
+    }
+
     /// A database need not have every listed table.
     #[test]
     fn a_table_that_the_database_lacks_holds_no_rows() -> TestResult {

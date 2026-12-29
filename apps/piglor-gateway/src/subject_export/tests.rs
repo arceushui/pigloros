@@ -5,11 +5,14 @@
 //! is a consent-bound decision and a `decision-preview.create` one is on the
 //! root chain, and the `ExecutorStore::Host` store worker.
 
+use std::io::Write as _;
+
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use piglor_ledger::LedgerView;
 use pos_core::{
     subject_exports_timeline, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
-    PrincipalRefV1, TimelineId, MAX_AUTHORIZATION_DENIALS_PER_READ,
+    CanonicalBytes, EventDraft, Kind, PrincipalRefV1, TimelineId,
+    MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::ErasureCoordinatorCompositionV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -554,4 +557,79 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() {
     };
     assert_eq!(outcome, "Gateway(StoreExecutorClosed)");
     drop(gateway);
+}
+
+/// Append `count` small Events to new roots of the fixture actor, at most
+/// 8,192 to each.
+async fn append_notes(gateway: &Gateway, count: usize) {
+    let draft = EventDraft::new(
+        EntityId::new(),
+        Kind::new("note.kept"),
+        CanonicalBytes::from_vec(vec![7]),
+    );
+    let mut left = count;
+    while left > 0 {
+        let drafts = vec![draft.clone(); left.min(8_192)];
+        left -= drafts.len();
+        let root = owned_export_root(gateway).await;
+        gateway
+            .store
+            .subject_export_command(move |host| {
+                Ok(host
+                    .command_sender()
+                    .and_then(|mut commands| commands.append(root, &drafts)))
+            })
+            .await
+            .must()
+            .must()
+            .must();
+    }
+}
+
+/// An export of sealed Events is admitted and built. With
+/// `PIGLOROS_MEASURE_LARGEST` set, it grows until a limit refuses it, and the
+/// times are printed.
+#[tokio::test]
+async fn an_export_of_sealed_events_is_built_within_its_budget() {
+    let measured = std::env::var_os("PIGLOROS_MEASURE_LARGEST").is_some();
+    let counts: &[usize] = if measured {
+        &[8_192, 16_384, 32_768, 65_536, 131_072]
+    } else {
+        &[64]
+    };
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    let mut held = 0;
+    for &count in counts {
+        append_notes(&gateway, count - held).await;
+        held = count;
+        let key = format!("k-{count}");
+        let permit = consented(&gateway).await;
+        let started = Instant::now();
+        let admitted = gateway.admit_subject_export(permit, &key, EVENTS).await;
+        let admitting = started.elapsed();
+        let mut reading = Duration::ZERO;
+        let mut read = Err("not admitted".to_owned());
+        if let Ok(receipt) = &admitted {
+            let permit = rooted(&gateway).await;
+            let started = Instant::now();
+            read = admitted_export(
+                gateway
+                    .read_subject_export(permit, receipt.export_id, None)
+                    .await,
+            )
+            .map(drop);
+            reading = started.elapsed();
+        }
+        writeln!(
+            std::io::stderr().lock(),
+            "export of {count} Events: admit {admitting:?} {:?}, first page {reading:?} {read:?}",
+            admitted.as_ref().err(),
+        )
+        .must();
+        if !measured {
+            assert_eq!(read, Ok(()));
+        }
+    }
+    gateway.shutdown().await.must();
 }

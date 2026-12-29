@@ -667,6 +667,27 @@ async fn a_room_with_an_unrelated_agent_runs_its_member_to_completion() -> TestR
     lab.close().await
 }
 
+/// A restart in the middle of the final check loses what the check had read.
+/// It starts again and passes, and a request is answered between two of its
+/// commands.
+#[tokio::test]
+async fn a_final_check_restarted_midway_passes_again() -> TestResult {
+    let lab = lab().await?;
+    {
+        let mut first = lab.member(Script::default());
+        admit(&mut first).await;
+        while let SuffixOutcomeV1::Paused { .. } = must(first.suffix_step().await) {}
+        first.read_graph_in(1);
+        let unfinished = Ok(RecordedGraphCheckV1::Unfinished);
+        assert_eq!(first.verify_recorded_graph().await, unfinished);
+        assert!(lab.gateway.store.root_count(64).await.is_ok());
+        assert_eq!(first.verify_recorded_graph().await, unfinished);
+        drop(first);
+    }
+    resume(&lab).await;
+    lab.close().await
+}
+
 #[tokio::test]
 async fn a_member_restarted_mid_suffix_seals_one_result() -> TestResult {
     assert_one_result_after_restarts(lab().await?).await?;
