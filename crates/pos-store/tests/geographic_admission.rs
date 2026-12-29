@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use crate::failing_keys::{fails_whole, KeyedStoreV1};
 use pos_core::{
     geo_admission::{
         GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
@@ -972,4 +973,38 @@ fn sqlite_rejects_an_orphaned_geographic_snapshot_before_deduplication() {
         error,
         pos_core::CoreError::GeographicAdmissionValidationFailed
     ));
+}
+
+/// A key service that stops at any step of an admission, or of its repeat,
+/// leaves the Timeline as it was.
+fn assert_admissions_fail_whole<S>(mut store: S)
+where
+    S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore + KeyedStoreV1,
+{
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "stopping-keys", entity).id();
+    pair_state(&mut store, timeline, entity, initial_admission_state());
+    let head = |store: &S| -> Result<Seq, Box<dyn std::error::Error>> {
+        Ok(store.protected_logical_head(timeline)?)
+    };
+    let admit =
+        |store: &mut S| store.admit_geo_location(request(timeline, entity, ([4; 32], [5; 32])));
+    for expected in [Seq::from_u64(1), Seq::from_u64(1)] {
+        let (_, refused) = fails_whole(&mut store, head, admit).test_ok();
+        assert!(!refused.is_empty());
+        assert_eq!(head(&store).test_ok(), expected);
+    }
+}
+
+#[test]
+fn a_memory_admission_fails_whole_when_the_key_service_stops() {
+    assert_admissions_fail_whole(MemoryStore::new());
+}
+
+#[test]
+fn a_sqlite_admission_fails_whole_when_the_key_service_stops() {
+    assert_admissions_fail_whole(SqliteStore::open_in_memory().test_ok());
 }

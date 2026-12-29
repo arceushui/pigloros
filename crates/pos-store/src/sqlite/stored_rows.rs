@@ -182,9 +182,10 @@ fn decode_key(mut bytes: &[u8]) -> Option<Vec<Value>> {
     let mut key = Vec::new();
     while let Some((&kind, rest)) = bytes.split_first() {
         let (length, rest) = rest.split_first_chunk::<4>()?;
-        let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-        let value = rest.get(..length)?.to_vec();
-        bytes = rest.get(length..)?;
+        let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
+        let (value, rest) = rest.split_at_checked(length)?;
+        let value = value.to_vec();
+        bytes = rest;
         key.push(match kind {
             INTEGER_KEY => Value::Integer(i64::from_be_bytes(value.try_into().ok()?)),
             TEXT_KEY => Value::Text(String::from_utf8(value).ok()?),

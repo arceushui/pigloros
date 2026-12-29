@@ -1155,4 +1155,87 @@ mod tests {
         assert_eq!(store.read_committed(child, head)?, committed);
         Ok(())
     }
+
+    /// One column of one fork table row, or of one Event of the child, holds a
+    /// value of the wrong type.
+    const WRONG_TYPES: [(&str, &str, &str); 10] = [
+        ("events", "event_id", "x'00'"),
+        ("events", "seq", "'x'"),
+        ("fork_append_operations", "operation_id", "'x'"),
+        ("fork_append_operations", "fop1_cbor", "1"),
+        ("fork_append_operations", "key_person", "x'00'"),
+        ("fork_append_operations", "key_epoch", "'x'"),
+        ("fork_append_operations", "child_id", "x'00'"),
+        ("fork_intervention_admissions", "fia1_cbor", "1"),
+        ("fork_intervention_admissions", "key_person", "x'00'"),
+        ("fork_intervention_admissions", "key_epoch", "'x'"),
+    ];
+
+    #[test]
+    fn a_fork_row_of_the_wrong_type_is_refused() -> Fallible<()> {
+        for (table, column, value) in WRONG_TYPES {
+            let (_directory, mut store, world, built) = fixture(Shape::Mixed)?;
+            let child = world.child_at(0)?.id;
+            let operation: Vec<u8> = store.conn.query_row(
+                "SELECT operation_id FROM fork_append_operations LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let operation = pos_core::Hash::from_bytes(<[u8; 32]>::try_from(operation.as_slice())?);
+            let intervention: String = store.conn.query_row(
+                "SELECT event_id FROM fork_intervention_admissions LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let intervention = super::super::parse_event_id(&intervention)?;
+            let of_child = if table == "events" {
+                format!("WHERE timeline_id = '{child}'")
+            } else {
+                String::new()
+            };
+            store.conn.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 PRAGMA foreign_keys = OFF;
+                 UPDATE {table} SET {column} = {value}
+                 WHERE rowid = (SELECT min(rowid) FROM {table} {of_child})"
+            ))?;
+            let sealer = store.sealer();
+            let change = format!("{table}.{column}");
+            assert!(store.read_fork_event_suffix(child, 1).is_err(), "{change}");
+
+            let mut clock = ScriptedGuardMonotonicSourceV1::new([Duration::ZERO]);
+            let start = clock.mark();
+            let limits = ForkReplayReadLimitsV1::new(1, 1_024, 1_024, 1 << 20, 30_000_000)?;
+            let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
+            let protected = store.read_fork_event_suffix_in_transaction_with_context(
+                child,
+                1,
+                AuthorityValidatorV1::CodeTwoAware,
+                &mut NativeReadContextV1::protected(&mut budget),
+            );
+            assert!(protected.is_err(), "{change}");
+
+            let appended =
+                super::super::sqlite_fork_append_operation(&store.conn, &sealer, operation);
+            let admitted = super::super::sqlite_intervention_admission(
+                &store.conn,
+                &sealer,
+                child,
+                intervention,
+            );
+            // Each table's own reader refuses its row, except where the
+            // change only moves the row out of that reader's reach.
+            if table == "fork_append_operations" && column != "operation_id" {
+                assert!(appended.is_err(), "{change}: {appended:?}");
+            }
+            if table == "fork_intervention_admissions" {
+                assert!(admitted.is_err(), "{change}: {admitted:?}");
+            }
+            assert!(
+                store.import_verified(&request_for(&world, &built)).is_err(),
+                "{change}"
+            );
+        }
+        Ok(())
+    }
 }

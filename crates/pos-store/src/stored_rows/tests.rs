@@ -129,8 +129,19 @@ mod sqlite {
         let open = file.page(file.clear)?;
         assert!(open.clear);
         assert!(open.keys.is_empty());
-        for cursor in [&[][..], &[0, 1]] {
-            assert!(read(Some(cursor), 8, 1 << 20).is_err());
+        for cursor in [
+            &[][..],
+            // Cut short in a length, and longer than what follows.
+            &[0, 1],
+            &[0, 1, 0, 0, 0, 9],
+            // An integer of one byte, text that isn't UTF-8, an unknown kind.
+            &[0, 0, 0, 0, 0, 1, 7],
+            &[0, 1, 0, 0, 0, 1, 0xff],
+            &[0, 9, 0, 0, 0, 0],
+            // One value for the two columns of the key.
+            &[0, 2, 0, 0, 0, 0],
+        ] {
+            assert!(read(Some(cursor), 8, 1 << 20).is_err(), "{cursor:?}");
         }
         file.other
             .execute("UPDATE events SET payload = x'00'", [])?;
@@ -163,6 +174,22 @@ mod sqlite {
         }
         assert_eq!(pages.len(), 3);
         assert_eq!(pages.iter().filter(|page| page.clear).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_cannot_resume_after_a_key_that_is_no_key() -> TestResult {
+        let file = FileStoreV1::new(3)?;
+        file.other.execute(
+            "UPDATE events SET seq = 1.5 WHERE timeline_id = ?1 AND seq = 1",
+            [file.owned.to_string()],
+        )?;
+        let first = file.store.stored_rows_page(file.owned, None, 1, 1 << 20)?;
+        let next = first.next.ok_or("one page")?;
+        let resumed = file
+            .store
+            .stored_rows_page(file.owned, Some(&next), 1, 1 << 20);
+        assert!(resumed.is_err());
         Ok(())
     }
 

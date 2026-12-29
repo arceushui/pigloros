@@ -1,3 +1,4 @@
+use crate::failing_keys::{fails_whole, KeyedStoreV1};
 use ciborium::value::Value;
 use pos_core::{
     clock::AdmissionClock,
@@ -2570,4 +2571,44 @@ fn sqlite_a_stale_or_unattached_handle_admits_no_geo_cell() {
     let accepted = binder.admit(request(timeline, entity)).test_ok();
     assert!(accepted.is_accepted());
     assert_eq!(accepted.event_seq(), Some(Seq::from_u64(1)));
+}
+
+/// A key service that stops at any step of a cell admission, or of its repeat,
+/// leaves the Timeline as it was.
+fn assert_cells_fail_whole<S>(mut store: S)
+where
+    S: EventStore
+        + GeographicAdmissionAdmin
+        + GeographicAdmissionStore
+        + GeoLocationAdmissionStore
+        + KeyedStoreV1,
+{
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "stopping-keys-cell", entity).id();
+    store
+        .install_geo_cell_admission_fence(timeline, entity, admission_fence(timeline, entity, 13))
+        .test_ok();
+    let head = |store: &S| -> Result<pos_core::Seq, Box<dyn std::error::Error>> {
+        Ok(store.protected_logical_head(timeline)?)
+    };
+    let admit = |store: &mut S| store.admit(request(timeline, entity));
+    for expected in [pos_core::Seq::from_u64(1), pos_core::Seq::from_u64(1)] {
+        let (_, refused) = fails_whole(&mut store, head, admit).test_ok();
+        assert!(!refused.is_empty());
+        assert_eq!(head(&store).test_ok(), expected);
+    }
+}
+
+#[test]
+fn a_memory_cell_admission_fails_whole_when_the_key_service_stops() {
+    assert_cells_fail_whole(MemoryStore::new());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_cell_admission_fails_whole_when_the_key_service_stops() {
+    assert_cells_fail_whole(SqliteStore::open_in_memory().test_ok());
 }

@@ -247,6 +247,9 @@ pub mod owner_subject_field_read;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod owner_subject_seed;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod person_faults;
 mod person_tables;
 mod pipeline_admission;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux

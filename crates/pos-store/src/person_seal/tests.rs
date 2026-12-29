@@ -1,8 +1,6 @@
 //! The store's side of sealing, its key rows and what its Timelines do with
 //! them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use pos_core::store::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, AppendOrDuplicateOutcome, EventReadBounds,
     SeqRange,
@@ -18,11 +16,14 @@ use pos_core::{
 use pos_core::{ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1};
 
 use super::*;
+use crate::fae1_fixture::{pin_policy, request_for, Port, Shape, Spec, World, PARENT_CUT};
+use crate::failing_keys::FailingKeysV1;
 use crate::person_seal_test_support::TestPersonKeyServiceV1;
 use crate::{
-    ForkEventAuthorityErrorV1, ForkEventProvenanceAuthorityPortV1, ForkReplayAuthorityReadErrorV1,
-    ForkReplayAuthorityReadPortV1, ForkReplayLineageReadErrorV1, ForkReplayReadBudgetV1,
-    ForkReplayReadLimitsV1,
+    ForkAttributionIssuerPolicyInstallationPortV1, ForkEventAuthorityErrorV1,
+    ForkEventProvenanceAuthorityPortV1, ForkManifestPublicationErrorV1,
+    ForkReplayAuthorityReadErrorV1, ForkReplayAuthorityReadPortV1, ForkReplayLineageReadErrorV1,
+    ForkReplayReadBudgetV1, ForkReplayReadLimitsV1,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -645,41 +646,6 @@ fn a_sqlite_suffix_read_names_the_key_state() -> TestResult {
     a_suffix_read_names_the_key_state(SqliteStore::open_in_memory()?)
 }
 
-/// A key service that answers a number of calls and then can't be reached.
-struct FailingKeysV1 {
-    left: AtomicUsize,
-}
-
-impl FailingKeysV1 {
-    fn take(&self) -> Result<(), PersonSealErrorV1> {
-        self.left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .map(drop)
-            .or(Err(PersonSealErrorV1::Unavailable))
-    }
-}
-
-impl PersonSealPortV1 for FailingKeysV1 {
-    fn person_key(
-        &self,
-        person: EntityId,
-        epoch: Option<u64>,
-        row: Option<&ResidentKeyRowV1>,
-    ) -> Result<PersonKeyRefV1, PersonSealErrorV1> {
-        self.take()
-            .and_then(|()| TestPersonKeyServiceV1.person_key(person, epoch, row))
-    }
-
-    fn lend(
-        &self,
-        key: &PersonKeyRefV1,
-    ) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
-        self.take().and_then(|()| TestPersonKeyServiceV1.lend(key))
-    }
-}
-
 type ReplayRead = Result<Vec<Event>, ForkReplayLineageReadErrorV1>;
 
 /// The limits, the clock and the bounds of one complete Event read.
@@ -696,7 +662,8 @@ fn complete_read(
 }
 
 /// The key service can stop answering between any two steps of a complete
-/// Event read. The read then fails as a whole, at the latest when it opens.
+/// Event read. The read then fails as a whole, at the latest when it opens,
+/// and names what the service said: erased or unavailable, not corrupt.
 fn replay_reads_fail_when_the_key_service_stops<S: SealingStoreV1>(
     mut store: S,
     read: impl Fn(&S, TimelineId) -> Result<ReplayRead, Box<dyn std::error::Error>>,
@@ -704,20 +671,33 @@ fn replay_reads_fail_when_the_key_service_stops<S: SealingStoreV1>(
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let (root, _) = owned_root(&mut store, EntityId::new())?;
     let child = store.fork(root, Seq::from_u64(1), "child")?.id();
-    let mut refused = Vec::new();
-    let mut answered = 0;
-    for calls in 0..64 {
-        let left = AtomicUsize::new(calls);
-        store.serve_person_keys(Some(Arc::new(FailingKeysV1 { left })))?;
-        let outcome = read(&store, child)?;
-        match outcome {
-            Ok(events) => answered = events.len(),
-            Err(error) => refused.push(error),
+    let unavailable = ForkReplayLineageReadErrorV1::ContainmentUnavailable;
+    let frozen = ForkReplayLineageReadErrorV1::AccessFrozen;
+    let opening =
+        ForkReplayLineageReadErrorV1::Read(ForkReplayAuthorityReadErrorV1::CorruptAuthority);
+    for (failure, allowed) in [
+        (PersonSealErrorV1::Unavailable, vec![unavailable]),
+        (PersonSealErrorV1::KeyNotActive, vec![frozen]),
+        // A refusal is neither: it shows up as corrupt where a row is opened.
+        (PersonSealErrorV1::Refused, vec![unavailable, opening]),
+    ] {
+        let mut refused = Vec::new();
+        let mut answered = 0;
+        for calls in 0..64 {
+            store.serve_person_keys(Some(Arc::new(FailingKeysV1::new(calls, failure))))?;
+            let outcome = read(&store, child)?;
+            match outcome {
+                Ok(events) => answered = events.len(),
+                Err(error) => refused.push(error),
+            }
         }
+        assert_eq!(answered, 1);
+        assert!(
+            allowed.iter().all(|error| refused.contains(error))
+                && refused.iter().all(|error| allowed.contains(error)),
+            "{failure:?}: {refused:?}"
+        );
     }
-    assert_eq!(answered, 1);
-    let opening = ForkReplayAuthorityReadErrorV1::CorruptAuthority;
-    assert!(refused.contains(&ForkReplayLineageReadErrorV1::Read(opening)));
     Ok(())
 }
 
@@ -745,4 +725,46 @@ fn a_sqlite_replay_read_fails_when_the_key_service_stops() -> TestResult {
         )?;
         result
     })
+}
+
+/// A committed publication of an owned Fork reads only while the keys of its
+/// history can be used.
+fn a_publication_read_names_the_key_state<S>(mut store: S) -> TestResult
+where
+    S: SealingStoreV1 + Port + ForkAttributionIssuerPolicyInstallationPortV1,
+{
+    let shape = Shape::Mixed;
+    let world = World::new(shape, true)?;
+    let built = world.build(&Spec::default())?;
+    world.seed_destination(&mut store)?;
+    pin_policy(&mut store, &built.policy)?;
+    store.import_verified(&request_for(&world, &built))?;
+    let child = world.child_at(0)?.id;
+    let head = PARENT_CUT + shape.events();
+    assert!(store.read_committed(child, head).is_ok());
+    for (failure, expected) in [
+        (
+            PersonSealErrorV1::Unavailable,
+            ForkManifestPublicationErrorV1::StorageIndeterminate,
+        ),
+        (
+            PersonSealErrorV1::KeyNotActive,
+            ForkManifestPublicationErrorV1::PublicationConflict,
+        ),
+    ] {
+        store.serve_person_keys(Some(Arc::new(FailingKeysV1::new(0, failure))))?;
+        assert_eq!(store.read_committed(child, head).err(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_memory_publication_read_names_the_key_state() -> TestResult {
+    a_publication_read_names_the_key_state(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_publication_read_names_the_key_state() -> TestResult {
+    a_publication_read_names_the_key_state(SqliteStore::open_in_memory()?)
 }

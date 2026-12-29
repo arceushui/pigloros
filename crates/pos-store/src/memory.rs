@@ -105,9 +105,9 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, history_key_error,
-    permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
-    AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
+    classified_event_matches_operation, fork_append_request, permitted_fork_admission,
+    preflight_classifier_sources, recover_classified_operation, AuthorityValidatorV1,
+    ValidatedAdmissionV1, ValidatedOriginV1,
 };
 use crate::fork_manifest_publication::{
     authorize_publication, publication_parent_head, publication_sources,
@@ -142,6 +142,9 @@ mod fork_replay_lineage;
 mod gateway_mode_binding;
 mod gateway_revision;
 mod local_erasure;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod person_faults;
 mod pipeline_admission;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry;
@@ -3159,10 +3162,6 @@ impl ForkEventProvenanceAuthorityPortV1 for MemoryStore {
         )>,
         ForkEventAuthorityErrorV1,
     > {
-        self.require_history_keys(child_timeline_id)
-            .err()
-            .and_then(|error| history_key_error(&error))
-            .map_or(Ok(()), Err)?;
         self.read_fork_event_suffix_as(
             child_timeline_id,
             from_logical_seq,

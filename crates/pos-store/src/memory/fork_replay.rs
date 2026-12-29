@@ -78,9 +78,9 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
             let timeline = node.timeline_id();
             self.with_replay_read_fence(*timeline, &mut context, |context| {
                 let state = self.state(*timeline);
-                let key = self.timeline_key(*timeline).map_err(|_| {
-                    crate::ForkReplayLineageReadErrorV1::Read(Error::CorruptAuthority)
-                })?;
+                let key = self
+                    .timeline_key(*timeline)
+                    .map_err(|error| crate::fork_replay::open_error(&error))?;
                 let raw_start = first - prefix;
                 let start = usize::try_from(raw_start - 1).unwrap_or(usize::MAX);
                 let take = usize::try_from(last - first + 1).unwrap_or(usize::MAX);
@@ -101,11 +101,9 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
                         })
                     })?;
                     let header = crate::person_seal::event_header(*timeline, event);
-                    let mut opened =
-                        key.open_event(&header, event.payload.as_slice())
-                            .map_err(|_| {
-                                crate::ForkReplayLineageReadErrorV1::Read(Error::CorruptAuthority)
-                            })?;
+                    let mut opened = key
+                        .open_event(&header, event.payload.as_slice())
+                        .map_err(|error| crate::fork_replay::open_error(&error))?;
                     let payload = opened.len();
                     let kind = event.event_type.as_str().len();
                     let bytes = payload.checked_add(kind);

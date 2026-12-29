@@ -1015,6 +1015,17 @@ pub(crate) const fn key_error(error: &pos_core::CoreError) -> ForkReplayLineageR
     }
 }
 
+/// How a read answers when a history's Events can't be opened: a key that is
+/// gone or can't be used reads as erased or unavailable, anything else as
+/// corrupt.
+pub(crate) const fn open_error(error: &pos_core::CoreError) -> ForkReplayLineageReadErrorV1 {
+    match error {
+        pos_core::CoreError::ErasureAccessFrozen
+        | pos_core::CoreError::ErasureContainmentUnavailable => key_error(error),
+        _ => ForkReplayLineageReadErrorV1::Read(ForkReplayAuthorityReadErrorV1::CorruptAuthority),
+    }
+}
+
 /// Runs every member inside its adapter's Read fence. The borrowed prefix is
 /// checked and the ID inserted only after the gate grants access.
 pub(crate) fn read_visible_lineage(

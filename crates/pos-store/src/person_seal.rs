@@ -724,4 +724,8 @@ fn stored_digest(stored: &[u8]) -> Result<Hash, CoreError> {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+mod sweeps;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;

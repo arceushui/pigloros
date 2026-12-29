@@ -18,8 +18,9 @@ use pos_core::{
 use super::{fork_attribution_authority_import::ImportedAttributionV1, MemoryStore};
 use crate::{
     fork_event_authority::{
-        imported_admission_matches, imported_graph_matches, AuthorityValidatorV1,
-        ValidatedAdmissionV1, ValidatedGraphV1, ValidatedImportV1, ValidatedOriginV1,
+        history_key_error, imported_admission_matches, imported_graph_matches,
+        AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedGraphV1, ValidatedImportV1,
+        ValidatedOriginV1,
     },
     fork_manifest_publication::{
         charge_origin_copy, charge_publication_copy, publication_parent_head,
@@ -420,6 +421,11 @@ impl MemoryStore {
         validator: AuthorityValidatorV1,
         context: &mut NativeReadContextV1<'_, '_>,
     ) -> Result<PublicationSuffixV1, AuthorityError> {
+        // A key that is gone or can't be used is not corrupt authority.
+        self.require_history_keys(child_timeline_id)
+            .err()
+            .and_then(|error| history_key_error(&error))
+            .map_or(Ok(()), Err)?;
         context
             .node(0)
             .map_err(|_| AuthorityError::CorruptAuthority)?;

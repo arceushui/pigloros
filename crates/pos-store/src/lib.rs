@@ -57,6 +57,13 @@ pub mod fae1_fixture;
 #[path = "../tests/support/classified_fork_fixture.rs"]
 pub mod classified_fork_fixture;
 
+// Test-only. The key service that stops in the middle of a command serves the
+// public geographic tests and the adapter unit tests.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "../tests/support/failing_keys.rs"]
+pub mod failing_keys;
+
 // Test-only. The shared Plugin trust registry fixtures under `tests/support` serve the public
 // vectors and the Memory adapter's fault-injection tests; the items are `pub` for the same
 // reason as the `FAE1` fixture above.

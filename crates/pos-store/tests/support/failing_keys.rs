@@ -1,0 +1,231 @@
+//! A person-key service that stops in the middle of a store command.
+//!
+//! The unit tests and the public tests include this one file; the items are
+//! public so that no test crate sees them as unused.
+
+use std::error::Error;
+use std::fmt::Debug;
+use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+use pos_core::{
+    EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyRefV1, PersonRecordRefV1,
+    PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1,
+    PersonTickWriterV1, ResidentKeyRowV1,
+};
+use pos_store::memory::MemoryStore;
+use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
+#[cfg(feature = "sqlite")]
+use pos_store::sqlite::SqliteStore;
+use zeroize::Zeroizing;
+
+/// How many uses of the key service a command is tried with, at most.
+const MAX_KEY_USES: usize = 512;
+
+/// The uses that the service still answers.
+#[derive(Clone)]
+struct BudgetV1 {
+    left: Arc<AtomicUsize>,
+    failure: PersonSealErrorV1,
+}
+
+impl BudgetV1 {
+    fn take(&self) -> Result<(), PersonSealErrorV1> {
+        self.left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .map(drop)
+            .or(Err(self.failure))
+    }
+}
+
+/// A key service that answers a number of uses, of itself and of the sessions
+/// it lends, and then fails every one.
+pub struct FailingKeysV1(BudgetV1);
+
+impl FailingKeysV1 {
+    #[must_use]
+    pub fn new(uses: usize, failure: PersonSealErrorV1) -> Self {
+        let left = Arc::new(AtomicUsize::new(uses));
+        Self(BudgetV1 { left, failure })
+    }
+}
+
+impl PersonSealPortV1 for FailingKeysV1 {
+    fn person_key(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        row: Option<&ResidentKeyRowV1>,
+    ) -> Result<PersonKeyRefV1, PersonSealErrorV1> {
+        self.0
+            .take()
+            .and_then(|()| TestPersonKeyServiceV1.person_key(person, epoch, row))
+    }
+
+    fn lend(
+        &self,
+        key: &PersonKeyRefV1,
+    ) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
+        self.0
+            .take()
+            .and_then(|()| TestPersonKeyServiceV1.lend(key))
+            .map(|session| {
+                let session = FailingSessionV1 {
+                    budget: self.0.clone(),
+                    session: Rc::from(session),
+                };
+                Box::new(session) as Box<dyn PersonSealSessionV1>
+            })
+    }
+}
+
+/// A lent key that the service can take back at any use.
+struct FailingSessionV1 {
+    budget: BudgetV1,
+    session: Rc<dyn PersonSealSessionV1>,
+}
+
+impl PersonSealSessionV1 for FailingSessionV1 {
+    fn seal_event(
+        &self,
+        event: &PersonEventHeaderV1<'_>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.seal_event(event, payload))
+    }
+
+    fn open_event(
+        &self,
+        event: &PersonEventHeaderV1<'_>,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.open_event(event, sealed))
+    }
+
+    fn seal_record(
+        &self,
+        record: &PersonRecordRefV1<'_>,
+        values: &[u8],
+    ) -> Result<Vec<u8>, PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.seal_record(record, values))
+    }
+
+    fn open_record(
+        &self,
+        record: &PersonRecordRefV1<'_>,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.open_record(record, sealed))
+    }
+
+    fn seal_column(
+        &self,
+        column: PersonColumnV1,
+        digest: &[u8; 32],
+    ) -> Result<[u8; 48], PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.seal_column(column, digest))
+    }
+
+    fn open_column(
+        &self,
+        column: PersonColumnV1,
+        sealed: &[u8],
+    ) -> Result<[u8; 32], PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.open_column(column, sealed))
+    }
+
+    fn room_request_mac(&self, digest: &[u8; 32]) -> Result<[u8; 32], PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.room_request_mac(digest))
+    }
+
+    fn seal_tick(
+        &self,
+        tick: &PersonTickRefV1,
+    ) -> Result<Box<dyn PersonTickWriterV1 + '_>, PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| self.session.seal_tick(tick))
+    }
+
+    fn open_tick(
+        self: Rc<Self>,
+        tick: &PersonTickRefV1,
+        salt: &[u8; 32],
+    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1> {
+        self.budget
+            .take()
+            .and_then(|()| Rc::clone(&self.session).open_tick(tick, salt))
+    }
+}
+
+/// A store whose person-key service a test can change between two commands.
+pub trait KeyedStoreV1 {
+    fn set_keys(&mut self, service: Arc<dyn PersonSealPortV1>);
+}
+
+impl KeyedStoreV1 for MemoryStore {
+    fn set_keys(&mut self, service: Arc<dyn PersonSealPortV1>) {
+        self.set_person_keys(Some(service));
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl KeyedStoreV1 for SqliteStore {
+    fn set_keys(&mut self, service: Arc<dyn PersonSealPortV1>) {
+        self.set_person_keys(Some(service));
+    }
+}
+
+/// Run `run` with the key service failing from its first use on, then from its
+/// second, and so on, until it needs no more than the service answers. Each
+/// failed run must leave what `seen` reads unchanged. Returns what the last run
+/// answered and the errors of the failed ones.
+///
+/// # Errors
+/// Returns the store error of `seen`, or an error if `run` never succeeds.
+pub fn fails_whole<S, O, T, E>(
+    store: &mut S,
+    seen: impl Fn(&S) -> Result<O, Box<dyn Error>>,
+    mut run: impl FnMut(&mut S) -> Result<T, E>,
+) -> Result<(T, Vec<E>), Box<dyn Error>>
+where
+    S: KeyedStoreV1,
+    O: PartialEq + Debug,
+    E: Debug,
+{
+    let mut refused = Vec::new();
+    for uses in 0..MAX_KEY_USES {
+        let before = seen(store)?;
+        let failing = FailingKeysV1::new(uses, PersonSealErrorV1::Unavailable);
+        store.set_keys(Arc::new(failing));
+        let outcome = run(store);
+        store.set_keys(Arc::new(TestPersonKeyServiceV1));
+        match outcome {
+            Ok(value) => return Ok((value, refused)),
+            Err(error) => {
+                assert_eq!(seen(store)?, before, "after {uses} key uses: {error:?}");
+                refused.push(error);
+            }
+        }
+    }
+    Err(format!("the command never succeeded: {:?}", refused.last()).into())
+}

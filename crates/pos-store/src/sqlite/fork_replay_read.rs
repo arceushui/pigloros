@@ -98,7 +98,7 @@ impl SqliteStore {
                         (*timeline, prefix),
                         opened,
                     )
-                    .map_err(|_| Error::Read(ReadError::CorruptAuthority))?;
+                    .map_err(|error| crate::fork_replay::open_error(&error))?;
                     let within = opened.iter().all(|event| {
                         let size = event.payload.len();
                         opened_bytes = opened_bytes
