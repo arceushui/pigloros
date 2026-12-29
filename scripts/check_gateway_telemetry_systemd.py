@@ -42,6 +42,12 @@ FORK_CREDENTIALS = {
     "pigloros.fork-admission-host-signer": "FAHK1.cbor",
     "pigloros.fork-classifier-profile": "FCP1.cbor",
 }
+# Every file and directory that install(), the checks or the Gateway makes.
+INSTALLED = (
+    BINARY, STATE, CLOSURE_HOME, JOURNAL_CONF,
+    *(f"{UNITS}/{name}" for name in (UNIT, f"{UNIT}.d", PROVISION)),
+    *(f"{CREDENTIALS}/{name}.cred" for name in FORK_CREDENTIALS),
+)
 # Each mode's unit, profile, and what its command line adds to the Fork drop-in's.
 MODES = (
     ("Local", "piglor-gateway.service", "gateway-mode-local-v1", ""),
@@ -75,7 +81,15 @@ def attempt(*command: str) -> str:
 
 
 def exists(path: str) -> bool:
-    return subprocess.run(["sudo", "test", "-e", path], timeout=TIMEOUT).returncode == 0
+    """Whether anything, also a dangling link, is at the path."""
+    test = ["sudo", "test", "-e", path, "-o", "-L", path]
+    return subprocess.run(test, timeout=TIMEOUT).returncode == 0
+
+
+def known(database: str) -> bool:
+    """Whether the passwd or group database has the pigloros entry."""
+    query = ["getent", database, "pigloros"]
+    return subprocess.run(query, capture_output=True, timeout=TIMEOUT).returncode == 0
 
 
 def waited(read, wanted: str) -> str:
@@ -89,10 +103,18 @@ def waited(read, wanted: str) -> str:
         time.sleep(0.5)
 
 
-def install(gateway: str, work: str) -> None:
+def preflight() -> None:
+    """Refuses a host on which removing what install() makes would lose something."""
     check(os.environ.get("CI") == "true", "this check runs only on a CI runner")
-    for path in (BINARY, STATE, CLOSURE_HOME, f"{UNITS}/{UNIT}", JOURNAL_CONF):
+    # Without this a refused sudo would read as "nothing is there".
+    root("true")
+    for path in INSTALLED:
         check(not exists(path), f"{path} is there already: this isn't a fresh runner")
+    for database in ("passwd", "group"):
+        check(not known(database), f"pigloros is in {database} already")
+
+
+def install(gateway: str, work: str) -> None:
     drill = json.loads(DRILL.read_text(encoding="utf-8"))
     uid = str(drill["service_uid"])
     account = ("useradd", "--system", "--user-group", "--no-create-home", "--uid", uid)
@@ -166,19 +188,22 @@ def serve_both_ways(mode: str, unit: str, profile: str, bundle: str, work: str) 
 
 
 def remove() -> None:
+    """Undoes install() as far as it got."""
     attempt("systemctl", "stop", UNIT, PROVISION)
-    credentials = [f"{CREDENTIALS}/{name}.cred" for name in FORK_CREDENTIALS]
-    units = [f"{UNITS}/{UNIT}", f"{UNITS}/{UNIT}.d", f"{UNITS}/{PROVISION}"]
-    root("rm", "-rf", BINARY, STATE, CLOSURE_HOME, JOURNAL_CONF, *units, *credentials)
+    root("rm", "-rf", *INSTALLED)
     root("systemctl", "daemon-reload")
-    root("userdel", "pigloros")
+    if known("passwd"):
+        root("userdel", "pigloros")
+    if known("group"):
+        root("groupdel", "pigloros")
 
 
 def main() -> None:
     gateway = str(pathlib.Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory() as work:
-        install(gateway, work)
+        preflight()
         try:
+            install(gateway, work)
             for mode in MODES:
                 serve_both_ways(*mode, work)
         except BaseException:
