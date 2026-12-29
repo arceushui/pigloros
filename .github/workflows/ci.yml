@@ -2189,7 +2189,7 @@ jobs:
           fi
           test "${MUTATION_RESULT}" = "${expected}"
 
-# ── Informational reports (non-blocking) ────────────────────────────────────
+# ── Policy gates ────────────────────────────────────────────────────────────
 
   pinned-dependencies:
     name: pinned-dependencies
@@ -2199,6 +2199,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: 3.12.11
@@ -2303,9 +2305,18 @@ jobs:
           python scripts/test_third_party_notices.py
       - name: Test the web package script and units
         run: python scripts/test_package_web.py
-      # The client is run unchanged, so its own tests are the ones its author delivered.
+      # The client is code this project did not write, so its own tests run without a
+      # network, an environment or anything of the checkout but two read-only folders.
       - name: Test the clean-room command-line client
-        run: cd clients/clean-room-cli && PIGLOROS_CONTRACT="${GITHUB_WORKSPACE}/contracts/gateway/v1" python -I -B -m unittest
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 --workdir /client \
+            --volume "${PWD}/clients/clean-room-cli:/client:ro" \
+            --volume "${PWD}/contracts/gateway/v1:/contract:ro" \
+            --volume "${pythonLocation}:${pythonLocation}:ro" \
+            --env PIGLOROS_CONTRACT=/contract --env LD_LIBRARY_PATH="${pythonLocation}/lib" \
+            ghcr.io/arceushui/pigloros/base/ubuntu@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254 \
+            "${pythonLocation}/bin/python3" -I -B -m unittest
 
   # Source-confinement policy checks, split from pinned-dependencies so each
   # preflight policy job finishes well inside its timeout.
@@ -2317,6 +2328,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: 3.12.11
@@ -2375,6 +2388,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: 3.12.11
@@ -2396,6 +2411,8 @@ jobs:
           python scripts/test_check_subject_encryption_activation.py
       - name: Test Windows shim coverage exclusions
         run: python scripts/test_owner_bridge_windows_cov_ignore.py
+
+# ── Informational reports (non-blocking) ────────────────────────────────────
 
   # Main-only reports keep running only after every normal check passes the
   # standard pass rule, and after cargo-crap, which that rule does not cover.

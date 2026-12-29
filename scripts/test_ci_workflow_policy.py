@@ -273,7 +273,10 @@ LOST_POLICY_CHECK = (
     "exactly its policy checks|must run exactly once|run the CI workflow policy test"
 )
 PREFLIGHT_POLICY_SETUP = [
-    {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
+    {
+        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "with": {"persist-credentials": False},
+    },
     {
         "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
         "with": {"python-version": "3.12.11"},
@@ -465,9 +468,16 @@ PREFLIGHT_POLICY_STEPS = {
         },
         {
             "name": "Test the clean-room command-line client",
-            "run": "cd clients/clean-room-cli && "
-            'PIGLOROS_CONTRACT="${GITHUB_WORKSPACE}/contracts/gateway/v1" '
-            "python -I -B -m unittest",
+            "run": (
+                'docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \\\n'
+                '  --security-opt no-new-privileges --user 65534:65534 --workdir /client \\\n'
+                '  --volume "${PWD}/clients/clean-room-cli:/client:ro" \\\n'
+                '  --volume "${PWD}/contracts/gateway/v1:/contract:ro" \\\n'
+                '  --volume "${pythonLocation}:${pythonLocation}:ro" \\\n'
+                '  --env PIGLOROS_CONTRACT=/contract --env LD_LIBRARY_PATH="${pythonLocation}/lib" \\\n'
+                '  ghcr.io/arceushui/pigloros/base/ubuntu@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254 \\\n'
+                '  "${pythonLocation}/bin/python3" -I -B -m unittest\n'
+            ),
         },
     ),
     "source-policies": (

@@ -39,7 +39,11 @@ fn drive(mode: GatewayModeProfileIdV1) -> TestResult {
     walkthrough(&cli)?;
     let consent = export_consent(&cli, mode)?;
     authoring(&cli, &host, &consent)?;
-    without_a_preview(&cli)?;
+    let profile = match mode {
+        GatewayModeProfileIdV1::Local => "deterministic-local-v1",
+        GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",
+    };
+    without_a_preview(&cli, profile)?;
     timelines_and_ledger(&cli)?;
     export_and_erasure(&cli, &consent)
 }
@@ -82,8 +86,11 @@ impl Cli {
         let client =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/clean-room-cli/pigloros.py");
         let log = self.path("requests.log");
-        let output = Command::new("python3")
-            .args(["-I", "-B"])
+        // The client gets no environment, and one that hangs ends the test.
+        let output = Command::new("/usr/bin/timeout")
+            .env_clear()
+            .current_dir(self.directory.path())
+            .args(["--kill-after=5", "60", "/usr/bin/python3", "-I", "-B"])
             .arg(client)
             .args(["--url", &self.gateway, "--actor", &self.actor])
             .arg("--state-dir")
@@ -272,7 +279,7 @@ fn revisions_need_resident_keys(cli: &Cli) -> TestResult {
 }
 
 /// The commands that need a Decision Preview, which this host cannot commit.
-fn without_a_preview(cli: &Cli) -> TestResult {
+fn without_a_preview(cli: &Cli, profile: &str) -> TestResult {
     let reference = format!("{UNKNOWN}:1:{}", "06".repeat(32));
     cli.refused(
         3,
@@ -287,7 +294,7 @@ fn without_a_preview(cli: &Cli) -> TestResult {
             "--option-spec",
             &reference,
             "--profile",
-            "deterministic-local-v1",
+            profile,
         ],
     )?;
     cli.refused(3, "not-found-or-unavailable", &["preview", "get", UNKNOWN])?;
@@ -310,7 +317,7 @@ fn without_a_preview(cli: &Cli) -> TestResult {
             "0",
         ],
     )?;
-    without_fork_grants(cli)?;
+    without_fork_grants(cli, profile)?;
     for arguments in [["replay", "create"].as_slice(), &["replay", "get", UNKNOWN]] {
         let ran = cli.expect(0, arguments)?;
         let last = ran.documents.last().ok_or("a result document")?;
@@ -320,7 +327,7 @@ fn without_a_preview(cli: &Cli) -> TestResult {
 }
 
 /// The setup document grants no evidence, Fork or ensemble operation.
-fn without_fork_grants(cli: &Cli) -> TestResult {
+fn without_fork_grants(cli: &Cli, profile: &str) -> TestResult {
     let fork = [
         "fork",
         "create",
@@ -333,7 +340,7 @@ fn without_fork_grants(cli: &Cli) -> TestResult {
         "--horizon",
         "3",
         "--profile",
-        "deterministic-local-v1",
+        profile,
         "--label",
         "Ordinary",
         "--target",
