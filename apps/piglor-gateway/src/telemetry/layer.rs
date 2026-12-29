@@ -56,6 +56,7 @@ pub(crate) const ROUTES: &[&str] = &[
     "/v1/decision-previews",
     "/v1/decision-previews/{preview_id}",
     "/v1/decision-previews/{preview_id}/actions",
+    "/v1/decision-previews/{preview_id}/evidence",
     "/v1/decision-previews/{preview_id}/forks",
     "/v1/forks/{fork_id}",
     "/v1/decision-previews/{preview_id}/ensembles",

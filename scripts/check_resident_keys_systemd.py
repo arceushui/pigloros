@@ -54,6 +54,7 @@ ERASURE_CREDENTIALS = (
     "pigloros.local-erasure-bundle-signature",
     "pigloros.local-erasure-signer",
     "pigloros.release-trust",
+    "pigloros.gateway-export-signer",
 )
 LOCAL_PRINCIPAL = f"""\
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
@@ -184,7 +185,7 @@ def gateway_command(*run_options: str, erasure: bool) -> list[str]:
     if erasure:
         for name in (*ERASURE_CREDENTIALS, "pigloros.resident-keys"):
             command.append(f"-pLoadCredentialEncrypted={name}:{CREDENTIALS}/{name}.cred")
-        options.append("--require-local-erasure")
+        options += ["--require-local-erasure", "--require-export-signer"]
     serve = ["serve", "--profile", "gateway-mode-local-v1", "127.0.0.1:18480", DATABASE]
     return [*command, "--", BINARY, *serve, *options]
 
@@ -248,6 +249,7 @@ def set_up_local_erasure(signer_tool: str, work: str) -> None:
     for name, content in (
         ("pigloros.release-trust", anchor.encode()),
         ("pigloros.local-erasure-signer", os.urandom(32)),
+        ("pigloros.gateway-export-signer", os.urandom(32)),
         ("pigloros.local-principal", LOCAL_PRINCIPAL.encode()),
     ):
         source = pathlib.Path(work, name)
@@ -258,7 +260,7 @@ def set_up_local_erasure(signer_tool: str, work: str) -> None:
     root("install", "-m", "0600", "-o", "pigloros", "-g", "pigloros", genesis, state_file)
     provisioning = [
         f"piglor-gateway-{step}-provision.service"
-        for step in ("trust-state", "local-principal", "local-erasure")
+        for step in ("trust-state", "local-principal", "local-erasure", "export-signer")
     ]
     for unit in provisioning:
         root("install", "-m", "0644", str(ROOT / "deploy/systemd" / unit), f"{UNITS}/{unit}")

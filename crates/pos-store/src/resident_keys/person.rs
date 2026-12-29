@@ -6,13 +6,13 @@
 
 use pos_core::{
     deletion_receipt, ensure_resident_id_v1, CoreError, EntityId, ErasureReferenceV1, EventStore,
-    GatewayRevisionDraftV1, GatewayRevisionErrorV1, GatewayRevisionStateV1, Hash,
-    KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, ResidentDestructionReasonV1,
-    ResidentErasureIdentityV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentPersonDestructionV1,
-    ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
-    ResidentPersonRecordV1, WallTime,
+    ExportSealDraftV1, ExportSealErrorV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1,
+    GatewayRevisionStateV1, Hash, KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PersonRowKeyV1,
+    ResidentDestructionReasonV1, ResidentErasureIdentityV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentPersonDestructionV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_lost_key_authorization;
@@ -301,7 +301,7 @@ pub(crate) fn ensure_sealed_revision(
 ) -> Result<(), GatewayRevisionErrorV1> {
     PersonRowV1::from_bytes(draft.content())
         .ok()
-        .filter(|row| row.person_id() == draft.subject() && row.revision() == draft.key())
+        .filter(|row| row.person_id() == draft.subject() && row.revision() == draft.key().into())
         .ok_or(GatewayRevisionErrorV1::InvalidRecord)
         .and_then(|row| {
             ensure_active_key(registry, draft.subject(), row.epoch())?;
@@ -314,6 +314,22 @@ pub(crate) fn ensure_sealed_revision(
             (!stale)
                 .then_some(())
                 .ok_or(GatewayRevisionErrorV1::ParentUnavailable)
+        })
+}
+
+/// Refuses a new export seal unless its content is the `PersonRowV1` of its
+/// draft under an active person key of its subject.
+pub(crate) fn ensure_sealed_export_seal(
+    registry: &KeyRegistryStateV1,
+    draft: &ExportSealDraftV1,
+) -> Result<(), ExportSealErrorV1> {
+    let named = PersonRowKeyV1::ExportSeal(draft.seal_id());
+    PersonRowV1::from_bytes(draft.content())
+        .ok()
+        .filter(|row| row.person_id() == draft.subject() && row.revision() == named)
+        .ok_or(ExportSealErrorV1::InvalidRecord)
+        .and_then(|row| {
+            ensure_active_key(registry, draft.subject(), row.epoch()).map_err(Into::into)
         })
 }
 

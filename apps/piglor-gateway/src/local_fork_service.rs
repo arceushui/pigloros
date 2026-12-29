@@ -22,6 +22,7 @@ use pos_store::{
 use crate::resident_keys::served_credential_name;
 use crate::{
     executor::ForkAdmissionSlotV1,
+    export_signer::{serve_export_signer, served_export_signer_name, ExportSignerV1},
     launch_composition::PositiveRegistrationV1,
     local_erasure_composition::{
         LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1,
@@ -82,6 +83,7 @@ struct LocalForkAdmissionStartV1 {
     credentials: LocalForkAdmissionCredentialsV1,
     erasure: LocalErasureStartV1,
     registration: PositiveRegistrationV1,
+    export_signer: Option<ExportSignerV1>,
 }
 
 /// One managed local Fork-admission deployment of `serve`.
@@ -110,6 +112,8 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     pub registration: PositiveRegistrationV1,
     /// The directory that the resident keys' copy goes to, if one is named.
     pub resident_second_place: Option<&'a Path>,
+    /// Refuse to serve without the export signing key of the credential directory.
+    pub require_export_signer: bool,
 }
 
 /// Read the managed Fork-admission credentials and select the erasure
@@ -128,6 +132,7 @@ fn managed_credentials_and_erasure(
         .iter()
         .copied()
         .chain(served_credential_name(deployment.credential_directory))
+        .chain(served_export_signer_name(deployment.credential_directory))
         .collect();
     let credentials =
         load_local_fork_admission_credentials(deployment.credential_directory, &alongside)?;
@@ -172,7 +177,7 @@ pub async fn serve_managed_local_fork_admission(
         erasure.composition(),
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
-    let (erasure, ledger) = erasure
+    let (erasure, export_signer, ledger) = erasure
         .hold_resident_keys(&mut host)
         .map_err(ServeError::from)
         .map(|erasure| erasure.start(&mut host))
@@ -182,6 +187,14 @@ pub async fn serve_managed_local_fork_admission(
                 .load(&piglor_ledger::today_utc())
                 .map(|ledger| (erasure, ledger))
                 .map_err(ServeError::from)
+        })
+        .and_then(|(erasure, ledger)| {
+            let required = deployment
+                .require_export_signer
+                .then_some(deployment.credential_directory);
+            serve_export_signer(&mut host, false, required)
+                .map(|export_signer| (erasure, export_signer, ledger))
+                .map_err(ServeError::from)
         })?;
     serve_local_fork_admission(
         LocalForkAdmissionStartV1 {
@@ -189,6 +202,7 @@ pub async fn serve_managed_local_fork_admission(
             credentials,
             erasure,
             registration: deployment.registration,
+            export_signer,
         },
         &mode,
         deployment.owntracks_owner_key,
@@ -349,15 +363,40 @@ async fn serve_local_fork_admission(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ledger: (LedgerView, LedgerWriteMode),
 ) -> Result<(), ServeError> {
-    let install = |gateway: Gateway| gateway.with_release_profiles(mode);
-    let started = open_with_credentials(
+    let started = open_signing(
         start.host,
         (start.credentials.credentials, start.credentials.profile),
         owntracks_owner_key,
         mode,
-        (start.registration, install),
+        (start.registration, start.export_signer),
     )?;
     serve_started(started, mode, shutdown, ledger, start.erasure).await
+}
+
+/// [`open_with_credentials`] with the mode's release profiles and the export
+/// key of this serve, if it has one.
+fn open_signing(
+    host: ErasureExecutionHostV1,
+    managed: (
+        LocalForkAuthenticationCredentialsV1,
+        ForkClassifierProfileV1,
+    ),
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &GatewayModeBindingV1,
+    (registration, signer): (PositiveRegistrationV1, Option<ExportSignerV1>),
+) -> io::Result<(Gateway, LocalForkAdmissionCoordinatorV1)> {
+    let install = |gateway: Gateway| {
+        gateway
+            .with_release_profiles(mode)
+            .with_export_signer(signer)
+    };
+    open_with_credentials(
+        host,
+        managed,
+        owntracks_owner_key,
+        mode,
+        (registration, install),
+    )
 }
 
 /// The world bodies the launch composition is configured with; only an
@@ -1036,6 +1075,7 @@ pub mod tests {
             local_erasure_trust_state: Some(trust_state),
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
+            require_export_signer: false,
         };
         let (LocalForkAdmissionCredentialsV1 { profile, .. }, erasure) =
             managed_credentials_and_erasure(&deployment).map_err(io::Error::other)?;
@@ -2630,6 +2670,7 @@ pub mod tests {
                 local_erasure_trust_state: None,
                 registration: PositiveRegistrationV1::Refused,
                 resident_second_place: None,
+                require_export_signer: false,
             },
             shutdown,
         )
@@ -2689,6 +2730,59 @@ pub mod tests {
         Ok(())
     }
 
+    /// With `--require-export-signer`, the managed serve starts only with the
+    /// export key that the credential directory holds beside the others.
+    #[tokio::test]
+    async fn the_managed_serve_requires_the_registered_export_key() -> TestResult {
+        let world = unprovisioned_world()?;
+        let credentials = protected_credential_directory(world.runtime.path())?;
+        protected_credentials(&credentials, [7; 32], [8; 32])?;
+        bind_world(&world)?;
+        provision_local_fork_admission_authority(world.path()?, &credentials)?;
+        install_profile(&credentials, &profile_bytes(&[7])?)?;
+        let sqlite_path = world.path()?;
+        let requiring = || {
+            serve_managed_local_fork_admission(
+                ManagedLocalForkAdmissionV1 {
+                    sqlite_path,
+                    credential_directory: &credentials,
+                    profile: GatewayModeProfileIdV1::Local,
+                    composition: fork_composition(&world.socket),
+                    owntracks_owner_key: None,
+                    ledger: LedgerConfig::new(None, false),
+                    local_erasure_trust_state: None,
+                    registration: PositiveRegistrationV1::Refused,
+                    resident_second_place: None,
+                    require_export_signer: true,
+                },
+                async {},
+            )
+        };
+        let refused = requiring().await.err().ok_or("served without its key")?;
+        assert_eq!(
+            refused.to_string(),
+            "the export signer credential is unavailable or invalid"
+        );
+        let mut seed = [0_u8; 32];
+        rand::RngExt::fill(&mut rand::rng(), &mut seed);
+        protected_credential_file(
+            &credentials,
+            pos_local_erasure_loader::GATEWAY_EXPORT_SIGNER_CREDENTIAL_NAME,
+            &seed,
+        )?;
+        let refused = requiring()
+            .await
+            .err()
+            .ok_or("served an unregistered key")?;
+        assert!(refused.to_string().contains("no active export signing key"));
+        assert!(!world.socket.exists());
+        crate::export_signer::provision_export_signer(sqlite_path, &credentials)?;
+        requiring().await?;
+        // The credential may stay in the directory of a serve without the flag.
+        serve_for_test(&world, &credentials, async {}).await?;
+        Ok(())
+    }
+
     /// The status line `GET /v1/ledger` answers at `addr` to `host`.
     fn ledger_status(addr: SocketAddr, host: &str) -> io::Result<String> {
         let mut stream = std::net::TcpStream::connect(addr)?;
@@ -2730,6 +2824,40 @@ pub mod tests {
                 ["HTTP/1.1 200 OK", "HTTP/1.1 403 Forbidden"].map(|status| Some(status.to_owned()))
             )
         );
+        Ok(())
+    }
+
+    /// The Gateway the managed serve opens holds the export key of that serve.
+    #[tokio::test]
+    async fn the_managed_gateway_holds_the_export_key_of_its_serve() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        let mode = crate::mode_profile::test_binding_of(
+            GatewayModeProfileIdV1::Local,
+            fork_composition(&world.socket),
+        );
+        let host = open_recovered_erasure_host(
+            StoreConfig::Sqlite {
+                path: world.path()?.to_owned(),
+            },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        let mut host = crate::mode_profile::test_attach_host(host, &mode);
+        let signer = serve_export_signer(&mut host, true, None)?.ok_or("no export key")?;
+        let identity = signer.identity();
+        let (gateway, coordinator) = open_signing(
+            host,
+            current_peer_managed()?,
+            None,
+            &mode,
+            (PositiveRegistrationV1::Refused, Some(signer)),
+        )?;
+        assert_eq!(
+            gateway.export_signer().map(ExportSignerV1::identity),
+            Some(identity)
+        );
+        drop(coordinator);
+        gateway.shutdown().await?;
         Ok(())
     }
 
@@ -3161,6 +3289,7 @@ pub mod tests {
                 local_erasure_trust_state: None,
                 registration: PositiveRegistrationV1::Refused,
                 resident_second_place: None,
+                require_export_signer: false,
             },
             async {},
         )
@@ -3190,6 +3319,7 @@ pub mod tests {
                 local_erasure_trust_state: Some(trust_state),
                 registration: PositiveRegistrationV1::Refused,
                 resident_second_place: None,
+                require_export_signer: false,
             },
             async {},
         )

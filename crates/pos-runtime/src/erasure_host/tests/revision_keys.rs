@@ -1,13 +1,15 @@
-//! The host's revision port over encrypted rows.
+//! The host's revision and export seal ports over encrypted rows.
 
 use std::error::Error;
 
 use super::*;
 use pos_core::{
-    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1,
+    ErasedSubjectContentV1, ExportSealDraftV1, ExportSealErasureHostV1, ExportSealErrorV1,
+    ExportSealStateV1, GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1,
     GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
-    GatewayRevisionStateV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
+    GatewayRevisionStateV1, PersonRowKeyV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
     ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
+    MAX_EXPORT_SEAL_BYTES,
 };
 use pos_crypto::person_record::PersonRowV1;
 use zeroize::Zeroizing;
@@ -137,7 +139,7 @@ fn the_store_holds_a_person_row_and_the_port_answers_its_content() -> TestResult
     let parsed = PersonRowV1::from_bytes(sealed)?;
     assert_eq!(
         (parsed.person_id(), parsed.revision(), parsed.epoch()),
-        (subject, numbered_key(1), 1)
+        (subject, numbered_key(1).into(), 1)
     );
     assert_eq!(content(&load(&mut host, 1)?), Some([1; 4].as_slice()));
 
@@ -272,6 +274,26 @@ fn a_row_under_a_key_that_is_not_active_reads_as_erased_and_is_still_erasable() 
 }
 
 #[test]
+fn a_row_under_a_destroyed_key_reads_as_erased() -> TestResult {
+    let subject = EntityId::new();
+    let mut host = keyed_host(subject)?;
+    commit(&mut host, numbered_draft(subject, 1)?)??;
+    host.destroy_test_person_key(subject)?;
+
+    assert!(is_erased(&load(&mut host, 1)?));
+    let key = host
+        .store
+        .host_store()
+        .resident_key_store()
+        .resident_key(subject.inner().to_bytes())?;
+    assert_eq!(
+        key.map(|row| row.state),
+        Some(pos_core::ResidentKeyStateV1::Destroyed)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_recorded_request_is_looked_up_for_its_own_subject_only() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
@@ -312,5 +334,154 @@ fn the_test_key_file_removes_every_key_it_is_asked_to() -> TestResult {
     };
     let key_file = host.resident_key_file.take().ok_or("no key file")?;
     assert_eq!(key_file.remove_person_key(&removal), Ok(()));
+    Ok(())
+}
+
+const SEAL: [u8; 16] = [7; 16];
+
+type Sealed = Result<(), ExportSealErrorV1>;
+type LoadedSeal = Result<Option<ExportSealStateV1>, ExportSealErrorV1>;
+
+fn commit_seal(
+    host: &mut ErasureExecutionHostV1,
+    subject: EntityId,
+    content: Vec<u8>,
+) -> Result<Sealed, Box<dyn Error>> {
+    let draft = ExportSealDraftV1::try_new(SEAL, subject, content)?;
+    Ok(host
+        .command_sender()?
+        .with_export_seals(|port| port.commit_export_seal(draft))?)
+}
+
+fn load_seal(
+    host: &mut ErasureExecutionHostV1,
+    subject: EntityId,
+) -> Result<LoadedSeal, Box<dyn Error>> {
+    Ok(host
+        .command_sender()?
+        .with_export_seals(|port| port.load_export_seal_of(SEAL, subject))?)
+}
+
+/// What the store itself holds at the seal.
+fn stored_seal(host: &ErasureExecutionHostV1, subject: EntityId) -> LoadedSeal {
+    host.store
+        .host_store_ref()
+        .load_export_seal_of(SEAL, subject)
+}
+
+fn present(content: &[u8]) -> ExportSealStateV1 {
+    ExportSealStateV1::Present(content.to_vec().into())
+}
+
+#[test]
+fn the_store_holds_a_seal_as_a_person_row_and_the_port_answers_its_content() -> TestResult {
+    let subject = EntityId::new();
+    let mut host = keyed_host(subject)?;
+    assert_eq!(commit_seal(&mut host, subject, vec![1, 2, 3])?, Ok(()));
+    let Ok(Some(ExportSealStateV1::Present(sealed))) = stored_seal(&host, subject) else {
+        return Err("no stored seal".into());
+    };
+    let parsed = PersonRowV1::from_bytes(&sealed)?;
+    assert_eq!(
+        (parsed.person_id(), parsed.revision(), parsed.epoch()),
+        (subject, PersonRowKeyV1::ExportSeal(SEAL), 1)
+    );
+    assert_eq!(
+        load_seal(&mut host, subject)?,
+        Ok(Some(present(&[1, 2, 3])))
+    );
+    assert_eq!(load_seal(&mut host, EntityId::new())?, Ok(None));
+
+    let permit = ExportSealErasureHostV1::new().authorize_erasure(SEAL);
+    let (listed, erased) = host.command_sender()?.with_export_seals(|port| {
+        (
+            port.export_seals_of_subject(subject, 8),
+            port.erase_subject_content(Vec::new(), vec![permit]),
+        )
+    })?;
+    assert_eq!(listed, Ok(vec![SEAL]));
+    let taken = ErasedSubjectContentV1 {
+        revisions: Vec::new(),
+        seals: vec![true],
+    };
+    assert_eq!(erased, Ok(taken));
+    assert_eq!(
+        load_seal(&mut host, subject)?,
+        Ok(Some(ExportSealStateV1::Erased))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_seal_takes_content_up_to_its_bound() -> TestResult {
+    let subject = EntityId::new();
+    let mut host = keyed_host(subject)?;
+    assert_eq!(
+        commit_seal(&mut host, subject, vec![0; MAX_EXPORT_SEAL_BYTES + 1])?,
+        Err(ExportSealErrorV1::InvalidRecord)
+    );
+    assert_eq!(stored_seal(&host, subject), Ok(None));
+    let largest = vec![0; MAX_EXPORT_SEAL_BYTES];
+    assert_eq!(commit_seal(&mut host, subject, largest.clone())?, Ok(()));
+    assert_eq!(load_seal(&mut host, subject)?, Ok(Some(present(&largest))));
+    Ok(())
+}
+
+#[test]
+fn a_seal_needs_an_active_person_key_and_reads_as_erased_without_one() -> TestResult {
+    let subject = EntityId::new();
+    let not_active = Err(ExportSealErrorV1::PersonKeyNotActive);
+    let mut host = mode_bound_gateway_host()?;
+    assert_eq!(commit_seal(&mut host, subject, vec![1])?, not_active);
+    host.assign_test_person_key(subject)?;
+    assert_eq!(commit_seal(&mut host, subject, vec![1])?, Ok(()));
+    host.pend_test_person_key(subject)?;
+    assert_eq!(
+        load_seal(&mut host, subject)?,
+        Ok(Some(ExportSealStateV1::Erased))
+    );
+    assert!(matches!(
+        stored_seal(&host, subject),
+        Ok(Some(ExportSealStateV1::Present(_)))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_seal_the_key_file_cannot_serve_is_unavailable_and_never_erased() -> TestResult {
+    let subject = EntityId::new();
+    let mut host = keyed_host(subject)?;
+    assert_eq!(commit_seal(&mut host, subject, vec![1])?, Ok(()));
+    host.resident_key_file = None;
+    assert_eq!(
+        load_seal(&mut host, subject)?,
+        Err(ExportSealErrorV1::Unavailable)
+    );
+    assert_eq!(
+        commit_seal(&mut host, subject, vec![1])?,
+        Err(ExportSealErrorV1::PersonKeyNotActive)
+    );
+    host.bind_resident_key_file(Arc::new(RefusingKeyFileV1));
+    assert_eq!(
+        load_seal(&mut host, subject)?,
+        Err(ExportSealErrorV1::InvalidRecord)
+    );
+    assert_eq!(
+        commit_seal(&mut host, subject, vec![1])?,
+        Err(ExportSealErrorV1::Unavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_seal_commit_is_fenced_as_a_revision_commit_is() -> TestResult {
+    for (holds, refused) in [
+        (true, ExportSealErrorV1::SubjectFrozen),
+        (false, ExportSealErrorV1::Unavailable),
+    ] {
+        let (mut host, actor) = host_fenced_after_a_commit(holds)?;
+        assert_eq!(commit_seal(&mut host, actor, vec![1])?, Err(refused));
+        assert_eq!(stored_seal(&host, actor), Ok(None));
+    }
     Ok(())
 }

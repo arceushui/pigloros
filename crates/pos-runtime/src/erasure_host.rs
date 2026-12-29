@@ -232,6 +232,7 @@ trait ErasureHostStore:
     + ResidentKeyStoreAccessV1
     + pos_core::GatewayModeBindingPortV1
     + pos_core::GatewayRevisionPortV1
+    + pos_core::ExportSealPortV1
     + pos_core::ResidentPersonErasurePortV1
     + ErasureInventoryPersistencePortV1
     + ErasureForkPersistencePortV1
@@ -265,6 +266,7 @@ where
         + ResidentKeyStoreAccessV1
         + pos_core::GatewayModeBindingPortV1
         + pos_core::GatewayRevisionPortV1
+        + pos_core::ExportSealPortV1
         + pos_core::ResidentPersonErasurePortV1
         + ErasureInventoryPersistencePortV1
         + ErasureForkPersistencePortV1
@@ -1388,6 +1390,25 @@ impl ErasureAuthorityStoreReadsV1 for RefCell<&mut dyn ErasureHostStore> {
                     &**store,
                     actor,
                     pos_core::GATEWAY_REVISION_ERASURE_MAX_V1,
+                )
+                .ok()
+            })
+            .ok_or(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing,
+            ))
+    }
+
+    fn export_seal_ids(
+        &self,
+        actor: pos_core::EntityId,
+    ) -> Result<Vec<[u8; 16]>, ErasureViewListErrorV1> {
+        self.try_borrow()
+            .ok()
+            .and_then(|store| {
+                pos_core::ExportSealPortV1::export_seals_of_subject(
+                    &**store,
+                    actor,
+                    pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1,
                 )
                 .ok()
             })
@@ -5492,6 +5513,27 @@ impl ErasureCommandSenderV1<'_> {
         })
     }
 
+    /// Run one export seal operation on the owned store.
+    ///
+    /// The closure receives the owned store only as
+    /// [`pos_core::ExportSealPortV1`], and the borrow cannot outlive it. A
+    /// seal is fenced as a revision is: no Timeline erasure fence applies, and
+    /// a commit of a subject that an erasure request holds at or past the
+    /// access freeze is refused with `SubjectFrozen`, and with `Unavailable`
+    /// when that cannot be read.
+    ///
+    /// # Errors
+    /// Returns a payload-free host error for a stale or unavailable sender.
+    pub fn with_export_seals<T>(
+        &mut self,
+        operation: impl FnOnce(&mut dyn pos_core::ExportSealPortV1) -> T,
+    ) -> Result<T, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation).map(|()| {
+            let mut port = revision_fence::FencedRevisionPortV1::new(self);
+            operation(&mut port)
+        })
+    }
+
     /// Append authoritative Events inside the installed erasure fence.
     ///
     /// # Errors
@@ -8945,6 +8987,39 @@ mod tests {
             pos_core::GatewayRevisionErrorV1,
         > {
             pos_core::GatewayRevisionPortV1::erase_gateway_revisions(&mut self.inner, permits)
+        }
+    }
+
+    impl pos_core::ExportSealPortV1 for FaultStoreV1 {
+        fn commit_export_seal(
+            &mut self,
+            draft: pos_core::ExportSealDraftV1,
+        ) -> Result<(), pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::commit_export_seal(&mut self.inner, draft)
+        }
+
+        fn load_export_seal_of(
+            &self,
+            seal_id: [u8; 16],
+            subject: pos_core::EntityId,
+        ) -> Result<Option<pos_core::ExportSealStateV1>, pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::load_export_seal_of(&self.inner, seal_id, subject)
+        }
+
+        fn export_seals_of_subject(
+            &self,
+            subject: pos_core::EntityId,
+            maximum: usize,
+        ) -> Result<Vec<[u8; 16]>, pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::export_seals_of_subject(&self.inner, subject, maximum)
+        }
+
+        fn erase_subject_content(
+            &mut self,
+            revisions: Vec<pos_core::GatewayRevisionErasurePermitV1>,
+            seals: Vec<pos_core::ExportSealErasurePermitV1>,
+        ) -> Result<pos_core::ErasedSubjectContentV1, pos_core::ExportSealErrorV1> {
+            pos_core::ExportSealPortV1::erase_subject_content(&mut self.inner, revisions, seals)
         }
     }
 

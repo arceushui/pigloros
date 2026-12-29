@@ -83,6 +83,7 @@ OWNER STEPS, in this order:
    sign-erasure-bundle).
 2. Switch the resident keys on (resident-keys switch-on).
 3. Install the pigloros.gateway-revocation-signer credential.
+4. Register the export signing key: Provision step 6 of the same README section.
 Then run: setup-store.sh consent
 OWNER
 }

@@ -1,0 +1,98 @@
+{
+  "name": "evidence-preview-only",
+  "operation_id": "getPreviewEvidence",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:preview-evidence",
+      "id": "01JC0GATEWAYW90PREV1EW0001",
+      "generation": 2,
+      "provenance": {
+        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001",
+      "ensemble_id": null,
+      "forks": [],
+      "reactions": [],
+      "next_cursor": null,
+      "knowledge": [],
+      "knowledge_next_cursor": null,
+      "authorization": [
+        {
+          "subject": "preview",
+          "consent_refs": [
+            "01JC0GATEWAYW90C0NSENT0001"
+          ]
+        }
+      ],
+      "uncertainty": {
+        "status": "unavailable"
+      },
+      "calibration": {
+        "status": "unavailable",
+        "reason": "no-resolved-predictions"
+      },
+      "claims": {
+        "replay_claim": "exact",
+        "counterfactual_claim": null
+      },
+      "plugins": [
+        {
+          "plugin_id": "society-area-a",
+          "version": "0.1.0",
+          "release_digest": null,
+          "trust_state": "admitted",
+          "capability_set_hash": "2020202020202020202020202020202020202020202020202020202020202020",
+          "may_write": [
+            "society.signal.area_a"
+          ]
+        },
+        {
+          "plugin_id": "society-area-b",
+          "version": "0.1.0",
+          "release_digest": null,
+          "trust_state": "admitted",
+          "capability_set_hash": "2121212121212121212121212121212121212121212121212121212121212121",
+          "may_write": [
+            "society.signal.area_b"
+          ]
+        },
+        {
+          "plugin_id": "society-area-c",
+          "version": "0.1.0",
+          "release_digest": null,
+          "trust_state": "admitted",
+          "capability_set_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "may_write": [
+            "society.signal.area_c"
+          ]
+        }
+      ],
+      "plugin_metadata": "disclosure-only"
+    }
+  }
+}

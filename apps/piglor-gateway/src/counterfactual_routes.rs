@@ -16,6 +16,7 @@ use pos_core::{
     ConsentEvidenceV1, CoreError, EntityId, ErasureHostErrorV1, EventId, Seq, TimelineId,
 };
 use pos_runtime::{counterfactual::request_plan::PlanBindingsV1, ErasureExecutionHostV1};
+use tokio::task::JoinError;
 use ulid::Ulid;
 
 use crate::{
@@ -72,7 +73,7 @@ impl AdmissionInputsPortV1 for NoAdmissionInputsV1 {
 /// Those are the EPF1's plan values, its raw digest and the trust policy the
 /// read saw. `None` for a row without plan values, which no Fork is served
 /// under, and for a classification bundle other than the Gateway's own.
-fn bound_to_gate(
+pub(crate) fn bound_to_gate(
     inputs: InstalledAdmissionV1,
     (_, profile_digest, _, snapshot, values): InstalledEpf1V1,
 ) -> Option<InstalledAdmissionV1> {
@@ -219,9 +220,9 @@ pub struct CounterfactualReceiptV1 {
 }
 
 /// The decision's values a counterfactual operation uses.
-struct ActingV1 {
-    principal_id: [u8; 16],
-    actor: EntityId,
+pub(crate) struct ActingV1 {
+    pub(crate) principal_id: [u8; 16],
+    pub(crate) actor: EntityId,
     /// The consent Timeline position of the grant consent the decision used.
     grant_seq: Option<Seq>,
     decision_digest: [u8; 32],
@@ -238,7 +239,7 @@ fn covering_grant(consent: &ConsentEvidenceV1, actor: EntityId) -> Option<Seq> {
     }
 }
 
-fn acting(permit: &GatewayOperationPermitV1) -> Result<ActingV1, CounterfactualErrorV1> {
+pub(crate) fn acting(permit: &GatewayOperationPermitV1) -> Result<ActingV1, CounterfactualErrorV1> {
     permit
         .decision()
         .map(|decision| ActingV1 {
@@ -688,17 +689,34 @@ impl Gateway {
         Ok((permit, committed))
     }
 
+    /// The admission inputs of `profile_id` and the one trust policy read that
+    /// admits it, not yet bound to each other.
+    ///
+    /// Without inputs nothing is read. An error is a read that did not finish.
+    pub(crate) async fn trusted_admission(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<(InstalledAdmissionV1, InstalledEpf1V1)>, JoinError> {
+        let Some(inputs) = self.counterfactual.installed(&profile_id) else {
+            return Ok(None);
+        };
+        let read = self.trusted_profile(profile_id).await?;
+        Ok(read.map(|read| (inputs, read)))
+    }
+
     /// What a fresh request of `profile_id` is admitted under, or `None` when
     /// the profile gate refuses it.
     ///
     /// Its trust policy is read once, after the checks that need no read.
     async fn gated_admission(&self, profile_id: String) -> Option<InstalledAdmissionV1> {
-        let inputs = self
-            .counterfactual
-            .installed(&profile_id)
-            .filter(|_| self.world_composed())?;
-        let gated = self.gated_profile(profile_id).await?;
-        bound_to_gate(inputs, gated)
+        let trusted = (self.world_composed() && self.registration_active())
+            .then(|| self.trusted_admission(profile_id))?;
+        trusted
+            .await
+            .ok()
+            .flatten()
+            .filter(|(_, (_, _, live_passed, ..))| *live_passed)
+            .and_then(|(inputs, read)| bound_to_gate(inputs, read))
     }
 
     /// Commit the request on the store worker, under the host's ceilings.
@@ -748,7 +766,7 @@ impl Gateway {
 
     /// `permit` again when both consents of the stored claim hold; otherwise
     /// the permit is released and the denial recorded and answered.
-    async fn claim_consents(
+    pub(crate) async fn claim_consents(
         &self,
         permit: GatewayOperationPermitV1,
         record: &ClaimRecordV1,
