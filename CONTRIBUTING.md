@@ -236,8 +236,8 @@ cargo-crap baseline only for a commit that has none.
 
 CI is deliberately staged. A draft pull request gets the quick checks without
 the expensive lanes. On a ready one, preflight gates all Cargo-heavy work and
-the core set gates the normal checks; mutation and the ASan build start beside
-the core jobs to shorten the run. The normal checks, the mutation
+the core set gates the normal checks; CodeQL, mutation and the ASan build start
+beside the core jobs to shorten the run. The normal checks, the mutation
 shards and the ASan shards each have their own limit on concurrent runners.
 
 ```mermaid
@@ -245,12 +245,14 @@ flowchart TD
     S["ci_change_scope"] --> P["Fast preflight"]
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
-    C --> N["Normal checks: at most seven runners"]
+    C --> N["Normal checks: at most six runners"]
+    P --> Q["CodeQL"]
     P --> B["ASan archive build"]
     P --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
     B --> A["ASan: eight shards on at most five runners"]
     R --> G["ci-gate"]
     N --> G
+    Q --> G
     M --> G
     A --> G
     P -. "failure" .-> X["Stop downstream work"]
@@ -363,11 +365,7 @@ Windows owner lane's LCOV; nothing else in this stage does, so a slow or failed
 Windows lane never delays or hides the normal checks. `ci-gate` requires
 `cargo-crap` directly. Audit, deny, and shear share one runner; browser parity
 replaces the completed WASM packaging job rather than adding another concurrent
-runner. CodeQL is called from this stage instead of starting independently on
-every PR. Rust pull requests start CodeQL once the core set passes;
-documentation-only pull requests start it after the scope job even if preflight
-fails. Only a draft skips it: the `main` ruleset's code-scanning rule needs an
-analysis for every head that can merge.
+runner.
 
 ```mermaid
 flowchart TD
@@ -377,7 +375,6 @@ flowchart TD
     CG --> P["audit → deny → shear"]
     CG --> X["Docker"]
     CG --> W["WASM package"]
-    CG --> Q["CodeQL (docs-only PRs start it after the scope job)"]
     CG --> CR["cargo-crap"]
     OW["owner-bridge-windows (native LCOV)"] --> CR
     CR --> CI["ci-gate"]
@@ -387,20 +384,24 @@ flowchart TD
     B --> CI
     P --> CI
     X --> CI
-    Q --> CI
     BP --> CI
 ```
 
 `modules-structure` and `depgraph` are reporting-only jobs. They run after a
 successful normal stage and `cargo-crap` on `main`, not on pull requests.
 
-### Mutation and ASan
+### CodeQL, mutation and ASan
+
+CodeQL starts beside the core jobs once preflight passes and uses none of their
+output. Documentation-only pull requests run it even if preflight fails. Only a
+draft skips it: the `main` ruleset's code-scanning rule needs an analysis for
+every head that can merge.
 
 Mutation and `asan-build` start beside the core jobs once preflight passes; the
 ASan shards start once `asan-build` passes. Neither lane uses the output of a
 core or normal check, so a failure there does not stop them, but `ci-gate`
-requires every core and normal check, mutation and ASan. A draft pull request
-skips both lanes.
+requires every core and normal check, CodeQL, mutation and ASan. A draft pull
+request skips both lanes.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
 them over at most sixteen shards, counting each run's build and baseline as six

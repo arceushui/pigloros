@@ -138,7 +138,8 @@ impl MemoryStore {
     }
 
     /// Turn every revision of the person that `choose` answers into its
-    /// tombstone once its records are kept, and answer how many there were.
+    /// tombstone and take the content of their export seals once its records
+    /// are kept, and answer how many revisions there were.
     fn tombstone_person_revisions(
         &mut self,
         choose: impl FnOnce(
@@ -147,7 +148,12 @@ impl MemoryStore {
         ) -> Result<Option<EntityId>, ResidentKeyStoreErrorV1>,
     ) -> Result<usize, ResidentKeyStoreErrorV1> {
         self.resident_person_write(|records, registry, _| choose(records, registry))
-            .map(|person| person.map_or(0, |person| self.gateway_revisions.erase_subject(person)))
+            .map(|person| {
+                person.map_or(0, |person| {
+                    self.gateway_revisions.seals.erase_subject(person);
+                    self.gateway_revisions.erase_subject(person)
+                })
+            })
     }
 
     fn resident_reading(&mut self) -> Option<WallTime> {

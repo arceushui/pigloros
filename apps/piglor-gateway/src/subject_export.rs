@@ -42,6 +42,7 @@ use crate::{
         ExportAdmissionV1, ExportCommitV1, ExportExcludedV1, ExportLimitsV1, ExportMemberReadV1,
         ExportPageReadV1, ExportQuotaV1,
     },
+    export_signer::ExportSignerV1,
     Gateway, GatewayAuthorization, GatewayAuthorizationRequest, GatewayError,
     GatewayOperationPermitV1,
 };
@@ -177,6 +178,8 @@ pub(crate) struct SubjectExportsV1 {
     limits: ExportLimitsV1,
     quota: Arc<Mutex<ExportQuotaV1>>,
     building: Arc<AtomicBool>,
+    /// The export signing key of this serve, set by `Gateway::with_export_signer`.
+    pub(crate) signer: Option<Arc<ExportSignerV1>>,
 }
 
 impl Default for SubjectExportsV1 {
@@ -185,6 +188,7 @@ impl Default for SubjectExportsV1 {
             limits: ExportLimitsV1::SERVED,
             quota: Arc::default(),
             building: Arc::default(),
+            signer: None,
         }
     }
 }

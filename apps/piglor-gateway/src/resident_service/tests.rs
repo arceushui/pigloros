@@ -2499,7 +2499,8 @@ async fn a_served_host_keeps_revisions_under_the_person_key() -> TestResult {
                 GatewayRevisionKindV1::Preference,
                 Ulid::from_string(id)?.to_bytes(),
                 NonZeroU64::MIN,
-            ),
+            )
+            .into(),
         };
         serving.stop().await.map(|()| (created, uri, stored, row))
     };

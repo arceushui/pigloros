@@ -502,7 +502,8 @@ fn a_person_row_key_names_no_id_in_debug_text() {
             GatewayRevisionKindV1::Preference,
             [4; 16],
             NonZeroU64::MIN,
-        ),
+        )
+        .into(),
     };
     assert_eq!(
         format!("{row:?}"),

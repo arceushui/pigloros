@@ -6,20 +6,18 @@
 //! maps, floats, indefinite items, unknown, missing or trailing fields, and
 //! values outside the record's rules are refused.
 //!
-//! The owner-effect records ELAD1, ELCG1 and ELNEG1 are ADR-136 §4a's; ELGR1,
-//! the revision erasure, and ELRP1,
-//! the positive local-replica purge, is a NEW tag by owner decision Q3 on
-//! #1412, and ELXW1, the recipient-export withdrawal, is ADR-138's. An ELO1
-//! owner result binds exactly one of them, or a key tombstone's deletion
-//! receipt, as its `effect_digest`.
+//! The owner-effect records are ELAD1, ELCG1 and ELNEG1; ELGR2, the erasure of
+//! revisions and export seals; ELRP1, the positive local-replica purge; and
+//! ELXW1, the recipient-export withdrawal. An ELO1 owner result binds exactly
+//! one of them, or a key tombstone's deletion receipt, as its `effect_digest`.
 
 use ciborium::value::Value;
 
 use super::{
     array, bytes32, decode_limited, digest, domain_digest, encode_limited, evidence::string,
-    header, strictly_increasing, text, uint, unsigned, ArtifactDataClassV1, ErasureArtifactClassV1,
-    ErasureErrorV1, ErasureInventoryCategoryV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    ErasureScopeV1, ERASURE_MAX_OBLIGATIONS_PER_CATEGORY,
+    header, optional_bytes32, optional_digest, strictly_increasing, text, uint, unsigned,
+    ArtifactDataClassV1, ErasureArtifactClassV1, ErasureErrorV1, ErasureInventoryCategoryV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, ErasureScopeV1, ERASURE_MAX_OBLIGATIONS_PER_CATEGORY,
 };
 use crate::ids::{EntityId, TimelineId};
 
@@ -547,12 +545,13 @@ pub fn local_erasure_gateway_revisions_target_v1(
     tagged("ELGRT1", vec![digest(store_identity), digest(subject)])
 }
 
-/// The most bytes the encoded key set of one subject's revisions may take.
+/// The most bytes the encoded revision key set or export seal set of one
+/// subject may take.
 const GATEWAY_REVISION_KEYS_MAX_BYTES: usize = 256 * KIB;
 
 /// `CA("ELGRK1", [[kind_code, resource_id, revision], ...])` over `keys`
 /// sorted by kind code, resource ID and revision: the `keys_digest` of an
-/// ELGR1.
+/// ELGR2.
 ///
 /// # Errors
 /// Returns [`ErasureErrorV1::ScopeInvalid`] for no key, for more keys than
@@ -587,6 +586,31 @@ pub fn local_erasure_gateway_revision_keys_v1(
         )
     })
     .map(|bytes| ErasureReferenceV1::from_digest(domain_digest("ELGRK1", &bytes)))
+}
+
+/// `CA("ELGSK1", [seal_id, ...])` over `seal_ids` in ascending order: the
+/// `seals_digest` of an ELGR2.
+///
+/// # Errors
+/// Returns [`ErasureErrorV1::ScopeInvalid`] for no ID, for more IDs than
+/// [`crate::EXPORT_SEALS_PER_SUBJECT_MAX_V1`] or for a repeated ID,
+/// otherwise the canonical encoding error.
+pub fn local_erasure_export_seals_v1(
+    seal_ids: &[[u8; 16]],
+) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+    let mut ids = seal_ids.to_vec();
+    ids.sort_unstable();
+    require(
+        (1..=crate::EXPORT_SEALS_PER_SUBJECT_MAX_V1).contains(&ids.len())
+            && strictly_increasing(&ids),
+    )
+    .and_then(|()| {
+        encode_limited(
+            &Value::Array(ids.iter().map(|id| bytes_value(id)).collect()),
+            GATEWAY_REVISION_KEYS_MAX_BYTES,
+        )
+    })
+    .map(|bytes| ErasureReferenceV1::from_digest(domain_digest("ELGSK1", &bytes)))
 }
 
 /// `CA("ELXR1", [export_id, grantee_owner])`, the `export-recipient` target
@@ -1576,14 +1600,20 @@ impl LocalRecordV1 for LocalErasureReplicaPurgeV1 {
 
 local_record_api!(LocalErasureReplicaPurgeV1);
 
-/// ELGR1, the durable owner effect of one subject's revision erasure.
+/// ELGR2, the durable owner effect of one subject's erasure of revisions and
+/// export seals.
 ///
-/// `["ELGR1", 1, request, subject, key_count, keys_digest]`, at most 1 KiB.
-/// `subject` is the [`local_erasure_subject_v1`] digest, `key_count` the
-/// number of revision keys of the subject, 1 to
-/// [`crate::GATEWAY_REVISION_ERASURE_MAX_V1`], all tombstones once the effect
-/// commits, and `keys_digest` is [`local_erasure_gateway_revision_keys_v1`]
-/// over them. It carries no content-derived byte.
+/// `["ELGR2", 1, request, subject, key_count, keys_digest, seal_count,
+/// seals_digest]`, at most 1 KiB. `subject` is the
+/// [`local_erasure_subject_v1`] digest. `key_count` is the number of revision
+/// keys of the subject, 0 to [`crate::GATEWAY_REVISION_ERASURE_MAX_V1`], all
+/// tombstones once the effect commits, and `keys_digest` is
+/// [`local_erasure_gateway_revision_keys_v1`] over them. `seal_count` is the
+/// number of export seals of the subject, 0 to
+/// [`crate::EXPORT_SEALS_PER_SUBJECT_MAX_V1`], all without content once the
+/// effect commits, and `seals_digest` is [`local_erasure_export_seals_v1`]
+/// over them. A digest is null exactly when its count is zero, and the counts
+/// are not both zero. The record carries no content-derived byte.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalErasureGatewayRevisionsV1 {
     /// The ERQ1 request.
@@ -1593,11 +1623,29 @@ pub struct LocalErasureGatewayRevisionsV1 {
     /// The number of revision keys of the subject.
     pub key_count: u64,
     /// The digest of the subject's sorted revision keys.
-    pub keys_digest: ErasureReferenceV1,
+    pub keys_digest: Option<ErasureReferenceV1>,
+    /// The number of export seals of the subject.
+    pub seal_count: u64,
+    /// The digest of the subject's sorted export seal IDs.
+    pub seals_digest: Option<ErasureReferenceV1>,
+}
+
+/// Whether `count` is within `maximum` and has a digest exactly when it names
+/// something.
+const fn counted(count: u64, maximum: usize, digest: Option<ErasureReferenceV1>) -> bool {
+    count <= maximum as u64 && digest.is_some() == (count > 0)
+}
+
+/// The count and the digest of one set of an ELGR2.
+fn read_set(
+    count: &Value,
+    digest: &Value,
+) -> Result<(u64, Option<ErasureReferenceV1>), ErasureErrorV1> {
+    Ok((unsigned(count)?, optional_bytes32(digest)?))
 }
 
 impl LocalRecordV1 for LocalErasureGatewayRevisionsV1 {
-    const TAG: &'static str = "ELGR1";
+    const TAG: &'static str = "ELGR2";
     const MAX_BYTES: usize = KIB;
 
     fn fields(&self) -> Vec<Value> {
@@ -1605,23 +1653,45 @@ impl LocalRecordV1 for LocalErasureGatewayRevisionsV1 {
             digest(self.request),
             digest(self.subject),
             uint(self.key_count),
-            digest(self.keys_digest),
+            optional_digest(self.keys_digest),
+            uint(self.seal_count),
+            optional_digest(self.seals_digest),
         ]
     }
 
     fn read(record: &Value) -> Result<Self, ErasureErrorV1> {
-        let [_, _, request, subject, key_count, keys_digest] = open::<6>(record, Self::TAG)?;
+        let [_, _, request, subject, key_count, keys_digest, seal_count, seals_digest] =
+            open::<8>(record, Self::TAG)?;
+        let request = bytes32(request)?;
+        let subject = bytes32(subject)?;
+        let (key_count, keys_digest) = read_set(key_count, keys_digest)?;
+        let (seal_count, seals_digest) = read_set(seal_count, seals_digest)?;
         Ok(Self {
-            request: bytes32(request)?,
-            subject: bytes32(subject)?,
-            key_count: unsigned(key_count)?,
-            keys_digest: bytes32(keys_digest)?,
+            request,
+            subject,
+            key_count,
+            keys_digest,
+            seal_count,
+            seals_digest,
         })
     }
 
     fn validate(&self) -> Result<(), ErasureErrorV1> {
-        require((1..=crate::GATEWAY_REVISION_ERASURE_MAX_V1 as u64).contains(&self.key_count))
+        require(consistent(self))
     }
+}
+
+/// Whether both sets of `record` are consistent and not both empty.
+fn consistent(record: &LocalErasureGatewayRevisionsV1) -> bool {
+    counted(
+        record.key_count,
+        crate::GATEWAY_REVISION_ERASURE_MAX_V1,
+        record.keys_digest,
+    ) && counted(
+        record.seal_count,
+        crate::EXPORT_SEALS_PER_SUBJECT_MAX_V1,
+        record.seals_digest,
+    ) && (record.key_count, record.seal_count) != (0, 0)
 }
 
 local_record_api!(LocalErasureGatewayRevisionsV1);
