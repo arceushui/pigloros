@@ -209,17 +209,18 @@ impl RunningGateway {
         if let Some(key) = idempotency_key {
             builder = builder.header("idempotency-key", key);
         }
-        let payload = if let Some(json_body) = body {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-            Body::from(serde_json::to_vec(json_body)?)
-        } else {
-            Body::empty()
+        let payload = match body {
+            Some(json_body) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(json_body)?)
+            }
+            None => Body::empty(),
         };
         let request = builder.body(payload)?;
         self.runtime.block_on(async move {
             let response = client.request(request).await?;
             let status = response.status();
-            let bytes = to_bytes(response.into_body(), 1_048_576).await?;
+            let bytes = to_bytes(Body::new(response.into_body()), 1_048_576).await?;
             let json: Value = serde_json::from_slice(&bytes)?;
             Ok((status, json))
         })

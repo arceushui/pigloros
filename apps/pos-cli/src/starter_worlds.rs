@@ -20,7 +20,13 @@ use std::{error::Error, fmt};
 
 use template::{parse_and_verify_template, StarterWorldTemplate};
 
-pub(crate) use cli::handle_cli;
+/// Dispatch `pos starter-worlds <subcommand>`.
+///
+/// # Errors
+/// Returns a usage string or a typed starter-world verification/binding error.
+pub(crate) fn handle_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
+    cli::handle_cli(args)
+}
 
 /// Structured fail-closed error returned by starter-world verification and
 /// binding operations.
@@ -59,25 +65,25 @@ const BUNDLED_TEMPLATES: [BundledTemplateSpec; 4] = [
         template_id: "housing-zoning-reform",
         title: "Local Housing and Transit Zoning Reform",
         summary: "Compare mixed-use transit infill, inclusionary overlays, and single-family caps across coupled civic trust, opinion, and housing economy areas.",
-        raw_json: include_str!("../../starter-worlds/housing-zoning-reform.json"),
+        raw_json: include_str!("../starter-worlds/housing-zoning-reform.json"),
     },
     BundledTemplateSpec {
         template_id: "town-resource-price-shock",
         title: "Town Energy and Resource Price Shock",
         summary: "Compare municipal reserve release, targeted rebates, and full price pass-through during a multi-tick supply shock.",
-        raw_json: include_str!("../../starter-worlds/town-resource-price-shock.json"),
+        raw_json: include_str!("../starter-worlds/town-resource-price-shock.json"),
     },
     BundledTemplateSpec {
         template_id: "civic-trust-misinformation",
         title: "Civic Trust and Misinformation Cascade",
         summary: "Compare verifiable open audit briefs, facilitated neighborhood forums, and passive waiting under a rumor cascade.",
-        raw_json: include_str!("../../starter-worlds/civic-trust-misinformation.json"),
+        raw_json: include_str!("../starter-worlds/civic-trust-misinformation.json"),
     },
     BundledTemplateSpec {
         template_id: "community-rule-change",
         title: "Community Commons Rule Change",
         summary: "Compare cooperative access quotas, tiered fees, and rotating stewardship for a shared community resource.",
-        raw_json: include_str!("../../starter-worlds/community-rule-change.json"),
+        raw_json: include_str!("../starter-worlds/community-rule-change.json"),
     },
 ];
 
