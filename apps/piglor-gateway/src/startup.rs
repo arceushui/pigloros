@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 
 #[cfg(target_os = "linux")]
 use crate::{
-    counterfactual_service::{start_counterfactual_worker, CounterfactualWorkerTaskV1},
+    counterfactual_service::{rebuild_counterfactual_state, RebuiltCounterfactualV1},
     local_erasure_composition::LocalErasureStartV1,
 };
 use crate::{
@@ -84,11 +84,10 @@ pub(crate) fn erasure_host_failure(error: pos_core::ErasureHostErrorV1) -> io::E
 
 /// Announce the bound HTTP listener on standard error.
 pub fn announce_listening(addr: SocketAddr) {
-    let mut output = io::stderr().lock();
-    drop(writeln!(
-        output,
-        "piglor-gateway listening on http://{addr}"
-    ));
+    // One write: the telemetry thread writes to the same file, and a line
+    // written in parts can have one of its lines in the middle.
+    let line = format!("piglor-gateway listening on http://{addr}\n");
+    drop(io::stderr().write_all(line.as_bytes()));
 }
 
 /// The router of a bound Gateway: after it answers a stale-binding refusal
@@ -152,26 +151,27 @@ pub async fn stop_after_bind_failure(
     Err(Box::new(error))
 }
 
-/// Bind TCP for `mode`, then rebuild the counterfactual state and start its worker.
+/// Bind TCP for `mode`, then rebuild the counterfactual state.
 ///
-/// A serve path awaits this before it serves anything. `erasure` says whether
+/// A serve path awaits this before it serves anything, and spawns the worker of
+/// the rebuilt state once its Local erasure driver runs. `erasure` says whether
 /// claim members can run.
 ///
 /// # Errors
 /// A bind failure, or a failed rebuild, which refuses startup.
 #[cfg(target_os = "linux")]
-pub async fn bind_with_counterfactual_worker(
+pub async fn bind_with_counterfactual_rebuild(
     gateway: &Gateway,
     erasure: &LocalErasureStartV1,
     mode: &GatewayModeBindingV1,
-) -> io::Result<(TcpListener, CounterfactualWorkerTaskV1)> {
+) -> io::Result<(TcpListener, RebuiltCounterfactualV1)> {
     let listener = TcpListener::bind(mode.tcp_addr()).await?;
     // Boxed as a trait object so that the serve futures do not nest its type.
-    let starting: Pin<Box<dyn Future<Output = _> + Send + '_>> =
-        Box::pin(start_counterfactual_worker(gateway, erasure, mode));
-    let started = starting.await;
-    started
-        .map(|worker| (listener, worker))
+    let rebuilding: Pin<Box<dyn Future<Output = _> + Send + '_>> =
+        Box::pin(rebuild_counterfactual_state(gateway, erasure, mode));
+    let rebuilt = rebuilding.await;
+    rebuilt
+        .map(|rebuilt| (listener, rebuilt))
         .map_err(io::Error::other)
 }
 
@@ -179,6 +179,9 @@ pub async fn bind_with_counterfactual_worker(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    use crate::local_erasure_composition::LocalErasureDriverTaskV1;
 
     fn harness() -> Gateway {
         let host = ErasureExecutionHostV1::open_verified_empty(
@@ -194,20 +197,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_listener_is_given_out_only_with_a_rebuilt_worker() -> io::Result<()> {
+    async fn a_listener_is_given_out_only_with_a_rebuilt_state() -> io::Result<()> {
         let mode = crate::mode_profile::test_binding(
             crate::mode_profile::GatewayModeProfileIdV1::Local,
             [],
         );
         let erasure = LocalErasureStartV1::default();
         let gateway = harness();
-        let (listener, worker) = bind_with_counterfactual_worker(&gateway, &erasure, &mode).await?;
+        let (listener, rebuilt) =
+            bind_with_counterfactual_rebuild(&gateway, &erasure, &mode).await?;
         assert_ne!(listener.local_addr()?.port(), 0);
-        worker.stop().await;
+        let driver = LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default());
+        rebuilt.spawn(&driver).stop().await;
+        driver.stop().await;
 
         // A rebuild that does not run refuses startup.
         drop(gateway.shutdown().await);
-        let refused = bind_with_counterfactual_worker(&gateway, &erasure, &mode).await;
+        let refused = bind_with_counterfactual_rebuild(&gateway, &erasure, &mode).await;
         assert_eq!(
             refused.err().map(|error| error.to_string()).as_deref(),
             Some("the store did not run the counterfactual rebuild")
@@ -234,7 +240,8 @@ mod tests {
         );
         let gateway = harness();
         let refused =
-            bind_with_counterfactual_worker(&gateway, &LocalErasureStartV1::default(), &mode).await;
+            bind_with_counterfactual_rebuild(&gateway, &LocalErasureStartV1::default(), &mode)
+                .await;
         assert_eq!(
             refused.err().map(|error| error.kind()),
             Some(io::ErrorKind::AddrInUse)
