@@ -24,7 +24,7 @@ use std::{
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
 use serde_json::{json, Value};
 
-use super::{committed_client, stand_in_client, Host, TestResult, INSIDE};
+use super::{again_in_the_namespace, committed_client, stand_in_client, Host, TestResult, INSIDE};
 
 /// An id that names nothing on the host.
 const UNKNOWN: &str = "01JC0GATEWAYW90PREV1EW0099";
@@ -92,12 +92,7 @@ struct ServedHost {
 
 impl Served {
     fn start(test: &str) -> TestResult<Self> {
-        let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
-        let mut child = Command::new(script)
-            .arg(std::env::current_exe()?)
-            .args(["--exact", test, "--nocapture"])
-            .env(INSIDE, "1")
+        let mut child = again_in_the_namespace(test)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

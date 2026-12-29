@@ -116,18 +116,24 @@ fn the_page_creates_and_reads_a_room_in_air_gapped_mode() -> TestResult {
     )
 }
 
+/// This test binary, to run `test` alone in the Air-Gapped test shape.
+fn again_in_the_namespace(test: &str) -> TestResult<Command> {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
+    let mut command = Command::new(script);
+    command
+        .arg(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(INSIDE, "1");
+    Ok(command)
+}
+
 /// Run `body` in the Air-Gapped test shape by running this test again inside it.
 fn in_air_gapped_namespace(test: &str, body: impl FnOnce() -> TestResult) -> TestResult {
     if std::env::var_os(INSIDE).is_some() {
         return body();
     }
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
-    let status = Command::new(script)
-        .arg(std::env::current_exe()?)
-        .args(["--exact", test, "--nocapture"])
-        .env(INSIDE, "1")
-        .status()?;
+    let status = again_in_the_namespace(test)?.status()?;
     if status.success() {
         Ok(())
     } else {
