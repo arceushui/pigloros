@@ -48,9 +48,9 @@ struct SubjectIndexV1 {
     create: &'static str,
 }
 
-/// The `subject` index of each revision table, which the enumeration and the
-/// per-subject limit read.
-const GATEWAY_REVISION_SUBJECT_INDEXES: [SubjectIndexV1; 2] = [
+/// The `subject` index of each revision table and of the export seal table,
+/// which the enumeration and the per-subject limit read.
+const GATEWAY_REVISION_SUBJECT_INDEXES: [SubjectIndexV1; 3] = [
     SubjectIndexV1 {
         name: "idx_gateway_revisions_subject",
         create: "CREATE INDEX IF NOT EXISTS idx_gateway_revisions_subject
@@ -61,9 +61,15 @@ const GATEWAY_REVISION_SUBJECT_INDEXES: [SubjectIndexV1; 2] = [
         create: "CREATE INDEX IF NOT EXISTS idx_gateway_revision_tombstones_subject
     ON gateway_revision_tombstones(subject)",
     },
+    SubjectIndexV1 {
+        name: "idx_gateway_export_seals_subject",
+        create: "CREATE INDEX IF NOT EXISTS idx_gateway_export_seals_subject
+    ON gateway_export_seals(subject)",
+    },
 ];
 
-/// The three revision tables, created and validated exactly.
+/// The three revision tables and the export seal table, created and validated
+/// exactly.
 pub(super) const GATEWAY_REVISION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
     SqliteSchemaTable {
         name: "gateway_revisions",
@@ -233,6 +239,35 @@ pub(super) const GATEWAY_REVISION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             "CHECK (length(resource_id) = 16)",
             "CHECK (revision >= 1)",
             "CHECK (length(request_digest) = 32)",
+        ],
+    },
+    SqliteSchemaTable {
+        name: "gateway_export_seals",
+        columns_query: "PRAGMA table_info(gateway_export_seals)",
+        columns: &[
+            SqliteSchemaColumn {
+                name: "seal_id",
+                kind: "BLOB",
+                not_null: true,
+                primary_key: true,
+            },
+            SqliteSchemaColumn {
+                name: "subject",
+                kind: "BLOB",
+                not_null: true,
+                primary_key: false,
+            },
+            SqliteSchemaColumn {
+                name: "content",
+                kind: "BLOB",
+                not_null: false,
+                primary_key: false,
+            },
+        ],
+        constraints: &[
+            "CHECK (length(seal_id) = 16)",
+            "CHECK (length(subject) = 16)",
+            "CHECK (content IS NULL OR length(content) BETWEEN 1 AND 4194304)",
         ],
     },
 ];
@@ -568,7 +603,7 @@ fn erase_in_transaction(
 }
 
 /// Erase every revision of `keys` in the open transaction, in order.
-fn erase_all_in_transaction(
+pub(super) fn erase_all_in_transaction(
     conn: &Connection,
     keys: &[GatewayRevisionKeyV1],
 ) -> RevisionStep<Vec<Option<GatewayRevisionTombstoneV1>>> {
@@ -624,27 +659,39 @@ fn read_subject_keys(
 ///
 /// A `COMMIT` that fails, for example on a deferred constraint, leaves the
 /// transaction open, so it is rolled back before the failure is returned.
-fn finish<T>(conn: &Connection, step: RevisionStep<T>) -> RevisionStep<T> {
+fn finish<T, E>(
+    conn: &Connection,
+    step: rusqlite::Result<Result<T, E>>,
+) -> rusqlite::Result<Result<T, E>> {
     let commit = step.as_ref().is_ok_and(Result::is_ok);
     conn.execute_batch(if commit { "COMMIT" } else { "ROLLBACK" })
         .inspect_err(|_| drop(conn.execute_batch("ROLLBACK")))
         .and(step)
 }
 
-/// Run one revision change as a `BEGIN IMMEDIATE` transaction under
+/// Run one change as a `BEGIN IMMEDIATE` transaction under
 /// `synchronous=FULL` (after `prelude`), then restore the store's
 /// `synchronous=NORMAL`.
-fn revision_transaction<T>(
+pub(super) fn durable_transaction<T, E>(
     conn: &Connection,
     prelude: &str,
-    body: impl FnOnce(&Connection) -> RevisionStep<T>,
-) -> Result<T, GatewayRevisionErrorV1> {
+    body: impl FnOnce(&Connection) -> rusqlite::Result<Result<T, E>>,
+) -> rusqlite::Result<Result<T, E>> {
     let step = conn
         .execute_batch(prelude)
         .and_then(|()| conn.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE"))
         .and_then(|()| finish(conn, body(conn)));
     drop(conn.execute_batch("PRAGMA synchronous=NORMAL"));
-    settle(step)
+    step
+}
+
+/// [`durable_transaction`] for one revision change.
+fn revision_transaction<T>(
+    conn: &Connection,
+    prelude: &str,
+    body: impl FnOnce(&Connection) -> RevisionStep<T>,
+) -> Result<T, GatewayRevisionErrorV1> {
+    settle(durable_transaction(conn, prelude, body))
 }
 
 /// The refusal for a subject index that is missing or has other text.

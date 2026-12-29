@@ -15,6 +15,8 @@ mod tests {
         include_str!("../../../deploy/systemd/piglor-gateway-local-erasure-provision.service");
     const PRINCIPAL_PROVISION: &str =
         include_str!("../../../deploy/systemd/piglor-gateway-local-principal-provision.service");
+    const EXPORT_SIGNER_PROVISION: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-export-signer-provision.service");
     const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
@@ -153,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn each_erasure_drop_in_keeps_its_profile_and_loads_four_credentials() {
+    fn each_erasure_drop_in_keeps_its_profile_and_requires_the_export_signer() {
         for (drop_in, serve) in [
             (ERASURE, LOCAL_SERVE),
             (AIR_GAPPED_ERASURE, AIR_GAPPED_SERVE),
@@ -166,14 +168,35 @@ mod tests {
                     "pigloros.local-erasure-bundle-signature",
                     "pigloros.local-erasure-signer",
                     "pigloros.release-trust",
+                    "pigloros.gateway-export-signer",
                 ],
             );
-            let serve = format!("{serve} --require-local-erasure");
+            let serve = format!("{serve} --require-local-erasure --require-export-signer");
             assert_eq!(
                 starting_with(drop_in, "ExecStart"),
                 ["ExecStart=", serve.as_str()]
             );
         }
+    }
+
+    #[test]
+    fn the_export_signer_unit_registers_its_credential_while_the_gateway_is_stopped() {
+        require(
+            EXPORT_SIGNER_PROVISION,
+            &[
+                "Conflicts=piglor-gateway.service",
+                "Before=piglor-gateway.service",
+                "Type=oneshot",
+                "User=pigloros",
+                "PrivateNetwork=yes",
+                "ReadWritePaths=/var/lib/pigloros",
+            ],
+        );
+        require_credentials(EXPORT_SIGNER_PROVISION, &["pigloros.gateway-export-signer"]);
+        assert_eq!(
+            starting_with(EXPORT_SIGNER_PROVISION, "ExecStart"),
+            ["ExecStart=/usr/bin/piglor-gateway provision-export-signer /var/lib/pigloros/gateway.db"]
+        );
     }
 
     #[test]
