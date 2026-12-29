@@ -118,7 +118,7 @@ fn signed_template_bytes(body: &JsonValue, template_id: &str) -> TestResult<Vec<
     Ok(serde_json::to_vec(&doc)?)
 }
 
-fn assert_code<T: std::fmt::Debug>(result: Result<T, StarterWorldError>, expected: &str) {
+fn assert_code<T>(result: Result<T, StarterWorldError>, expected: &str) {
     let err = result.err();
     assert!(err.is_some(), "expected error {expected}, got Ok");
     if let Some(error) = err {
