@@ -507,6 +507,7 @@ report it. `state=deferred` means that work was put off and is tried again; repo
 | `piglor_unavailable_total` `not-installed` | Expected: a request needed an execution profile or World catalogue that isn't installed. Not a fault |
 | `piglor_receipt_maintenance_ready` 0; `piglor_receipt_maintenance_error`; `piglor_receipt_maintenance_state` `retrying`; `piglor_receipt_maintenance_last_success_age_seconds` above 3600 | Actions may be held back. Check disk and load; restart if it stays |
 | `piglor_receipt_maintenance_phase`, `piglor_receipt_maintenance_attempts_total`, `piglor_receipt_maintenance_batches_total`, `piglor_receipt_maintenance_removed_rows_total`, `piglor_receipt_maintenance_more_may_remain` | For information |
+| `piglor_erasures_unfinished`, `piglor_erasure_oldest_age_seconds` | Erasures that aren't finished. If the age keeps rising, look for `task=erasure-driver` and `event=panic` in the journal; report it if it stays. A partial failure with no retry left isn't counted |
 | `piglor_append_conflicts_total`, `piglor_projection_lag_events`, `piglor_admission_seconds`, `piglor_commit_seconds` | Compare with a normal day. A steady rise points at disk or load |
 | `piglor_fork_claims_total`, `piglor_evaluator_results_total` with `failed` | Note it; the Fork's own result says why |
 | `piglor_log_lines_dropped_total`, `piglor_metrics_write_failures_total` | The journal or the metrics have gaps. Check the journal and `/run` |
