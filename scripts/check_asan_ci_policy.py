@@ -306,7 +306,10 @@ EXPECTED_STRATEGY = {
 }
 CHROME_ENV = {"CHROME_PATH": "${{ steps.setup-chrome.outputs.chrome-path }}"}
 EXPECTED_SETUP_STEPS = [
-    {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
+    {
+        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "with": {"persist-credentials": False},
+    },
     EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
     {"run": "rm -f rust-toolchain.toml"},
     {

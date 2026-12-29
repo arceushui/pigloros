@@ -1,6 +1,9 @@
 //! The clean-room command-line client, run unchanged as its own process against the
 //! in-process Gateway in Local and in Air-Gapped mode.
 //!
+//! The client is code this project did not write, so both runs are in a network namespace
+//! that holds only loopback: the Gateway of the test is all it can reach.
+//!
 //! This host has no resident keys, so it stores no `Preference` and no `OptionSpec`. The
 //! walkthrough therefore stops at step 4, and nothing that needs a committed Decision
 //! Preview can be served: the preview itself, the simulated actions, the Forks, their
@@ -8,6 +11,7 @@
 //! erasure commands run on their own instead.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -15,14 +19,17 @@ use std::{
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
 use serde_json::{json, Value};
 
-use super::{committed_client, in_air_gapped_namespace, Host, TestResult};
+use super::{committed_client, in_air_gapped_namespace, stand_in_client, Host, TestResult};
 
 /// An id that names nothing on the host.
 const UNKNOWN: &str = "01JC0GATEWAYW90PREV1EW0099";
 
 #[test]
 fn the_clean_room_client_works_against_the_gateway_in_local_mode() -> TestResult {
-    drive(GatewayModeProfileIdV1::Local)
+    in_air_gapped_namespace(
+        "clean_room::the_clean_room_client_works_against_the_gateway_in_local_mode",
+        || drive(GatewayModeProfileIdV1::Local),
+    )
 }
 
 #[test]
@@ -34,7 +41,11 @@ fn the_clean_room_client_works_against_the_gateway_in_air_gapped_mode() -> TestR
 }
 
 fn drive(mode: GatewayModeProfileIdV1) -> TestResult {
-    let host = Host::start(mode, &committed_client())?;
+    // The header line alone: no route leads out of the namespace.
+    let routes = fs::read_to_string("/proc/net/route")?;
+    assert_eq!(routes.lines().count(), 1, "{routes}");
+    let setup = tempfile::tempdir()?;
+    let host = Host::start(mode, &client_that_owns_timelines(setup.path())?)?;
     let cli = Cli::new(&host)?;
     walkthrough(&cli)?;
     let consent = export_consent(&cli, mode)?;
@@ -46,6 +57,35 @@ fn drive(mode: GatewayModeProfileIdV1) -> TestResult {
     without_a_preview(&cli, profile)?;
     timelines_and_ledger(&cli)?;
     export_and_erasure(&cli, &consent)
+}
+
+/// A client folder whose setup grants what the committed client's does and
+/// `timeline.create`, so that the actor owns a Timeline and its export has a data member
+/// beside the manifest.
+fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
+    let read = |folder: PathBuf| -> TestResult<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            folder.join("manifest.json"),
+        )?)?)
+    };
+    let stand_in = stand_in_client();
+    let mut manifest = read(stand_in.clone())?;
+    let mut committed = read(committed_client())?;
+    committed["operations"]
+        .as_array_mut()
+        .ok_or("the operations of the client")?
+        .push(json!("timeline.create"));
+    for member in ["operations", "consents"] {
+        manifest[member] = committed[member].take();
+    }
+    for file in ["index.html", "app.js"] {
+        fs::copy(stand_in.join(file), directory.join(file))?;
+    }
+    fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    Ok(directory.to_path_buf())
 }
 
 /// The client as a user of this host runs it.
@@ -78,7 +118,7 @@ impl Cli {
 
     fn file(&self, name: &str, body: &Value) -> TestResult<String> {
         let path = self.path(name);
-        std::fs::write(&path, serde_json::to_vec(body)?)?;
+        fs::write(&path, serde_json::to_vec(body)?)?;
         Ok(path.to_str().ok_or("a UTF-8 path")?.to_owned())
     }
 
@@ -104,9 +144,9 @@ impl Cli {
             "{arguments:?} -> {:?}\n{stdout}{}{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr),
-            std::fs::read_to_string(&log).unwrap_or_default(),
+            fs::read_to_string(&log).unwrap_or_default(),
         );
-        std::fs::remove_file(log).ok();
+        fs::remove_file(log).ok();
         let documents = serde_json::Deserializer::from_str(&stdout)
             .into_iter()
             .collect::<Result<_, _>>()?;
@@ -374,7 +414,9 @@ fn timelines_and_ledger(cli: &Cli) -> TestResult {
     let missing = "not-found-or-unavailable";
     cli.refused(3, missing, &["timeline", "events", UNKNOWN])?;
     cli.refused(3, missing, &["timeline", "projection", UNKNOWN])?;
-    cli.refused(3, "unauthorized", &["timeline", "create", "--name", "mine"])?;
+    let own = cli.data(&["timeline", "create", "--name", "mine"])?;
+    let own = text(&own["id"])?;
+    cli.data(&["timeline", "events", &own])?;
     cli.refused(
         3,
         "unauthorized",
@@ -399,11 +441,12 @@ fn export_and_erasure(cli: &Cli, consent: &str) -> TestResult {
     cli.data(&["export", "member", &id, "0"])?;
     let saved = cli.path("saved");
     let directory = saved.to_str().ok_or("a UTF-8 path")?;
-    // The client checks member 0 against the manifest digest before it writes it.
+    // The client checks every member against its digest before it writes any.
     let report = cli.data(&["export", "save", &id, "--dir", directory])?;
-    assert_eq!(report["files"], json!(["0.cbor"]));
+    assert_eq!(report["files"], json!(["0.cbor", "1.cbor"]));
     assert_eq!(report["missing"], json!([]));
     assert!(saved.join("0.cbor").is_file());
+    assert!(saved.join("1.cbor").is_file());
     let revoked = cli.data(&["consent", "revoke", consent])?;
     assert_eq!(revoked["state"], "revoked");
     cli.refused(3, "revoked", &create)?;
