@@ -12,7 +12,7 @@ use pos_conformance::{DependencyClassV1, DependencyNodeV1, UnknownEdgePolicyV1};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use super::frontier::dependency_graph_hasher;
+use super::frontier::{dependency_graph_header, hash_node, length};
 
 pub const MAX_DEPENDENCY_GRAPH_NODES_V1: usize = 1_000_000;
 pub const MAX_DEPENDENCY_GRAPH_EDGES_V1: usize = 4_000_000;
@@ -203,13 +203,15 @@ pub fn validate_dependency_graph_v1(
     })
 }
 
-/// [`validate_dependency_graph_v1`] with the edges fed in pages, for a graph
-/// whose edges aren't read at once. It accepts the graphs that one accepts and
-/// finishes with their digest.
+/// [`validate_dependency_graph_v1`] with the nodes checked in parts and the
+/// edges fed in pages, for a graph that isn't checked at once. It accepts the
+/// graphs that one accepts and finishes with their digest.
 pub(super) struct DependencyEdgeCheckV1 {
     nodes: Vec<DependencyGraphNodeV1>,
+    /// How many of the nodes were checked.
+    checked: usize,
     by_digest: BTreeMap<[u8; 32], usize>,
-    /// Which declared inputs of each node have an edge.
+    /// Which declared inputs of each checked node have an edge.
     present: Vec<Vec<bool>>,
     first_error: Option<KeyedEdgeError>,
     last: Option<InputDependencyV1>,
@@ -218,7 +220,8 @@ pub(super) struct DependencyEdgeCheckV1 {
 }
 
 impl DependencyEdgeCheckV1 {
-    /// Check the nodes of a graph that is to have `expected` edges.
+    /// Start on the nodes of a graph that is to have `expected` edges. They
+    /// are checked by [`Self::check_nodes`].
     pub(super) fn start(
         plan: &CounterfactualPlanV1,
         bounds: DependencyGraphBoundsV1,
@@ -226,19 +229,42 @@ impl DependencyEdgeCheckV1 {
         expected: usize,
     ) -> Result<Self, DependencyGraphErrorV1> {
         check_work_bounds(bounds, &nodes, expected)?;
-        let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
-        let by_digest = validate_nodes(&bindings, &nodes)?;
-        let hasher = dependency_graph_hasher(plan.plan_digest, &nodes, expected);
-        let present = no_inputs_present(&nodes);
+        PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        check_node_order(&nodes)?;
+        let hasher = dependency_graph_header(plan.plan_digest, nodes.len());
         Ok(Self {
             nodes,
-            by_digest,
-            present,
+            checked: 0,
+            by_digest: BTreeMap::new(),
+            present: Vec::new(),
             first_error: None,
             last: None,
             expected,
             hasher,
         })
+    }
+
+    /// Check the next nodes for as long as `take` accepts them, and answer
+    /// whether that was the last of them. No edge is checked before that, and
+    /// it is not called again after.
+    pub(super) fn check_nodes(
+        &mut self,
+        plan: &CounterfactualPlanV1,
+        mut take: impl FnMut(&DependencyGraphNodeV1) -> bool,
+    ) -> Result<bool, DependencyGraphErrorV1> {
+        let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        while let Some(node) = self.nodes.get(self.checked) {
+            if !take(node) {
+                return Ok(false);
+            }
+            check_node(&bindings, self.checked, node, &mut self.by_digest)?;
+            hash_node(&mut self.hasher, node);
+            self.present.push(vec![false; node.input_digests.len()]);
+            self.checked += 1;
+        }
+        check_intervention_nodes(&bindings, &self.nodes)?;
+        self.hasher.update(&length(self.expected));
+        Ok(true)
     }
 
     /// Check the edges that follow those checked before.
@@ -395,6 +421,15 @@ fn validate_nodes(
     bindings: &PlanBindings<'_>,
     nodes: &[DependencyGraphNodeV1],
 ) -> Result<BTreeMap<[u8; 32], usize>, DependencyGraphErrorV1> {
+    check_node_order(nodes)?;
+    let mut by_digest = BTreeMap::new();
+    for (position, node) in nodes.iter().enumerate() {
+        check_node(bindings, position, node, &mut by_digest)?;
+    }
+    check_intervention_nodes(bindings, nodes).map(|()| by_digest)
+}
+
+fn check_node_order(nodes: &[DependencyGraphNodeV1]) -> Result<(), DependencyGraphErrorV1> {
     nodes.windows(2).try_for_each(|pair| {
         ordered(
             pair[0]
@@ -402,23 +437,38 @@ fn validate_nodes(
                 .coordinate_key()
                 .cmp(&pair[1].node.coordinate_key()),
         )
-    })?;
-    let mut by_digest = BTreeMap::new();
-    for (position, node) in nodes.iter().enumerate() {
-        validate_node(bindings, node)?;
-        if by_digest
-            .insert(node.node.artifact_digest, position)
-            .is_some()
-        {
-            return Err(DependencyGraphErrorV1::DuplicateIdentity);
-        }
+    })
+}
+
+/// Check the node at `position` and enter its digest.
+fn check_node(
+    bindings: &PlanBindings<'_>,
+    position: usize,
+    node: &DependencyGraphNodeV1,
+    by_digest: &mut BTreeMap<[u8; 32], usize>,
+) -> Result<(), DependencyGraphErrorV1> {
+    validate_node(bindings, node)?;
+    if by_digest
+        .insert(node.node.artifact_digest, position)
+        .is_some()
+    {
+        Err(DependencyGraphErrorV1::DuplicateIdentity)
+    } else {
+        Ok(())
     }
+}
+
+/// Every Intervention of the plan has one node.
+fn check_intervention_nodes(
+    bindings: &PlanBindings<'_>,
+    nodes: &[DependencyGraphNodeV1],
+) -> Result<(), DependencyGraphErrorV1> {
     let intervention_nodes = nodes
         .iter()
         .filter(|node| node.class == DependencyClassV1::InterventionAssigned)
         .count();
     if intervention_nodes == bindings.plan.interventions.len() {
-        Ok(by_digest)
+        Ok(())
     } else {
         Err(DependencyGraphErrorV1::InterventionNodeMissing)
     }
@@ -525,7 +575,10 @@ fn validate_edges(
         .and_then(|digests| validate_input_dependency_list_order_v1(edges).map(|()| digests))
         .map_err(DependencyGraphErrorV1::Dependency)?;
     let mut outgoing = Vec::with_capacity(edges.len());
-    let mut present = no_inputs_present(nodes);
+    let mut present: Vec<Vec<bool>> = nodes
+        .iter()
+        .map(|node| vec![false; node.input_digests.len()])
+        .collect();
     let mut first_error: Option<KeyedEdgeError> = None;
     for edge in edges {
         match validate_edge(bindings, nodes, by_digest, edge) {
@@ -543,14 +596,6 @@ fn validate_edges(
         present,
         first_error,
     })
-}
-
-/// No declared input of any node has an edge yet.
-fn no_inputs_present(nodes: &[DependencyGraphNodeV1]) -> Vec<Vec<bool>> {
-    nodes
-        .iter()
-        .map(|node| vec![false; node.input_digests.len()])
-        .collect()
 }
 
 fn validate_edge(

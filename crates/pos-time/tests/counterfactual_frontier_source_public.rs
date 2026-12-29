@@ -1037,6 +1037,38 @@ fn a_scan_refuses_the_graphs_that_one_read_refuses() -> TestResult {
     Ok(())
 }
 
+/// A scan that checks one node in a step finishes with the digest of one read.
+#[test]
+fn a_scan_that_checks_one_node_in_a_step_keeps_the_digest() -> TestResult {
+    let plan = plan(|_| {})?;
+    let hand_built = graph_with(&plan, &[])?;
+    let source = recorded_source(&hand_built, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1).with_check_bytes(0);
+    let (digest, steps) = scanned(&source, &plan, &mut scan)?;
+    assert_eq!(digest, hand_built.graph_digest(&plan)?);
+    assert!(steps > 1, "{steps}");
+    Ok(())
+}
+
+/// A scan that checks one node in a step refuses a node where one read does.
+#[test]
+fn a_scan_refuses_a_bad_node_that_a_later_step_checks() -> TestResult {
+    let plan = plan(|_| {})?;
+    // A node that isn't bound by the plan, and an Intervention without one.
+    let mut unbound = graph_with(&plan, &[])?;
+    unbound.nodes[INTERVENTION_B].provenance_digest = [9; 32];
+    let mut missing = graph_with(&plan, &[])?;
+    missing.nodes.remove(INTERVENTION_B);
+    for graph in [unbound, missing] {
+        let source = recorded_source(&graph, 4)?;
+        let refused = source.recorded_graph(&plan).err();
+        assert!(refused.is_some());
+        let mut scan = RecordedGraphScanV1::new(1).with_check_bytes(1);
+        assert_eq!(scanned(&source, &plan, &mut scan).err(), refused);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_scan_checks_the_plan_of_every_step() -> TestResult {
     let good = plan(|_| {})?;

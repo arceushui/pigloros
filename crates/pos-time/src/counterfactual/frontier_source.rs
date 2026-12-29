@@ -54,6 +54,10 @@ pub struct RecordedGraphScanV1 {
     after: Option<DependencyPageCursorV1>,
     edge_total: Option<usize>,
     nodes: Vec<DependencyGraphNodeV1>,
+    /// The node bytes one step checks.
+    check_bytes: usize,
+    /// Whether the nodes were checked.
+    checked: bool,
     edges_seen: usize,
     check: Option<DependencyEdgeCheckV1>,
     digest: Option<[u8; 32]>,
@@ -69,11 +73,29 @@ enum ScanNextV1 {
     Done([u8; 32]),
 }
 
-/// What one step has read.
+/// The stored bytes of the nodes that one step checks. A step reads more than
+/// this, but a byte costs far more to check than to read.
+const CHECK_STEP_BYTES: usize = MAX_GRAPH_SCAN_BYTES_V1 / 4;
+
+/// What one step has read and checked.
 #[derive(Default)]
 struct StepReadV1 {
     rows: usize,
     bytes: usize,
+    checked_bytes: usize,
+}
+
+impl StepReadV1 {
+    /// Count the check of `node` in this step, unless the step has checked
+    /// `check_bytes`.
+    const fn take(&mut self, node: &DependencyGraphNodeV1, check_bytes: usize) -> bool {
+        let fits = self.checked_bytes < check_bytes;
+        if fits {
+            self.checked_bytes +=
+                node.node.owner_id.len() + 32 * node.input_digests.len() + NODE_ROW_BYTES;
+        }
+        fits
+    }
 }
 
 impl RecordedGraphScanV1 {
@@ -86,10 +108,20 @@ impl RecordedGraphScanV1 {
             after: None,
             edge_total: None,
             nodes: Vec::new(),
+            check_bytes: CHECK_STEP_BYTES,
+            checked: false,
             edges_seen: 0,
             check: None,
             digest: None,
         }
+    }
+
+    /// Check at most `check_bytes` of nodes in one step, and at least one
+    /// node.
+    #[must_use]
+    pub fn with_check_bytes(mut self, check_bytes: usize) -> Self {
+        self.check_bytes = check_bytes.max(1);
+        self
     }
 
     /// The size of the next page, or `None` when this step has read enough.
@@ -284,6 +316,8 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             let read = reads[scan.read % reads.len()];
             let next = if scan.read < NODE_READS {
                 self.scan_nodes(read, scan, &mut step)?
+            } else if !scan.checked {
+                self.check_nodes(plan, scan, &mut step)?
             } else {
                 self.scan_edges(plan, read, scan, &mut step)?
             };
@@ -296,6 +330,24 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
                 }
             }
         }
+    }
+
+    /// Check the next of the nodes read, as many as this step may still take.
+    fn check_nodes(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let mut check = self.edge_check(plan, scan)?;
+        let check_bytes = scan.check_bytes;
+        scan.checked = check.check_nodes(plan, |node| step.take(node, check_bytes))?;
+        scan.check = Some(check);
+        Ok(if scan.checked {
+            ScanNextV1::Page
+        } else {
+            ScanNextV1::Later
+        })
     }
 
     /// The edge check of the nodes read, built once they are all there.
