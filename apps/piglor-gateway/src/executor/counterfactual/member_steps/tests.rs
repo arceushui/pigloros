@@ -32,7 +32,7 @@ use crate::executor::counterfactual::{
         tests::{composition, fork_host, poison},
         PreForkInputsV1,
     },
-    plan_rebuild::tests::{installed, Change, Fixture},
+    plan_rebuild::tests::{admission_of, installed, Change, Fixture},
     records::{ForkRequestV1, InterventionRequestV1, ParentCutV1},
     run::ForkConsentGateV1,
     timelines::actor_results_root,
@@ -212,6 +212,7 @@ pub(super) struct Lab {
     pub(super) fixture: Fixture,
     pub(super) forked: ForkedMemberV1,
     pub(super) inputs: MemberHostInputsV1,
+    pub(super) replay_claim: ReplayClaimEvaluationV1,
     registry: PluginRegistry,
     gate: Arc<ForkConsentGateV1>,
 }
@@ -222,13 +223,14 @@ impl Lab {
         let mut fixture = Fixture::on(sources, request(), ReplayClaimV1::Exact, CHANGES);
         let mut admitted = installed(&fixture.sources);
         real_bindings(&mut admitted);
+        let admission = admission_of(admitted, FIELD);
         let claim = ClaimRefV1 {
             claim_event_id: fixture.committed.claim_event_id,
             entity: fixture.entity,
             record: &fixture.committed.claim,
         };
         let pre_fork = PreForkInputsV1 {
-            admitted,
+            admission,
             installed: composition(None),
             built: composition(None),
         };
@@ -241,7 +243,6 @@ impl Lab {
         let inputs = MemberHostInputsV1 {
             execution_profile: execution_profile(),
             trust_policy: trust_policy(),
-            replay_claim: exact_evaluation(),
             bounds: BOUNDS,
             evaluator_identity_digest: [0xa2; 32],
         };
@@ -250,6 +251,7 @@ impl Lab {
             fixture,
             forked,
             inputs,
+            replay_claim: exact_evaluation(),
             registry,
             gate,
         }
@@ -268,6 +270,7 @@ impl Lab {
             member: self.member,
             forked: &self.forked,
             inputs: &self.inputs,
+            replay_claim: &self.replay_claim,
         };
         step(&steps, &mut self.fixture.sources.host, &mut self.registry)
     }

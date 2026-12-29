@@ -68,8 +68,6 @@ pub struct MemberHostInputsV1 {
     pub execution_profile: ExecutionProfileV1,
     /// The trust policy snapshot it is admitted under.
     pub trust_policy: TrustPolicySnapshotV1,
-    /// The evaluation of the claim's requested replay claim.
-    pub replay_claim: ReplayClaimEvaluationV1,
     /// The dependency graph bounds of the dry run and the recorded check.
     pub bounds: DependencyGraphBoundsV1,
     /// The identity of the evaluator that seals the result.
@@ -99,6 +97,8 @@ pub struct MemberStepsV1<'a> {
     pub forked: &'a ForkedMemberV1,
     /// The other host inputs.
     pub inputs: &'a MemberHostInputsV1,
+    /// The evaluation of the parent history, which only the admission reads.
+    pub replay_claim: &'a ReplayClaimEvaluationV1,
 }
 
 /// How a step answers a failed read of the claim's Intervention values.
@@ -196,7 +196,7 @@ impl MemberStepsV1<'_> {
                 room_digest: plan.room_digest,
                 plugin_composition_digest: rebuilt.provenance.plugin_composition_hash,
                 frozen_artifacts: values,
-                replay_claim: &self.inputs.replay_claim,
+                replay_claim: self.replay_claim,
             },
             revocation_epoch,
             erasure_epoch: ERASURE_EPOCH,
