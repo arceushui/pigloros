@@ -46,7 +46,7 @@ use crate::executor::counterfactual::{
     replay_claim::parent_history_evaluation,
     run::{
         read_prefix, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, ForkConsentGateV1,
-        StepFailureV1, PREFIX_READ_BOUNDS,
+        RecordedGraphProgressV1, StepFailureV1, PREFIX_READ_BOUNDS,
     },
     timelines::CounterfactualTimelinesV1,
     worker::stale_pin,
@@ -263,6 +263,7 @@ pub struct GatewayMemberPortsV1<'a> {
     room: ClaimRoomV1,
     setup: Arc<MemberRunSetupV1>,
     live: Arc<Mutex<Option<LiveMemberV1>>>,
+    graph: Arc<Mutex<RecordedGraphProgressV1>>,
 }
 
 impl<'a> GatewayMemberPortsV1<'a> {
@@ -291,7 +292,14 @@ impl<'a> GatewayMemberPortsV1<'a> {
             room,
             setup,
             live: Arc::default(),
+            graph: Arc::default(),
         }
+    }
+
+    /// Read at most `rows` rows of the recorded graph in one call.
+    #[cfg(test)]
+    pub(crate) fn read_graph_in(&self, rows: usize) {
+        locked(&self.graph).step_rows = rows;
     }
 
     /// The inputs a Fork is opened with, read on a blocking thread.
@@ -608,9 +616,18 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
     }
 
     async fn verify_recorded_graph(&mut self) -> Result<RecordedGraphCheckV1, GuardFailureV1> {
-        self.step(|host, steps, _, _, _| steps.verify_recorded_graph(host))
-            .await
-            .map(|()| RecordedGraphCheckV1::Verified)
+        let graph = Arc::clone(&self.graph);
+        self.step(move |host, steps, _, _, _| {
+            steps.verify_recorded_graph(host, &mut locked(&graph))
+        })
+        .await
+        .map(|finished| {
+            if finished {
+                RecordedGraphCheckV1::Verified
+            } else {
+                RecordedGraphCheckV1::Unfinished
+            }
+        })
     }
 }
 

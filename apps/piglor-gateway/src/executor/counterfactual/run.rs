@@ -13,6 +13,10 @@
 //! new dry run. Each engine outcome maps to one [`StepFailureV1`]: `Retry`
 //! always repeats the same step, `Restart` starts a new attempt from the
 //! guarded read, and a pending commit known not to have landed restarts.
+//!
+//! The recorded-graph check reads at most a bounded number of rows in one
+//! call, so it takes one call for each part of a large graph and keeps what it
+//! read in a [`RecordedGraphProgressV1`].
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -24,7 +28,7 @@ use pos_conformance::counterfactual::result::{
 };
 use pos_conformance::UnknownEdgePolicyV1;
 use pos_core::{
-    ConsentCapabilityToken, ConsentError, ConsentGate, CoreError,
+    ConsentCapabilityToken, ConsentError, ConsentGate, CoreError, CounterfactualBasisV1,
     CounterfactualDependencyReadPortV1, CounterfactualFactsV1, CounterfactualGenerationReceiptV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, DependencyEdgeRecordV1,
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
@@ -52,7 +56,9 @@ use pos_runtime::counterfactual::suffix::{
 };
 use pos_runtime::{CounterfactualInterventionValueReadPortV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
-use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
+use pos_time::counterfactual::frontier_source::{
+    RecordedFrontierSourceV1, RecordedGraphScanV1, MAX_GRAPH_SCAN_ROWS_V1,
+};
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
 
@@ -66,6 +72,24 @@ pub(super) const PREFIX_READ_BOUNDS: EventReadBounds = EventReadBounds::new_with
     PREFIX_EVENTS,
     PREFIX_TOTAL_BYTES,
 );
+
+/// The recorded-graph check of a sealed generation between two of its calls.
+pub struct RecordedGraphProgressV1 {
+    /// The most rows that one call reads.
+    pub(super) step_rows: usize,
+    /// The basis of the first call and the graph read since, while the check
+    /// isn't finished.
+    open: Option<(CounterfactualBasisV1, RecordedGraphScanV1)>,
+}
+
+impl Default for RecordedGraphProgressV1 {
+    fn default() -> Self {
+        Self {
+            step_rows: MAX_GRAPH_SCAN_ROWS_V1,
+            open: None,
+        }
+    }
+}
 
 /// The registry consent gate of one Fork run.
 ///
@@ -841,38 +865,86 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// digest the Fork's persisted basis published, once the suffix has sealed
     /// a `Completed` result.
     ///
+    /// One call reads a part of the graph. Returns whether the whole graph was
+    /// checked; until then the next call goes on from `progress`, also after a
+    /// failed call.
+    ///
     /// # Errors
     /// Returns the step failure of a store error of the basis read or the
     /// recorded read, and `counterfactual-incomplete` for any other error of
-    /// the recorded read or when the recorded digest differs from the
-    /// published one.
+    /// the recorded read, when the recorded digest differs from the published
+    /// one, or when the basis changed since the first call.
     pub fn verify_recorded_graph<
         P: CounterfactualStorePortV1 + CounterfactualDependencyReadPortV1 + ?Sized,
     >(
         &self,
         ports: &P,
+        progress: &mut RecordedGraphProgressV1,
+    ) -> Result<bool, StepFailureV1> {
+        let (basis, mut scan) = match progress.open.take() {
+            Some(open) => open,
+            None => (
+                self.current_basis(ports)?,
+                RecordedGraphScanV1::new(progress.step_rows),
+            ),
+        };
+        let published = basis.facts.dependency_graph_digest;
+        let checked = self
+            .verify_digest(ports, published, &mut scan)
+            .and_then(|done| {
+                if done {
+                    self.unchanged_basis(ports, &basis)?;
+                }
+                Ok(done)
+            });
+        if checked != Ok(true) {
+            progress.open = Some((basis, scan));
+        }
+        checked
+    }
+
+    fn current_basis<P: CounterfactualStorePortV1 + ?Sized>(
+        &self,
+        ports: &P,
+    ) -> Result<CounterfactualBasisV1, StepFailureV1> {
+        Ok(CounterfactualStorePortV1::current_counterfactual_basis(
+            ports,
+            self.request.fork,
+        )?)
+    }
+
+    /// The Fork's head, generation and published digest are still those of
+    /// `first`.
+    fn unchanged_basis<P: CounterfactualStorePortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        first: &CounterfactualBasisV1,
     ) -> Result<(), StepFailureV1> {
-        let basis =
-            CounterfactualStorePortV1::current_counterfactual_basis(ports, self.request.fork)?;
-        self.verify_digest(ports, basis.facts.dependency_graph_digest)
+        let last = self.current_basis(ports)?;
+        let same = last.fork_logical_head == first.fork_logical_head
+            && last.generation == first.generation
+            && last.facts.dependency_graph_digest == first.facts.dependency_graph_digest;
+        same.then_some(())
+            .ok_or(StepFailureV1::Terminal(INCOMPLETE))
     }
 
     fn verify_digest<P: CounterfactualDependencyReadPortV1 + ?Sized>(
         &self,
         ports: &P,
         published: Hash,
-    ) -> Result<(), StepFailureV1> {
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<bool, StepFailureV1> {
         let recorded = RecordedFrontierSourceV1::new(
             ReadView(ports),
             first_generation(self.request.fork),
             self.bounds,
         )
-        .recorded_graph_digest(self.request.plan)
+        .scan_recorded_graph(self.request.plan, scan)
         .map_err(|error| recorded_read_failure(&error))?;
-        if Hash::from_bytes(recorded) == published {
-            Ok(())
-        } else {
-            Err(StepFailureV1::Terminal(INCOMPLETE))
+        match recorded {
+            None => Ok(false),
+            Some(digest) if Hash::from_bytes(digest) == published => Ok(true),
+            Some(_) => Err(StepFailureV1::Terminal(INCOMPLETE)),
         }
     }
 

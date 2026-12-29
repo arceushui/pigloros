@@ -699,7 +699,9 @@ fn verify(
     lab: &mut Lab,
     run: &MemberExecutionV1<'_, Decides>,
 ) -> TestResult<Result<(), StepFailureV1>> {
-    lab.lend(|ports, _| run.verify_recorded_graph(&*ports))
+    let mut progress = RecordedGraphProgressV1::default();
+    let checked = lab.lend(|ports, _| run.verify_recorded_graph(&*ports, &mut progress))?;
+    Ok(checked.map(|finished| assert!(finished)))
 }
 
 struct FailingReads(CounterfactualStoreErrorV1);
@@ -1755,8 +1757,9 @@ fn a_recorded_graph_that_differs_from_the_published_digest_ends_incomplete() -> 
     let admitted = admit_all(&mut lab, &run)?;
     finish(&mut lab, &run, admitted.receipt)?;
     let other = Hash::from_bytes([0xee; 32]);
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
     assert_eq!(
-        lab.lend(|ports, _| run.verify_digest(&*ports, other))?,
+        lab.lend(|ports, _| run.verify_digest(&*ports, other, &mut scan))?,
         Err(terminal(FailureCodeV1::CounterfactualIncomplete))
     );
     Ok(())
@@ -1811,8 +1814,9 @@ fn a_store_error_of_the_recorded_read_maps_like_any_store_error() -> TestResult 
     ];
     for (error, expected) in cases {
         let ports = FailingReads(error);
+        let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
         assert_eq!(
-            run.verify_digest(&ports, Hash::from_bytes([0; 32])),
+            run.verify_digest(&ports, Hash::from_bytes([0; 32]), &mut scan),
             Err(expected)
         );
     }

@@ -53,7 +53,7 @@ use crate::executor::counterfactual::{
     member_fork::tests::{fork_host, poison},
     member_run::{
         run_member, AdmittedV1, BackoffV1, ForkRefusalV1, GuardFailureV1, MemberOutcomeV1,
-        MemberPortsV1, ResumeStepRefusalV1, SuffixOutcomeV1,
+        MemberPortsV1, RecordedGraphCheckV1, ResumeStepRefusalV1, SuffixOutcomeV1,
     },
     member_steps::{snapshot::DryRunSnapshotV1, MemberHostInputsV1},
     plan_rebuild::{
@@ -576,7 +576,13 @@ async fn resume(lab: &Lab) -> [u8; 32] {
     if let SuffixOutcomeV1::Paused { .. } = outcome {
         outcome = must(member.suffix_step().await);
     }
-    must(member.verify_recorded_graph().await);
+    // One row a call, so the check takes many commands.
+    member.read_graph_in(1);
+    let mut calls = 1;
+    while must(member.verify_recorded_graph().await) == RecordedGraphCheckV1::Unfinished {
+        calls += 1;
+    }
+    assert!(calls > 1);
     drop(member);
     let digest = match outcome {
         SuffixOutcomeV1::Completed(result) => Some(result.result_digest),

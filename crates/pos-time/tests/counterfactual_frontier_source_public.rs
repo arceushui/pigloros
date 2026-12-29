@@ -64,7 +64,9 @@ use pos_time::counterfactual::dependency_graph::{
 use pos_time::counterfactual::frontier::{
     dependency_graph_digest_v1, derive_recomputation_frontier_v1,
 };
-use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
+use pos_time::counterfactual::frontier_source::{
+    RecordedFrontierSourceV1, RecordedGraphScanV1, MAX_GRAPH_SCAN_ROWS_V1,
+};
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
 
@@ -611,6 +613,8 @@ struct FakePort {
     prefixes: BTreeMap<TimelineId, Rows>,
     forks: BTreeMap<TimelineId, (u64, BTreeMap<u64, Rows>)>,
     fault: Option<StoreError>,
+    /// Edges that the count claims beyond those stored.
+    miscount: u64,
     requests: RefCell<Vec<Request>>,
 }
 
@@ -686,7 +690,7 @@ impl CounterfactualDependencyReadPortV1 for FakePort {
                 .through_tick()
                 .is_none_or(|tick| edge.consumer().tick() <= tick)
         });
-        Ok(u64::try_from(within.count()).unwrap_or(u64::MAX))
+        Ok(u64::try_from(within.count()).unwrap_or(u64::MAX) + self.miscount)
     }
 }
 
@@ -879,6 +883,174 @@ fn port_failures_are_store_errors() -> TestResult {
         derivation!(&mut production(port, 1, 4), &plan),
         Err(AdmissionError::Store(StoreError::StorageFailure))
     );
+    Ok(())
+}
+
+type Scanned = Result<([u8; 32], usize), Box<AdmissionError>>;
+
+/// Step `scan` until it finishes or fails; the digest and the number of steps.
+fn scanned(
+    source: &RecordedFrontierSourceV1<FakePort>,
+    plan: &CounterfactualPlanV1,
+    scan: &mut RecordedGraphScanV1,
+) -> Scanned {
+    let mut steps = 1;
+    loop {
+        if let Some(digest) = source.scan_recorded_graph(plan, scan)? {
+            return Ok((digest, steps));
+        }
+        steps += 1;
+    }
+}
+
+#[test]
+fn a_scan_in_bounded_steps_finishes_with_the_digest_of_one_read() -> TestResult {
+    let plan = plan(|_| {})?;
+    let hand_built = graph_with(&plan, &[])?;
+    let expected = hand_built.graph_digest(&plan)?;
+    for rows in [1, 2, 5, 13, MAX_GRAPH_SCAN_ROWS_V1] {
+        for limit in [1, 3, MAX_DEPENDENCY_PAGE_ROWS_V1] {
+            let source = recorded_source(&hand_built, limit)?;
+            let mut scan = RecordedGraphScanV1::new(rows);
+            let (digest, steps) = scanned(&source, &plan, &mut scan)?;
+            assert_eq!(digest, expected);
+            assert_eq!(steps > 1, rows < MAX_GRAPH_SCAN_ROWS_V1);
+            let requests = source.port().requests.borrow().len();
+            assert!(source
+                .port()
+                .requests
+                .borrow()
+                .iter()
+                .all(|&(_, _, asked)| asked <= rows.min(limit)));
+            // A finished scan keeps its digest and reads nothing more.
+            assert_eq!(source.scan_recorded_graph(&plan, &mut scan)?, Some(digest));
+            assert_eq!(source.port().requests.borrow().len(), requests);
+        }
+    }
+    // A step's byte bound caps a page before its row bound does.
+    let source = recorded_source(&hand_built, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
+    scanned(&source, &plan, &mut scan)?;
+    assert_eq!(source.port().requests.borrow()[0].2, 63);
+    Ok(())
+}
+
+#[test]
+fn a_scan_goes_on_at_the_page_that_a_store_error_stopped() -> TestResult {
+    let plan = plan(|_| {})?;
+    let hand_built = graph_with(&plan, &[])?;
+    let (prefix, fork) = split_rows(&hand_built)?;
+    let healthy = recorded_source(&hand_built, 2)?;
+    let mut port = FakePort::recorded(prefix, 1, vec![(1, fork)]);
+    port.fault = Some(StoreError::StorageFailure);
+    let faulty = production(port, 1, 2);
+    let mut scan = RecordedGraphScanV1::new(3);
+    let failed = Err(Box::new(AdmissionError::Store(StoreError::StorageFailure)));
+    let mut steps = 0;
+    while healthy.scan_recorded_graph(&plan, &mut scan)?.is_none() {
+        assert_eq!(faulty.scan_recorded_graph(&plan, &mut scan), failed);
+        steps += 1;
+    }
+    assert!(steps > 1);
+    assert_eq!(
+        healthy.scan_recorded_graph(&plan, &mut scan)?,
+        Some(hand_built.graph_digest(&plan)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_scan_refuses_the_graphs_that_one_read_refuses() -> TestResult {
+    let reject = plan(|_| {})?;
+    let omitted = (WORLD_D, WORLD_A);
+    let incomplete = graph_with(&reject, &[omitted])?;
+    let source = recorded_source(&incomplete, 4)?;
+    assert_eq!(
+        scanned(&source, &reject, &mut RecordedGraphScanV1::new(3)),
+        Err(Box::new(AdmissionError::DependencyGraphIncomplete(
+            UnknownEdgeCoordinateV1 {
+                consumer: incomplete.nodes[WORLD_D].node.clone(),
+                missing_source_digest: Some(incomplete.nodes[WORLD_A].node.artifact_digest),
+            }
+        )))
+    );
+    let fallback = plan(|plan| plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut)?;
+    let allowed = graph_with(&fallback, &[omitted])?;
+    let source = recorded_source(&allowed, 4)?;
+    let mut scan = RecordedGraphScanV1::new(3);
+    assert_eq!(
+        scanned(&source, &fallback, &mut scan)?.0,
+        allowed.graph_digest(&fallback)?
+    );
+
+    let hand_built = graph_with(&reject, &[])?;
+    let (prefix, fork) = split_rows(&hand_built)?;
+    let recorded = || FakePort::recorded(prefix.clone(), 1, vec![(1, fork.clone())]);
+    let invalid = Err(Box::new(AdmissionError::DependencyGraphInvalid));
+    let refused = |source: &RecordedFrontierSourceV1<FakePort>| {
+        scanned(source, &reject, &mut RecordedGraphScanV1::new(3))
+    };
+
+    let mut orphaned = fork.clone();
+    let view = coordinate(&hand_built.nodes[VIEW].node)?;
+    orphaned.0.retain(|node| *node.coordinate() != view);
+    let port = FakePort::recorded(prefix.clone(), 1, vec![(1, orphaned)]);
+    assert_eq!(
+        refused(&production(port, 1, 4)),
+        Err(Box::new(AdmissionError::UnknownDependencyEdge(
+            UnknownEdgeCoordinateV1 {
+                consumer: hand_built.nodes[VIEW].node.clone(),
+                missing_source_digest: Some(hand_built.nodes[WORLD_D].node.artifact_digest),
+            }
+        )))
+    );
+
+    // The count of the generation's edges must equal the edges that are read.
+    let mut port = recorded();
+    port.miscount = 1;
+    assert_eq!(refused(&production(port, 1, 4)), invalid);
+
+    let mut repeated = fork.clone();
+    repeated.1.insert(0, prefix.1[0].clone());
+    let port = FakePort::recorded(prefix.clone(), 1, vec![(1, repeated)]);
+    assert_eq!(refused(&production(port, 1, 4)), invalid);
+
+    let mut port = recorded();
+    port.forks.clear();
+    assert_eq!(
+        refused(&production(port, 1, 4)),
+        Err(Box::new(AdmissionError::Store(StoreError::ForkNotFound)))
+    );
+
+    for (max_nodes, max_edges) in [
+        (3, 5_000),
+        (5_000, 2),
+        (MAX_DEPENDENCY_GRAPH_NODES_V1 + 1, 2),
+    ] {
+        let bounds = Bounds {
+            max_nodes,
+            max_edges,
+        };
+        let source = RecordedFrontierSourceV1::new(recorded(), generation(1), bounds);
+        assert_eq!(refused(&source), invalid);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scan_checks_the_plan_of_every_step() -> TestResult {
+    let good = plan(|_| {})?;
+    let mut broken = good.clone();
+    broken.plan_digest = [0; 32];
+    let hand_built = graph_with(&good, &[])?;
+    let invalid = Err(Box::new(AdmissionError::DependencyGraphInvalid));
+    // The twelve nodes, without and with the first edge.
+    for rows in [12, 13] {
+        let source = recorded_source(&hand_built, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+        let mut scan = RecordedGraphScanV1::new(rows);
+        assert_eq!(source.scan_recorded_graph(&good, &mut scan)?, None);
+        assert_eq!(source.scan_recorded_graph(&broken, &mut scan), invalid);
+    }
     Ok(())
 }
 

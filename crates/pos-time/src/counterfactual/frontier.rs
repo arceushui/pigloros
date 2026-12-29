@@ -64,19 +64,31 @@ pub fn affected_presentation_outputs_v1(
 
 #[must_use]
 pub fn dependency_graph_digest_v1(graph: &ValidatedDependencyGraphV1) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DEPENDENCY_GRAPH_DIGEST_DOMAIN_V1);
-    hasher.update(&[0]);
-    hasher.update(&graph.plan_digest());
-    hasher.update(&length(graph.nodes().len()));
-    for node in graph.nodes() {
-        hash_node(&mut hasher, node);
-    }
-    hasher.update(&length(graph.edge_digests().len()));
-    for digest in graph.edge_digests() {
+    let edges = graph.edge_digests();
+    let mut hasher = dependency_graph_hasher(graph.plan_digest(), graph.nodes(), edges.len());
+    for digest in edges {
         hasher.update(digest);
     }
     *hasher.finalize().as_bytes()
+}
+
+/// The graph digest up to its edges: each of the `edges` edge digests follows,
+/// in edge order.
+pub(super) fn dependency_graph_hasher(
+    plan_digest: [u8; 32],
+    nodes: &[DependencyGraphNodeV1],
+    edges: usize,
+) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DEPENDENCY_GRAPH_DIGEST_DOMAIN_V1);
+    hasher.update(&[0]);
+    hasher.update(&plan_digest);
+    hasher.update(&length(nodes.len()));
+    for node in nodes {
+        hash_node(&mut hasher, node);
+    }
+    hasher.update(&length(edges));
+    hasher
 }
 
 fn check_inputs(

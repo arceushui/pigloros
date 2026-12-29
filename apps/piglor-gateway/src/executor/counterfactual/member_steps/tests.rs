@@ -347,7 +347,12 @@ impl Lab {
     }
 
     fn verify(&mut self) -> Result<(), GuardFailureV1> {
-        self.run(|steps, host, _| steps.verify_recorded_graph(host))
+        self.run(|steps, host, _| {
+            let mut progress = RecordedGraphProgressV1::default();
+            steps
+                .verify_recorded_graph(host, &mut progress)
+                .map(|finished| assert!(finished))
+        })
     }
 }
 

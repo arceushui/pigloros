@@ -35,7 +35,7 @@ use super::{
     records::worker_identities,
     run::{
         resolve_pending, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, MemberExecutionV1,
-        StepFailureV1, SuffixProgressV1,
+        RecordedGraphProgressV1, StepFailureV1, SuffixProgressV1,
     },
     worker::{lending_failure, revocation_unmoved, stale_pin},
 };
@@ -367,7 +367,8 @@ impl MemberStepsV1<'_> {
         })
     }
 
-    /// Check the recorded dependency graph of the sealed generation.
+    /// Check the next part of the recorded dependency graph of the sealed
+    /// generation. Returns whether the check is finished.
     ///
     /// # Errors
     /// The refusal of the lending or of
@@ -375,12 +376,13 @@ impl MemberStepsV1<'_> {
     pub fn verify_recorded_graph(
         &self,
         host: &mut ErasureExecutionHostV1,
-    ) -> Result<(), GuardFailureV1> {
+        progress: &mut RecordedGraphProgressV1,
+    ) -> Result<bool, GuardFailureV1> {
         let targets = DeclaredTargetsV1::default();
         let unread = GatewayInterventionValuesV1::default();
         lend(host, self.forked.timeline_id, |ports| {
             self.with_execution(UNREAD_EPOCH, &targets, &unread, |execution| {
-                execution.verify_recorded_graph(&*ports)
+                execution.verify_recorded_graph(&*ports, progress)
             })
         })
     }

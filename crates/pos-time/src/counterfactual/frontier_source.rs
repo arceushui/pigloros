@@ -6,7 +6,8 @@ use pos_core::{
     CounterfactualStoreErrorV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
     DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
     DependencyReadScopeV1, ForkGenerationV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    TimelineId, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    TimelineId, MAX_DEPENDENCY_EDGE_BYTES_V1, MAX_DEPENDENCY_NODE_INPUTS_V1,
+    MAX_DEPENDENCY_OWNER_ID_BYTES_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualFrontierDerivationV1,
@@ -15,9 +16,9 @@ use pos_runtime::counterfactual::coordinator::{
 use ulid::Ulid;
 
 use super::dependency_graph::{
-    validate_dependency_graph_v1, DependencyGraphBoundsV1, DependencyGraphErrorV1,
-    DependencyGraphNodeOriginV1, DependencyGraphNodeV1, ValidatedDependencyGraphV1,
-    MAX_DEPENDENCY_GRAPH_EDGES_V1, MAX_DEPENDENCY_GRAPH_NODES_V1,
+    validate_dependency_graph_v1, DependencyEdgeCheckV1, DependencyGraphBoundsV1,
+    DependencyGraphErrorV1, DependencyGraphNodeOriginV1, DependencyGraphNodeV1,
+    ValidatedDependencyGraphV1, MAX_DEPENDENCY_GRAPH_EDGES_V1, MAX_DEPENDENCY_GRAPH_NODES_V1,
 };
 use super::frontier::{dependency_graph_digest_v1, derive_recomputation_frontier_v1};
 
@@ -27,6 +28,81 @@ pub struct RecordedFrontierSourceV1<P> {
     generation: ForkGenerationV1,
     bounds: DependencyGraphBoundsV1,
     page_limit: usize,
+}
+
+/// The most rows that one step of a [`RecordedGraphScanV1`] reads.
+pub const MAX_GRAPH_SCAN_ROWS_V1: usize = 8_192;
+
+/// The most row bytes that one step of a [`RecordedGraphScanV1`] reads.
+pub const MAX_GRAPH_SCAN_BYTES_V1: usize = 8 * 1024 * 1024;
+
+/// The bytes of a node row besides its owner text and input digests.
+const NODE_ROW_BYTES: usize = 128;
+
+const MAX_NODE_ROW_BYTES: usize =
+    MAX_DEPENDENCY_OWNER_ID_BYTES_V1 + 32 * MAX_DEPENDENCY_NODE_INPUTS_V1 + NODE_ROW_BYTES;
+
+/// The reads of a scan: the nodes of both scopes, then their edges.
+const NODE_READS: usize = 2;
+const ALL_READS: usize = 4;
+
+/// How far a recorded graph was read and checked in bounded steps. A step
+/// that fails on a store error leaves the scan at the page it asked for.
+pub struct RecordedGraphScanV1 {
+    step_rows: usize,
+    read: usize,
+    after: Option<DependencyPageCursorV1>,
+    edge_total: Option<usize>,
+    nodes: Vec<DependencyGraphNodeV1>,
+    edges_seen: usize,
+    check: Option<DependencyEdgeCheckV1>,
+    digest: Option<[u8; 32]>,
+}
+
+/// What a scan does after a page.
+enum ScanNextV1 {
+    /// Read on in this step.
+    Page,
+    /// This step has read enough.
+    Later,
+    /// The whole graph was read and this is its digest.
+    Done([u8; 32]),
+}
+
+/// What one step has read.
+#[derive(Default)]
+struct StepReadV1 {
+    rows: usize,
+    bytes: usize,
+}
+
+impl RecordedGraphScanV1 {
+    /// A scan whose steps read at most `step_rows` rows, and at least one.
+    #[must_use]
+    pub fn new(step_rows: usize) -> Self {
+        Self {
+            step_rows: step_rows.clamp(1, MAX_GRAPH_SCAN_ROWS_V1),
+            read: 0,
+            after: None,
+            edge_total: None,
+            nodes: Vec::new(),
+            edges_seen: 0,
+            check: None,
+            digest: None,
+        }
+    }
+
+    /// The size of the next page, or `None` when this step has read enough.
+    fn page(&self, step: &StepReadV1, page_limit: usize, row_bytes: usize) -> Option<usize> {
+        let limit = page_limit
+            .min(self.step_rows.saturating_sub(step.rows))
+            .min(MAX_GRAPH_SCAN_BYTES_V1.saturating_sub(step.bytes) / row_bytes);
+        (limit > 0).then_some(limit)
+    }
+}
+
+fn node_bytes(node: &DependencyNodeRecordV1) -> usize {
+    node.coordinate().owner_id().len() + 32 * node.input_digests().len() + NODE_ROW_BYTES
 }
 
 pub(super) enum RecordedGraphFaultV1 {
@@ -170,6 +246,137 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             .map(|graph| dependency_graph_digest_v1(&graph))
     }
 
+    /// Read and check the next part of the recorded graph, as
+    /// [`Self::recorded_graph_digest`] does at once. Returns the digest once
+    /// the whole graph was read, and the same one for every later call.
+    ///
+    /// # Errors
+    /// Fails with the same error conditions as [`Self::recorded_graph`], and
+    /// when the edges read aren't as many as the generation records.
+    pub fn scan_recorded_graph(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<Option<[u8; 32]>, Box<CounterfactualAdmissionErrorV1>> {
+        self.scan_step(plan, scan)
+            .map_err(|fault| Box::new(admission_error(fault)))
+    }
+
+    fn scan_step(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<Option<[u8; 32]>, RecordedGraphFaultV1> {
+        if scan.digest.is_some() {
+            return Ok(scan.digest);
+        }
+        let reads = scope_reads(plan, self.generation);
+        if scan.edge_total.is_none() {
+            let mut total = 0_u64;
+            for read in reads {
+                let edges = self.port.count_dependency_edges(read.scope)?;
+                total = total.saturating_add(edges);
+            }
+            scan.edge_total = Some(usize::try_from(total).unwrap_or(usize::MAX));
+        }
+        let mut step = StepReadV1::default();
+        loop {
+            let read = reads[scan.read % reads.len()];
+            let next = if scan.read < NODE_READS {
+                self.scan_nodes(read, scan, &mut step)?
+            } else {
+                self.scan_edges(plan, read, scan, &mut step)?
+            };
+            match next {
+                ScanNextV1::Page => {}
+                ScanNextV1::Later => return Ok(None),
+                ScanNextV1::Done(digest) => {
+                    scan.digest = Some(digest);
+                    return Ok(scan.digest);
+                }
+            }
+        }
+    }
+
+    /// The edge check of the nodes read, built once they are all there.
+    fn edge_check(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<DependencyEdgeCheckV1, DependencyGraphErrorV1> {
+        scan.check.take().map_or_else(
+            || {
+                let nodes = std::mem::take(&mut scan.nodes);
+                let total = scan.edge_total.unwrap_or_default();
+                DependencyEdgeCheckV1::start(plan, self.bounds, nodes, total)
+            },
+            Ok,
+        )
+    }
+
+    /// Read one page of nodes.
+    fn scan_nodes(
+        &self,
+        read: ScopeReadV1,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let Some(limit) = scan.page(step, self.page_limit, MAX_NODE_ROW_BYTES) else {
+            return Ok(ScanNextV1::Later);
+        };
+        let after = scan.after.clone();
+        let page = read_page::<P, DependencyNodeRecordV1>(&self.port, read, after, limit)?;
+        let within = page
+            .items()
+            .partition_point(|row| row.tick() <= read.through_tick);
+        if scan.nodes.len() + within > row_caps(self.bounds).0 {
+            return Err(DependencyGraphErrorV1::ResourceLimitExceeded.into());
+        }
+        step.rows += page.items().len();
+        step.bytes += page.items().iter().map(node_bytes).sum::<usize>();
+        scan.nodes
+            .extend(page.items()[..within].iter().map(graph_node));
+        advance(scan, &page, within);
+        Ok(ScanNextV1::Page)
+    }
+
+    /// Read and check one page of edges, and finish after the last one.
+    fn scan_edges(
+        &self,
+        plan: &CounterfactualPlanV1,
+        read: ScopeReadV1,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let Some(limit) = scan.page(step, self.page_limit, MAX_DEPENDENCY_EDGE_BYTES_V1) else {
+            return Ok(ScanNextV1::Later);
+        };
+        let after = scan.after.clone();
+        let page = read_page::<P, DependencyEdgeRecordV1>(&self.port, read, after, limit)?;
+        let within = page
+            .items()
+            .partition_point(|row| row.tick() <= read.through_tick);
+        if scan.edges_seen + within > row_caps(self.bounds).1 {
+            return Err(DependencyGraphErrorV1::ResourceLimitExceeded.into());
+        }
+        step.rows += page.items().len();
+        let sizes = page.items().iter().map(|row| row.as_bytes().len());
+        step.bytes += sizes.sum::<usize>();
+        let edges = page.items()[..within]
+            .iter()
+            .map(RecordedRowV1::convert)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut check = self.edge_check(plan, scan)?;
+        check.edges(plan, edges)?;
+        scan.edges_seen += within;
+        advance(scan, &page, within);
+        if scan.read == ALL_READS {
+            return Ok(ScanNextV1::Done(check.finish(plan, scan.edges_seen)?));
+        }
+        scan.check = Some(check);
+        Ok(ScanNextV1::Page)
+    }
+
     fn read_graph(
         &self,
         plan: &CounterfactualPlanV1,
@@ -220,11 +427,7 @@ fn collect_rows<P: CounterfactualDependencyReadPortV1, R: RecordedRowV1>(
 ) -> Result<(), RecordedGraphFaultV1> {
     let mut after: Option<DependencyPageCursorV1> = None;
     loop {
-        // The cursor came from the port, so one outside its own scope is
-        // corrupt stored state, not a caller fault.
-        let request = DependencyPageRequestV1::try_new(read.scope, after.take(), page_limit)
-            .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))?;
-        let page = R::read(port, &request)?;
+        let page = read_page::<P, R>(port, read, after.take(), page_limit)?;
         let rows = page.items();
         // `partition_point` relies on the port contract: nodes are ordered
         // by their own Tick and edges by consumer Tick first, so the rows
@@ -279,6 +482,35 @@ pub(super) const fn prefix_read(plan: &CounterfactualPlanV1) -> ScopeReadV1 {
             through_tick: plan.parent_cut_tick,
         },
         through_tick: u64::MAX,
+    }
+}
+
+fn read_page<P: CounterfactualDependencyReadPortV1, R: RecordedRowV1>(
+    port: &P,
+    read: ScopeReadV1,
+    after: Option<DependencyPageCursorV1>,
+    limit: usize,
+) -> Result<DependencyPageV1<R>, RecordedGraphFaultV1> {
+    // The cursor came from the port, so one outside its own scope is corrupt
+    // stored state, not a caller fault.
+    let request = DependencyPageRequestV1::try_new(read.scope, after, limit)
+        .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))?;
+    Ok(R::read(port, &request)?)
+}
+
+/// Move the scan past `page`, whose first `within` rows belong to the graph:
+/// to its next page, or to the next read when the scope ends here.
+fn advance<R: RecordedRowV1>(
+    scan: &mut RecordedGraphScanV1,
+    page: &DependencyPageV1<R>,
+    within: usize,
+) {
+    scan.after = page
+        .next()
+        .filter(|_| within == page.items().len())
+        .cloned();
+    if scan.after.is_none() {
+        scan.read += 1;
     }
 }
 

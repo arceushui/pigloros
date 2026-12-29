@@ -12,6 +12,8 @@ use pos_conformance::{DependencyClassV1, DependencyNodeV1, UnknownEdgePolicyV1};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::frontier::dependency_graph_hasher;
+
 pub const MAX_DEPENDENCY_GRAPH_NODES_V1: usize = 1_000_000;
 pub const MAX_DEPENDENCY_GRAPH_EDGES_V1: usize = 4_000_000;
 
@@ -173,7 +175,7 @@ pub fn validate_dependency_graph_v1(
     nodes: Vec<DependencyGraphNodeV1>,
     edges: Vec<InputDependencyV1>,
 ) -> Result<ValidatedDependencyGraphV1, DependencyGraphErrorV1> {
-    check_work_bounds(bounds, &nodes, &edges)?;
+    check_work_bounds(bounds, &nodes, edges.len())?;
     let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
     let by_digest = validate_nodes(&bindings, &nodes)?;
     let EdgeScan {
@@ -200,17 +202,109 @@ pub fn validate_dependency_graph_v1(
     })
 }
 
+/// [`validate_dependency_graph_v1`] with the edges fed in pages, for a graph
+/// whose edges aren't read at once. It accepts the graphs that one accepts and
+/// finishes with their digest.
+pub(super) struct DependencyEdgeCheckV1 {
+    nodes: Vec<DependencyGraphNodeV1>,
+    by_digest: BTreeMap<[u8; 32], usize>,
+    outgoing: Vec<(usize, usize)>,
+    first_error: Option<KeyedEdgeError>,
+    last: Option<InputDependencyV1>,
+    expected: usize,
+    hasher: blake3::Hasher,
+}
+
+impl DependencyEdgeCheckV1 {
+    /// Check the nodes of a graph that is to have `expected` edges.
+    pub(super) fn start(
+        plan: &CounterfactualPlanV1,
+        bounds: DependencyGraphBoundsV1,
+        nodes: Vec<DependencyGraphNodeV1>,
+        expected: usize,
+    ) -> Result<Self, DependencyGraphErrorV1> {
+        check_work_bounds(bounds, &nodes, expected)?;
+        let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        let by_digest = validate_nodes(&bindings, &nodes)?;
+        let hasher = dependency_graph_hasher(plan.plan_digest, &nodes, expected);
+        Ok(Self {
+            nodes,
+            by_digest,
+            outgoing: Vec::new(),
+            first_error: None,
+            last: None,
+            expected,
+            hasher,
+        })
+    }
+
+    /// Check the edges that follow those checked before.
+    pub(super) fn edges(
+        &mut self,
+        plan: &CounterfactualPlanV1,
+        edges: Vec<InputDependencyV1>,
+    ) -> Result<(), DependencyGraphErrorV1> {
+        let bindings = PlanBindings::new(plan).map_err(DependencyGraphErrorV1::Plan)?;
+        for edge in edges {
+            let last = self.last.take();
+            let digest = edge
+                .digest()
+                .and_then(|digest| {
+                    last.map_or(Ok(()), |last| {
+                        validate_input_dependency_list_order_v1(&[last, edge.clone()])
+                    })
+                    .map(|()| digest)
+                })
+                .map_err(DependencyGraphErrorV1::Dependency)?;
+            match validate_edge(&bindings, &self.nodes, &self.by_digest, &edge) {
+                Ok(positions) => self.outgoing.push(positions),
+                Err(error) => keep_first(&mut self.first_error, &edge, error),
+            }
+            self.hasher.update(&digest);
+            self.last = Some(edge);
+        }
+        Ok(())
+    }
+
+    /// The graph digest, once `seen` edges were checked.
+    pub(super) fn finish(
+        mut self,
+        plan: &CounterfactualPlanV1,
+        seen: usize,
+    ) -> Result<[u8; 32], DependencyGraphErrorV1> {
+        if seen != self.expected {
+            return Err(DependencyGraphErrorV1::FieldOutOfBounds);
+        }
+        self.outgoing.sort_unstable();
+        let policy = plan.unknown_edge_policy;
+        missing_edges(policy, &self.nodes, &self.outgoing, self.first_error)
+            .map(|_| *self.hasher.finalize().as_bytes())
+    }
+}
+
+/// Keep the error of the edge that comes first by its coordinate.
+fn keep_first(
+    first: &mut Option<KeyedEdgeError>,
+    edge: &InputDependencyV1,
+    error: DependencyGraphErrorV1,
+) {
+    let key = edge_coordinate(edge);
+    if first.as_ref().is_none_or(|(kept, _)| key < *kept) {
+        *first = Some((key, error));
+    }
+}
+
 fn check_work_bounds(
     bounds: DependencyGraphBoundsV1,
     nodes: &[DependencyGraphNodeV1],
-    edges: &[InputDependencyV1],
+    edges: usize,
 ) -> Result<(), DependencyGraphErrorV1> {
     if bounds.max_nodes > MAX_DEPENDENCY_GRAPH_NODES_V1
         || bounds.max_edges > MAX_DEPENDENCY_GRAPH_EDGES_V1
     {
         Err(DependencyGraphErrorV1::FieldOutOfBounds)
     } else if nodes.len() > bounds.max_nodes
-        || edges.len() > bounds.max_edges
+        || edges > bounds.max_edges
         || nodes
             .iter()
             .any(|node| node.input_digests.len() > MAX_CAUSE_DIGESTS_V1)
@@ -424,12 +518,7 @@ fn validate_edges(
     for edge in edges {
         match validate_edge(bindings, nodes, by_digest, edge) {
             Ok(positions) => outgoing.push(positions),
-            Err(error) => {
-                let key = edge_coordinate(edge);
-                if first_error.as_ref().is_none_or(|(first, _)| key < *first) {
-                    first_error = Some((key, error));
-                }
-            }
+            Err(error) => keep_first(&mut first_error, edge, error),
         }
     }
     outgoing.sort_unstable();
