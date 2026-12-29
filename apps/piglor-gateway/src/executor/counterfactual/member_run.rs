@@ -7,9 +7,15 @@
 //! member that already committed a generation is rebuilt without a Fork call
 //! and resumed at its suffix. A failed read of that rebuild or of its receipt
 //! writes nothing.
+//!
+//! An erasure that waits for the run's opened data sets the run's stop flag,
+//! which ends a pause before a repeat.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1};
@@ -125,6 +131,12 @@ pub trait MemberPortsV1: Send {
     /// The member's Fork Timeline once it exists, whether or not the step that
     /// created it was refused.
     fn fork_child(&self) -> Option<Ulid>;
+
+    /// The flag that tells the run to stop. Ports that hold no opened data
+    /// never set it.
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
 
     /// Whether the host's probe read also fails as unavailable.
     fn host_poisoned(&mut self) -> impl Future<Output = bool> + Send;
@@ -410,6 +422,7 @@ fn checked<S>(read: GuardedReadV1<S>, restarted: bool) -> Result<GuardedReadV1<S
 
 struct Ctl<'a, B> {
     backoff: &'a mut B,
+    stop: Arc<AtomicBool>,
     ledger: AttemptLedgerV1,
     /// The repeats of failed resume reads, which the steps do not share.
     reads: AttemptLedgerV1,
@@ -421,10 +434,23 @@ struct Ctl<'a, B> {
     committed: Option<Committed>,
 }
 
+/// How often a pause looks at the run's stop flag.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Wait until `stop` is set.
+async fn raised(stop: &AtomicBool) {
+    while !stop.load(Ordering::SeqCst) {
+        tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
 impl<B: BackoffV1> Ctl<'_, B> {
     async fn pause(&mut self, decision: Decision) -> Decision {
         self.repeats += 1;
-        self.backoff.pause(self.repeats).await;
+        tokio::select! {
+            () = self.backoff.pause(self.repeats) => {}
+            () = raised(&self.stop) => {}
+        }
         decision
     }
 
@@ -588,10 +614,12 @@ pub async fn resume_member<P: MemberPortsV1, B: BackoffV1>(
 
 impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
     fn new(ports: &'a mut P, backoff: &'a mut B, claim: Ulid, member: u8) -> Self {
+        let stop = ports.stop_flag();
         Run {
             ports,
             ctl: Ctl {
                 backoff,
+                stop,
                 ledger: AttemptLedgerV1::default(),
                 reads: AttemptLedgerV1::default(),
                 repeats: 0,

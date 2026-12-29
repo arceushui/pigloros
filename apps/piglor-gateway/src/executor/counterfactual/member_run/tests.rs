@@ -1,4 +1,7 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use pos_conformance::counterfactual::result::CounterfactualTerminalStateV1;
 use pos_conformance::ReplayClaimV1;
@@ -209,6 +212,7 @@ struct Double {
     /// The Fork Timeline a step created before it was refused.
     child: Option<Ulid>,
     calls: Vec<String>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Double {
@@ -241,6 +245,7 @@ impl Double {
             erased: false,
             child: None,
             calls: Vec::new(),
+            stop: Arc::default(),
         }
     }
 
@@ -262,6 +267,10 @@ impl MemberPortsV1 for Double {
 
     fn fork_child(&self) -> Option<Ulid> {
         self.child
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
     }
 
     async fn host_poisoned(&mut self) -> bool {
@@ -352,6 +361,30 @@ impl BackoffV1 for Pauses {
     async fn pause(&mut self, repeats: u32) {
         self.0.push(repeats);
     }
+}
+
+/// A wait that only the run's stop flag ends.
+struct Endless;
+
+impl BackoffV1 for Endless {
+    async fn pause(&mut self, _: u32) {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stop_flag_ends_a_pause_before_a_repeat() {
+    let mut double = Double::happy();
+    double.publishes = queue([Err(step(retry())), Ok(())]);
+    let stop = double.stop_flag();
+    let raise = async {
+        tokio::time::sleep(Duration::from_mins(5)).await;
+        stop.store(true, Ordering::SeqCst);
+    };
+    let mut endless = Endless;
+    let ran = run_member(&mut double, &mut endless, claim(), 2, None);
+    let (outcome, ()) = tokio::join!(ran, raise);
+    assert_eq!(outcome, ended(complete()));
 }
 
 async fn run(double: &mut Double) -> (MemberOutcomeV1, Vec<u32>) {

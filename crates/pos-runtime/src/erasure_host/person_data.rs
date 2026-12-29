@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pos_core::{
@@ -299,8 +300,8 @@ pub(super) fn person_keys_destroyed(
         })
 }
 
-/// How many runs hold opened data of each Timeline.
-type HeldTimelinesV1 = BTreeMap<TimelineId, usize>;
+/// The stop flags of the runs that hold opened data of each Timeline.
+type HeldTimelinesV1 = BTreeMap<TimelineId, Vec<Arc<AtomicBool>>>;
 
 /// The Timelines whose opened data a run holds in memory.
 #[derive(Clone, Default)]
@@ -311,27 +312,40 @@ impl OpenedDataHoldsV1 {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Count one more run that holds opened data of `timeline`.
-    pub(super) fn hold(&self, timeline: TimelineId) -> OpenedDataHoldV1 {
-        *self.held().entry(timeline).or_default() += 1;
+    /// Count one more run that holds opened data of `timeline` and stops
+    /// when `stop` is set.
+    pub(super) fn hold(&self, timeline: TimelineId, stop: Arc<AtomicBool>) -> OpenedDataHoldV1 {
+        self.held()
+            .entry(timeline)
+            .or_default()
+            .push(Arc::clone(&stop));
         OpenedDataHoldV1 {
             holds: self.clone(),
             timeline,
+            stop,
         }
     }
 
-    /// Whether a run holds opened data of one of `timelines`.
+    /// Tell every run that holds opened data of one of `timelines` to stop.
+    /// Returns whether there is such a run.
     #[cfg(target_os = "linux")]
-    pub(super) fn holds_any(&self, timelines: &[TimelineId]) -> bool {
+    pub(super) fn ask_to_stop(&self, timelines: &[TimelineId]) -> bool {
         let held = self.held();
-        timelines.iter().any(|timeline| held.contains_key(timeline))
+        let runs = timelines.iter().filter_map(|timeline| held.get(timeline));
+        runs.flatten()
+            .map(|stop| stop.store(true, Ordering::SeqCst))
+            .count()
+            > 0
     }
 
-    fn release(&self, timeline: TimelineId) {
+    fn release(&self, timeline: TimelineId, stop: &Arc<AtomicBool>) {
         let mut held = self.held();
-        let runs = held.remove(&timeline).unwrap_or_default();
-        if runs > 1 {
-            held.insert(timeline, runs - 1);
+        let mut runs = held.remove(&timeline).unwrap_or_default();
+        if let Some(position) = runs.iter().position(|run| Arc::ptr_eq(run, stop)) {
+            runs.swap_remove(position);
+        }
+        if !runs.is_empty() {
+            held.insert(timeline, runs);
         }
     }
 }
@@ -339,10 +353,12 @@ impl OpenedDataHoldsV1 {
 /// What a run keeps while it has opened data of one Timeline in memory.
 ///
 /// While it lives, an erasure that takes the Timeline records its person key
-/// as pending and leaves the key in its key file. Dropping it releases that.
+/// as pending, leaves the key in its key file and sets the run's stop flag.
+/// Dropping it releases that.
 pub struct OpenedDataHoldV1 {
     holds: OpenedDataHoldsV1,
     timeline: TimelineId,
+    stop: Arc<AtomicBool>,
 }
 
 /// The debug form shows no Timeline.
@@ -356,7 +372,7 @@ impl fmt::Debug for OpenedDataHoldV1 {
 
 impl Drop for OpenedDataHoldV1 {
     fn drop(&mut self) {
-        self.holds.release(self.timeline);
+        self.holds.release(self.timeline, &self.stop);
     }
 }
 
@@ -416,16 +432,19 @@ mod tests {
         let timeline = TimelineId::new();
         let others = [TimelineId::new()];
         let both = [others[0], timeline];
-        assert!(!holds.holds_any(&both));
-        let first = holds.hold(timeline);
-        let second = holds.hold(timeline);
-        assert!(holds.holds_any(&both));
-        assert!(!holds.holds_any(&others));
+        assert!(!holds.ask_to_stop(&both));
+        let stops = [Arc::<AtomicBool>::default(), Arc::default()];
+        let first = holds.hold(timeline, Arc::clone(&stops[0]));
+        let second = holds.hold(timeline, Arc::clone(&stops[1]));
+        assert!(!holds.ask_to_stop(&others));
+        assert!(!stops[0].load(Ordering::SeqCst));
+        assert!(holds.ask_to_stop(&both));
+        assert!(stops.iter().all(|stop| stop.load(Ordering::SeqCst)));
         drop(first);
-        assert!(holds.holds_any(&both));
+        assert!(holds.ask_to_stop(&both));
         assert_eq!(format!("{second:?}"), "OpenedDataHoldV1 { .. }");
         drop(second);
-        assert!(!holds.holds_any(&both));
+        assert!(!holds.ask_to_stop(&both));
     }
 
     #[cfg(target_os = "linux")]

@@ -17,8 +17,9 @@ use crate::executor::counterfactual::claim_run::{
     ClaimRunPortsV1 as _, ClaimStorePortsV1 as _, HeldMemberV1,
 };
 use crate::executor::counterfactual::commit::sources::tests::must;
-use crate::executor::counterfactual::member_run::MemberPortsV1 as _;
+use crate::executor::counterfactual::member_run::{GuardFailureV1, MemberPortsV1 as _};
 use crate::executor::counterfactual::records::{MemberStateV1, TerminalMarkerV1};
+use crate::executor::counterfactual::run::{FailureAnswerV1, StepFailureV1};
 use crate::executor::decision_preview::tests::{actor as persona, SOCIETY};
 use crate::installed_profiles::tests::{Deployment, Row, LOCAL, VERIFIED_CLOSURE};
 use crate::launch_composition::tests::{move_of, provision_body, BODY};
@@ -527,14 +528,24 @@ async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestRe
         let before = [released.fork_events(first)?, released.fork_events(child)?];
 
         let receipt = erase(&serving.app).await?;
-        frozen(&serving.app, &receipt).await?;
+        // The key step waits for the second member, which is told to stop and
+        // runs no further step.
+        let told = second.stop_flag();
+        eventually!("the run was not told to stop", told.load(Ordering::SeqCst));
+        let stopped = StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased);
+        let refused = second.publish(&declared, epoch).await;
+        assert_eq!(refused, Err(GuardFailureV1::Step(stopped)));
+        // Past the flag, the frozen Fork is refused all the same.
+        told.store(false, Ordering::SeqCst);
         let published = second.publish(&declared, epoch).await;
         assert!(published.is_err());
         let admitted = second.admit(&declared, epoch).await;
         assert!(admitted.is_err());
         assert!(released.fork_events(first)? <= before[0]);
         assert!(released.fork_events(child)? <= before[1]);
+        // With the data dropped, the erasure finishes without a restart.
         drop(second);
+        frozen(&serving.app, &receipt).await?;
         serving.stop().await.map(|()| (child, before[1]))
     };
     let (child, before) = forks?;

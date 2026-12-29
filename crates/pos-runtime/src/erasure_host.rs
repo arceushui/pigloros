@@ -33,6 +33,7 @@ mod world_replay_read;
 #[cfg(target_os = "linux")]
 pub use local_projection::{LocalErasureClassCountV1, LocalErasureProjectionV1};
 
+use std::sync::atomic::AtomicBool;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use crate::authorization_cache::{AuthorizationCacheKeyV1, AuthorizationCacheV1};
@@ -3068,10 +3069,15 @@ impl ErasureExecutionHostV1 {
     /// the returned value is dropped.
     ///
     /// An erasure that takes the Timeline meanwhile records its person key as
-    /// pending and leaves the key in its key file.
+    /// pending, leaves the key in its key file and sets `stop`, so that the
+    /// run drops the data.
     #[must_use]
-    pub fn hold_opened_data(&self, timeline: TimelineId) -> OpenedDataHoldV1 {
-        self.opened_data.hold(timeline)
+    pub fn hold_opened_data(
+        &self,
+        timeline: TimelineId,
+        stop: Arc<AtomicBool>,
+    ) -> OpenedDataHoldV1 {
+        self.opened_data.hold(timeline, stop)
     }
 
     /// Bind the independently owned consent authority before Gateway commands
@@ -12110,10 +12116,12 @@ mod tests {
         let store = fault_store(FaultModeV1::Passthrough);
         let host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         let timeline = TimelineId::new();
-        let hold = host.hold_opened_data(timeline);
-        assert!(host.opened_data.holds_any(&[timeline]));
+        let stop = Arc::<AtomicBool>::default();
+        let hold = host.hold_opened_data(timeline, Arc::clone(&stop));
+        assert!(host.opened_data.ask_to_stop(&[timeline]));
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         drop(hold);
-        assert!(!host.opened_data.holds_any(&[timeline]));
+        assert!(!host.opened_data.ask_to_stop(&[timeline]));
         Ok(())
     }
 

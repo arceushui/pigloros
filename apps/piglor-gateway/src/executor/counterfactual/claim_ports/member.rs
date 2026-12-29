@@ -19,8 +19,8 @@ use pos_core::{
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualHostPortsV1};
 use pos_runtime::{
-    ErasureExecutionHostV1, PluginComposition, PluginRegistry, RoomParticipantKindV1,
-    RoomParticipantV1, TimelineHistorySegment,
+    ErasureExecutionHostV1, OpenedDataHoldV1, PluginComposition, PluginRegistry,
+    RoomParticipantKindV1, RoomParticipantV1, TimelineHistorySegment,
 };
 use ulid::Ulid;
 
@@ -141,6 +141,8 @@ struct LiveMemberV1 {
     registry: PluginRegistry,
     gate: Arc<ForkConsentGateV1>,
     receipt: Option<CounterfactualGenerationReceiptV1>,
+    /// Held while the member's opened data is in memory.
+    _holds: [OpenedDataHoldV1; 2],
 }
 
 /// The value of `slot`; a poisoned lock still holds it.
@@ -184,6 +186,15 @@ fn listed(room: &RoomParticipantsV1) -> &[RoomParticipantV1] {
     }
 }
 
+/// `failure`, or once the run was told to stop, that its input may be gone.
+fn stopped_or(stop: &AtomicBool, failure: StepFailureV1) -> StepFailureV1 {
+    if stop.load(Ordering::SeqCst) {
+        StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased)
+    } else {
+        failure
+    }
+}
+
 /// Restore the Drivers over the parent prefix of the Fork.
 fn restore_over(
     ports: &dyn CounterfactualHostPortsV1,
@@ -212,19 +223,23 @@ fn restore_over(
 /// Bind the consent gate to `registry` and restore it over the parent prefix.
 ///
 /// `parent` says whether this step read the parent cut digest. A member that
-/// committed a generation did not, and is never admitted again.
+/// committed a generation did not, and is never admitted again. An erasure of
+/// the parent or the Fork sets `stop` while the member is live.
 fn open_live(
     host: &mut ErasureExecutionHostV1,
     record: &ClaimRecordV1,
     (forked, parent): (ForkedMemberV1, ArtifactStateV1),
     registry: PluginRegistry,
     inputs: MemberHostInputsV1,
+    stop: &Arc<AtomicBool>,
 ) -> Result<LiveMemberV1, GuardFailureV1> {
     let actor = EntityId::from_ulid(record.actor_entity_id);
     let participants = &forked.rebuilt.participants;
     let gate = Arc::new(ForkConsentGateV1::new(actor, non_personas(participants)));
     let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
     let fork = forked.timeline_id;
+    let parent_timeline = TimelineId::from_ulid(record.parent_cut.timeline_id);
+    let holds = [fork, parent_timeline].map(|held| host.hold_opened_data(held, Arc::clone(stop)));
     parent_history_evaluation(forked.rebuilt.plan.parent_cut_digest, parent)
         .or(Err(GuardFailureV1::Step(INTERNAL)))
         .and_then(|replay_claim| {
@@ -238,6 +253,7 @@ fn open_live(
                 registry,
                 gate,
                 receipt: None,
+                _holds: holds,
             })
         })
 }
@@ -264,6 +280,8 @@ pub struct GatewayMemberPortsV1<'a> {
     setup: Arc<MemberRunSetupV1>,
     live: Arc<Mutex<Option<LiveMemberV1>>>,
     graph: Arc<Mutex<RecordedGraphProgressV1>>,
+    /// Set when an erasure waits for the member's opened data.
+    stop: Arc<AtomicBool>,
 }
 
 impl<'a> GatewayMemberPortsV1<'a> {
@@ -293,6 +311,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
             setup,
             live: Arc::default(),
             graph: Arc::default(),
+            stop: Arc::default(),
         }
     }
 
@@ -374,6 +393,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
         let setup = Arc::clone(&self.setup);
         let live = Arc::clone(&self.live);
         let child = Arc::clone(&self.child);
+        let stop = Arc::clone(&self.stop);
         let member = self.member;
         let ran = self
             .gateway
@@ -388,7 +408,8 @@ impl<'a> GatewayMemberPortsV1<'a> {
                     .inspect(|forked| *locked(&child) = Some(forked.timeline_id));
                 let opened = created.and_then(|forked| {
                     let (built, host_inputs) = (registry.registry, inputs.host);
-                    open_live(host, &claim.record, (forked, parent), built, host_inputs)
+                    let forked = (forked, parent);
+                    open_live(host, &claim.record, forked, built, host_inputs, &stop)
                         .map_err(guarded)
                 });
                 drop(guard);
@@ -420,15 +441,18 @@ impl<'a> GatewayMemberPortsV1<'a> {
         let (guard, _) = self.guard().await?;
         let claim = Arc::clone(&self.claim);
         let live = Arc::clone(&self.live);
+        let stop = Arc::clone(&self.stop);
         let member = self.member;
         let ran = self
             .gateway
             .store
             .run_on_host(move |host| {
-                let answer =
-                    locked(&live)
-                        .as_mut()
-                        .map_or(Err(GuardFailureV1::Step(INTERNAL)), |live| {
+                let answer = locked(&live)
+                    .as_mut()
+                    .filter(|_| !stop.load(Ordering::SeqCst))
+                    .map_or_else(
+                        || Err(GuardFailureV1::Step(stopped_or(&stop, INTERNAL))),
+                        |live| {
                             let steps = MemberStepsV1 {
                                 claim: claim.claim_ref(),
                                 member,
@@ -437,7 +461,8 @@ impl<'a> GatewayMemberPortsV1<'a> {
                                 replay_claim: &live.replay_claim,
                             };
                             command(host, &steps, &mut live.registry, &mut live.receipt, &guard)
-                        });
+                        },
+                    );
                 drop(guard);
                 answer
             })
@@ -462,6 +487,10 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     fn fork_child(&self) -> Option<Ulid> {
         locked(&self.child).map(|child| child.inner())
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
     }
 
     async fn host_poisoned(&mut self) -> bool {
@@ -508,7 +537,16 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         let member = self.member;
         let abandon = AbandonOnDrop::default();
         let abandoned = Arc::clone(&abandon.0);
+        // The dry run stages no further Tick once an erasure waits for the
+        // Fork's data, and holds it until this thread returns.
+        let (fork, flag) = (*locked(&self.child), Arc::clone(&abandon.0));
+        let held = self
+            .gateway
+            .store
+            .run_on_host(move |host| fork.map(|fork| host.hold_opened_data(fork, flag)))
+            .await;
         let ran = tokio::task::spawn_blocking(move || {
+            let _held = held;
             let mut slot = locked(&live);
             slot.as_mut().map_or(Err(INTERNAL), |live| {
                 let steps = MemberStepsV1 {
@@ -525,6 +563,7 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         })
         .await;
         ran.unwrap_or(Err(INTERNAL))
+            .map_err(|failure| stopped_or(&self.stop, failure))
     }
 
     async fn publish(
