@@ -111,14 +111,12 @@ async fn recomputed(lab: &Lab, fork: Ulid) -> Vec<Option<ContentV1>> {
     must(must(must(read).ok_or("no erasure host")))
         .into_iter()
         .map(|event| {
-            (event.event_type.as_str() != COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1).then(|| {
-                (
-                    event.entity,
-                    event.event_type,
-                    event.payload,
-                    event.schema_version,
-                )
-            })
+            (event.event_type.as_str() != COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1).then_some((
+                event.entity,
+                event.event_type,
+                event.payload,
+                event.schema_version,
+            ))
         })
         .collect()
 }
@@ -133,7 +131,16 @@ async fn run_of(
 ) -> TestResult<RunV1> {
     let participants = vec![participant(ENTITY, RoomParticipantKindV1::Persona)];
     let sources = Sources::in_mode(fork_host(config), participants, side.mode);
-    let lab = pinned_lab(sources, request, side.bindings)?;
+    let run = {
+        let lab = pinned_lab(sources, request, side.bindings)?;
+        let run = read_run(&lab, members).await;
+        lab.close().await.map(|()| run)
+    }?;
+    Ok(run)
+}
+
+/// Run the claim of `lab` and read back what it stored.
+async fn read_run(lab: &Lab, members: u8) -> RunV1 {
     let claim_event_id = lab.claim.claim_event_id;
     let mut ports = lab.ports(Script::default());
     let work = HostWorkV1::Counterfactual {
@@ -153,8 +160,8 @@ async fn run_of(
         profile_digests: Vec::new(),
     };
     for result in written {
-        let sealed = sealed(&lab, result.member).await;
-        let fork = result.timeline_id.ok_or("a complete member has a Fork")?;
+        let sealed = sealed(lab, result.member).await;
+        let fork = must(result.timeline_id.ok_or("a complete member has a Fork"));
         run.profile_digests.push(sealed.execution_profile_digest);
         run.shared.push(SharedV1 {
             member: result.member,
@@ -162,11 +169,10 @@ async fn run_of(
             committed_through_tick: result.committed_through_tick,
             failure: result.failure,
             replay_claim: sealed.replay_claim,
-            events: recomputed(&lab, fork).await,
+            events: recomputed(lab, fork).await,
         });
     }
-    lab.close().await?;
-    Ok(run)
+    run
 }
 
 async fn assert_modes_agree(request: fn(&str) -> CommitRequestV1, members: u8) -> TestResult {
