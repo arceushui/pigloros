@@ -2955,60 +2955,6 @@ impl<T: Send + 'static> WorkerCommandV1 for RevisionCommand<T> {
     }
 }
 
-/// The result of one Local erasure driver step on the host store.
-#[cfg(target_os = "linux")]
-type LocalErasureAdvanceResultV1 = Result<pos_runtime::LocalErasureAdvanceV1, ErasureHostErrorV1>;
-
-/// One Local erasure driver step (ADR-136 §5; owner decision D7 of
-/// 2026-11-18 on #1413): the one durable transition the first due request
-/// needs, as one Write-class command, so every other store command
-/// interleaves between two transitions. Only the test-only `Generic` and
-/// `Gateway` stores lack an erasure host; they answer unavailable.
-#[cfg(target_os = "linux")]
-struct LocalErasureAdvanceCommand {
-    driver: Arc<pos_runtime::LocalErasureDriverV1>,
-    reply: oneshot::Sender<Result<LocalErasureAdvanceResultV1, StoreExecutorError>>,
-}
-
-#[cfg(target_os = "linux")]
-impl WorkerCommandV1 for LocalErasureAdvanceCommand {
-    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
-        let Self { driver, reply } = *self;
-        let advanced = match &mut state.store {
-            ExecutorStore::Host(host, _) => driver.advance(host.as_mut()),
-            #[cfg(test)]
-            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
-                Err(ErasureHostErrorV1::RecoveryUnavailable)
-            }
-        };
-        drop(reply.send(Ok(advanced)));
-    }
-
-    fn expire_unrun(self: Box<Self>) {
-        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl StoreExecutor {
-    /// Run one step of `driver` on the host store.
-    ///
-    /// # Errors
-    /// The executor error of a command that did not run; the inner result
-    /// is the driver's.
-    pub(crate) async fn advance_local_erasure(
-        &self,
-        driver: &Arc<pos_runtime::LocalErasureDriverV1>,
-    ) -> Result<LocalErasureAdvanceResultV1, StoreExecutorError> {
-        submit!(self, |reply| Command::Action(Box::new(
-            LocalErasureAdvanceCommand {
-                driver: Arc::clone(driver),
-                reply,
-            }
-        )))
-    }
-}
-
 /// An operation on the host store's erasure host.
 #[cfg(target_os = "linux")]
 type HostOperationV1<T> = Box<dyn FnOnce(&mut ErasureExecutionHostV1) -> T + Send>;
@@ -3049,52 +2995,6 @@ impl StoreExecutor {
             operation: Box::new(operation),
             reply,
         })))
-    }
-}
-
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod local_erasure_advance_tests {
-    use super::{LocalErasureAdvanceCommand, StoreExecutor, StoreExecutorError, WorkerCommandV1};
-    use pos_core::{ErasureHostErrorV1, OwnerIdV1};
-    use pos_crypto::key_roles::SigningKeyMaterial;
-    use pos_runtime::{LocalErasureDriverV1, LocalErasureSignerV1};
-    use pos_store::memory::MemoryStore;
-    use std::sync::Arc;
-
-    fn driver() -> Arc<LocalErasureDriverV1> {
-        Arc::new(LocalErasureDriverV1::new(LocalErasureSignerV1::new(
-            SigningKeyMaterial::new(ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])),
-            OwnerIdV1::from_static("test-signer"),
-            1,
-        )))
-    }
-
-    #[tokio::test]
-    async fn a_store_without_an_erasure_host_cannot_advance() {
-        let executor = StoreExecutor::new(Box::new(MemoryStore::new()));
-        let advanced = executor.advance_local_erasure(&driver()).await;
-        assert!(matches!(
-            advanced,
-            Ok(Err(ErasureHostErrorV1::RecoveryUnavailable))
-        ));
-        assert!(executor.shutdown().await.is_ok());
-        drop(executor);
-    }
-
-    #[test]
-    fn an_expired_advance_answers_the_deadline() {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        Box::new(LocalErasureAdvanceCommand {
-            driver: driver(),
-            reply,
-        })
-        .expire_unrun();
-        assert!(matches!(
-            result.blocking_recv(),
-            Ok(Err(StoreExecutorError::DeadlineExceeded))
-        ));
     }
 }
 
