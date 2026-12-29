@@ -53,7 +53,9 @@ impl PluginRegistry {
                 version: version.to_owned(),
             })
             .collect();
-        plugins.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
+        plugins.sort_by(|left, right| {
+            (&left.plugin_id, &left.version).cmp(&(&right.plugin_id, &right.version))
+        });
         plugin_composition_hash(&plugins, &catalogue)
     }
 

@@ -61,10 +61,21 @@ impl Town {
     }
 }
 
-/// What the worker committed under `mode` for an ordinary Fork, an adversarial
-/// one and both members of an ensemble.
+/// [`worked_in`] a town over a `SQLite` store.
 async fn worked(mode: Mode) -> TestResult<Vec<Vec<Tick>>> {
     let town = Town::new(mode).await?;
+    Box::pin(worked_in(town)).await
+}
+
+/// [`worked_in`] a town over a Memory store.
+async fn worked_in_memory(mode: Mode) -> TestResult<Vec<Vec<Tick>>> {
+    let town = Box::pin(Town::in_memory(mode)).await?;
+    Box::pin(worked_in(town)).await
+}
+
+/// What the worker committed in `town` for an ordinary Fork, an adversarial
+/// one and both members of an ensemble.
+async fn worked_in(town: Town) -> TestResult<Vec<Vec<Tick>>> {
     let ordinary = town.fork("ordinary", 3, &ORDINARY).await?;
     let adversarial = town.fork("adversarial", 3, &ADVERSARIAL).await?;
     let ensemble = town.ensemble().await?;
@@ -99,8 +110,10 @@ async fn the_worker_commits_the_admitted_forks_and_ensembles_in_both_modes() -> 
         [-0.75, -0.375, -0.281_25],
     ]);
     let expected = [ordinary.clone(), adversarial.clone(), ordinary, adversarial];
-    assert_eq!(Box::pin(worked(LOCAL_MODE)).await?, expected);
-    assert_eq!(Box::pin(worked(AIR_GAPPED_MODE)).await?, expected);
+    for mode in [LOCAL_MODE, AIR_GAPPED_MODE] {
+        assert_eq!(Box::pin(worked(mode)).await?, expected);
+        assert_eq!(Box::pin(worked_in_memory(mode)).await?, expected);
+    }
     Ok(())
 }
 
@@ -251,8 +264,10 @@ async fn a_new_trust_policy_leaves_a_committed_member_incomplete_after_a_restart
     stored.deployment.advance(|_| {})?;
     let town = stored.served()?;
     let results = run_members(town.ports(claim, 8).await?, claim, 1).await?;
-    let states: Vec<MemberStateV1> = results.iter().map(|result| result.state).collect();
-    assert_eq!(states, [MemberStateV1::Incomplete]);
+    assert_eq!(
+        ends(&results),
+        [(MemberStateV1::Incomplete, Some("incompatible-profile"))]
+    );
     town.gateway.shutdown().await?;
     drop(town);
     Ok(())

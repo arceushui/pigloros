@@ -4,13 +4,15 @@
 
 use std::num::NonZeroU64;
 
-use pos_core::{EntityId, ErasureReferenceV1, EventId, EventReadBounds, SeqRange};
+use pos_core::{
+    EntityId, ErasureRecoveryLimitsV1, ErasureReferenceV1, EventId, EventReadBounds, SeqRange,
+};
 use pos_plugin_society::{decode_signal, SocietyArea, SOCIETY_AREA_DRIVER_ORDER_V1};
 use pos_runtime::{ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, PluginRegistry};
 
 use super::*;
 use crate::{
-    decision_preview::tests::served_in,
+    decision_preview::tests::{provision, served_in},
     executor::{
         counterfactual::{
             claim_ports::{store::tests::stored_claim_of, GatewayClaimRunV1, StoredClaimV1},
@@ -28,8 +30,8 @@ use crate::{
     installed_profiles::tests::{AIR_GAPPED, VERIFIED_CLOSURE},
     launch_composition::tests::{move_of, provision_body, BODY},
     local_fork_service::tests::ForkTestAuthority,
-    local_principal::local_gateway_over,
-    mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1},
+    local_principal::{local_gateway_over, owner_seed::memory_gateway_grants, provision_on_host},
+    mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     simulated_action::{factual_timeline_id, SimulatedActionRequestV1},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     PositiveRegistrationV1,
@@ -131,22 +133,35 @@ async fn run_members(
     Ok(must(ports.written_results().await))
 }
 
-/// The host of the store at `directory`, attached to its mode binding, under
-/// an authority that admits Forks, which the closed composition refuses.
-fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExecutionHostV1> {
+/// An erasure authority that admits Forks, which the closed composition
+/// refuses.
+fn admitting_forks() -> TestResult<ErasureCoordinatorCompositionV1> {
     let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
     let coordinator = ErasureReferenceV1::from_digest([30; 32]);
-    let mut host = open_recovered_erasure_host(
-        StoreConfig::Sqlite {
-            path: store_path(directory)?,
-        },
-        GatewayHostStoreV1::Standard,
-        &ErasureCoordinatorCompositionV1::new(authority, coordinator)?,
-    )?;
+    Ok(ErasureCoordinatorCompositionV1::new(
+        authority,
+        coordinator,
+    )?)
+}
+
+/// `host` as a serve start takes it, attached to the mode's binding.
+fn attached(mut host: ErasureExecutionHostV1, mode: Mode) -> TestResult<ErasureExecutionHostV1> {
     // The stored revisions are person rows, which a host opens only with a
     // key file.
     host.assign_test_person_key(actor()?)?;
     Ok(test_attach_host(host, &test_binding(mode.id, [])))
+}
+
+/// The host of the store at `directory`, under [`admitting_forks`].
+fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExecutionHostV1> {
+    let host = open_recovered_erasure_host(
+        StoreConfig::Sqlite {
+            path: store_path(directory)?,
+        },
+        GatewayHostStoreV1::Standard,
+        &admitting_forks()?,
+    )?;
+    attached(host, mode)
 }
 
 /// A served Gateway with the release launch composition over one store.
@@ -174,6 +189,16 @@ fn composed_with(
     directory: &tempfile::TempDir,
     mode: Mode,
     deployment: &Deployment,
+    launch: (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
+) -> TestResult<Gateway> {
+    composed_over(reopened(directory, mode)?, mode, deployment, launch)
+}
+
+/// [`composed_with`] over `host`.
+fn composed_over(
+    host: ErasureExecutionHostV1,
+    mode: Mode,
+    deployment: &Deployment,
     (registration, wrap): (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
 ) -> TestResult<Gateway> {
     let binding = test_binding(mode.id, []);
@@ -182,12 +207,7 @@ fn composed_with(
         let closure = Some(VERIFIED_CLOSURE);
         wrap(gateway.with_table_profiles(&tuples, &deployment.path(), mode.scope, closure))
     };
-    let gateway = local_gateway_over(
-        reopened(directory, mode)?,
-        None,
-        &binding,
-        (registration, install),
-    )?;
+    let gateway = local_gateway_over(host, None, &binding, (registration, install))?;
     Ok(gateway.with_composed_for_test())
 }
 
@@ -208,42 +228,120 @@ fn interventions(sets: &[Set], target: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The consent under which the society Forks are made.
+fn fork_grant() -> LocalConsentGrantDraftV1 {
+    LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
+        export_permitted: true,
+        fork_permitted: true,
+    }
+}
+
+/// The deployment of `mode`, under `full-suffix-from-cut`.
+fn deployed(mode: Mode) -> TestResult<Arc<Deployment>> {
+    let deployment = Deployment::provisioned_with(mode.scope, "full-suffix-from-cut")?;
+    Ok(Arc::new(deployment))
+}
+
+/// Install the live profile of `mode` in the host table.
+fn install_live(mode: Mode, deployment: &Deployment) {
+    pos_runtime::install_test_host_execution_profile_v1(
+        mode.live.profile_id(),
+        mode.scope,
+        deployment.bytes(mode.live).to_vec(),
+    );
+}
+
+/// The preview request of `served` under the strict profile of `mode`.
+async fn strict_request(served: &Served, mode: Mode) -> TestResult<PreviewRequestV1> {
+    Ok(PreviewRequestV1 {
+        profile_id: mode.strict.profile_id().to_owned(),
+        ..seed(served).await?
+    })
+}
+
+/// The consent the Principal of `gateway` discloses, over its routes.
+async fn disclosed(gateway: Gateway) -> TestResult<Served> {
+    let app = crate::router(crate::AppState {
+        gateway: gateway.clone(),
+        ledger_view: piglor_ledger::LedgerView::default(),
+        ledger_write: crate::LedgerWriteMode::Disabled,
+    });
+    let (_, session) = send(&app, "GET", "/v1/session", None, None).await?;
+    let consent = session["consents"][0]["consent_ref"]
+        .as_str()
+        .ok_or("no consent_ref")?;
+    Ok(Served {
+        consent: EntityId::from_ulid(Ulid::from_string(consent)?),
+        gateway,
+        app,
+    })
+}
+
 impl Town {
     /// A store whose factual Timeline holds one simulated action and no Tick,
     /// served under `full-suffix-from-cut`.
     async fn new(mode: Mode) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
-        let deployment = Deployment::provisioned_with(mode.scope, "full-suffix-from-cut")?;
-        let deployment = Arc::new(deployment);
-        let grant = LocalConsentGrantDraftV1 {
-            purpose: "operation".to_owned(),
-            data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
-            export_permitted: true,
-            fork_permitted: true,
-        };
+        let deployment = deployed(mode)?;
         let catalogue = (
             &ReleaseActionCatalogueV1 { registers: false }
                 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
             &[] as &[EntityId],
         );
+        let grant = fork_grant();
         let served = served_in(mode.id, &directory, &OPERATIONS, catalogue, None, grant).await?;
-        let request = PreviewRequestV1 {
-            profile_id: mode.strict.profile_id().to_owned(),
-            ..seed(&served).await?
-        };
+        let request = strict_request(&served, mode).await?;
         served.gateway.shutdown().await?;
         drop(served);
         provision_body(&mut reopened(&directory, mode)?)?;
-        pos_runtime::install_test_host_execution_profile_v1(
-            mode.live.profile_id(),
-            mode.scope,
-            deployment.bytes(mode.live).to_vec(),
-        );
+        install_live(mode, &deployment);
         let gateway = composed(&directory, mode, &deployment)?;
+        Self::acted(directory, deployment, mode, gateway, request).await
+    }
+
+    /// [`Self::new`] over a Memory store, which lives only as long as its one
+    /// Gateway, so `directory` holds no store.
+    async fn in_memory(mode: Mode) -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        let deployment = deployed(mode)?;
+        let provisioned = provision(&OPERATIONS, fork_grant())?;
+        let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
+        bind_test_store(&mut store, mode.id)?;
+        let store =
+            memory_gateway_grants(store, &provisioned).map_err(|error| error.to_string())?;
+        let mut host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
+            store,
+            &admitting_forks()?,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )?;
+        provision_on_host(&mut host, &provisioned)?;
+        let mut host = attached(host, mode)?;
+        provision_body(&mut host)?;
+        install_live(mode, &deployment);
+        let allowed = PositiveRegistrationV1::Allowed;
+        let gateway = composed_over(host, mode, &deployment, (allowed, |gateway| gateway))?;
+        let served = disclosed(gateway).await?;
+        let request = strict_request(&served, mode).await?;
+        let gateway = served.gateway.clone();
+        drop(served);
+        Self::acted(directory, deployment, mode, gateway, request).await
+    }
+
+    /// The town of `gateway`, once it previewed `request` and admitted one
+    /// simulated action.
+    async fn acted(
+        directory: tempfile::TempDir,
+        deployment: Arc<Deployment>,
+        mode: Mode,
+        gateway: Gateway,
+        request: PreviewRequestV1,
+    ) -> TestResult<Self> {
         assert!(gateway.registration_active());
         let permit = preview_permit(&gateway).await?;
         let preview_id = gateway
-            .create_decision_preview(permit, "preview", request.clone())
+            .create_decision_preview(permit, "preview", request)
             .await
             .map_err(failed)?
             .preview_id;

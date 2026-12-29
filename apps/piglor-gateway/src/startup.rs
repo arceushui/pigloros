@@ -84,11 +84,10 @@ pub(crate) fn erasure_host_failure(error: pos_core::ErasureHostErrorV1) -> io::E
 
 /// Announce the bound HTTP listener on standard error.
 pub fn announce_listening(addr: SocketAddr) {
-    let mut output = io::stderr().lock();
-    drop(writeln!(
-        output,
-        "piglor-gateway listening on http://{addr}"
-    ));
+    // One write: the telemetry thread writes to the same file, and a line
+    // written in parts can have one of its lines in the middle.
+    let line = format!("piglor-gateway listening on http://{addr}\n");
+    drop(io::stderr().write_all(line.as_bytes()));
 }
 
 /// The router of a bound Gateway: after it answers a stale-binding refusal

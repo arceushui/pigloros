@@ -117,6 +117,48 @@ async fn a_build_with_nothing_installed_is_an_incompatible_profile() {
     drop(gateway);
 }
 
+/// Member inputs whose read panics.
+struct Panicking;
+
+impl MemberInputsPortV1 for Panicking {
+    fn member_inputs(&self, _: ClaimRefV1<'_>, _: u8) -> Option<MemberInputsV1> {
+        std::panic::resume_unwind(Box::new("member inputs"))
+    }
+}
+
+#[tokio::test]
+async fn an_inputs_read_that_panics_is_an_internal_failure() {
+    let gateway = gateway();
+    let panicking = Arc::new(MemberRunSetupV1 {
+        registries: Arc::new(UninstalledMemberPortsV1),
+        inputs: Arc::new(Panicking),
+        timelines: Arc::new(RwLock::default()),
+        tick_budget: NonZeroU64::MIN,
+    });
+    let mut member = GatewayMemberPortsV1::new(
+        &gateway,
+        claim(),
+        0,
+        Some(committed()),
+        None,
+        ClaimRoomV1::default(),
+        panicking,
+    );
+    assert_eq!(
+        member.fork_step().await,
+        Err(ForkRefusalV1::Check(INTERNAL_ANSWER))
+    );
+    assert_eq!(
+        member.rebuild_step().await,
+        Err(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(
+            INTERNAL_ANSWER
+        )))
+    );
+    drop(member);
+    must(gateway.shutdown().await);
+    drop(gateway);
+}
+
 #[tokio::test]
 async fn a_step_without_the_fence_runs_no_store_command() {
     let gateway = gateway();
