@@ -96,6 +96,7 @@ fn lists_are_written_in_order_whatever_order_they_are_given_in() -> TestResult {
         },
     ];
     let ordered = file.plaintext()?;
+    let length = file.encoded_len();
     file.shared.keys.reverse();
     file.shared.log.reverse();
     file.host.kept_out_keys.reverse();
@@ -104,6 +105,7 @@ fn lists_are_written_in_order_whatever_order_they_are_given_in() -> TestResult {
     file.host.held_keys.reverse();
     file.host.first_held.reverse();
     assert_eq!(file.plaintext()?, ordered);
+    assert_eq!(file.encoded_len(), length);
     Ok(())
 }
 
