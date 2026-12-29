@@ -964,7 +964,7 @@ async fn a_lost_key_frees_a_factual_place_and_an_unread_one_does_not() {
 
 /// A request of each route that stores what `actor` wrote, on identifiers
 /// that name nothing.
-fn writing_requests(actor: &str) -> [(String, Value); 6] {
+fn writing_requests(actor: &str) -> [(String, serde_json::Value); 6] {
     let unknown = Ulid::generate().to_string();
     let action = json!({
         "entity_id": actor,
