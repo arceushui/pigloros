@@ -5269,13 +5269,17 @@ impl GeoLocationReplayVerifier for MemoryStore {
         let Some(mut event) = event.cloned() else {
             return validation_failure();
         };
-        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
+        // The stored columns are checked before the payload is opened, so that
+        // a row that isn't the evidence's is bad evidence and not a key fault.
         if event.seq != evidence.event_seq()
             || event.event_type.as_str() != GEOGRAPHIC_EVENT_TYPE
             || event.schema_version != pos_core::SchemaVersion::V1
             || event.payload_hash != evidence.event_payload_hash()
-            || self.hasher.hash_payload(&event.payload) != event.payload_hash
         {
+            return validation_failure();
+        }
+        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
+        if self.hasher.hash_payload(&event.payload) != event.payload_hash {
             return validation_failure();
         }
         let Some(snapshot) = self
@@ -5589,13 +5593,16 @@ impl GeographicReplayVerifier for MemoryStore {
         else {
             return fail();
         };
-        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
+        // The stored columns are checked before the payload is opened.
         if event.seq != evidence.event_seq()
             || event.event_type.as_str() != pos_core::GEOGRAPHIC_CELL_EVENT_TYPE
             || event.schema_version != pos_core::SchemaVersion::V1
             || event.payload_hash != evidence.event_payload_hash()
-            || self.hasher.hash_payload(&event.payload) != event.payload_hash
         {
+            return fail();
+        }
+        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
+        if self.hasher.hash_payload(&event.payload) != event.payload_hash {
             return fail();
         }
         let Ok(observation) =

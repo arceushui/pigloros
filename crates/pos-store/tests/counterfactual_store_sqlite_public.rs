@@ -1949,6 +1949,7 @@ fn a_recreated_fork_id_resumes_at_the_floor_and_never_decreases() {
 
 /// A Fork of an owned Timeline with the default command committed, or of a
 /// Timeline of nobody.
+#[cfg(feature = "test-support")]
 fn committed_fixture(owner: Option<EntityId>) -> Fixture {
     let directory = ok(tempdir());
     let path = directory.path().join("counterfactual.db");
@@ -1970,6 +1971,7 @@ fn committed_fixture(owner: Option<EntityId>) -> Fixture {
 
 /// A row of an owned Fork that names another key, or none, is refused, also
 /// when it holds the clear record of an unowned Fork.
+#[cfg(feature = "test-support")]
 #[test]
 fn a_row_of_an_owned_fork_that_does_not_name_its_key_is_refused() {
     let digest = |fork| Spec::new(fork).command().frontier().digest();

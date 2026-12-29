@@ -12,10 +12,12 @@ use pos_core::{
         GeoLocationAdmissionStore,
     },
     AdmissionClock, CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventStore,
-    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Seq, Timeline, TimelineId,
-    TimelineMeta, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
+    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, PersonKeyColumnV1, PersonRecordRefV1,
+    Seq, Timeline, TimelineId, TimelineMeta, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
 };
 use pos_store::memory::MemoryStore;
+use pos_store::person_seal::PersonSealerV1;
+use pos_store::person_seal_test_support::initial_person_keys;
 use pos_store::sqlite::SqliteStore;
 
 trait TestValueExt<T> {
@@ -827,13 +829,29 @@ fn sqlite_rejects_invalid_or_unreadable_geographic_dedup_records() {
         .test_ok()
         .is_accepted());
     let inspection = rusqlite::Connection::open(path).test_ok();
-    inspection
-        .execute_batch("PRAGMA ignore_check_constraints = ON")
+    // A sealed intent of one byte, under the Timeline's own key: the record
+    // of one value is a CBOR array that holds one byte string.
+    let fingerprint: Vec<u8> = inspection
+        .query_row(
+            "SELECT fingerprint FROM geographic_admission_dedup",
+            [],
+            |row| row.get(0),
+        )
         .test_ok();
+    let key = PersonSealerV1::new(initial_person_keys())
+        .sqlite_timeline_key(&inspection, timeline.id())
+        .test_ok();
+    let row_key = [PersonKeyColumnV1::Blob(&fingerprint)];
+    let record = PersonRecordRefV1 {
+        timeline: timeline.id(),
+        table: "geographic_admission_dedup",
+        row_key: &row_key,
+    };
+    let short = key.seal_record(&record, &[0x81, 0x41, 0x01]).test_ok();
     inspection
         .execute(
-            "UPDATE geographic_admission_dedup SET intent = ?1, sealed = NULL",
-            rusqlite::params![vec![1_u8]],
+            "UPDATE geographic_admission_dedup SET sealed = ?1",
+            rusqlite::params![short],
         )
         .test_ok();
     assert!(store

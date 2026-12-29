@@ -15,17 +15,22 @@
 
 use pos_core::{
     store::{EventStore, TimelineExport},
-    EventId, ForkAdmissionErrorV1, Hash, ImportedPrincipalOwnerBindingV1, OwnerIdV1, TimelineId,
+    CoreError, EventId, ForkAdmissionErrorV1, Hash, ImportedPrincipalOwnerBindingV1, OwnerIdV1,
+    PersonKeyColumnV1, TimelineId,
 };
-use rusqlite::{params, types::Value, Connection, OptionalExtension};
+use rusqlite::{params, types::Value, Connection, OptionalExtension, Row};
 
-use super::{immediate_begin_sql, SqliteStore};
+use super::{
+    counterfactual_store::sealed_row::key_columns, fork_row_columns, immediate_begin_sql,
+    open_fork_intervention, open_fork_operation, SqliteStore, StoredForkRowV1,
+};
 use crate::fork_attribution_authority_import::{
     core_failure, run_import, ForkAttributionAuthorityImportErrorV1 as ImportError,
     ForkAttributionAuthorityImportPortV1, ForkAttributionAuthorityImportReceiptV1,
     ForkAttributionAuthorityImportRequestV1, ImportBackendV1, InstallPlanV1, InstalledRowsV1,
     StoredImportV1,
 };
+use crate::person_seal::PersonSealerV1;
 
 const STORED_IMPORT_SQL: &str = "SELECT ifa1_cbor, fae1_cbor, full_envelope_digest
     FROM imported_fork_attribution_admissions WHERE import_operation_id = ?1";
@@ -41,15 +46,15 @@ const IMPORTED_PRINCIPAL_SQL: &str = "SELECT pob1_cbor FROM imported_fork_princi
     WHERE principal_digest = ?1";
 const ADMISSION_SQL: &str = "SELECT far1_cbor FROM fork_admissions WHERE child_id = ?1";
 const ORIGIN_SQL: &str = "SELECT eor1_cbor FROM fork_event_origins WHERE event_id = ?1";
-const INTERVENTION_SQL: &str =
-    "SELECT fia1_cbor FROM fork_intervention_admissions WHERE event_id = ?1";
+const INTERVENTION_SQL: &str = "SELECT coalesce(sealed, fia1_cbor), key_person, key_epoch
+    FROM fork_intervention_admissions WHERE event_id = ?1";
 const SOURCE_SQL: &str =
     "SELECT fcs1_cbor FROM imported_fork_classifier_sources WHERE fcs1_digest = ?1";
 const TABLE_SQL: &str = "SELECT fct1_cbor FROM fork_classifier_tables WHERE child_id = ?1";
 const REGISTRATION_SQL: &str =
     "SELECT fcr1_cbor FROM fork_classifier_registrations WHERE child_id = ?1";
-const OPERATIONS_SQL: &str =
-    "SELECT fop1_cbor FROM fork_append_operations WHERE child_id = ?1 ORDER BY local_seq";
+const OPERATIONS_SQL: &str = "SELECT coalesce(sealed, fop1_cbor), key_person, key_epoch,
+    operation_id FROM fork_append_operations WHERE child_id = ?1 ORDER BY local_seq";
 const PUBLICATION_OPERATION_SQL: &str =
     "SELECT fpo1_cbor FROM fork_publication_operations WHERE operation_id = ?1";
 const PUBLICATION_BINDING_SQL: &str = "SELECT fpb1_cbor FROM fork_publication_bindings
@@ -281,11 +286,61 @@ fn source_is_reusable(conn: &Connection, plan: &InstallPlanV1<'_>) -> rusqlite::
     Ok(stored.is_none_or(|bytes| bytes == graph.source.to_canonical_cbor()))
 }
 
-fn read_operations(conn: &Connection, child: TimelineId) -> rusqlite::Result<Vec<Vec<u8>>> {
+/// A fork table row of `child` from the first three columns of a row.
+fn fork_row(row: &Row<'_>, child: TimelineId) -> rusqlite::Result<StoredForkRowV1> {
+    Ok(StoredForkRowV1 {
+        record: row.get(0)?,
+        key_person: row.get(1)?,
+        key_epoch: row.get(2)?,
+        child: child.to_string(),
+    })
+}
+
+/// The rows of an owned child are sealed, so the `FOP1` and `FIA1` bytes are
+/// opened before they are compared.
+fn opening_failure(error: &CoreError) -> ImportError {
+    core_failure(error, ImportError::CorruptAuthority)
+}
+
+fn read_operations(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    child: TimelineId,
+) -> Result<Vec<Vec<u8>>, ImportError> {
     let mut statement = conn.prepare(OPERATIONS_SQL)?;
-    statement
-        .query_map(params![child_key(child)], |row| row.get::<_, Vec<u8>>(0))
-        .and_then(Iterator::collect)
+    let rows = statement
+        .query_map(params![child_key(child)], |row| {
+            fork_row(row, child).and_then(|stored| row.get::<_, Vec<u8>>(3).map(|id| (id, stored)))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)?;
+    rows.into_iter()
+        .map(|(operation_id, stored)| {
+            open_fork_operation(conn, sealer, &operation_id, stored)
+                .map_err(|error| opening_failure(&error))
+        })
+        .collect()
+}
+
+fn read_interventions(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    plan: &InstallPlanV1<'_>,
+) -> Result<Vec<Option<Vec<u8>>>, ImportError> {
+    plan.event_ids()
+        .into_iter()
+        .map(|event_id| {
+            let id = event_id.to_string();
+            conn.query_row(INTERVENTION_SQL, params![id], |row| {
+                fork_row(row, plan.child())
+            })
+            .optional()?
+            .map(|stored| {
+                open_fork_intervention(conn, sealer, &id, stored)
+                    .map_err(|error| opening_failure(&error))
+            })
+            .transpose()
+        })
+        .collect()
 }
 
 fn read_event_rows(
@@ -386,8 +441,19 @@ fn insert_authority_rows(conn: &Connection, plan: &InstallPlanV1<'_>) -> rusqlit
     Ok(())
 }
 
-fn insert_event_rows(conn: &Connection, plan: &InstallPlanV1<'_>) -> rusqlite::Result<()> {
+/// The rows of an owned child are sealed under its key, as the rows of a native
+/// append are.
+fn insert_event_rows(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    plan: &InstallPlanV1<'_>,
+) -> Result<(), ImportError> {
     let closure = plan.closure();
+    let child = plan.child();
+    let key = sealer
+        .sqlite_timeline_key(conn, child)
+        .map_err(|error| opening_failure(&error))?;
+    let (key_person, key_epoch) = key_columns(&key);
     for record in closure.event_origins() {
         conn.execute(
             "INSERT INTO fork_event_origins (event_id, eor1_cbor) VALUES (?1, ?2)",
@@ -398,26 +464,46 @@ fn insert_event_rows(conn: &Connection, plan: &InstallPlanV1<'_>) -> rusqlite::R
         )?;
     }
     for record in closure.intervention_admissions() {
+        let id = record.input().event_id.to_string();
+        let (clear, sealed) = fork_row_columns(
+            &key,
+            child,
+            "fork_intervention_admissions",
+            PersonKeyColumnV1::Text(&id),
+            record.to_canonical_cbor(),
+        )
+        .map_err(|error| opening_failure(&error))?;
         conn.execute(
-            "INSERT INTO fork_intervention_admissions (event_id, fia1_cbor) VALUES (?1, ?2)",
-            params![
-                event_key(record.input().event_id),
-                record.to_canonical_cbor()
-            ],
+            "INSERT INTO fork_intervention_admissions
+             (event_id, fia1_cbor, sealed, key_person, key_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, clear, sealed, key_person, key_epoch],
         )?;
     }
     let sequences = plan.local_sequences();
     for (record, local_seq) in closure.append_operations().iter().zip(sequences) {
+        let (clear, sealed) = fork_row_columns(
+            &key,
+            child,
+            "fork_append_operations",
+            PersonKeyColumnV1::Blob(record.input().operation_id.as_bytes()),
+            record.to_canonical_cbor(),
+        )
+        .map_err(|error| opening_failure(&error))?;
         conn.execute(
             "INSERT INTO fork_append_operations
-             (operation_id, child_id, local_seq, event_id, fop1_cbor)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (operation_id, child_id, local_seq, event_id, fop1_cbor, sealed, key_person,
+              key_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 blob(record.input().operation_id),
-                child_key(plan.child()),
+                child_key(child),
                 sql_int(local_seq),
                 event_key(record.input().event_id),
-                record.to_canonical_cbor(),
+                clear,
+                sealed,
+                key_person,
+                key_epoch,
             ],
         )?;
     }
@@ -597,11 +683,11 @@ impl ImportBackendV1 for SqliteStore {
             binding: optional_blob(conn, BINDING_SQL, &blob(binding))?,
             admission: optional_blob(conn, ADMISSION_SQL, &child_key(plan.child()))?,
             origins: read_event_rows(conn, ORIGIN_SQL, plan)?,
-            interventions: read_event_rows(conn, INTERVENTION_SQL, plan)?,
+            interventions: read_interventions(conn, &self.sealer(), plan)?,
             source,
             table,
             registration,
-            operations: read_operations(conn, plan.child())?,
+            operations: read_operations(conn, &self.sealer(), plan.child())?,
             publication_operation,
             publication_binding,
             publication_artifact,
@@ -629,7 +715,7 @@ impl ImportBackendV1 for SqliteStore {
     fn install_rows(&mut self, plan: &InstallPlanV1<'_>) -> Result<(), ImportError> {
         let conn = &self.conn;
         insert_authority_rows(conn, plan)?;
-        insert_event_rows(conn, plan)?;
+        insert_event_rows(conn, &self.sealer(), plan)?;
         insert_classifier_rows(conn, plan)?;
         insert_publication_rows(conn, plan)?;
         insert_admission_rows(conn, plan)?;

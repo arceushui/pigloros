@@ -584,11 +584,14 @@ fn an_event_row_that_does_not_name_its_timelines_key_is_refused() -> TestResult 
         let mut store = SqliteStore::open(text)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let (root, event) = owned_root(&mut store, EntityId::new())?;
+        drop(store);
         let hash = pos_crypto::chain::Blake3Hasher.hash_payload(&forged);
         Connection::open(text)?.execute(
             &format!("UPDATE events SET payload = ?1, payload_hash = ?2, {change}"),
             rusqlite::params![forged.as_slice(), hash.as_bytes().as_slice()],
         )?;
+        let mut store = SqliteStore::open(text)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         for outcome in [
             store.read(root, SeqRange::all()).map(drop),
             store.read_event_by_id(root, event.id).map(drop),

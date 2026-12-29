@@ -114,8 +114,9 @@ use pos_core::{
 
 use crate::person_seal::{
     ensure_noted_key, ensure_opened_bytes_bound, event_header, PersonKeyAtV1, PersonSealerV1,
-    SEALED_PAYLOAD_ROOM,
+    PersonStoreKeyV1, SEALED_PAYLOAD_ROOM,
 };
+use counterfactual_store::sealed_row::key_columns;
 
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
@@ -14840,23 +14841,10 @@ fn persist_classified_append(
     let key = sealer
         .sqlite_timeline_key(conn, child)
         .map_err(|error| ForkEventAuthorityErrorV1::from(&error))?;
-    let at = key.at();
-    let key_person = at.map(|at| at.person.to_string());
-    let key_epoch = at.map(|at| u64_as_i64(at.epoch));
-    // A clear row holds the record in its own column, a sealed row in `sealed`.
-    let columns = |table: &str, row_key: PersonKeyColumnV1<'_>, record: Vec<u8>| match at {
-        None => Ok((Some(record), None)),
-        Some(_) => key
-            .seal_one(
-                &PersonRecordRefV1 {
-                    timeline: child,
-                    table,
-                    row_key: &[row_key],
-                },
-                &record,
-            )
-            .map(|sealed| (None, Some(sealed)))
-            .map_err(|error| ForkEventAuthorityErrorV1::from(&error)),
+    let (key_person, key_epoch) = key_columns(&key);
+    let columns = |table: &str, row_key: PersonKeyColumnV1<'_>, record: Vec<u8>| {
+        fork_row_columns(&key, child, table, row_key, record)
+            .map_err(|error| ForkEventAuthorityErrorV1::from(&error))
     };
     conn.execute(
         "INSERT INTO fork_event_origins (event_id, eor1_cbor)
@@ -14900,6 +14888,28 @@ fn persist_classified_append(
     )
     .map(|_| ())
     .map_err(|error| fork_event_insert_error(&error))
+}
+
+/// What the two byte columns of a fork table row of `child` store: a clear row
+/// holds the record in its own column, a sealed row in `sealed`.
+pub(super) fn fork_row_columns(
+    key: &PersonStoreKeyV1,
+    child: TimelineId,
+    table: &str,
+    row_key: PersonKeyColumnV1<'_>,
+    record: Vec<u8>,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), CoreError> {
+    if key.at().is_none() {
+        return Ok((Some(record), None));
+    }
+    let row_key = [row_key];
+    let row = PersonRecordRefV1 {
+        timeline: child,
+        table,
+        row_key: &row_key,
+    };
+    key.seal_one(&row, &record)
+        .map(|sealed| (None, Some(sealed)))
 }
 
 /// Map an INSERT failure: only a `SQLite` constraint rejection is a `Conflict`.
@@ -18795,6 +18805,18 @@ mod tests {
                 );
             }
         }
+        // A Timeline of nobody has a clear row.
+        let row = GeoLocationDedupRow {
+            intent: Some(vec![2; 32]),
+            event_id: String::new(),
+            expires_at: 0,
+            timeline: TimelineId::new().to_string(),
+            sealed: None,
+            key_person: None,
+            key_epoch: None,
+        };
+        let clear = SqliteStore::geographic_dedup_intent(&store.conn, &sealer, &[1; 32], &row);
+        assert_eq!(clear.test_ok(), vec![2; 32]);
         // The right key columns don't make a clear intent acceptable.
         let outcome = dedup(Some(owner.to_string()), Some(1));
         assert!(

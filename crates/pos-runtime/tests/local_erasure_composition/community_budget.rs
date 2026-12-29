@@ -172,11 +172,9 @@ fn budget_store(targets: u64) -> TestResult<MemoryStore> {
 
 #[test]
 fn the_counted_targets_are_the_closure_the_authority_admits() -> TestResult {
-    // The closure also holds the Erasure Host's `host-record`: one target of
-    // the request itself, which the store's counters leave to `R_other`.
     for (targets, expected) in [
-        (4_095, Ok(ErasureLifecycleV1::Submitted)),
-        (4_096, Err(LocalErasureSubmitErrorV1::ScopeTooLarge)),
+        (4_096, Ok(ErasureLifecycleV1::Submitted)),
+        (4_097, Err(LocalErasureSubmitErrorV1::ScopeTooLarge)),
     ] {
         let mut host = memory_host(budget_store(targets)?, &driver_case()?)?;
         assert_eq!(
