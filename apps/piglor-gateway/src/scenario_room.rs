@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use std::sync::Arc;
 
 use pos_core::{AuthorityErrorV1, AuthorizationOutcomeV1, EntityId, EventId, Hash};
+use pos_plugin_society::{SocietyArea, SocietyAreaPlugin};
 use pos_runtime::{
     HostCatalogueEntryV1, RoomInitialConditionV1, RoomParticipantKindV1, RoomParticipantV1,
     RoomPluginRefV1, RoomRuleV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
@@ -724,14 +725,19 @@ fn hex(bytes: &[u8]) -> String {
 /// this catalogue does not register or run a Plugin, so rooms work before an
 /// EPF1 is installed.
 pub(crate) fn room_catalogue() -> ScenarioRoomCatalogueV1 {
-    crate::FrozenGatewayActionConfiguration::resolve(std::iter::empty())
+    let action = crate::FrozenGatewayActionConfiguration::resolve(std::iter::empty())
         .ok()
         .and_then(|frozen| {
             HostCatalogueEntryV1::<crate::GatewayActionPlugin>::gateway()
                 .scenario_room_catalogue_v1(&frozen)
                 .ok()
-        })
-        .unwrap_or_default()
+        });
+    let areas = SocietyArea::all().map(|area| {
+        HostCatalogueEntryV1::<SocietyAreaPlugin>::society_areas()
+            .scenario_room_catalogue_v1(&area)
+            .ok()
+    });
+    std::iter::once(action).chain(areas).flatten().collect()
 }
 
 /// The `provenance.digest` of one `ScenarioRoomRevision`.
