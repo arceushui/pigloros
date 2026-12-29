@@ -1102,13 +1102,13 @@ fn the_signer_signs_a_destroyed_payload_only_without_a_live_person_key() -> Test
             prepared.owner_result().canonical_cbor().to_vec(),
         ])?;
         let owner_result = prepared.owner_result().reference();
-        let signed = signer
+        let answer = signer
             .sign(
                 &mut host,
                 LocalErasureSigningRequestV1::OwnerResult { owner_result },
             )
             .map(drop);
-        assert_eq!(signed, expected, "{keyed}");
+        assert_eq!(answer, expected, "{keyed}");
     }
     Ok(())
 }
