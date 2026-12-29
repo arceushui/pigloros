@@ -127,6 +127,17 @@ pub(super) fn person_key_destroyed(
         })
 }
 
+/// Whether the key that a row names, `person`'s of `epoch`, is one of
+/// `erased`'s that is destroyed.
+#[cfg(target_os = "linux")]
+pub(super) fn erased_key_destroyed(
+    registry: Option<&KeyRegistryStateV1>,
+    erased: EntityId,
+    (person, epoch): (EntityId, u64),
+) -> bool {
+    person == erased && person_key_destroyed(registry, person, epoch)
+}
+
 /// Whether every person key that the registry holds of `person` is destroyed,
 /// which it is when the registry holds none.
 pub(super) fn person_keys_destroyed(
@@ -258,6 +269,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn only_a_destroyed_key_of_the_erased_person_counts_for_a_row() -> TestResult {
+        let erased = EntityId::new();
+        let other = EntityId::new();
+        let destroyed = registry(erased, true)?;
+        let active = registry(erased, false)?;
+        let others = registry(other, true)?;
+        let counts = |held: &KeyRegistryStateV1, person| {
+            erased_key_destroyed(Some(held), erased, (person, 1))
+        };
+        assert!(counts(&destroyed, erased));
+        assert!(!counts(&active, erased));
+        assert!(!counts(&others, other));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_timeline_is_held_until_its_last_hold_is_dropped() {
         let holds = OpenedDataHoldsV1::default();
         let timeline = TimelineId::new();
@@ -294,6 +322,34 @@ mod tests {
         // A Timeline with no row holds nothing in clear.
         let empty = PersonDataStoreV1::stored_rows_page(&store, TimelineId::new(), None, 1, 1)?;
         assert!(!empty.clear);
+        Ok(())
+    }
+
+    /// The service a store is handed is the one its writes use.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_store_seals_with_the_key_service_it_is_handed() -> Result<(), CoreError> {
+        seals_with_the_handed_service(&mut MemoryStore::new())?;
+        seals_with_the_handed_service(&mut SqliteStore::open_in_memory()?)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seals_with_the_handed_service<S>(store: &mut S) -> Result<(), CoreError>
+    where
+        S: pos_core::EventStore + PersonDataStoreV1,
+    {
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        store.hand_person_keys(pos_store::person_seal_test_support::initial_person_keys())?;
+        let meta = pos_core::TimelineMeta::root_owned("owned", EntityId::new());
+        let owned = store.create_timeline_with_meta(meta)?.id();
+        let draft = EventDraft::new(
+            EntityId::new(),
+            Kind::new("test.event"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        store.append(owned, std::slice::from_ref(&draft))?;
+        store.hand_person_keys(None)?;
+        assert!(store.append(owned, &[draft]).is_err());
         Ok(())
     }
 
