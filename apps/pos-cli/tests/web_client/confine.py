@@ -21,7 +21,8 @@ PR_SET_NO_NEW_PRIVS = 38
 
 
 def mount(*arguments: str) -> None:
-    subprocess.run(["/usr/bin/mount", *arguments], check=True)
+    # `-n`: no record under `/run/mount`, which would land in the new root.
+    subprocess.run(["/usr/bin/mount", "-n", *arguments], check=True)
 
 
 def bind(source: str, target: str, mode: str = "ro") -> None:
