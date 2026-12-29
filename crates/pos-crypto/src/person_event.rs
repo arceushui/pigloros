@@ -124,7 +124,7 @@ impl PersonEventV1 {
         payload: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         let person = key.person.inner().to_bytes();
-        let salt = row_salt(&event_fields(&person, key.epoch, context, &IDENTITY_SALT));
+        let salt = row_salt(&event_fields(&person, key.epoch, context, &identity_salt()));
         Self::seal_with_salt(key, context, &salt, payload)
     }
 
@@ -376,7 +376,9 @@ fn unpadded(mut padded: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, Person
 
 /// What stands in the salt's place in the identity of a test record's row.
 #[cfg(any(test, feature = "test-support"))]
-const IDENTITY_SALT: PersonRecordSaltV1 = PersonRecordSaltV1::from_stored_bytes([0; 32]);
+fn identity_salt() -> PersonRecordSaltV1 {
+    PersonRecordSaltV1::from_stored_bytes([0; 32])
+}
 
 /// The salt of a test record, from the fields that name its row.
 #[cfg(any(test, feature = "test-support"))]

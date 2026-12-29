@@ -3,9 +3,9 @@
 use pos_core::{PersonRecordSaltV1, TimelineId};
 use zeroize::Zeroizing;
 
-use super::{read_magic, TAG_BYTES, VERSION};
 #[cfg(any(test, feature = "test-support"))]
-use super::{row_salt, IDENTITY_SALT};
+use super::{identity_salt, row_salt};
+use super::{read_magic, TAG_BYTES, VERSION};
 use crate::person_record::{content_key, draw_salt, open_record, PersonKeyV1, PersonRecordErrorV1};
 use crate::strict_cbor::Reader;
 use crate::subject_cbor::{self, aes_gcm_seal};
@@ -108,7 +108,7 @@ impl PersonRowRecordV1 {
         values: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         let person = key.person.inner().to_bytes();
-        let salt = row_salt(&row_fields(&person, key.epoch, place, &IDENTITY_SALT));
+        let salt = row_salt(&row_fields(&person, key.epoch, place, &identity_salt()));
         Self::seal_with_salt(key, place, &salt, values)
     }
 
