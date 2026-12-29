@@ -991,7 +991,9 @@ fn resume_place(
                             })
                         });
                         then_staged(edges, |edges| {
-                            let smaller = edges.into_iter().filter(|(_, digest)| *digest < source);
+                            let smaller = edges
+                                .into_iter()
+                                .filter(|(_, digest)| (..source).contains(digest));
                             let next = smaller.map(|(place, _)| place.saturating_add(1)).max();
                             Ok(Ok(next.unwrap_or(0)))
                         })
@@ -1678,8 +1680,9 @@ impl TickPrefixV1 for MemoryPrefixV1<'_> {
 
     fn sources_below(&self, digests: &[Hash], tick: u64) -> Result<bool, CoreError> {
         let below = |digest: &Hash| {
-            first_visible(&self.sets, |set| set.digest_node(&self.read, digest))
-                .map(|found| found.is_some_and(|(node, _)| node.coordinate().tick() < tick))
+            first_visible(&self.sets, |set| set.digest_node(&self.read, digest)).map(|found| {
+                found.is_some_and(|(node, _)| (..tick).contains(&node.coordinate().tick()))
+            })
         };
         digests
             .iter()

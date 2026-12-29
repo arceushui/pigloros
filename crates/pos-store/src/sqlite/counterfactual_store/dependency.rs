@@ -951,7 +951,7 @@ fn decode_set_state(row: SetStateRowV1) -> Result<SetStateV1, StoreError> {
 /// The key a page resumes after; every stored key is above the start key.
 fn cursor_key(after: Option<&DependencyPageCursorV1>) -> Result<CursorKeyV1, StoreError> {
     after.map_or_else(
-        || Ok((-1, -1, String::new(), -1, None)),
+        || Ok((-1, 0, String::new(), 0, None)),
         |cursor| {
             sql_integer(cursor.tick())
                 .or(Err(StoreError::BindingMismatch))
@@ -1058,7 +1058,8 @@ fn edge_rows(
 }
 
 /// The record position that an edge page resumes after in the cursor's
-/// consumer node; -1 without a cursor digest.
+/// consumer node. Without a cursor there is no such node, and the position is
+/// not used.
 ///
 /// The digest is found by its sealed form. A set whose node has no edge with
 /// it opens the edges of that one node and resumes after the last one with a
@@ -1066,7 +1067,7 @@ fn edge_rows(
 fn cursor_position(read: &SealedReadV1<'_>, query: &PageQueryV1<'_>) -> Staged<i64> {
     let (tick, position, owner, ordinal, source) = query.window.after;
     let set = query.set;
-    source.map_or(Ok(Ok(-1)), |source| {
+    source.map_or(Ok(Ok(0)), |source| {
         let column = PersonColumnV1::Node(set.owner);
         let found = read
             .timeline_key(set.owner)
@@ -1110,7 +1111,9 @@ fn last_smaller_position(
             })
         });
         then_staged(edges, |edges| {
-            let smaller = edges.into_iter().filter(|(digest, _)| *digest < source);
+            let smaller = edges
+                .into_iter()
+                .filter(|(digest, _)| (..source).contains(digest));
             Ok(Ok(smaller.map(|(_, place)| place).max().unwrap_or(-1)))
         })
     })

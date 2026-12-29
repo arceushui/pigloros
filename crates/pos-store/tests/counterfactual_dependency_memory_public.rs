@@ -1058,6 +1058,32 @@ fn c10_a_cursor_between_rows_resumes_at_the_next_row() {
 }
 
 #[test]
+fn c10_a_cursor_naming_no_edge_of_its_node_resumes_after_the_smaller_sources() {
+    let mut fixture = published();
+    let consumer = coord(FIRST_TICK, "a", 1);
+    let nodes = vec![provisional_row(consumer.clone(), vec![hash(50), hash(60)])];
+    let edges = vec![
+        edge(&consumer, &coord(10, "w", 50)),
+        edge(&consumer, &coord(10, "x", 60)),
+    ];
+    let two = record(FIRST_TICK, nodes, edges);
+    let first = command(fixture.fork, 1, 0);
+    committed(&mut fixture.store, &first, &two);
+    let between = ok(DependencyPageCursorV1::try_new(
+        FIRST_TICK,
+        0,
+        "a".to_owned(),
+        0,
+        Some(hash(55)),
+    ));
+
+    let page = request(fork_scope(fixture.fork, 1), Some(between), 5);
+    let read = ok(fixture.store.read_dependency_edges(&page));
+
+    assert_eq!(read.items(), &edges_of(&[two])[1..]);
+}
+
+#[test]
 fn c10_keyset_paging_is_stable_while_later_records_arrive() {
     let mut fixture = recorded();
     let fork = fixture.fork;

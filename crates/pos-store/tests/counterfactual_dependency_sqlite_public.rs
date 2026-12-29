@@ -1807,6 +1807,32 @@ fn c10_cursors_continue_after_their_key_and_wrong_ones_are_refused() {
 }
 
 #[test]
+fn c10_a_cursor_naming_no_edge_of_its_node_resumes_after_the_smaller_sources() {
+    let fixture = fixture();
+    let mut store = open(&fixture.path);
+    let consumer = coord(FIRST_TICK, "a", 1);
+    let nodes = vec![provisional(consumer.clone(), vec![hash(50), hash(60)])];
+    let held = vec![
+        edge(&consumer, &coord(10, "w", 50)),
+        edge(&consumer, &coord(10, "x", 60)),
+    ];
+    let two = record_of(FIRST_TICK, nodes, held);
+    commit_recorded(&mut store, fixture.fork, &two);
+    let between = ok(DependencyPageCursorV1::try_new(
+        FIRST_TICK,
+        0,
+        "a".to_owned(),
+        0,
+        Some(hash(55)),
+    ));
+
+    let page = request(fork_scope(fixture.fork, 1), Some(between), 5);
+    let read = ok(store.read_dependency_edges(&page));
+
+    assert_eq!(read.items(), &two.edges()[1..]);
+}
+
+#[test]
 fn c11_dependency_faults_map_to_the_storage_errors() {
     for (fault, mapped) in [
         (DepError::InvalidEncoding, StoreError::InvalidEncoding),
