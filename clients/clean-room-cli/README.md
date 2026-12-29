@@ -1,0 +1,215 @@
+# A command-line client for the PiglorOS Gateway v1
+
+It runs as a **single start file** on Python 3.12, with the standard library only:
+
+    python3 -I pigloros.py <group> <command> [options]
+
+Keep `pigloros.py` next to the `pigloros_client/` folder. `-h` works at every level.
+
+Everything the Gateway previews, simulates or forks is **simulated**. Nothing here acts in the
+real world.
+
+## First steps
+
+The operator gives you two ids: your **actor id** and, for rooms, a **consent reference**.
+
+    export PIGLOROS_ACTOR=01JC0GATEWAYF1XTVREACT0R00
+    python3 -I pigloros.py session show
+    python3 -I pigloros.py session context
+
+The Gateway address is `http://127.0.0.1:8080`; change it with `--url` or `PIGLOROS_URL`. It must
+be on this computer (`localhost`, `127.0.0.1` or `::1`; a port, if given, is 1 to 65535): the API has no login, so the client sends
+nothing to another host, over HTTP or HTTPS. Only `host health` and `ledger show`, which are public
+and name nobody, may ask another host.
+
+## The whole walkthrough
+
+    python3 -I pigloros.py golden-path --consent <CONSENT> \
+        --acknowledge-erasure --acknowledge-external-copies
+
+**This ends by erasing your private data on the Gateway, including data you made before.** It
+cannot be undone. Your export is read but not saved. To keep a copy, add
+`--save-export <new or empty directory>`; if the copy is incomplete, nothing is revoked or
+erased.
+
+It does, in order: session, authoring context, room, Preference, OptionSpec, preview, one
+simulated action, one action that must be refused, an ordinary Fork, an adversarial Fork (a
+deliberately hostile what-if, not a forecast), a comparison, export, consent revocation and
+erasure. It prints one JSON object per line. Each line
+but the last is one step, named in `step`. A step that was refused or got no usable answer has
+`"ok": false` and the `problem` or `error`; a step answered with an unfinished or failed result
+prints that answer, and the summary gives its status. The last line is the `goldenPath` summary, whose `steps` include the one
+that failed. (A mistake in the command itself, found before anything is sent, prints no lines.)
+
+- The **release build of the Gateway cannot run Forks**. When a Fork is refused, the walkthrough
+  skips the Forks and the comparison, carries on to erasure, reports itself `failed` and ends
+  with exit code 9.
+- If anything else fails, or an outcome is unknown, it **stops before revoking or erasing**. After
+  exit 5, run again with the same run id; if the same step stays unknown, `pending drop` its key
+  or start a new run.
+- It prints a run id. Running again with `--run-id <id>` (and the same options) repeats the same
+  requests, so nothing is committed twice. If it stopped after the consent was revoked, it tells
+  you the command that finishes the erasure.
+
+## Commands
+
+| Group | Commands |
+|---|---|
+| `session` | `show`, `context` |
+| `room` | `create --file`, `derive ID --parent-revision N --file`, `get ID REV` |
+| `preference` | `create --weight dim=micro ...` (or `--file`), `get ID REV` |
+| `option-spec` | `create --file`, `get ID REV` |
+| `preview` | `create --room ID:REV:DIGEST --preference ... --option-spec ... --profile P`, `get ID [--wait]`, `evidence ID [--ensemble ID] [--all]` |
+| `action` | `simulate --preview ID --body-entity ID --kind impulse --params X Z --observed-seq N`, `timeline ID --file` |
+| `timeline` | `create [--name]`, `events ID [--all]`, `projection ID [--all]`, `signal ID --dimension D --value V` |
+| `fork` | `create --preview ID ...`, `get ID [--wait]` |
+| `ensemble` | `create --preview ID --file`, `get ID [--wait]`, `result ID` |
+| `compare` | `forks --ordinary ID --adversarial ID` |
+| `replay` | `create`, `get ID` |
+| `export` | `create --acknowledge-external-copies`, `get ID [--all]`, `member ID INDEX`, `save ID --dir DIR` |
+| `consent` | `revoke CONSENT` |
+| `erasure` | `request --scope private-subject-data --impact-acknowledged`, `status ID` |
+| `pending` | `list`, `retry KEY`, `drop KEY` |
+| `ledger`, `host`, `owntracks` | `ledger show`, `ledger predict --file`, `host health`, `owntracks send` |
+
+`--file` takes a JSON request body shaped like the contract's examples (`-` reads standard
+input). For rooms you may give just the descriptor.
+
+`replay` is a draft in the contract. It prints "not served yet" and exits with code 0.
+
+`preview evidence` shows what a preview rests on; with `--ensemble` also what each simulated rule
+read. That is not a claim of cause.
+
+## Keeping a copy of your export
+
+    python3 -I pigloros.py export save <EXPORT> --dir my-export
+
+writes each member as `<index>.cbor`, readable only by you; member 0 is the manifest. The
+directory must be new, or empty, yours and closed to others (`chmod 700`); a symbolic link is
+refused. Nothing is written unless **every** member matches its digest (member 0 the manifest's).
+If one does not, for instance because an erasure came in between, the client starts again, and
+after three tries saves nothing (exit 6). A member that is listed but cannot be read makes the save
+incomplete (exit 9). **A saved export is your copy: an erasure cannot recall it.**
+
+A Fork from the command line:
+
+    python3 -I pigloros.py fork create --preview <PREVIEW> --timeline <TIMELINE> --seq 1 \
+        --horizon 3 --profile deterministic-local-v1 --label Ordinary \
+        --target <SOCIETY> --set signal_a=250000@2
+
+## What you see
+
+- **Standard output:** JSON with `operation`, `mode` (`Local`, `Air-Gapped` or `unknown`),
+  `simulated`, `data` and `notes`. A refusal has `"ok": false` and a `problem` with its meaning
+  in plain words. Other errors (no connection, unacceptable answer, wrong arguments) print
+  nothing here.
+- **Standard error:** the mode, notes and error messages.
+- To learn the mode, the client may read your Session once in addition to your command.
+- `notes` tells you when something is **withheld, erased, unfinished, incomplete or degraded**.
+  Calibration that does not exist is shown as unavailable, never as a score.
+- One page is read by default for events, Projections and exports; `--all` follows every page. A
+  note says when more follows.
+- `--all` collects at most 32 MiB of answers. Events and Projections then print what they have,
+  say where to continue, and exit 9; exports and evidence stop with exit 9.
+- If the pages of an export describe different versions of it, they are not mixed: the read starts
+  again, and after three tries ends with exit 4.
+- Members the client does not know are left out, as the contract requires.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | Fault inside the client |
+| 2 | Wrong arguments or unreadable input |
+| 3 | The Gateway refused; repeating will not help |
+| 4 | Refused for now; try later |
+| 5 | **Outcome unknown**: it may or may not have happened |
+| 6 | The answer broke the contract or a safety limit |
+| 7 | Unsupported version |
+| 8 | No connection; nothing was sent |
+| 9 | Failed, incomplete or unfinished result, or the walkthrough did not do every step |
+| 130 | Interrupted |
+
+## Lost connections and retries
+
+Most requests that change something carry an **Idempotency-Key**. The client writes the request
+down before sending it, and every retry sends the same key and the same bytes, so the Gateway
+does it only once. It retries by itself up to `--retries` times (3), also after a server error
+(500), and sits out a `Retry-After` of at most `--max-wait` seconds (60).
+
+- A `503` that says erasure admissions are closed, or that an erasure has to be repeated, means
+  nothing was done: on a first send it is a plain refusal (exit 3).
+- An unsupported version is never retried (exit 7).
+- A refusal of the **first** send means nothing was committed (a refused simulated action may
+  still leave an empty Timeline that counts against your limit).
+- Once an answer was lost or was a server error, **only a success settles it**. A later refusal
+  does not show that the first send did nothing, so the client reports *outcome unknown* (exit 5)
+  and keeps the request.
+
+Then run the same command again, or `pending retry KEY`. `pending drop KEY` forgets it; repeating
+the command afterwards could then do it twice.
+
+- `action timeline` is not resent after six days, because the Gateway forgets action keys after
+  seven.
+- `timeline create`, `timeline signal`, `ledger predict` and `owntracks send` have no key in the
+  contract. They are sent **once**. If the answer is lost, check before repeating.
+
+Unsettled requests are kept in `~/.local/state/pigloros-client/pending/` (or `--state-dir`),
+readable only by you. They hold what you sent, never a credential or an answer. Records that are
+links, too large, or changed since the client wrote them are not used. `pending list` shows them as
+`damaged`. While there is **any** such record, no request with an Idempotency-Key is sent, whatever
+it is: the record may be that very request, and a new key could do it twice. Check whether it was
+committed, then `pending drop` its file name (or key, if `pending list` can show it).
+`pending retry` also refuses records written by an earlier version of this client; run the original command again instead, which reuses the key.
+
+The state folder must be yours, not a symbolic link and not writable by others (`chmod go-w`);
+otherwise every command stops with exit 2 before anything is sent. Neither it nor an export folder
+may be written with `..` after a name.
+
+**After an erasure** reports that clients must drop their copies, **every** unsettled request is
+dropped, whoever it was for, with any damaged or half-written file beside it. One of them may
+have been committed, so repeating its command can do it twice. To notice an erasure
+made between two runs, the state folder keeps one number per Gateway, the last
+`redaction_generation` seen (`seen.json`). It is noticed when you run `session context`,
+`erasure status` or `export get`.
+
+## Privacy and credentials
+
+- **There is no access token and no login.** The Gateway and this client run on the same
+  computer, and anything on that computer that can reach the Gateway is trusted by it.
+- The only credential is for the OwnTracks bridge: `owntracks send --credential-file` reads one
+  line, `handle:secret`, from a file or `-`. It is never printed, and is sent only to this
+  computer. If the secret is shorter than 8 characters, it cannot be blanked out of text without
+  ruining it, so the Gateway's error wording is not shown for that request.
+- `--log FILE` appends one JSON line per attempt. The contract forbids a client from saving the
+  answers of protected operations, so for those the log holds the request's method, path,
+  headers and size, and the answer's status and size (plus the id and revision of what you made).
+  Full bodies are logged only for `host health` and `ledger show`. The log must be a new file or
+  your own file that others cannot read (`chmod 600`), not a link; otherwise nothing is sent. If
+  writing it fails later (a full disk), a warning says the log is incomplete, and the command still
+  prints the answer and ends with its usual exit code.
+- The only answers the client saves are those you ask for with `export save`. `export member`
+  prints one member as base64.
+
+## Tests
+
+From this folder:
+
+    python3 -I -m unittest
+
+They start a stub Gateway on 127.0.0.1 and need the contract in `../contract` (or set
+`PIGLOROS_CONTRACT`).
+
+`pigloros_client/schemas.json` is a copy of the schemas in `openapi.json` with the descriptions
+removed. A test fails when the contract no longer publishes something in that copy. Members,
+operations and problem types that a later contract adds do not fail it, and
+`tests/test_later_contract.py` runs the whole suite against a copy of the contract with such
+additions.
+
+## A newer contract
+
+The client ignores answer members it does not know, explains an unknown problem type from its
+HTTP status and `retryable`, and has no command for an operation it does not know. A request file
+given with `--file` may use members newer than the client: they are sent as written, with a
+warning on stderr (so check the warning for misspellings).
