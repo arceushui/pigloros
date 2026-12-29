@@ -2048,9 +2048,10 @@ pub enum GatewayError {
     /// current at its admission serialization point.
     #[error("action observation is stale")]
     ActionObservationStale,
-    /// The current trust policy refuses the live execution profile a fresh
-    /// action needs; no approver ran and nothing was committed.
-    #[error("the current trust policy refuses the live execution profile")]
+    /// The deployment cannot serve the request: the current trust policy
+    /// refuses the live execution profile a fresh action needs, or the host has
+    /// no resident key file for a person's content. Nothing was committed.
+    #[error("the live execution profile is refused or there is no resident key file")]
     IncompatibleProfile,
     /// Requested poll page is outside the Gateway bounds.
     #[error("event poll limit must be between 1 and {maximum}")]
