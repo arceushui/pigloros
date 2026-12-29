@@ -392,6 +392,8 @@ Result:       PASS / FAIL
 | Text | Meaning and recovery |
 | --- | --- |
 | `store unavailable` | Not installed, locked, or not the qualified store |
+| `the database is newer than this program` | A later program version made the store. Run that version |
+| `the database was not made by this version of the program` | The store has another store version. Recreate the test store |
 | `process hardening failed` | The process could not be made non-dumpable with core dumps off |
 | `erasure fence unreadable` | The store's erasure fence table cannot be read (at startup, or for the subject's Timeline in `destroy`). Keep the store and report it |
 | `owner interface unavailable` | Encryptor lock, state directory, signing key file, unbound store or startup checks failed. Check section 3; only one owner command runs at a time |
