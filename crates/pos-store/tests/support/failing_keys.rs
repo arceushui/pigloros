@@ -195,10 +195,14 @@ impl KeyedStoreV1 for SqliteStore {
     }
 }
 
-/// Run `run` with the key service failing from its first use on, then from its
-/// second, and so on, until it needs no more than the service answers. Each
-/// failed run must leave what `seen` reads unchanged. Returns what the last run
-/// answered and the errors of the failed ones.
+/// Run `run` with the key service failing at each of its uses in turn.
+///
+/// The service fails from its first use on, then from its second, and so on,
+/// until `run` needs no more than the service answers. Returns what the last
+/// run answered and the errors of the failed ones.
+///
+/// # Panics
+/// Panics if a failed run changed what `seen` reads.
 ///
 /// # Errors
 /// Returns the store error of `seen`, or an error if `run` never succeeds.

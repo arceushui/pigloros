@@ -151,8 +151,8 @@ fn a_record_of_one_value_holds_one_value() -> TestResult {
         table: "events",
         row_key: &[PersonKeyColumnV1::Integer(1)],
     };
-    let sealed = key.seal_one(&record, VALUES)?;
-    assert_eq!(key.open_one(&record, &sealed)?.as_slice(), VALUES);
+    let one_column = key.seal_one(&record, VALUES)?;
+    assert_eq!(key.open_one(&record, &one_column)?.as_slice(), VALUES);
     let other = key.seal_record(&record, VALUES)?;
     assert!(matches!(
         key.open_one(&record, &other),
