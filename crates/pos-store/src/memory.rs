@@ -5441,7 +5441,7 @@ impl MemoryStore {
                 return Ok(GeographicAdmissionOutcome::Conflict);
             }
             let outcome = self
-                .verified_geo_cell_duplicate(&record)
+                .verified_geo_cell_duplicate(&record)?
                 .unwrap_or(GeographicAdmissionOutcome::OutcomeUnknown);
             if !outcome.is_outcome_unknown() {
                 self.geographic_cell_dedup = staged_dedup;
@@ -5558,18 +5558,38 @@ impl GeographicAdmissionStore for MemoryStore {
 }
 
 impl MemoryStore {
+    /// The answer to a repeated cell admission, none for evidence that does
+    /// not match. A key that is gone or can't be used is an error.
     fn verified_geo_cell_duplicate(
         &self,
         record: &GeographicCellDedupRecord,
+    ) -> Result<Option<GeographicAdmissionOutcome>, CoreError> {
+        let Some(mut event) = self
+            .timelines
+            .get(&record.timeline)
+            .and_then(|state| {
+                state
+                    .events
+                    .iter()
+                    .find(|event| event.id == record.event_id)
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        match self.open_events(record.timeline, std::slice::from_mut(&mut event)) {
+            Ok(()) => Ok(self.matched_geo_cell_duplicate(record, &event)),
+            Err(CoreError::Storage(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The duplicate that the opened Event and its private evidence describe.
+    fn matched_geo_cell_duplicate(
+        &self,
+        record: &GeographicCellDedupRecord,
+        event: &Event,
     ) -> Option<GeographicAdmissionOutcome> {
-        let state = self.timelines.get(&record.timeline)?;
-        let mut event = state
-            .events
-            .iter()
-            .find(|event| event.id == record.event_id)?
-            .clone();
-        self.open_events(record.timeline, std::slice::from_mut(&mut event))
-            .ok()?;
         let record_event_seq = record.event_seq;
         if event.entity != record.entity
             || event.seq != record_event_seq
@@ -9887,7 +9907,10 @@ mod tests {
         let snapshot_hash = accepted.snapshot_hash().test_ok();
         let fingerprint = request.fingerprint();
         let valid = store.geographic_cell_dedup[&fingerprint].clone();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_some());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_some());
 
         let consent_key = (
             request.fence().draft().consent_record_id().clone(),
@@ -9898,7 +9921,10 @@ mod tests {
             .remove(&consent_key)
             .test_ok();
         assert!(store.admit(request.clone()).is_err());
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_consent_records
             .insert(consent_key.clone(), consent.clone());
@@ -9911,7 +9937,10 @@ mod tests {
             .geographic_cell_consent_records
             .insert(consent_key.clone(), alternate);
         assert!(store.admit(request.clone()).is_err());
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_consent_records
             .insert(consent_key.clone(), consent);
@@ -9972,47 +10001,59 @@ mod tests {
             .test_ok();
 
         let timeline_state = store.timelines.remove(&timeline.id()).test_ok();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .timelines
             .insert(timeline.id(), timeline_state.clone());
         let mut empty_timeline_state = timeline_state.clone();
         empty_timeline_state.events.clear();
         store.timelines.insert(timeline.id(), empty_timeline_state);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store.timelines.insert(timeline.id(), timeline_state);
 
         let mut bad = valid.clone();
         bad.timeline = TimelineId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.entity = EntityId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.event_id = EventId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.event_seq = Seq::from_u64(event_seq.as_u64() + 1);
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.snapshot_id = AdmissionSnapshotId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.snapshot_hash = AdmissionSnapshotHash::from_bytes([0xff; 32]);
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
 
         let original_event = store.timelines.get(&timeline.id()).test_ok().events[0].clone();
         let mut corrupt_event = original_event.clone();
         corrupt_event.payload_hash = Hash::zero();
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = corrupt_event;
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         assert!(store.admit(request.clone()).test_ok().is_outcome_unknown());
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = original_event.clone();
         let mut corrupt_event = original_event.clone();
         corrupt_event.payload = CanonicalBytes::from_static(b"not-a-geo-cell");
         corrupt_event.payload_hash = store.hasher.hash_payload(&corrupt_event.payload);
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = corrupt_event;
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = original_event.clone();
         let replacement_id = AdmissionSnapshotId::new();
         let replacement_hash = AdmissionSnapshotHash::from_bytes([31; 32]);
@@ -10021,14 +10062,20 @@ mod tests {
         corrupt_event.payload = replacement_payload.clone();
         corrupt_event.payload_hash = store.hasher.hash_payload(&replacement_payload);
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = corrupt_event;
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = original_event.clone();
 
         let snapshot = store
             .geographic_cell_snapshots
             .remove(&snapshot_id)
             .test_ok();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), snapshot.clone());
@@ -10041,7 +10088,10 @@ mod tests {
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), bad_snapshot);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         let bad_snapshot = AdmissionEntitlementSnapshotV1::new(
             snapshot_id.clone(),
             &request,
@@ -10051,7 +10101,10 @@ mod tests {
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), bad_snapshot);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), snapshot);
@@ -10060,7 +10113,10 @@ mod tests {
             .geographic_cell_links
             .remove(&(timeline.id(), event_id))
             .test_ok();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), link.clone());
@@ -10069,19 +10125,28 @@ mod tests {
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), bad_link);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         let mut bad_link = link.clone();
         bad_link.snapshot_hash = AdmissionSnapshotHash::from_bytes([0xee; 32]);
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), bad_link);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         let mut bad_link = link.clone();
         bad_link.snapshot_cbor = CanonicalBytes::from_static(b"bad-snapshot");
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), bad_link);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), link);

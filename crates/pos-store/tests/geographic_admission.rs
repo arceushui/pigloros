@@ -6,15 +6,17 @@ use std::{
     },
 };
 
-use crate::failing_keys::{fails_whole, KeyedStoreV1};
+use crate::failing_keys::{fails_whole, fails_whole_with, KeyedStoreV1};
 use pos_core::{
     geo_admission::{
-        GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
-        GeoLocationAdmissionStore,
+        GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionLinkV1,
+        GeoLocationAdmissionRequestV1, GeoLocationAdmissionStore, GeoLocationReplayEvidenceV1,
+        GeoLocationReplayVerifier,
     },
     AdmissionClock, CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventStore,
     OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, PersonKeyColumnV1, PersonRecordRefV1,
-    Seq, Timeline, TimelineId, TimelineMeta, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
+    PersonSealErrorV1, Seq, Timeline, TimelineId, TimelineMeta, WallTime,
+    APPEND_IDENTITY_RETENTION_MICROS,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::person_seal::PersonSealerV1;
@@ -1007,4 +1009,70 @@ fn a_memory_admission_fails_whole_when_the_key_service_stops() {
 #[test]
 fn a_sqlite_admission_fails_whole_when_the_key_service_stops() {
     assert_admissions_fail_whole(SqliteStore::open_in_memory().test_ok());
+}
+
+/// A key that is destroyed, or a service that is down, at any step of a replay
+/// check is answered as such and never as bad evidence.
+fn assert_replay_checks_report_key_failures<S>(mut store: S)
+where
+    S: EventStore
+        + GeoLocationAdmissionStore
+        + GeoLocationReplayVerifier
+        + OwnTracksEnrollmentStore
+        + KeyedStoreV1,
+{
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "replay-keys", entity).id();
+    pair_state(&mut store, timeline, entity, initial_admission_state());
+    let admitted = request(timeline, entity, ([4; 32], [5; 32]));
+    let snapshot = admitted.snapshot().clone();
+    let payload_hash = pos_crypto::chain::hash_payload(admitted.payload());
+    let accepted = store.admit_geo_location(admitted).test_ok();
+    let event = accepted.event_id().test_ok();
+    let seq = accepted.event_seq().test_ok();
+    let link = GeoLocationAdmissionLinkV1::for_snapshot(timeline, event, seq, &snapshot);
+    let evidence = GeoLocationReplayEvidenceV1::new(
+        timeline,
+        event,
+        seq,
+        payload_hash,
+        pos_crypto::chain::hash_payload(link.snapshot_cbor()),
+    );
+    let head = |store: &S| -> Result<Seq, Box<dyn std::error::Error>> {
+        Ok(store.protected_logical_head(timeline)?)
+    };
+    for (failure, expected) in [
+        (
+            PersonSealErrorV1::Unavailable,
+            CoreError::ErasureContainmentUnavailable,
+        ),
+        (
+            PersonSealErrorV1::KeyNotActive,
+            CoreError::ErasureAccessFrozen,
+        ),
+    ] {
+        let verify = |store: &mut S| store.verify_v1_event_snapshot_link(evidence);
+        let ((), refused) = fails_whole_with(&mut store, failure, head, verify).test_ok();
+        assert!(!refused.is_empty());
+        for error in &refused {
+            assert_eq!(
+                std::mem::discriminant(error),
+                std::mem::discriminant(&expected),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_memory_replay_check_reports_a_key_failure() {
+    assert_replay_checks_report_key_failures(MemoryStore::new());
+}
+
+#[test]
+fn a_sqlite_replay_check_reports_a_key_failure() {
+    assert_replay_checks_report_key_failures(SqliteStore::open_in_memory().test_ok());
 }

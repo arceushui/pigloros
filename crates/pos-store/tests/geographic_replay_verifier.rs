@@ -256,3 +256,60 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
         stored_hash,
     );
 }
+
+#[test]
+fn sqlite_replay_verifier_reports_altered_sealed_bytes_as_bad_evidence() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline_at(path, "altered-sealed-bytes", entity);
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
+    pair(&mut store, timeline.id(), entity);
+    let admitted = request(timeline.id(), entity, ([4; 32], [5; 32]));
+    let payload_hash = pos_crypto::chain::hash_payload(admitted.payload());
+    let accepted = store.admit_geo_location(admitted).test_ok();
+    let event_id = accepted.event_id().test_ok();
+    let inspection = rusqlite::Connection::open(path).test_ok();
+    let snapshot_cbor: Vec<u8> = inspection
+        .query_row(
+            "SELECT snapshot_cbor FROM geographic_admission_snapshots WHERE event_id = ?1",
+            [event_id.to_string()],
+            |row| row.get(0),
+        )
+        .test_ok();
+    let evidence = GeoLocationReplayEvidenceV1::new(
+        timeline.id(),
+        event_id,
+        accepted.event_seq().test_ok(),
+        payload_hash,
+        pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(snapshot_cbor)),
+    );
+    store.verify_v1_event_snapshot_link(evidence).test_ok();
+
+    let mut payload: Vec<u8> = inspection
+        .query_row(
+            "SELECT payload FROM events WHERE event_id = ?1",
+            [event_id.to_string()],
+            |row| row.get(0),
+        )
+        .test_ok();
+    let last = payload.last_mut().test_ok();
+    *last ^= 1;
+    // The stored hash follows the altered bytes, so only the key can tell.
+    let altered = pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(payload.clone()));
+    assert_eq!(
+        inspection
+            .execute(
+                "UPDATE events SET payload = ?1, payload_hash = ?2 WHERE event_id = ?3",
+                rusqlite::params![payload, altered.as_bytes().as_slice(), event_id.to_string()],
+            )
+            .test_ok(),
+        1
+    );
+    assert!(matches!(
+        store.verify_v1_event_snapshot_link(evidence),
+        Err(pos_core::CoreError::GeographicAdmissionValidationFailed)
+    ));
+}

@@ -195,6 +195,26 @@ impl KeyedStoreV1 for SqliteStore {
     }
 }
 
+/// [`fails_whole_with`] for a key service that is down.
+///
+/// # Panics
+/// Panics if a failed run changed what `seen` reads.
+///
+/// # Errors
+/// Returns the store error of `seen`, or an error if `run` never succeeds.
+pub fn fails_whole<S, O, T, E>(
+    store: &mut S,
+    seen: impl Fn(&S) -> Result<O, Box<dyn Error>>,
+    run: impl FnMut(&mut S) -> Result<T, E>,
+) -> Result<(T, Vec<E>), Box<dyn Error>>
+where
+    S: KeyedStoreV1,
+    O: PartialEq + Debug,
+    E: Debug,
+{
+    fails_whole_with(store, PersonSealErrorV1::Unavailable, seen, run)
+}
+
 /// Run `run` with the key service failing at each of its uses in turn.
 ///
 /// The service fails from its first use on, then from its second, and so on,
@@ -206,8 +226,9 @@ impl KeyedStoreV1 for SqliteStore {
 ///
 /// # Errors
 /// Returns the store error of `seen`, or an error if `run` never succeeds.
-pub fn fails_whole<S, O, T, E>(
+pub fn fails_whole_with<S, O, T, E>(
     store: &mut S,
+    failure: PersonSealErrorV1,
     seen: impl Fn(&S) -> Result<O, Box<dyn Error>>,
     mut run: impl FnMut(&mut S) -> Result<T, E>,
 ) -> Result<(T, Vec<E>), Box<dyn Error>>
@@ -219,7 +240,7 @@ where
     let mut refused = Vec::new();
     for uses in 0..MAX_KEY_USES {
         let before = seen(store)?;
-        let failing = FailingKeysV1::new(uses, PersonSealErrorV1::Unavailable);
+        let failing = FailingKeysV1::new(uses, failure);
         store.set_keys(Arc::new(failing));
         let outcome = run(store);
         store.set_keys(Arc::new(TestPersonKeyServiceV1));

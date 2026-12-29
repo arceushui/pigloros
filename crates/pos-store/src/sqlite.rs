@@ -2466,7 +2466,7 @@ impl SqliteStore {
     }
 
     /// Open the stored payload of one Event row, none for bytes that the key of
-    /// the row does not open.
+    /// the row refuses. A key that is gone or can't be used is an error.
     fn open_event_row_on(
         conn: &Connection,
         sealer: &PersonSealerV1,
@@ -2475,10 +2475,10 @@ impl SqliteStore {
     ) -> Result<Option<CanonicalBytes>, CoreError> {
         Self::event_row_key_on(conn, header.timeline, header.seq)
             .and_then(|at| sealer.sqlite_stored_key(conn, header.timeline, at))
-            .map(|key| {
-                key.open_event(header, stored.as_slice())
-                    .ok()
-                    .map(|opened| CanonicalBytes::from_vec(opened.to_vec()))
+            .and_then(|key| match key.open_event(header, stored.as_slice()) {
+                Ok(opened) => Ok(Some(CanonicalBytes::from_vec(opened.to_vec()))),
+                Err(CoreError::Storage(_)) => Ok(None),
+                Err(error) => Err(error),
             })
     }
 

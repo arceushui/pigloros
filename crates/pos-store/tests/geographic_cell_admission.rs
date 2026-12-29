@@ -1,4 +1,4 @@
-use crate::failing_keys::{fails_whole, KeyedStoreV1};
+use crate::failing_keys::{fails_whole_with, KeyedStoreV1};
 use ciborium::value::Value;
 use pos_core::{
     clock::AdmissionClock,
@@ -12,8 +12,9 @@ use pos_core::{
         GeographicAdmissionOutcome, GeographicAdmissionStore, GeographicObservationV1,
         GeographicReplayEvidenceV1, GeographicReplayVerifier, ValidatedGeoCellV1,
     },
-    CanonicalBytes, EntityId, ErasureContainmentGateV1, EventStore, Hash, Hasher, SeqRange,
-    Timeline, TimelineId, TimelineMeta, WallTime, GEOGRAPHIC_CELL_EVENT_TYPE,
+    CanonicalBytes, EntityId, ErasureContainmentGateV1, EventStore, Hash, Hasher,
+    PersonSealErrorV1, SeqRange, Timeline, TimelineId, TimelineMeta, WallTime,
+    GEOGRAPHIC_CELL_EVENT_TYPE,
 };
 use pos_store::memory::MemoryStore;
 use std::sync::{
@@ -2573,10 +2574,13 @@ fn sqlite_a_stale_or_unattached_handle_admits_no_geo_cell() {
     assert_eq!(accepted.event_seq(), Some(Seq::from_u64(1)));
 }
 
-/// A key service that stops at any step of a cell admission, or of its repeat,
-/// leaves the Timeline as it was.
-fn assert_cells_fail_whole<S>(mut store: S)
-where
+/// A key service that fails at any step of a cell admission, or of its repeat,
+/// leaves the Timeline as it was and answers with that failure.
+fn assert_cells_fail_whole<S>(
+    mut store: S,
+    failure: PersonSealErrorV1,
+    expected: &pos_core::CoreError,
+) where
     S: EventStore
         + GeographicAdmissionAdmin
         + GeographicAdmissionStore
@@ -2594,14 +2598,18 @@ where
     let head = |store: &S| -> Result<pos_core::Seq, Box<dyn std::error::Error>> {
         Ok(store.protected_logical_head(timeline)?)
     };
-    // An admission also fails by answering that its outcome is unknown.
-    let admit = |store: &mut S| match store.admit(request(timeline, entity)) {
-        Ok(outcome) if !outcome.is_outcome_unknown() => Ok(outcome),
-        other => Err(format!("{other:?}")),
-    };
+    let admit = |store: &mut S| store.admit(request(timeline, entity));
     for accepted in [true, false] {
-        let (outcome, refused) = fails_whole(&mut store, head, admit).test_ok();
+        let (outcome, refused) = fails_whole_with(&mut store, failure, head, admit).test_ok();
         assert!(!refused.is_empty());
+        for error in &refused {
+            assert_eq!(
+                std::mem::discriminant(error),
+                std::mem::discriminant(expected),
+                "{error:?}"
+            );
+        }
+        assert!(!outcome.is_outcome_unknown());
         assert_eq!(outcome.is_accepted(), accepted);
         assert_eq!(head(&store).test_ok(), pos_core::Seq::from_u64(1));
     }
@@ -2609,11 +2617,38 @@ where
 
 #[test]
 fn a_memory_cell_admission_fails_whole_when_the_key_service_stops() {
-    assert_cells_fail_whole(MemoryStore::new());
+    assert_cells_fail_whole(
+        MemoryStore::new(),
+        PersonSealErrorV1::Unavailable,
+        &pos_core::CoreError::ErasureContainmentUnavailable,
+    );
 }
 
 #[cfg(feature = "sqlite")]
 #[test]
 fn a_sqlite_cell_admission_fails_whole_when_the_key_service_stops() {
-    assert_cells_fail_whole(SqliteStore::open_in_memory().test_ok());
+    assert_cells_fail_whole(
+        SqliteStore::open_in_memory().test_ok(),
+        PersonSealErrorV1::Unavailable,
+        &pos_core::CoreError::ErasureContainmentUnavailable,
+    );
+}
+
+#[test]
+fn a_memory_cell_admission_fails_whole_when_the_key_is_destroyed() {
+    assert_cells_fail_whole(
+        MemoryStore::new(),
+        PersonSealErrorV1::KeyNotActive,
+        &pos_core::CoreError::ErasureAccessFrozen,
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_cell_admission_fails_whole_when_the_key_is_destroyed() {
+    assert_cells_fail_whole(
+        SqliteStore::open_in_memory().test_ok(),
+        PersonSealErrorV1::KeyNotActive,
+        &pos_core::CoreError::ErasureAccessFrozen,
+    );
 }
