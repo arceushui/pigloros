@@ -26,6 +26,11 @@ fn run_pos(args: &[&str]) -> TestResult<(bool, String, String)> {
 
 #[test]
 fn starter_worlds_list_show_verify_and_bind_work_offline() -> TestResult {
+    let (ok, table_out, stderr) = run_pos(&["starter-worlds", "list"])?;
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(table_out.lines().count(), 4);
+    assert!(table_out.contains("housing-zoning-reform\tstarter-template\t"));
+
     let (ok, stdout, stderr) = run_pos(&["starter-worlds", "list", "--json"])?;
     assert!(ok, "stderr: {stderr}");
     let items: Value = serde_json::from_str(&stdout)?;

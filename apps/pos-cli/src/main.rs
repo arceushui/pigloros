@@ -287,16 +287,21 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn handle_web_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    match args.get(1).map(String::as_str) {
-        Some("web") => web::handle_web(&args[2..]),
-        Some("starter-worlds") => starter_worlds::handle_cli(&args[2..]),
-        _ => {
-            output_stderr!(
-                "Usage: pos <store|timeline|events|experiment|starter-worlds|web|version>"
-            );
-            Ok(())
-        }
+    if args.get(1).is_some_and(|command| command == "web") {
+        return web::handle_web(&args[2..]);
     }
+    handle_starter_worlds_or_usage(args)
+}
+
+fn handle_starter_worlds_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args
+        .get(1)
+        .is_some_and(|command| command == "starter-worlds")
+    {
+        return starter_worlds::handle_cli(&args[2..]);
+    }
+    output_stderr!("Usage: pos <store|timeline|events|experiment|starter-worlds|web|version>");
+    Ok(())
 }
 
 fn handle_store(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

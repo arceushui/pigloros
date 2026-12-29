@@ -501,6 +501,7 @@ fn parse_strict_semver_checks_boundaries() {
         "1000000000.0.0",
         "1.2.3.4",
         "1.a.0",
+        "+1.0.0",
     ] {
         assert!(
             parse_strict_semver(bad).is_none(),
@@ -1153,7 +1154,57 @@ fn cli_handles_list_show_and_verify() -> TestResult {
 }
 
 #[test]
-fn cli_handles_bind_flags_and_errors() -> TestResult {
+fn cli_handles_bind_flags() -> TestResult {
+    let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let dir = tempfile::tempdir()?;
+    let (session, context) = sample_gateway_snapshots()?;
+    let session_path = dir.path().join("session.json");
+    let context_path = dir.path().join("context.json");
+    fs::write(&session_path, serde_json::to_vec(&session)?)?;
+    fs::write(&context_path, serde_json::to_vec(&context)?)?;
+    let s = session_path.to_str().ok_or("UTF-8 session path")?;
+    let c = context_path.to_str().ok_or("UTF-8 context path")?;
+
+    assert!(handle_cli(&args(&[
+        "bind",
+        "civic-trust-misinformation",
+        "--session",
+        s,
+        "--context",
+        c,
+        "--actor",
+        ACTOR_A,
+        "--consent",
+        CONSENT_HIGH,
+        "--world-body",
+        BODY_A,
+        "--require-export-consent",
+        "--strict-single-consent",
+    ]))
+    .is_ok());
+
+    for bad_usage in [
+        vec!["bind"],
+        vec!["bind", "civic-trust-misinformation"],
+        vec!["bind", "civic-trust-misinformation", "--session", s],
+        vec!["bind", "civic-trust-misinformation", "--context", c],
+        vec!["bind", "civic-trust-misinformation", "--session"],
+        vec!["bind", "civic-trust-misinformation", "--context"],
+        vec!["bind", "civic-trust-misinformation", "--actor"],
+        vec!["bind", "civic-trust-misinformation", "--consent"],
+        vec!["bind", "civic-trust-misinformation", "--world-body"],
+        vec!["bind", "civic-trust-misinformation", "--unknown-flag"],
+    ] {
+        assert!(
+            handle_cli(&args(&bad_usage)).is_err(),
+            "expected err for {bad_usage:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_rejects_invalid_bind_inputs() -> TestResult {
     let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let dir = tempfile::tempdir()?;
 
@@ -1171,103 +1222,31 @@ fn cli_handles_bind_flags_and_errors() -> TestResult {
     fs::write(&bad_json_path, b"{")?;
     fs::write(&huge_ctx_path, vec![b' '; MAX_CONTEXT_FILE_BYTES + 1])?;
     fs::write(&no_gov_path, serde_json::to_vec(&no_gov_ctx)?)?;
-    let session_str = session_path.to_str().ok_or("UTF-8 session path")?;
-    let context_str = context_path.to_str().ok_or("UTF-8 context path")?;
-    let bad_json_str = bad_json_path.to_str().ok_or("UTF-8 bad path")?;
-    let huge_ctx_str = huge_ctx_path.to_str().ok_or("UTF-8 huge path")?;
-    let no_gov_str = no_gov_path.to_str().ok_or("UTF-8 no-gov path")?;
+    let s = session_path.to_str().ok_or("UTF-8 session path")?;
+    let c = context_path.to_str().ok_or("UTF-8 context path")?;
+    let bad = bad_json_path.to_str().ok_or("UTF-8 bad path")?;
+    let huge = huge_ctx_path.to_str().ok_or("UTF-8 huge path")?;
+    let no_gov = no_gov_path.to_str().ok_or("UTF-8 no-gov path")?;
 
-    assert!(handle_cli(&args(&[
-        "bind",
-        "civic-trust-misinformation",
-        "--session",
-        session_str,
-        "--context",
-        context_str,
-        "--actor",
-        ACTOR_A,
-        "--consent",
-        CONSENT_HIGH,
-        "--world-body",
-        BODY_A,
-        "--require-export-consent",
-        "--strict-single-consent",
-    ]))
-    .is_ok());
-
-    for bad_bind in [
-        vec!["bind"],
-        vec!["bind", "civic-trust-misinformation"],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--session",
-            session_str,
-        ],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--context",
-            context_str,
-        ],
-        vec!["bind", "civic-trust-misinformation", "--session"],
-        vec!["bind", "civic-trust-misinformation", "--context"],
-        vec!["bind", "civic-trust-misinformation", "--actor"],
-        vec!["bind", "civic-trust-misinformation", "--consent"],
-        vec!["bind", "civic-trust-misinformation", "--world-body"],
-        vec!["bind", "civic-trust-misinformation", "--unknown-flag"],
-        vec![
-            "bind",
-            "no-such-world",
-            "--session",
-            session_str,
-            "--context",
-            context_str,
-        ],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--session",
-            "/nonexistent/session.json",
-            "--context",
-            context_str,
-        ],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--session",
-            session_str,
-            "--context",
-            "/nonexistent/context.json",
-        ],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--session",
-            huge_ctx_str,
-            "--context",
-            context_str,
-        ],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--session",
-            bad_json_str,
-            "--context",
-            context_str,
-        ],
-        vec![
-            "bind",
-            "civic-trust-misinformation",
-            "--session",
-            session_str,
-            "--context",
-            no_gov_str,
-        ],
+    for (tpl, sess, ctx_file) in [
+        ("no-such-world", s, c),
+        ("civic-trust-misinformation", "/nonexistent/s", c),
+        ("civic-trust-misinformation", s, "/nonexistent/c"),
+        ("civic-trust-misinformation", huge, c),
+        ("civic-trust-misinformation", bad, c),
+        ("civic-trust-misinformation", s, no_gov),
     ] {
         assert!(
-            handle_cli(&args(&bad_bind)).is_err(),
-            "expected err for {bad_bind:?}"
+            handle_cli(&args(&[
+                "bind",
+                tpl,
+                "--session",
+                sess,
+                "--context",
+                ctx_file
+            ]))
+            .is_err(),
+            "expected err for ({tpl}, {sess}, {ctx_file})"
         );
     }
     Ok(())
