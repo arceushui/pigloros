@@ -106,10 +106,14 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   permit, so a revocation takes effect from the next room operation. The check precedes the
   Idempotency-Key lookup, so even an exact retry after the consent was revoked is `403 revoked`:
   a revoked consent stops all protected work on the room, replays included. The consent need not
-  match the room's purpose or data categories. A room's Timeline is an ordinary
-  root Timeline: it shares the root-Timeline
-  ceiling and its `room.revision.v1` and `room.request.v1` Events are readable through
-  `GET /v1/timelines/{timeline_id}/events` with the `timeline.events.read` grant.
+  match the room's purpose or data categories. A room's Timeline is a root
+  Timeline that the acting entity owns: it shares the root-Timeline ceiling, its
+  `room.revision.v1` and `room.request.v1` Events are readable through
+  `GET /v1/timelines/{timeline_id}/events` with the `timeline.events.read` grant, and an erasure
+  of that entity reaches it, because in v1 one Principal uses it. After that,
+  `getScenarioRoomRevision`, `deriveScenarioRoomRevision` and an exact retry of the request that
+  created the room answer its maker `410 deleted`, after the authority decision and the consent
+  check.
 - A malformed body, a missing or malformed `Idempotency-Key` and a malformed room ID are
   `400 invalid-request` before the authority decision and before any lookup; every other
   answer of a room operation follows the decision. An `Idempotency-Key` of a room operation is
@@ -493,7 +497,8 @@ no route creates an Actuation.
   can append to it, and a foreign append moves its Logical Head, so the next simulated action
   with the old `observed_seq` is `409 append-conflict`. An erasure of the actor freezes it, and
   every later action is `403 deleted`. Each Principal may hold `factual_timelines_per_principal`
-  factual Timelines, erased ones included; with the single Local Principal that is host-wide. A
+  factual Timelines that can still be read; an erased one, or one whose key is lost, doesn't count.
+  With the single Local Principal that is host-wide. A
   factual Timeline also counts against `root_timelines`, and it holds at most
   `events_per_timeline` Events. Each refusal is a permanent `429 resource-limit-exceeded`
   (`retryable: false`).
@@ -922,8 +927,8 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
 `erasure.status`), and both are consent-exempt: a revoked consent never refuses them.
 
 - **Subject and scope.** The subject is the Local Principal acting as `x-piglor-actor-entity`.
-  Its data is the root Timelines that actor created, which include the factual Timelines of its
-  previews, and their Forks; Events by the actor in
+  Its data is the root Timelines that actor created, which include its Scenario Rooms and the
+  factual Timelines of its previews, and their Forks; Events by the actor in
   other Timelines, imported Timelines and host Timelines are out of scope. A request names one
   `scope` class. `private-subject-data` and `consented-shared-data` are destroyed; the other
   three are always retained, and a request for one is `400 erasure-scope-retained`, answered
@@ -989,8 +994,10 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   until then.
   `acknowledgements` counts the frozen obligations and the positive acknowledgements, in total
   and per acknowledgement class (`classes`, an open pattern string). A Local deployment cannot
-  prove that no backup or plaintext Event payload survives, so a Local erasure ends in
-  `partial-failure` with those classes negative. Nothing an erasure answer carries names a
+  prove that no backup survives, and it keeps records without content on the host's own Timelines
+  (`host-record`), so a Local erasure ends in `partial-failure` with those classes negative. The
+  Event payloads of the subject's own Timelines are encrypted under a key that the erasure
+  destroys. Nothing an erasure answer carries names a
   Timeline, Fork, selector, target, owner or bundle content.
 - **Redaction generation.** An `Erasure` served by a Local erasure composition always carries
   `redaction_generation`: the number of client-cache redaction generations (ELCG1) the
@@ -1003,6 +1010,14 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   not per subject: it discloses to the caller how many client-cache redactions the host has
   committed across every subject. Every caller of `getErasure` on a Local host is an actor of its
   one Local Principal.
+
+- **Encrypted history.** On a host with an SQLite store, every Event of a Timeline that an
+  entity owns is stored encrypted under a key of that entity. Clients send and receive clear
+  payloads as before. A host without a resident key file answers `409 incompatible-profile` to
+  every request that would write such an Event or create such a Timeline. A key that can't be used
+  at the moment is `503 temporarily-unavailable`. If the key file and its copy are lost, the
+  Timelines written under it answer as erased ones. Neither an erased root Timeline nor a lost one
+  counts against `root_timelines`.
 
 ## Subject exports
 
@@ -1026,11 +1041,11 @@ to the TRX1 `export_id`.
   are never retracted.
 - **Subject scope.** The data of the subject is the Timelines an erasure would freeze: every
   Timeline, root or Fork, owned by the acting entity, and every Fork descendant of one of them
-  whatever its owner, and every Preference and OptionSpec revision of the subject. Counterfactual
-  Timelines are no `events` member: the actor's `counterfactual-results` root and every
-  counterfactual Fork Timeline. Scenario Rooms, Decision Previews, host Timelines, the computed
-  suffixes of counterfactual Forks, the actor's Events in other Timelines and Events by others
-  about the actor are out of scope. An export never discloses a payload byte the served reads
+  whatever its owner, and every Preference and OptionSpec revision of the subject. Room Timelines
+  and counterfactual Timelines are no `events` member: every Scenario Room of the actor, each of
+  the actor's `counterfactual-results` roots and every counterfactual Fork Timeline. Decision
+  Previews, host Timelines, the computed suffixes of counterfactual Forks, the actor's Events in
+  other Timelines and Events by others about the actor are also out of scope. An export never discloses a payload byte the served reads
   would not disclose to the same actor: an Event of a subject-controlled type or of another entity
   is a withheld row that keeps only its position, and a Fork descendant of another owner has its
   owner field closed. The two exceptions are in the `ensemble` member below. The wall time of an
