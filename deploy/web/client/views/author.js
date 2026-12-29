@@ -12,6 +12,7 @@ import {
   readThing,
   thingKey,
   thingSelect,
+  turns,
   whole,
 } from "./shared.js";
 
@@ -40,12 +41,14 @@ const text = (value = "") => h("input", { type: "text", value: String(value) });
 // A choice of an earlier revision to start from; choosing one reads it into the form.
 function startFrom(ctx, kind, empty, request, fill, place) {
   const chooser = thingSelect(ctx, kind, empty);
+  const turn = turns(ctx);
   chooser.addEventListener("change", async () => {
+    const current = turn();
     const thing = chosenThing(ctx, kind, chooser);
     replace(place);
     if (thing) {
-      const read = await readThing(ctx, kind, thing, request(thing.id, thing.revision), place);
-      if (read) {
+      const read = await readThing(ctx, kind, thing, request(thing.id, thing.revision), place, current);
+      if (read && current()) {
         fill(read);
       }
     }
@@ -132,11 +135,11 @@ function roomForm(ctx) {
     async (status) => {
       const descriptor = {
         schema_version: 1,
-        tick_duration_ms: Number(whole(tick.value, "Tick length")),
-        max_ticks: Number(whole(ticks.value, "Number of Ticks")),
+        tick_duration_ms: Number(whole(tick.value.trim(), "Tick length")),
+        max_ticks: Number(whole(ticks.value.trim(), "Number of Ticks")),
         scheduler_seed: seed.value.trim(),
-        scheduler_policy: Number(whole(scheduler.value, "Scheduler policy")),
-        intervention_policy: Number(whole(intervention.value, "Intervention policy")),
+        scheduler_policy: Number(whole(scheduler.value.trim(), "Scheduler policy")),
+        intervention_policy: Number(whole(intervention.value.trim(), "Intervention policy")),
         plugins: chosenPlugins.read(),
         rules: rules.read().map((rule) => ({ rule_id: rule.rule_id, value_micro: micro(rule.value, "A rule value") })),
         participants: participants.read(),

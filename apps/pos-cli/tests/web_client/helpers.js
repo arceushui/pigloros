@@ -31,6 +31,21 @@
       .map((label) => label.querySelector("input, select"))
       .find((each) => each && shown(each));
 
+  // What the page asked for, and how many of the answers it has read to their end.
+  let asked = 0;
+  let answered = 0;
+  const send = window.fetch.bind(window);
+  window.fetch = (...request) => {
+    asked += 1;
+    return send(...request);
+  };
+  const readText = Blob.prototype.text;
+  Blob.prototype.text = function () {
+    return readText.call(this).finally(() => {
+      answered += 1;
+    });
+  };
+
   function write(element, value) {
     element.value = value;
     element.dispatchEvent(new Event("input", { bubbles: true }));
@@ -39,6 +54,7 @@
 
   window.t = {
     until,
+    idle: () => asked === answered,
     async click(words, within) {
       (await until(button(words, within), `button ${words}`)).click();
     },

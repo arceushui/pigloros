@@ -107,7 +107,7 @@ export function createStage(element, { onSelectEntity, onProposeAction }) {
         ...frame.areas.map((each, position) => area(position, each, onSelectEntity)),
       );
       if (focused !== undefined) {
-        drawing.querySelector(`[data-area="${focused}"]`)?.focus();
+        drawing.querySelector(`[data-area="${CSS.escape(focused)}"]`)?.focus();
       }
     },
   };

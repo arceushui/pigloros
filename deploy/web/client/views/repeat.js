@@ -2,7 +2,6 @@
 // tell how far it is.
 
 import { append, h } from "../dom.js";
-import { stateLine } from "../states.js";
 import { erasures } from "./finish.js";
 
 export function render(root, ctx, { erasure } = {}) {

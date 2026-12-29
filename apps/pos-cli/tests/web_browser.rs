@@ -16,6 +16,8 @@ pub mod answers;
 pub mod cdp;
 #[path = "web_client/journey.rs"]
 mod journey;
+#[path = "web_client/late.rs"]
+mod late;
 #[path = "web_client/rules.rs"]
 mod rules;
 #[path = "web_client/sources.rs"]

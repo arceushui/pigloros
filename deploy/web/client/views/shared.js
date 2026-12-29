@@ -52,14 +52,31 @@ export function contextFailure(ctx) {
   );
 }
 
-// Reads one thing, marking it by the problem's code when the read is refused.
-export async function readThing(ctx, kind, thing, spec, place) {
+// Tells a late answer from the latest one. Each call starts a turn and returns whether it is
+// still the latest; leaving the view ends every turn.
+export function turns(ctx) {
+  let latest = 0;
+  ctx.onLeave(() => {
+    latest += 1;
+  });
+  return () => {
+    latest += 1;
+    const mine = latest;
+    return () => mine === latest;
+  };
+}
+
+// Reads one thing, marking it by the problem's code when the read is refused. A refusal of a
+// read that is no longer `current` changes nothing.
+export async function readThing(ctx, kind, thing, spec, place, current = () => true) {
   const answer = await ctx.read(spec);
   if (answer.ok && answer.data !== null) {
     return answer.data;
   }
-  ctx.things.mark(kind, thing.id, thing.revision, answer.problem?.code);
-  replace(place, problemNode(answer));
+  if (current()) {
+    ctx.things.mark(kind, thing.id, thing.revision, answer.problem?.code);
+    replace(place, problemNode(answer));
+  }
   return null;
 }
 

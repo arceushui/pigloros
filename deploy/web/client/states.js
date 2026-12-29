@@ -156,21 +156,22 @@ export const WITHHELD = {
 const WITHHELD_MEMBERS = [
   [/^\/recommendation$/, () => "The Recommendation"],
   [/^\/last_action$/, () => "The last simulated action"],
-  [/^\/members\/(\d+)\//, ([, member]) => `Export member ${member}`],
+  [/^\/members\/(\d+)\//, ([, position], members) => `Export member ${members[position].index}`],
   [/^\/entries\/(\d+)\//, ([, entry]) => `The value of Projection entry ${Number(entry) + 1}`],
 ];
 
-function memberWords(pointer) {
+function memberWords(pointer, members) {
   for (const [form, words] of WITHHELD_MEMBERS) {
     const found = form.exec(pointer);
     if (found) {
-      return words(found);
+      return words(found, members);
     }
   }
   return `Another part (${pointer})`;
 }
 
-export function withheldNode(availability) {
+// `members` is the page of an export, whose pointers count by place in it.
+export function withheldNode(availability, members) {
   const withheld = availability?.withheld ?? [];
   return (
     withheld.length > 0 &&
@@ -181,7 +182,7 @@ export function withheldNode(availability) {
       h(
         "ul",
         {},
-        withheld.map(({ member, reason }) => h("li", {}, `${memberWords(member)}: ${WITHHELD[reason] ?? reason}`)),
+        withheld.map(({ member, reason }) => h("li", {}, `${memberWords(member, members)}: ${WITHHELD[reason] ?? reason}`)),
       ),
     )
   );

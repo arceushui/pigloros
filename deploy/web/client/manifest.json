@@ -48,8 +48,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 18368,
-      "blake3": "b487e8371b50408f80a4d0994c0a3386db1efd73b052d6d9d8dce3b1cf5e3b73"
+      "size": 19090,
+      "blake3": "c086c22417d2947f992458a01facfc83100d355b8aae8998938c09fd2a4b3d0d"
     },
     {
       "path": "dom.js",
@@ -78,8 +78,8 @@
     },
     {
       "path": "states.js",
-      "size": 10994,
-      "blake3": "a3d8b26371531ca4a2d69e301f1bd12b552b89e9b292afaba328d148bccf0d85"
+      "size": 11134,
+      "blake3": "685c3f0fb1ef30c8ed5705dda1e9e54054991af138e1ea4d6bc61e0895861905"
     },
     {
       "path": "style.css",
@@ -93,8 +93,8 @@
     },
     {
       "path": "viewport/stage-2d.js",
-      "size": 3705,
-      "blake3": "ce5fbfd6ee22fa926237e9cce76fdd37360de8fa9c5ecef5bb2ecd8392699348"
+      "size": 3717,
+      "blake3": "c77481bfb74ffeb4460e38f275a55c7de39ee9068ee8d0571f6a5a27fe2b403c"
     },
     {
       "path": "viewport/world-viewport.js",
@@ -103,8 +103,8 @@
     },
     {
       "path": "views/author.js",
-      "size": 10246,
-      "blake3": "e84731fe6535e3ae466fb7cd706e0b2d3507f8fdb7bbd917d61d5068cdb96ac3"
+      "size": 10360,
+      "blake3": "794e50ee111edfd3e1244c2a383160bd74ac82d49db0011d19cf19ab93cc8b20"
     },
     {
       "path": "views/compare.js",
@@ -113,8 +113,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 10238,
-      "blake3": "06af94eb225d2a29c0cb7fdd685c09500b46fe6e175ae010caafe9f8b28be0ac"
+      "size": 10710,
+      "blake3": "051ae591f28deeee11ea8cbac4a6e9b4a7ce460d7709177135c6f8b61e371397"
     },
     {
       "path": "views/inspect.js",
@@ -123,18 +123,18 @@
     },
     {
       "path": "views/repeat.js",
-      "size": 906,
-      "blake3": "1a3d7f8f0dfd293fe2018261ca43833a6dcd3b13ab97be308654ac79c12503bc"
+      "size": 864,
+      "blake3": "0da8b87253a88209dcdbf11af455e56777d1f38d73d1698ba8a5b9ca4888d153"
     },
     {
       "path": "views/shared.js",
-      "size": 3944,
-      "blake3": "412933daa2084080559bf8ee0d69aabd6879e286475e3c37e1ee62fc260f84bf"
+      "size": 4403,
+      "blake3": "de1ba6f104a41d1eb59849b7ab1ffa95a93726438fdceef2dda830150854483c"
     },
     {
       "path": "views/stage.js",
-      "size": 11061,
-      "blake3": "a3021dac21a73443fc06b9d80d099657ca12ddc06398e5bc3b72212d5ca72c7b"
+      "size": 11697,
+      "blake3": "0977fde7577ac46c0f925387abfa65afc3927342ca08e53c0c0debf9d2601901"
     }
   ]
 }

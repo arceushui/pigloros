@@ -95,6 +95,14 @@ async function reloadContext() {
   (main.querySelector(".context-failure button") ?? main.querySelector("h2")).focus();
 }
 
+// A host put back has given no session and no settings, so there is nothing to read again.
+async function readAgain() {
+  if (signed.session !== null) {
+    await readSession();
+    await readContext();
+  }
+}
+
 // What the client does when the Gateway reports that data was erased: every copy it shows is
 // dropped and read again, and every stored request body but the erasure's goes.
 async function dropCopies(params = {}) {
@@ -111,8 +119,12 @@ async function dropCopies(params = {}) {
     return;
   }
   signed.dropping = true;
-  await readSession();
-  await readContext();
+  // A read made while the generation rose again holds nothing, so it is made once more.
+  let generation;
+  do {
+    generation = signed.redaction;
+    await readAgain();
+  } while (generation !== signed.redaction);
   signed.dropping = false;
   show(signed.view, signed.pending);
   signed.pending = {};
@@ -185,8 +197,8 @@ function context() {
     reloadContext,
     onLeave: (action) => signed.leaving.push(action),
     signIn: async () => {
-      await signIn(signed.person, signed.remember, at("announce"));
-      if (signed.view === "repeat") {
+      // A sign-in that failed has said why, and that stays.
+      if ((await signIn(signed.person, signed.remember, at("announce"))) && signed.view === "repeat") {
         announce("The host still asks for the erasure.");
       }
     },
@@ -393,7 +405,9 @@ function requestItem(record) {
 
 function drawAside() {
   const focused = document.activeElement?.closest("aside") ? document.activeElement.dataset.focus : undefined;
-  const unsettled = signed.requests.all();
+  // A host put back offers only the erasure: that request, and no list of things.
+  const repeating = signed.session === null;
+  const unsettled = signed.requests.all().filter((record) => !repeating || record.op === "requestErasure");
   replace(
     at("unsettled"),
     unsettled.length > 0 && [
@@ -405,18 +419,20 @@ function drawAside() {
   const things = signed.things.all();
   replace(
     at("things"),
-    h("h2", { tabindex: "-1", "data-focus": "things" }, "Your things"),
-    things.length === 0 && h("p", {}, "Nothing yet."),
-    Object.entries(KINDS).map(([kind, title]) => {
-      const of = things.filter((thing) => thing.kind === kind);
-      return of.length > 0 && [h("h3", {}, title), h("ul", {}, of.map(thingItem))];
-    }),
+    !repeating && [
+      h("h2", { tabindex: "-1", "data-focus": "things" }, "Your things"),
+      things.length === 0 && h("p", {}, "Nothing yet."),
+      Object.entries(KINDS).map(([kind, title]) => {
+        const of = things.filter((thing) => thing.kind === kind);
+        return of.length > 0 && [h("h3", {}, title), h("ul", {}, of.map(thingItem))];
+      }),
+    ],
   );
   if (focused !== undefined) {
     // What had the focus may be gone: then its list's heading takes it, or the next one.
     const targets = [...document.querySelectorAll("aside [data-focus]")];
     const find = (name) => targets.find((each) => each.dataset.focus === name);
-    (find(focused) ?? find("unsettled") ?? find("things")).focus();
+    (find(focused) ?? find("unsettled") ?? find("things") ?? at("main").querySelector("h2")).focus();
   }
 }
 
@@ -494,6 +510,7 @@ async function signIn(text, remember, status) {
   drawAside();
   show(signed.view);
   at("main").querySelector("h2").focus();
+  return true;
 }
 
 function signInForm() {

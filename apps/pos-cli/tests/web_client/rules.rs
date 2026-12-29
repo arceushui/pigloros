@@ -5,18 +5,18 @@ use serde_json::{json, Value};
 
 use super::{
     answers::{
-        author, example, opened, preview, response, set_routes, signed_in, Reply, Stub, ACTOR,
-        ERASURE, OPTION_SPEC, PREVIEW, TIMELINE,
+        author, example, fill_action, opened, preview, release, response, set_routes, signed_in,
+        Reply, Stub, ACTOR, ERASURE, OPTION_SPEC, PREVIEW, ROOM, TIMELINE,
     },
     cdp::Browser,
     TestResult,
 };
 
-const EXPORT: &str = "01JC0GATEWAYW90EXP0RT00001";
-const UNSETTLED: &str = "document.querySelectorAll('#unsettled li').length";
+pub(super) const EXPORT: &str = "01JC0GATEWAYW90EXP0RT00001";
+pub(super) const UNSETTLED: &str = "document.querySelectorAll('#unsettled li').length";
 
 /// Ask for an erasure under Finish.
-const ERASE: [&str; 4] = [
+pub(super) const ERASE: [&str; 4] = [
     "t.click('Finish')",
     "t.sees('Anything still waiting to be sent again is thrown away.')",
     "document.querySelector('form[aria-label=\"Erase your data\"] input').click()",
@@ -33,7 +33,7 @@ const LOSE_OPTION_SPEC: [&str; 5] = [
 ];
 
 /// An erasure at `generation` with `positive` client caches told.
-fn erasure_read(generation: u64, positive: u64) -> TestResult<Reply> {
+pub(super) fn erasure_read(generation: u64, positive: u64) -> TestResult<Reply> {
     let (status, mut erasure) = response("erasure-submitted")?;
     erasure["redaction_generation"] = json!(generation);
     erasure["acknowledgements"] = json!({
@@ -42,6 +42,26 @@ fn erasure_read(generation: u64, positive: u64) -> TestResult<Reply> {
         "classes": [{ "class": "client-cache-signal", "required": 1, "positive": positive }],
     });
     Ok(Reply::Answer(status, erasure))
+}
+
+/// The answer of a host put back to an older copy.
+fn refused() -> Reply {
+    Reply::Answer(
+        503,
+        json!({
+            "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+            "status": 503,
+            "code": "erasure-repeat-required",
+            "retryable": false,
+        }),
+    )
+}
+
+/// The host's settings at the redaction generation `generation`.
+fn context_at(generation: u64) -> TestResult<Reply> {
+    let (status, mut context) = response("authoring-context-local")?;
+    context["redaction_generation"] = json!(generation);
+    Ok(Reply::Answer(status, context))
 }
 
 /// Require the element that has the focus to read `words`.
@@ -56,22 +76,20 @@ fn focus_is_on(browser: &mut Browser, words: &str) -> TestResult {
 fn a_host_put_back_offers_only_the_erasure() -> TestResult {
     let stub = Stub::start()?;
     set_routes(&stub)?;
-    let refused = || {
-        Reply::Answer(
-            503,
-            json!({
-                "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
-                "status": 503,
-                "code": "erasure-repeat-required",
-                "retryable": false,
-            }),
-        )
-    };
     let (status, mut session) = response("session-local")?;
     session["grants"] = json!([]);
+    let not_reached = Reply::Answer(
+        502,
+        json!({ "status": 502, "code": "gateway-not-reached", "retryable": true }),
+    );
     stub.on(
         "GET /v1/session",
-        [refused(), refused(), Reply::Answer(status, session)],
+        [
+            refused(),
+            refused(),
+            not_reached,
+            Reply::Answer(status, session),
+        ],
     );
     stub.on("POST /v1/me/erasures", [example("erasure-admitted")?]);
     stub.on(
@@ -97,6 +115,12 @@ fn a_host_put_back_offers_only_the_erasure() -> TestResult {
         "t.sees('Holders that confirmed: 0 of 1.')",
         "t.click('Sign in again')",
         "t.sees('The host still asks for the erasure.')",
+        "t.click('Sign in again')",
+        "t.sees('The Gateway was not reached.')",
+    ])?;
+    // A sign-in that failed says why, and nothing overwrites that.
+    browser.holds("!t.text().includes('The host still asks')")?;
+    browser.run(&[
         "t.click('Sign in again')",
         "t.sees('Local mode')",
     ])?;
@@ -199,7 +223,7 @@ fn unread_host_settings_are_said_and_can_be_read_again() -> TestResult {
         [
             Reply::Lost,
             Reply::Lost,
-            Reply::LostLate,
+            Reply::Silent,
             example("authoring-context-local")?,
         ],
     );
@@ -225,13 +249,13 @@ fn unread_host_settings_are_said_and_can_be_read_again() -> TestResult {
     ])?;
     focus_is_on(browser, again)?;
     // Pressed twice: the first answer arrives last, and does not undo what the second brought.
+    browser.run(&[&format!("t.press(\"{again}\")")])?;
+    stub.wait_for("GET /v1/authoring-context", 3)?;
     browser.run(&[
         &format!("t.press(\"{again}\")"),
-        "new Promise((done) => setTimeout(done, 200))",
-        &format!("t.press(\"{again}\")"),
         &format!("t.until(() => !t.text().includes('{unread}'), 'the settings')"),
-        "new Promise((done) => setTimeout(done, 1500))",
     ])?;
+    release(&stub, browser)?;
     browser.holds(&format!("!t.text().includes('{unread}')"))?;
     focus_is_on(browser, "Stage")?;
     browser.run(&[
@@ -318,12 +342,20 @@ fn later_pages_of_events_and_of_an_export_are_read() -> TestResult {
         [Reply::Answer(status, first), Reply::Answer(status, second)],
     );
     let export = format!("GET /v1/me/exports/{EXPORT}");
+    // The second page starts at member 3, so its places are not the members' numbers.
+    let (status, mut later) = response("export-ensemble")?;
+    later["members"][0]["index"] = json!(3);
+    later["members"][1]["index"] = json!(4);
+    later["availability"] = json!({
+        "state": "partial",
+        "withheld": [{ "member": "/members/1/digest", "reason": "deleted" }],
+    });
     stub.on("POST /v1/me/exports", [example("export-admitted")?]);
     stub.on(
         &export,
         [
             example("export-page-with-cursor")?,
-            example("export-ensemble")?,
+            Reply::Answer(status, later),
         ],
     );
     let mut page = signed_in(&stub)?;
@@ -343,6 +375,7 @@ fn later_pages_of_events_and_of_an_export_are_read() -> TestResult {
         "t.press('Next members')",
         "t.sees('Requests and results of Forks')",
         "t.sees('some views redacted')",
+        "t.sees('Export member 4: erased')",
     ])?;
     browser.holds("document.activeElement.tagName === 'TABLE'")?;
     let read = stub.seen(&export);
@@ -477,6 +510,139 @@ fn leaving_the_stage_unmounts_it() -> TestResult {
     browser.holds("window.world.childElementCount > 0")?;
     browser.run(&["t.click('Author')"])?;
     browser.holds("window.world.childElementCount === 0")?;
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn a_host_put_back_shows_nothing_but_the_erasure() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    let (status, session) = response("session-local")?;
+    stub.on(
+        "GET /v1/session",
+        [refused(), Reply::Answer(status, session)],
+    );
+    stub.on(
+        "POST /v1/me/erasures",
+        [Reply::Lost, example("erasure-admitted")?],
+    );
+    stub.on(
+        &format!("GET /v1/me/erasures/{ERASURE}"),
+        [erasure_read(0, 1)?],
+    );
+    let mut page = opened(&stub)?;
+    let browser = &mut page.browser;
+    // A thing and a request from before the host was put back.
+    browser.run(&[&format!(
+        "import('/things.js').then(async ({{ storageKey }}) => localStorage.setItem(\
+         await storageKey('{ACTOR}'), JSON.stringify({{ \
+         things: [{{ kind: 'room', id: 'r', revision: 1, madeAt: Date.now(), mark: null }}], \
+         unsettled: [{{ key: 'k', op: 'createPreference', method: 'POST', path: '/v1/preferences', \
+         body: '{{}}', label: 'Save a Preference', madeAt: Date.now(), tries: 1 }}] }})))"
+    )])?;
+    browser.run(&[
+        &format!("t.fill('Your id', '{ACTOR}')"),
+        "t.click('Sign in')",
+        "t.sees('An erasure has to be requested again')",
+    ])?;
+    let listed = "document.querySelector('#things').childElementCount";
+    browser.holds(&format!("{listed} === 0 && {UNSETTLED} === 0"))?;
+    // The erasure request whose answer was lost is offered, and may be discarded.
+    browser.run(&[
+        "document.querySelector('form[aria-label=\"Erase your data\"] input').click()",
+        "t.click('Request erasure', 'Erase your data')",
+        "t.sees('Outcome unknown', 'Erase your data')",
+        "t.press('Discard: Request an erasure')",
+    ])?;
+    focus_is_on(browser, "An erasure has to be requested again")?;
+    // The erasure has run: nothing else is read until the person signs in again.
+    browser.run(&[
+        "t.click('Request erasure', 'Erase your data')",
+        "t.sees('Data was erased. The copies shown here were dropped and read again.')",
+        "t.sees('Holders that confirmed: 1 of 1.')",
+    ])?;
+    browser.holds(&format!(
+        "{listed} === 0 && document.querySelector('#mode').textContent.includes('not known')"
+    ))?;
+    assert_eq!(stub.seen("GET /v1/session").len(), 1);
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn a_second_rise_while_reading_again_is_read_too() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    stub.on("GET /v1/authoring-context", [context_at(0)?, context_at(2)?]);
+    stub.on("POST /v1/me/erasures", [example("erasure-admitted")?]);
+    let status = format!("GET /v1/me/erasures/{ERASURE}");
+    stub.on(&status, [erasure_read(0, 0)?]);
+    let mut page = signed_in(&stub)?;
+    let browser = &mut page.browser;
+    browser.run(&ERASE)?;
+    browser.run(&["t.sees('Holders that confirmed: 0 of 1.')"])?;
+    let contexts = stub.seen("GET /v1/authoring-context").len();
+    stub.on(&status, [erasure_read(1, 0)?]);
+    browser.run(&[
+        &format!("t.click('Check erasure request {ERASURE}')"),
+        "t.sees('Data was erased. The copies shown here were dropped and read again.')",
+        "t.click('Author')",
+        "t.sees('Governance record of this host:')",
+    ])?;
+    assert_eq!(stub.seen("GET /v1/authoring-context").len(), contexts + 2);
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn what_a_person_types_and_a_failed_read_are_handled() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    stub.on(
+        &format!("GET /v1/scenario-rooms/{ROOM}/revisions/2"),
+        [example("not-found-or-unavailable")?],
+    );
+    // Every page of the Timeline names a next one.
+    let (status, mut events) = response("pagination-first-page")?;
+    events["next_from_seq"] = json!(2);
+    stub.on(
+        &format!("GET /v1/timelines/{TIMELINE}/events"),
+        [Reply::Answer(status, events)],
+    );
+    let mut page = signed_in(&stub)?;
+    let browser = &mut page.browser;
+    for label in [
+        "Tick length in milliseconds",
+        "Number of Ticks",
+        "Scheduler policy",
+        "Intervention policy",
+    ] {
+        browser.run(&[&format!("t.fill('{label}', ' 7 ', 'Scenario Room')")])?;
+    }
+    author(browser)?;
+    let sent = stub.seen("POST /v1/scenario-rooms");
+    for member in [
+        "tick_duration_ms",
+        "max_ticks",
+        "scheduler_policy",
+        "intervention_policy",
+    ] {
+        let expected = format!("\"{member}\":7");
+        assert!(sent[0].body.contains(&expected), "{}", sent[0].body);
+    }
+    preview(browser)?;
+    browser.run(&[
+        "t.sees('could not be read, so the stage has no Ticks.')",
+        "t.sees('(code: not-found-or-unavailable)')",
+        "t.sees('Only the first Events are shown.')",
+    ])?;
+    fill_action(browser, "1")?;
+    browser.run(&["t.sees('The Timeline is too long to read.', 'Propose a simulated action')"])?;
+    browser.holds(
+        "document.querySelector('form[aria-label=\"Propose a simulated action\"] \
+         .problem[role=alert]').textContent === 'The Timeline is too long to read.'",
+    )?;
     browser.assert_clean(&page.url);
     Ok(())
 }

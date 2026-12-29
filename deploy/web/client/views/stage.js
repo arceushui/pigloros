@@ -22,6 +22,7 @@ import {
   readThing,
   thingKey,
   thingSelect,
+  turns,
   whole,
 } from "./shared.js";
 
@@ -124,13 +125,18 @@ export function render(root, ctx) {
   slider.addEventListener("input", draw);
   ctx.onLeave(stage.unmount);
 
-  async function showTimeline(id) {
+  const turn = turns(ctx);
+
+  async function showTimeline(id, current) {
     if (id === null) {
       replace(timeline, h("p", {}, "No factual Timeline yet: the first simulated action makes it."));
       return;
     }
     ctx.things.add("timeline", id);
     const read = await allEvents(ctx, id);
+    if (!current()) {
+      return;
+    }
     if (read.answer) {
       ctx.things.mark("timeline", id, undefined, read.answer.problem?.code);
       replace(timeline, problemNode(read.answer));
@@ -138,6 +144,9 @@ export function render(root, ctx) {
     }
     const { events } = read;
     const projected = await ctx.read(requests.projection(id));
+    if (!current()) {
+      return;
+    }
     replace(
       timeline,
       h("p", {}, `Factual Timeline ${id}, ${events.length === 1 ? "1 Event" : `${events.length} Events`}.`),
@@ -167,6 +176,7 @@ export function render(root, ctx) {
   }
 
   async function load() {
+    const current = turn();
     const thing = chosenThing(ctx, "preview", preview);
     replace(timeline);
     replace(shown);
@@ -174,13 +184,29 @@ export function render(root, ctx) {
       draw();
       return;
     }
-    const read = await readThing(ctx, "preview", thing, requests.preview(thing.id), shown);
+    const read = await readThing(ctx, "preview", thing, requests.preview(thing.id), shown, current);
+    if (!current()) {
+      return;
+    }
     if (read) {
       replace(shown, previewNode(read));
       const used = read.inputs.scenario_room;
       const answer = await ctx.read(requests.room(used.id, used.revision));
+      if (!current()) {
+        return;
+      }
       slider.max = String(answer.data?.descriptor.max_ticks ?? 0);
-      await showTimeline(read.factual_timeline_id);
+      if (!answer.ok) {
+        append(
+          shown,
+          h("p", {}, "The Scenario Room of this preview could not be read, so the stage has no Ticks."),
+          problemNode(answer),
+        );
+      }
+      await showTimeline(read.factual_timeline_id, current);
+      if (!current()) {
+        return;
+      }
     }
     draw();
   }
@@ -263,7 +289,12 @@ export function render(root, ctx) {
       if (current.factual_timeline_id !== null) {
         const read = await allEvents(ctx, current.factual_timeline_id);
         if (read.answer || read.partial) {
-          replace(status, read.answer ? problemNode(read.answer) : "The Timeline is too long to read.");
+          replace(
+            status,
+            read.answer
+              ? problemNode(read.answer)
+              : h("p", { class: "problem", role: "alert" }, "The Timeline is too long to read."),
+          );
           return;
         }
         head = read.events.at(-1)?.seq ?? 0;

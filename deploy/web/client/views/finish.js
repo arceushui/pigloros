@@ -13,7 +13,7 @@ import {
   withheldNode,
   words,
 } from "../states.js";
-import { change, chosenThing, done, readThing, thingKey, thingSelect } from "./shared.js";
+import { change, chosenThing, done, readThing, thingKey, thingSelect, turns } from "./shared.js";
 
 const claim = (value) => REPLAY_CLAIMS[value] ?? value;
 const box = (props) => h("input", { type: "checkbox", ...props });
@@ -43,16 +43,20 @@ function exports(ctx) {
     }
   };
 
+  const turn = turns(ctx);
+
+  // Returns whether what it showed is still the latest.
   async function show(cursor = null) {
+    const current = turn();
     const thing = chosenThing(ctx, "export", chooser);
     replace(notice);
     replace(shown);
     if (!thing) {
-      return;
+      return current;
     }
-    const read = await readThing(ctx, "export", thing, requests.export(thing.id, cursor), shown);
-    if (!read) {
-      return;
+    const read = await readThing(ctx, "export", thing, requests.export(thing.id, cursor), shown, current);
+    if (!read || !current()) {
+      return current;
     }
     replace(
       shown,
@@ -67,7 +71,7 @@ function exports(ctx) {
             : "The export manifest is unsigned: nothing proves who made it.",
         ),
       h("p", {}, "Copies you save outside PiglorOS cannot be recalled."),
-      withheldNode(read.availability),
+      withheldNode(read.availability, read.members),
       h(
         "table",
         { tabindex: "-1" },
@@ -97,11 +101,14 @@ function exports(ctx) {
       read.next_cursor &&
         h("button", { type: "button", class: "quiet", onclick: () => next(read.next_cursor) }, "Next members"),
     );
+    return current;
   }
   // The button goes with the page it stood on, so the focus moves to the page it brought.
   async function next(cursor) {
-    await show(cursor);
-    (shown.querySelector("table") ?? again).focus();
+    const current = await show(cursor);
+    if (current()) {
+      (shown.querySelector("table") ?? again).focus();
+    }
   }
   const again = h("button", { type: "button", class: "quiet", onclick: () => show() }, "Read export again");
   chooser.addEventListener("change", () => show());
@@ -221,16 +228,26 @@ export function erasures(ctx) {
   const chooser = thingSelect(ctx, "erasure", "Choose an erasure request");
   const shown = h("div", { class: "erasure" });
 
+  const turn = turns(ctx);
+
   async function show() {
+    const current = turn();
     const thing = chosenThing(ctx, "erasure", chooser);
     replace(shown);
     if (!thing) {
       return;
     }
-    const read = await readThing(ctx, "erasure", thing, requests.erasure(thing.id), shown);
+    const read = await readThing(ctx, "erasure", thing, requests.erasure(thing.id), shown, current);
     if (!read) {
       return;
     }
+    // What a late read says of the erasure still counts, though it is not shown.
+    if (current()) {
+      showErasure(read);
+    }
+    ctx.erasureRead(thing.id, read);
+  }
+  function showErasure(read) {
     const { acknowledgements } = read;
     replace(
       shown,
@@ -250,7 +267,6 @@ export function erasures(ctx) {
         h("p", {}, read.deletion_final ? "The deletion is final." : "The deletion is not final yet."),
       withheldNode(read.availability),
     );
-    ctx.erasureRead(thing.id, read);
   }
   chooser.addEventListener("change", show);
 

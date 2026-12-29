@@ -8,7 +8,10 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    },
     thread,
     time::Duration,
 };
@@ -26,7 +29,7 @@ const PROBLEMS: &str = concat!(
     "/../../contracts/gateway/v1/problem-types.json"
 );
 pub(super) const ACTOR: &str = "01JC0GATEWAYF1XTVREACT0R00";
-const ROOM: &str = "01JC0GATEWAYW9R00M00000001";
+pub(super) const ROOM: &str = "01JC0GATEWAYW9R00M00000001";
 pub(super) const PREFERENCE: &str = "01JC0GATEWAYW9PREF0000001A";
 pub(super) const OPTION_SPEC: &str = "01JC0GATEWAYW9QPT10N00001A";
 pub(super) const PREVIEW: &str = "01JC0GATEWAYW90PREV1EW0001";
@@ -40,9 +43,9 @@ pub(super) enum Reply {
     Answer(u16, Value),
     /// The connection closes with no answer.
     Lost,
-    /// The connection closes with no answer after a second, so that a later request overtakes it.
-    LostLate,
-    /// The connection stays open and nothing is ever answered.
+    /// Nothing is answered until the test releases the stand-in; then comes this answer.
+    Held(u16, Value),
+    /// Nothing is answered until the stand-in is released; then the connection closes.
     Silent,
 }
 
@@ -60,6 +63,9 @@ pub(super) struct Received {
 struct State {
     routes: Mutex<BTreeMap<String, VecDeque<Reply>>>,
     seen: Mutex<Vec<Received>>,
+    released: Mutex<bool>,
+    release: Condvar,
+    closed: AtomicBool,
 }
 
 pub(super) struct Stub {
@@ -79,6 +85,9 @@ impl Stub {
         let serving = Arc::clone(&state);
         thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
+                if serving.closed.load(Ordering::SeqCst) {
+                    break;
+                }
                 let state = Arc::clone(&serving);
                 // A failed connection is seen by the test as a call that got no answer.
                 thread::spawn(move || drop(serve(&stream, &state)));
@@ -99,6 +108,38 @@ impl Stub {
             .cloned()
             .collect()
     }
+
+    /// Wait until `route` was asked `count` times.
+    pub(super) fn wait_for(&self, route: &str, count: usize) -> TestResult {
+        for _ in 0..1200 {
+            if self.seen(route).len() >= count {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err(format!("{route} was not asked {count} times").into())
+    }
+
+    /// Answer what is held and close what is silent, from now on without a wait.
+    pub(super) fn release(&self) {
+        *locked(&self.state.released) = true;
+        self.state.release.notify_all();
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.release();
+        self.state.closed.store(true, Ordering::SeqCst);
+        // Wakes the thread that accepts, so that it sees the stand-in is closed.
+        drop(TcpStream::connect(self.address));
+    }
+}
+
+/// Release what `stub` holds, and wait until the page has read every answer it asked for.
+pub(super) fn release(stub: &Stub, browser: &mut Browser) -> TestResult {
+    stub.release();
+    browser.run(&["t.until(() => t.idle(), 'every answer')"])
 }
 
 /// Read the one request of `stream` and answer it.
@@ -134,15 +175,11 @@ fn serve(stream: &TcpStream, state: &State) -> TestResult {
         key,
         body,
     });
-    if matches!(reply, Reply::LostLate) {
-        thread::sleep(Duration::from_secs(1));
+    if matches!(reply, Reply::Held(..) | Reply::Silent) {
+        let released = locked(&state.released);
+        drop(state.release.wait_while(released, |released| !*released));
     }
-    if matches!(reply, Reply::Silent) {
-        loop {
-            thread::park();
-        }
-    }
-    if let Reply::Answer(status, answer) = reply {
+    if let Reply::Answer(status, answer) | Reply::Held(status, answer) = reply {
         let text = answer.to_string();
         let kind = if status < 400 {
             "application/json"
@@ -330,7 +367,7 @@ pub(super) fn preview(browser: &mut Browser) -> TestResult {
     Ok(())
 }
 
-fn fill_action(browser: &mut Browser, x: &str) -> TestResult {
+pub(super) fn fill_action(browser: &mut Browser, x: &str) -> TestResult {
     browser.run(&[
         &format!("t.fill('X, in metres per second', '{x}')"),
         "t.fill('Z, in metres per second', '0.25')",
@@ -572,5 +609,17 @@ fn stage_draws_numbers(browser: &mut Browser) -> TestResult {
     browser.holds(
         "window.stage.querySelector('[data-area=b] .bar').getAttribute('height') === '15'",
     )?;
-    browser.holds("window.picked.join() === 'a,action'")
+    browser.holds("window.picked.join() === 'a,action'")?;
+    // An area keeps the focus whatever its id holds.
+    browser.run(&["(async () => { \
+            const { mount } = await import('/viewport/world-viewport.js'); \
+            const place = document.body.appendChild(document.createElement('div')); \
+            const stage = mount(place, { onSelectEntity() {}, onProposeAction() {} }); \
+            const frame = { tick: 0, maxTick: 0, links: [], \
+                areas: [{ id: 'a\"b', label: 'Odd', value: null }] }; \
+            stage.show(frame); \
+            place.querySelector('[data-area]').focus(); \
+            stage.show(frame); \
+        })()"])?;
+    browser.holds("document.activeElement.dataset.area === 'a\"b'")
 }
