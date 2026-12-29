@@ -686,6 +686,18 @@ fn stored_inputs(
     host: &mut ErasureExecutionHostV1,
     claim: &PreviewClaimV1,
 ) -> PreviewResult<Option<RecommendationV1>> {
+    // A room whose content is gone is an erased input, also for an entity
+    // that didn't make it.
+    let room = &claim.request.scenario_room;
+    let read = bound_revision::<RoomStoreErrorV1>(
+        host,
+        EntityId::from_ulid(room.id),
+        room.revision.get(),
+        room.digest,
+    );
+    if matches!(read, Err(RoomStoreErrorV1::Deleted)) {
+        return Ok(None);
+    }
     let preference = stored_revision(
         host,
         GatewayRevisionKindV1::Preference,
