@@ -13,7 +13,7 @@ use pos_core::{
     clock::{Seq, WallTime},
     crypto::Hash,
     error::CoreError,
-    event::Event,
+    event::{Event, EventDraft},
     ids::TimelineId,
     store::{checked_append_identity_expires_at, AppendDedupKey, AppendDedupScope, PurgeOutcome},
     ErasureProtectedOperationV1, PersonKeyColumnV1, PersonRecordRefV1, PipelineAdmissionBasisV1,
@@ -22,7 +22,7 @@ use pos_core::{
 };
 
 use super::counterfactual_store::sealed::{timeline_key, SealedValuesV1};
-use super::{gateway_mode_binding::commit_epoch_in_state, MemoryStore};
+use super::{gateway_mode_binding::commit_epoch_in_state, MemoryStore, TimelineState};
 use crate::{
     committed_pipeline_receipt, evaluate_pipeline_admission,
     factual_tick_plan::{FactualInstallV1, PlannedTickV1},
@@ -273,24 +273,7 @@ impl MemoryStore {
     ) -> Result<PipelineOutcomeV1, CoreError> {
         let mut staged = self.state(timeline).clone();
         let first_local_seq = staged.timeline.head.next().as_u64();
-        let hasher = self.hasher.as_ref();
-        let mode = self.mode_binding.append_mode();
-        let key = self.timeline_key(timeline)?;
-        basis
-            .batch()
-            .drafts()
-            .iter()
-            .map(|draft| {
-                Self::append_one_to_state(
-                    &mut staged,
-                    draft,
-                    hasher,
-                    self.key_registry.as_ref(),
-                    mode,
-                    &key,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
+        self.stage_keyed_drafts(&mut staged, timeline, basis.batch().drafts())
             .and_then(|committed| {
                 let epoch = commit_epoch_in_state(&staged, first_local_seq);
                 committed
@@ -330,6 +313,32 @@ impl MemoryStore {
                 );
                 PipelineOutcomeV1::Committed(receipt)
             })
+    }
+
+    /// Append `drafts` to the staged state of `timeline`, under its key.
+    fn stage_keyed_drafts(
+        &self,
+        staged: &mut TimelineState,
+        timeline: TimelineId,
+        drafts: &[EventDraft],
+    ) -> Result<Vec<Event>, CoreError> {
+        let hasher = self.hasher.as_ref();
+        let mode = self.mode_binding.append_mode();
+        self.timeline_key(timeline).and_then(|key| {
+            drafts
+                .iter()
+                .map(|draft| {
+                    Self::append_one_to_state(
+                        staged,
+                        draft,
+                        hasher,
+                        self.key_registry.as_ref(),
+                        mode,
+                        &key,
+                    )
+                })
+                .collect()
+        })
     }
 
     /// Seal the attempt and digests of the receipt of `basis`, with a new salt.

@@ -731,10 +731,11 @@ impl MemoryStore {
         &mut self,
         fork: TimelineId,
     ) -> Result<ForkEntriesV1<'_>, CounterfactualStoreErrorV1> {
-        self.ensure_visible_fork(fork)?;
+        let key = self.ensure_visible_fork(fork).and_then(|()| {
+            timeline_key(self, fork)
+                .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))
+        })?;
         let mode = self.mode_binding.append_mode();
-        let key = timeline_key(self, fork)
-            .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))?;
         let Self {
             ref mut timelines,
             ref mut counterfactual_forks,
@@ -764,6 +765,18 @@ impl MemoryStore {
             .ok_or(CounterfactualStoreErrorV1::ForkNotFound)
     }
 
+    /// The Fork's entries, and the Tick that `step` stages over them.
+    fn staged_tick<E: From<CounterfactualStoreErrorV1>>(
+        &mut self,
+        fork: TimelineId,
+        drafts: &PipelineDraftBatchV1,
+        step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
+    ) -> Result<(ForkEntriesV1<'_>, StagedTickV1), E> {
+        self.fork_entries(fork)
+            .map_err(E::from)
+            .and_then(|entries| step(&entries, drafts).map(|tick| (entries, tick)))
+    }
+
     /// The Fork's committed head, generation, and published facts.
     fn persisted_counterfactual_basis(
         &self,
@@ -790,8 +803,7 @@ impl MemoryStore {
                 conflict,
             ));
         }
-        let mut entries = self.fork_entries(fork)?;
-        let tick = step(&entries, command.first_tick_drafts())?;
+        let (mut entries, tick) = self.staged_tick(fork, command.first_tick_drafts(), step)?;
         // The receipt is built and sealed before anything is installed, so
         // even its `CorruptState` rejection commits nothing.
         command
@@ -822,8 +834,7 @@ impl MemoryStore {
         if let Some(conflict) = expected.first_conflict(&persisted) {
             return Ok(CounterfactualTickOutcomeV1::Stale(conflict));
         }
-        let mut entries = self.fork_entries(fork)?;
-        let tick = step(&entries, drafts)?;
+        let (mut entries, tick) = self.staged_tick(fork, drafts, step)?;
         // The outcome is built before the Tick is installed, so even its
         // `CorruptState` rejection commits nothing.
         persisted

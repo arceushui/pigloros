@@ -433,11 +433,23 @@ impl LocalErasureDriverV1 {
         match executed {
             OutboxV1::Ran(result) => self.acknowledged(host, request, result),
             OutboxV1::Empty => self.next_attempt(host, request),
-            OutboxV1::Unfinished => Ok(LocalErasureStepV1::Unfinished),
-            OutboxV1::Held => {
-                self.purge_ahead(host, request);
-                Err(ErasureHostErrorV1::AdapterFailure)
-            }
+            waiting => self.waiting(host, request, waiting),
+        }
+    }
+
+    /// The step of an outbox that made no owner result and isn't empty: a check
+    /// with pages left goes on, and a held outbox is purged ahead.
+    fn waiting(
+        &self,
+        host: &mut ErasureExecutionHostV1,
+        request: ErasureReferenceV1,
+        executed: &OutboxV1<ErasureOwnerResultV1>,
+    ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
+        if matches!(executed, OutboxV1::Unfinished) {
+            Ok(LocalErasureStepV1::Unfinished)
+        } else {
+            self.purge_ahead(host, request);
+            Err(ErasureHostErrorV1::AdapterFailure)
         }
     }
 
@@ -557,6 +569,16 @@ enum OutboxV1<R> {
     Unfinished,
 }
 
+/// What a run that ends the walk over the outbox came to, none for a command
+/// that is held back.
+fn ending<R>(run: LocalOwnerRunV1<R>) -> Option<OutboxV1<R>> {
+    match run {
+        LocalOwnerRunV1::Ran(result) => Some(OutboxV1::Ran(result)),
+        LocalOwnerRunV1::Unfinished => Some(OutboxV1::Unfinished),
+        LocalOwnerRunV1::Held => None,
+    }
+}
+
 /// Run the outbox `commands` in order up to the first that makes an owner
 /// result durable or has pages left to check, passing over each command that
 /// is held back.
@@ -568,10 +590,8 @@ fn first_result<C, R>(
     mut run: impl FnMut(&C) -> Result<LocalOwnerRunV1<R>, ErasureHostErrorV1>,
 ) -> Result<OutboxV1<R>, ErasureHostErrorV1> {
     for command in commands {
-        match run(command)? {
-            LocalOwnerRunV1::Ran(result) => return Ok(OutboxV1::Ran(result)),
-            LocalOwnerRunV1::Unfinished => return Ok(OutboxV1::Unfinished),
-            LocalOwnerRunV1::Held => {}
+        if let Some(ended) = ending(run(command)?) {
+            return Ok(ended);
         }
     }
     Ok(if commands.is_empty() {

@@ -1872,27 +1872,26 @@ fn emits(work: OwnerWorkV1, error: Option<ErasureErrorV1>, effect: &LocalOwnerEf
 
 /// Whether the path for `work` commits `effect` as its positive record.
 fn emits_positive(work: OwnerWorkV1, effect: &LocalOwnerEffectV1) -> bool {
+    positive_work(effect) == Some(work)
+}
+
+/// The work whose path commits `effect` as its positive record, none for an
+/// effect that is no positive record.
+fn positive_work(effect: &LocalOwnerEffectV1) -> Option<OwnerWorkV1> {
     match effect {
-        LocalOwnerEffectV1::ArtifactDisposition(record) => disposes(work, record),
-        other => matches!(
-            (work, other),
-            (
-                OwnerWorkV1::CacheGeneration,
-                LocalOwnerEffectV1::CacheGeneration(_)
-            ) | (
-                OwnerWorkV1::KeyDestruction,
-                LocalOwnerEffectV1::ExistingTombstone(_)
-            ) | (
-                OwnerWorkV1::ReplicaPurge,
-                LocalOwnerEffectV1::ReplicaPurge(_)
-            ) | (
-                OwnerWorkV1::RecipientExportWithdrawal,
-                LocalOwnerEffectV1::RecipientExportWithdrawal(_)
-            ) | (
-                OwnerWorkV1::GatewayRevisionErasure,
-                LocalOwnerEffectV1::GatewayRevisionErasure(_)
-            )
-        ),
+        LocalOwnerEffectV1::ArtifactDisposition(record) => {
+            [OwnerWorkV1::Disposition, OwnerWorkV1::TimelinePayload]
+                .into_iter()
+                .find(|work| disposes(*work, record))
+        }
+        LocalOwnerEffectV1::CacheGeneration(_) => Some(OwnerWorkV1::CacheGeneration),
+        LocalOwnerEffectV1::ExistingTombstone(_) => Some(OwnerWorkV1::KeyDestruction),
+        LocalOwnerEffectV1::ReplicaPurge(_) => Some(OwnerWorkV1::ReplicaPurge),
+        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => {
+            Some(OwnerWorkV1::RecipientExportWithdrawal)
+        }
+        LocalOwnerEffectV1::GatewayRevisionErasure(_) => Some(OwnerWorkV1::GatewayRevisionErasure),
+        _ => None,
     }
 }
 
@@ -2040,16 +2039,12 @@ fn positive_rules(
 ) -> Result<(), ErasureHostErrorV1> {
     match outcome {
         (OwnerWorkV1::Disposition, None) => redactable(store, command),
-        (OwnerWorkV1::TimelinePayload, None) => {
-            timeline_payload::request_person(store, command.request)
-                .map(|person| person_keys_destroyed(evidence.registry.as_ref(), person))
-        }
         (OwnerWorkV1::RecipientExportWithdrawal, None) => {
             Ok(evidence.withdrawn.iter().any(|recorded| {
                 withdrawal_bound(recorded, command, owner_result, &evidence.timelines)
             }))
         }
-        other => revision_rule(store, other, evidence),
+        other => host_record_rule(store, command, other, evidence),
     }
     .and_then(|holds| {
         holds
@@ -2058,24 +2053,29 @@ fn positive_rules(
     })
 }
 
-/// The rule a positive `gateway-revision` outcome must still meet when it is
-/// signed: every revision and seal of the subject is erased. Every other
-/// outcome has no further rule.
+/// The rule a positive outcome about host records must still meet when it is
+/// signed: for `gateway-revision`, every revision and seal of the subject is
+/// erased; for a `timeline-payload` check, every person key of the subject is
+/// tombstoned. Every other outcome has no further rule.
 ///
 /// # Errors
-/// The payload-free read error of a revision that cannot be read.
-fn revision_rule(
+/// The payload-free read error of a record that cannot be read.
+fn host_record_rule(
     store: &dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
     outcome: (OwnerWorkV1, Option<ErasureErrorV1>),
     evidence: &OwnerEvidenceV1,
 ) -> Result<bool, ErasureHostErrorV1> {
-    if outcome == (OwnerWorkV1::GatewayRevisionErasure, None) {
-        evidence
+    match outcome {
+        (OwnerWorkV1::GatewayRevisionErasure, None) => evidence
             .revisions
             .as_ref()
-            .map_or(Ok(false), |revisions| revisions_erased(store, revisions))
-    } else {
-        Ok(true)
+            .map_or(Ok(false), |revisions| revisions_erased(store, revisions)),
+        (OwnerWorkV1::TimelinePayload, None) => {
+            timeline_payload::request_person(store, command.request)
+                .map(|person| person_keys_destroyed(evidence.registry.as_ref(), person))
+        }
+        _ => Ok(true),
     }
 }
 
@@ -2224,6 +2224,18 @@ mod tests {
             Some(ErasureErrorV1::KeyDestructionFailed),
             &negative
         ));
+    }
+
+    #[test]
+    fn a_negative_result_is_no_work_s_positive_record() {
+        let negative = LocalOwnerEffectV1::Negative(vec![0]);
+        for work in [
+            OwnerWorkV1::Disposition,
+            OwnerWorkV1::TimelinePayload,
+            OwnerWorkV1::Refused(ErasureErrorV1::BackupInventoryIncomplete),
+        ] {
+            assert!(!emits(work, None, &negative));
+        }
     }
 
     #[test]

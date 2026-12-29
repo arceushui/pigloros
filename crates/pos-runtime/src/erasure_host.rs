@@ -4588,9 +4588,12 @@ impl ErasureCommandSenderV1<'_> {
     /// Create the fresh root `meta` through the positively checked root
     /// topology transition.
     fn create_root(&mut self, meta: TimelineMeta) -> Result<Timeline, ErasureHostErrorV1> {
-        self.host.ensure_generation(self.generation)?;
-        meta.owner
-            .map_or(Ok(()), |owner| self.refuse_fenced_owner(owner))?;
+        self.host
+            .ensure_generation(self.generation)
+            .and_then(|()| {
+                meta.owner
+                    .map_or(Ok(()), |owner| self.refuse_fenced_owner(owner))
+            })?;
         let candidate = Timeline::new(meta);
         let (timeline, generation) =
             self.host

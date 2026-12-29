@@ -831,13 +831,20 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
             .progress(generation, tick, Some(result.result_digest));
         let record = complete_result(self.ctl.claim, self.ctl.member, generation, result)
             .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))?;
+        self.verify_whole_graph().await?;
+        Ok(record)
+    }
+
+    /// Check the recorded graph, one store command at a time, until all of it
+    /// is verified.
+    async fn verify_whole_graph(&mut self) -> Result<(), Flow> {
         loop {
             let checked = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
                 boxed(async move { ports.verify_recorded_graph().await.map_err(plain) })
             })
             .await?;
             if checked == RecordedGraphCheckV1::Verified {
-                return Ok(record);
+                return Ok(());
             }
         }
     }

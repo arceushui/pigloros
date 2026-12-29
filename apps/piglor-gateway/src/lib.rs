@@ -3470,18 +3470,25 @@ impl Gateway {
         name: &str,
         owner: Option<operation::AdmittedActorV1>,
     ) -> Result<Timeline, GatewayError> {
+        let owner = owner.map(operation::AdmittedActorV1::entity_id);
+        self.admit_root(owner).await?;
+        let created = self.store.create(name.to_owned(), owner);
+        Ok(self.telemetry.commit(created).await?)
+    }
+
+    /// Refuse a root past the ceiling, and give its owner a key before the
+    /// Timeline is created.
+    async fn admit_root(&self, owner: Option<EntityId>) -> Result<(), GatewayError> {
         let root_count = self.store.root_count(self.limits.max_timelines).await?;
         if root_count >= self.limits.max_timelines {
             return Err(GatewayError::TimelineLimitReached {
                 maximum: self.limits.max_timelines,
             });
         }
-        let owner = owner.map(operation::AdmittedActorV1::entity_id);
         if let Some(person) = owner {
             self.assign_person_key(person).await?;
         }
-        let created = self.store.create(name.to_owned(), owner);
-        Ok(self.telemetry.commit(created).await?)
+        Ok(())
     }
 
     /// Give `person` a key before the first write of theirs that needs one,

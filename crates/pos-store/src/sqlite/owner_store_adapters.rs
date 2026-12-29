@@ -121,15 +121,19 @@ pub fn add_owned_root_timeline(
 ) -> Result<TimelineId, CoreError> {
     let timeline = TimelineId::new();
     let store = binding.store();
-    let epoch = store.sealer().sqlite_new_epoch(&store.conn, subject)?;
-    insert_owned_root(
-        &mut store.conn,
-        &timeline.to_string(),
-        &subject.to_string(),
-        i64::try_from(epoch).unwrap_or(i64::MAX),
-    )
-    .map(|()| timeline)
-    .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
+    store
+        .sealer()
+        .sqlite_new_epoch(&store.conn, subject)
+        .and_then(|epoch| {
+            insert_owned_root(
+                &mut store.conn,
+                &timeline.to_string(),
+                &subject.to_string(),
+                i64::try_from(epoch).unwrap_or(i64::MAX),
+            )
+            .map(|()| timeline)
+            .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
+        })
 }
 
 /// Both rows of an owned root in one savepoint, so a failure leaves neither.
