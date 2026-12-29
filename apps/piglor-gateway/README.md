@@ -1267,14 +1267,24 @@ piglor-gateway v=1 event=task task=receipt-maintenance state=failed count=0
 ```
 
 Every 60 seconds and at a clean stop it replaces
-`/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters and histograms
-in Prometheus text. A full or failing sink drops and counts; it never delays a
+`/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters, gauges and
+histograms in Prometheus text. A full or failing sink drops and counts; it never delays a
 request.
 
 The receipt maintenance is shown by the `piglor_receipt_maintenance_*` series:
 the worker's state, the phase and error class of its last pass, the purge calls,
 batches and receipts of every pass, whether more may remain, whether action
 admission is released, and the age of the last good pass in whole minutes.
+
+`piglor_erasures_unfinished` counts the erasures that the erasure driver's last
+complete look left unfinished. While one of them has a freeze time,
+`piglor_erasure_oldest_age_seconds` is the age of the oldest when the file was
+written, in whole minutes. Both are missing until the first complete look after
+a start, and always without `--require-local-erasure`. A look that fails keeps
+the last count and freeze time, so the age goes on rising. A partial failure
+with no retry left isn't counted, and neither is an erasure to be repeated that
+the database doesn't hold; `resident-keys status` prints the number still to be
+repeated.
 
 The Local and Air-Gapped serve units keep these lines in a journal of the
 Gateway's own, which `journald@pigloros.conf` bounds to about a week and 64 MiB.
