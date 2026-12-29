@@ -62,7 +62,7 @@ pub(super) fn open_database(
 }
 
 /// A database of another store version keeps its own message.
-const fn lock_refusal(error: GatewayModeErrorV1) -> ResidentCommandErrorV1 {
+fn lock_refusal(error: GatewayModeErrorV1) -> ResidentCommandErrorV1 {
     match error {
         GatewayModeErrorV1::StoreVersion(refusal) => ResidentCommandErrorV1::StoreVersion(refusal),
         _ => ResidentCommandErrorV1::Database,
