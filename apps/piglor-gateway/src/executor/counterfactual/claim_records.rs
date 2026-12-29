@@ -88,7 +88,7 @@ const fn content_answer(
 }
 
 /// The results root that the claim names, which its content was read from.
-fn root_of(claim: ClaimRefV1<'_>) -> TimelineId {
+const fn root_of(claim: ClaimRefV1<'_>) -> TimelineId {
     TimelineId::from_ulid(claim.record.request_content_ref.timeline_id)
 }
 
