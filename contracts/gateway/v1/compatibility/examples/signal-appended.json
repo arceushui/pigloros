@@ -1,0 +1,35 @@
+{
+  "name": "signal-appended",
+  "operation_id": "appendSignal",
+  "request": {
+    "path": {
+      "timeline_id": "01JC0GATEWAYEXAMPTMESH0000"
+    },
+    "headers": {
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "entity_id": "01JC0GATEWAYF1XTVREACT0R00",
+      "dimension": "trust",
+      "value": 0.5
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 201,
+    "body": {
+      "id": "01JC0GATEWAYEXAMPEVENT0001",
+      "entity": "01JC0GATEWAYF1XTVREACT0R00",
+      "event_type": "society.signal",
+      "seq": 1,
+      "payload": {
+        "dimension": "trust",
+        "value": 0.5,
+        "subject": null,
+        "object": null
+      },
+      "payload_hex": "a46964696d656e73696f6e6574727573746576616c7565f93800677375626a656374f6666f626a656374f6"
+    }
+  }
+}
