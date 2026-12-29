@@ -234,7 +234,8 @@ fn derive<const N: usize>(
     info: &[u8],
 ) -> Result<Zeroizing<[u8; N]>, ResidentErrorV1> {
     let input = key_input(keys);
-    expand(&Hkdf::new(Some(salt.borrow()), input.as_flattened()), info)
+    let extracted = Hkdf::<Sha256>::new(Some(salt.borrow()), input.as_flattened());
+    expand(&extracted, info)
 }
 
 /// The key that the keys and info give with no HKDF salt, which HKDF reads as
@@ -244,7 +245,8 @@ pub(crate) fn unsalted_key(
     info: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, ResidentErrorV1> {
     let input = key_input(keys);
-    expand(&Hkdf::new(None, input.as_flattened()), info)
+    let extracted = Hkdf::<Sha256>::new(None, input.as_flattened());
+    expand(&extracted, info)
 }
 
 pub(crate) type ContentKey = (Zeroizing<[u8; 32]>, [u8; 12]);
