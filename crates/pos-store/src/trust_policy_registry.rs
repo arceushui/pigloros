@@ -446,6 +446,27 @@ impl DeploymentTrustPolicyRegistryV1 {
             })
     }
 
+    /// The epoch of the policy that `current` succeeds, or `None` for the first one.
+    ///
+    /// It is found by the predecessor digest that `current` names, so a
+    /// successor applied after `current` was read does not change it.
+    ///
+    /// # Errors
+    /// Fails closed when the state file was replaced, or when no audit record
+    /// holds the named predecessor.
+    pub fn previous_policy_epoch(
+        &self,
+        current: &CurrentTrustPolicyV1,
+    ) -> Result<Option<u64>, TrustPolicyRegistryErrorV1> {
+        self.ensure_path_identity().and_then(|()| {
+            current
+                .snapshot
+                .previous_snapshot_digest
+                .map(|digest| audited_epoch(&self.connection, &digest))
+                .transpose()
+        })
+    }
+
     /// The current TPS1 and the UTC high-water mark stored with it.
     fn read_current(&self) -> Result<(CurrentTrustPolicyV1, u64), TrustPolicyRegistryErrorV1> {
         self.ensure_path_identity()
@@ -994,6 +1015,23 @@ fn audit(
             params![action, epoch, digest.as_slice()],
         )
         .map(|_| ())
+}
+
+/// The epoch of the first audit record of the policy with `digest`.
+fn audited_epoch(
+    connection: &Connection,
+    digest: &[u8; 32],
+) -> Result<u64, TrustPolicyRegistryErrorV1> {
+    connection
+        .query_row(
+            "SELECT epoch FROM deployment_trust_audit
+             WHERE full_digest = ?1 ORDER BY sequence LIMIT 1",
+            params![digest.as_slice()],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|epoch| u64::try_from(epoch).ok())
+        .ok_or(TrustPolicyRegistryErrorV1::CorruptState)
 }
 
 /// Record an operator action that leaves the current TPS1 unchanged.
@@ -2320,6 +2358,66 @@ mod tests {
         assert_eq!(advances.join().ok(), Some(Ok(())));
         let (current, _) = reader.verify_current_epf1s(&[], at(TEST_NOW))?;
         assert_eq!(current.snapshot().epoch, LAST_EPOCH);
+        Ok(())
+    }
+
+    #[test]
+    fn the_policy_before_is_found_by_the_digest_the_current_one_names(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let mut registry =
+            DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
+        let first = registry.current_trust_policy()?;
+        assert_eq!(registry.previous_policy_epoch(&first)?, None);
+        let second = signed(successor_of(&snapshot, &genesis))?;
+        registry.advance_at(&second, TEST_NOW)?;
+        let current = registry.current_trust_policy()?;
+        // An operator action adds a record of the current policy, not of the one before.
+        DeploymentTrustPolicyRegistryV1::reset_clock_at(
+            &path,
+            release(&snapshot, &genesis),
+            TEST_NOW,
+        )?;
+        assert_eq!(registry.previous_policy_epoch(&current)?, Some(1));
+        let mut third = successor_of(&snapshot, &second);
+        third.epoch = 3;
+        registry.advance_at(&signed(third)?, TEST_NOW)?;
+        assert_eq!(registry.previous_policy_epoch(&current)?, Some(1));
+        assert_eq!(registry.previous_policy_epoch(&first)?, None);
+        let latest = registry.current_trust_policy()?;
+        assert_eq!(registry.previous_policy_epoch(&latest)?, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_record_of_the_policy_before_is_corrupt_state(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for tamper in [
+            "DELETE FROM deployment_trust_audit WHERE epoch = 1",
+            "UPDATE deployment_trust_audit SET epoch = -1 WHERE epoch = 1",
+        ] {
+            let (_directory, path, snapshot, genesis, _) = provisioned()?;
+            let mut registry =
+                DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
+            registry.advance_at(&signed(successor_of(&snapshot, &genesis))?, TEST_NOW)?;
+            let current = registry.current_trust_policy()?;
+            Connection::open(&path)?.execute(tamper, [])?;
+            assert_eq!(
+                registry.previous_policy_epoch(&current),
+                Err(TrustPolicyRegistryErrorV1::CorruptState)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_state_file_answers_no_policy_before() -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let registry =
+            DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
+        let current = registry.current_trust_policy()?;
+        std::fs::remove_file(&path)?;
+        assert!(registry.previous_policy_epoch(&current).is_err());
         Ok(())
     }
 

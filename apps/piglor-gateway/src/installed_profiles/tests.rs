@@ -14,7 +14,7 @@ use pos_conformance::{
     EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
 use pos_core::{decision_previews_timeline, EntityId, TimelineId};
-use pos_runtime::PreviewRequestV1;
+use pos_runtime::{ExportReplayReleaseV1, ExportTrustContinuityV1, PreviewRequestV1};
 use ulid::Ulid;
 
 use super::*;
@@ -602,6 +602,116 @@ fn an_unreadable_trust_state_refuses_the_request() -> TestResult {
     rusqlite::Connection::open(deployment.path())?
         .execute("DELETE FROM deployment_trust_audit", [])?;
     assert_eq!(answer(&port, "replay-v1", SystemTime::now()), None);
+    Ok(())
+}
+
+/// The answer of a Replay row whose EPF1 is `epf1`, under `tps1` after `continuity`.
+fn replay_release_of(
+    epf1: &[u8],
+    tps1: &[u8],
+    continuity: Option<ExportTrustContinuityV1>,
+) -> TestResult<ExportReplayReleaseV1> {
+    Ok(ExportReplayReleaseV1 {
+        epf1: epf1.to_vec(),
+        tps1: tps1.to_vec(),
+        continuity,
+        evaluator_digest: evaluator_identity_digest_v1(&TREE)?,
+    })
+}
+
+/// The TPS1 bytes the deployment's trust state holds.
+fn stored_tps1(deployment: &Deployment) -> TestResult<Vec<u8>> {
+    Ok(rusqlite::Connection::open(deployment.path())?.query_row(
+        "SELECT exact_bytes FROM deployment_trust_state",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+#[test]
+fn the_replay_release_of_each_mode_names_the_policy_before_it() -> TestResult {
+    for (scope, row) in [
+        (LOCAL, Row::ReplayLocal),
+        (AIR_GAPPED, Row::ReplayAirGapped),
+    ] {
+        let deployment = Deployment::provisioned(scope)?;
+        let port = deployment.installed()?;
+        assert_eq!(
+            port.replay_release(),
+            Some(replay_release_of(
+                deployment.bytes(row),
+                deployment.genesis(),
+                None
+            )?)
+        );
+        deployment.advance(|_| {})?;
+        let continuity = ExportTrustContinuityV1 {
+            previous_epoch: 1,
+            previous_digest: deployment.genesis_digest,
+        };
+        assert_eq!(
+            port.replay_release(),
+            Some(replay_release_of(
+                deployment.bytes(row),
+                &stored_tps1(&deployment)?,
+                Some(continuity)
+            )?)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn there_is_no_replay_release_without_an_admitted_replay_row() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let (port, _) = deployment.compose(&deployment.tuples(&[Row::LiveLocal]), None);
+    assert_eq!(port.ok_or("nothing was composed")?.replay_release(), None);
+    let port = deployment.installed()?;
+    deployment.advance(|snapshot| {
+        revoke_digest(snapshot, deployment.digest(Row::ReplayLocal));
+    })?;
+    assert_eq!(port.replay_release(), None);
+    Ok(())
+}
+
+#[test]
+fn a_trust_state_without_its_records_answers_no_replay_release() -> TestResult {
+    for tamper in [
+        "DELETE FROM deployment_trust_audit WHERE epoch = 1",
+        "DELETE FROM deployment_trust_audit",
+    ] {
+        let deployment = Deployment::provisioned(LOCAL)?;
+        let port = deployment.installed()?;
+        deployment.advance(|_| {})?;
+        rusqlite::Connection::open(deployment.path())?.execute(tamper, [])?;
+        assert_eq!(port.replay_release(), None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gateway_answers_the_replay_release_of_its_installed_profiles() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let directory = tempfile::tempdir()?;
+    let served = served(&directory).await?;
+    assert_eq!(served.gateway.export_replay_release(), None);
+    let gateway = served.gateway.clone().with_table_profiles(
+        &deployment.tuples(&Row::ALL),
+        &deployment.path(),
+        LOCAL,
+        None,
+    );
+    assert_eq!(
+        gateway.export_replay_release(),
+        Some(replay_release_of(
+            deployment.bytes(Row::ReplayLocal),
+            deployment.genesis(),
+            None
+        )?)
+    );
+    drop(gateway);
+    served.gateway.shutdown().await?;
+    drop(served);
     Ok(())
 }
 
