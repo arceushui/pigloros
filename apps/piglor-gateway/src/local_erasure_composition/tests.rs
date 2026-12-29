@@ -720,7 +720,7 @@ async fn measured_wake(
     driver: &Arc<LocalErasureDriverV1>,
 ) -> String {
     let (_, unfinished) = wake_once(&gateway.store, driver).await;
-    show_unfinished(telemetry, &gateway.store, unfinished).await;
+    show_unfinished(telemetry, unfinished);
     series_at(telemetry, WRITTEN_AT)
 }
 
@@ -757,7 +757,7 @@ async fn the_gauges_show_what_a_wake_left_unfinished() -> TestResult {
     let telemetry = TelemetryV1::default();
     let foreign = foreign_driver();
     // A wake that could not list the requests leaves both series out.
-    show_unfinished(&telemetry, &gateway.store, None).await;
+    show_unfinished(&telemetry, None);
     assert!(!series_at(&telemetry, WRITTEN_AT).contains(UNFINISHED));
     let text = measured_wake(&telemetry, &gateway, &foreign).await;
     assert!(text.contains(&format!("{UNFINISHED} 2\n")), "{text}");
@@ -807,14 +807,42 @@ async fn the_gauges_show_what_a_wake_left_unfinished() -> TestResult {
     // changes anything.
     assert!(gateway.shutdown().await.is_ok());
     assert_eq!(wake_once(&gateway.store, &foreign).await, (0, None));
-    show_unfinished(&telemetry, &gateway.store, None).await;
-    show_unfinished(&telemetry, &gateway.store, Some(vec![other])).await;
+    show_unfinished(&telemetry, None);
     assert_eq!(series_at(&telemetry, WRITTEN_AT), text);
-    // An empty list needs no store command.
-    show_unfinished(&telemetry, &gateway.store, Some(Vec::new())).await;
-    let text = series_at(&telemetry, WRITTEN_AT);
+    Ok(())
+}
+
+/// A partial failure with no automatic retry left is not unfinished. Each
+/// request's Timeline payload has no destruction primitive, a permanent
+/// negative, so both end in a partial failure that no later wake takes up.
+#[tokio::test]
+async fn a_partial_failure_with_no_retry_left_is_not_unfinished() -> TestResult {
+    let Submitted {
+        _world,
+        gateway,
+        started,
+        request,
+        other,
+    } = submitted()?;
+    let telemetry = TelemetryV1::default();
+    let text = measured_wake(&telemetry, &gateway, &foreign_driver()).await;
+    assert!(text.contains(&format!("{UNFINISHED} 2\n")), "{text}");
+    let (driver, _) = started.started.ok_or("a Local start has a driver")?;
+    let driver = Arc::new(driver);
+    let text = measured_wake(&telemetry, &gateway, &driver).await;
     assert!(text.contains(&format!("{UNFINISHED} 0\n")), "{text}");
     assert!(!text.contains(OLDEST_AGE), "{text}");
+    for ended in [request, other] {
+        assert_eq!(
+            lifecycle(&gateway, ended).await?,
+            Some(ErasureLifecycleV1::PartialFailure)
+        );
+    }
+    assert_eq!(
+        wake_once(&gateway.store, &driver).await,
+        (0, Some((0, None)))
+    );
+    assert!(gateway.shutdown().await.is_ok());
     Ok(())
 }
 
@@ -840,7 +868,7 @@ async fn a_wake_counts_each_deferred_request_once() -> TestResult {
     );
     let (driver, _) = started.started.ok_or("a Local start has a driver")?;
     let (deferred, unfinished) = wake_once(&gateway.store, &Arc::new(driver)).await;
-    assert_eq!((deferred, unfinished), (0, Some(Vec::new())));
+    assert_eq!((deferred, unfinished), (0, Some((0, None))));
     assert!(receipted(lifecycle(&gateway, request).await?));
     assert!(gateway.shutdown().await.is_ok());
     Ok(())

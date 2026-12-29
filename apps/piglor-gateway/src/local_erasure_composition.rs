@@ -74,7 +74,8 @@ use pos_local_erasure_loader::{
 };
 use pos_runtime::{
     local_erasure_execution_binding_v1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
-    LocalErasureDriverV1, LocalErasureSignerV1, LocalErasureStepV1, LocalErasureSweepV1,
+    LocalErasureAdvanceV1, LocalErasureDriverV1, LocalErasureSignerV1, LocalErasureStepV1,
+    LocalErasureSweepV1,
 };
 use pos_store::sqlite::SqliteStore;
 use thiserror::Error;
@@ -488,33 +489,47 @@ async fn drive(
         };
         let (deferred, unfinished) = wake_once(&store, &driver).await;
         log_wake(&telemetry, deferred);
-        show_unfinished(&telemetry, &store, unfinished).await;
+        show_unfinished(&telemetry, unfinished);
     }
 }
 
+/// What a wake left unfinished: how many requests, and the earliest freeze
+/// of one.
+type UnfinishedV1 = (usize, Option<WallTime>);
+
 /// Show what a wake left `unfinished`.
 ///
-/// A wake that could not list the requests, or a freeze time that could not
-/// be read, keeps what was shown before.
-async fn show_unfinished(
-    telemetry: &TelemetryV1,
-    store: &StoreExecutor,
-    unfinished: Option<Vec<ErasureReferenceV1>>,
-) {
-    match unfinished {
-        None => {}
-        // No request is left, so there is no time to read.
-        Some(none) if none.is_empty() => telemetry.erasures(0, None),
-        Some(unfinished) => {
-            let count = unfinished.len();
-            let read = store
-                .run_on_host(move |host| earliest_freeze(host, &unfinished))
-                .await;
-            if let Ok(Some(Ok(Ok(frozen)))) = read {
-                telemetry.erasures(count, frozen);
-            }
-        }
+/// A wake that could not list the requests, or read a freeze time, keeps what
+/// was shown before.
+fn show_unfinished(telemetry: &TelemetryV1, unfinished: Option<UnfinishedV1>) {
+    if let Some((count, frozen)) = unfinished {
+        telemetry.erasures(count, frozen);
     }
+}
+
+/// One step of `driver` and, when it found none due, what that leaves
+/// unfinished, so the count and the freeze times are read together.
+fn step_and_measure(
+    host: &mut ErasureExecutionHostV1,
+    driver: &LocalErasureDriverV1,
+) -> Result<(LocalErasureAdvanceV1, Option<UnfinishedV1>), ErasureHostErrorV1> {
+    driver.advance(host).map(|advanced| {
+        let unfinished = (advanced.step == LocalErasureStepV1::Idle)
+            .then(|| measured(host, &advanced.deferred))
+            .flatten();
+        (advanced, unfinished)
+    })
+}
+
+/// The unfinished `requests`, `None` when a freeze time cannot be read.
+fn measured(
+    host: &mut ErasureExecutionHostV1,
+    requests: &[ErasureReferenceV1],
+) -> Option<UnfinishedV1> {
+    earliest_freeze(host, requests)
+        .ok()
+        .and_then(Result::ok)
+        .map(|frozen| (requests.len(), frozen))
 }
 
 /// The earliest freeze time noted for one of `requests`; a time that could
@@ -549,21 +564,27 @@ fn log_wake(telemetry: &TelemetryV1, deferred: usize) {
 
 /// One wake of the driver: one step per store command until no request has
 /// one due or a command fails. It returns how many distinct requests had a
-/// step fail and deferred to a later wake, and the unfinished requests.
+/// step fail and deferred to a later wake, and what is left unfinished.
 ///
-/// Those are the requests deferred by the command that found no step due,
+/// That is the requests deferred by the command that found no step due,
 /// which tried every request: a finished one has nothing due. A wake that
 /// ended on a failed command does not know them.
 async fn wake_once(
     store: &StoreExecutor,
     driver: &Arc<LocalErasureDriverV1>,
-) -> (usize, Option<Vec<ErasureReferenceV1>>) {
+) -> (usize, Option<UnfinishedV1>) {
     let mut deferred = BTreeSet::new();
     let mut unfinished = None;
-    while let Ok(Ok(advanced)) = store.advance_local_erasure(driver).await {
+    while let Ok(Some(Ok((advanced, measured)))) = store
+        .run_on_host({
+            let driver = Arc::clone(driver);
+            move |host| step_and_measure(host, &driver)
+        })
+        .await
+    {
         deferred.extend(advanced.deferred.iter().copied());
         if advanced.step == LocalErasureStepV1::Idle {
-            unfinished = Some(advanced.deferred);
+            unfinished = measured;
             break;
         }
     }
