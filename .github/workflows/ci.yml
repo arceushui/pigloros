@@ -1073,8 +1073,9 @@ jobs:
           test -s "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
 
   # Real systemd hands credentials to a unit in shapes no unit test can create,
-  # so the built binary is run under it as a non-root user and as root, and the
-  # resident key script runs its units.
+  # so the built binary is run under it as a non-root user and as root. The same
+  # job checks web server restarts, the resident key script and the backup and
+  # restore runbook against installed units.
   credential-custody:
     name: credential-custody
     needs: *preflight-stage-needs
@@ -1096,6 +1097,14 @@ jobs:
         run: cargo build -p piglor-gateway --locked
       - name: Load credentials through systemd as a non-root user and as root
         run: scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway
+      # Before the resident key drill: this check refuses a host with a Gateway
+      # on it and removes its own, and the drill leaves one behind.
+      - name: Build the web server
+        run: cargo build -p pos-cli --locked
+      - name: Restart the Gateway and web units under systemd
+        run: >
+          scripts/check_web_restart_systemd.py target/debug/piglor-gateway
+          target/debug/pos
       # The example seals the copy that the running Gateway will write.
       - name: Build the drill's sealer of key file copies
         run: cargo build -p pos-resident-keys --locked --example resident_drill_copy
@@ -1712,9 +1721,15 @@ jobs:
         run: |
           set -euo pipefail
           read -ra packages <<<"${CARGO_PACKAGES}"
+          # The largest key file's tests were about 30% of the shard time at opt-level
+          # 0. Every other workspace crate stays unoptimized.
+          light=()
+          for crate in std core alloc pos-core pos-crypto pos-resident-keys; do
+            light+=(--config "profile.dev.package.${crate}.opt-level=1")
+          done
           archive_remainder() {
             RUSTFLAGS="-Z sanitizer=address" \
-              cargo +nightly-2026-07-01 nextest archive "${packages[@]}" --all-features \
+              cargo +nightly-2026-07-01 nextest archive "${light[@]}" "${packages[@]}" --all-features \
               --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \
               -E "$2" --archive-file "${RUNNER_TEMP}/asan-$1-tests.tar.zst"
           }
@@ -1740,8 +1755,12 @@ jobs:
         run: |
           set -euo pipefail
           read -ra packages <<<"${CARGO_PACKAGES}"
+          light=()
+          for crate in std core alloc pos-core pos-crypto pos-resident-keys; do
+            light+=(--config "profile.dev.package.${crate}.opt-level=1")
+          done
           RUSTFLAGS="-Z sanitizer=address" \
-            cargo +nightly-2026-07-01 nextest archive "${packages[@]}" --all-features \
+            cargo +nightly-2026-07-01 nextest archive "${light[@]}" "${packages[@]}" --all-features \
             --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \
             -E 'package(pos-conformance)' \
             --archive-file "${RUNNER_TEMP}/asan-conformance-tests.tar.zst"

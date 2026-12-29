@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Python in a root that holds only the interpreter, its libraries, a client and one folder.
+"""Run Python in a root that holds only the interpreter, its libraries, a client and two folders.
 
 Test-only. Root runs it as the first process of new mount and PID namespaces:
 

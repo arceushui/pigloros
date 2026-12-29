@@ -113,9 +113,15 @@ REMAINDER_SHARDS = ("remainder-1", "remainder-2", "remainder-3")
 CONFORMANCE_ARCHIVE_ARTIFACT = "asan-conformance-nextest-archive"
 EXPECTED_BUILD_COMMAND = """set -euo pipefail
 read -ra packages <<<"${CARGO_PACKAGES}"
+# The largest key file's tests were about 30% of the shard time at opt-level
+# 0. Every other workspace crate stays unoptimized.
+light=()
+for crate in std core alloc pos-core pos-crypto pos-resident-keys; do
+  light+=(--config "profile.dev.package.${crate}.opt-level=1")
+done
 archive_remainder() {
   RUSTFLAGS="-Z sanitizer=address" \\
-    cargo +nightly-2026-07-01 nextest archive "${packages[@]}" --all-features \\
+    cargo +nightly-2026-07-01 nextest archive "${light[@]}" "${packages[@]}" --all-features \\
     --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \\
     -E "$2" --archive-file "${RUNNER_TEMP}/asan-$1-tests.tar.zst"
 }
@@ -222,8 +228,12 @@ EXPECTED_BUILD_JOB = {
             "env": EXPECTED_BUILD_ENV,
             "run": """set -euo pipefail
 read -ra packages <<<"${CARGO_PACKAGES}"
+light=()
+for crate in std core alloc pos-core pos-crypto pos-resident-keys; do
+  light+=(--config "profile.dev.package.${crate}.opt-level=1")
+done
 RUSTFLAGS="-Z sanitizer=address" \\
-  cargo +nightly-2026-07-01 nextest archive "${packages[@]}" --all-features \\
+  cargo +nightly-2026-07-01 nextest archive "${light[@]}" "${packages[@]}" --all-features \\
   --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \\
   -E 'package(pos-conformance)' \\
   --archive-file "${RUNNER_TEMP}/asan-conformance-tests.tar.zst"

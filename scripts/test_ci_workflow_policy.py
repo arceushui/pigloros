@@ -2997,11 +2997,15 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-8:], [
+        self.assertEqual(job["steps"][-10:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
              "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
+            {"name": "Build the web server", "run": "cargo build -p pos-cli --locked"},
+            {"name": "Restart the Gateway and web units under systemd",
+             "run": "scripts/check_web_restart_systemd.py target/debug/piglor-gateway "
+                    "target/debug/pos\n"},
             {"name": "Build the drill's sealer of key file copies",
              "run": "cargo build -p pos-resident-keys --locked --example resident_drill_copy"},
             {"name": "Build the drill's signer of trust records",

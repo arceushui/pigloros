@@ -329,7 +329,7 @@ The core checks and their immediate cargo-crap consumer mean:
    skipped. The test gate is workspace-wide; Cargo has no built-in
    changed-test selector. The crypto dependencies that dominate test CPU time
    build at `opt-level = 3` in the dev and test profiles (see `Cargo.toml`);
-   workspace crates stay unoptimized.
+   workspace crates stay unoptimized, except for three in the ASan build.
 3. `feature-matrix` checks all workspace targets both without default features
    and with all features, runs the no-default-feature Plugin trust registry
    Memory vectors, and proves reference evaluator independence and the
@@ -452,7 +452,8 @@ beside the core jobs: `asan-build` compiles the selected test targets once
 with `cargo nextest archive` and uploads four archives: three that split the
 tests outside `pos-conformance` by package, one for each remainder shard, and
 a filtered `pos-conformance` archive. The ASan shards and `ci-gate` both
-require it. It compiles crates four at a time while
+require it. It builds the standard library and the three key file crates with
+light optimization, and compiles crates four at a time while
 `scripts/asan/serial-link.sh` admits one link at a time. Each remainder shard
 downloads its own archive; five conformance shards download the filtered
 archive. Each runs tests without compiling. The archive is extracted into the
