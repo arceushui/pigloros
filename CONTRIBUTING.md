@@ -393,15 +393,15 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 ### CodeQL, mutation and ASan
 
 CodeQL starts beside the core jobs once preflight passes and uses none of their
-output. Documentation-only pull requests start it after the scope job even if
-preflight fails. Only a draft skips it: the `main` ruleset's code-scanning rule
-needs an analysis for every head that can merge.
+output. Documentation-only pull requests run it even if preflight fails. Only a
+draft skips it: the `main` ruleset's code-scanning rule needs an analysis for
+every head that can merge.
 
 Mutation and `asan-build` start beside the core jobs once preflight passes; the
 ASan shards start once `asan-build` passes. Neither lane uses the output of a
 core or normal check, so a failure there does not stop them, but `ci-gate`
-requires every core and normal check, mutation and ASan. A draft pull request
-skips both lanes.
+requires every core and normal check, CodeQL, mutation and ASan. A draft pull
+request skips both lanes.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
 them over at most sixteen shards, counting each run's build and baseline as six

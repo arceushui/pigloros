@@ -1598,8 +1598,7 @@ jobs:
       !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
       !startsWith(github.head_ref, 'trunk-merge/')) &&
       (needs.ci_change_scope.outputs.tested == 'true' ||
-      ((needs.ci_change_scope.result == 'success' &&
-      needs.conformance-fixtures.result == 'success' &&
+      (needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
       ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
       (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
@@ -1615,7 +1614,7 @@ jobs:
       needs.owner-bridge-policies.result == 'skipped' &&
       needs.plugin-component-fixtures.result == 'skipped' &&
       needs.third-party-notices.result == 'skipped'))) ||
-      needs.ci_change_scope.outputs.rust == 'false')) }}
+      needs.ci_change_scope.outputs.rust == 'false') }}
     permissions:
       actions: read
       contents: read

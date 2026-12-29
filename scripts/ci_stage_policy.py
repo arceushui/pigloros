@@ -172,7 +172,7 @@ MATERIALIZE_IF = _condition(
 CODEQL_IF = _condition(
     SCOPE_SUCCEEDED,
     NOT_QUICK,
-    f"({TESTED} || (({PREFLIGHT_PASSED}) || {RUST_SCOPE} == 'false'))",
+    f"({TESTED} || ({_PREFLIGHT_CHECKS}) || {RUST_SCOPE} == 'false')",
 )
 # The ASan build and mutation testing use no core job's output, so they start
 # with the core jobs; a quick run skips them here and not through coverage.

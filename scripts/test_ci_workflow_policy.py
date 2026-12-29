@@ -2719,7 +2719,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(jobs["codeql"]["needs"], stages.PREFLIGHT_STAGE_NEEDS)
         self.assertEqual(condition, stages.CODEQL_IF)
         self.assertTrue(condition.endswith(
-            "|| needs.ci_change_scope.outputs.rust == 'false')) }}"))
+            "|| needs.ci_change_scope.outputs.rust == 'false') }}"))
         self.assertIn(stages.NOT_QUICK, condition)
         self.assertNotIn("cargo-crap", condition)
         required = jobs["codeql-required"]
