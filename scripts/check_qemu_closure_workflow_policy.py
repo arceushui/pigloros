@@ -40,7 +40,7 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_a
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
     "scripts/qemu_timeout_proof.py": "503e70fda573694d2188b8acb3fb37f7ab086bcdc215d5589d15fd9426323def",
-    "scripts/check_asan_ci_policy.py": "7e4e6c0baefa795bb75059758ecdf8e6ef7ecab64af6fc0ece48080ecb2e20b9",
+    "scripts/check_asan_ci_policy.py": "2c9d75d0c30f88f0d98d85e767c2cf636fba26ae630ecdf286dac4e0ccaba46f",
     "scripts/ci_stage_policy.py": "d93e1e1de9f6c8ca814c8d3a292952613cef1c9af84fae9ac9dd69116c02568f",
     "scripts/check_owner_runtime_custody_policy.py": "197909dece41e34e1f7c04cfc4eccbc69c4648a8b47e5d7b791c268a0814cd90",
     "scripts/install-pinned-nix.sh": "7c569d190b58481aa073f4bbe0ad2bb96b0a480dbaed8b1b15d1b41799ac0bf2",
