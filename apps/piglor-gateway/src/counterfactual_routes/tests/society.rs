@@ -298,11 +298,26 @@ impl Town {
         provision_body(&mut reopened(&directory, mode)?)?;
         install_live(mode, &deployment);
         let gateway = composed(&directory, mode, &deployment)?;
-        Self::acted(directory, deployment, mode, gateway, request).await
+        let town = Self::previewed(directory, deployment, mode, gateway, request).await?;
+        let action = SimulatedActionRequestV1 {
+            preview_id: town.preview_id,
+            idempotency_key: "action".to_owned(),
+            proposal: move_of(actor()?, BODY, 1)?,
+            observed_seq: 0,
+        };
+        town.gateway
+            .submit_simulated_action(action)
+            .await
+            .map_err(failed)?;
+        Ok(town)
     }
 
     /// [`Self::new`] over a Memory store, which lives only as long as its one
     /// Gateway, so `directory` holds no store.
+    ///
+    /// The factual action is written directly. A Memory store stays bound to
+    /// the authority writer of the host that provisioned its Principal, so
+    /// the served Gateway can't admit an action there.
     async fn in_memory(mode: Mode) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let deployment = deployed(mode)?;
@@ -326,12 +341,33 @@ impl Town {
         let request = strict_request(&served, mode).await?;
         let gateway = served.gateway.clone();
         drop(served);
-        Self::acted(directory, deployment, mode, gateway, request).await
+        let town = Self::previewed(directory, deployment, mode, gateway, request).await?;
+        town.record_action().await?;
+        Ok(town)
     }
 
-    /// The town of `gateway`, once it previewed `request` and admitted one
-    /// simulated action.
-    async fn acted(
+    /// Write the Event of one move of the actor to the factual Timeline.
+    async fn record_action(&self) -> TestResult {
+        let actor = actor()?;
+        let timeline = factual_timeline_id(self.preview_id);
+        let draft = {
+            let proposal = move_of(actor, BODY, 1)?;
+            EventDraft::new(actor, proposal.event_type, proposal.payload)
+        };
+        on_host(&self.gateway, move |host| {
+            host.command_sender()
+                .and_then(|mut commands| {
+                    commands.create_owned_root_with_id(timeline, "factual", actor)?;
+                    commands.append(timeline, &[draft])
+                })
+                .map(drop)
+                .map_err(|error| format!("{error:?}"))
+        })
+        .await
+    }
+
+    /// The town of `gateway`, once it previewed `request`.
+    async fn previewed(
         directory: tempfile::TempDir,
         deployment: Arc<Deployment>,
         mode: Mode,
@@ -345,16 +381,6 @@ impl Town {
             .await
             .map_err(failed)?
             .preview_id;
-        let action = SimulatedActionRequestV1 {
-            preview_id,
-            idempotency_key: "action".to_owned(),
-            proposal: move_of(actor()?, BODY, 1)?,
-            observed_seq: 0,
-        };
-        gateway
-            .submit_simulated_action(action)
-            .await
-            .map_err(failed)?;
         Ok(Self {
             directory,
             deployment,
