@@ -3569,3 +3569,34 @@ fn a_binding_that_does_not_name_its_timelines_key_is_refused() {
         }
     }
 }
+
+/// A committed prefix's Tick is sealed as generation 0, and a Fork's Tick
+/// under the number of its generation.
+#[test]
+fn the_ticks_of_an_owned_timeline_are_sealed_under_their_generation() {
+    use crate::failing_keys::{FailingKeysV1, KeyedStoreV1};
+
+    let keys = Arc::new(FailingKeysV1::new(
+        usize::MAX,
+        pos_core::PersonSealErrorV1::Unavailable,
+    ));
+    let directory = ok(tempdir());
+    let mut store = open(&directory.path().join("owned.db"));
+    store.set_keys(keys.clone());
+    let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    let events: Vec<EventDraft> = (0..4).map(|value| draft(value, "factual")).collect();
+    assert_ok(store.append(root, &events));
+    assert_ok(store.seed_factual_prefix(root, &[seeded_tick(ROOT_LANE, 1, OWNER_A, 2, 4)]));
+    let fork = ok(store.fork(root, Seq::from_u64(2), "counterfactual")).id();
+    assert_ok(store.publish_counterfactual_facts(fork, facts()));
+    commit_recorded(&mut store, fork, &sample_record());
+
+    let ticks: Vec<_> = keys
+        .sealings()
+        .into_iter()
+        .filter(|(table, _)| table == "tick")
+        .map(|(_, key)| key)
+        .collect();
+    assert_eq!(ticks, [vec![0], vec![1]]);
+}

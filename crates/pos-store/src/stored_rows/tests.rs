@@ -40,6 +40,8 @@ fn pages(
 ) -> Result<Vec<StoredRowsPageV1>, CoreError> {
     let mut pages = vec![read(None)?];
     while let Some(next) = pages.last().and_then(|page| page.next.clone()) {
+        // A page that takes no row would be read again without end.
+        assert!(pages.len() < 16, "the pages don't advance");
         pages.push(read(Some(&next))?);
     }
     Ok(pages)
@@ -51,6 +53,18 @@ fn sealed_pages(pages: &[StoredRowsPageV1], count: usize, person: EntityId) {
         assert!(!page.clear);
         assert_eq!(page.keys, [(person, 1)]);
     }
+}
+
+/// A page takes its first row whatever its size, then only rows that fit.
+#[test]
+fn a_page_takes_a_first_row_and_then_rows_up_to_its_limits() {
+    let mut no_room = StoredRowsFillV1::new(0, 0);
+    assert!(no_room.takes(1));
+    assert!(!no_room.takes(0));
+    let mut fill = StoredRowsFillV1::new(8, 10);
+    assert!(fill.takes(4));
+    assert!(fill.takes(6));
+    assert!(!fill.takes(1));
 }
 
 #[test]
