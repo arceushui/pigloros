@@ -45,7 +45,9 @@ def pin(uid: int) -> None:
     release(uid)
     source = open_socket(f"{SESSIONS}/{uid}/wayland-0", uid)
     target = pinned(uid)
-    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    # The browser sees this directory itself, so it must be able to enter it.
+    os.chmod(os.path.dirname(target), 0o755)
     os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     libc = ctypes.CDLL(None, use_errno=True)
     call(libc.mount(f"/proc/self/fd/{source}".encode(), target.encode(), None, MS_BIND, None))

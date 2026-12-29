@@ -307,7 +307,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TemporaryFileSystem=/run:ro /var:ro /tmp:mode=1777
 ExecStartPre=+/usr/bin/nsenter --mount=/proc/1/ns/mnt /usr/bin/piglor-browser-socket pin %i
 ExecStopPost=+/usr/bin/nsenter --mount=/proc/1/ns/mnt /usr/bin/piglor-browser-socket release %i
-BindReadOnlyPaths=-/run/piglor-browser-socket/%i/wayland-0:/run/piglor-wayland/wayland-0
+BindReadOnlyPaths=-/run/piglor-browser-socket/%i:/run/piglor-wayland
 BindReadOnlyPaths=-/var/cache/fontconfig
 PrivateDevices=yes
 PrivateIPC=yes

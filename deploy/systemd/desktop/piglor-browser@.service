@@ -24,10 +24,12 @@ TemporaryFileSystem=/run:ro /var:ro /tmp:mode=1777
 # mount source: the helper pins the checked socket where only root can write.
 # Even a "+" command has a mount namespace of its own here, so the helper enters
 # the host's, and the source must be optional until it has run. ExecStart= runs
-# only after a pin that succeeded.
+# only after a pin that succeeded. The source is the pin's directory: the kernel
+# refuses to bind a file that the person has since unlinked, which would leave a
+# pin that no command of this unit could start to remove.
 ExecStartPre=+/usr/bin/nsenter --mount=/proc/1/ns/mnt /usr/bin/piglor-browser-socket pin %i
 ExecStopPost=+/usr/bin/nsenter --mount=/proc/1/ns/mnt /usr/bin/piglor-browser-socket release %i
-BindReadOnlyPaths=-/run/piglor-browser-socket/%i/wayland-0:/run/piglor-wayland/wayland-0
+BindReadOnlyPaths=-/run/piglor-browser-socket/%i:/run/piglor-wayland
 BindReadOnlyPaths=-/var/cache/fontconfig
 PrivateDevices=yes
 PrivateIPC=yes
