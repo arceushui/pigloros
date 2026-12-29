@@ -41,6 +41,7 @@ use pos_runtime::{
 };
 use pos_store::memory::MemoryStore;
 use pos_store::ClassifiedProvenanceErrorV1;
+use pos_time::counterfactual::frontier_source::MAX_GRAPH_SCAN_ROWS_V1;
 
 use super::*;
 

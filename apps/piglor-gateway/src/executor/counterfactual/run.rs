@@ -56,9 +56,7 @@ use pos_runtime::counterfactual::suffix::{
 };
 use pos_runtime::{CounterfactualInterventionValueReadPortV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
-use pos_time::counterfactual::frontier_source::{
-    RecordedFrontierSourceV1, RecordedGraphScanV1, MAX_GRAPH_SCAN_ROWS_V1,
-};
+use pos_time::counterfactual::frontier_source::{RecordedFrontierSourceV1, RecordedGraphScanV1};
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
 
@@ -72,6 +70,10 @@ pub(super) const PREFIX_READ_BOUNDS: EventReadBounds = EventReadBounds::new_with
     PREFIX_EVENTS,
     PREFIX_TOTAL_BYTES,
 );
+
+/// The most rows one command of the recorded-graph check reads: a larger page
+/// holds the store worker too long for the largest Fork.
+const GRAPH_CHECK_ROWS: usize = 1_024;
 
 /// The recorded-graph check of a sealed generation between two of its calls.
 pub struct RecordedGraphProgressV1 {
@@ -107,7 +109,7 @@ fn published_digest(recorded: [u8; 32], published: Hash) -> Result<bool, StepFai
 impl Default for RecordedGraphProgressV1 {
     fn default() -> Self {
         Self {
-            step_rows: MAX_GRAPH_SCAN_ROWS_V1,
+            step_rows: GRAPH_CHECK_ROWS,
             open: None,
         }
     }
