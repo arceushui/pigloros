@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use crate::failing_keys::{FailingKeysV1, KeyedStoreV1};
+
 use pos_core::counterfactual_store::test_fixtures::{
     assert_ok, class_row, collect_rows, coord, draft, edge_row, err, hash, ok, prefix_scope,
     request, SeededFactualTickV1,
@@ -15,11 +17,11 @@ use pos_core::counterfactual_store::test_fixtures::{
 use pos_core::{
     CoreError, CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1,
     DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
-    DependencyPagedRowV1, DependencyReadScopeV1, ErasureContainmentGateV1, Event, EventDraft,
-    FactualCutV1, FactualFoldEventV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, Hash, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
-    MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
+    DependencyPagedRowV1, DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event,
+    EventDraft, FactualCutV1, FactualFoldEventV1, FactualFoldWindowV1, FactualHeadV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, PersonSealErrorV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
+    TimelineMeta, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
 };
 use pos_store::{memory::MemoryStore, EventStore};
 
@@ -709,4 +711,30 @@ fn f8_paging_resumes_after_a_cursor_inside_an_ancestor_segment() {
         assert_eq!(page.items(), &rest[..rest.len().min(limit)]);
         assert_eq!(page.next().is_some(), rest.len() > limit);
     }
+}
+
+#[test]
+fn a_prefix_tick_of_an_owned_timeline_is_sealed_as_generation_zero() {
+    let keys = Arc::new(FailingKeysV1::new(
+        usize::MAX,
+        PersonSealErrorV1::Unavailable,
+    ));
+    let mut store = MemoryStore::new();
+    store.set_keys(keys.clone());
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    assert_ok(store.bind_erasure_gate(gate));
+    let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    let events: Vec<EventDraft> = (0..4).map(draft).collect();
+    assert_ok(store.append(root, &events));
+
+    assert_ok(store.seed_factual_prefix(root, &[seeded_tick(ROOT_LANE, 1, OWNER_A, 2, 4)]));
+
+    let ticks: Vec<_> = keys
+        .sealings()
+        .into_iter()
+        .filter(|(table, _)| table == "tick")
+        .map(|(_, key)| key)
+        .collect();
+    assert_eq!(ticks, [vec![0]]);
 }

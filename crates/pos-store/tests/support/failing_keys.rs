@@ -8,13 +8,13 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex, PoisonError,
 };
 
 use pos_core::{
-    EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyRefV1, PersonRecordRefV1,
-    PersonRecordSaltV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1,
-    PersonTickReaderV1, PersonTickRefV1, PersonTickWriterV1, ResidentKeyRowV1,
+    EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonKeyRefV1,
+    PersonRecordRefV1, PersonRecordSaltV1, PersonSealErrorV1, PersonSealPortV1,
+    PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1, PersonTickWriterV1, ResidentKeyRowV1,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
@@ -25,11 +25,16 @@ use zeroize::Zeroizing;
 /// How many uses of the key service a command is tried with, at most.
 const MAX_KEY_USES: usize = 512;
 
+/// One sealing of rows: a row record's table and the integer columns of its
+/// key, or `tick` and the generation of a Tick's rows.
+pub type SealingV1 = (String, Vec<i64>);
+
 /// The uses that the service still answers.
 #[derive(Clone)]
 struct BudgetV1 {
     left: Arc<AtomicUsize>,
     failure: PersonSealErrorV1,
+    sealings: Arc<Mutex<Vec<SealingV1>>>,
 }
 
 impl BudgetV1 {
@@ -41,6 +46,12 @@ impl BudgetV1 {
             .map(drop)
             .or(Err(self.failure))
     }
+
+    fn note(&self, table: &str, key: Vec<i64>) {
+        let held = self.sealings.lock();
+        let mut sealings = held.unwrap_or_else(PoisonError::into_inner);
+        sealings.push((table.to_owned(), key));
+    }
 }
 
 /// A key service that answers a number of uses, of itself and of the sessions
@@ -51,7 +62,19 @@ impl FailingKeysV1 {
     #[must_use]
     pub fn new(uses: usize, failure: PersonSealErrorV1) -> Self {
         let left = Arc::new(AtomicUsize::new(uses));
-        Self(BudgetV1 { left, failure })
+        let sealings = Arc::default();
+        Self(BudgetV1 {
+            left,
+            failure,
+            sealings,
+        })
+    }
+
+    /// What the sessions of this service were asked to seal.
+    #[must_use]
+    pub fn sealings(&self) -> Vec<SealingV1> {
+        let held = self.0.sealings.lock();
+        held.unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -116,6 +139,11 @@ impl PersonSealSessionV1 for FailingSessionV1 {
         record: &PersonRecordRefV1<'_>,
         values: &[u8],
     ) -> Result<Vec<u8>, PersonSealErrorV1> {
+        let key = record.row_key.iter().filter_map(|column| match column {
+            PersonKeyColumnV1::Integer(value) => Some(*value),
+            PersonKeyColumnV1::Text(_) | PersonKeyColumnV1::Blob(_) => None,
+        });
+        self.budget.note(record.table, key.collect());
         self.budget
             .take()
             .and_then(|()| self.session.seal_record(record, values))
@@ -161,6 +189,8 @@ impl PersonSealSessionV1 for FailingSessionV1 {
         &self,
         tick: &PersonTickRefV1,
     ) -> Result<Box<dyn PersonTickWriterV1 + '_>, PersonSealErrorV1> {
+        let generation = i64::try_from(tick.generation).unwrap_or(i64::MAX);
+        self.budget.note("tick", vec![generation]);
         self.budget
             .take()
             .and_then(|()| self.session.seal_tick(tick))
