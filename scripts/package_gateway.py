@@ -119,12 +119,7 @@ def copy_members(root: Path, notices: Path, evaluator: Path, closure: Path) -> N
     copy(root / PLUGINS, closure / "plugins.json", 0o644)
     for name in NOTICE_FILES:
         copy(notices / name, closure / "notices" / name, 0o644)
-    if (root / LICENCE).exists():
-        copy(root / LICENCE, closure / LICENCE, 0o644)
-    else:
-        print(
-            f"package_gateway.py: warning: the closure holds no {LICENCE}", file=sys.stderr
-        )
+    copy(root / LICENCE, closure / LICENCE, 0o644)
 
 
 def closure_sbom(members: dict[str, dict], version: str) -> dict:

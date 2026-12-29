@@ -54,6 +54,7 @@ class PackageGatewayTest(unittest.TestCase):
             "fixtures/conformance/SHA256SUMS",
             "docs/counterfactual-failure-policy.md",
             "deploy/gateway/plugins.json",
+            "LICENSE",
             "deploy/systemd/air-gapped/piglor-gateway.service",
             "deploy/systemd/piglor-gateway-resident-keys.sh",
             "deploy/systemd/journald@pigloros.conf",
@@ -106,7 +107,6 @@ class PackageGatewayTest(unittest.TestCase):
     def test_the_closure_lists_its_members_and_no_test_key(self) -> None:
         code, errors = self.run_packager()
         self.assertEqual(code, 0, errors)
-        self.assertIn("no LICENSE", errors)
         closure = self.output / "closure"
         text = (closure / "manifest.json").read_bytes()
         manifest = json.loads(text)
@@ -120,6 +120,7 @@ class PackageGatewayTest(unittest.TestCase):
             paths,
             sorted(
                 [
+                    "LICENSE",
                     "contract/examples/session.json",
                     "contract/openapi.json",
                     "fixtures/README.md",
@@ -189,12 +190,10 @@ class PackageGatewayTest(unittest.TestCase):
             (self.scratch / archive).read_bytes(), (again.parent / archive).read_bytes()
         )
 
-    def test_the_licence_ships_once_the_project_has_one(self) -> None:
-        self.write(self.root / "LICENSE", "licence")
+    def test_a_given_bundle_version_names_the_closure(self) -> None:
         code, errors = self.run_packager("--bundle-version", "2.0.1")
         self.assertEqual((code, errors), (0, ""))
         closure = self.output / "closure"
-        self.assertEqual((closure / "LICENSE").read_text(encoding="utf-8"), "licence")
         manifest = json.loads((closure / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["bundle_version"], "2.0.1")
 
