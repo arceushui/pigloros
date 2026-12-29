@@ -217,9 +217,9 @@ impl ForkReplayAuthorityReadPortV1 for SqliteStore {
         );
         budget.check_time()?;
         let committed = committed.map_err(|error| match error {
-            crate::ForkManifestPublicationErrorV1::StorageIndeterminate => {
-                Error::StorageUnavailable
-            }
+            crate::ForkManifestPublicationErrorV1::StorageIndeterminate
+            | crate::ForkManifestPublicationErrorV1::Unavailable => Error::StorageUnavailable,
+            crate::ForkManifestPublicationErrorV1::Erased => Error::Erased,
             _ => Error::CorruptAuthority,
         })?;
         ForkReplayAuthorityEvidenceV1::from_committed(*requirement, &committed, budget)

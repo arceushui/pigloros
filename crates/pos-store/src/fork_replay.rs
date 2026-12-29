@@ -299,6 +299,10 @@ pub enum ForkReplayAuthorityReadErrorV1 {
     /// The adapter cannot establish the required serialized read.
     #[error("Fork Replay storage is unavailable")]
     StorageUnavailable,
+    /// A person key of the Fork's history is gone, so the Fork reads as
+    /// erased.
+    #[error("Fork Replay history is erased")]
+    Erased,
 }
 
 type ReadResult<T> = Result<T, ForkReplayAuthorityReadErrorV1>;
@@ -763,7 +767,7 @@ impl ForkReplayLineageNodeV1 {
 /// Closed lineage failures; no native values or formatted provenance escape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ForkReplayLineageReadErrorV1 {
-    /// Existing bounded read failure, without changing its four-case contract.
+    /// Existing bounded read failure, without changing its closed cases.
     #[error("Fork Replay lineage read failed")]
     Read(ForkReplayAuthorityReadErrorV1),
     /// The member's installed erasure gate denied Read access.

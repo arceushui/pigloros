@@ -165,7 +165,11 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
         );
         // Preserve the latched budget error over native error translation.
         budget.check_time()?;
-        let committed = committed.map_err(|_| Error::CorruptAuthority)?;
+        let committed = committed.map_err(|error| match error {
+            crate::ForkManifestPublicationErrorV1::Unavailable => Error::StorageUnavailable,
+            crate::ForkManifestPublicationErrorV1::Erased => Error::Erased,
+            _ => Error::CorruptAuthority,
+        })?;
         ForkReplayAuthorityEvidenceV1::from_committed(*requirement, &committed, budget)
     }
 }

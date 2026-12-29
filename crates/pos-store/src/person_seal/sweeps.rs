@@ -3,29 +3,39 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pos_core::store::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, EventReadBounds, SeqRange,
 };
+use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
     CanonicalBytes, CounterfactualDependencyReadPortV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualTickOutcomeV1, DependencyPageRequestV1, DependencyReadScopeV1, EntityId,
-    ErasureContainmentGateV1, Event, EventDraft, EventStore, ForkAdmissionOperationResultV1, Kind,
-    PersonSealErrorV1, Seq, Timeline, TimelineId, TimelineMeta, WallTime,
-    MAX_DEPENDENCY_PAGE_ROWS_V1,
+    ErasureContainmentGateV1, ErasureInventoryPersistencePortV1,
+    ErasureProtectedEffectDispositionV1, Event, EventDraft, EventStore,
+    ForkAdmissionOperationResultV1, KeyRegistrationV1, KeyRegistryStateV1, Kind, PersonSealErrorV1,
+    Seq, Timeline, TimelineId, TimelineMeta, WallTime, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 
+use pos_crypto::key_roles::sign_for_registered_role;
+
 use crate::classified_fork_fixture::{
-    batch, draft, facts, hash, node_record, Authority, Host, Spec, PARENT_CUT, TICK_KIND,
+    batch, draft, facts, hash, node_record, Authority, Host, Spec, OWNER, PARENT_CUT, TICK_KIND,
 };
-use crate::fae1_fixture::{pin_policy, request_for, Port, Shape, World};
+use crate::fae1_fixture::{
+    attribution_identity, attribution_material, pin_policy, request_for, Port, Shape, World,
+};
 use crate::failing_keys::{fails_whole, fails_whole_with, KeyedStoreV1};
 use crate::memory::MemoryStore;
 #[cfg(feature = "sqlite")]
 use crate::sqlite::SqliteStore;
 use crate::{
     ClassifiedCounterfactualStorePortV1, ForkAttributionIssuerPolicyInstallationPortV1,
-    ForkEventAuthorityErrorV1,
+    ForkEventAuthorityErrorV1, ForkManifestPublicationErrorV1, ForkManifestPublicationPortV1,
+    ForkManifestPublicationRequestV1, ForkReplayAuthorityEvidenceV1,
+    ForkReplayAuthorityReadErrorV1, ForkReplayAuthorityReadPortV1, ForkReplayReadBudgetV1,
+    ForkReplayReadLimitsV1, ForkReplayRequirementV1,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -419,4 +429,131 @@ fn a_memory_fresh_classified_append_reports_a_key_failure() -> TestResult {
 #[test]
 fn a_sqlite_fresh_classified_append_reports_a_key_failure() -> TestResult {
     a_fresh_classified_append_reports_key_failures(SqliteStore::open_in_memory()?)
+}
+
+/// Each way a key fails, what a publication answers for it and what its replay
+/// validation answers.
+const PUBLICATION_KEY_FAILURES: [(
+    PersonSealErrorV1,
+    ForkManifestPublicationErrorV1,
+    ForkReplayAuthorityReadErrorV1,
+); 2] = [
+    (
+        PersonSealErrorV1::Unavailable,
+        ForkManifestPublicationErrorV1::Unavailable,
+        ForkReplayAuthorityReadErrorV1::StorageUnavailable,
+    ),
+    (
+        PersonSealErrorV1::KeyNotActive,
+        ForkManifestPublicationErrorV1::Erased,
+        ForkReplayAuthorityReadErrorV1::Erased,
+    ),
+];
+
+/// One replay validation with its own budget and clock.
+fn validate_for_replay<S: ForkReplayAuthorityReadPortV1>(
+    store: &S,
+    requirement: &ForkReplayRequirementV1,
+) -> Result<ForkReplayAuthorityEvidenceV1, Box<dyn Error>> {
+    let limits = ForkReplayReadLimitsV1::new(8, 1_024, 4_096, 1 << 22, 30_000_000)?;
+    let mut clock = ScriptedGuardMonotonicSourceV1::new([Duration::ZERO]);
+    let start = clock.mark();
+    let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
+    Ok(store.validate_fork_replay_authority(requirement, &mut budget)?)
+}
+
+/// Publishing an owned Fork, recovering that publication, reading it and
+/// validating it for replay all report a key failure as such.
+fn an_owned_publication_reports_key_failures<S>(store: S) -> TestResult
+where
+    S: Host
+        + KeyedStoreV1
+        + ForkManifestPublicationPortV1
+        + ForkReplayAuthorityReadPortV1
+        + ErasureInventoryPersistencePortV1,
+{
+    let mut store = gated(store)?;
+    let authority = Authority::open(&mut store)?;
+    let fork = owned_fork(&mut store, &authority, 0x10)?;
+    let permit = authority.host_permit(&store, fork)?;
+    let material = attribution_material();
+    let identity = attribution_identity(OWNER, 1);
+    let mut registry = KeyRegistryStateV1::new();
+    registry.register_key(KeyRegistrationV1::new(
+        identity,
+        material.material_digest(),
+        Some(material.public_verification_key()),
+    ))?;
+    store.save_key_registry(&registry)?;
+    // Each failure publishes its own head of the Fork.
+    let mut head = PARENT_CUT;
+    for (operation, (failure, publication, replay)) in (0xc1..).zip(PUBLICATION_KEY_FAILURES) {
+        head += 1;
+        store.append_classified(
+            &authority.session,
+            &permit,
+            hash(operation),
+            draft(30, TICK_KIND),
+        )?;
+        let request = ForkManifestPublicationRequestV1 {
+            operation_id: hash(operation + 0x10),
+            child_timeline_id: fork,
+            expected_final_logical_head: head,
+            signing_identity: identity,
+            private_material_digest: material.material_digest(),
+            public_verification_key: material.public_verification_key(),
+            expected_registry: registry.clone(),
+        };
+        let publish = |store: &mut S| {
+            store.commit_authorized(request.clone(), |_, bytes| {
+                let payload = CanonicalBytes::from_vec(bytes.to_vec());
+                sign_for_registered_role(&mut registry.clone(), &material, identity, &payload)
+            })
+        };
+        // The new issuance, then the recovery of what it committed.
+        for _ in 0..2 {
+            let (_, refused) = fails_whole_with(&mut store, failure, seen, publish)?;
+            assert!(!refused.is_empty());
+            assert_eq!(refused, vec![publication; refused.len()]);
+        }
+        let (committed, refused) = fails_whole_with(&mut store, failure, seen, |store: &mut S| {
+            store.read_committed(fork, head)
+        })?;
+        assert!(!refused.is_empty());
+        assert_eq!(refused, vec![publication; refused.len()]);
+
+        let requirement = ForkReplayRequirementV1::new(
+            fork,
+            Seq::from_u64(head),
+            committed.record_id,
+            committed.authority_origin_digest,
+        )?;
+        let interval = store.begin_protected_effect_interval()?;
+        let (_, refused) = fails_whole_with(
+            &mut store,
+            failure,
+            |_| Ok(()),
+            |store: &mut S| validate_for_replay(store, &requirement),
+        )?;
+        store.finish_protected_effect_interval(
+            interval,
+            ErasureProtectedEffectDispositionV1::Rollback,
+        )?;
+        assert!(!refused.is_empty());
+        for error in &refused {
+            assert_eq!(error.downcast_ref(), Some(&replay), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_memory_owned_publication_reports_a_key_failure() -> TestResult {
+    an_owned_publication_reports_key_failures(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_owned_publication_reports_a_key_failure() -> TestResult {
+    an_owned_publication_reports_key_failures(SqliteStore::open_in_memory()?)
 }
