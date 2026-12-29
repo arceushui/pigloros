@@ -744,21 +744,14 @@ impl Gateway {
     ) -> Result<CommittedClaimV1, CounterfactualErrorV1> {
         let state = self.counterfactual.clone();
         // The actor gets a person key only for a commit that appends, so a
-        // retry or a refusal needs none. The store worker decides it without
-        // writing.
-        let deciding = (
-            state.clone(),
-            admission.clone(),
-            command.clone(),
-            limits.clone(),
-        );
+        // retry or a refusal needs none.
         let appends = self
-            .counterfactual_command(move |host| {
-                let (state, admission, command, limits) = deciding;
-                Ok(state.commit_with(|ledger| {
-                    commit_admitted_appends(host, &admission, ledger, &limits, &command)
-                }))
-            })
+            .counterfactual_command(append_check(
+                state.clone(),
+                admission.clone(),
+                command.clone(),
+                limits.clone(),
+            ))
             .await?;
         if appends {
             // The actor's results root is their own Timeline.
@@ -865,6 +858,22 @@ impl Gateway {
             .await
             .map_err(|error| CounterfactualErrorV1::from(GatewayError::from(error)))
             .and_then(|ran| ran.unwrap_or(Err(CounterfactualErrorV1::Unavailable)))
+    }
+}
+
+/// The store command that tells whether committing the request would append,
+/// without writing.
+fn append_check(
+    state: CounterfactualStateV1,
+    admission: AdmissionV1,
+    command: CommitCommandV1,
+    limits: CommitLimitsV1,
+) -> impl FnOnce(&mut ErasureExecutionHostV1) -> Result<bool, CounterfactualErrorV1> + Send + 'static
+{
+    move |host| {
+        Ok(state.commit_with(|ledger| {
+            commit_admitted_appends(host, &admission, ledger, &limits, &command)
+        }))
     }
 }
 
