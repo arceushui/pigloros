@@ -42,7 +42,7 @@ FORK_CREDENTIALS = {
     "pigloros.fork-admission-host-signer": "FAHK1.cbor",
     "pigloros.fork-classifier-profile": "FCP1.cbor",
 }
-# Every file and directory that install(), the checks or the Gateway makes.
+# Every lasting file and directory that install(), the checks or the Gateway makes.
 INSTALLED = (
     BINARY, STATE, CLOSURE_HOME, JOURNAL_CONF,
     *(f"{UNITS}/{name}" for name in (UNIT, f"{UNIT}.d", PROVISION)),
