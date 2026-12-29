@@ -904,7 +904,8 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             evaluator_identity_digest: request.evaluator_identity_digest,
         };
         let head = basis.fork_logical_head;
-        let mut progress = if let Some(progress) = kept.take(&request.receipt, &basis) {
+        let kept_progress = kept.take(&request.receipt, &basis);
+        let mut progress = if let Some(progress) = kept_progress {
             progress
         } else {
             let window = declared.window;
