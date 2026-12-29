@@ -111,11 +111,12 @@ checks; the runtime's evidence path reports observed values.
 requires a root peer, and performs one `MountImage` call per connection: the
 held image descriptor travels as index 0 with the fixed read-only,
 non-interactive `root=signed+erofs:=absent` request, and the reply must return
-exactly one root mount descriptor in the same transaction. zlink 0.7.1 frames
-the call, but this crate supplies the socket. Every receive requests
+exactly one root mount descriptor in the same transaction. zlink frames the
+call, but this crate supplies the socket. Every receive requests
 `MSG_CMSG_CLOEXEC`, verifies `FD_CLOEXEC`, rejects ancillary truncation,
 credentials and descriptors in more than one read, and bounds the reply to one
-NUL-terminated message. The captured bytes are then parsed under a closed
+NUL-terminated message. zlink also rejects descriptors that arrive after the
+start of the reply was already read. The captured bytes are then parsed under a closed
 systemd v260.2 schema. Under ported v260.2 `image_policy_equivalent()` rules,
 the effective image policy must be equivalent to the request or, because
 v260.2 intersects it with a default that carries no filesystem flags, to the
