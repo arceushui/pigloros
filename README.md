@@ -20,6 +20,10 @@ simulation and plugin runtimes, a local HTTP Gateway, and prediction evaluation.
 - [`pos-sandboxd`](apps/pos-sandboxd/README.md) implements the Linux systemd sandbox provider,
   including attempt execution, launch barriers, and recovery.
 
+To run PiglorOS for someone outside the team, see the [setup guide](docs/guides/setup-guide.md) and
+the [use guide](docs/guides/user-guide.md). At first launch the Projection stays empty after a
+Simulated Action, and a copy of an export can't be recalled.
+
 The public HTTP contract is in [`contracts/gateway/v1`](contracts/gateway/v1/README.md).
 Conformance inputs and expected records are in [`fixtures/conformance`](fixtures/conformance/README.md).
 
