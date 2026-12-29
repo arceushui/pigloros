@@ -13,11 +13,9 @@ use pos_conformance::{
     ReplayClaimV1, TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
-    factual_classification_bundle_digest, factual_event_schema_id, ArtifactClaimInputV1,
-    ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1,
-    CanonicalBytes, Capability, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventReadBounds, Hash, Plugin, PluginId,
-    RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SeqRange, TimelineId,
+    factual_classification_bundle_digest, factual_event_schema_id, CanonicalBytes, Capability,
+    ErasureContainmentGateV1, EventDraft, EventReadBounds, Hash, Plugin, PluginId, SeqRange,
+    TimelineId,
 };
 use pos_plugin_society::{decode_signal, SocietyArea};
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
@@ -59,7 +57,7 @@ use crate::executor::counterfactual::{
     },
     member_steps::{snapshot::DryRunSnapshotV1, MemberHostInputsV1},
     plan_rebuild::{
-        tests::{installed, store_file, Change, Fixture},
+        tests::{admission_of, installed, store_file, Change, Fixture},
         ResumeRefusalV1,
     },
     records::{
@@ -200,26 +198,6 @@ fn trust_policy() -> TrustPolicySnapshotV1 {
     must(TrustPolicySnapshotV1::from_canonical_cbor(&bytes))
 }
 
-fn exact_evaluation() -> ReplayClaimEvaluationV1 {
-    let claim = ErasureReplayClaimV1::Exact;
-    must(ReplayClaimEvaluatorV1::evaluate(
-        claim,
-        &[ArtifactClaimInputV1 {
-            registration: RegisteredArtifactV1::new(
-                ErasureArtifactClassV1::Export,
-                ErasureReferenceV1::from_digest([201; 32]),
-                ArtifactDataClassV1::StructuralAuditMetadata,
-                None,
-                ErasureReferenceV1::from_digest([202; 32]),
-                ArtifactOptionalityV1::Required,
-                ArtifactTransitionRuleV1::PreserveExact,
-            ),
-            current_claim: claim,
-            state: ArtifactStateV1::Retained,
-        }],
-    ))
-}
-
 /// The bindings an admission checks against the host's real records.
 fn real_bindings(admitted: &mut AdmittedInputsV1) {
     let bindings = &mut admitted.bindings;
@@ -234,16 +212,17 @@ fn real_bindings(admitted: &mut AdmittedInputsV1) {
     admitted.schema_ids = vec![vec![factual_event_schema_id(EVENT)]];
 }
 
-struct TestInputs(AdmittedInputsV1);
+/// The inputs the test commits under, with the one field its Intervention
+/// sets.
+struct TestInputs(AdmittedInputsV1, &'static str);
 
 impl MemberInputsPortV1 for TestInputs {
     fn member_inputs(&self, _: ClaimRefV1<'_>, _: u8) -> Option<MemberInputsV1> {
         Some(MemberInputsV1 {
-            admitted: self.0.clone(),
+            admission: admission_of(self.0.clone(), self.1),
             host: MemberHostInputsV1 {
                 execution_profile: execution_profile(),
                 trust_policy: trust_policy(),
-                replay_claim: exact_evaluation(),
                 bounds: DependencyGraphBoundsV1 {
                     max_nodes: 5_000,
                     max_edges: 5_000,
@@ -438,8 +417,8 @@ fn memory_lab() -> TestResult<Lab> {
 impl Lab {
     fn setup(&self, script: Script) -> Arc<MemberRunSetupV1> {
         Arc::new(MemberRunSetupV1 {
-            registries: Box::new(TestRegistries(Arc::new(script))),
-            inputs: Box::new(TestInputs(self.admitted.clone())),
+            registries: Arc::new(TestRegistries(Arc::new(script))),
+            inputs: Arc::new(TestInputs(self.admitted.clone(), FIELD)),
             timelines: Arc::clone(&self.timelines),
             tick_budget: NonZeroU64::MIN,
         })
@@ -1076,8 +1055,8 @@ async fn every_guarded_step_checks_that_no_participant_is_a_person() -> TestResu
 async fn a_member_with_inputs_and_no_registry_is_not_installed() -> TestResult {
     let lab = memory_lab()?;
     let setup = Arc::new(MemberRunSetupV1 {
-        registries: Box::new(UninstalledMemberPortsV1),
-        inputs: Box::new(TestInputs(lab.admitted.clone())),
+        registries: Arc::new(UninstalledMemberPortsV1),
+        inputs: Arc::new(TestInputs(lab.admitted.clone(), FIELD)),
         timelines: Arc::clone(&lab.timelines),
         tick_budget: NonZeroU64::MIN,
     });
@@ -1178,8 +1157,8 @@ async fn the_launch_composition_runs_the_society_areas_over_memory() -> TestResu
     });
     let timelines: Arc<RwLock<CounterfactualTimelinesV1>> = Arc::default();
     let setup = Arc::new(MemberRunSetupV1 {
-        registries: Box::new(launched.ok_or("the launch composition did not register")?),
-        inputs: Box::new(TestInputs(admitted)),
+        registries: Arc::new(launched.ok_or("the launch composition did not register")?),
+        inputs: Arc::new(TestInputs(admitted, SocietyArea::A.intervention_field())),
         timelines: Arc::clone(&timelines),
         tick_budget: NonZeroU64::MIN,
     });

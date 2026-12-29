@@ -1,10 +1,11 @@
 //! The Gateway's counterfactual state, its startup rebuild and its worker.
 //!
 //! One set holds every counterfactual Timeline and one ledger counts the open
-//! claims. Both are rebuilt from the store before the worker starts. The
-//! worker then runs each claim of the host requests Timeline that has no
-//! marker, one at a time, and waits for a wake or, while a claim is unsettled,
-//! for a doubling delay.
+//! claims. Both are rebuilt from the store before the worker starts, and the
+//! worker starts after the Local erasure driver. It then runs each claim of the
+//! host requests Timeline that has no marker, one at a time, and waits for a
+//! wake or, while a claim is unsettled, for a doubling delay. It reads no claim
+//! while an erasure has to be repeated.
 
 use std::{
     convert::Infallible,
@@ -28,7 +29,9 @@ use crate::{
     executor::counterfactual::{
         admission::InstalledAdmissionV1,
         claim_ports::{
-            member::{MemberRunSetupV1, UninstalledMemberPortsV1},
+            member::{
+                ForkRegistryPortV1, MemberInputsPortV1, MemberRunSetupV1, UninstalledMemberPortsV1,
+            },
             store::GatewayClaimStoreV1,
             GatewayClaimRunV1, StoredClaimV1,
         },
@@ -43,11 +46,13 @@ use crate::{
         rebuild::{ClassifiedClaimV1, HostClaimV1, HostClassificationV1},
         timelines::CounterfactualTimelinesV1,
     },
-    local_erasure_composition::LocalErasureStartV1,
+    local_erasure_composition::{LocalErasureDriverTaskV1, LocalErasureStartV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
     telemetry::{TaskStateV1, TaskV1, TelemetryV1},
     Gateway, GatewayAuthorization,
 };
+
+mod release;
 
 /// The most Ticks one suffix step commits, kept well inside the shutdown deadline.
 const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(15);
@@ -67,6 +72,10 @@ pub(crate) struct CounterfactualStateV1 {
     composed: Arc<AtomicBool>,
     /// What the host has installed for new requests.
     installed: Arc<dyn AdmissionInputsPortV1>,
+    /// Builds each Fork's registry.
+    registries: Arc<dyn ForkRegistryPortV1>,
+    /// Supplies each member's host inputs.
+    member_inputs: Arc<dyn MemberInputsPortV1>,
     /// How preview evidence is read.
     pub(crate) evidence: crate::preview_evidence::EvidenceSettingsV1,
 }
@@ -81,6 +90,8 @@ impl Default for CounterfactualStateV1 {
             wake: Arc::default(),
             composed: Arc::default(),
             installed: Arc::new(NoAdmissionInputsV1),
+            registries: Arc::new(UninstalledMemberPortsV1),
+            member_inputs: Arc::new(UninstalledMemberPortsV1),
             evidence: crate::preview_evidence::EvidenceSettingsV1::default(),
         }
     }
@@ -102,6 +113,17 @@ impl Drop for CounterfactualSlotV1 {
 }
 
 impl CounterfactualStateV1 {
+    /// What the members of every claim run under, committing at most
+    /// `tick_budget` Ticks in one suffix step.
+    pub(crate) fn member_setup(&self, tick_budget: NonZeroU64) -> MemberRunSetupV1 {
+        MemberRunSetupV1 {
+            registries: Arc::clone(&self.registries),
+            inputs: Arc::clone(&self.member_inputs),
+            timelines: Arc::clone(&self.timelines),
+            tick_budget,
+        }
+    }
+
     /// Whether `timeline` is a counterfactual Timeline, or the results root of
     /// an actor the session may act as. A poisoned set hides every Timeline.
     pub(crate) fn hides(
@@ -172,9 +194,7 @@ impl CounterfactualStateV1 {
     }
 
     /// The signal that wakes the worker.
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn wake_signal_for_test(&self) -> Arc<Notify> {
+    pub(crate) fn wake_signal(&self) -> Arc<Notify> {
         Arc::clone(&self.wake)
     }
 
@@ -213,6 +233,16 @@ impl Gateway {
     ) -> Self {
         self.counterfactual.installed = installed;
         self.counterfactual.composed = Arc::new(AtomicBool::new(composed));
+        self
+    }
+
+    /// This Gateway with a Local erasure composition, as the startup rebuild
+    /// records it, for a test that runs no rebuild.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_composed_for_test(self) -> Self {
+        self.counterfactual.composed.store(true, Ordering::SeqCst);
         self
     }
 
@@ -441,12 +471,7 @@ struct WorkerV1 {
 
 impl WorkerV1 {
     fn new(gateway: &Gateway, local: bool, stale: Arc<GatewayModeStaleSignalV1>) -> Self {
-        let setup = MemberRunSetupV1 {
-            registries: Box::new(UninstalledMemberPortsV1),
-            inputs: Box::new(UninstalledMemberPortsV1),
-            timelines: Arc::clone(&gateway.counterfactual.timelines),
-            tick_budget: SUFFIX_TICK_BUDGET,
-        };
+        let setup = gateway.counterfactual.member_setup(SUFFIX_TICK_BUDGET);
         Self {
             gateway: gateway.clone(),
             local,
@@ -544,7 +569,7 @@ impl WorkerV1 {
 
 impl PassesV1 for WorkerV1 {
     async fn pass(&mut self) -> PassV1 {
-        let pass = self.claims_pass().await;
+        let pass = self.gated_pass().await;
         let state = task_state(pass);
         self.gateway
             .telemetry
@@ -563,6 +588,17 @@ const fn task_state(pass: PassV1) -> TaskStateV1 {
 }
 
 impl WorkerV1 {
+    /// Run the open claims, unless an erasure has to be repeated: then read no
+    /// claim and write nothing until the last repeat's end wakes the worker.
+    ///
+    /// The gate can open but never close, so one check per pass is enough.
+    async fn gated_pass(&mut self) -> PassV1 {
+        if self.gateway.repeat_gate().closed() {
+            return PassV1::Settled;
+        }
+        self.claims_pass().await
+    }
+
     /// Run every open claim the requests Timeline holds.
     async fn claims_pass(&mut self) -> PassV1 {
         if !self.gateway.store.is_ready() {
@@ -602,7 +638,33 @@ impl CounterfactualWorkerTaskV1 {
     }
 }
 
-/// Rebuild the counterfactual state of `gateway`, then spawn its worker.
+/// A rebuilt counterfactual state whose worker has not started.
+///
+/// Starting it takes the running Local erasure driver, which binds the
+/// erasure-repeat gate, so the worker never runs before the gate exists.
+#[must_use]
+pub struct RebuiltCounterfactualV1 {
+    worker: WorkerV1,
+}
+
+impl RebuiltCounterfactualV1 {
+    /// Spawn the worker behind the repeat gate that `_driver` bound.
+    #[must_use]
+    pub fn spawn(self, _driver: &LocalErasureDriverTaskV1) -> CounterfactualWorkerTaskV1 {
+        self.spawn_unordered()
+    }
+
+    fn spawn_unordered(self) -> CounterfactualWorkerTaskV1 {
+        let wake = self.worker.gateway.counterfactual.wake_signal();
+        let telemetry = self.worker.gateway.telemetry.clone();
+        CounterfactualWorkerTaskV1 {
+            task: tokio::spawn(drive(self.worker, wake)),
+            telemetry,
+        }
+    }
+}
+
+/// Rebuild the counterfactual state of `gateway` and prepare its worker.
 ///
 /// A serve path awaits this before it serves. `erasure` says whether members
 /// can run; when they cannot, every open claim ends here. A stale write of the
@@ -610,21 +672,21 @@ impl CounterfactualWorkerTaskV1 {
 ///
 /// # Errors
 /// A [`CounterfactualStartErrorV1`] when the state cannot be rebuilt.
-pub async fn start_counterfactual_worker(
+pub async fn rebuild_counterfactual_state(
     gateway: &Gateway,
     erasure: &LocalErasureStartV1,
     mode: &GatewayModeBindingV1,
-) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
+) -> Result<RebuiltCounterfactualV1, CounterfactualStartErrorV1> {
     let local = erasure.sweep().is_some();
-    start(gateway, local, mode.stale_signal()).await
+    prepare(gateway, local, mode.stale_signal()).await
 }
 
-/// [`start_counterfactual_worker`] with its two inputs already read.
-pub(crate) async fn start(
+/// [`rebuild_counterfactual_state`] with its two inputs already read.
+async fn prepare(
     gateway: &Gateway,
     local: bool,
     stale: Arc<GatewayModeStaleSignalV1>,
-) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
+) -> Result<RebuiltCounterfactualV1, CounterfactualStartErrorV1> {
     gateway
         .counterfactual
         .composed
@@ -634,11 +696,19 @@ pub(crate) async fn start(
     if !local {
         worker.end_at_startup(claims).await?;
     }
-    let wake = Arc::clone(&gateway.counterfactual.wake);
-    Ok(CounterfactualWorkerTaskV1 {
-        task: tokio::spawn(drive(worker, wake)),
-        telemetry: gateway.telemetry.clone(),
-    })
+    Ok(RebuiltCounterfactualV1 { worker })
+}
+
+/// Rebuild and spawn at once, for a test that runs no Local erasure driver.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) async fn start(
+    gateway: &Gateway,
+    local: bool,
+    stale: Arc<GatewayModeStaleSignalV1>,
+) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
+    let prepared = prepare(gateway, local, stale).await;
+    prepared.map(RebuiltCounterfactualV1::spawn_unordered)
 }
 
 #[cfg(test)]

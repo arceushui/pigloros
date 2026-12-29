@@ -20,7 +20,8 @@ use crate::executor::counterfactual::{
     },
     held_member::tests::{admission_provenance, invalidation_of, rcf1_fields, Admitted},
     plan_rebuild::tests::{
-        ensemble_request, fork_request, installed, seed_tick, store_file, while_closed, Fixture,
+        admission_of, ensemble_request, fork_request, installed, seed_tick, store_file,
+        while_closed, Fixture,
     },
     run::{FailureAnswerV1, FailureCodeV1},
     timelines::actor_results_root,
@@ -83,7 +84,7 @@ pub fn composition(schema: Option<&str>) -> PluginComposition {
 
 fn inputs(fixture: &Fixture) -> PreForkInputsV1 {
     PreForkInputsV1 {
-        admitted: installed(&fixture.sources),
+        admission: admission_of(installed(&fixture.sources), "price"),
         installed: composition(None),
         built: composition(None),
     }
@@ -168,7 +169,7 @@ fn assert_forked(config: StoreConfig) {
     let mut fixture = claim_of(config, fork_request());
     let mut timelines = CounterfactualTimelinesV1::default();
     let given = inputs(&fixture);
-    let rebuilt = must(fixture.rebuild(0, given.admitted.clone()));
+    let rebuilt = must(fixture.rebuild(0, installed(&fixture.sources)));
     let forked = must(fork(&mut fixture, &mut timelines, 0, given.clone()));
     assert_eq!(forked.rebuilt, rebuilt);
     assert_member_timeline(&mut fixture, &timelines, 0, forked.timeline_id);
@@ -227,7 +228,7 @@ fn a_structural_composition_that_differs_is_incompatible() {
 fn a_plan_that_differs_from_the_stored_one_keeps_its_answer() {
     let fixture = fork_claim();
     let mut given = inputs(&fixture);
-    given.admitted.bindings.scheduler_digest = [0x99; 32];
+    given.admission.bindings.scheduler_digest = [0x99; 32];
     assert_refused(fixture, given, INTERNAL);
 }
 
@@ -238,7 +239,7 @@ fn a_structural_difference_decides_a_plan_that_also_differs() {
         built: composition(Some("world.observed")),
         ..inputs(&fixture)
     };
-    given.admitted.bindings.scheduler_digest = [0x99; 32];
+    given.admission.bindings.scheduler_digest = [0x99; 32];
     assert_refused(fixture, given, INCOMPATIBLE);
 }
 
@@ -580,7 +581,7 @@ fn a_resumed_member_still_has_its_pre_fork_check() {
 
     let mut differing = Resumable::changed(|_| {});
     let mut given = inputs(&differing.fixture);
-    given.admitted.bindings.scheduler_digest = [0x99; 32];
+    given.admission.bindings.scheduler_digest = [0x99; 32];
     let answer = differing.resume_with(&mut timelines, given);
     assert_eq!(answer, Err(UNEXPLAINED));
 }
