@@ -1043,7 +1043,7 @@ fn a_step_reads_large_nodes_in_parts() -> TestResult {
     let plan = plan(|_| {})?;
     let mut graph = graph_with(&plan, &[])?;
     let last = graph.nodes.last().ok_or("the graph has nodes")?.node.tick;
-    let inputs: Vec<[u8; 32]> = (0..4_096_u32)
+    let inputs: Vec<[u8; 32]> = (1..=4_096_u32)
         .map(|number| {
             let mut digest = [0; 32];
             digest[..4].copy_from_slice(&number.to_be_bytes());
