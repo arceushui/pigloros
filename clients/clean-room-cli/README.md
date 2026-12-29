@@ -32,7 +32,11 @@ erased.
 It does, in order: session, authoring context, room, Preference, OptionSpec, preview, one
 simulated action, one action that must be refused, an ordinary Fork, an adversarial Fork (a
 deliberately hostile what-if, not a forecast), a comparison, export, consent revocation and
-erasure. It prints one JSON object per line.
+erasure. It prints one JSON object per line. Each line
+but the last is one step, named in `step`. A step that was refused or got no usable answer has
+`"ok": false` and the `problem` or `error`; a step answered with an unfinished or failed result
+prints that answer, and the summary gives its status. The last line is the `goldenPath` summary, whose `steps` include the one
+that failed. (A mistake in the command itself, found before anything is sent, prints no lines.)
 
 - The **release build of the Gateway cannot run Forks**. When a Fork is refused, the walkthrough
   skips the Forks and the comparison, carries on to erasure, reports itself `failed` and ends
@@ -171,4 +175,14 @@ They start a stub Gateway on 127.0.0.1 and need the contract in `../contract` (o
 `PIGLOROS_CONTRACT`).
 
 `pigloros_client/schemas.json` is a copy of the schemas in `openapi.json` with the descriptions
-removed. A test fails when the two differ.
+removed. A test fails when the contract no longer publishes something in that copy. Members,
+operations and problem types that a later contract adds do not fail it, and
+`tests/test_later_contract.py` runs the whole suite against a copy of the contract with such
+additions.
+
+## A newer contract
+
+The client ignores answer members it does not know, explains an unknown problem type from its
+HTTP status and `retryable`, and has no command for an operation it does not know. A request file
+given with `--file` may use members newer than the client: they are sent as written, with a
+warning on stderr (so check the warning for misspellings).

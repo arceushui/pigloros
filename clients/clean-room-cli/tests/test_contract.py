@@ -19,8 +19,9 @@ class OperationTable(unittest.TestCase):
     def test_every_served_and_draft_operation_is_covered(self):
         served = {o["operationId"] for _, _, o in contract_operations() if o["x-pigloros-status"] == "served"}
         draft = {o["operationId"] for _, _, o in contract_operations() if o["x-pigloros-status"] == "draft"}
-        self.assertEqual(served, set(OPERATIONS))
-        self.assertEqual(draft, set(DRAFT_OPERATIONS))
+        # A later contract may add operations, and may start serving a draft one.
+        self.assertLessEqual(set(OPERATIONS), served)
+        self.assertLessEqual(set(DRAFT_OPERATIONS), served | draft)
 
     def test_actor_header_is_sent_exactly_where_it_is_declared(self):
         for _, _, operation in contract_operations():
@@ -32,12 +33,14 @@ class OperationTable(unittest.TestCase):
     def test_method_path_statuses_and_keys(self):
         for method, path, operation in contract_operations():
             name = operation["operationId"]
-            if name not in OPERATIONS:
+            if name in DRAFT_OPERATIONS:
                 self.assertEqual(DRAFT_OPERATIONS[name], (method, path))
+                continue
+            if name not in OPERATIONS:
                 continue
             mine = OPERATIONS[name]
             self.assertEqual((mine.method, mine.path), (method, path), name)
-            self.assertEqual(set(mine.ok), {int(s) for s in operation["responses"] if s.startswith("2")}, name)
+            self.assertLessEqual(set(mine.ok), {int(s) for s in operation["responses"] if s.startswith("2")}, name)
             keyed = any(p.get("$ref", "").endswith("/IdempotencyKey") for p in operation.get("parameters", []))
             self.assertEqual(mine.keyed, keyed, name)
             for status in mine.ok:
@@ -52,7 +55,8 @@ class OperationTable(unittest.TestCase):
 class Tables(unittest.TestCase):
     def test_every_problem_type_has_plain_words(self):
         codes = {p["code"] for p in load("problem-types.json")["problem_types"]}
-        self.assertEqual(codes, set(problems.MEANINGS))
+        # A type appended later is explained by status and retryable (test_problems).
+        self.assertLessEqual(set(problems.MEANINGS), codes)
 
     def test_schema_copy_matches_the_contract(self):
         published = OPENAPI["components"]["schemas"]
@@ -77,7 +81,32 @@ class Tables(unittest.TestCase):
                     out[key] = strip(value)
             return out
 
-        self.assertEqual(shapes.SCHEMAS, {name: strip(schema) for name, schema in published.items()})
+        theirs = {name: strip(schema) for name, schema in published.items()}
+        self.assertLessEqual(set(shapes.SCHEMAS), set(theirs))
+        for name, mine in shapes.SCHEMAS.items():
+            self.assert_still_published(mine, theirs[name], name)
+
+    def assert_still_published(self, mine, theirs, where):
+        """Equal, except for members and problem types that were added since."""
+        if isinstance(mine, dict):
+            self.assertIsInstance(theirs, dict, where)
+            self.assertLessEqual(set(mine), set(theirs), where)
+            self.assertLessEqual(set(theirs) - set(mine), {"properties", "$defs"}, where)
+            for key, value in mine.items():
+                if key in ("properties", "$defs"):
+                    self.assertLessEqual(set(value), set(theirs[key]), where)
+                    for name, sub in value.items():
+                        self.assert_still_published(sub, theirs[key][name], where + "." + name)
+                elif key == "enum" and where == "Problem.code":
+                    self.assertLessEqual(set(value), set(theirs[key]), where)
+                else:
+                    self.assert_still_published(value, theirs[key], where + "." + key)
+        elif isinstance(mine, list):
+            self.assertEqual(len(mine), len(theirs), where)
+            for index, value in enumerate(mine):
+                self.assert_still_published(value, theirs[index], "%s[%d]" % (where, index))
+        else:
+            self.assertEqual(mine, theirs, where)
 
     def test_every_example_answer_passes_the_shape_checks(self):
         files = glob.glob(str(CONTRACT / "examples" / "*.json")) + glob.glob(
@@ -91,11 +120,26 @@ class Tables(unittest.TestCase):
                 continue
             with self.subTest(path=path):
                 if response["status"] >= 400:
-                    shapes.check(shapes.SCHEMAS["Problem"], response["body"])
+                    known = dict(response["body"], code=shapes.SCHEMAS["Problem"]["properties"]["code"]["enum"][0])  # types may be appended
+                    shapes.check(shapes.SCHEMAS["Problem"], known)
                 elif name in OPERATIONS:
-                    self.assertEqual(shapes.validate(OPERATIONS[name].schema, response["body"]), response["body"])
+                    kept = shapes.validate(OPERATIONS[name].schema, response["body"])
+                    self.assert_only_drops_members(kept, response["body"])
+                    shapes.check(shapes.SCHEMAS[OPERATIONS[name].schema], kept)
                 checked += 1
         self.assertGreater(checked, 200)
+
+    def assert_only_drops_members(self, kept, sent):
+        if isinstance(kept, dict):
+            self.assertLessEqual(set(kept), set(sent))
+            for key, value in kept.items():
+                self.assert_only_drops_members(value, sent[key])
+        elif isinstance(kept, list):
+            self.assertEqual(len(kept), len(sent))
+            for a, b in zip(kept, sent):
+                self.assert_only_drops_members(a, b)
+        else:
+            self.assertEqual(kept, sent)
 
     def test_unknown_members_are_dropped_and_missing_ones_refused(self):
         body = dict(load("examples/session-local.json")["response"]["body"])
@@ -107,4 +151,5 @@ class Tables(unittest.TestCase):
     def test_unavailable_calibration_cannot_carry_a_score(self):
         body = load("examples/decision-preview-committed.json")["response"]["body"]
         hostile = dict(body, calibration=dict(body["calibration"], brier_micro=1, score=0.9))
-        self.assertEqual(shapes.validate("DecisionPreview", hostile)["calibration"], body["calibration"])
+        self.assertEqual(shapes.validate("DecisionPreview", hostile)["calibration"],
+                         shapes.validate("DecisionPreview", body)["calibration"])

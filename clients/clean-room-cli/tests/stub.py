@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pigloros_client import cli
+from pigloros_client.api import OPERATIONS, DRAFT_OPERATIONS
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = Path(os.environ.get("PIGLOROS_CONTRACT", ROOT.parent / "contract"))
@@ -33,7 +34,8 @@ OPENAPI = load("openapi.json")
 ROUTES = []
 for _path, _item in OPENAPI["paths"].items():
     for _method, _operation in _item.items():
-        if _method in ("get", "post"):
+        # Only what the client knows: a later contract's additions must not capture its requests.
+        if _operation.get("operationId") in {*OPERATIONS, *DRAFT_OPERATIONS}:
             _regex = re.sub(r"\\\{(\w+)\\\}", r"(?P<\1>[^/]+)", re.escape(_path))
             ROUTES.append((_method.upper(), re.compile(_regex + r"\Z"), _operation["operationId"]))
 

@@ -11,11 +11,13 @@ import sys
 from . import compare as comparing
 from . import export as exporting
 from .api import ProblemError
-from .errors import ClientError, UsageError, safe_text, EXIT_OK, EXIT_REFUSED, EXIT_UNFINISHED
+from .errors import ClientError, UsageError, safe_text, EXIT_OK, EXIT_REFUSED, EXIT_RETRY_LATER, EXIT_UNKNOWN, EXIT_UNFINISHED
 from .report import ADVERSARIAL_LABEL
 
 PLUGINS = ("gateway-world-actions", "society-area-a", "society-area-b", "society-area-c")
 HORIZON = 3
+# How a step that did not succeed is listed in the summary.
+FAILED_STATUS = {EXIT_REFUSED: "refused", EXIT_RETRY_LATER: "refused-for-now", EXIT_UNKNOWN: "outcome-unknown"}
 
 
 def society_id(run_id):
@@ -44,6 +46,7 @@ class Run:
     def __init__(self, context, args):
         self.client, self.out, self.args = context.client, context.out, args
         self.steps = []
+        self.current = None  # (step, operation, simulated) not yet in the summary
 
     def key(self, step):
         return "gp-%s-%s" % (self.args.run_id, step)
@@ -52,13 +55,33 @@ class Run:
         self.out.emit(operation, data, simulated=simulated, notes=notes, compact=True, step=step)
         self.record(step, status, made)
 
+    def at(self, step, operation, simulated=False):
+        """Name the step being attempted, so that a failure is reported as that step."""
+        self.current = (step, operation, simulated)
+
+    def failed(self, error):
+        """One line and one summary row for the step that did not finish."""
+        if self.current is None:
+            return
+        step, operation, simulated = self.current
+        if isinstance(error, ProblemError):
+            operation, details = error.op, {"problem": error.as_dict()}
+        elif isinstance(error, ClientError):
+            details = {"error": safe_text(error, 600)}
+        else:
+            details = {"error": "stopped by %s" % type(error).__name__}
+        self.out.emit(operation, None, simulated=simulated, compact=True, step=step, ok=False, **details)
+        self.record(step, FAILED_STATUS.get(getattr(error, "exit_code", None), "failed"))
+
     def record(self, step, status, made=None):
+        self.current = None
         row = {"step": step, "status": status}
         if made:
             row["id"] = made
         self.steps.append(row)
 
     def post(self, step, name, body, params=None, simulated=False, notes=()):
+        self.at(step, name, simulated)
         data = self.client.call(name, params, body=body, key=self.key(step)).data
         self.done(step, name, data, simulated=simulated, notes=notes,
                   made=data.get("request_id") or data.get("id") or data.get("event_id"))
@@ -72,8 +95,13 @@ class Run:
         client, args = self.client, self.args
         actor = client.actor
 
+        self.at("session", "getSession")
         session = client.call("getSession").data
         self.done("session", "getSession", session)
+        self.at("authoring-context", "getAuthoringContext")
+        context = client.call("getAuthoringContext").data
+        self.done("authoring-context", "getAuthoringContext", context)
+        self.at("room", "createScenarioRoom")
         mode = session["mode_profile"]["mode"]
         if mode not in ("local", "air-gapped"):
             self.stop("unknown execution mode, so no profile can be chosen")
@@ -81,8 +109,6 @@ class Run:
         self.check_not_revoked(session)
         consent = args.consent or self.only_consent(session)
 
-        context = client.call("getAuthoringContext").data
-        self.done("authoring-context", "getAuthoringContext", context)
         plugins = [{"plugin_id": p["plugin_id"], "version": p["version"]}
                    for p in context["admitted_plugins"] if p["plugin_id"] in PLUGINS]
         if sorted(p["plugin_id"] for p in plugins) != sorted(PLUGINS):
@@ -115,6 +141,7 @@ class Run:
             "preference": ref(preference, preference["digest"]), "option_spec": ref(options, options["digest"]),
             "profile_id": profile}, simulated=True)
         preview_id = receipt["request_id"]
+        self.at("preview-result", "getDecisionPreview", True)
         preview = client.wait("getDecisionPreview", {"preview_id": preview_id},
                               ("committed", "failed", "degraded"), args.wait_timeout, {"id": preview_id})
         self.done("preview-result", "getDecisionPreview", preview, simulated=True,
@@ -154,6 +181,7 @@ class Run:
 
     def refused_action(self, params, body):
         """A deliberately unknown catalogue: the approver must refuse it."""
+        self.at("refused-action", "submitSimulatedAction", True)
         try:
             self.client.call("submitSimulatedAction", params, body=body, key=self.key("refused-action"))
         except ProblemError as e:
@@ -195,6 +223,7 @@ class Run:
                 self.record(step, "refused")
                 break
             fork_id = receipt["request_id"]
+            self.at(step + "-result", "getFork", True)
             fork = self.client.wait("getFork", {"fork_id": fork_id}, ("complete", "incomplete", "failed", "degraded"),
                                     self.args.wait_timeout, {"id": fork_id})
             complete = fork["state"] == "complete"
@@ -211,6 +240,7 @@ class Run:
                     self.record(step, "skipped")
             self.record("comparison", "skipped")
             return
+        self.at("comparison", "compareForks", True)
         data = comparing.compare(self.client, *ids)
         self.done("comparison", "compareForks", data, simulated=True,
                   notes=["The second Fork is the " + ADVERSARIAL_LABEL])
@@ -221,6 +251,7 @@ class Run:
             if member["state"] == "evidence-missing":
                 self.record(step, "unavailable")
                 continue
+            self.at(step, "getExportMember", True)
             data = self.client.call("getExportMember",
                                     {"export_id": export_id, "member_index": member["index"]}).data
             self.done(step, "getExportMember", {"member_index": member["index"], "byte_size": len(data)},
@@ -231,11 +262,15 @@ class Run:
         receipt = self.post("export", "createExport", {
             "schema_version": 1, "include": ["events", "revisions"], "external_copy_acknowledged": True})
         export_id = receipt["request_id"]
+        self.at("export-status", "getExport")
         export = client.export(export_id)
-        self.done("export-status", "getExport", export, made=export_id)
-        if export["state"] not in ("exported", "degraded"):
+        usable = export["state"] in ("exported", "degraded")
+        self.done("export-status", "getExport", export, made=export_id,
+                  status="done" if usable else export["state"])
+        if not usable:
             self.stop("the export is %s" % export["state"])
         if self.args.save_export:
+            self.at("export-save", "saveExport", True)
             report = exporting.save(client, export_id, self.args.save_export)
             missing = report["missing"]
             self.done("export-save", "saveExport", report, simulated=True, notes=exporting.notes(report),
@@ -249,6 +284,7 @@ class Run:
         receipt = self.post("erasure", "requestErasure",
                             {"scope": "private-subject-data", "impact_acknowledged": True})
         erasure_id = receipt["request_id"]
+        self.at("erasure-status", "getErasure")
         erasure = client.wait("getErasure", {"erasure_id": erasure_id},
                               ("complete", "partial-failure", "rejected"), self.args.wait_timeout, {"id": erasure_id})
         finished = erasure["state"] in ("complete", "partial-failure")
@@ -276,8 +312,11 @@ def run(context, args):
     walk = Run(context, args)
     try:
         walk.walk()
-    except ClientError:
+    except BaseException as error:  # also an interrupt or a fault: the step must not vanish
+        walk.failed(error)
         summary(context, walk, "failed")
+        if isinstance(error, ProblemError):
+            error.reported = True  # its line is out; the summary stays last
         print("To continue safely: golden-path --run-id %s" % safe_text(args.run_id), file=sys.stderr)
         raise
     complete = all(s["status"] in ("done", "refused-as-intended") for s in walk.steps)

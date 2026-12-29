@@ -87,6 +87,8 @@ DRAFT_OPERATIONS = {
 
 
 class ProblemError(ClientError):
+    reported = False  # set once its JSON has been printed
+
     def __init__(self, op, status, code, retryable, title, detail, instance, exit_code, note=""):
         self.op, self.status, self.code, self.retryable = op, status, code, retryable
         self.title, self.detail, self.instance = title, detail, instance

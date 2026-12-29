@@ -122,13 +122,21 @@ def read_body(context, path, schema):
 
 
 def check_request(schema, body):
-    """Catch mistakes before sending. Unsupported versions fail closed here too."""
+    """Catch mistakes before sending. Unsupported versions fail closed here too.
+
+    A member this client does not know may be one a later contract added, so it is
+    sent as written, with a warning; the Gateway rejects it if it does not take it.
+    """
     try:
-        shapes.check(shapes.SCHEMAS[schema], body, "request", strict=True)
+        shapes.check(shapes.SCHEMAS[schema], body, "request")
     except shapes.VersionError as e:
         raise ClientError(safe_text(e), 7) from None
     except shapes.ShapeError as e:
         raise UsageError(safe_text(e)) from None
+    unknown = shapes.unknown_members(schema, body)
+    if unknown:
+        print("warning: this client does not know these request members; sent as written: %s"
+              % safe_text(", ".join(unknown[:5])), file=sys.stderr)
     return body
 
 
@@ -706,7 +714,8 @@ def run(argv, secrets):
     try:
         return args.func(context, args)
     except ProblemError as e:
-        context.out.emit(e.op, None, ok=False, problem=e.as_dict())
+        if not e.reported:
+            context.out.emit(e.op, None, ok=False, problem=e.as_dict())
         raise
 
 

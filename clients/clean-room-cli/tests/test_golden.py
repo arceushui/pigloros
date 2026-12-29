@@ -1,5 +1,6 @@
 """The whole walkthrough against a stub that behaves like a capable Gateway."""
 import copy
+import json
 import os
 
 from pigloros_client import blake3
@@ -135,6 +136,48 @@ class GoldenPath(StubCase):
         self.assertEqual(result.code, 9, result.err)
         statuses = {s["step"]: s["status"] for s in result.doc["data"]["steps"]}
         self.assertEqual(statuses["refused-action"], "outcome-unknown")
+
+    def assert_reported(self, result, failed):
+        """One object per line, the failed step among them and in the summary, summary last."""
+        lines = [json.loads(line) for line in result.out.splitlines()]
+        self.assertEqual(lines[-1]["operation"], "goldenPath")
+        self.assertEqual(lines[-1]["data"]["outcome"], "failed")
+        self.assertTrue(all("step" in line for line in lines[:-1]), result.out)
+        line = [d for d in lines[:-1] if d["step"] == failed][0]
+        self.assertFalse(line["ok"])
+        self.assertIn(failed, [s["step"] for s in lines[-1]["data"]["steps"] if s["status"] != "done"])
+        return line
+
+    def test_a_host_without_a_key_for_personal_data(self):
+        body = example("preference-incompatible-profile")["response"]["body"]
+        self.stub.always["createPreference"] = "preference-incompatible-profile"
+        result = self.run_cli(*ARGS)
+        self.assertEqual(result.code, 3, result.err)
+        line = self.assert_reported(result, "preference")
+        self.assertEqual(line["problem"]["detail"], body["detail"])
+        self.assertEqual([(s["step"], s["status"]) for s in result.doc["data"]["steps"]],
+                         [("session", "done"), ("authoring-context", "done"), ("room", "done"),
+                          ("preference", "refused")])
+
+    def test_every_step_that_fails_is_reported(self):
+        self.saveable_export()
+        garbled = (200, b"{", {})
+        steps = [("getSession", "session"), ("getAuthoringContext", "authoring-context"),
+                 ("createScenarioRoom", "room"), ("createPreference", "preference"),
+                 ("createOptionSpec", "option-spec"), ("createDecisionPreview", "preview"),
+                 ("getDecisionPreview", "preview-result"), ("submitSimulatedAction", "action"),
+                 ("createFork", "ordinary-fork"), ("getFork", "ordinary-fork-result"),
+                 ("listEvents", "comparison"), ("createExport", "export"), ("getExport", "export-status"),
+                 ("getExportMember", "export-member-0"), ("revokeConsent", "consent-revocation"),
+                 ("requestErasure", "erasure"), ("getErasure", "erasure-status")]
+        saved = dict(self.stub.always)
+        for operation, step in steps:
+            for reply in ("cut", garbled):
+                with self.subTest(step=step, reply=reply):
+                    self.stub.always = dict(saved, **{operation: reply})
+                    result = self.run_cli(*ARGS, retries=0)
+                    self.assertNotEqual(result.code, 0)
+                    self.assert_reported(result, step)
 
     def saveable_export(self):
         manifest = bytes.fromhex(example("export-member-bytes")["response"]["body_hex"])

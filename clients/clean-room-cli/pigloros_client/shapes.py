@@ -58,18 +58,18 @@ def _same(a, b):
     return type(a) is type(b) and a == b
 
 
-def matches(schema, value, strict, depth=0):
+def matches(schema, value, depth=0):
     try:
-        check(schema, value, strict=strict, depth=depth)
+        check(schema, value, depth=depth)
         return True
     except ShapeError:
         return False
 
 
-def check(schema, value, where="$", strict=False, depth=0):
+def check(schema, value, where="$", depth=0):
     """Raise ShapeError unless value has the shape of schema.
 
-    strict=True also enforces additionalProperties (used to check requests).
+    additionalProperties is not enforced; unknown_members() lists what is not declared.
     """
     if schema is True or schema == {}:
         return
@@ -80,7 +80,7 @@ def check(schema, value, where="$", strict=False, depth=0):
     d = depth + 1
 
     def sub(s, v, w):
-        check(s, v, w, strict, d)
+        check(s, v, w, d)
 
     if "$ref" in schema:
         sub(SCHEMAS[schema["$ref"]], value, where)
@@ -126,7 +126,7 @@ def check(schema, value, where="$", strict=False, depth=0):
             elif "items" in schema:
                 sub(schema["items"], item, "%s[%d]" % (where, i))
         if "contains" in schema:
-            found = sum(matches(schema["contains"], v, strict, d) for v in value)
+            found = sum(matches(schema["contains"], v, d) for v in value)
             if found < schema.get("minContains", 1):
                 raise ShapeError(where + ": a required item is missing")
     if isinstance(value, dict):
@@ -144,11 +144,6 @@ def check(schema, value, where="$", strict=False, depth=0):
         if "propertyNames" in schema:
             for name in value:
                 sub(schema["propertyNames"], name, where + " member name")
-        extra = schema.get("additionalProperties")
-        if strict and extra is False:
-            unknown = [n for n in value if n not in props]
-            if unknown:
-                raise ShapeError(where + ": unknown member " + unknown[0][:40])
     for s in schema.get("allOf", []):
         sub(s, value, where)
     for key in ("oneOf", "anyOf"):
@@ -165,10 +160,10 @@ def check(schema, value, where="$", strict=False, depth=0):
                     if isinstance(e, VersionError):
                         raise e
                 raise ShapeError(where + ": matches none of the allowed shapes")
-    if "not" in schema and matches(schema["not"], value, strict, d):
+    if "not" in schema and matches(schema["not"], value, d):
         raise ShapeError(where + ": has a forbidden shape")
     if "if" in schema:
-        branch = "then" if matches(schema["if"], value, strict, d) else "else"
+        branch = "then" if matches(schema["if"], value, d) else "else"
         if branch in schema:
             sub(schema[branch], value, where)
 
@@ -184,10 +179,10 @@ def _applicable(schema, value, out, depth=0):
         _applicable(s, value, out, depth + 1)
     for key in ("oneOf", "anyOf"):
         for s in schema.get(key, []):
-            if matches(s, value, False):
+            if matches(s, value):
                 _applicable(s, value, out, depth + 1)
     if "if" in schema:
-        branch = "then" if matches(schema["if"], value, False) else "else"
+        branch = "then" if matches(schema["if"], value) else "else"
         if branch in schema:
             _applicable(schema[branch], value, out, depth + 1)
 
@@ -215,3 +210,22 @@ def validate(name, value):
     """Check value against the component schema `name` and return it pruned."""
     check(SCHEMAS[name], value)
     return prune([SCHEMAS[name]], value)
+
+
+def unknown_members(name, value):
+    """Where value has members that the component schema `name` does not declare."""
+    found = []
+
+    def walk(mine, known, where):
+        if isinstance(mine, dict):
+            for key, item in mine.items():
+                if key in known:
+                    walk(item, known[key], "%s.%s" % (where, key))
+                else:
+                    found.append("%s.%s" % (where, key[:40]))
+        elif isinstance(mine, list):
+            for index, (a, b) in enumerate(zip(mine, known)):
+                walk(a, b, "%s[%d]" % (where, index))
+
+    walk(value, prune([SCHEMAS[name]], value), "request")
+    return found

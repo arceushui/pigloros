@@ -26,7 +26,7 @@ class Problems(StubCase):
                     self.assertEqual(result.code, 7 if entry["code"] == "unsupported-version" else 3, result.err)
                     shown = result.doc["problem"]
                     self.assertEqual((shown["code"], shown["status"]), (entry["code"], status))
-                    self.assertEqual(shown["meaning"], problems.MEANINGS[entry["code"]])
+                    self.assertEqual(shown["meaning"], problems.explain(entry["code"], status, False))
                     self.assertFalse(result.doc["ok"])
                     self.assertIn(entry["code"], result.err)
 
@@ -68,7 +68,7 @@ class Problems(StubCase):
                 self.assertEqual(result.doc["problem"]["detail"], body["detail"])
                 seen.add(body["code"])
         # The other registered types have no example; they are covered above.
-        self.assertEqual({e["code"] for e in REGISTRY} - seen, {
+        self.assertLessEqual(set(problems.MEANINGS) - seen, {
             "artifact-missing", "artifact-untrusted", "dependency-graph-incomplete"})
 
     def test_unsupported_answer_versions(self):

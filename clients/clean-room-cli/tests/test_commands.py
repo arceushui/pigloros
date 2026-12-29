@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 
+from pigloros_client import shapes
 from pigloros_client.api import OPERATIONS
 
 from .stub import ACTOR, ROOT, StubCase, example
@@ -22,6 +23,11 @@ SOCIETY = "01JC0GATEWAYW90S0C1ETY0001"
 
 def sent_body(name):
     return example(name)["request"]["body"]
+
+
+def known(schema, body):
+    """A published request without the members added since this client's schemas."""
+    return shapes.prune([shapes.SCHEMAS[schema]], body)
 
 
 class Commands(StubCase):
@@ -56,16 +62,26 @@ class Commands(StubCase):
         derive = sent_body("scenario-room-derive")
         self.ok("room", "derive", ROOM, "--parent-revision", str(derive["parent_revision"]), "--file",
                 self.file("d.json", derive["descriptor"]), operation="deriveScenarioRoomRevision")
-        self.assertEqual(self.stub.sent("deriveScenarioRoomRevision")[-1].json(), derive)
+        sent = self.stub.sent("deriveScenarioRoomRevision")[-1].json()  # the descriptor is sent as written
+        self.assertEqual(known("DeriveScenarioRoomRevisionRequest", sent),
+                         known("DeriveScenarioRoomRevisionRequest", derive))
         self.ok("room", "get", ROOM, "1", operation="getScenarioRoomRevision")
 
         self.ok("preference", "create", "--weight", "nature=800000", "--weight", "cost=-400000",
                 operation="createPreference")
-        self.assertEqual(self.stub.sent("createPreference")[-1].json(), sent_body("preference-create"))
+        self.assertEqual(self.stub.sent("createPreference")[-1].json(),
+                         known("CreatePreferenceRequest", sent_body("preference-create")))
         self.ok("preference", "get", "01JC0GATEWAYW9PREF0000001A", "1", operation="getPreferenceRevision")
         self.ok("option-spec", "create", "--file", self.file("o.json", sent_body("option-spec-create")),
                 operation="createOptionSpec")
         self.ok("option-spec", "get", "01JC0GATEWAYW9QPT10N00001A", "1", operation="getOptionSpecRevision")
+
+    def test_a_newer_request_member_is_sent_with_a_warning(self):
+        body = dict(sent_body("option-spec-create"), added_later=1)
+        result = self.run_cli("option-spec", "create", "--file", self.file("o.json", body))
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.stub.sent("createOptionSpec")[-1].json(), body)
+        self.assertIn("request.added_later", result.err)
 
     def test_preview_and_action(self):
         body = sent_body("decision-preview-admitted")
@@ -74,7 +90,8 @@ class Commands(StubCase):
         doc = self.ok("preview", "create", "--room", refs[0], "--preference", refs[1], "--option-spec", refs[2],
                       "--profile", "deterministic-local-v1", operation="createDecisionPreview")
         self.assertTrue(doc["simulated"])
-        self.assertEqual(self.stub.sent("createDecisionPreview")[-1].json(), body)
+        self.assertEqual(self.stub.sent("createDecisionPreview")[-1].json(),
+                         known("CreateDecisionPreviewRequest", body))
         self.stub.script["getDecisionPreview"] = ["decision-preview-admitted-not-committed"]
         doc = self.ok("preview", "get", PREVIEW, "--wait", operation="getDecisionPreview")
         self.assertEqual(doc["data"]["state"], "committed")
@@ -84,7 +101,8 @@ class Commands(StubCase):
                       "--params", "0.5", "0.25", "--observed-seq", "2", "--tick", "3",
                       operation="submitSimulatedAction")
         self.assertTrue(doc["simulated"])
-        self.assertEqual(self.stub.sent("submitSimulatedAction")[-1].json(), sent_body("simulated-action-committed"))
+        self.assertEqual(self.stub.sent("submitSimulatedAction")[-1].json(),
+                         known("SimulatedActionRequest", sent_body("simulated-action-committed")))
         action = self.file("a.json", sent_body("positive-submit-action"))
         self.assertTrue(self.ok("action", "timeline", TIMELINE, "--file", action, operation="submitAction")["simulated"])
 
@@ -151,7 +169,8 @@ class Commands(StubCase):
 
     def test_export_consent_erasure(self):
         self.ok("export", "create", "--acknowledge-external-copies", operation="createExport")
-        self.assertEqual(self.stub.sent("createExport")[-1].json(), sent_body("export-admitted"))
+        self.assertEqual(self.stub.sent("createExport")[-1].json(),
+                         known("CreateExportRequest", sent_body("export-admitted")))
         self.ok("export", "get", EXPORT, "--all", operation="getExport")
         doc = self.ok("export", "member", EXPORT, "1", operation="getExportMember")
         self.assertEqual(base64.b64decode(doc["data"]["content_base64"]).hex(),

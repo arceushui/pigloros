@@ -35,3 +35,7 @@
     `retryable` is false; the person decides.
 11. **The refused action after a lost answer.** It can never commit, but by the retry rule it
     stays unknown. *Assumed:* the rule applies; the walkthrough marks the step unknown and fails.
+12. **A success status added later.** README "Compatibility" rule 5 lets a v1 revision add a
+    response. If an existing operation then answers with a new 2xx, a client cannot know what it
+    means or whether it settled a keyed request. *Assumed:* it is not accepted as a usable
+    answer. Members and operations that are added later are not affected.
