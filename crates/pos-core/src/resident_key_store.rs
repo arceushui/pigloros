@@ -1034,6 +1034,15 @@ pub trait ResidentKeyStorePortV1 {
     /// Returns the errors of any read.
     fn resident_highest_time(&self) -> Result<WallTime, ResidentKeyStoreErrorV1>;
 
+    /// The time noted for the freeze of `request`, if one is noted.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_freeze_time(
+        &self,
+        request: ErasureReferenceV1,
+    ) -> Result<Option<WallTime>, ResidentKeyStoreErrorV1>;
+
     /// Raise the highest time to `time`. It never goes down.
     ///
     /// # Errors

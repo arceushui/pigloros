@@ -1,0 +1,23 @@
+{
+  "name": "erasure-repeat-required",
+  "operation_id": "getSession",
+  "request": {
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 503,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+      "title": "Erasure repeat required",
+      "status": 503,
+      "detail": "an erasure has to be repeated before this Gateway serves again",
+      "instance": "/v1/session",
+      "code": "erasure-repeat-required",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
