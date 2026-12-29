@@ -930,7 +930,8 @@ mod served {
 
         let actor = id(ACTOR)?;
         on_room_host(&served, move |host| {
-            host.destroy_test_person_key(actor)
+            host.assign_test_person_key(actor)
+                .and_then(|()| host.destroy_test_person_key(actor))
                 .and_then(|()| host.renew_test_person_key(actor))
                 .map_err(|error| format!("{error:?}"))
         })

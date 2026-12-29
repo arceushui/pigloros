@@ -127,7 +127,7 @@ fn unserved_problem(failure: Option<&GatewayError>) -> ProblemV1 {
         Some(GatewayError::Store(CoreError::ErasureAccessFrozen)) => {
             ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted")
         }
-        Some(GatewayError::IncompatibleProfile) => ProblemV1::new(
+        Some(GatewayError::IncompatibleProfile | GatewayError::NoResidentKeys) => ProblemV1::new(
             ProblemCodeV1::IncompatibleProfile,
             StatusCode::CONFLICT,
             "incompatible-profile",
@@ -1106,7 +1106,7 @@ mod tests {
             .admit_geo_location_with_consent(request, &token, 0)
             .await;
         assert!(
-            matches!(refusal, Err(GatewayError::IncompatibleProfile)),
+            matches!(refusal, Err(GatewayError::NoResidentKeys)),
             "{refusal:?}"
         );
         gateway.shutdown().await.test_ok()?;

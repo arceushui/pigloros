@@ -1854,6 +1854,7 @@ pub mod tests {
     /// to it through the HTTP routes.
     fn owned_root(world: &World, name: &str) -> TestResult<TimelineId> {
         let mut store = SqliteStore::open(world.path()?)?;
+        store.bind_erasure_gate(Arc::new(pos_core::ErasureContainmentGateV1::new_test_open()))?;
         let meta = TimelineMeta::root_owned(name, fork_test_actor());
         Ok(store.create_timeline_with_meta(meta)?.id())
     }

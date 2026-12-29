@@ -3902,7 +3902,7 @@ mod erasure_gate_coverage_tests {
                 [actor],
                 [
                     piglor_gateway::GatewayOperationV1::CREATE_TIMELINE,
-                    piglor_gateway::GatewayOperationV1::APPEND_SIGNAL,
+                    piglor_gateway::GatewayOperationV1::READ_EVENTS,
                 ],
             )?,
         )?;
@@ -3952,21 +3952,17 @@ mod erasure_gate_coverage_tests {
         )?;
         drop(other_process);
 
-        let signal = format!(r#"{{"entity_id":"{actor}","dimension":"trust","value":0.5}}"#);
-        let appended = tokio::task::spawn_blocking(move || {
-            exchange(
-                addr,
-                "POST",
-                &format!("/v1/timelines/{timeline}/signals"),
-                actor,
-                &signal,
-            )
+        // Without a key file every write is refused before the store is asked,
+        // so a read is what meets the stale binding.
+        let read = tokio::task::spawn_blocking(move || {
+            let events = format!("/v1/timelines/{timeline}/events");
+            exchange(addr, "GET", &events, actor, "")
         })
         .await??;
-        assert!(appended.starts_with("HTTP/1.1 503"), "{appended}");
+        assert!(read.starts_with("HTTP/1.1 503"), "{read}");
         let exit = tokio::time::timeout(Duration::from_secs(10), server)
             .await
-            .map_err(|_| "the stale signal never ended the serve loop")??;
+            .map_err(|_| "the stale read never ended the serve loop")??;
         assert_eq!(exit.err().as_deref(), Some("gateway mode binding is stale"));
         Ok(())
     }

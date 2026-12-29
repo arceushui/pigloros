@@ -2048,11 +2048,14 @@ pub enum GatewayError {
     /// current at its admission serialization point.
     #[error("action observation is stale")]
     ActionObservationStale,
-    /// The deployment cannot serve the request: the current trust policy
-    /// refuses the live execution profile a fresh action needs, or the host has
-    /// no resident key file for a person's content. Nothing was committed.
-    #[error("the live execution profile is refused or there is no resident key file")]
+    /// The current trust policy refuses the live execution profile a fresh
+    /// action needs; no approver ran and nothing was committed.
+    #[error("the current trust policy refuses the live execution profile")]
     IncompatibleProfile,
+    /// The host has no resident key file, so it takes no person's data.
+    /// Nothing was stored.
+    #[error("the host has no resident key file, so it takes no person's data")]
+    NoResidentKeys,
     /// Requested poll page is outside the Gateway bounds.
     #[error("event poll limit must be between 1 and {maximum}")]
     InvalidPageLimit { maximum: usize },
@@ -3472,7 +3475,7 @@ impl Gateway {
     /// root-Timeline ceiling.
     ///
     /// # Errors
-    /// Returns [`GatewayError::IncompatibleProfile`] on a database without a
+    /// Returns [`GatewayError::NoResidentKeys`] on a database without a
     /// person key service, and [`GatewayError::Store`] on backend failure.
     pub async fn create_timeline(
         &self,
@@ -3500,7 +3503,7 @@ impl Gateway {
     /// holds no key for it, before anything is looked up or stored.
     pub(crate) fn require_person_data(&self) -> Result<(), GatewayError> {
         if self.store.person_data_support() == PersonDataSupportV1::Refused {
-            Err(GatewayError::IncompatibleProfile)
+            Err(GatewayError::NoResidentKeys)
         } else {
             Ok(())
         }

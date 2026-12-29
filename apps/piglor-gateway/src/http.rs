@@ -1285,9 +1285,9 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ActionAuthorizationUnavailable | GatewayError::AuthorizationUnavailable => {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
-        GatewayError::IngressConflict | GatewayError::IncompatibleProfile => {
-            conflict_problem(error)
-        }
+        GatewayError::IngressConflict
+        | GatewayError::IncompatibleProfile
+        | GatewayError::NoResidentKeys => conflict_problem(error),
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
         }
@@ -1317,12 +1317,13 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
 }
 
 /// A request the current state of the Gateway refuses: a key another request
-/// holds, or a live profile the current trust policy refuses.
+/// holds, a live profile the current trust policy refuses, or a host without a
+/// resident key file.
 const fn conflict_problem(error: &GatewayError) -> ProblemShape {
-    let code = if matches!(error, GatewayError::IncompatibleProfile) {
-        ProblemCodeV1::IncompatibleProfile
-    } else {
+    let code = if matches!(error, GatewayError::IngressConflict) {
         ProblemCodeV1::IdempotencyConflict
+    } else {
+        ProblemCodeV1::IncompatibleProfile
     };
     (code, StatusCode::CONFLICT, false)
 }
@@ -2856,6 +2857,7 @@ osf_link = \"https://osf.io/example\"\n";
                 "incompatible-profile",
                 false,
             ),
+            (GatewayError::NoResidentKeys, "incompatible-profile", false),
             (GatewayError::StaleEventCursor, "append-conflict", false),
             (
                 GatewayError::ResourceUnavailable,

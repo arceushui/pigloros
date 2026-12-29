@@ -130,8 +130,9 @@ fn cell_values() -> TestResult<[[u8; 8]; 2]> {
 /// as its cell alone.
 fn content() -> TestResult<Vec<Vec<u8>>> {
     let mut values: Vec<Vec<u8>> = CONTENT.map(|value| value.as_bytes().to_vec()).to_vec();
-    values.push(location_cell()?);
+    // The cells come first: each is a part of the stored location.
     values.extend(cell_values()?.map(|cell| cell.to_vec()));
+    values.push(location_cell()?);
     Ok(values)
 }
 
