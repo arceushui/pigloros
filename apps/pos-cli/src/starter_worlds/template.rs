@@ -48,7 +48,7 @@ pub(super) struct StarterWorldTemplate {
     pub(super) body: TemplateBody,
 }
 
-/// Check whether `value` matches the gateway `DomainKey` syntax
+/// Check whether `value` matches the Gateway `DomainKey` syntax
 /// (`^[a-z][a-z0-9_.-]*$`, 1..=128 bytes).
 #[must_use]
 pub(super) fn is_domain_key(value: &str) -> bool {
@@ -60,6 +60,25 @@ pub(super) fn is_domain_key(value: &str) -> bool {
         && first.is_ascii_lowercase()
         && rest.iter().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        })
+}
+
+/// Check whether `value` is a canonical uppercase Crockford base32 ULID
+/// (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`).
+#[must_use]
+pub(super) fn is_canonical_ulid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() == 26
+        && (b'0'..=b'7').contains(&first)
+        && rest.iter().all(|byte| {
+            byte.is_ascii_digit()
+                || matches!(
+                    byte,
+                    b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'
+                )
         })
 }
 
@@ -182,7 +201,7 @@ fn parse_required_plugins(value: &StrictJsonValue) -> Result<Vec<String>, Starte
     if items.is_empty() || items.len() > MAX_REQUIRED_PLUGINS {
         return Err(StarterWorldError::new(
             "invalid-template",
-            "body.required_plugins must contain between 1 and 32 plugin identifiers",
+            "body.required_plugins must contain between 1 and 32 Plugin identifiers",
         ));
     }
     let mut plugins = Vec::with_capacity(items.len());

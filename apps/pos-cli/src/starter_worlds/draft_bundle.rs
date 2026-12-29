@@ -1,27 +1,36 @@
-//! Closed JSON Schema 2020-12 and semantic validation for `DraftBundleV1`.
+//! Closed JSON Schema 2020-12 and semantic validation for `DraftBundleV1` and
+//! Gateway v1 `Session` / `AuthoringContext` snapshots.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use jsonschema::{Retrieve, Uri, Validator};
 use serde_json::{json, Value as JsonValue};
 
 use super::{
-    bind::GatewayBindingContext,
-    template::{is_hex64, STARTER_SOURCE_KIND},
+    bind::{parse_strict_semver, GatewayBindingContext},
+    template::STARTER_SOURCE_KIND,
     StarterWorldError,
 };
 
 /// Gateway v1 `OpenAPI` document compiled into the binary for zero-network
 /// schema validation.
-const GATEWAY_OPENAPI_JSON: &str = include_str!("../../../../contracts/gateway/v1/openapi.json");
+pub(super) const GATEWAY_OPENAPI_JSON: &str =
+    include_str!("../../../../contracts/gateway/v1/openapi.json");
+/// Schema `$id` for Gateway v1 `Session`.
+const SESSION_SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:session";
+/// Schema `$id` for Gateway v1 `AuthoringContext`.
+const AUTHORING_CONTEXT_SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:authoring-context";
 /// Maximum UTF-8 byte length of a single deterministic warning string.
 const MAX_WARNING_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a participant-authored display label.
+const MAX_LABEL_BYTES: usize = 128;
 
+#[derive(Clone)]
 struct OpenApiSchemaRetriever {
-    schemas: BTreeMap<String, JsonValue>,
+    schemas: Arc<BTreeMap<String, JsonValue>>,
 }
 
 impl Retrieve for OpenApiSchemaRetriever {
@@ -34,6 +43,14 @@ impl Retrieve for OpenApiSchemaRetriever {
             .cloned()
             .ok_or_else(|| std::io::Error::other("external schema retrieval is forbidden").into())
     }
+}
+
+/// Compiled closed JSON Schema 2020-12 validators derived from the bundled
+/// Gateway v1 `OpenAPI` contract.
+pub(super) struct OpenApiValidators {
+    draft_bundle: Validator,
+    session: Validator,
+    authoring_context: Validator,
 }
 
 fn draft_bundle_schema() -> JsonValue {
@@ -81,15 +98,32 @@ fn draft_bundle_schema() -> JsonValue {
     })
 }
 
-/// Compile a closed JSON Schema 2020-12 validator for `DraftBundleV1` using
-/// schema definitions from `openapi_json`.
+fn compile_schema(
+    retriever: OpenApiSchemaRetriever,
+    schema: &JsonValue,
+) -> Result<Validator, StarterWorldError> {
+    jsonschema::draft202012::options()
+        .with_retriever(retriever)
+        .build(schema)
+        .map_err(|error| {
+            StarterWorldError::new(
+                "schema-init-failed",
+                format!("failed to compile Gateway v1 schema: {error}"),
+            )
+        })
+}
+
+/// Compile closed JSON Schema 2020-12 validators for `DraftBundleV1`,
+/// `Session`, and `AuthoringContext` using schema definitions from
+/// `openapi_json`.
 ///
 /// # Errors
-/// Returns [`StarterWorldError`] if the `OpenAPI` document cannot be parsed or
-/// does not contain the referenced Gateway v1 schemas.
-pub(super) fn build_validator_from_openapi(
+/// Returns [`StarterWorldError`] with code `schema-init-failed` if the
+/// `OpenAPI` document cannot be parsed or does not contain the referenced
+/// Gateway v1 schemas.
+pub(super) fn build_validators_from_openapi(
     openapi_json: &str,
-) -> Result<Validator, StarterWorldError> {
+) -> Result<OpenApiValidators, StarterWorldError> {
     let document: JsonValue = serde_json::from_str(openapi_json).map_err(|error| {
         StarterWorldError::new(
             "schema-init-failed",
@@ -111,53 +145,112 @@ pub(super) fn build_validator_from_openapi(
             schemas.insert(id.to_owned(), schema.clone());
         }
     }
-    jsonschema::draft202012::options()
-        .with_retriever(OpenApiSchemaRetriever { schemas })
-        .build(&draft_bundle_schema())
-        .map_err(|error| {
-            StarterWorldError::new(
-                "schema-init-failed",
-                format!("failed to compile DraftBundleV1 schema: {error}"),
-            )
-        })
+    let retriever = OpenApiSchemaRetriever {
+        schemas: Arc::new(schemas),
+    };
+    let draft_bundle = compile_schema(retriever.clone(), &draft_bundle_schema())?;
+    let session = compile_schema(retriever.clone(), &json!({ "$ref": SESSION_SCHEMA_ID }))?;
+    let authoring_context =
+        compile_schema(retriever, &json!({ "$ref": AUTHORING_CONTEXT_SCHEMA_ID }))?;
+    Ok(OpenApiValidators {
+        draft_bundle,
+        session,
+        authoring_context,
+    })
 }
 
-fn default_validator() -> Option<&'static Validator> {
-    static VALIDATOR: OnceLock<Option<Validator>> = OnceLock::new();
-    VALIDATOR
-        .get_or_init(|| build_validator_from_openapi(GATEWAY_OPENAPI_JSON).ok())
+fn default_validators() -> Option<&'static OpenApiValidators> {
+    static VALIDATORS: OnceLock<Option<OpenApiValidators>> = OnceLock::new();
+    VALIDATORS
+        .get_or_init(|| build_validators_from_openapi(GATEWAY_OPENAPI_JSON).ok())
         .as_ref()
 }
 
+fn require_validators(
+    validators: Option<&OpenApiValidators>,
+) -> Result<&OpenApiValidators, StarterWorldError> {
+    validators.ok_or_else(|| {
+        StarterWorldError::new("schema-init-failed", "Gateway v1 validator unavailable")
+    })
+}
+
+fn validate_with(
+    validators: Option<&OpenApiValidators>,
+    select: fn(&OpenApiValidators) -> &Validator,
+    value: &JsonValue,
+    code: &'static str,
+    label: &str,
+) -> Result<(), StarterWorldError> {
+    let validators = require_validators(validators)?;
+    select(validators)
+        .validate(value)
+        .map_err(|error| StarterWorldError::new(code, format!("{label} schema violation: {error}")))
+}
+
+/// Validate a Gateway v1 `Session` JSON snapshot against the compiled-in
+/// closed `OpenAPI` schema.
+///
+/// # Errors
+/// Returns [`StarterWorldError`] with code `invalid-session-context` or
+/// `schema-init-failed`.
+pub(super) fn validate_session_snapshot(value: &JsonValue) -> Result<(), StarterWorldError> {
+    validate_with(
+        default_validators(),
+        |validators| &validators.session,
+        value,
+        "invalid-session-context",
+        "Session",
+    )
+}
+
+/// Validate a Gateway v1 `AuthoringContext` JSON snapshot against the
+/// compiled-in closed `OpenAPI` schema.
+///
+/// # Errors
+/// Returns [`StarterWorldError`] with code `invalid-authoring-context` or
+/// `schema-init-failed`.
+pub(super) fn validate_authoring_context_snapshot(
+    value: &JsonValue,
+) -> Result<(), StarterWorldError> {
+    validate_with(
+        default_validators(),
+        |validators| &validators.authoring_context,
+        value,
+        "invalid-authoring-context",
+        "AuthoringContext",
+    )
+}
+
 /// Validate a `DraftBundleV1` JSON object against the closed JSON Schema
-/// 2020-12 definition, deterministic semantic bounds, and optional live
+/// 2020-12 definition, Gateway v1 admission invariants, and optional live
 /// Gateway session/authoring context.
 ///
 /// # Errors
-/// Returns [`StarterWorldError`] with code `schema-validation-failed` when any
-/// structural, provenance, bitmask, byte-length, or context binding check fails.
+/// Returns [`StarterWorldError`] with code `schema-init-failed` if the bundled
+/// schema validator is unavailable, or `schema-validation-failed` when any
+/// structural, provenance, bitmask, byte-length, admission, or context binding
+/// check fails.
 pub(super) fn validate_draft_bundle(
     bundle: &JsonValue,
     context: Option<&GatewayBindingContext>,
 ) -> Result<(), StarterWorldError> {
-    validate_draft_bundle_with(default_validator(), bundle, context)
+    validate_draft_bundle_with(default_validators(), bundle, context)
 }
 
 pub(super) fn validate_draft_bundle_with(
-    validator: Option<&Validator>,
+    validators: Option<&OpenApiValidators>,
     bundle: &JsonValue,
     context: Option<&GatewayBindingContext>,
 ) -> Result<(), StarterWorldError> {
-    let validator = validator.ok_or_else(|| {
-        StarterWorldError::new("schema-init-failed", "DraftBundleV1 validator unavailable")
-    })?;
-    validator.validate(bundle).map_err(|error| {
-        StarterWorldError::new(
-            "schema-validation-failed",
-            format!("DraftBundleV1 schema violation: {error}"),
-        )
-    })?;
+    validate_with(
+        validators,
+        |validators| &validators.draft_bundle,
+        bundle,
+        "schema-validation-failed",
+        "DraftBundleV1",
+    )?;
     check_provenance_and_warnings(bundle)?;
+    check_preference_and_options_admission(bundle)?;
     check_scenario_room_semantics(bundle, context)
 }
 
@@ -165,7 +258,7 @@ fn check_provenance_and_warnings(bundle: &JsonValue) -> Result<(), StarterWorldE
     let source_kind = bundle["source_kind"].as_str().unwrap_or_default();
     let template_digest = bundle["template_digest"].as_str();
     let digest_valid = if source_kind == STARTER_SOURCE_KIND {
-        template_digest.is_some_and(is_hex64)
+        template_digest.is_some()
     } else {
         template_digest.is_none()
     };
@@ -186,6 +279,109 @@ fn check_provenance_and_warnings(bundle: &JsonValue) -> Result<(), StarterWorldE
     Ok(())
 }
 
+fn check_preference_and_options_admission(bundle: &JsonValue) -> Result<(), StarterWorldError> {
+    let mut dimensions = BTreeSet::new();
+    for weight in bundle["preference_draft"]["weights"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let dimension = weight["dimension"].as_str().unwrap_or_default();
+        if !dimensions.insert(dimension) {
+            return Err(StarterWorldError::new(
+                "schema-validation-failed",
+                format!("duplicate Preference weight dimension: {dimension}"),
+            ));
+        }
+    }
+    for option_spec in bundle["option_spec_drafts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let mut keys = BTreeSet::new();
+        for option in option_spec["options"].as_array().into_iter().flatten() {
+            let key = option["key"].as_str().unwrap_or_default();
+            if !keys.insert(key) {
+                return Err(StarterWorldError::new(
+                    "schema-validation-failed",
+                    format!("duplicate OptionSpec option key: {key}"),
+                ));
+            }
+            if option["label"].as_str().map_or(0, str::len) > MAX_LABEL_BYTES {
+                return Err(StarterWorldError::new(
+                    "schema-validation-failed",
+                    "OptionSpec option label exceeds 128 UTF-8 bytes",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_descriptor_plugins_and_rules(descriptor: &JsonValue) -> Result<(), StarterWorldError> {
+    let mut plugin_ids = BTreeSet::new();
+    for plugin in descriptor["plugins"].as_array().into_iter().flatten() {
+        let plugin_id = plugin["plugin_id"].as_str().unwrap_or_default();
+        let version = plugin["version"].as_str().unwrap_or_default();
+        if plugin_id.contains('.') || !plugin_ids.insert(plugin_id) {
+            return Err(StarterWorldError::new(
+                "schema-validation-failed",
+                format!("invalid or duplicate Plugin identifier in descriptor: {plugin_id}"),
+            ));
+        }
+        if parse_strict_semver(version).is_none() {
+            return Err(StarterWorldError::new(
+                "schema-validation-failed",
+                format!("Plugin {plugin_id} version {version} is not strict SemVer"),
+            ));
+        }
+    }
+    let mut rule_ids = BTreeSet::new();
+    for rule in descriptor["rules"].as_array().into_iter().flatten() {
+        let rule_id = rule["rule_id"].as_str().unwrap_or_default();
+        let owner = rule_id.split('.').next().unwrap_or_default();
+        if !rule_ids.insert(rule_id) || !plugin_ids.contains(owner) {
+            return Err(StarterWorldError::new(
+                "schema-validation-failed",
+                format!("invalid or duplicate rule_id in descriptor: {rule_id}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_descriptor_participants_and_conditions(
+    descriptor: &JsonValue,
+) -> Result<(), StarterWorldError> {
+    let mut participants = BTreeSet::new();
+    for participant in descriptor["participants"].as_array().into_iter().flatten() {
+        let entity_id = participant["entity_id"].as_str().unwrap_or_default();
+        if !participants.insert(entity_id) {
+            return Err(StarterWorldError::new(
+                "schema-validation-failed",
+                format!("duplicate participant entity_id in descriptor: {entity_id}"),
+            ));
+        }
+    }
+    let mut conditions = BTreeSet::new();
+    for condition in descriptor["initial_conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let entity_id = condition["entity_id"].as_str().unwrap_or_default();
+        let dimension = condition["dimension"].as_str().unwrap_or_default();
+        if !participants.contains(entity_id) || !conditions.insert((entity_id, dimension)) {
+            return Err(StarterWorldError::new(
+                "schema-validation-failed",
+                format!("invalid or duplicate initial condition ({entity_id}, {dimension})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_scenario_room_semantics(
     bundle: &JsonValue,
     context: Option<&GatewayBindingContext>,
@@ -200,6 +396,8 @@ fn check_scenario_room_semantics(
             "scenario_room_draft.descriptor.intervention_policy reserved bits 1..=7 must be 0",
         ));
     }
+    check_descriptor_plugins_and_rules(descriptor)?;
+    check_descriptor_participants_and_conditions(descriptor)?;
     let Some(ctx) = context else {
         return Ok(());
     };
@@ -214,6 +412,7 @@ fn check_plugins_admitted(
     let admitted: BTreeSet<(&str, &str)> = ctx
         .admitted_plugins
         .iter()
+        .filter(|plugin| parse_strict_semver(&plugin.version).is_some())
         .map(|plugin| (plugin.plugin_id.as_str(), plugin.version.as_str()))
         .collect();
     for plugin in descriptor["plugins"].as_array().into_iter().flatten() {
@@ -225,7 +424,7 @@ fn check_plugins_admitted(
             return Err(StarterWorldError::new(
                 "schema-validation-failed",
                 format!(
-                    "plugin {} {} is not admitted by AuthoringContext",
+                    "Plugin {} {} is not admitted by AuthoringContext",
                     pair.0, pair.1
                 ),
             ));

@@ -3,18 +3,23 @@ use std::{collections::BTreeMap, error::Error, fs};
 use serde_json::{json, Value as JsonValue};
 
 use super::{
-    bind::{bind_template, AdmittedPlugin, BindOptions, GatewayBindingContext, SessionConsent},
+    bind::{
+        bind_template, parse_strict_semver, AdmittedPlugin, BindOptions, GatewayBindingContext,
+        SessionConsent,
+    },
     cbor::{
         encode_canonical_cbor, parse_strict_json, template_body_digest, StrictJsonValue,
         MAX_JSON_DEPTH, MAX_SAFE_JSON_INT,
     },
+    cli::MAX_CONTEXT_FILE_BYTES,
     draft_bundle::{
-        build_validator_from_openapi, validate_draft_bundle, validate_draft_bundle_with,
+        build_validators_from_openapi, validate_draft_bundle, validate_draft_bundle_with,
+        GATEWAY_OPENAPI_JSON,
     },
     find_bundled_template, handle_cli, list_gallery,
     template::{
-        is_domain_key, is_hex64, parse_and_verify_template, MAX_OPTION_SPEC_TEMPLATES,
-        MAX_REQUIRED_PLUGINS, MAX_TEMPLATE_BYTES,
+        is_canonical_ulid, is_domain_key, is_hex64, parse_and_verify_template,
+        MAX_OPTION_SPEC_TEMPLATES, MAX_REQUIRED_PLUGINS, MAX_TEMPLATE_BYTES,
     },
     StarterWorldError,
 };
@@ -29,6 +34,10 @@ const CONSENT_HIGH: &str = "01JC0GATEWAYW90C0NSENT0002";
 const CONSENT_REVOKED: &str = "01JC0GATEWAYW90C0NSENT0009";
 const BODY_A: &str = "01JC0GATEWAYF1XTVREB0DY000";
 const BODY_B: &str = "01JC0GATEWAYF1XTVREB0DY001";
+const SESSION_LOCAL_EXAMPLE: &str =
+    include_str!("../../../../contracts/gateway/v1/examples/session-local.json");
+const CONTEXT_LOCAL_EXAMPLE: &str =
+    include_str!("../../../../contracts/gateway/v1/examples/authoring-context-local.json");
 
 fn sample_context() -> GatewayBindingContext {
     GatewayBindingContext {
@@ -66,6 +75,21 @@ fn sample_context() -> GatewayBindingContext {
         ],
         world_bodies: vec![BODY_A.to_owned()],
     }
+}
+
+fn sample_gateway_snapshots() -> TestResult<(JsonValue, JsonValue)> {
+    let mut session =
+        serde_json::from_str::<JsonValue>(SESSION_LOCAL_EXAMPLE)?["response"]["body"].clone();
+    session["consents"] = json!([
+        {
+            "consent_ref": CONSENT_HIGH,
+            "state": "granted",
+            "export_permitted": true
+        }
+    ]);
+    let context =
+        serde_json::from_str::<JsonValue>(CONTEXT_LOCAL_EXAMPLE)?["response"]["body"].clone();
+    Ok((session, context))
 }
 
 fn hex_bytes(bytes: &[u8]) -> TestResult<String> {
@@ -176,7 +200,6 @@ fn strict_json_rejects_floats_negative_zero_overflow_duplicates_and_deep_nesting
         "json-depth-exceeded",
     );
 
-    // Exercise StrictJsonValue::Object directly with empty map.
     let empty_obj = StrictJsonValue::Object(BTreeMap::new());
     assert_eq!(encode_canonical_cbor(&empty_obj), vec![0xa0]);
     Ok(())
@@ -194,7 +217,6 @@ fn gallery_templates_verify_and_enforce_exact_size_bounds() -> TestResult {
     }
     assert_code(find_bundled_template("no-such-world"), "unknown-template");
 
-    // Exact 131,072-byte limit passes; 131,073 bytes fails closed.
     let base = gallery[0].raw_json.as_bytes();
     let pad = MAX_TEMPLATE_BYTES - base.len();
     let mut exact = Vec::with_capacity(MAX_TEMPLATE_BYTES);
@@ -210,70 +232,90 @@ fn gallery_templates_verify_and_enforce_exact_size_bounds() -> TestResult {
 }
 
 #[test]
-fn template_validation_rejects_malformed_headers() -> TestResult {
+fn template_validation_checks_identifiers_and_headers() -> TestResult {
     assert!(!is_domain_key(""));
     assert!(!is_domain_key("Upper"));
+    assert!(!is_domain_key("bad!char"));
+    assert!(is_domain_key(&"a".repeat(128)));
     assert!(!is_domain_key(&"a".repeat(129)));
     assert!(is_domain_key("society-area-a_1.0"));
     assert!(!is_hex64("short"));
     assert!(!is_hex64(&"A".repeat(64)));
+    assert!(is_canonical_ulid(ACTOR_A));
+    assert!(!is_canonical_ulid(""));
+    assert!(!is_canonical_ulid("81JC0GATEWAYF1XTVREACT0R00"));
+    assert!(!is_canonical_ulid("01JC0GATEWAYF1XTVREACT0R0I"));
+    assert!(!is_canonical_ulid("01jc0gatewayf1xtvreact0r00"));
 
+    assert_code(parse_and_verify_template(b"{"), "invalid-json");
     assert_code(parse_and_verify_template(b"[]"), "invalid-template");
     assert_code(
         parse_and_verify_template(br#"{"header":{},"body":{},"extra":1}"#),
         "invalid-template",
     );
+    assert_code(
+        parse_and_verify_template(br#"{"header":{},"wrong":{}}"#),
+        "invalid-template",
+    );
+    assert_code(
+        parse_and_verify_template(br#"{"header":{},"body":[]}"#),
+        "invalid-template",
+    );
 
     let valid_entry = find_bundled_template("housing-zoning-reform")?;
-    let mut raw: JsonValue = serde_json::from_str(valid_entry.raw_json)?;
+    let body_base = &serde_json::from_str::<JsonValue>(valid_entry.raw_json)?["body"];
+    assert!(parse_and_verify_template(&signed_template_bytes(body_base, "0-world")?).is_ok());
+    assert!(parse_and_verify_template(&signed_template_bytes(body_base, &"a".repeat(64))?).is_ok());
 
-    raw["header"]["template_digest"] = json!("0".repeat(64));
-    assert_code(
-        parse_and_verify_template(&serde_json::to_vec(&raw)?),
-        "template-digest-mismatch",
-    );
-
-    raw["header"]["template_digest"] = json!("not-hex");
-    assert_code(
-        parse_and_verify_template(&serde_json::to_vec(&raw)?),
-        "invalid-template",
-    );
-
-    raw["header"]["source_kind"] = json!("nl-draft");
-    assert_code(
-        parse_and_verify_template(&serde_json::to_vec(&raw)?),
-        "invalid-template",
-    );
-
-    for bad_id in ["", "BadId", "-leading", &"a".repeat(65)] {
+    for bad_header in [json!([]), json!({"schema_version": 1})] {
         let mut clone: JsonValue = serde_json::from_str(valid_entry.raw_json)?;
-        clone["header"]["template_id"] = json!(bad_id);
+        clone["header"] = bad_header;
         assert_code(
             parse_and_verify_template(&serde_json::to_vec(&clone)?),
             "invalid-template",
         );
     }
 
-    let mut non_str_id: JsonValue = serde_json::from_str(valid_entry.raw_json)?;
-    non_str_id["header"]["template_id"] = json!(123);
-    assert_code(
-        parse_and_verify_template(&serde_json::to_vec(&non_str_id)?),
-        "invalid-template",
-    );
-
-    let mut bad_ver: JsonValue = serde_json::from_str(valid_entry.raw_json)?;
-    bad_ver["header"]["schema_version"] = json!(2);
-    assert_code(
-        parse_and_verify_template(&serde_json::to_vec(&bad_ver)?),
-        "unsupported-template-version",
-    );
+    for (field, bad_val, expected_code) in [
+        ("schema_version", json!(2), "unsupported-template-version"),
+        ("template_id", json!(123), "invalid-template"),
+        ("template_id", json!(""), "invalid-template"),
+        ("template_id", json!("BadId"), "invalid-template"),
+        ("template_id", json!("-leading"), "invalid-template"),
+        ("template_id", json!("bad_char"), "invalid-template"),
+        ("template_id", json!("a".repeat(65)), "invalid-template"),
+        ("source_kind", json!(123), "invalid-template"),
+        ("source_kind", json!("nl-draft"), "invalid-template"),
+        ("template_digest", json!(123), "invalid-template"),
+        ("template_digest", json!("not-hex"), "invalid-template"),
+        (
+            "template_digest",
+            json!("0".repeat(64)),
+            "template-digest-mismatch",
+        ),
+    ] {
+        let mut clone: JsonValue = serde_json::from_str(valid_entry.raw_json)?;
+        clone["header"][field] = bad_val;
+        assert_code(
+            parse_and_verify_template(&serde_json::to_vec(&clone)?),
+            expected_code,
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn template_validation_rejects_malformed_bodies() -> TestResult {
+fn template_validation_checks_body_bounds_and_ordering() -> TestResult {
     let valid_entry = find_bundled_template("housing-zoning-reform")?;
     let body_base = &serde_json::from_str::<JsonValue>(valid_entry.raw_json)?["body"];
+
+    // Exact upper bounds: 32 required_plugins and 8 option_spec_templates pass.
+    let mut exact_max = body_base.clone();
+    exact_max["required_plugins"] = json!((0..MAX_REQUIRED_PLUGINS)
+        .map(|idx| format!("p{idx:02}"))
+        .collect::<Vec<_>>());
+    exact_max["option_spec_templates"] = json!(vec![json!({}); MAX_OPTION_SPEC_TEMPLATES]);
+    assert!(parse_and_verify_template(&signed_template_bytes(&exact_max, "exact-max")?).is_ok());
 
     let cases: Vec<(&str, JsonValue)> = vec![
         ("required_plugins", json!("gateway-world-actions")),
@@ -290,6 +332,10 @@ fn template_validation_rejects_malformed_bodies() -> TestResult {
             "required_plugins",
             json!(["society-area-b", "society-area-a"]),
         ),
+        (
+            "required_plugins",
+            json!(["society-area-a", "society-area-a"]),
+        ),
         ("preference_template", json!([])),
         ("option_spec_templates", json!({})),
         ("option_spec_templates", json!([])),
@@ -298,6 +344,7 @@ fn template_validation_rejects_malformed_bodies() -> TestResult {
             json!(vec![json!({}); MAX_OPTION_SPEC_TEMPLATES + 1]),
         ),
         ("option_spec_templates", json!(["not-an-object"])),
+        ("scenario_room_template", json!([])),
     ];
 
     for (field, replacement) in cases {
@@ -308,6 +355,45 @@ fn template_validation_rejects_malformed_bodies() -> TestResult {
             "invalid-template",
         );
     }
+    Ok(())
+}
+
+#[test]
+fn gateway_context_validates_schemas_and_principal_identity() -> TestResult {
+    let (session, context) = sample_gateway_snapshots()?;
+    let session_bytes = serde_json::to_vec(&session)?;
+    let context_bytes = serde_json::to_vec(&context)?;
+
+    let parsed = GatewayBindingContext::from_gateway_json(&session_bytes, &context_bytes)?;
+    assert_eq!(parsed.actor_entity_ids, vec![ACTOR_A]);
+    assert_eq!(parsed.governance_record_id.as_deref(), Some(GOVERNANCE));
+
+    assert_code(
+        GatewayBindingContext::from_gateway_json(b"{", &context_bytes),
+        "invalid-session-context",
+    );
+    assert_code(
+        GatewayBindingContext::from_gateway_json(b"{}", &context_bytes),
+        "invalid-session-context",
+    );
+    assert_code(
+        GatewayBindingContext::from_gateway_json(&session_bytes, b"{"),
+        "invalid-authoring-context",
+    );
+    assert_code(
+        GatewayBindingContext::from_gateway_json(&session_bytes, b"{}"),
+        "invalid-authoring-context",
+    );
+
+    let mut other_principal_context = context;
+    other_principal_context["id"] = json!("01JC0GATEWAYW90PR1NC1PA1B2");
+    assert_code(
+        GatewayBindingContext::from_gateway_json(
+            &session_bytes,
+            &serde_json::to_vec(&other_principal_context)?,
+        ),
+        "principal-mismatch",
+    );
     Ok(())
 }
 
@@ -332,20 +418,7 @@ fn bind_resolves_gallery_and_actor_governance_rules() -> TestResult {
         );
     }
 
-    assert_code(
-        GatewayBindingContext::from_gateway_json(b"{", b"{}"),
-        "invalid-session-context",
-    );
-    assert_code(
-        GatewayBindingContext::from_gateway_json(
-            br#"{"principal":{"entity_ids":[]},"consents":[]}"#,
-            b"{",
-        ),
-        "invalid-authoring-context",
-    );
-
     let entry = find_bundled_template("housing-zoning-reform")?;
-
     let mut multi_actor = sample_context();
     multi_actor.actor_entity_ids = vec![ACTOR_A.to_owned(), ACTOR_B.to_owned()];
     assert_code(
@@ -389,8 +462,57 @@ fn bind_resolves_gallery_and_actor_governance_rules() -> TestResult {
 }
 
 #[test]
-fn bind_enforces_consent_and_semver_plugin_rules() -> TestResult {
+fn parse_strict_semver_checks_boundaries() {
+    assert!(parse_strict_semver("999999999.0.0").is_some());
+    for bad in [
+        "",
+        "1",
+        "1.2",
+        ".1.0",
+        "1..0",
+        "1.0.",
+        "01.0.0",
+        "1000000000.0.0",
+        "1.2.3.4",
+        "1.a.0",
+    ] {
+        assert!(
+            parse_strict_semver(bad).is_none(),
+            "expected None for {bad}"
+        );
+    }
+}
+
+#[test]
+fn bind_enforces_consent_rules() -> TestResult {
     let entry = find_bundled_template("housing-zoning-reform")?;
+
+    let mut dup_consent = sample_context();
+    dup_consent.consents.push(SessionConsent {
+        consent_ref: CONSENT_LOW.to_owned(),
+        state: "granted".to_owned(),
+        export_permitted: false,
+    });
+    assert!(bind_template(
+        &entry.template,
+        &dup_consent,
+        &BindOptions {
+            strict_single_consent: true,
+            ..BindOptions::default()
+        },
+    )
+    .is_ok());
+
+    let mut bad_ulid_consent = sample_context();
+    bad_ulid_consent.consents.push(SessionConsent {
+        consent_ref: "01jc0gatewayw90c0nsent0002".to_owned(),
+        state: "granted".to_owned(),
+        export_permitted: true,
+    });
+    assert_code(
+        bind_template(&entry.template, &bad_ulid_consent, &BindOptions::default()),
+        "invalid-session-context",
+    );
 
     let mut multi_consent = sample_context();
     multi_consent.consents.push(SessionConsent {
@@ -448,7 +570,12 @@ fn bind_enforces_consent_and_semver_plugin_rules() -> TestResult {
         ),
         "missing-consent",
     );
+    Ok(())
+}
 
+#[test]
+fn bind_enforces_semver_plugin_rules() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
     let mut semver_ctx = sample_context();
     for version in ["1.2.0", "1.10.0", "01.99.0", "9.9", "9.9.9.9", "9.a.0"] {
         semver_ctx.admitted_plugins.push(AdmittedPlugin {
@@ -474,10 +601,11 @@ fn bind_enforces_consent_and_semver_plugin_rules() -> TestResult {
 }
 
 #[test]
-fn bind_enforces_world_body_and_unknown_placeholder_rules() -> TestResult {
+fn bind_enforces_world_body_placeholder_and_policy_rules() -> TestResult {
     let entry = find_bundled_template("housing-zoning-reform")?;
     let raw_doc: JsonValue = serde_json::from_str(entry.raw_json)?;
 
+    // Undeclared plugin placeholder.
     let mut undeclared_body = raw_doc["body"].clone();
     undeclared_body["scenario_room_template"]["descriptor"]["plugins"][0]["version"] =
         json!("$ADMITTED_PLUGIN_VERSION:unlisted-plugin");
@@ -488,15 +616,85 @@ fn bind_enforces_world_body_and_unknown_placeholder_rules() -> TestResult {
         "undeclared-plugin-placeholder",
     );
 
-    let mut unknown_body = raw_doc["body"].clone();
-    unknown_body["option_spec_templates"][0]["options"][0]["label"] = json!("$UNKNOWN_TOKEN");
-    let unknown_tpl =
-        parse_and_verify_template(&signed_template_bytes(&unknown_body, "unknown-ph")?)?;
+    // Malformed $ADMITTED_PLUGIN_VERSION suffix and object-key placeholder fail as unknown-placeholder.
+    for bad_token in [
+        "$UNKNOWN_TOKEN",
+        "$ADMITTED_PLUGIN_VERSION:",
+        "$ADMITTED_PLUGIN_VERSION:BAD",
+    ] {
+        let mut unknown_body = raw_doc["body"].clone();
+        unknown_body["option_spec_templates"][0]["options"][0]["label"] = json!(bad_token);
+        let unknown_tpl =
+            parse_and_verify_template(&signed_template_bytes(&unknown_body, "unknown-ph")?)?;
+        assert_code(
+            bind_template(&unknown_tpl, &sample_context(), &BindOptions::default()),
+            "unknown-placeholder",
+        );
+    }
+
+    let mut bad_key_body = raw_doc["body"].clone();
+    bad_key_body["preference_template"]["$BAD_KEY"] = json!(1);
+    let bad_key_tpl = parse_and_verify_template(&signed_template_bytes(&bad_key_body, "bad-key")?)?;
     assert_code(
-        bind_template(&unknown_tpl, &sample_context(), &BindOptions::default()),
+        bind_template(&bad_key_tpl, &sample_context(), &BindOptions::default()),
         "unknown-placeholder",
     );
 
+    // Hardcoded undeclared plugin fails closed even if admitted by the host.
+    let mut hardcoded_plugin_body = raw_doc["body"].clone();
+    hardcoded_plugin_body["required_plugins"] =
+        json!(["gateway-world-actions", "society-area-a", "society-area-b"]);
+    hardcoded_plugin_body["scenario_room_template"]["descriptor"]["plugins"][3]["version"] =
+        json!("0.1.0");
+    let hardcoded_plugin_tpl =
+        parse_and_verify_template(&signed_template_bytes(&hardcoded_plugin_body, "hard-plug")?)?;
+    assert_code(
+        bind_template(
+            &hardcoded_plugin_tpl,
+            &sample_context(),
+            &BindOptions::default(),
+        ),
+        "undeclared-plugin-placeholder",
+    );
+
+    // Hardcoded non-export consent fails closed when require_export_permitted is set.
+    let mut hardcoded_consent_body = raw_doc["body"].clone();
+    hardcoded_consent_body["scenario_room_template"]["descriptor"]["privacy_export_ref"] =
+        json!(CONSENT_LOW);
+    let hardcoded_consent_tpl = parse_and_verify_template(&signed_template_bytes(
+        &hardcoded_consent_body,
+        "hard-cons",
+    )?)?;
+    assert_code(
+        bind_template(
+            &hardcoded_consent_tpl,
+            &sample_context(),
+            &BindOptions {
+                require_export_permitted: true,
+                ..BindOptions::default()
+            },
+        ),
+        "missing-consent",
+    );
+
+    // Bound template failing DraftBundleV1 schema validation fails closed.
+    let mut bad_schema_body = raw_doc["body"].clone();
+    bad_schema_body["preference_template"]["schema_version"] = json!(2);
+    let bad_schema_tpl =
+        parse_and_verify_template(&signed_template_bytes(&bad_schema_body, "bad-schema")?)?;
+    assert_code(
+        bind_template(&bad_schema_tpl, &sample_context(), &BindOptions::default()),
+        "schema-validation-failed",
+    );
+    Ok(())
+}
+
+#[test]
+fn bind_enforces_world_body_rules() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
+    let raw_doc: JsonValue = serde_json::from_str(entry.raw_json)?;
+
+    // World body resolution: sole, empty, ambiguous, explicit valid, explicit invalid.
     let mut wb_body = raw_doc["body"].clone();
     wb_body["scenario_room_template"]["descriptor"]["participants"]
         .as_array_mut()
@@ -549,11 +747,31 @@ fn bind_enforces_world_body_and_unknown_placeholder_rules() -> TestResult {
 }
 
 #[test]
-fn draft_bundle_validator_enforces_schema_provenance_bits_and_context() -> TestResult {
-    assert_code(build_validator_from_openapi("{"), "schema-init-failed");
-    assert_code(build_validator_from_openapi("{}"), "schema-init-failed");
+fn draft_bundle_validator_enforces_schema_provenance_and_bounds() -> TestResult {
+    assert_code(build_validators_from_openapi("{"), "schema-init-failed");
+    assert_code(build_validators_from_openapi("{}"), "schema-init-failed");
     assert_code(
-        build_validator_from_openapi(r#"{"components":{"schemas":{}}}"#),
+        build_validators_from_openapi(r#"{"components":{"schemas":{"NoId":{}}}}"#),
+        "schema-init-failed",
+    );
+
+    let mut missing_session: JsonValue = serde_json::from_str(GATEWAY_OPENAPI_JSON)?;
+    missing_session["components"]["schemas"]
+        .as_object_mut()
+        .ok_or("schemas map")?
+        .remove("Session");
+    assert_code(
+        build_validators_from_openapi(&serde_json::to_string(&missing_session)?),
+        "schema-init-failed",
+    );
+
+    let mut missing_ctx: JsonValue = serde_json::from_str(GATEWAY_OPENAPI_JSON)?;
+    missing_ctx["components"]["schemas"]
+        .as_object_mut()
+        .ok_or("schemas map")?
+        .remove("AuthoringContext");
+    assert_code(
+        build_validators_from_openapi(&serde_json::to_string(&missing_ctx)?),
         "schema-init-failed",
     );
 
@@ -567,7 +785,6 @@ fn draft_bundle_validator_enforces_schema_provenance_bits_and_context() -> TestR
     );
     assert!(validate_draft_bundle(&base_bundle, None).is_ok());
 
-    // Closed schema rejects unknown top-level field.
     let mut extra = base_bundle.clone();
     extra["unexpected"] = json!(true);
     assert_code(
@@ -575,7 +792,6 @@ fn draft_bundle_validator_enforces_schema_provenance_bits_and_context() -> TestR
         "schema-validation-failed",
     );
 
-    // Provenance digest coupling.
     let mut starter_no_digest = base_bundle.clone();
     starter_no_digest["template_digest"] = JsonValue::Null;
     assert_code(
@@ -595,30 +811,169 @@ fn draft_bundle_validator_enforces_schema_provenance_bits_and_context() -> TestR
         "schema-validation-failed",
     );
 
-    // Warning UTF-8 byte ceiling (100 4-byte emoji = 400 bytes > 256 bytes, though <= 256 chars).
-    let mut ok_warning = base_bundle.clone();
-    ok_warning["warnings"] = json!(["stripped-external-url"]);
-    assert!(validate_draft_bundle(&ok_warning, None).is_ok());
+    // Exact 256 UTF-8 byte warning passes; 257-byte multi-byte warning fails.
+    let mut exact_warn = base_bundle.clone();
+    exact_warn["warnings"] = json!(["a".repeat(256)]);
+    assert!(validate_draft_bundle(&exact_warn, None).is_ok());
 
-    let mut wide_warning = base_bundle.clone();
-    wide_warning["warnings"] = json!(["\u{1F600}".repeat(100)]);
+    let mut over_warn = base_bundle.clone();
+    over_warn["warnings"] = json!([format!("{}a", "\u{1F600}".repeat(64))]);
     assert_code(
-        validate_draft_bundle(&wide_warning, None),
+        validate_draft_bundle(&over_warn, None),
         "schema-validation-failed",
     );
 
-    // Reserved intervention_policy bits 1..=7 must be zero.
-    let mut bad_policy = base_bundle.clone();
+    let mut bad_policy = base_bundle;
     bad_policy["scenario_room_draft"]["descriptor"]["intervention_policy"] = json!(2);
     assert_code(
         validate_draft_bundle(&bad_policy, None),
         "schema-validation-failed",
     );
+    Ok(())
+}
 
-    // Context semantic rejections: unadmitted plugin, wrong governance, revoked consent,
-    // unauthorized persona, unknown world-body.
+#[test]
+fn draft_bundle_validator_enforces_admission_and_context_invariants() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
+    let ctx = sample_context();
+    let base_bundle = bind_template(&entry.template, &ctx, &BindOptions::default())?;
+
+    // Exact 128 UTF-8 byte label passes; 132-byte multi-byte label (33 chars <= 128) fails.
+    let mut exact_label = base_bundle.clone();
+    exact_label["option_spec_drafts"][0]["options"][0]["label"] = json!("a".repeat(128));
+    assert!(validate_draft_bundle(&exact_label, None).is_ok());
+
+    let mut over_label = base_bundle.clone();
+    over_label["option_spec_drafts"][0]["options"][0]["label"] = json!("\u{1F600}".repeat(33));
+    assert_code(
+        validate_draft_bundle(&over_label, None),
+        "schema-validation-failed",
+    );
+
+    // Duplicate preference dimension and duplicate option key.
+    let mut dup_dim = base_bundle.clone();
+    let first_weight = dup_dim["preference_draft"]["weights"][0].clone();
+    dup_dim["preference_draft"]["weights"]
+        .as_array_mut()
+        .ok_or("weights")?
+        .push(first_weight);
+    assert_code(
+        validate_draft_bundle(&dup_dim, None),
+        "schema-validation-failed",
+    );
+
+    let mut dup_opt = base_bundle.clone();
+    let first_opt = dup_opt["option_spec_drafts"][0]["options"][0].clone();
+    dup_opt["option_spec_drafts"][0]["options"]
+        .as_array_mut()
+        .ok_or("options")?
+        .push(first_opt);
+    assert_code(
+        validate_draft_bundle(&dup_opt, None),
+        "schema-validation-failed",
+    );
+
+    // Plugin ID with dot, duplicate plugin ID, non-strict SemVer, duplicate rule, unknown rule owner.
+    let mut dot_plugin = base_bundle.clone();
+    dot_plugin["scenario_room_draft"]["descriptor"]["plugins"][0]["plugin_id"] =
+        json!("gateway.world.actions");
+    assert_code(
+        validate_draft_bundle(&dot_plugin, None),
+        "schema-validation-failed",
+    );
+
+    let mut dup_plugin = base_bundle.clone();
+    let first_plugin = dup_plugin["scenario_room_draft"]["descriptor"]["plugins"][0].clone();
+    dup_plugin["scenario_room_draft"]["descriptor"]["plugins"]
+        .as_array_mut()
+        .ok_or("plugins")?
+        .push(first_plugin);
+    assert_code(
+        validate_draft_bundle(&dup_plugin, None),
+        "schema-validation-failed",
+    );
+
+    let mut leading_zero_ver = base_bundle.clone();
+    leading_zero_ver["scenario_room_draft"]["descriptor"]["plugins"][0]["version"] =
+        json!("01.0.0");
+    assert_code(
+        validate_draft_bundle(&leading_zero_ver, None),
+        "schema-validation-failed",
+    );
+
+    let mut dup_rule = base_bundle.clone();
+    let first_rule = dup_rule["scenario_room_draft"]["descriptor"]["rules"][0].clone();
+    dup_rule["scenario_room_draft"]["descriptor"]["rules"]
+        .as_array_mut()
+        .ok_or("rules")?
+        .push(first_rule);
+    assert_code(
+        validate_draft_bundle(&dup_rule, None),
+        "schema-validation-failed",
+    );
+
+    let mut orphan_rule = base_bundle;
+    orphan_rule["scenario_room_draft"]["descriptor"]["rules"][0]["rule_id"] =
+        json!("unlisted-plugin.param");
+    assert_code(
+        validate_draft_bundle(&orphan_rule, None),
+        "schema-validation-failed",
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_bundle_validator_enforces_participant_and_condition_invariants() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
+    let ctx = sample_context();
+    let base_bundle = bind_template(&entry.template, &ctx, &BindOptions::default())?;
+
+    // Duplicate participant, unknown condition entity, duplicate condition pair.
+    let mut dup_part = base_bundle.clone();
+    let first_part = dup_part["scenario_room_draft"]["descriptor"]["participants"][0].clone();
+    dup_part["scenario_room_draft"]["descriptor"]["participants"]
+        .as_array_mut()
+        .ok_or("participants")?
+        .push(first_part);
+    assert_code(
+        validate_draft_bundle(&dup_part, None),
+        "schema-validation-failed",
+    );
+
+    let mut orphan_cond = base_bundle.clone();
+    orphan_cond["scenario_room_draft"]["descriptor"]["initial_conditions"][0]["entity_id"] =
+        json!(ACTOR_B);
+    assert_code(
+        validate_draft_bundle(&orphan_cond, None),
+        "schema-validation-failed",
+    );
+
+    let mut dup_cond = base_bundle;
+    let first_cond = dup_cond["scenario_room_draft"]["descriptor"]["initial_conditions"][0].clone();
+    dup_cond["scenario_room_draft"]["descriptor"]["initial_conditions"]
+        .as_array_mut()
+        .ok_or("conditions")?
+        .push(first_cond);
+    assert_code(
+        validate_draft_bundle(&dup_cond, None),
+        "schema-validation-failed",
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_bundle_validator_enforces_context_invariants() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
+    let ctx = sample_context();
+    let base_bundle = bind_template(&entry.template, &ctx, &BindOptions::default())?;
+
+    // Context semantic rejections.
     let mut bad_plugin_ctx = ctx.clone();
     bad_plugin_ctx.admitted_plugins.pop();
+    bad_plugin_ctx.admitted_plugins.push(AdmittedPlugin {
+        plugin_id: "society-area-c".to_owned(),
+        version: "01.0.0".to_owned(),
+    });
     assert_code(
         validate_draft_bundle(&base_bundle, Some(&bad_plugin_ctx)),
         "schema-validation-failed",
@@ -658,52 +1013,50 @@ fn draft_bundle_validator_enforces_schema_provenance_bits_and_context() -> TestR
 }
 
 #[test]
-fn cli_handles_all_subcommands_flags_and_usage_errors() -> TestResult {
+fn cli_handles_all_subcommands_flags_and_errors() -> TestResult {
     let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
     assert!(handle_cli(&args(&["list"])).is_ok());
     assert!(handle_cli(&args(&["list", "--json"])).is_ok());
     assert!(handle_cli(&args(&["list", "--bogus"])).is_err());
     assert!(handle_cli(&args(&["show", "housing-zoning-reform"])).is_ok());
+    assert!(handle_cli(&args(&["show", "no-such-world"])).is_err());
     assert!(handle_cli(&args(&["show"])).is_err());
     assert!(handle_cli(&args(&["unknown"])).is_err());
 
     let dir = tempfile::tempdir()?;
+    let dir_str = dir.path().to_str().ok_or("UTF-8 dir path")?;
     let tpl_path = dir.path().join("template.json");
     let entry = find_bundled_template("community-rule-change")?;
     fs::write(&tpl_path, entry.raw_json)?;
     let tpl_str = tpl_path.to_str().ok_or("UTF-8 path")?;
 
+    let oversized_tpl = dir.path().join("oversized.json");
+    fs::write(&oversized_tpl, vec![b' '; MAX_TEMPLATE_BYTES + 1])?;
+    let oversized_tpl_str = oversized_tpl.to_str().ok_or("UTF-8 oversized path")?;
+
     assert!(handle_cli(&args(&["verify", tpl_str])).is_ok());
     assert!(handle_cli(&args(&["verify"])).is_err());
     assert!(handle_cli(&args(&["verify", "/nonexistent/template.json"])).is_err());
+    assert!(handle_cli(&args(&["verify", dir_str])).is_err());
+    let over_err = handle_cli(&args(&["verify", oversized_tpl_str])).err();
+    assert!(over_err
+        .as_ref()
+        .is_some_and(|err| err.to_string().contains("template-too-large")));
 
+    let (session, context) = sample_gateway_snapshots()?;
     let session_path = dir.path().join("session.json");
     let context_path = dir.path().join("context.json");
-    fs::write(
-        &session_path,
-        serde_json::to_vec(&json!({
-            "principal": { "entity_ids": [ACTOR_A] },
-            "consents": [
-                { "consent_ref": CONSENT_HIGH, "state": "granted", "export_permitted": true }
-            ]
-        }))?,
-    )?;
-    fs::write(
-        &context_path,
-        serde_json::to_vec(&json!({
-            "governance_record_id": GOVERNANCE,
-            "admitted_plugins": [
-                { "plugin_id": "gateway-world-actions", "version": "0.1.0" },
-                { "plugin_id": "society-area-a", "version": "0.1.0" },
-                { "plugin_id": "society-area-b", "version": "0.1.0" },
-                { "plugin_id": "society-area-c", "version": "0.1.0" }
-            ],
-            "world_bodies": [BODY_A]
-        }))?,
-    )?;
+    let bad_json_path = dir.path().join("bad.json");
+    let huge_ctx_path = dir.path().join("huge-ctx.json");
+    fs::write(&session_path, serde_json::to_vec(&session)?)?;
+    fs::write(&context_path, serde_json::to_vec(&context)?)?;
+    fs::write(&bad_json_path, b"{")?;
+    fs::write(&huge_ctx_path, vec![b' '; MAX_CONTEXT_FILE_BYTES + 1])?;
     let session_str = session_path.to_str().ok_or("UTF-8 session path")?;
     let context_str = context_path.to_str().ok_or("UTF-8 context path")?;
+    let bad_json_str = bad_json_path.to_str().ok_or("UTF-8 bad path")?;
+    let huge_ctx_str = huge_ctx_path.to_str().ok_or("UTF-8 huge path")?;
 
     assert!(handle_cli(&args(&[
         "bind",
@@ -722,14 +1075,61 @@ fn cli_handles_all_subcommands_flags_and_usage_errors() -> TestResult {
         "--strict-single-consent",
     ]))
     .is_ok());
-    assert!(handle_cli(&args(&["bind"])).is_err());
-    assert!(handle_cli(&args(&["bind", "civic-trust-misinformation"])).is_err());
-    assert!(handle_cli(&args(&["bind", "civic-trust-misinformation", "--session"])).is_err());
-    assert!(handle_cli(&args(&[
-        "bind",
-        "civic-trust-misinformation",
-        "--unknown-flag"
-    ]))
-    .is_err());
+
+    for bad_bind in [
+        vec!["bind"],
+        vec!["bind", "civic-trust-misinformation"],
+        vec!["bind", "civic-trust-misinformation", "--session"],
+        vec!["bind", "civic-trust-misinformation", "--context"],
+        vec!["bind", "civic-trust-misinformation", "--actor"],
+        vec!["bind", "civic-trust-misinformation", "--consent"],
+        vec!["bind", "civic-trust-misinformation", "--world-body"],
+        vec!["bind", "civic-trust-misinformation", "--unknown-flag"],
+        vec![
+            "bind",
+            "no-such-world",
+            "--session",
+            session_str,
+            "--context",
+            context_str,
+        ],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            "/nonexistent/session.json",
+            "--context",
+            context_str,
+        ],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            session_str,
+            "--context",
+            "/nonexistent/context.json",
+        ],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            huge_ctx_str,
+            "--context",
+            context_str,
+        ],
+        vec![
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            bad_json_str,
+            "--context",
+            context_str,
+        ],
+    ] {
+        assert!(
+            handle_cli(&args(&bad_bind)).is_err(),
+            "expected err for {bad_bind:?}"
+        );
+    }
     Ok(())
 }

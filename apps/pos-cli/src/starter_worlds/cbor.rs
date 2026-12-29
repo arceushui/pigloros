@@ -287,3 +287,31 @@ pub(super) fn template_body_digest(body: &StrictJsonValue) -> String {
     hasher.update(&canonical);
     hasher.finalize().to_hex().to_string()
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod cbor_tests {
+    use std::fmt;
+
+    use serde::de::Visitor as _;
+
+    use super::{ParseState, StrictNode};
+
+    struct Expected<'a>(&'a StrictNode<'a>);
+
+    impl fmt::Display for Expected<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.expecting(formatter)
+        }
+    }
+
+    #[test]
+    fn strict_node_visitor_reports_expected_description() {
+        let mut state = ParseState::default();
+        let node = StrictNode {
+            state: &mut state,
+            depth: 0,
+        };
+        assert_eq!(Expected(&node).to_string(), "strict integer-only JSON");
+    }
+}

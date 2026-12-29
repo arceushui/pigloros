@@ -1,15 +1,20 @@
 //! Offline CLI handler for `pos starter-worlds`.
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs::File, io::Read as _, path::Path};
 
+use serde::Serialize;
 use serde_json::json;
 
 use super::{
     bind::{bind_template, BindOptions, GatewayBindingContext},
     find_bundled_template, list_gallery,
-    template::parse_and_verify_template,
-    StarterWorldError,
+    template::{parse_and_verify_template, MAX_TEMPLATE_BYTES},
+    GalleryEntry, StarterWorldError,
 };
+
+/// Maximum accepted byte size for offline Gateway `Session` and
+/// `AuthoringContext` JSON snapshot files (1 MiB).
+pub(super) const MAX_CONTEXT_FILE_BYTES: usize = 1_048_576;
 
 const USAGE: &str = "\
 Usage: pos starter-worlds list [--json]
@@ -31,13 +36,13 @@ pub(super) fn handle_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn cmd_list(args: &[String]) -> Result<(), Box<dyn Error>> {
-    let as_json = match args {
-        [] => false,
-        [flag] if flag == "--json" => true,
-        _ => return Err(USAGE.into()),
-    };
-    let gallery = list_gallery()?;
+fn write_pretty_json(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    serde_json::to_string_pretty(value)
+        .map(|rendered| output_stdout!("{rendered}"))
+        .map_err(Into::into)
+}
+
+fn render_gallery(gallery: &[GalleryEntry], as_json: bool) -> Result<(), Box<dyn Error>> {
     if as_json {
         let items: Vec<_> = gallery
             .iter()
@@ -52,19 +57,29 @@ fn cmd_list(args: &[String]) -> Result<(), Box<dyn Error>> {
                 })
             })
             .collect();
-        output_stdout!("{}", serde_json::to_string_pretty(&items)?);
-    } else {
-        for entry in gallery {
-            output_stdout!(
-                "{}\t{}\t{}\t{}",
-                entry.template.header.template_id,
-                entry.template.header.source_kind,
-                entry.template.header.template_digest,
-                entry.title
-            );
-        }
+        return write_pretty_json(&items);
+    }
+    for entry in gallery {
+        output_stdout!(
+            "{}\t{}\t{}\t{}",
+            entry.template.header.template_id,
+            entry.template.header.source_kind,
+            entry.template.header.template_digest,
+            entry.title
+        );
     }
     Ok(())
+}
+
+fn cmd_list(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let as_json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => return Err(USAGE.into()),
+    };
+    list_gallery()
+        .map_err(Into::into)
+        .and_then(|gallery| render_gallery(&gallery, as_json))
 }
 
 fn cmd_show(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -76,17 +91,41 @@ fn cmd_show(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn read_bounded_file(path: &Path, label: &str) -> Result<Vec<u8>, StarterWorldError> {
-    fs::read(path).map_err(|error| {
+fn read_bounded_file(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+    too_large_code: &'static str,
+) -> Result<Vec<u8>, StarterWorldError> {
+    let file = File::open(path).map_err(|error| {
         StarterWorldError::new("io-error", format!("failed to read {label}: {error}"))
-    })
+    })?;
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|error| {
+        StarterWorldError::new("io-error", format!("failed to read {label}: {error}"))
+    })?;
+    if bytes.len() > max_bytes {
+        return Err(StarterWorldError::new(
+            too_large_code,
+            format!("{label} exceeds maximum {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [path] = args else {
         return Err(USAGE.into());
     };
-    let bytes = read_bounded_file(Path::new(path), path)?;
+    let bytes = read_bounded_file(
+        Path::new(path),
+        path,
+        MAX_TEMPLATE_BYTES,
+        "template-too-large",
+    )?;
     let verified = parse_and_verify_template(&bytes)?;
     output_stdout!(
         "verified {}\t{}\t{}",
@@ -104,7 +143,14 @@ fn take_value<'a>(args: &'a [String], index: &mut usize) -> Result<&'a str, Box<
         .ok_or_else(|| USAGE.into())
 }
 
-fn cmd_bind(args: &[String]) -> Result<(), Box<dyn Error>> {
+struct BindCliArgs<'a> {
+    template_id: &'a str,
+    session_file: &'a str,
+    context_file: &'a str,
+    options: BindOptions,
+}
+
+fn parse_bind_args(args: &[String]) -> Result<BindCliArgs<'_>, Box<dyn Error>> {
     let [template_id, rest @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -130,11 +176,30 @@ fn cmd_bind(args: &[String]) -> Result<(), Box<dyn Error>> {
     let (Some(session_file), Some(context_file)) = (session_path, context_path) else {
         return Err(USAGE.into());
     };
-    let entry = find_bundled_template(template_id)?;
-    let session_bytes = read_bounded_file(Path::new(session_file), session_file)?;
-    let context_bytes = read_bounded_file(Path::new(context_file), context_file)?;
+    Ok(BindCliArgs {
+        template_id,
+        session_file,
+        context_file,
+        options,
+    })
+}
+
+fn cmd_bind(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let parsed = parse_bind_args(args)?;
+    let entry = find_bundled_template(parsed.template_id)?;
+    let session_bytes = read_bounded_file(
+        Path::new(parsed.session_file),
+        parsed.session_file,
+        MAX_CONTEXT_FILE_BYTES,
+        "context-too-large",
+    )?;
+    let context_bytes = read_bounded_file(
+        Path::new(parsed.context_file),
+        parsed.context_file,
+        MAX_CONTEXT_FILE_BYTES,
+        "context-too-large",
+    )?;
     let ctx = GatewayBindingContext::from_gateway_json(&session_bytes, &context_bytes)?;
-    let bundle = bind_template(&entry.template, &ctx, &options)?;
-    output_stdout!("{}", serde_json::to_string_pretty(&bundle)?);
-    Ok(())
+    let bundle = bind_template(&entry.template, &ctx, &parsed.options)?;
+    write_pretty_json(&bundle)
 }

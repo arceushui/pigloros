@@ -97,12 +97,9 @@ fn open_host(store: &str) -> TestResult<ErasureExecutionHostV1> {
     )?)
 }
 
-fn bind_mode(
-    host: &mut ErasureExecutionHostV1,
-    mode: GatewayModeProfileIdV1,
-) -> TestResult<GatewayModeBindingV1> {
+fn bind_local_mode(host: &mut ErasureExecutionHostV1) -> TestResult<GatewayModeBindingV1> {
     Ok(bind_gateway_mode_v1(
-        mode,
+        GatewayModeProfileIdV1::Local,
         GatewayServeCompositionV1 {
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             owntracks_owner_key: None,
@@ -115,9 +112,9 @@ fn bind_mode(
     )?)
 }
 
-fn provision(store: &str, mode: GatewayModeProfileIdV1) -> TestResult {
+fn provision_local(store: &str) -> TestResult {
     let document = setup_document();
-    bind_mode(&mut open_host(store)?, mode)?;
+    bind_local_mode(&mut open_host(store)?)?;
     let parsed = LocalPrincipalProvisionV1::from_toml(&document)?;
     provision_on_host(&mut open_host(store)?, &parsed)?;
     let actor = EntityId::from_ulid(ACTOR.parse()?);
@@ -148,9 +145,9 @@ struct RunningGateway {
 }
 
 impl RunningGateway {
-    fn start(store: &str, mode: GatewayModeProfileIdV1) -> TestResult<Self> {
+    fn start_local(store: &str) -> TestResult<Self> {
         let mut host = open_host(store)?;
-        let binding = bind_mode(&mut host, mode)?;
+        let binding = bind_local_mode(&mut host)?;
         host.assign_test_person_key(EntityId::from_ulid(ACTOR.parse()?))?;
         let runtime = tokio::runtime::Runtime::new()?;
         let listener = runtime.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
@@ -290,23 +287,20 @@ fn commit_and_verify_bundle(
     Ok(())
 }
 
-fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> TestResult {
+#[test]
+fn all_curated_starter_worlds_commit_via_gateway_v1_in_local_mode() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = dir.path().join("store.sqlite");
     let store_str = store.to_str().ok_or("UTF-8 store path")?;
-    provision(store_str, mode)?;
-    let gateway = RunningGateway::start(store_str, mode)?;
+    provision_local(store_str)?;
+    let gateway = RunningGateway::start_local(store_str)?;
 
     let (status, session) = gateway.call(Method::GET, "/v1/session", None, None)?;
     assert_eq!(status, StatusCode::OK, "session: {session}");
     let (status, context) = gateway.call(Method::GET, "/v1/authoring-context", None, None)?;
     assert_eq!(status, StatusCode::OK, "context: {context}");
-    let expected_mode = match mode {
-        GatewayModeProfileIdV1::Local => "local",
-        GatewayModeProfileIdV1::AirGapped => "air-gapped",
-    };
-    assert_eq!(session["mode_profile"]["mode"], expected_mode);
-    assert_eq!(context["mode_profile"]["mode"], expected_mode);
+    assert_eq!(session["mode_profile"]["mode"], "local");
+    assert_eq!(context["mode_profile"]["mode"], "local");
 
     let session_file = dir.path().join("session.json");
     let context_file = dir.path().join("context.json");
@@ -329,17 +323,7 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
         let template_id = item["template_id"].as_str().ok_or("template_id")?;
         let digest = item["template_digest"].as_str().ok_or("template_digest")?;
 
-        let bind_out = Command::new(env!("CARGO_BIN_EXE_pos"))
-            .args([
-                "starter-worlds",
-                "bind",
-                template_id,
-                "--session",
-                session_arg,
-                "--context",
-                context_arg,
-            ])
-            .output()?;
+        let bind_out = run_bind(template_id, session_arg, context_arg)?;
         assert!(
             bind_out.status.success(),
             "bind {template_id} failed: {}",
@@ -356,11 +340,6 @@ fn verify_all_starter_worlds_against_gateway(mode: GatewayModeProfileIdV1) -> Te
         commit_and_verify_bundle(&gateway, idx, template_id, &bundle)?;
     }
     Ok(())
-}
-
-#[test]
-fn all_curated_starter_worlds_commit_via_gateway_v1_in_local_mode() -> TestResult {
-    verify_all_starter_worlds_against_gateway(GatewayModeProfileIdV1::Local)
 }
 
 fn run_bind(

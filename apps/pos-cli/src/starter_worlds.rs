@@ -122,8 +122,7 @@ fn find_bundled_template(template_id: &str) -> Result<GalleryEntry, StarterWorld
                 format!("unknown starter world template: {template_id}"),
             )
         })?;
-    let template = parse_and_verify_template(spec.raw_json.as_bytes())?;
-    Ok(GalleryEntry {
+    parse_and_verify_template(spec.raw_json.as_bytes()).map(|template| GalleryEntry {
         title: spec.title,
         summary: spec.summary,
         raw_json: spec.raw_json,

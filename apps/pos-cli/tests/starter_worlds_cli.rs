@@ -8,6 +8,11 @@ use serde_json::{json, Value};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+const SESSION_LOCAL_EXAMPLE: &str =
+    include_str!("../../../contracts/gateway/v1/examples/session-local.json");
+const CONTEXT_LOCAL_EXAMPLE: &str =
+    include_str!("../../../contracts/gateway/v1/examples/authoring-context-local.json");
+
 fn run_pos(args: &[&str]) -> TestResult<(bool, String, String)> {
     let output = Command::new(env!("CARGO_BIN_EXE_pos"))
         .args(args)
@@ -30,32 +35,19 @@ fn starter_worlds_list_show_verify_and_bind_work_offline() -> TestResult {
     let dir = tempfile::tempdir()?;
     let session_path = dir.path().join("session.json");
     let context_path = dir.path().join("context.json");
-    fs::write(
-        &session_path,
-        serde_json::to_vec(&json!({
-            "principal": { "entity_ids": ["01JC0GATEWAYF1XTVREACT0R00"] },
-            "consents": [
-                {
-                    "consent_ref": "01JC0GATEWAYW90C0NSENT0001",
-                    "state": "granted",
-                    "export_permitted": true
-                }
-            ]
-        }))?,
-    )?;
-    fs::write(
-        &context_path,
-        serde_json::to_vec(&json!({
-            "governance_record_id": "01JC0GATEWAYW90G0VERNANCE1",
-            "admitted_plugins": [
-                { "plugin_id": "gateway-world-actions", "version": "0.1.0" },
-                { "plugin_id": "society-area-a", "version": "0.1.0" },
-                { "plugin_id": "society-area-b", "version": "0.1.0" },
-                { "plugin_id": "society-area-c", "version": "0.1.0" }
-            ],
-            "world_bodies": ["01JC0GATEWAYF1XTVREB0DY000"]
-        }))?,
-    )?;
+    let mut session_body =
+        serde_json::from_str::<Value>(SESSION_LOCAL_EXAMPLE)?["response"]["body"].clone();
+    session_body["consents"] = json!([
+        {
+            "consent_ref": "01JC0GATEWAYW90C0NSENT0001",
+            "state": "granted",
+            "export_permitted": true
+        }
+    ]);
+    let context_body =
+        serde_json::from_str::<Value>(CONTEXT_LOCAL_EXAMPLE)?["response"]["body"].clone();
+    fs::write(&session_path, serde_json::to_vec(&session_body)?)?;
+    fs::write(&context_path, serde_json::to_vec(&context_body)?)?;
     let session_arg = session_path.to_str().ok_or("UTF-8 session path")?;
     let context_arg = context_path.to_str().ok_or("UTF-8 context path")?;
 
