@@ -363,8 +363,6 @@ impl Gateway {
         let (authority, registry) = self
             .simulated_action_gated(&authorization, &request)
             .await?;
-        self.require_person_data()
-            .map_err(SimulatedActionErrorV1::Gateway)?;
         let composed = registry.is_some();
         let outcome = self
             .admit_simulated_action(&authorization, authority, registry, request)
@@ -380,8 +378,18 @@ impl Gateway {
         request: &SimulatedActionRequestV1,
     ) -> Result<(SimulatedPermitV1, Option<Arc<PluginRegistry>>), SimulatedActionErrorV1> {
         let authority = self.simulated_action_permit(authorization, request).await?;
-        let registry = self.simulated_action_gate()?;
+        let registry = self.person_simulated_action_gate()?;
         Ok((authority, registry))
+    }
+
+    /// The action gate, on a database that takes what a person writes.
+    fn person_simulated_action_gate(
+        &self,
+    ) -> Result<Option<Arc<PluginRegistry>>, SimulatedActionErrorV1> {
+        let registry = self.simulated_action_gate()?;
+        self.require_person_data()
+            .map_err(SimulatedActionErrorV1::Gateway)?;
+        Ok(registry)
     }
 
     /// Step 4: the action decision under the authority commit fence.

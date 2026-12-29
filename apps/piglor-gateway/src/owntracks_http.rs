@@ -109,6 +109,20 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
     }
 }
 
+/// The answer for a location whose Timeline an erasure froze, or that the
+/// host takes no person's data for.
+fn refused_problem(error: &GatewayError) -> ProblemV1 {
+    if matches!(error, GatewayError::Store(_)) {
+        ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted")
+    } else {
+        ProblemV1::new(
+            ProblemCodeV1::IncompatibleProfile,
+            StatusCode::CONFLICT,
+            "incompatible-profile",
+        )
+    }
+}
+
 /// The problem of a location that was not served: a consent or erasure refusal
 /// is final, anything else is worth retrying.
 fn unserved_problem(failure: Option<&GatewayError>) -> ProblemV1 {
@@ -124,14 +138,11 @@ fn unserved_problem(failure: Option<&GatewayError>) -> ProblemV1 {
             StatusCode::FORBIDDEN,
             "forbidden",
         ),
-        Some(GatewayError::Store(CoreError::ErasureAccessFrozen)) => {
-            ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted")
-        }
-        Some(GatewayError::IncompatibleProfile | GatewayError::NoResidentKeys) => ProblemV1::new(
-            ProblemCodeV1::IncompatibleProfile,
-            StatusCode::CONFLICT,
-            "incompatible-profile",
-        ),
+        Some(
+            error @ (GatewayError::Store(CoreError::ErasureAccessFrozen)
+            | GatewayError::IncompatibleProfile
+            | GatewayError::NoResidentKeys),
+        ) => refused_problem(error),
         _ => ProblemV1::new(
             ProblemCodeV1::TemporarilyUnavailable,
             StatusCode::SERVICE_UNAVAILABLE,

@@ -111,9 +111,16 @@ impl From<RoomStoreErrorV1> for RoomSourcesErrorV1 {
     fn from(error: RoomStoreErrorV1) -> Self {
         match error {
             RoomStoreErrorV1::NotFound => Self::NotFound,
-            RoomStoreErrorV1::Deleted => Self::Erased,
-            _ => Self::Unreadable,
+            other => unread_room(&other),
         }
+    }
+}
+
+const fn unread_room(error: &RoomStoreErrorV1) -> RoomSourcesErrorV1 {
+    if matches!(error, RoomStoreErrorV1::Deleted) {
+        RoomSourcesErrorV1::Erased
+    } else {
+        RoomSourcesErrorV1::Unreadable
     }
 }
 

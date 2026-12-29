@@ -341,9 +341,9 @@ impl OpenedDataHoldsV1 {
     fn release(&self, timeline: TimelineId, stop: &Arc<AtomicBool>) {
         let mut held = self.held();
         let mut runs = held.remove(&timeline).unwrap_or_default();
-        if let Some(position) = runs.iter().position(|run| Arc::ptr_eq(run, stop)) {
-            runs.swap_remove(position);
-        }
+        let position = runs.iter().position(|run| Arc::ptr_eq(run, stop));
+        let released = position.map(|position| runs.swap_remove(position));
+        drop(released);
         if !runs.is_empty() {
             held.insert(timeline, runs);
         }

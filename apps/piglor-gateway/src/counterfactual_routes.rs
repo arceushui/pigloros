@@ -422,11 +422,7 @@ impl Gateway {
             .counterfactual
             .take_slot(Ulid::from_bytes(acting.principal_id))
             .map_err(CounterfactualErrorV1::Quota)?;
-        if !self.counterfactual.composed() {
-            return Err(CounterfactualErrorV1::NotComposed);
-        }
-        self.require_person_data()
-            .map_err(CounterfactualErrorV1::Gateway)?;
+        self.require_person_counterfactuals()?;
         let (permit, committed) = self
             .claimed_or_admitted(permit, &acting, idempotency_key, request)
             .await?;
@@ -447,6 +443,16 @@ impl Gateway {
             request_digest: committed.content.request_digest(),
             profile_digest: committed.claim.profile_digest,
         })
+    }
+
+    /// Refuse a commit without the composed routes, or on a database that
+    /// takes nothing a person writes.
+    fn require_person_counterfactuals(&self) -> Result<(), CounterfactualErrorV1> {
+        if !self.counterfactual.composed() {
+            return Err(CounterfactualErrorV1::NotComposed);
+        }
+        self.require_person_data()
+            .map_err(CounterfactualErrorV1::Gateway)
     }
 
     /// Read one Fork under its decision's `permit`.

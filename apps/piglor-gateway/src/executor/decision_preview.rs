@@ -686,8 +686,19 @@ fn stored_inputs(
     host: &mut ErasureExecutionHostV1,
     claim: &PreviewClaimV1,
 ) -> PreviewResult<Option<RecommendationV1>> {
-    // A room whose content is gone is an erased input, also for an entity
-    // that didn't make it.
+    if room_is_erased(host, claim) {
+        return Ok(None);
+    }
+    let (preference, option_spec) = named_revisions(host, claim)?;
+    preference
+        .zip(option_spec)
+        .map(|(preference, option_spec)| recommendation(&preference, &option_spec))
+        .transpose()
+}
+
+/// Whether the content of the claim's room is gone: an erased input, also for
+/// an entity that didn't make the room.
+fn room_is_erased(host: &mut ErasureExecutionHostV1, claim: &PreviewClaimV1) -> bool {
     let room = &claim.request.scenario_room;
     let read = bound_revision::<RoomStoreErrorV1>(
         host,
@@ -695,9 +706,17 @@ fn stored_inputs(
         room.revision.get(),
         room.digest,
     );
-    if matches!(read, Err(RoomStoreErrorV1::Deleted)) {
-        return Ok(None);
-    }
+    matches!(read, Err(RoomStoreErrorV1::Deleted))
+}
+
+/// The preference and option revisions that the claim names.
+fn named_revisions(
+    host: &mut ErasureExecutionHostV1,
+    claim: &PreviewClaimV1,
+) -> PreviewResult<(
+    Option<GatewayRevisionRecordV1>,
+    Option<GatewayRevisionRecordV1>,
+)> {
     let preference = stored_revision(
         host,
         GatewayRevisionKindV1::Preference,
@@ -710,10 +729,7 @@ fn stored_inputs(
         &claim.request.option_spec,
         claim.actor_entity_id,
     )?;
-    preference
-        .zip(option_spec)
-        .map(|(preference, option_spec)| recommendation(&preference, &option_spec))
-        .transpose()
+    Ok((preference, option_spec))
 }
 
 /// The `pigloros.match-score.v1` Recommendation of two stored revisions.

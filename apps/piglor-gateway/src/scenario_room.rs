@@ -65,6 +65,20 @@ impl From<RoomFailureV1> for ProblemV1 {
     }
 }
 
+/// The answer for a room that is not there: deleted when its content is gone,
+/// else not found.
+const fn absent_room(error: &RoomStoreErrorV1) -> (ProblemCodeV1, StatusCode, &'static str) {
+    if matches!(error, RoomStoreErrorV1::Deleted) {
+        (ProblemCodeV1::Deleted, StatusCode::GONE, "deleted")
+    } else {
+        (
+            ProblemCodeV1::NotFoundOrUnavailable,
+            StatusCode::NOT_FOUND,
+            "not found or unavailable",
+        )
+    }
+}
+
 impl From<RoomStoreErrorV1> for ProblemV1 {
     fn from(error: RoomStoreErrorV1) -> Self {
         use ProblemCodeV1 as Code;
@@ -75,12 +89,7 @@ impl From<RoomStoreErrorV1> for ProblemV1 {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "the room names no governance record of this host",
             ),
-            RoomStoreErrorV1::NotFound => (
-                Code::NotFoundOrUnavailable,
-                StatusCode::NOT_FOUND,
-                "not found or unavailable",
-            ),
-            RoomStoreErrorV1::Deleted => (Code::Deleted, StatusCode::GONE, "deleted"),
+            error @ (RoomStoreErrorV1::NotFound | RoomStoreErrorV1::Deleted) => absent_room(&error),
             RoomStoreErrorV1::StaleParent => (
                 Code::AppendConflict,
                 StatusCode::CONFLICT,
@@ -538,23 +547,31 @@ impl Gateway {
                 self.recorded_denial(&authorization, pending).await,
             ));
         }
-        self.require_person_data().map_err(RoomFailureV1::Gateway)?;
         let actor = permit
             .decision()
             .map(crate::GatewayAuthorizationDecision::actor_entity_id);
-        // A creation gives its maker a key, without which no room of theirs
-        // can be stored.
+        let outcome = self.person_room_operation(operation, actor).await;
+        drop(permit);
+        outcome
+    }
+
+    /// Run a room write on a database that takes what a person writes. A
+    /// creation gives its maker a key, without which no room of theirs can be
+    /// stored.
+    async fn person_room_operation(
+        &self,
+        operation: RoomOperationV1,
+        actor: Option<EntityId>,
+    ) -> Result<RoomOutcomeV1, RoomFailureV1> {
+        self.require_person_data().map_err(RoomFailureV1::Gateway)?;
         if let (Some(maker), RoomOperationV1::Create { .. }) = (actor, &operation) {
             self.assign_person_key(maker)
                 .await
                 .map_err(RoomFailureV1::Gateway)?;
         }
-        let outcome = self
-            .telemetry
+        self.telemetry
             .commit(self.room_operation(operation, actor))
-            .await;
-        drop(permit);
-        outcome
+            .await
     }
 
     /// Create revision 1 of a room under the `permit` of its decision.

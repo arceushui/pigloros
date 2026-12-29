@@ -82,6 +82,28 @@ pub struct RecordedGraphProgressV1 {
     open: Option<(CounterfactualBasisV1, RecordedGraphScanV1)>,
 }
 
+impl RecordedGraphProgressV1 {
+    fn keep_unfinished(
+        &mut self,
+        checked: &Result<bool, StepFailureV1>,
+        basis: CounterfactualBasisV1,
+        scan: RecordedGraphScanV1,
+    ) {
+        if *checked != Ok(true) {
+            self.open = Some((basis, scan));
+        }
+    }
+}
+
+/// Whether the recorded digest is the published one, which it must be.
+fn published_digest(recorded: [u8; 32], published: Hash) -> Result<bool, StepFailureV1> {
+    if Hash::from_bytes(recorded) == published {
+        Ok(true)
+    } else {
+        Err(StepFailureV1::Terminal(INCOMPLETE))
+    }
+}
+
 impl Default for RecordedGraphProgressV1 {
     fn default() -> Self {
         Self {
@@ -881,26 +903,43 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         ports: &P,
         progress: &mut RecordedGraphProgressV1,
     ) -> Result<bool, StepFailureV1> {
-        let (basis, mut scan) = match progress.open.take() {
-            Some(open) => open,
-            None => (
+        let (basis, mut scan) = self.open_check(ports, progress)?;
+        let checked = self.checked_part(ports, &basis, &mut scan);
+        progress.keep_unfinished(&checked, basis, scan);
+        checked
+    }
+
+    /// The basis and graph of the check that `progress` holds, else those of a
+    /// new one.
+    fn open_check<P: CounterfactualStorePortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        progress: &mut RecordedGraphProgressV1,
+    ) -> Result<(CounterfactualBasisV1, RecordedGraphScanV1), StepFailureV1> {
+        match progress.open.take() {
+            Some(open) => Ok(open),
+            None => Ok((
                 self.current_basis(ports)?,
                 RecordedGraphScanV1::new(progress.step_rows),
-            ),
-        };
-        let published = basis.facts.dependency_graph_digest;
-        let checked = self
-            .verify_digest(ports, published, &mut scan)
-            .and_then(|done| {
-                if done {
-                    self.unchanged_basis(ports, &basis)?;
-                }
-                Ok(done)
-            });
-        if checked != Ok(true) {
-            progress.open = Some((basis, scan));
+            )),
         }
-        checked
+    }
+
+    /// Read the next part of the graph and, once it is whole, compare the
+    /// basis with the one of the first part.
+    fn checked_part<P: CounterfactualStorePortV1 + CounterfactualDependencyReadPortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        basis: &CounterfactualBasisV1,
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<bool, StepFailureV1> {
+        let published = basis.facts.dependency_graph_digest;
+        self.verify_digest(ports, published, scan).and_then(|done| {
+            if done {
+                self.unchanged_basis(ports, basis)?;
+            }
+            Ok(done)
+        })
     }
 
     fn current_basis<P: CounterfactualStorePortV1 + ?Sized>(
@@ -941,11 +980,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         )
         .scan_recorded_graph(self.request.plan, scan)
         .map_err(|error| recorded_read_failure(&error))?;
-        match recorded {
-            None => Ok(false),
-            Some(digest) if Hash::from_bytes(digest) == published => Ok(true),
-            Some(_) => Err(StepFailureV1::Terminal(INCOMPLETE)),
-        }
+        recorded.map_or(Ok(false), |digest| published_digest(digest, published))
     }
 
     /// Commit at most `tick_budget` more Ticks of an admitted generation.

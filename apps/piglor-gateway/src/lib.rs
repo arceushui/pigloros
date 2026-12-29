@@ -3330,11 +3330,9 @@ impl Gateway {
         token: &ConsentCapabilityToken,
         now_secs: u64,
     ) -> Result<GeoLocationAdmissionOutcome, GatewayError> {
-        self.require_person_data()?;
         let consent_timeline_guard = self.lock_consent_timeline(request.timeline()).await;
         let timeline_head = self
-            .store
-            .location_writer_head(request.timeline(), request.entity())
+            .person_writer_head(request.timeline(), request.entity())
             .await?;
         self.consent_authority.validate_on_timeline(
             request.timeline(),
@@ -3363,11 +3361,10 @@ impl Gateway {
             return Ok(OwnTracksIngressResult::RateLimited);
         };
         let request = (*prepared).into_admission_request();
-        self.require_person_data()?;
         let timeline = request.timeline();
         let entity = request.entity();
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
-        let timeline_head = self.store.location_writer_head(timeline, entity).await?;
+        let timeline_head = self.person_writer_head(timeline, entity).await?;
         self.consent_authority
             .validate_location_subject_on_timeline(timeline, entity, timeline_head.as_u64(), 0)?;
         let admitting = self.store.admit_geo_location(request);
@@ -3482,8 +3479,7 @@ impl Gateway {
         name: &str,
         owner: Option<operation::AdmittedActorV1>,
     ) -> Result<Timeline, GatewayError> {
-        self.require_person_data()?;
-        let root_count = self.store.root_count(self.limits.max_timelines).await?;
+        let root_count = self.person_root_count().await?;
         if root_count >= self.limits.max_timelines {
             return Err(GatewayError::TimelineLimitReached {
                 maximum: self.limits.max_timelines,
@@ -3497,6 +3493,24 @@ impl Gateway {
         let mut timeline = self.telemetry.commit(created).await?;
         timeline.meta.name = Some(name.to_owned());
         Ok(timeline)
+    }
+
+    /// The head that a location of `subject` on `timeline` is written after,
+    /// on a database that takes it.
+    async fn person_writer_head(
+        &self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, GatewayError> {
+        self.require_person_data()?;
+        Ok(self.store.location_writer_head(timeline, subject).await?)
+    }
+
+    /// The root Timelines a new one adds to, on a database that takes what a
+    /// person writes.
+    async fn person_root_count(&self) -> Result<usize, GatewayError> {
+        self.require_person_data()?;
+        Ok(self.store.root_count(self.limits.max_timelines).await?)
     }
 
     /// Refuse a request that stores what a person wrote on a database that
@@ -4079,12 +4093,8 @@ impl Gateway {
         request: HumanActionRequest<'_>,
         authorization: Arc<GatewayAuthorization>,
     ) -> Result<AdmittedAction, GatewayError> {
-        let timeline = match parse_timeline_id(request.timeline_id)
-            .and_then(|timeline| self.client_timeline(timeline))
-        {
-            Ok(timeline) => timeline,
-            Err(error) => return Err(error),
-        };
+        let timeline = parse_timeline_id(request.timeline_id)
+            .and_then(|timeline| self.client_timeline(timeline))?;
         let fence = self.current_fence(&authorization).await;
         let maximum = self.limits.max_events_per_timeline;
         let admitted = match fence.authorize(
@@ -4354,6 +4364,14 @@ impl Gateway {
             .and_then(|timeline| parse_entity_id(entity_id).map(|entity| (timeline, entity)))?;
         let draft = draft_signal(entity, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
+        self.append_client_draft(timeline, draft).await
+    }
+
+    async fn append_client_draft(
+        &self,
+        timeline: TimelineId,
+        draft: EventDraft,
+    ) -> Result<Event, GatewayError> {
         self.require_client_write(timeline).await?;
         self.append_draft(timeline, draft).await
     }

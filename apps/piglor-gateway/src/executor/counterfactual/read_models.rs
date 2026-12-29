@@ -917,11 +917,18 @@ pub(crate) fn room_error(error: RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
         RoomStoreErrorV1::Store(CoreError::ConsentAuthority(error)) => {
             CounterfactualReadErrorV1::Authority(error)
         }
-        RoomStoreErrorV1::Deleted => CounterfactualReadErrorV1::Deleted,
         RoomStoreErrorV1::Store(error) => {
             CounterfactualReadErrorV1::Host(ErasureHostErrorV1::from(&error))
         }
-        _ => CounterfactualReadErrorV1::Corrupt,
+        other => unnamed_room(&other),
+    }
+}
+
+const fn unnamed_room(error: &RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
+    if matches!(error, RoomStoreErrorV1::Deleted) {
+        CounterfactualReadErrorV1::Deleted
+    } else {
+        CounterfactualReadErrorV1::Corrupt
     }
 }
 
