@@ -7,7 +7,6 @@ use pos_conformance::counterfactual::frontier_artifacts::{
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
 };
-use pos_conformance::counterfactual::InterventionV1;
 use pos_conformance::{DependencyClassV1, DependencyNodeV1, UnknownEdgePolicyV1};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
