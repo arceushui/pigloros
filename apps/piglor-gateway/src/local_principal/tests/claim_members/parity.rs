@@ -131,13 +131,11 @@ async fn run_of(
 ) -> TestResult<RunV1> {
     let participants = vec![participant(ENTITY, RoomParticipantKindV1::Persona)];
     let sources = Sources::in_mode(fork_host(config), participants, side.mode);
-    // Binding the result before `?` keeps both drop-order lints satisfied.
-    let closed = {
-        let lab = pinned_lab(sources, request, side.bindings)?;
-        let run = read_run(&lab, members).await;
-        lab.close().await.map(|()| run)
-    };
-    let run = closed?;
+    let lab = pinned_lab(sources, request, side.bindings)?;
+    let run = read_run(&lab, members).await;
+    // Closed by hand: `close` in this place trips one of the two drop-order lints.
+    must(lab.gateway.shutdown().await);
+    drop(lab);
     Ok(run)
 }
 
