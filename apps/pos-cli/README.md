@@ -104,16 +104,19 @@ as root; `<user>` is the account the person signs in to the desktop with.
    it is checked: if the block stops at `test`, add nothing and find out why.
 
    ```bash
-   key=$(mktemp)
-   wget -qO "$key" https://packages.mozilla.org/apt/repo-signing-key.gpg &&
-   test "$(gpg --show-keys --with-colons "$key" |
-     awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')" \
-     = 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3 &&
-   install -D -m 0644 "$key" /etc/apt/keyrings/packages.mozilla.org.asc &&
-   echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
-     > /etc/apt/sources.list.d/mozilla.list &&
-   printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
-     > /etc/apt/preferences.d/mozilla
+   (
+     key=$(mktemp)
+     trap 'rm -f "$key"' EXIT
+     wget -qO "$key" https://packages.mozilla.org/apt/repo-signing-key.gpg &&
+     test "$(gpg --show-keys --with-colons "$key" |
+       awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')" \
+       = 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3 &&
+     install -D -m 0644 "$key" /etc/apt/keyrings/packages.mozilla.org.asc &&
+     echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+       > /etc/apt/sources.list.d/mozilla.list &&
+     printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
+       > /etc/apt/preferences.d/mozilla
+   )
    ```
 
 2. Remove the snap browser if there is one, then install the desktop and the browser. Then
@@ -173,7 +176,8 @@ the person copies can be pasted into the browser.
 
 Its profile and downloads are in `/var/lib/piglor-browser/<user id>`. The browser can put links
 there, so never copy from it as root. To give the person their downloads, run as root, with a
-folder that does not exist yet:
+folder that does not exist yet. Only plain files are copied, as files that only the person can
+read; links and pipes are left out. If any file or folder cannot be read, no copy is kept:
 
 ```bash
 piglor-copy-downloads <user> /home/<user>/piglor-downloads

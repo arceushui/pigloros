@@ -5,19 +5,23 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import ctypes
 import hashlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import pwd
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import package_web
 import write_web_manifest
@@ -440,7 +444,8 @@ SystemCallFilter=@system-service
             code(desktop("49-piglor-client.rules"), "//"),
             """polkit.addRule(function (action, subject) {
   if (action.id === "org.freedesktop.systemd1.manage-units" &&
-      subject.local && subject.active && subject.user !== "" &&
+      subject.local && subject.active &&
+      typeof subject.user === "string" && subject.user !== "" &&
       action.lookup("unit") === "piglor-browser-open@" + subject.user + ".service" &&
       action.lookup("verb") === "start" &&
       subject.isInGroup("piglor-client")) {
@@ -534,48 +539,177 @@ class CompositorSocketTest(unittest.TestCase):
                 self.helper.open_socket(str(path), uid)
 
     def test_only_a_pin_or_release_of_an_ordinary_user_is_run(self) -> None:
-        for arguments in ([], ["pin"], ["mount", "1001"], ["pin", "0"]):
+        refused = ([], ["pin"], ["mount", "1001"])
+        spellings = ("0", "01001", "-1", "+1001", " 1001", "1_001", "\u0661", "x", "")
+        for arguments in (*refused, *(["pin", spelling] for spelling in spellings)):
             with self.subTest(arguments=arguments):
-                with contextlib.redirect_stderr(io.StringIO()):
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
                     self.assertEqual(self.helper.main(arguments), 2)
+                self.assertEqual(
+                    errors.getvalue(), "usage: piglor-browser-socket pin|release <user id>\n"
+                )
+
+    def test_the_library_calls_have_their_types(self) -> None:
+        libc = self.helper.c_library()
+        text = ctypes.c_char_p
+        self.assertEqual(
+            libc.mount.argtypes, [text, text, text, ctypes.c_ulong, ctypes.c_void_p]
+        )
+        self.assertEqual(libc.umount2.argtypes, [text, ctypes.c_int])
+        self.assertEqual((libc.mount.restype, libc.umount2.restype), (ctypes.c_int, ctypes.c_int))
+
+
+# Runs the program as one user, with its own folder of downloads.
+COPY_DRIVER = """
+import importlib.machinery, importlib.util, os, pwd, sys
+program, state, person_uid, browser_uid, *arguments = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("copy_downloads", program)
+helper = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(helper)
+def account(name):
+    uids = {"tester": person_uid, "piglor-browser-" + person_uid: browser_uid}
+    return pwd.struct_passwd((name, "x", int(uids[name]), os.getgid(), "", "/", "/bin/sh"))
+helper.pwd.getpwnam = account
+helper.become = lambda account: None
+helper.STATE = state
+sys.exit(helper.main(arguments))
+"""
 
 
 class CopyDownloadsTest(unittest.TestCase):
-    def test_only_plain_files_are_copied_and_never_over_a_folder(self) -> None:
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            downloads = root / "1001" / "Downloads"
-            (downloads / "sub").mkdir(parents=True)
-            (downloads / "sub" / "-report.txt").write_text("report", encoding="utf-8")
-            (root / "secret").write_text("secret", encoding="utf-8")
-            (downloads / "secret").symlink_to(root / "secret")
-            os.mkfifo(downloads / "pipe")
-            tools = root / "tools"
-            tools.mkdir()
-            # Stand-ins: the test has one user, and its own folder of downloads.
-            (tools / "id").write_text("#!/bin/sh\necho 1001\n", encoding="utf-8")
-            (tools / "runuser").write_text(
-                f"""#!{sys.executable}
-import os, sys
-assert sys.argv[1] == "-u" and sys.argv[3] == "--", sys.argv
-command = [a.replace("/var/lib/piglor-browser", {str(root)!r}) for a in sys.argv[4:]]
-os.execvp(command[0], command)
-""",
-                encoding="utf-8",
-            )
-            for tool in tools.iterdir():
-                tool.chmod(0o755)
-            into = root / "copied"
-            command = [str(package_web.DESKTOP / "piglor-copy-downloads"), "tester", str(into)]
-            environment = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
-            first = subprocess.run(command, env=environment, capture_output=True, check=False)
-            self.assertEqual(first.returncode, 0, first.stderr)
-            self.assertEqual(
-                sorted(str(path.relative_to(into)) for path in into.rglob("*")),
-                ["sub", "sub/-report.txt"],
-            )
-            second = subprocess.run(command, env=environment, capture_output=True, check=False)
-            self.assertNotEqual(second.returncode, 0)
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.downloads = self.root / "1001" / "Downloads"
+        self.downloads.mkdir(parents=True)
+        self.into = self.root / "copied"
+
+    def copy(self, user="tester", uids=("1001", "998")) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                COPY_DRIVER,
+                str(package_web.DESKTOP / "piglor-copy-downloads"),
+                str(self.root),
+                *uids,
+                user,
+                str(self.into),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def copied(self) -> list[tuple[str, int]]:
+        return sorted(
+            (str(path.relative_to(self.into)), path.lstat().st_mode)
+            for path in self.into.rglob("*")
+        )
+
+    def test_only_plain_files_are_copied_as_private_files(self) -> None:
+        (self.downloads / "sub" / "deeper").mkdir(parents=True)
+        (self.downloads / "empty").mkdir()
+        large = bytes(range(256)) * 1000
+        (self.downloads / "sub" / "deeper" / "-report.txt").write_bytes(large)
+        (self.downloads / "tool").write_bytes(b"")
+        (self.downloads / "tool").chmod(0o4755)
+        secrets = self.root / "secrets"
+        secrets.mkdir()
+        (secrets / "key").write_text("secret", encoding="utf-8")
+        (self.downloads / "file-link").symlink_to(secrets / "key")
+        (self.downloads / "folder-link").symlink_to(secrets)
+        os.mkfifo(self.downloads / "pipe")
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.downloads / "socket"))
+        result = self.copy()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(
+            self.copied(),
+            [
+                ("sub", stat.S_IFDIR | 0o700),
+                ("sub/deeper", stat.S_IFDIR | 0o700),
+                ("sub/deeper/-report.txt", stat.S_IFREG | 0o600),
+                ("tool", stat.S_IFREG | 0o600),
+            ],
+        )
+        self.assertEqual((self.into / "sub" / "deeper" / "-report.txt").read_bytes(), large)
+        self.assertEqual(self.into.stat().st_mode, stat.S_IFDIR | 0o700)
+
+    def test_an_existing_folder_is_left_as_it_was(self) -> None:
+        (self.downloads / "report").write_bytes(b"x" * 1_000_000)
+        self.into.mkdir()
+        (self.into / "mine").touch()
+        result = self.copy()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("File exists", result.stderr)
+        self.assertEqual([path.name for path in self.into.iterdir()], ["mine"])
+
+    def assert_fails_without_a_folder(self, reason: str, **copy) -> None:
+        result = self.copy(**copy)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertFalse(os.path.lexists(self.into))
+
+    def test_an_unreadable_folder_or_file_leaves_no_copy(self) -> None:
+        (self.downloads / "a").write_text("copied first", encoding="utf-8")
+        hidden = self.downloads / "hidden"
+        for make in (hidden.mkdir, hidden.touch):
+            make()
+            hidden.chmod(0)
+            self.assert_fails_without_a_folder("Permission denied: 'hidden'")
+            hidden.chmod(0o700)
+            hidden.rmdir() if hidden.is_dir() else hidden.unlink()
+
+    def test_missing_or_linked_downloads_leave_no_folder(self) -> None:
+        self.downloads.rmdir()
+        self.assert_fails_without_a_folder("No such file or directory")
+        self.downloads.symlink_to(self.root)
+        self.assert_fails_without_a_folder("Not a directory")
+
+    def test_a_missing_account_and_root_are_refused(self) -> None:
+        self.assert_fails_without_a_folder("nobody-here", user="nobody-here")
+        for uids in (("0", "998"), ("1001", "0")):
+            with self.subTest(uids=uids):
+                self.assert_fails_without_a_folder("root has no browser downloads", uids=uids)
+
+    def test_a_forged_name_or_a_cut_stream_leaves_no_folder(self) -> None:
+        helper = load_program("piglor-copy-downloads")
+
+        def block(data: bytes) -> bytes:
+            return len(data).to_bytes(4, "big") + data
+
+        outside = os.fsencode(self.root / "outside")
+        names = (b"../outside", outside, b"a//b", b"a/./b", b"a/..", b"")
+        forged = [b"SF" + block(name) + block(b"x") + block(b"") + b"E" for name in names]
+        whole = b"SF" + block(b"a/b") + block(b"data") + block(b"") + b"E"
+        cut = [whole[:length] for length in range(len(whole))]
+        for sent in (*forged, *cut):
+            with self.subTest(sent=sent):
+                with self.assertRaises(helper.CopyError):
+                    helper.receive(io.BytesIO(sent), str(self.into))
+                self.assertFalse(self.into.exists())
+                self.assertFalse((self.root / "outside").exists())
+        helper.receive(io.BytesIO(whole), str(self.into))
+        self.assertEqual((self.into / "a" / "b").read_bytes(), b"data")
+
+    def test_root_is_given_up_groups_first(self) -> None:
+        helper = load_program("piglor-copy-downloads")
+        account = pwd.struct_passwd(("tester", "x", 1001, 1002, "", "/", "/bin/sh"))
+        calls = mock.Mock()
+        with mock.patch.multiple(
+            helper.os, initgroups=calls.initgroups, setgid=calls.setgid, setuid=calls.setuid
+        ):
+            helper.become(account)
+        self.assertEqual(
+            calls.mock_calls,
+            [mock.call.initgroups("tester", 1002), mock.call.setgid(1002), mock.call.setuid(1001)],
+        )
 
 
 if __name__ == "__main__":

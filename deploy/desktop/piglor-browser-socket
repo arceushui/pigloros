@@ -8,6 +8,7 @@ a link, checked, and that very file is bind mounted where only root can write.
 
 import ctypes
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -35,6 +36,17 @@ def call(result: int) -> None:
         raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
 
 
+def c_library() -> ctypes.CDLL:
+    """Return the C library with the types of the two calls used here."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    text = ctypes.c_char_p
+    libc.mount.argtypes = [text, text, text, ctypes.c_ulong, ctypes.c_void_p]
+    libc.mount.restype = ctypes.c_int
+    libc.umount2.argtypes = [text, ctypes.c_int]
+    libc.umount2.restype = ctypes.c_int
+    return libc
+
+
 def pinned(uid: int) -> str:
     """Return where the socket of user `uid` is pinned."""
     return f"{PINS}/{uid}/wayland-0"
@@ -49,8 +61,7 @@ def pin(uid: int) -> None:
     # The browser sees this directory itself, so it must be able to enter it.
     os.chmod(os.path.dirname(target), 0o755)
     os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    libc = ctypes.CDLL(None, use_errno=True)
-    call(libc.mount(f"/proc/self/fd/{source}".encode(), target.encode(), None, MS_BIND, None))
+    call(c_library().mount(f"/proc/self/fd/{source}".encode(), target.encode(), None, MS_BIND, None))
     os.close(source)
     subprocess.run(["/usr/bin/setfacl", "-m", f"u:piglor-browser-{uid}:rw", target], check=True)
 
@@ -63,13 +74,15 @@ def release(uid: int) -> None:
     # Fails when the pin never got its grant, which leaves nothing to take back.
     subprocess.run(["/usr/bin/setfacl", "-x", f"u:piglor-browser-{uid}", target], check=False)
     # Fails when nothing was mounted on the file yet.
-    ctypes.CDLL(None).umount2(target.encode(), MNT_DETACH | UMOUNT_NOFOLLOW)
+    c_library().umount2(target.encode(), MNT_DETACH | UMOUNT_NOFOLLOW)
     os.unlink(target)
 
 
 def main(arguments: list[str]) -> int:
     """Run `pin` or `release` for one user id."""
-    if len(arguments) != 2 or arguments[0] not in ("pin", "release") or int(arguments[1]) <= 0:
+    known = len(arguments) == 2 and arguments[0] in ("pin", "release")
+    # One spelling of a user id, which is what names the pin and the account.
+    if not known or not re.fullmatch("[1-9][0-9]*", arguments[1]):
         print("usage: piglor-browser-socket pin|release <user id>", file=sys.stderr)
         return 2
     (pin if arguments[0] == "pin" else release)(int(arguments[1]))

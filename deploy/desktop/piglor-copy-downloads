@@ -1,14 +1,183 @@
-#!/bin/sh
-# Copy what one person's browser downloaded into a new folder of theirs. The
-# files are read as the browser's user and written as the person, never as root,
-# and only plain files are copied, so no link leads anywhere.
-set -eu
-if [ "$#" -ne 2 ]; then
-  echo "usage: piglor-copy-downloads <user> <new folder>" >&2
-  exit 2
-fi
-uid=$(id -u -- "$1")
-runuser -u "piglor-browser-$uid" -- \
-  sh -c 'cd -- "$1" && find . -type f -print0 | tar --null -T - -c' \
-  sh "/var/lib/piglor-browser/$uid/Downloads" |
-  runuser -u "$1" -- sh -c 'mkdir -m 0700 -- "$1" && tar -C "$1" -x' sh "$2"
+#!/usr/bin/python3 -I
+"""Copy what one person's browser downloaded into a new folder of theirs.
+
+The browser may change its Downloads while they are read, so every entry is
+opened without following a link and judged by what was opened. The files are
+read as the browser's user and written as the person, never as root, and only
+the bytes of plain files cross from one to the other.
+"""
+
+import errno
+import os
+import pwd
+import shutil
+import stat
+import struct
+import sys
+from typing import BinaryIO
+
+STATE = "/var/lib/piglor-browser"
+CHUNK = 1 << 16
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# What is sent: the start, then each file, then the end of a complete copy.
+START = b"S"
+FILE = b"F"
+END = b"E"
+
+
+class CopyError(Exception):
+    """The downloads cannot be copied."""
+
+
+def become(account: pwd.struct_passwd) -> None:
+    """Give up root for `account`, for good."""
+    os.initgroups(account.pw_name, account.pw_gid)
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+
+
+def put(stream: BinaryIO, data: bytes) -> None:
+    """Send one block with its length."""
+    stream.write(struct.pack("!I", len(data)) + data)
+
+
+def take(stream: BinaryIO) -> bytes:
+    """Receive one block that `put` sent."""
+    header = stream.read(4)
+    if len(header) == 4:
+        data = stream.read(struct.unpack("!I", header)[0])
+        if len(data) == struct.unpack("!I", header)[0]:
+            return data
+    raise CopyError("the copy was cut short")
+
+
+def walk(directory: int, prefix: bytes, stream: BinaryIO) -> None:
+    """Send every plain file below the open `directory`."""
+    for name in sorted(os.listdir(directory)):
+        try:
+            # Without O_NONBLOCK, opening a pipe would wait for its writer.
+            found = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError as error:
+            # A link and a socket, which are never copied.
+            if error.errno in (errno.ELOOP, errno.ENXIO):
+                continue
+            raise
+        try:
+            mode = os.fstat(found).st_mode
+            if stat.S_ISDIR(mode):
+                walk(found, prefix + os.fsencode(name) + b"/", stream)
+            elif stat.S_ISREG(mode):
+                stream.write(FILE)
+                put(stream, prefix + os.fsencode(name))
+                while data := os.read(found, CHUNK):
+                    put(stream, data)
+                put(stream, b"")
+        finally:
+            os.close(found)
+
+
+def send(downloads: str, stream: BinaryIO) -> None:
+    """Send the plain files of the folder `downloads`, which must not be a link."""
+    top = os.open(downloads, DIRECTORY)
+    try:
+        stream.write(START)
+        walk(top, b"", stream)
+        stream.write(END)
+    finally:
+        os.close(top)
+
+
+def write(stream: BinaryIO, top: int, path: bytes) -> None:
+    """Write one received file below the open folder `top`, as a new private file."""
+    *folders, name = path.split(b"/")
+    if any(part in (b"", b".", b"..") for part in (*folders, name)):
+        raise CopyError(f"refused the file name {path!r}")
+    parent = os.dup(top)
+    try:
+        for folder in folders:
+            try:
+                os.mkdir(folder, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            child = os.open(folder, DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(name, flags, 0o600, dir_fd=parent), "wb") as copy:
+            while data := take(stream):
+                copy.write(data)
+    finally:
+        os.close(parent)
+
+
+def receive(stream: BinaryIO, target: str) -> None:
+    """Make the new folder `target` hold what `send` sent, or leave no folder."""
+    if stream.read(1) != START:
+        raise CopyError("nothing was copied")
+    os.mkdir(target, 0o700)
+    try:
+        top = os.open(target, DIRECTORY)
+        try:
+            while (kind := stream.read(1)) == FILE:
+                write(stream, top, take(stream))
+            if kind != END:
+                raise CopyError("the copy was cut short, so it was removed")
+        finally:
+            os.close(top)
+    except BaseException:
+        shutil.rmtree(target)
+        raise
+
+
+def report(error: object) -> None:
+    """Say why the copy failed."""
+    print(f"piglor-copy-downloads: {error}", file=sys.stderr, flush=True)
+
+
+def copy(person: pwd.struct_passwd, browser: pwd.struct_passwd, target: str) -> None:
+    """Read in a child as `browser`, and write in this process as `person`."""
+    source, sink = os.pipe()
+    reader = os.fork()
+    if reader == 0:
+        status = 1
+        try:
+            os.close(source)
+            become(browser)
+            with os.fdopen(sink, "wb") as stream:
+                send(f"{STATE}/{person.pw_uid}/Downloads", stream)
+            status = 0
+        except BrokenPipeError:
+            pass  # The writer failed, and says why.
+        except Exception as error:
+            report(error)
+        finally:
+            os._exit(status)
+    os.close(sink)
+    try:
+        with os.fdopen(source, "rb") as stream:
+            become(person)
+            receive(stream, target)
+    finally:
+        os.waitpid(reader, 0)
+
+
+def main(arguments: list[str]) -> int:
+    """Copy the downloads of one user into a folder that does not exist yet."""
+    if len(arguments) != 2:
+        print("usage: piglor-copy-downloads <user> <new folder>", file=sys.stderr)
+        return 2
+    user, target = arguments
+    try:
+        person = pwd.getpwnam(user)
+        browser = pwd.getpwnam(f"piglor-browser-{person.pw_uid}")
+        if 0 in (person.pw_uid, browser.pw_uid):
+            raise CopyError("root has no browser downloads")
+        copy(person, browser, target)
+    except (CopyError, KeyError, OSError) as error:
+        report(error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
