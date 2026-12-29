@@ -85,7 +85,7 @@ client folder, the [desktop files](#desktop-browser-and-icon), an SBOM, the lice
    and `systemd/piglor-web.service` to `/etc/systemd/system/`. On an Air-Gapped host also install
    `systemd/piglor-web.service.d/air-gapped.conf`, so that the web server joins the
    [Air-Gapped Gateway](../piglor-gateway/README.md#reaching-an-air-gapped-gateway).
-3. Run `pos web setup-files /usr/share/pigloros-web/client --out <new directory>` and give its two
+3. Run `pos web setup-files /usr/share/pigloros-web/client --out <existing directory>` and give its two
    documents to the Gateway's [provisioning](../piglor-gateway/README.md#local-principal) units.
    A client that needs a consent has none until
    [resident keys are on](../piglor-gateway/README.md#switch-on-resident-keys) and a second
