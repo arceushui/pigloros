@@ -13,7 +13,7 @@ use pos_core::{
 };
 use pos_resident_keys::{ResidentCopiedV1, ResidentCopyJobV1, ResidentLookJobV1, ResidentLookV1};
 use pos_runtime::LocalErasureSubmitErrorV1;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
@@ -107,11 +107,12 @@ impl ResidentPlaceRunnerV1 {
 
 /// Look after the key file at once, on every tick and on every wake, until the
 /// executor is gone or no longer open. A Gateway without resident keys has
-/// nothing to look after.
+/// nothing to look after. `worker` wakes the counterfactual worker.
 pub(crate) async fn keep_resident_keys(
     keys: Option<Arc<ResidentKeysV1>>,
     executor: WeakStoreExecutor,
     every: Duration,
+    worker: Arc<Notify>,
 ) {
     let Some(keys) = keys else {
         return;
@@ -133,7 +134,7 @@ pub(crate) async fn keep_resident_keys(
         if copying.is_empty() {
             copying.spawn(Arc::clone(&keys).copy());
         }
-        keys.look_after(&store).await;
+        keys.look_after(&store, &worker).await;
     }
 }
 
@@ -153,10 +154,10 @@ pub(super) const fn refusal_of(
 }
 
 impl ResidentKeysV1 {
-    async fn look_after(self: &Arc<Self>, store: &StoreExecutor) {
+    async fn look_after(self: &Arc<Self>, store: &StoreExecutor, worker: &Notify) {
         self.tidy(store).await;
         self.note_files(store).await;
-        self.end_repeats(store).await;
+        self.end_repeats(store, worker).await;
         self.read_admissions(store).await;
         self.on_file(|keys| keys.write_status(&keys.lock())).await;
     }
@@ -259,7 +260,7 @@ impl ResidentKeysV1 {
 
     /// End the notes of the erasures that have been repeated, and open the
     /// Gateway once none is left that someone here can ask for.
-    async fn end_repeats(&self, store: &StoreExecutor) {
+    async fn end_repeats(&self, store: &StoreExecutor, worker: &Notify) {
         let repeats = self.lock().repeats.clone();
         for request in repeats {
             let ended = in_executor(store, move |rows| {
@@ -271,7 +272,17 @@ impl ResidentKeysV1 {
             }
         }
         let repeating = self.lock().awaits_repeat();
-        self.repeating.store(repeating, Ordering::Release);
+        self.set_repeating(repeating, worker);
+    }
+
+    /// Record whether an erasure still has to be repeated, and wake the
+    /// counterfactual worker when the last one has been: it holds its claims
+    /// until then.
+    pub(super) fn set_repeating(&self, repeating: bool, worker: &Notify) {
+        let closed = self.repeating.swap(repeating, Ordering::AcqRel);
+        if closed && !repeating {
+            worker.notify_one();
+        }
     }
 
     pub(super) async fn read_admissions(&self, store: &StoreExecutor) {

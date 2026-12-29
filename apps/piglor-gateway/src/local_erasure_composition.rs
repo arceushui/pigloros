@@ -445,8 +445,12 @@ impl LocalErasureDriverTaskV1 {
                     every,
                     gateway.telemetry.clone(),
                 );
-                let keeping =
-                    keep_resident_keys(started.keys.clone(), gateway.store.downgrade(), every);
+                let keeping = keep_resident_keys(
+                    started.keys.clone(),
+                    gateway.store.downgrade(),
+                    every,
+                    gateway.counterfactual.wake_signal(),
+                );
                 let task = tokio::spawn(async move {
                     tokio::join!(driving, keeping);
                 });

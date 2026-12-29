@@ -166,7 +166,7 @@ Encrypt the document like the Fork-admission credentials and provision:
 
 ```bash
 systemd-creds encrypt --name=pigloros.local-principal \
-  --with-key=host+tpm2 local-principal.toml pigloros.local-principal.cred
+  --with-key=host+tpm2 --tpm2-pcrs= local-principal.toml pigloros.local-principal.cred
 install -o root -g root -m 0600 pigloros.local-principal.cred \
   /etc/credstore.encrypted/pigloros.local-principal.cred
 systemctl start piglor-gateway-local-principal-provision.service
@@ -240,7 +240,7 @@ With keys on, one run does all of it. A new host runs the command twice, with th
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
-     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+     --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
    ```
 
 7. Start `piglor-gateway-local-principal-provision.service` again, and then the Gateway.
@@ -319,7 +319,7 @@ bodies = ["01JC0GATEWAYQ0CA1B0DY00001", "01JC0GATEWAYQ0CA1B0DY00002"]
 
 ```bash
 systemd-creds encrypt --name=pigloros.world-bodies \
-  --with-key=host+tpm2 world-bodies.toml pigloros.world-bodies.cred
+  --with-key=host+tpm2 --tpm2-pcrs= world-bodies.toml pigloros.world-bodies.cred
 install -o root -g root -m 0600 pigloros.world-bodies.cred \
   /etc/credstore.encrypted/pigloros.world-bodies.cred
 systemctl start piglor-gateway-world-bodies-provision.service
@@ -815,7 +815,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    `gateway.network.v1`.
 
    ```bash
-   systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 --tpm2-pcrs= \
      local-principal.toml /etc/credstore.encrypted/pigloros.local-principal.cred
    systemctl start piglor-gateway-local-principal-provision.service
    ```
@@ -833,7 +833,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    the host, then, with your TPS1's file name:
 
    ```bash
-   systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 --tpm2-pcrs= \
      release-trust.toml /etc/credstore.encrypted/pigloros.release-trust.cred
    install -o root -g pigloros -m 0640 local-e1.tps1 \
      /var/lib/pigloros/trust-policy-genesis.tps1
@@ -845,7 +845,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.local-erasure-signer \
-     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
+     --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
    ```
 
    An Air-Gapped host names its own root first:
@@ -869,10 +869,10 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    key. Check that the `signer_key_id` shown is the one you noted. Copy the `.elb1s` back, then:
 
    ```bash
-   systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 --tpm2-pcrs= \
      /var/lib/pigloros/local-erasure-bundle.elb1 \
      /etc/credstore.encrypted/pigloros.local-erasure-bundle.cred
-   systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 --tpm2-pcrs= \
      local-erasure-bundle.elb1s \
      /etc/credstore.encrypted/pigloros.local-erasure-bundle-signature.cred
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
@@ -883,7 +883,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-export-signer \
-     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
+     --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
    systemctl start piglor-gateway-export-signer-provision.service
    journalctl -u piglor-gateway-export-signer-provision.service
    ```
@@ -936,7 +936,7 @@ encrypted credential, and start the principal provisioning unit again:
 
 ```bash
 head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
-  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
 systemctl start piglor-gateway-local-principal-provision.service
 ```
 
@@ -1159,6 +1159,7 @@ are registered on the loopback router. Protected routes require the matching Loc
 The optional OwnTracks route requires its paired enrollment credential.
 
 - **Actions:** `event_type` defaults to `world.action.v1`; `capability` must be exactly `world.action.v1.submit`. Legacy `world.action` and `world.action.submit` are unsupported. The JSON payload requires `actor_entity_id`, `body_entity_id`, `action_kind` (`impulse` or `target_velocity`), `params` (exactly two JSON float numbers ordered X, Z, in metres per second), `action_scope` (0), `catalogue_version`, and `tick`. Unknown payload fields, integers, strings, extra components, nonfinite values, and binary32 overflow are rejected. The Gateway rounds each finite source to binary32 before storing the shortest exact canonical CBOR float encoding; raw proposed actions must already contain that normalized pair. `impulse` adds the pair to horizontal velocity, while `target_velocity` sets it; vertical Y velocity is unchanged, and position advances over the pinned timestep. The pair is never rounded at the 100 mm position/sensor floor. The WAC1 array remains bounded to 4,096 bytes. A host-bound Gateway authorizer must allow the Principal/entity operation at the current authority fence before any domain approval; the World approver then checks actor identity, the known body ID, and the pinned actuator catalogue, and its approved draft stays tentative. The Gateway commits it only through atomic host admission: inside one host-owned store command it rechecks authorization, persists the Principal's authority chain, and the store compares that chain, the erasure generation, the observed Logical Head, and the remaining Event budget at its commit serialization point. The response is the committed Event named by the authoritative admission receipt. Every action carries an `Idempotency-Key` header of 1 to 128 visible ASCII characters; without one it is `400` `invalid-request`. An exact retry under the same key returns `200` with the original committed Event without re-running approval, a different request under the same key is `409` `idempotency-conflict`, and an action whose observed head moved is `409` `append-conflict`; a rejected action is never retried by the Gateway. An unprovisioned Gateway fails closed with `401`. An authorized action also fails closed when no matching execution profile is installed.
+- **Projection stays empty:** at first launch the Projection stays empty after a Simulated Action. The action is recorded in the factual Timeline, but no route appends a World observation, so `getProjection` answers an empty page.
 - **Signals:** convenience wrapper for `society.signal` (see `plugins/society`).
 - **Polling:** `limit` defaults to and may not exceed 100. `from_seq` is inclusive and starts a fresh read. `next_from_seq` is `null` only when the Timeline is exhausted; otherwise it is the inclusive sequence of the first omitted Event. A host-owned Gateway also returns `next_cursor`, which binds that sequence, Timeline, and installed erasure inventory generation. Continue a page with `?cursor=<next_cursor>`; a generation change rejects the cursor with `409` `append-conflict`, so restart from a fresh `from_seq`. `cursor` and `from_seq` cannot appear together. Continue polling until the response reports exhaustion.
 - **Response budget:** each polling response is at most 1 MiB. The Gateway may return fewer than `limit` Events to stay within that budget. Polling uses the store's bounded-read seam and requests exactly `limit + 1` candidates so the first omitted Event becomes the cursor. The internal read byte bound covers all selected candidates at their per-field maxima; the separate wire-size check trims the page to 1 MiB. The memory adapter derives Fork-segment lengths from Timeline heads and seeks directly into contiguous per-Timeline Event vectors. SQLite derives the same segment ranges from indexed Timeline metadata and uses `(timeline_id, seq)` primary-key range predicates with `LIMIT` in both phases: it first selects only `seq`, `typeof(payload)`, `length(CAST(payload AS BLOB))`, and `length(CAST(event_type AS BLOB))`, validates them, and only then fetches at most the same bounded number of full Events in the same snapshot transaction. Neither adapter scans preceding Event history for a late cursor. SQLite files must use UTF-8 encoding, Event sequences must be contiguous from 1 through `timelines.head_seq`, and offline imports must preserve payloads with SQLite `BLOB` storage class. Existing SQLite files are sequence-validated once when opened; supported import APIs validate committed batches as they arrive. Opening UTF-16 or non-contiguous databases, or polling non-BLOB payload rows, fails closed with an actionable store error. Direct SQL mutation that bypasses `EventStore` while the database is open is outside the supported write boundary. Stored payloads over 256 KiB or imported `event_type` values over 64 KiB return a deterministic `413` `resource-limit-exceeded` problem. The metadata ceiling reserves at most 384 KiB for worst-case JSON escaping; together with the maximum payload's 512 KiB hex form and fixed Event fields this fits the 1 MiB envelope. The exact response-size check still handles decoded payload expansion. For Gateway-authored Events, admission serializes an exact `EventView`-equivalent envelope with worst-case sequence and cursor widths.
@@ -1166,7 +1167,7 @@ The optional OwnTracks route requires its paired enrollment credential.
 - **Timeline bound:** one Gateway process accepts at most 64 **root** Timelines. Forks, identity-preserving imported children and the host Timelines (the Consent Timeline, the Local Principal's authority Timeline and the Erasure Host Timeline) do not consume root capacity. Quota checks use a bounded scalar store seam that stops at quota + 1 and never lists or clones Timeline metadata.
 - **Owner:** `POST /v1/timelines` records the actor its decision admitted as the owner of the new root, so a Local erasure of that actor selects the root and the Forks that inherit its owner; an unprotected composition creates an unowned root. Scenario Room Timelines stay unowned and are never selected by an erasure.
 - **Subject exports:** `POST /v1/me/exports` admits one export of the acting subject's own data, `GET /v1/me/exports/{export_id}` pages its members and `GET /v1/me/exports/{export_id}/members/{member_index}` answers one member's canonical CBOR (`application/cbor`). `export.create` is governed by a consent that lists the data category `export` with purpose `operation` and `export_permitted`; `export.read` is consent-exempt; `export.member.read` re-checks the consent the export was created under. An export is pinned at creation to the Timelines the subject owns (Fork descendants included) with their heads and, when `include` lists `revisions`, to the subject's Preference and OptionSpec revisions; the claim is one `export.request.v1` Event on the host Timeline `exports`, and every read rebuilds the members of that cut, so an erasure shows as a weaker member state on a later read. Builds share one store-wide slot (a second concurrent build is a retryable `429`), run in one store command under a two-second budget (`504` past it), and are bounded by 8 per minute per Principal, 1,024 per store and the export byte limits. The first export of a store publishes a new inventory generation, so outstanding Event cursors then answer `409` `append-conflict`. A build can hold the store executor long enough that another route's command waits past its executor deadline. An `include` of `revisions` pins every Preference and OptionSpec revision of the subject at creation; an erased revision is a structural-only tombstone member. See `contracts/gateway/v1/README.md`, section *Subject exports*.
-- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition has no counterfactual admission inputs, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
+- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition admits and runs them when it serves with `--require-local-erasure`, was started with [`--allow-positive-registration`](#positive-registration) over an installed live profile and has the requested `deterministic-*` profile installed. With Local erasure but without the rest, a fresh create is `409` `incompatible-profile` and claims nothing; without `--require-local-erasure` it is `503` `temporarily-unavailable`. No Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
 - **Preview evidence:** `GET /v1/decision-previews/{preview_id}/evidence` is registered on Linux. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and is built on every read and stored nowhere. One read of the current trust policy judges the profile of the preview or ensemble: one it no longer admits reads as not installed. The active registration and the live profile, which gate new Forks, change nothing. See `contracts/gateway/v1/README.md`, section *Preview evidence*.
 - **Host Timelines:** no client route reads, appends to or acts on a host Timeline, and a local Fork admission naming one as its parent is refused exactly as for a parent the store does not hold (`404 not-found-or-unavailable` on HTTP, code 4 on the Fork-admission socket).
 - **Event bound:** each Timeline accepts at most 10,000 **owned** Events. A Fork's inherited parent Events remain readable but do not consume its own ceiling. This bounds incremental storage per Timeline without discouraging Forks.
@@ -1386,9 +1387,9 @@ Create separate envelopes; `host+tpm2` is the production default:
 
 ```bash
 systemd-creds encrypt --name=pigloros.fork-admission-auth \
-  --with-key=host+tpm2 FACR1.cbor pigloros.fork-admission-auth.cred
+  --with-key=host+tpm2 --tpm2-pcrs= FACR1.cbor pigloros.fork-admission-auth.cred
 systemd-creds encrypt --name=pigloros.fork-admission-host-signer \
-  --with-key=host+tpm2 FAHK1.cbor pigloros.fork-admission-host-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= FAHK1.cbor pigloros.fork-admission-host-signer.cred
 install -o root -g root -m 0600 pigloros.fork-admission-auth.cred \
   /etc/credstore.encrypted/pigloros.fork-admission-auth.cred
 install -o root -g root -m 0600 pigloros.fork-admission-host-signer.cred \
@@ -1479,7 +1480,7 @@ plaintext before service start:
 
 ```bash
 systemd-creds encrypt --name=pigloros.fork-classifier-profile \
-  --with-key=host+tpm2 FCP1.cbor pigloros.fork-classifier-profile.cred
+  --with-key=host+tpm2 --tpm2-pcrs= FCP1.cbor pigloros.fork-classifier-profile.cred
 install -o root -g root -m 0600 pigloros.fork-classifier-profile.cred \
   /etc/credstore.encrypted/pigloros.fork-classifier-profile.cred
 ```

@@ -281,6 +281,17 @@ around every link, so at most one link runs at once. A hosted probe on the
 4-core, 16 GB ubuntu-24.04 runner measured 1937 s fully serialized versus 861 s
 with serialized links, peaking at 5.5 GB memory with about 54 GB disk free.
 
+`-Z build-std` builds the standard library with the test profile, so without
+optimization. The archive build therefore sets `opt-level = 1` for `std`,
+`core`, `alloc`, `pos-core`, `pos-crypto` and `pos-resident-keys`: the tests of
+the largest key file took about 30% of the shard time. The three project
+crates forbid unsafe code, debug assertions and overflow checks stay on, and
+every other workspace crate stays unoptimized. In one hosted run the build took
+about 20 minutes, as before, and the slowest shard job 18 minutes; in three
+earlier full runs that job took 26 to 38. `opt-level = 1` for all crates, or
+for all outside libraries, more than doubled the build to 43 or 44 minutes, so
+the job took longer.
+
 Hosted measurements of the thread cap and the archive split, on the 4-vCPU,
 16 GB ubuntu-24.04 runner, with one archive of all tests outside
 `pos-conformance` (8,370 tests in each of two count partitions):

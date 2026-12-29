@@ -95,17 +95,117 @@ areas show no value until Forks are compared.
 The web server is added to a host set up as in
 [Installing on a host](../piglor-gateway/README.md#installing-on-a-host).
 `scripts/package_web.py` assembles its package from a release build: `bin/pos`, the unit, the
-client folder, an SBOM, the licence notices and `SHA256SUMS`. It goes beside the Gateway bundle.
+client folder, the [desktop files](#desktop-browser-and-icon), an SBOM, the licence notices and
+`SHA256SUMS`. It goes beside the Gateway bundle.
 
 1. Check the package with `sha256sum --check SHA256SUMS`.
 2. As root, install `bin/pos` to `/usr/bin/pos`, `client/` to `/usr/share/pigloros-web/client`
    and `systemd/piglor-web.service` to `/etc/systemd/system/`. On an Air-Gapped host also install
    `systemd/piglor-web.service.d/air-gapped.conf`, so that the web server joins the
    [Air-Gapped Gateway](../piglor-gateway/README.md#reaching-an-air-gapped-gateway).
-3. Run `pos web setup-files /usr/share/pigloros-web/client --out <new directory>` and give its two
+3. Run `pos web setup-files /usr/share/pigloros-web/client --out <existing directory>` and give its two
    documents to the Gateway's [provisioning](../piglor-gateway/README.md#local-principal) units.
    A client that needs a consent has none until
    [resident keys are on](../piglor-gateway/README.md#switch-on-resident-keys) and a second
    provisioning run has recorded it.
 4. `systemctl enable --now piglor-web.service`. It starts whenever the Gateway starts.
 5. Compare the manifest digest in the unit's log with the published one.
+
+## Desktop, browser and icon
+
+Each Gateway host gets a desktop, a browser that is not a snap package, and an icon, so the
+person types no command. Do steps 1 and 2 while the host still has its network adapter. Run them
+as root; `<user>` is the account the person signs in to the desktop with.
+
+1. Add [Mozilla's package repository](https://support.mozilla.org/en-US/kb/install-firefox-linux)
+   and prefer it, so that `firefox` is not Ubuntu's snap package. The key is trusted only after
+   it is checked: if the block stops at `test`, add nothing and find out why.
+
+   ```bash
+   (
+     key=$(mktemp)
+     trap 'rm -f "$key"' EXIT
+     wget -qO "$key" https://packages.mozilla.org/apt/repo-signing-key.gpg &&
+     test "$(gpg --show-keys --with-colons "$key" |
+       awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')" \
+       = 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3 &&
+     install -D -m 0644 "$key" /etc/apt/keyrings/packages.mozilla.org.asc &&
+     echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+       > /etc/apt/sources.list.d/mozilla.list &&
+     printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
+       > /etc/apt/preferences.d/mozilla
+   )
+   ```
+
+2. Remove the snap browser if there is one, then install the desktop and the browser. Then
+   `snap list firefox` must find nothing, and `apt-cache policy firefox` must show
+   `packages.mozilla.org`:
+
+   ```bash
+   if snap list firefox >/dev/null 2>&1; then snap remove --purge firefox; fi
+   apt-get update
+   apt-get install --allow-downgrades ubuntu-desktop-minimal firefox acl python3
+   ```
+
+3. From the web package, on both hosts:
+
+   ```bash
+   install -D -m 0644 desktop/firefox-policies.json /etc/firefox/policies/policies.json
+   ```
+
+4. **Local host.** The icon opens the browser in the person's own session. It is written as the
+   person, so that it works before their first sign-in and root follows no link of theirs:
+
+   ```bash
+   runuser -u <user> -- sh -c 'mkdir -p "$1" && cat > "$1/pigloros.desktop" &&
+     chmod 0755 "$1/pigloros.desktop"' sh /home/<user>/Desktop < desktop/pigloros-local.desktop
+   ```
+
+5. **Air-Gapped host.** The icon starts the browser inside the Gateway's network. Each person who
+   uses it has a browser account of their own, `piglor-browser-<user id>`; nobody without one can
+   open the browser:
+
+   ```bash
+   uid=$(id -u <user>)
+   id "piglor-browser-$uid" >/dev/null 2>&1 ||
+     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "piglor-browser-$uid"
+   groupadd --system --force piglor-client
+   usermod -a -G piglor-client <user>
+   install -m 0644 systemd/piglor-browser@.service systemd/piglor-browser-open@.service \
+     /etc/systemd/system/
+   install -m 0755 desktop/piglor-open-client desktop/piglor-browser-socket \
+     desktop/piglor-copy-downloads /usr/bin/
+   install -m 0644 desktop/49-piglor-client.rules /etc/polkit-1/rules.d/
+   runuser -u <user> -- sh -c 'mkdir -p "$1" && cat > "$1/pigloros.desktop" &&
+     chmod 0755 "$1/pigloros.desktop"' sh /home/<user>/Desktop < desktop/pigloros-air-gapped.desktop
+   systemctl daemon-reload
+   ```
+
+6. Sign in as `<user>`, right-click the icon and choose **Allow Launching**, once.
+
+### The Air-Gapped client
+
+The browser is a client that joins the Gateway's network with no capabilities. It runs as a user
+of its own for each person. Of the host's sockets it is given the Wayland compositor of the
+person's session and no other, so it needs a Wayland session whose socket is `wayland-0`
+(`echo $WAYLAND_DISPLAY`). At each start `piglor-browser-socket` checks that this is a socket of
+that person, not a link, and grants the browser's user access to it until the browser stops. What
+the person copies can be pasted into the browser.
+
+Its profile and downloads are in `/var/lib/piglor-browser/<user id>`. The browser can put links
+there, so never copy from it as root. To give the person their downloads, run as root, with a
+folder that does not exist yet. Only plain files are copied, as files that only the person can
+read; links and pipes are left out. If any file or folder cannot be read, no copy is kept:
+
+```bash
+piglor-copy-downloads <user> /home/<user>/piglor-downloads
+```
+
+It closes when the Gateway stops. While the Gateway is stopped the icon does nothing; after a
+start, the person opens the icon again. A restart of the Gateway restarts an open browser. A second
+click while the browser is open does nothing.
+
+To try the icon before there is a client, show the Gateway's own health answer: with
+`systemctl edit piglor-browser@.service`, set
+`Environment=PIGLOR_CLIENT_URL=http://127.0.0.1:8080/health` under `[Service]`. Remove it after the
+trial with `systemctl revert piglor-browser@.service`.
