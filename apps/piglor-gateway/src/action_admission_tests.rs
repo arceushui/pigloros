@@ -26,7 +26,8 @@ use crate::{
         test_revoked_authority_for, GatewayAuthorizationRequest, LocalAuthenticationAdapter,
     },
     executor, gateway_empty_action_registry, gateway_with_erasure_host_and_authorization,
-    operation::AdmittedActorV1, AdmittedAction, Gateway, GatewayAuthorityDenial, GatewayAuthorization, GatewayError,
+    operation::AdmittedActorV1,
+    AdmittedAction, Gateway, GatewayAuthorityDenial, GatewayAuthorization, GatewayError,
     GatewayLimits, HumanActionRequest, EVENT_BUS_CAPACITY, EVENT_TYPE_ACTION,
 };
 
