@@ -195,12 +195,17 @@ ls /usr/share/pigloros/closure/manifest.json \
   && chmod -R u=rwX,go=rX /usr/share/pigloros/closure.new \
   && /usr/bin/piglor-gateway verify-bundle /usr/share/pigloros/closure.new \
   && rm -rf /root/previous/closure \
-  && mv /usr/share/pigloros/closure /root/previous/closure \
-  && mv /usr/share/pigloros/closure.new /usr/share/pigloros/closure
+  && cp -a /usr/share/pigloros/closure /root/previous/closure \
+  && rm -rf /usr/share/pigloros/closure.old \
+  && mv /usr/share/pigloros/closure /usr/share/pigloros/closure.old \
+  && mv /usr/share/pigloros/closure.new /usr/share/pigloros/closure \
+  && rm -rf /usr/share/pigloros/closure.old
 ```
 
-If it stops at `ls`, an earlier run moved the old closure away and didn't finish: run
-`mv /usr/share/pigloros/closure.new /usr/share/pigloros/closure`.
+If it stops at `ls` and `/usr/share/pigloros/closure.new` is there, an earlier run moved the old
+closure away and didn't finish: run `mv /usr/share/pigloros/closure.new /usr/share/pigloros/closure`.
+A host that never had a closure has none to keep:
+[install it](../apps/piglor-gateway/README.md#release-bundle) instead.
 Don't run the block again after it has succeeded: it would keep the new closure as the previous
 one.
 
