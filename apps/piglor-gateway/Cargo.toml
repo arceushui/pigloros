@@ -44,7 +44,9 @@ pos-runtime = { path = "../../crates/pos-runtime" }
 pos-state = { path = "../../crates/pos-state" }
 pos-store = { path = "../../crates/pos-store" }
 pos-plugin-ledger = { path = "../../plugins/ledger" }
-pos-plugin-society = { path = "../../plugins/society" }
+pos-plugin-society = { path = "../../plugins/society", features = [
+  "installed-factory",
+] }
 pos-plugin-world = { path = "../../plugins/world" }
 pos-plugin-geo = { path = "../../plugins/geo" }
 piglor-ledger = { path = "../piglor-ledger" }
