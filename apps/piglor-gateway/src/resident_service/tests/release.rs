@@ -122,11 +122,14 @@ async fn previewed(gateway: &Gateway) -> TestResult<EventId> {
         ..seed(&served).await?
     };
     drop(served);
-    let preview_id = gateway
-        .create_decision_preview(permit(gateway).await?, "preview", request)
-        .await
-        .map_err(|error| format!("{error:?}"))?
-        .preview_id;
+    let preview_id = {
+        let permit = permit(gateway).await?;
+        gateway
+            .create_decision_preview(permit, "preview", request)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .preview_id
+    };
     let action = SimulatedActionRequestV1 {
         preview_id,
         idempotency_key: "action".to_owned(),
@@ -400,12 +403,12 @@ impl Released {
 async fn older_database_after(stage: Stage) -> TestResult {
     let released = Released::admitted(false, None).await?;
     let claim = released.claim;
-    let worked = {
+    let outcome = {
         let serving = released.serve_keyed().await?;
         let fork = run_to(&serving.gateway, claim, 0, stage).await?;
         serving.stop().await.map(|()| fork)
     };
-    let fork = worked?;
+    let fork = outcome?;
     let backup = released.host.back_up_database()?;
     let erased = {
         let serving = released.serve()?;
@@ -472,7 +475,7 @@ async fn a_person_nobody_here_can_ask_for_gets_no_fork_from_the_release_worker()
     let copy = released.copy.ok_or("the claim was not copied")?;
     released.host.put_back_nobody_can_ask(person).await?;
 
-    let worked = {
+    let outcome = {
         let (serving, worker) = released.serve_working().await?;
         assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
         assert_eq!(until_marked(&serving.gateway, 2).await.len(), 2);
@@ -499,7 +502,7 @@ async fn a_person_nobody_here_can_ask_for_gets_no_fork_from_the_release_worker()
         worker.stop().await;
         serving.stop().await
     };
-    worked?;
+    outcome?;
     Ok(())
 }
 
