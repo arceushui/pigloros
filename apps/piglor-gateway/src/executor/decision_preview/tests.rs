@@ -102,6 +102,7 @@ fn room(
     participant: EntityId,
     kind: RoomParticipantKindV1,
     consent: EntityId,
+    maker: Option<EntityId>,
 ) -> Result<PreviewRevisionRefV1, String> {
     let governance = entity(GOVERNANCE)?;
     let input = ScenarioRoomInputV1 {
@@ -140,7 +141,18 @@ fn room(
         governance_ref: governance,
         privacy_export_ref: consent,
     };
-    committed_room(host, input, crate::scenario_room::room_catalogue())
+    room_made_by(host, input, crate::scenario_room::room_catalogue(), maker)
+}
+
+/// The room of [`seeded`], made by `maker`, whose key seals it.
+pub(crate) fn room_of_maker(
+    host: &mut ErasureExecutionHostV1,
+    maker: EntityId,
+    consent: EntityId,
+) -> Result<PreviewRevisionRefV1, String> {
+    let participant = actor()?;
+    let kind = RoomParticipantKindV1::Persona;
+    room(host, participant, kind, consent, Some(maker))
 }
 
 /// Revision 1 of a new room of `input`, admitted against `catalogue`.
@@ -149,8 +161,17 @@ pub(crate) fn committed_room(
     input: ScenarioRoomInputV1,
     catalogue: ScenarioRoomCatalogueV1,
 ) -> Result<PreviewRevisionRefV1, String> {
+    room_made_by(host, input, catalogue, None)
+}
+
+fn room_made_by(
+    host: &mut ErasureExecutionHostV1,
+    input: ScenarioRoomInputV1,
+    catalogue: ScenarioRoomCatalogueV1,
+    maker: Option<EntityId>,
+) -> Result<PreviewRevisionRefV1, String> {
     let admission = RoomAdmissionV1 {
-        actor: None,
+        actor: maker,
         catalogue,
         governance_record: Some(input.governance_ref),
         max_events: 16,
@@ -312,7 +333,7 @@ pub(crate) fn seeded(
 ) -> Result<PreviewRequestV1, String> {
     let actor = actor()?;
     Ok(PreviewRequestV1 {
-        scenario_room: room(host, actor, RoomParticipantKindV1::Persona, consent)?,
+        scenario_room: room(host, actor, RoomParticipantKindV1::Persona, consent, None)?,
         preference: preference(
             host,
             actor,
@@ -995,8 +1016,20 @@ fn admission_answers_every_unusable_input_with_not_found() -> TestResult {
     let request = seeded(&mut host, consent)?;
     let actor = actor()?;
     let other = entity(OTHER)?;
-    let non_persona = room(&mut host, actor, RoomParticipantKindV1::Society, consent)?;
-    let foreign_room = room(&mut host, other, RoomParticipantKindV1::Persona, consent)?;
+    let non_persona = room(
+        &mut host,
+        actor,
+        RoomParticipantKindV1::Society,
+        consent,
+        None,
+    )?;
+    let foreign_room = room(
+        &mut host,
+        other,
+        RoomParticipantKindV1::Persona,
+        consent,
+        None,
+    )?;
     let foreign_preference = preference(&mut host, other, &[("city", 1)])?;
     let foreign_option_spec = option_spec(&mut host, other, &[("a", &[]), ("b", &[])])?;
     let erased_preference = preference(&mut host, actor, &[("city", 1)])?;

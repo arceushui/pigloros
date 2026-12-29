@@ -2996,6 +2996,26 @@ impl StoreExecutor {
             reply,
         })))
     }
+
+    /// Whether the store records `timeline` without an owner; `false` for one
+    /// it does not record, which a write refuses by itself.
+    ///
+    /// # Errors
+    /// The refusal of the read. A Timeline whose owner can't be read must not
+    /// be written to.
+    pub(crate) async fn records_no_owner(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<bool, StoreExecutorError> {
+        const NO_HOST: consent_read::FencedReadErrorV1 =
+            pos_runtime::ConsentSnapshotReadErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable);
+        let read = self
+            .run_on_host(move |host| host.read_fenced(|reads| reads.timeline(timeline)))
+            .await?;
+        read.unwrap_or(Err(NO_HOST))
+            .map(|found| found.is_some_and(|found| found.meta.owner.is_none()))
+            .map_err(consent_read::executor_error)
+    }
 }
 
 /// Test-only worker command that does nothing.

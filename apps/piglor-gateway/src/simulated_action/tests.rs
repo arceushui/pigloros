@@ -4,18 +4,20 @@
 //! may submit World actions, the seam installed-profile port of ADR-140 for
 //! its committed previews, and the release or the seam World catalogue.
 
-use axum::http::StatusCode;
+use axum::{body::Body, http::Request, http::StatusCode};
 use pos_core::{
     store::SeqRange, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
-    AuthorizationOutcomeV1, CanonicalBytes, ConsentAuthorityOriginV1, ErasureRecoveryLimitsV1,
-    EventDraft, Kind,
+    AuthorizationOutcomeV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentQuarantineCauseV1, ErasureRecoveryLimitsV1, EventDraft, Kind,
 };
+use pos_plugin_society::{SocietyDimension, SocietySignal};
 use pos_runtime::{
     PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1, PreviewOutcomeV1, PreviewRequestV1,
     PreviewResultV1, PREVIEW_REQUEST_EVENT_TYPE_V1, PREVIEW_RESULT_EVENT_TYPE_V1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use serde_json::json;
+use tower::ServiceExt as _;
 
 use super::{
     test_seam::{SeamActionCatalogueV1, UnboundActionCatalogueV1},
@@ -34,11 +36,14 @@ use crate::{
     },
     executor::{
         counterfactual::{admission::tests::installed_for, records::RoomRevisionRefV1},
-        decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
+        decision_preview::tests::{actor, entity, erase, raw, ACTOR, PRINCIPAL},
         simulated_action::last_action_bounds,
     },
     local_principal::LocalConsentGrantDraftV1,
-    mode_profile::{test_binding, GatewayModeProfileIdV1},
+    mode_profile::{
+        migrate_gateway_mode_v1, test_binding, GatewayModeProfileIdV1, ModeBindingStaleResponseV1,
+    },
+    operation::ACTOR_ENTITY_HEADER,
     router, AppState, GatewayOperationV1, LedgerWriteMode, EVENT_TYPE_ACTION,
     MAX_EVENT_PAYLOAD_BYTES, MAX_TIMELINES,
 };
@@ -1446,6 +1451,107 @@ async fn the_committed_action_event_fits_the_last_action_bounds() {
     assert_eq!(events[0].entity, must(actor()));
     stop_served(&served).await;
     drop(served);
+}
+
+/// A client's write is refused while the owner of its Timeline can't be read:
+/// nothing would seal it on a Timeline without one.
+#[tokio::test]
+async fn a_client_write_is_refused_while_the_owner_cannot_be_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let served = acting(&directory).await?;
+    let owner = actor()?;
+    let loose = on_host(&served.gateway, move |host| {
+        host.assign_test_person_key(owner)
+            .map_err(|error| format!("{error:?}"))?;
+        let created = host
+            .command_sender()
+            .and_then(|mut commands| commands.create_timeline("loose"))
+            .map_err(|error| format!("{error:?}"))?;
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+        host.bind_consent_read_authority(authority);
+        Ok(created.id())
+    })
+    .await?;
+    let signal = SocietySignal {
+        dimension: SocietyDimension::Trust,
+        value: 0.5,
+        subject: None,
+        object: None,
+    };
+    let (timeline, entity) = (loose.inner().to_string(), owner.inner().to_string());
+    let refused = served
+        .gateway
+        .append_signal(&timeline, &entity, &signal)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    served.gateway.shutdown().await?;
+    drop(served);
+    let connection = rusqlite::Connection::open(store_path(&directory)?)?;
+    let query = "SELECT COUNT(*) FROM events WHERE timeline_id = ?1";
+    let stored: i64 = connection.query_row(query, [loose.to_string()], |row| row.get(0))?;
+    assert_eq!(stored, 0);
+    Ok(())
+}
+
+/// A client's write that meets a binding which another process migrated is
+/// marked stale, which ends the serve loop.
+#[tokio::test]
+async fn a_client_write_after_a_migration_is_answered_as_a_stale_binding() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: ["timeline", "society.signal"].map(str::to_owned).to_vec(),
+        export_permitted: true,
+        fork_permitted: false,
+    };
+    let catalogue = (
+        &SeamActionCatalogueV1 as &dyn InstalledActionCatalogueV1,
+        &[] as &[EntityId],
+    );
+    let operations = [GatewayOperationV1::APPEND_SIGNAL];
+    let served = served_granting(&directory, &operations, catalogue, None, grant).await?;
+    let owner = actor()?;
+    on_host(&served.gateway, move |host| {
+        host.assign_test_person_key(owner)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let named = json!({"name": "stale"});
+    let (status, created) = send(
+        &served.app,
+        "POST",
+        "/v1/timelines",
+        Some("named"),
+        Some(&named),
+    )
+    .await?;
+    assert!(status.is_success(), "{created}");
+    migrate_gateway_mode_v1(
+        &store_path(&directory)?,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let signal = json!({
+        "entity_id": owner.inner().to_string(),
+        "dimension": "trust",
+        "value": 0.5,
+    });
+    let timeline = created["id"].as_str().ok_or("the Timeline has an id")?;
+    let request = Request::builder()
+        .header("host", "localhost")
+        .method("POST")
+        .uri(format!("/v1/timelines/{timeline}/signals"))
+        .header(ACTOR_ENTITY_HEADER, ACTOR)
+        .header("content-type", "application/json")
+        .header("idempotency-key", "signal")
+        .body(Body::from(signal.to_string()))?;
+    let response = served.app.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let marked = response.extensions().get::<ModeBindingStaleResponseV1>();
+    assert!(marked.is_some());
+    Ok(())
 }
 
 /// A Timeline is stored under a fixed name whatever the client called it, and

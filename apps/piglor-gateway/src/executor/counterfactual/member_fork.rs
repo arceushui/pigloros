@@ -8,7 +8,9 @@
 
 use std::sync::{PoisonError, RwLock};
 
-use pos_core::{ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1, Seq, TimelineId};
+use pos_core::{
+    EntityId, ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1, Seq, TimelineId,
+};
 use pos_runtime::{ErasureExecutionHostV1, PluginComposition};
 
 use super::{
@@ -24,6 +26,7 @@ use super::{
     records::fork_operation,
     timelines::CounterfactualTimelinesV1,
 };
+use crate::executor::scenario_room::recorded_room;
 
 /// What the host supplies for one member's pre-Fork check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,8 +144,8 @@ pub fn host_poisoned(host: &mut ErasureExecutionHostV1) -> bool {
     )
 }
 
-/// Whether the claim's parent, or the member's Fork Timeline when it has one,
-/// is erased.
+/// Whether the claim's parent, its room, or the member's Fork Timeline when it
+/// has one, is erased.
 #[must_use]
 pub fn member_input_erased(
     host: &mut ErasureExecutionHostV1,
@@ -150,8 +153,11 @@ pub fn member_input_erased(
     child: Option<TimelineId>,
 ) -> bool {
     let parent = TimelineId::from_ulid(claim.record.parent_cut.timeline_id);
-    std::iter::once(parent)
-        .chain(child)
+    let room_id = EntityId::from_ulid(claim.record.scenario_room.room_id);
+    let room = recorded_room(host, room_id).ok().flatten();
+    [Some(parent), room, child]
+        .into_iter()
+        .flatten()
         .any(|timeline| check_erasure(host, timeline) == Err(WriteRefusalV1::Erased))
 }
 

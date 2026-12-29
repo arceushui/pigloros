@@ -54,6 +54,8 @@ pub struct RecordedGraphScanV1 {
     after: Option<DependencyPageCursorV1>,
     edge_total: Option<usize>,
     nodes: Vec<DependencyGraphNodeV1>,
+    /// Whether the nodes were checked.
+    checked: bool,
     edges_seen: usize,
     check: Option<DependencyEdgeCheckV1>,
     digest: Option<[u8; 32]>,
@@ -69,11 +71,23 @@ enum ScanNextV1 {
     Done([u8; 32]),
 }
 
-/// What one step has read.
+/// What one step has read and checked.
 #[derive(Default)]
 struct StepReadV1 {
     rows: usize,
     bytes: usize,
+}
+
+impl StepReadV1 {
+    /// Count the check of `node` in this step, unless the step is full.
+    fn take(&mut self, node: &DependencyGraphNodeV1, step_rows: usize) -> bool {
+        let fits = self.rows < step_rows && self.bytes < MAX_GRAPH_SCAN_BYTES_V1;
+        if fits {
+            self.rows += 1;
+            self.bytes += node.node.owner_id.len() + 32 * node.input_digests.len() + NODE_ROW_BYTES;
+        }
+        fits
+    }
 }
 
 impl RecordedGraphScanV1 {
@@ -86,6 +100,7 @@ impl RecordedGraphScanV1 {
             after: None,
             edge_total: None,
             nodes: Vec::new(),
+            checked: false,
             edges_seen: 0,
             check: None,
             digest: None,
@@ -284,6 +299,8 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             let read = reads[scan.read % reads.len()];
             let next = if scan.read < NODE_READS {
                 self.scan_nodes(read, scan, &mut step)?
+            } else if !scan.checked {
+                self.check_nodes(plan, scan, &mut step)?
             } else {
                 self.scan_edges(plan, read, scan, &mut step)?
             };
@@ -296,6 +313,24 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
                 }
             }
         }
+    }
+
+    /// Check the next of the nodes read, as many as this step may still take.
+    fn check_nodes(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let mut check = self.edge_check(plan, scan)?;
+        let step_rows = scan.step_rows;
+        scan.checked = check.check_nodes(plan, |node| step.take(node, step_rows))?;
+        scan.check = Some(check);
+        Ok(if scan.checked {
+            ScanNextV1::Page
+        } else {
+            ScanNextV1::Later
+        })
     }
 
     /// The edge check of the nodes read, built once they are all there.

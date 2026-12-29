@@ -251,7 +251,7 @@ fn erased_answer(
 }
 
 /// The Timeline of `room_id`, also one that an erasure has frozen.
-fn recorded_room(
+pub(super) fn recorded_room(
     host: &mut ErasureExecutionHostV1,
     room_id: EntityId,
 ) -> Result<Option<TimelineId>, FencedReadErrorV1> {

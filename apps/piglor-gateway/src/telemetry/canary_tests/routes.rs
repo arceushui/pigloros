@@ -16,10 +16,13 @@ use std::{
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
 use pos_core::{
-    CanonicalBytes, ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1,
-    ErasureRecoveryLimitsV1, EventDraft, EventId, EventStore, GeoLocationAdmissionFenceV1, Kind,
-    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, PersonEventHeaderV1, PrincipalRefV1,
-    SchemaVersion, Seq, SeqRange, TimelineId, TimelineMeta,
+    local_principal_consent_timeline, CanonicalBytes, ConsentGrantPolicyV1, EntityId,
+    ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventDraft, EventId, EventStore,
+    GeoLocationAdmissionFenceV1, Kind, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
+    PersonEventHeaderV1, PrincipalRefV1, SchemaVersion, Seq, SeqRange, TimelineId, TimelineMeta,
+};
+use pos_crypto::consent_grant::{
+    consent_purpose_plaintext, ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -117,6 +120,14 @@ const CONTENT: [&str; 14] = [
     "canary-member-label",
 ];
 
+/// The purpose of the consents these Gateways are provisioned with, as it is
+/// encrypted into each grant. A route takes no purpose, and the words a
+/// consent may govern with stand in clear in the authority grants, so the
+/// seeded consents carry their own word.
+fn purpose() -> TestResult<Vec<u8>> {
+    Ok(consent_purpose_plaintext("demo")?)
+}
+
 /// The two coordinates of the reported location's cell, as they are stored.
 fn cell_values() -> TestResult<[[u8; 8]; 2]> {
     let [latitude, longitude] = LOCATION;
@@ -133,6 +144,7 @@ fn content() -> TestResult<Vec<Vec<u8>>> {
     // The cells come first: each is a part of the stored location.
     values.extend(cell_values()?.map(|cell| cell.to_vec()));
     values.push(location_cell()?);
+    values.push(purpose()?);
     Ok(values)
 }
 
@@ -234,6 +246,23 @@ fn assert_sealed(path: &str) -> TestResult {
         );
     }
     assert_unused_tables_empty(path)
+}
+
+/// Check that the consent grants of the database at `path` hold their purpose
+/// under a person key.
+fn assert_purpose_under_a_person_key(path: &str) -> TestResult {
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let grants = store.read(local_principal_consent_timeline(), SeqRange::all())?;
+    assert!(!grants.is_empty());
+    for grant in grants {
+        let grant = ConsentGrantPayloadV1::from_bytes(grant.payload.as_slice())?;
+        assert!(matches!(
+            grant.encrypted_purpose(),
+            ConsentPurposeCiphertextV1::Person(_)
+        ));
+    }
+    Ok(())
 }
 
 /// The check finds each content value where nothing seals it: on a Timeline
@@ -852,6 +881,7 @@ async fn preview_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     drop(seamed);
     drop(served);
     assert_sealed(&store_path(&directory)?)?;
+    assert_purpose_under_a_person_key(&store_path(&directory)?)?;
     Ok(ids)
 }
 
@@ -1217,9 +1247,13 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     let written = fs::read_to_string(&file)?;
     assert_outputs([&log.text(), &ready], &identifiers, &telemetry);
     assert_outputs([&log.text(), &written], &identifiers, &telemetry);
+    for output in [&log.text(), &ready, &written] {
+        assert_absent(output, &purpose()?);
+    }
     drop(app);
     drop(gateway);
     assert_sealed(&world.fixture.path)?;
+    assert_purpose_under_a_person_key(&world.fixture.path)?;
     drop(world);
     Ok(())
 }

@@ -318,6 +318,14 @@ fn an_erased_fork_or_parent_is_an_erased_input() {
 }
 
 #[test]
+fn an_erased_room_is_an_erased_input() {
+    let mut fixture = fork_claim();
+    let room = fixture.sources.room_timeline;
+    fixture.sources.host.freeze_timeline_for_test(room);
+    assert!(erased(&mut fixture, None));
+}
+
+#[test]
 fn an_erased_parent_is_an_erased_input() {
     let mut fixture = fork_claim();
     fixture.sources.host.freeze_timeline_for_test(parent());

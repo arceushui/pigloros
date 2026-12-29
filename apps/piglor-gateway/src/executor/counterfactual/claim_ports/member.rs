@@ -51,6 +51,7 @@ use crate::executor::counterfactual::{
     timelines::CounterfactualTimelinesV1,
     worker::stale_pin,
 };
+use crate::executor::scenario_room::recorded_room;
 use crate::Gateway;
 
 const INTERNAL_ANSWER: FailureAnswerV1 = FailureAnswerV1::Code {
@@ -141,8 +142,10 @@ struct LiveMemberV1 {
     registry: PluginRegistry,
     gate: Arc<ForkConsentGateV1>,
     receipt: Option<CounterfactualGenerationReceiptV1>,
+    /// The Timeline of the claim's room.
+    room: TimelineId,
     /// Held while the member's opened data is in memory.
-    _holds: [OpenedDataHoldV1; 2],
+    _holds: [OpenedDataHoldV1; 3],
 }
 
 /// The value of `slot`; a poisoned lock still holds it.
@@ -224,7 +227,7 @@ fn restore_over(
 ///
 /// `parent` says whether this step read the parent cut digest. A member that
 /// committed a generation did not, and is never admitted again. An erasure of
-/// the parent or the Fork sets `stop` while the member is live.
+/// the parent, the Fork or the room sets `stop` while the member is live.
 fn open_live(
     host: &mut ErasureExecutionHostV1,
     record: &ClaimRecordV1,
@@ -239,23 +242,30 @@ fn open_live(
     let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
     let fork = forked.timeline_id;
     let parent_timeline = TimelineId::from_ulid(record.parent_cut.timeline_id);
-    let holds = [fork, parent_timeline].map(|held| host.hold_opened_data(held, Arc::clone(stop)));
-    parent_history_evaluation(forked.rebuilt.plan.parent_cut_digest, parent)
-        .or(Err(GuardFailureV1::Step(INTERNAL)))
-        .and_then(|replay_claim| {
-            lend(host, fork, |ports| {
-                restore_over(ports, &forked, &mut registry)
+    // The room's maker may be another entity than the one that acts.
+    let room_id = EntityId::from_ulid(record.scenario_room.room_id);
+    let room = recorded_room(host, room_id).ok().flatten();
+    room.ok_or(GuardFailureV1::Step(INTERNAL)).and_then(|room| {
+        let holds =
+            [fork, parent_timeline, room].map(|held| host.hold_opened_data(held, Arc::clone(stop)));
+        parent_history_evaluation(forked.rebuilt.plan.parent_cut_digest, parent)
+            .or(Err(GuardFailureV1::Step(INTERNAL)))
+            .and_then(|replay_claim| {
+                lend(host, fork, |ports| {
+                    restore_over(ports, &forked, &mut registry)
+                })
+                .map(|()| LiveMemberV1 {
+                    forked,
+                    inputs,
+                    replay_claim,
+                    registry,
+                    gate,
+                    receipt: None,
+                    room,
+                    _holds: holds,
+                })
             })
-            .map(|()| LiveMemberV1 {
-                forked,
-                inputs,
-                replay_claim,
-                registry,
-                gate,
-                receipt: None,
-                _holds: holds,
-            })
-        })
+    })
 }
 
 /// Keep the receipt of an admission for the suffix steps.
@@ -539,11 +549,14 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         let abandoned = Arc::clone(&abandon.0);
         // The dry run stages no further Tick once an erasure waits for the
         // Fork's data, and holds it until this thread returns.
-        let (fork, flag) = (*locked(&self.child), Arc::clone(&abandon.0));
+        let room = locked(&self.live).as_ref().map(|live| live.room);
+        let (data, flag) = ([*locked(&self.child), room], Arc::clone(&abandon.0));
         let held = self
             .gateway
             .store
-            .run_on_host(move |host| fork.map(|fork| host.hold_opened_data(fork, flag)))
+            .run_on_host(move |host| {
+                data.map(|held| held.map(|held| host.hold_opened_data(held, Arc::clone(&flag))))
+            })
             .await;
         let ran = tokio::task::spawn_blocking(move || {
             let _held = held;

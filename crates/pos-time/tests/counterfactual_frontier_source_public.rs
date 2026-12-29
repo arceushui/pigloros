@@ -1037,6 +1037,25 @@ fn a_scan_refuses_the_graphs_that_one_read_refuses() -> TestResult {
     Ok(())
 }
 
+/// A scan that checks one node at a time refuses a node where one read does.
+#[test]
+fn a_scan_refuses_a_bad_node_that_a_later_step_checks() -> TestResult {
+    let plan = plan(|_| {})?;
+    // A node that isn't bound by the plan, and an Intervention without one.
+    let mut unbound = graph_with(&plan, &[])?;
+    unbound.nodes[INTERVENTION_B].provenance_digest = [9; 32];
+    let mut missing = graph_with(&plan, &[])?;
+    missing.nodes.remove(INTERVENTION_B);
+    for graph in [unbound, missing] {
+        let source = recorded_source(&graph, 4)?;
+        let refused = source.recorded_graph(&plan).err();
+        assert!(refused.is_some());
+        let mut scan = RecordedGraphScanV1::new(1);
+        assert_eq!(scanned(&source, &plan, &mut scan).err(), refused);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_scan_checks_the_plan_of_every_step() -> TestResult {
     let good = plan(|_| {})?;
@@ -1044,8 +1063,9 @@ fn a_scan_checks_the_plan_of_every_step() -> TestResult {
     broken.plan_digest = [0; 32];
     let hand_built = graph_with(&good, &[])?;
     let invalid = Err(Box::new(AdmissionError::DependencyGraphInvalid));
-    // The twelve nodes, without and with the first edge.
-    for rows in [12, 13] {
+    // The twelve nodes read: none checked yet, one checked, and all checked
+    // with the first edge.
+    for rows in [12, 13, 25] {
         let source = recorded_source(&hand_built, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
         let mut scan = RecordedGraphScanV1::new(rows);
         assert_eq!(source.scan_recorded_graph(&good, &mut scan)?, None);

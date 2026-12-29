@@ -265,6 +265,16 @@ class Gateway:
     def erased(self, path: str) -> None:
         check(self.answer(403, "GET", path)["code"] == "deleted", f"{path} isn't erased")
 
+    def absent(self, path: str) -> None:
+        """The Events of a Timeline that the database doesn't have answer 503 or 404."""
+        found = self.call("GET", path)
+        print(f"a Timeline the restore removed: {found}", flush=True)
+        check(found is not None and found[0] in (404, 503), f"{path} is still there")
+        if found[0] == 503:
+            # Any other 503 would say nothing about the Timeline.
+            code = json.loads(found[1])["code"]
+            check(code == "temporarily-unavailable", f"{path} is {code}")
+
     def request_erasure(self, key: str) -> str:
         body = {"scope": "private-subject-data", "impact_acknowledged": True}
         return self.answer(202, "POST", "/v1/me/erasures", body, key)["operation_id"]
@@ -496,9 +506,18 @@ def with_resident_keys(gateway: Gateway, binary: str) -> tuple[str, str]:
 
     events = gateway.timeline("kept")
     status_beside_the_gateway(gateway, events)
+    before = gateway.events(events)
     gateway.stop()
     backup = back_up()
     gateway.start()
+
+    # A restore brings back the data of its backup and nothing written after it.
+    later = gateway.timeline("after-the-backup")
+    gateway.stop()
+    restore(gateway, backup, record=False)
+    gateway.start()
+    check(gateway.events(events) == before, "the data didn't come back as it was")
+    gateway.absent(later)
 
     if gateway.mode == "local":
         # The rollback's own restart writes the erasure into the key file.

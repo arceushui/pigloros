@@ -262,6 +262,20 @@ async fn the_owner_store_serve_admits_its_principal_and_ends_with_a_clean_close(
         anonymous.starts_with("HTTP/1.1 401 Unauthorized"),
         "{anonymous}"
     );
+    // A denial is answered as such only once its record is committed, so this
+    // is a write that the serve makes to the owner store.
+    let signal = format!(
+        r#"{{"entity_id":"{}","dimension":"trust","value":0.5}}"#,
+        store.actor
+    );
+    let ungranted = format!(
+        "POST /v1/timelines/{}/signals HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-piglor-actor-entity: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{signal}",
+        EntityId::new(),
+        store.actor,
+        signal.len()
+    );
+    let denied = exchange(addr, ungranted).await?;
+    assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
     match stop.send(()) {
         Ok(()) | Err(()) => {}
     }

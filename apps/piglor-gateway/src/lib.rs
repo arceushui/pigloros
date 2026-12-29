@@ -3537,16 +3537,7 @@ impl Gateway {
         if !(sealed && self.authorization_required) {
             return Ok(());
         }
-        let read = self
-            .store
-            .run_on_host(move |host| host.read_fenced(|reads| reads.timeline(timeline)))
-            .await?;
-        // A Timeline that can't be read is left to the write to refuse.
-        let unowned = read
-            .and_then(Result::ok)
-            .flatten()
-            .is_some_and(|found| found.meta.owner.is_none());
-        if unowned {
+        if self.store.records_no_owner(timeline).await? {
             Err(GatewayError::ResourceUnavailable)
         } else {
             Ok(())
