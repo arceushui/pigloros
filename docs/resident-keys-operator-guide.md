@@ -122,8 +122,13 @@ usable one. Without one it warns: a copy of the disk then holds everything.
    check code and no key.
 6. `piglor-gateway-resident-keys enter-check-code <database> <check-code>`.
 
-Proving a copy therefore takes two stops of the town. Until the code is entered the backup isn't
-proven.
+Proving a copy therefore takes two stops of the town. Until a copy is confirmed and its code is
+entered the backup isn't proven, and `switch-on`, the backup commands and `status` say so:
+
+> No proven backup of the key file. If the key file is lost, everything people did on this host
+> becomes unreadable for good.
+
+Nothing is refused for this reason.
 
 ## The status
 

@@ -102,8 +102,8 @@ use pos_core::{
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerMemberLeafV1, ManifestOwnerPolicyCopiesV1,
     ManifestOwnerScopeMembersV1, ManifestOwnerTimelineAdmissionV1, ManifestSlotAdmissionReceiptV1,
-    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PluginId,
-    PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
+    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PersonSealPortV1,
+    PluginId, PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
     PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
     PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
     PublicKey, ReproManifestRootV1, Signature, StoredErasureManifestV1, WorldArtifactLeafV1,
@@ -387,6 +387,8 @@ pub struct SqliteStore {
     /// Gateway mode-binding epoch attached to this adapter instance
     /// (ADR-134 §8). Every Event write compares it with the persisted epoch.
     mode_binding_epoch: Option<NonZeroU64>,
+    /// The service that holds person keys, none on a host without a key file.
+    person_keys: Option<Arc<dyn PersonSealPortV1>>,
 }
 
 struct SqliteSchemaColumn {
@@ -2039,6 +2041,28 @@ impl SqliteStore {
         })
     }
 
+    /// Set the service that holds person keys, or with none remove it.
+    ///
+    /// A shipped build starts without one.
+    pub fn set_person_keys(&mut self, service: Option<Arc<dyn PersonSealPortV1>>) {
+        self.person_keys = service;
+    }
+
+    /// The service that holds person keys, none without one.
+    #[must_use]
+    pub fn person_keys(&self) -> Option<&Arc<dyn PersonSealPortV1>> {
+        self.person_keys.as_ref()
+    }
+
+    /// Start as a host without a key file does: the store of a test build
+    /// starts with the test key service.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn without_person_keys_for_test(mut self) -> Self {
+        self.person_keys = None;
+        self
+    }
+
     /// Remove the containment gate. Protected operations then fail closed until
     /// a host binds its authoritative gate.
     #[must_use]
@@ -2381,6 +2405,7 @@ impl SqliteStore {
             #[cfg(test)]
             destruction_transaction_hook: None,
             mode_binding_epoch: None,
+            person_keys: crate::initial_person_keys(),
         }
     }
 

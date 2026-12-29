@@ -24,8 +24,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pos_core::{
-    ErasureReferenceV1, ResidentFileNoteV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, WallTime,
+    person_key_of_row_v1, EntityId, ErasureReferenceV1, PersonKeyRefV1, PersonSealErrorV1,
+    PersonSealPortV1, PersonSealSessionV1, ResidentFileNoteV1, ResidentKeyFilePortV1,
+    ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, WallTime,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::{ResidentKeyErrorV1, ResidentKeyHolder};
@@ -316,5 +318,31 @@ impl ResidentKeyFilePortV1 for ResidentKeysV1 {
         opened
             .or(Err(ResidentPersonRowErrorV1::Unavailable))
             .and_then(|content| content.or(Err(ResidentPersonRowErrorV1::Refused)))
+    }
+}
+
+/// A key is usable only while the store's row of it is active, so a person
+/// without a row has none.
+impl PersonSealPortV1 for ResidentKeysV1 {
+    fn person_key(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        row: Option<&ResidentKeyRowV1>,
+    ) -> Result<PersonKeyRefV1, PersonSealErrorV1> {
+        row.ok_or(PersonSealErrorV1::KeyNotActive)
+            .and_then(|row| person_key_of_row_v1(person, epoch, row))
+    }
+
+    fn lend(
+        &self,
+        key: &PersonKeyRefV1,
+    ) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
+        let lent = self.lock().holder.with_keys(&[key.key_id], |keys| {
+            keys.person_session(key.person, key.epoch)
+        });
+        lent.ok()
+            .and_then(Result::ok)
+            .ok_or(PersonSealErrorV1::Unavailable)
     }
 }
