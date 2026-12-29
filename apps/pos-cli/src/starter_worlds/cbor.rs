@@ -203,22 +203,21 @@ fn write_head(out: &mut Vec<u8>, major: u8, value: u64) {
     let prefix = major << 5;
     match u8::try_from(value) {
         Ok(small) if small < 24 => out.push(prefix | small),
-        Ok(byte) => out.extend_from_slice(&[prefix | 24, byte]),
+        Ok(byte) => out.extend_from_slice(&[prefix | 0x18, byte]),
         Err(_) => match u16::try_from(value) {
             Ok(short) => {
-                out.push(prefix | 25);
+                out.push(prefix | 0x19);
                 out.extend_from_slice(&short.to_be_bytes());
             }
-            Err(_) => match u32::try_from(value) {
-                Ok(word) => {
-                    out.push(prefix | 26);
+            Err(_) => {
+                if let Ok(word) = u32::try_from(value) {
+                    out.push(prefix | 0x1a);
                     out.extend_from_slice(&word.to_be_bytes());
-                }
-                Err(_) => {
-                    out.push(prefix | 27);
+                } else {
+                    out.push(prefix | 0x1b);
                     out.extend_from_slice(&value.to_be_bytes());
                 }
-            },
+            }
         },
     }
 }

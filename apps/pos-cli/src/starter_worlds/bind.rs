@@ -251,7 +251,7 @@ fn resolve_plugin_version(
             parse_strict_semver(&entry.version).map(|semver| (semver, entry.version.as_str()))
         })
         .collect();
-    matches.sort_by(|(left, _), (right, _)| left.cmp(right));
+    matches.sort_by_key(|(semver, _)| *semver);
     matches
         .pop()
         .map(|(_, version)| version.to_owned())

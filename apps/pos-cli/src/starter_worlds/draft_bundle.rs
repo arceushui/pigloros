@@ -14,8 +14,8 @@ use super::{
     StarterWorldError,
 };
 
-/// Gateway v1 OpenAPI document compiled into the binary for zero-network schema
-/// validation.
+/// Gateway v1 `OpenAPI` document compiled into the binary for zero-network
+/// schema validation.
 const GATEWAY_OPENAPI_JSON: &str = include_str!("../../../../contracts/gateway/v1/openapi.json");
 /// Maximum UTF-8 byte length of a single deterministic warning string.
 const MAX_WARNING_BYTES: usize = 256;
@@ -85,7 +85,7 @@ fn draft_bundle_schema() -> JsonValue {
 /// schema definitions from `openapi_json`.
 ///
 /// # Errors
-/// Returns [`StarterWorldError`] if the OpenAPI document cannot be parsed or
+/// Returns [`StarterWorldError`] if the `OpenAPI` document cannot be parsed or
 /// does not contain the referenced Gateway v1 schemas.
 pub(super) fn build_validator_from_openapi(
     openapi_json: &str,
@@ -122,9 +122,11 @@ pub(super) fn build_validator_from_openapi(
         })
 }
 
-fn default_validator() -> &'static Option<Validator> {
+fn default_validator() -> Option<&'static Validator> {
     static VALIDATOR: OnceLock<Option<Validator>> = OnceLock::new();
-    VALIDATOR.get_or_init(|| build_validator_from_openapi(GATEWAY_OPENAPI_JSON).ok())
+    VALIDATOR
+        .get_or_init(|| build_validator_from_openapi(GATEWAY_OPENAPI_JSON).ok())
+        .as_ref()
 }
 
 /// Validate a `DraftBundleV1` JSON object against the closed JSON Schema
@@ -138,7 +140,7 @@ pub(super) fn validate_draft_bundle(
     bundle: &JsonValue,
     context: Option<&GatewayBindingContext>,
 ) -> Result<(), StarterWorldError> {
-    validate_draft_bundle_with(default_validator().as_ref(), bundle, context)
+    validate_draft_bundle_with(default_validator(), bundle, context)
 }
 
 pub(super) fn validate_draft_bundle_with(
