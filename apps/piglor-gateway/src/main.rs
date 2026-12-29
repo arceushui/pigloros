@@ -34,7 +34,9 @@ use piglor_gateway::local_fork_service::{
 };
 use piglor_gateway::local_principal::local_gateway;
 #[cfg(target_os = "linux")]
-use piglor_gateway::local_principal::provision_local_principal_from_credentials;
+use piglor_gateway::local_principal::{
+    provision_local_principal_from_credentials, ProvisionOutcomeV1,
+};
 use piglor_gateway::mode_profile::{
     bind_gateway_mode_v1, migrate_gateway_mode_v1, verify_gateway_serve_composition_v1,
     GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayNetworkGrantV1,
@@ -131,7 +133,7 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--allow-positive-registration] [--resident-second-place <directory>]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -651,8 +653,9 @@ fn migrate_store_mode(
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
-/// <sqlite-path>` and `provision-world-bodies <sqlite-path>`: one-shot
-/// provisioning, only under each command's systemd unit.
+/// <sqlite-path> [--resident-second-place <directory>]` and
+/// `provision-world-bodies <sqlite-path>`: one-shot provisioning, only under
+/// each command's systemd unit.
 fn provision_command(
     command: &str,
     args: &[String],
@@ -663,10 +666,9 @@ fn provision_command(
         let Some(sqlite_path) = args.get(2) else {
             return Err(format!("{command} requires an SQLite path").into());
         };
-        if args.len() != 3 {
-            return Err(format!("{command} accepts exactly an SQLite path").into());
-        }
-        provision_store(command, sqlite_path, credential_directory)
+        second_place_argument(command, &args[3..]).and_then(|second_place| {
+            provision_store(command, sqlite_path, second_place, credential_directory)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -675,27 +677,75 @@ fn provision_command(
     }
 }
 
-/// Provisions the store at a `SQLite` path from a credential directory.
+/// The second place that `provision-local-principal` may name after the store
+/// path. The other commands take the store path alone.
 #[cfg(target_os = "linux")]
-type StoreProvisioner = fn(&str, &Path) -> std::io::Result<()>;
+fn second_place_argument<'a>(
+    command: &str,
+    rest: &'a [String],
+) -> Result<Option<&'a Path>, RunError> {
+    match rest {
+        [] => Ok(None),
+        [flag, directory]
+            if command == "provision-local-principal" && flag == "--resident-second-place" =>
+        {
+            Ok(Some(Path::new(directory)))
+        }
+        _ => Err(format!(
+            "{command} accepts exactly an SQLite path; only provision-local-principal takes one \
+             --resident-second-place <directory> after it"
+        )
+        .into()),
+    }
+}
+
+/// What `provision-local-principal` says while consent grants are missing.
+#[cfg(target_os = "linux")]
+const CONSENTS_WAITING: &str = "piglor-gateway: the consent grants are still to be recorded: set \
+     up Local erasure, switch resident keys on, then run this command again with the same document; \
+     on an owner store the owner process records them instead";
+
+/// Provision the Local Principal and say what is still to be recorded.
+#[cfg(target_os = "linux")]
+fn provision_principal(
+    sqlite_path: &str,
+    credential_directory: &Path,
+    second_place: Option<&Path>,
+) -> std::io::Result<()> {
+    provision_local_principal_from_credentials(sqlite_path, credential_directory, second_place)
+        .and_then(|outcome| announce_provision(&mut std::io::stdout().lock(), outcome))
+}
+
+#[cfg(target_os = "linux")]
+fn announce_provision(
+    out: &mut dyn std::io::Write,
+    outcome: ProvisionOutcomeV1,
+) -> std::io::Result<()> {
+    match outcome {
+        ProvisionOutcomeV1::Done => Ok(()),
+        ProvisionOutcomeV1::ConsentsWaiting => {
+            std::io::Write::write_all(out, format!("{CONSENTS_WAITING}\n").as_bytes())
+        }
+    }
+}
+
+/// Provisions the store at a `SQLite` path from a credential directory, with
+/// the second place of the resident keys if the command names one.
+#[cfg(target_os = "linux")]
+type StoreProvisioner = fn(&str, &Path, Option<&Path>) -> std::io::Result<()>;
 
 /// The credential directory of the systemd unit of the provisioning
 /// `command`, and the function that provisions a store from it.
 #[cfg(target_os = "linux")]
 fn unit_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
     match command {
-        "provision-local-principal" => (
-            LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
-            provision_local_principal_from_credentials,
-        ),
-        "provision-world-bodies" => (
-            WORLD_BODIES_CREDENTIAL_DIRECTORY,
-            provision_world_bodies_from_credentials,
-        ),
-        _ => (
-            PROVISION_CREDENTIAL_DIRECTORY,
-            provision_local_fork_admission_authority,
-        ),
+        "provision-local-principal" => (LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY, provision_principal),
+        "provision-world-bodies" => (WORLD_BODIES_CREDENTIAL_DIRECTORY, |path, directory, _| {
+            provision_world_bodies_from_credentials(path, directory)
+        }),
+        _ => (PROVISION_CREDENTIAL_DIRECTORY, |path, directory, _| {
+            provision_local_fork_admission_authority(path, directory)
+        }),
     }
 }
 
@@ -705,11 +755,12 @@ fn unit_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
 fn provision_store(
     command: &str,
     sqlite_path: &str,
+    second_place: Option<&Path>,
     credential_directory: Option<OsString>,
 ) -> Result<(), RunError> {
     let (unit_directory, provision) = unit_provisioner(command);
     credential_directory_from(credential_directory, unit_directory)
-        .and_then(|directory| provision(sqlite_path, &directory).map_err(Into::into))
+        .and_then(|directory| provision(sqlite_path, &directory, second_place).map_err(Into::into))
 }
 
 #[derive(Debug)]
@@ -2142,6 +2193,29 @@ mod tests {
         let extra = run(&extra, None).test_err()?;
         assert!(extra.to_string().contains("exactly an SQLite path"));
 
+        let option = "--resident-second-place";
+        let with = |rest: &[&str]| {
+            let mut args = command();
+            args.push(database.display().to_string());
+            args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+            args
+        };
+        for refused in [
+            &[option][..],
+            &[option, "/mnt/keys", option, "/mnt/keys"][..],
+            &["--other", "/mnt/keys"][..],
+        ] {
+            let refused = run(&with(refused), None).test_err()?;
+            assert!(refused.to_string().contains("exactly an SQLite path"));
+        }
+        let named = run(&with(&[option, "/mnt/keys"]), None).test_err()?;
+        assert!(named.to_string().contains("CREDENTIALS_DIRECTORY"));
+        // Only `provision-local-principal` takes the option.
+        let mut world_bodies = with(&[option, "/mnt/keys"]);
+        world_bodies[1] = "provision-world-bodies".to_owned();
+        let world_bodies = run(&world_bodies, None).test_err()?;
+        assert!(world_bodies.to_string().contains("exactly an SQLite path"));
+
         let mut args = command();
         args.push(database.display().to_string());
         let direct = run(&args, None).test_err()?;
@@ -2221,6 +2295,21 @@ mod tests {
             Some(WORLD_BODIES_CREDENTIAL_DIRECTORY),
         )?;
         assert!(!unavailable.contains("does not match"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_principal_command_says_when_consents_are_still_to_be_recorded(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut out = Vec::new();
+        announce_provision(&mut out, ProvisionOutcomeV1::Done)?;
+        assert!(out.is_empty());
+        announce_provision(&mut out, ProvisionOutcomeV1::ConsentsWaiting)?;
+        assert_eq!(out, format!("{CONSENTS_WAITING}\n").into_bytes());
+        let directory = tempfile::tempdir().test_ok()?;
+        let database = directory.path().join("gateway.db").display().to_string();
+        assert!(provision_principal(&database, &directory.path().join("none"), None).is_err());
         Ok(())
     }
 

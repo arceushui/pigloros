@@ -1,0 +1,27 @@
+{
+  "name": "evidence-consent-invalid",
+  "operation_id": "getPreviewEvidence",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {},
+    "query": {
+      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 403,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:consent-invalid",
+      "title": "Consent invalid",
+      "status": 403,
+      "detail": "a consent of this evidence is not valid",
+      "instance": "/v1/decision-previews/{preview_id}/evidence",
+      "code": "consent-invalid",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

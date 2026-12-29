@@ -23,7 +23,7 @@ use crate::{
             member_run::{BackoffV1, MemberPortsV1, SuffixOutcomeV1},
             records::{MemberResultV1, MemberStateV1},
         },
-        decision_preview::tests::{entity, ACTOR, SOCIETY},
+        decision_preview::tests::{actor, entity, ACTOR, SOCIETY},
     },
     installed_profiles::tests::{AIR_GAPPED, VERIFIED_CLOSURE},
     launch_composition::tests::{move_of, provision_body, BODY},
@@ -136,13 +136,16 @@ async fn run_members(
 fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExecutionHostV1> {
     let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
     let coordinator = ErasureReferenceV1::from_digest([30; 32]);
-    let host = open_recovered_erasure_host(
+    let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store_path(directory)?,
         },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::new(authority, coordinator)?,
     )?;
+    // The stored revisions are person rows, which a host opens only with a
+    // key file.
+    host.assign_test_person_key(actor()?)?;
     Ok(test_attach_host(host, &test_binding(mode.id, [])))
 }
 
@@ -360,20 +363,15 @@ impl Town {
             .get(&format!("/v1/timelines/{timeline}/events?from_seq=2"))
             .await?;
         let example: Value = serde_json::from_str(FORK_EVENTS)?;
-        let shown = |page: &Value| -> Vec<Value> {
-            page["events"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|event| {
-                    json!([
-                        event["seq"],
-                        event["event_type"],
-                        event["payload"],
-                        event["payload_hex"]
-                    ])
-                })
-                .collect()
+        // Every member but the Event IDs, which each run makes anew.
+        let shown = |page: &Value| -> Value {
+            let mut page = page.clone();
+            for event in page["events"].as_array_mut().into_iter().flatten() {
+                if let Some(members) = event.as_object_mut() {
+                    members.remove("id");
+                }
+            }
+            page
         };
         assert_eq!(shown(&past), shown(&example["response"]["body"]));
         self.emitted(&result).await
@@ -399,8 +397,11 @@ impl Town {
     }
 
     async fn complete(&self, claim: Ulid) -> TestResult<MemberResultV1> {
-        let (ports, id) = (self.ports(claim, 8).await?, claim);
-        let result = run_claim(ports, id).await?;
+        let ran = {
+            let ports = self.ports(claim, 8).await?;
+            run_claim(ports, claim).await
+        };
+        let result = ran?;
         assert_eq!(
             result.state,
             MemberStateV1::Complete,
@@ -420,7 +421,7 @@ impl Town {
         let fork = TimelineId::from_ulid(fork);
         let events = on_host(&self.gateway, move |host| {
             host.read_fenced(|reads| {
-                let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+                let bounds = EventReadBounds::new(1_024, 64, 1, usize::MAX);
                 reads.read_bounded(fork, SeqRange::all(), bounds)
             })
             .map_err(|error| format!("{error:?}"))
@@ -578,7 +579,7 @@ async fn stop_mid_suffix(town: &Town, claim: Ulid) -> TestResult {
     must(member.publish(&declared, read.revocation_epoch).await);
     must(member.admit(&declared, read.revocation_epoch).await);
     let paused = SuffixOutcomeV1::Paused {
-        committed_through_tick: 2,
+        committed_through_tick: 3,
     };
     assert_eq!(member.suffix_step().await, Ok(paused));
     drop(member);

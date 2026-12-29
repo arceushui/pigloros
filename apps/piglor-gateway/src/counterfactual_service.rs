@@ -76,6 +76,8 @@ pub(crate) struct CounterfactualStateV1 {
     registries: Arc<dyn ForkRegistryPortV1>,
     /// Supplies each member's host inputs.
     member_inputs: Arc<dyn MemberInputsPortV1>,
+    /// How preview evidence is read.
+    pub(crate) evidence: crate::preview_evidence::EvidenceSettingsV1,
 }
 
 impl Default for CounterfactualStateV1 {
@@ -90,6 +92,7 @@ impl Default for CounterfactualStateV1 {
             installed: Arc::new(NoAdmissionInputsV1),
             registries: Arc::new(UninstalledMemberPortsV1),
             member_inputs: Arc::new(UninstalledMemberPortsV1),
+            evidence: crate::preview_evidence::EvidenceSettingsV1::default(),
         }
     }
 }

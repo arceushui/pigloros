@@ -10,10 +10,13 @@ use std::sync::{
 use super::*;
 
 use pos_core::{
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
-    ResidentKeyStorePortV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentStartFactsV1, ResidentStartQueryV1, WallTime,
+    ConsentGrantAppendV1, CoreError, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1, ResidentKeyStorePortV1,
+    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
+    ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    WallTime,
 };
+use zeroize::Zeroizing;
 use ResidentKeyRemovalErrorV1::{DoesNotFit, Unavailable};
 use ResidentPersonRecordStateV1::{Active, Destroyed, DestructionPending};
 
@@ -38,6 +41,22 @@ impl ResidentKeyFilePortV1 for KeyFile {
             removed.len()
         };
         (self.answer)(call)
+    }
+
+    fn seal_person_row(
+        &self,
+        _row: &ResidentPersonRowKeyV1,
+        _content: &[u8],
+    ) -> Result<Vec<u8>, ResidentPersonRowErrorV1> {
+        Err(ResidentPersonRowErrorV1::Unavailable)
+    }
+
+    fn open_person_row(
+        &self,
+        _row: &ResidentPersonRowKeyV1,
+        _sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ResidentPersonRowErrorV1> {
+        Err(ResidentPersonRowErrorV1::Unavailable)
     }
 }
 
@@ -906,6 +925,47 @@ fn the_host_says_why_a_fresh_request_is_refused() -> TestResult {
     assert_eq!(
         bare.command_sender()?.local_erasure_admission(),
         Err(LocalErasureSubmitErrorV1::Unserved)
+    );
+    Ok(())
+}
+
+/// The host's grant append is the store's under the Timeline's fence, and it
+/// says an erasure runs from its submission on.
+#[test]
+fn the_host_appends_as_its_store_does_and_tells_a_running_erasure() -> TestResult {
+    let owned = person_store()?;
+    let mut host = owned.store.host(&local_case()?, 4_096)?;
+    let registry = KeyRegistryStateV1::new();
+    let grant = ConsentGrantAppendV1 {
+        timeline: owned.owned,
+        expected_registry: &registry,
+        signer: subject_key(1)?,
+        grantor: actor(),
+        person_key_epoch: 1,
+    };
+    let unreached = || CoreError::Storage("unreached".to_owned());
+    let mut sender = host.command_sender()?;
+    let refused = sender.append_consent_grant(&grant, &mut |_| Err(unreached()), &mut |_, _, _| {
+        Err(unreached())
+    });
+    assert_eq!(refused, Err(ErasureHostErrorV1::AdapterFailure));
+    assert_eq!(sender.erasure_is_running(), Ok(false));
+    submitted(&mut host, 1, ErasureScopeV1::PrivateSubjectData)?;
+    assert_eq!(host.command_sender()?.erasure_is_running(), Ok(true));
+    Ok(())
+}
+
+/// A host without a submission authority can't say who is held.
+#[test]
+fn a_host_without_a_submission_authority_cannot_tell_a_running_erasure() -> TestResult {
+    let mut host = ErasureExecutionHostV1::open_with_authority(
+        StoreConfig::Memory,
+        &ErasureCoordinatorCompositionV1::closed(),
+        ErasureRecoveryLimitsV1::from_maximum_requests(8)?,
+    )?;
+    assert_eq!(
+        host.command_sender()?.erasure_is_running(),
+        Err(ErasureHostErrorV1::AuthorizationDenied)
     );
     Ok(())
 }

@@ -851,6 +851,16 @@ pub mod tests {
         Ok(response)
     }
 
+    /// Wait until the serve answers on its socket, which it binds last.
+    async fn until_listening(socket: &Path) {
+        for _ in 0..200 {
+            if UnixStream::connect(socket).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     fn disconnect_after_complete_request(socket: &Path, payload: &[u8]) -> io::Result<()> {
         let mut stream = UnixStream::connect(socket)?;
         stream.write_all(&frame(payload)?)?;
@@ -1973,6 +1983,7 @@ pub mod tests {
         let socket = world.socket.clone();
         let client = async {
             let marked = until_marked(&gateway, 1).await;
+            until_listening(&socket).await;
             let payload = fork_payload(91, results_root())?;
             let response = tokio::task::spawn_blocking(move || {
                 let bound = request(&socket, &bind_payload(90), false)?;
@@ -2794,12 +2805,7 @@ pub mod tests {
         let path = world.path()?.to_owned();
         let socket = world.socket.clone();
         let client = async move {
-            for _ in 0..200 {
-                if socket.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            until_listening(&socket).await;
             let mut other_process = SqliteStore::open(&path)?;
             let local = other_process
                 .load_mode_binding()?

@@ -18,6 +18,7 @@ use super::{
         commit_request, horizon_of, load_commit_sources, pinned_authority, AdmittedInputsV1,
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
         CommitSourcesErrorV1, CommitSourcesV1, CommitStateV1, CommittedClaimV1, MemberPlanner,
+        RoomSourcesV1,
     },
     host_inputs::authority::{target_is_intervenable, DeclaredTargetsV1, RoomScopeV1},
     records::{ConditionV1, ConsentRefsV1, InterventionRequestV1, ParentCutV1, RoomRevisionRefV1},
@@ -390,6 +391,23 @@ fn check_room(
         .map_err(|detail| AdmissionErrorV1::Rejected(detail.to_owned()))
 }
 
+/// Check the shape, the room and the composition, and answer the schemas of
+/// the declared fields.
+fn checked_schemas(
+    admission: &AdmissionV1,
+    request: &CommitRequestV1,
+    room: &RoomSourcesV1,
+) -> Result<Vec<Vec<u32>>, AdmissionErrorV1> {
+    check_shape(request, admission.installed.tick_events)?;
+    let members = member_interventions(request);
+    check_room(&room.plugins, &room.participants, &members)?;
+    let composition = admission.installed.bindings.plugin_composition_digest;
+    if composition != room.plugin_composition_hash {
+        return Err(AdmissionErrorV1::IncompatibleProfile);
+    }
+    member_schemas(&members, &admission.installed.targets)
+}
+
 /// Check the composition, the declared fields and every plan, and answer what
 /// the plans are derived from.
 fn bound_inputs(
@@ -398,14 +416,7 @@ fn bound_inputs(
     sources: &CommitSourcesV1,
     bound: BoundCutV1,
 ) -> Result<AdmittedInputsV1, AdmissionErrorV1> {
-    check_shape(request, admission.installed.tick_events)?;
-    let members = member_interventions(request);
-    check_room(&sources.room.plugins, &sources.room.participants, &members)?;
-    let composition = admission.installed.bindings.plugin_composition_digest;
-    if composition != sources.room.plugin_composition_hash {
-        return Err(AdmissionErrorV1::IncompatibleProfile);
-    }
-    let schema_ids = member_schemas(&members, &admission.installed.targets)?;
+    let schema_ids = checked_schemas(admission, request, &sources.room)?;
     let inputs = AdmittedInputsV1 {
         bindings: PlanBindingsV1 {
             parent_cut_tick: bound.parent_cut_tick,

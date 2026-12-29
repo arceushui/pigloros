@@ -1,0 +1,27 @@
+{
+  "name": "evidence-read-limit",
+  "operation_id": "getPreviewEvidence",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {},
+    "query": {
+      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 409,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:resource-limit-exceeded",
+      "title": "Resource limit exceeded",
+      "status": 409,
+      "detail": "a Fork is over the evidence read limit",
+      "instance": "/v1/decision-previews/{preview_id}/evidence",
+      "code": "resource-limit-exceeded",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

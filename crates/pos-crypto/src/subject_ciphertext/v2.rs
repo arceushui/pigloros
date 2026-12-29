@@ -1,7 +1,7 @@
 //! `SDC2`: `SDC1` under a key that the host holds, with a salt per record where
 //! `SDC1` has a counter nonce.
 
-use pos_core::{EntityId, TimelineEventEnvelopeInputV1};
+use pos_core::{EntityId, EventId, TimelineEventEnvelopeInputV1, TimelineId};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -187,6 +187,41 @@ impl SubjectCiphertextV2 {
     #[must_use]
     pub const fn key_use(&self) -> SubjectKeyUseV1 {
         self.header.key_use
+    }
+
+    #[must_use]
+    pub const fn origin_timeline_id(&self) -> TimelineId {
+        TimelineId::from_ulid(Ulid::from_bytes(self.header.origin_timeline))
+    }
+
+    #[must_use]
+    pub const fn origin_logical_seq(&self) -> u64 {
+        self.header.origin_logical_seq
+    }
+
+    #[must_use]
+    pub const fn event_id(&self) -> EventId {
+        EventId::from_ulid(Ulid::from_bytes(self.header.event_id))
+    }
+
+    #[must_use]
+    pub fn event_type(&self) -> &str {
+        &self.header.event_type
+    }
+
+    #[must_use]
+    pub const fn schema_version(&self) -> u32 {
+        self.header.schema_version
+    }
+
+    #[must_use]
+    pub fn field_tag(&self) -> &str {
+        &self.header.field_tag
+    }
+
+    #[must_use]
+    pub fn ciphertext_and_tag(&self) -> &[u8] {
+        &self.ciphertext_and_tag
     }
 }
 

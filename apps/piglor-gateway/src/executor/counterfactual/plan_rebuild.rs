@@ -547,6 +547,8 @@ fn committed_rebuild(
     .map_err(ResumeRefusalV1::Member)
 }
 
+pub mod evidence_plan;
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;

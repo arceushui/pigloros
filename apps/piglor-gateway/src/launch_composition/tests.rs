@@ -144,13 +144,16 @@ async fn committed_room(served: &Served) -> TestResult<PreviewRequestV1> {
 }
 
 fn reopened(directory: &tempfile::TempDir) -> TestResult<ErasureExecutionHostV1> {
-    let host = open_recovered_erasure_host(
+    let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store_path(directory)?,
         },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
+    // The stored revisions are person rows, which a host opens only with a
+    // key file.
+    host.assign_test_person_key(actor()?)?;
     Ok(test_attach_host(
         host,
         &test_binding(GatewayModeProfileIdV1::Local, []),

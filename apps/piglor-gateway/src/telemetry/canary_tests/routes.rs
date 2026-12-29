@@ -243,6 +243,8 @@ fn home(telemetry: &TelemetryV1) -> TestResult<Home> {
     )?;
     let mut host = test_attach_host(opened, &binding);
     let started = erasure.start(&mut host);
+    // The revision canaries are encrypted under the actor's person key.
+    host.assign_test_person_key(EntityId::from_ulid(id(ACTOR)?))?;
     let mut gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
     gateway.telemetry = telemetry.clone();
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
@@ -562,6 +564,7 @@ async fn previewing(directory: &tempfile::TempDir, telemetry: &TelemetryV1) -> T
         GatewayOperationV1::CREATE_ENSEMBLE,
         GatewayOperationV1::READ_ENSEMBLE,
         GatewayOperationV1::READ_ENSEMBLE_RESULT,
+        GatewayOperationV1::READ_PREVIEW_EVIDENCE,
     ];
     let bodies = [EntityId::from_ulid(id(PREVIEW_BODY)?)];
     let catalogue = (
@@ -653,6 +656,18 @@ async fn assert_ended(app: &Router, uri: &str, canary: &str) -> TestResult {
     }
 }
 
+/// The evidence of the preview `preview_id`, alone and with the ensemble
+/// `ensemble_id`, none of whose Forks completed.
+async fn read_evidence(app: &Router, preview_id: &str, ensemble_id: &str) -> TestResult {
+    let alone = format!("/v1/decision-previews/{preview_id}/evidence");
+    let grouped = format!("{alone}?ensemble_id={ensemble_id}");
+    for (uri, expected) in [(alone, StatusCode::OK), (grouped, StatusCode::CONFLICT)] {
+        let (status, answer) = send(app, ("GET", &uri), &[], String::new()).await?;
+        assert_eq!(status, expected, "{answer}");
+    }
+    Ok(())
+}
+
 /// A Fork and an Ensemble of the preview `preview_id` of `request`, which the
 /// counterfactual worker ends; returns their claims and the parent Timeline.
 async fn fork_canaries(
@@ -721,6 +736,7 @@ async fn fork_canaries(
     assert_ended(&app, &read, "canary-fork-label").await?;
     let read = format!("/v1/ensembles/{grouped}");
     assert_ended(&app, &read, "canary-member-label").await?;
+    read_evidence(&app, preview_id, &grouped).await?;
     worker.stop().await;
     drop(app);
     drop(gateway);

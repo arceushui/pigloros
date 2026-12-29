@@ -618,7 +618,7 @@ pub(super) fn descriptor_of(event: &Event) -> RoomResult<ScenarioRoomDescriptorV
 /// `provenance`; an absent revision and another digest are both not found.
 ///
 /// The error type is the caller's, so a failed read can keep the host's cause.
-pub(super) fn bound_revision<E>(
+pub(crate) fn bound_revision<E>(
     host: &mut ErasureExecutionHostV1,
     room_id: EntityId,
     revision: u64,

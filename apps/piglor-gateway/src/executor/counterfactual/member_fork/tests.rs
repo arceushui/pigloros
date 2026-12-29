@@ -39,15 +39,20 @@ const INTERNAL: ForkRefusalV1 = ForkRefusalV1::Check(FailureAnswerV1::Code {
     retryable: false,
 });
 
-/// A host whose authority admits Forks, which the closed composition refuses.
+/// A composition whose authority admits Forks, which the closed one refuses.
 #[must_use]
-pub fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
+pub fn fork_composition() -> ErasureCoordinatorCompositionV1 {
     let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
     let coordinator = ErasureReferenceV1::from_digest([30; 32]);
-    let composition = must(ErasureCoordinatorCompositionV1::new(authority, coordinator));
+    must(ErasureCoordinatorCompositionV1::new(authority, coordinator))
+}
+
+/// A host of [`fork_composition`] over `config`.
+#[must_use]
+pub fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
     must(ErasureExecutionHostV1::open_with_authority(
         config,
-        &composition,
+        &fork_composition(),
         ErasureRecoveryLimitsV1::compiled_maximum(),
     ))
 }
