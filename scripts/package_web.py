@@ -49,8 +49,8 @@ class PackageError(Exception):
     """The package cannot be assembled."""
 
 
-def sbom(metadata: dict) -> dict:
-    """A CycloneDX list of `pos` and every crate its non-development graph links."""
+def sbom(metadata: dict, program: str = PACKAGE) -> dict:
+    """A CycloneDX list of `program` and every crate its non-development graph links."""
     packages = {package["id"]: package for package in metadata["packages"]}
     edges = {
         node["id"]: [
@@ -60,9 +60,9 @@ def sbom(metadata: dict) -> dict:
         ]
         for node in metadata["resolve"]["nodes"]
     }
-    roots = [key for key, package in packages.items() if package["name"] == PACKAGE]
+    roots = [key for key, package in packages.items() if package["name"] == program]
     if len(roots) != 1:
-        raise PackageError(f"the metadata does not name one {PACKAGE} package")
+        raise PackageError(f"the metadata does not name one {program} package")
     linked: set[str] = set()
     pending = list(roots)
     while pending:
@@ -112,6 +112,16 @@ def listed_paths(client: Path) -> list[str]:
         if not all(SEGMENT.fullmatch(part) and part not in (".", "..") for part in segments):
             raise PackageError(f"the manifest may not list {path!r}")
     return paths
+
+
+def digest_list(package: Path) -> str:
+    """One `sha256sum` line for every file of the folder `package`."""
+    return "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  "
+        f"{path.relative_to(package).as_posix()}\n"
+        for path in sorted(package.rglob("*"))
+        if path.is_file()
+    )
 
 
 def check_complete(client: Path, listed: list[str]) -> None:
@@ -174,13 +184,7 @@ def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Pat
         (package / "sbom.cdx.json").write_text(
             json.dumps(bill, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        digests = "".join(
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  "
-            f"{path.relative_to(package).as_posix()}\n"
-            for path in sorted(package.rglob("*"))
-            if path.is_file()
-        )
-        (package / DIGEST_LIST).write_text(digests, encoding="utf-8")
+        (package / DIGEST_LIST).write_text(digest_list(package), encoding="utf-8")
         package.rename(output)
 
 

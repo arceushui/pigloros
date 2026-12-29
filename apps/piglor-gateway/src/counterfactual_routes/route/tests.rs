@@ -475,6 +475,7 @@ fn memory_gateway(mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
             ledger_source: None,
             network_grants: std::collections::BTreeSet::new(),
             listed_hosts: std::collections::BTreeSet::new(),
+            bundle: None,
         },
         &mut host,
     )?;

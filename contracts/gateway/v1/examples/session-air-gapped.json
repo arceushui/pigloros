@@ -14,14 +14,14 @@
       "id": "01JC0GATEWAYW90PR1NC1PA1A1",
       "generation": 1,
       "provenance": {
-        "digest": "2afa28000b9e9e07ca166e750249f84cc68c0bf04293c4e0ffc21557e719ed1a",
+        "digest": "d33bca7c63aa47440472fc4e9e967c3c559619f54aa3afd148446a7ed6ff9df8",
         "origin": "host-derived"
       },
       "mode_profile": {
         "profile_kind": "gateway-mode-v1",
         "mode_profile_id": "gateway-mode-air-gapped-v1",
         "mode": "air-gapped",
-        "mode_profile_digest": "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb",
+        "mode_profile_digest": "09d0fc3872c49eb16de3260541d298292504b484b7e9dde442d8a31643957bd1",
         "binding_epoch": 1,
         "network_grants": [],
         "network": "absent"

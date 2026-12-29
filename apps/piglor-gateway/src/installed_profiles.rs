@@ -419,12 +419,11 @@ impl Gateway {
     /// refusal is reported and never fails the composition.
     pub(crate) fn with_release_profiles(self, mode: &GatewayModeBindingV1) -> Self {
         let scope = deployment_scope(mode.mode_id());
-        // No startup check verifies an Air-Gapped bundle closure.
         self.with_table_profiles(
             COMPILED_RELEASE_TABLE_V1,
             Path::new(DEPLOYMENT_TRUST_STATE_PATH),
             scope,
-            None,
+            mode.verified_closure(),
         )
     }
 

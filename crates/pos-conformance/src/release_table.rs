@@ -10,6 +10,7 @@ use crate::{
     FailurePolicyDossierItemV1, ReleaseFailurePolicyV1, ReviewedTreeFileV1,
     DETERMINISTIC_BUDGET_HARD_CAPS_V1,
 };
+use pos_core::test_trust_keys::is_test_trust_key_v1;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
@@ -82,6 +83,9 @@ pub enum ReleaseTableErrorV1 {
     /// The two deterministic dossiers name different Git blobs.
     #[error("the deterministic dossiers name different Git blob IDs")]
     GitBlobId,
+    /// An anchor names a public test key.
+    #[error("an anchor's operator public key is a public test key of this repository")]
+    TestKey,
     /// A record is one of the repository's Draft test profiles.
     #[error("{0} is a repository Draft test profile")]
     Draft(String),
@@ -437,6 +441,13 @@ fn parse_dossier(name: &str, bytes: &[u8]) -> Result<DossierBlock, ReleaseTableE
         .map_err(|error| ReleaseTableErrorV1::DossierFields(name.to_owned(), error.to_string()))
 }
 
+/// The operator public key of an anchor, which is no test key.
+fn anchor_key(value: &str) -> Result<[u8; 32], ReleaseTableErrorV1> {
+    digest_field(value, "operator_public_key").and_then(|key| {
+        ensure(!is_test_trust_key_v1(&key), ReleaseTableErrorV1::TestKey).map(|()| key)
+    })
+}
+
 /// Check what a dossier names against its row and the anchor of its scope.
 fn check_dossier(
     table_row: ExecutionProfileRowV1,
@@ -480,7 +491,7 @@ fn load_row(
     let table_row = ExecutionProfileRowV1::from_key(&row.profile_id, row.scope)
         .ok_or(ExecutionProfileRuleErrorV1::UnknownRow)?;
     let anchor = manifest.anchor(row.scope);
-    let operator_public_key = digest_field(&anchor.operator_public_key, "operator_public_key")?;
+    let operator_public_key = anchor_key(&anchor.operator_public_key)?;
     let genesis_tps1_digest = digest_field(&anchor.genesis_tps1_digest, "genesis_tps1_digest")?;
     let source_tree_id = object_id(&manifest.source_tree_id, "source_tree_id")?;
     let (epf1, epf1_digest) = read_hashed(directory, &row.epf1, row.epf1_blake3.as_deref())?;

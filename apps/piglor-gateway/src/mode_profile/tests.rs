@@ -14,16 +14,17 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const DECLARATION: &str =
     include_str!("../../../../contracts/gateway/v1/execution-mode-profiles.json");
 const LOCAL_GMP1_HEX: &str = "8c64474d50310175676174657761792d6d6f64652d6c6f63616c2d763165312e302e3001f583010203850102030405026d6c6976652d6c6f63616c2d763101f6";
-/// GMP1 `gateway-mode-air-gapped-v1` 2.0.0, the exact 108 bytes of ADR-135
-/// §7.3: tag 6 in field 7, `live-air-gapped-v1` in field 9 and the 1.0.0
-/// digest in field 11.
-const AIR_GAPPED_GMP1_HEX: &str = "8c64474d503101781a676174657761792d6d6f64652d6169722d6761707065642d763165322e302e3002f48201038601020304050601726c6976652d6169722d6761707065642d7631015820455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5";
+/// GMP1 `gateway-mode-air-gapped-v1` 3.0.0, its exact 109 bytes: tags 6 and 7
+/// in field 7, `live-air-gapped-v1` in field 9 and the 2.0.0 digest in field 11.
+const AIR_GAPPED_GMP1_HEX: &str = "8c64474d503101781a676174657761792d6d6f64652d6169722d6761707065642d763165332e302e3002f4820103870102030405060701726c6976652d6169722d6761707065642d7631015820d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb";
 const LOCAL_DIGEST_HEX: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 const AIR_GAPPED_DIGEST_HEX: &str =
+    "09d0fc3872c49eb16de3260541d298292504b484b7e9dde442d8a31643957bd1";
+/// The digest of the replaced Air-Gapped 2.0.0 record.
+const AIR_GAPPED_2_0_0_DIGEST_HEX: &str =
     "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb";
-/// The digest of the replaced Air-Gapped 1.0.0 record (ADR-134 golden).
-const AIR_GAPPED_1_0_0_DIGEST_HEX: &str =
-    "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5";
+/// The committed Air-Gapped closure of one file.
+const CLOSURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/air_gapped_closure");
 /// Set only for a test re-executed inside the Air-Gapped test shape.
 const IN_AIR_GAPPED_NAMESPACE: &str = "PIGLOROS_AIR_GAPPED_TEST_NAMESPACE";
 
@@ -80,11 +81,17 @@ fn composition(addr: IpAddr) -> GatewayServeCompositionV1 {
         ledger_source: None,
         network_grants: BTreeSet::new(),
         listed_hosts: BTreeSet::new(),
+        bundle: None,
     }
 }
 
 fn loopback() -> GatewayServeCompositionV1 {
     composition(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+fn bundled(mut composition: GatewayServeCompositionV1) -> GatewayServeCompositionV1 {
+    composition.bundle = Some(PathBuf::from(CLOSURE));
+    composition
 }
 
 fn spectator() -> GatewayServeCompositionV1 {
@@ -235,6 +242,7 @@ fn the_build_rejects_every_unreviewed_declaration() {
             "\"registration_profile_id\": \"live-air-gapped-v1\"",
         ),
         declaration_with(",\n        \"air-gapped-no-route\"", ""),
+        declaration_with(",\n        \"bundle-closure-verified\"", ""),
         declaration_with("\"air-gapped-no-route\"", "\"bundle-closure-verified\""),
         declaration_with(
             "\"store-mode-binding\"\n      ],\n      \"revocation_freshness\": \"observed-persisted\"",
@@ -276,25 +284,25 @@ fn a_reviewed_revision_carries_its_previous_digest_in_field_eleven() -> TestResu
     assert!(hex(local).ends_with(&format!("5820{previous}")));
     let decoded = decode_gmp1(local).ok_or("revision does not decode")?;
     assert_eq!(decoded.previous_mode_profile_digest, Some([0xab; 32]));
-    // Air-Gapped 2.0.0 names the 1.0.0 digest it replaces (ADR-135 §7.3).
+    // Air-Gapped 3.0.0 names the 2.0.0 digest it replaces.
     let air_gapped = profile(GatewayModeProfileIdV1::AirGapped).record;
-    assert_eq!(air_gapped.semantic_version, "2.0.0");
+    assert_eq!(air_gapped.semantic_version, "3.0.0");
     assert_eq!(
         air_gapped
             .previous_mode_profile_digest
             .map(|digest| hex(&digest)),
-        Some(AIR_GAPPED_1_0_0_DIGEST_HEX.to_owned())
+        Some(AIR_GAPPED_2_0_0_DIGEST_HEX.to_owned())
     );
     Ok(())
 }
 
-/// ADR-135 §7.6: a store bound to Air-Gapped 1.0.0 rotates one hop to 2.0.0
-/// at its first bind under this release.
+/// A store bound to Air-Gapped 2.0.0 rotates one hop to 3.0.0 at its first
+/// bind under this release.
 #[test]
-fn an_air_gapped_1_0_0_store_rotates_one_hop_to_2_0_0() -> TestResult {
+fn an_air_gapped_2_0_0_store_rotates_one_hop_to_3_0_0() -> TestResult {
     let mut previous_digest = [0; 32];
     for (index, byte) in previous_digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&AIR_GAPPED_1_0_0_DIGEST_HEX[2 * index..2 * index + 2], 16)?;
+        *byte = u8::from_str_radix(&AIR_GAPPED_2_0_0_DIGEST_HEX[2 * index..2 * index + 2], 16)?;
     }
     let previous = GatewayModeProfileRefV1::try_new(AIR_GAPPED_MODE_PROFILE_ID, previous_digest)?;
     let mut store = MemoryStore::new();
@@ -330,11 +338,12 @@ fn record_validation_names_each_broken_rule() {
         .is_err_and(|error| error.contains("unknown")));
     let air_gapped = profile(GatewayModeProfileIdV1::AirGapped).record;
     assert_eq!(air_gapped.validate(), Ok(()));
-    // Tag 6 belongs to the Air-Gapped profile alone (ADR-135 §7.1).
+    // Tags 6 and 7 belong to the Air-Gapped profile alone.
     for (record, predicates) in [
         (&valid, vec![1, 2, 3, 4]),
         (&valid, vec![1, 2, 3, 4, 5, AIR_GAPPED_NO_ROUTE]),
         (&air_gapped, vec![1, 2, 3, 4, 5]),
+        (&air_gapped, vec![1, 2, 3, 4, 5, AIR_GAPPED_NO_ROUTE]),
     ] {
         let mut changed = record.clone();
         changed.startup_predicates = predicates;
@@ -504,6 +513,8 @@ fn startup_predicates_table() {
     network_ledger.ledger_source = Some(OsString::from("https://ledger.example/"));
     let mut local_ledger = loopback();
     local_ledger.ledger_source = Some(OsString::from("/srv/piglor/ledger"));
+    let mut no_manifest = loopback();
+    no_manifest.bundle = Some(PathBuf::from(CLOSURE).join(".."));
     let cases = [
         (Local, loopback(), Ok(())),
         (Local, fork.clone(), Ok(())),
@@ -518,9 +529,19 @@ fn startup_predicates_table() {
             Err(E::OwnTracksRequiresLoopback),
         ),
         (Local, network_ledger.clone(), Err(E::NetworkLedgerSource)),
-        (AirGapped, loopback(), Ok(())),
-        (AirGapped, fork, Ok(())),
-        (AirGapped, local_ledger, Ok(())),
+        (Local, bundled(loopback()), Err(E::BundleRefused)),
+        (AirGapped, bundled(loopback()), Ok(())),
+        (AirGapped, bundled(fork), Ok(())),
+        (AirGapped, bundled(local_ledger), Ok(())),
+        (AirGapped, loopback(), Err(E::BundleRequired)),
+        (
+            AirGapped,
+            no_manifest,
+            Err(E::BundleClosure(BundleClosureErrorV1 {
+                path: "manifest.json".to_owned(),
+                reason: "is missing or does not open without a link",
+            })),
+        ),
         (AirGapped, spectator(), Err(E::ListenerOutsideIngress)),
         (
             AirGapped,
@@ -554,7 +575,7 @@ fn a_fork_socket_outside_the_ingress_is_refused() {
     let mut narrowed = profile(GatewayModeProfileIdV1::Local);
     narrowed.record.ingress = vec![INGRESS_LOOPBACK_HTTP];
     let mut fork = loopback();
-    assert_eq!(verify_predicates(&narrowed, &fork), Ok(()));
+    assert_eq!(verify_predicates(&narrowed, &fork), Ok(None));
     fork.fork_admission_socket = Some(PathBuf::from("/run/pigloros/fork.sock"));
     assert_eq!(
         verify_predicates(&narrowed, &fork),
@@ -645,7 +666,12 @@ fn first_serve_binds_and_restart_attaches() -> TestResult {
     drop(restarted);
     let mut switched = sqlite_host(&path)?;
     assert_eq!(
-        bind_gateway_mode_v1(GatewayModeProfileIdV1::AirGapped, loopback(), &mut switched).err(),
+        bind_gateway_mode_v1(
+            GatewayModeProfileIdV1::AirGapped,
+            bundled(loopback()),
+            &mut switched
+        )
+        .err(),
         Some(GatewayModeErrorV1::ModeMismatch)
     );
     Ok(())
@@ -703,7 +729,7 @@ fn stale_process_cannot_commit_after_migration() -> TestResult {
         GatewayModeProfileIdV1::Local,
         GatewayModeProfileIdV1::AirGapped,
     )?;
-    assert!(audit.contains("to gateway-mode-air-gapped-v1 (d1513a33"));
+    assert!(audit.contains("to gateway-mode-air-gapped-v1 (09d0fc38"));
     assert!(audit.ends_with("at binding epoch 2"));
     // The append commits nothing, and the stale adapter instance is told why.
     let refused = serving
@@ -715,9 +741,20 @@ fn stale_process_cannot_commit_after_migration() -> TestResult {
     );
     drop(serving);
     let mut reopened = sqlite_host(&path)?;
-    let migrated =
-        bind_gateway_mode_v1(GatewayModeProfileIdV1::AirGapped, loopback(), &mut reopened)?;
+    let migrated = bind_gateway_mode_v1(
+        GatewayModeProfileIdV1::AirGapped,
+        bundled(loopback()),
+        &mut reopened,
+    )?;
     assert_eq!(binding_epoch(&mut reopened)?, 2);
+    // The handle keeps the digests that predicate 7 verified, and no path.
+    let digest = |name: &str| {
+        std::fs::read(Path::new(CLOSURE).join(name)).map(|bytes| *blake3::hash(&bytes).as_bytes())
+    };
+    assert_eq!(
+        migrated.verified_closure(),
+        Some((digest("manifest.json")?, [digest("notice.txt")?].as_slice()))
+    );
     // The handle carries the epoch it was bound at, which Session discloses.
     let session = migrated.session_mode();
     assert_eq!(session.provenance_fields(), (AIR_GAPPED_DIGEST_HEX, 2));
@@ -987,6 +1024,13 @@ fn the_handle_owns_the_verified_listeners_and_its_host() -> TestResult {
         Some(std::path::Path::new("/run/pigloros/fork.sock"))
     );
     assert_eq!(mode.verify_host(&mut bound), Ok(()));
+    let authorization = crate::authorization::test_authorization_for(pos_core::EntityId::new());
+    assert!(matches!(
+        mode.bind_host_authorization(&mut memory_host()?, authorization),
+        Err(crate::GatewayError::Store(
+            pos_core::CoreError::ModeBindingStale
+        ))
+    ));
     assert_eq!(
         mode.verify_host(&mut memory_host()?),
         Err(GatewayModeErrorV1::Store(
@@ -1120,7 +1164,7 @@ fn only_another_binding_makes_a_host_check_stale() {
         GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unbound),
     ] {
         assert!(matches!(
-            super::binding_check_error(stale),
+            super::binding_check_error(&stale),
             crate::GatewayError::Store(pos_core::CoreError::ModeBindingStale)
         ));
     }
@@ -1129,7 +1173,7 @@ fn only_another_binding_makes_a_host_check_stale() {
         GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::InvalidRecord),
     ] {
         assert!(matches!(
-            super::binding_check_error(unavailable),
+            super::binding_check_error(&unavailable),
             crate::GatewayError::Store(pos_core::CoreError::Storage(_))
         ));
     }
