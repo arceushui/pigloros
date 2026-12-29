@@ -3,13 +3,19 @@
 //! that the built Gateway prints. Its Principal has no consent here, so no
 //! export is delivered; an export with members is checked in the crate.
 
+#[cfg(target_os = "linux")]
+#[path = "support/served.rs"]
+pub mod served;
+
+#[cfg(target_os = "linux")]
+use served::Served;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::{
-    io::{BufRead as _, BufReader, Read as _, Write as _},
+    io::{Read as _, Write as _},
     net::TcpStream,
-    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
@@ -264,18 +270,6 @@ async fn no_answer_or_error_shows_a_resident_record() -> TestResult {
     Ok(())
 }
 
-/// The built Gateway, killed if a failing test leaves it running.
-#[cfg(target_os = "linux")]
-struct Serving(Child);
-
-#[cfg(target_os = "linux")]
-impl Drop for Serving {
-    fn drop(&mut self) {
-        drop(self.0.kill());
-        drop(self.0.wait());
-    }
-}
-
 /// The whole answer of the served Gateway at `address` to one request.
 #[cfg(target_os = "linux")]
 fn exchange(address: &str, method: &str, uri: &str, body: &str) -> TestResult<Vec<u8>> {
@@ -293,39 +287,30 @@ fn exchange(address: &str, method: &str, uri: &str, body: &str) -> TestResult<Ve
     Ok(answer)
 }
 
-/// The built Gateway serving `path`, and the standard error it prints.
+/// The built Gateway serving `path`.
 #[cfg(target_os = "linux")]
-fn serve_binary(path: &str) -> TestResult<(Serving, BufReader<ChildStderr>)> {
-    let mut serving = Serving(
+fn serve_binary(path: &str) -> TestResult<Served> {
+    Served::spawn(
         Command::new(env!("CARGO_BIN_EXE_piglor-gateway"))
             .args(["serve", "--profile", "gateway-mode-local-v1", "127.0.0.1:0"])
             .arg(path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let stderr = BufReader::new(serving.0.stderr.take().ok_or("no standard error")?);
-    Ok((serving, stderr))
+            .stdout(Stdio::piped()),
+    )
 }
 
-/// Read what is left of the Gateway's output into `printed`, wait for it to
-/// end and check that no line it printed shows a marked value.
+/// Wait for the Gateway to end, read what is left of its output and check that
+/// no line it printed shows a marked value.
 #[cfg(target_os = "linux")]
-fn ended(
-    serving: &mut Serving,
-    stderr: &mut BufReader<ChildStderr>,
-    printed: &mut String,
-) -> TestResult<ExitStatus> {
-    stderr.read_to_string(printed)?;
+fn ended(serving: &mut Served) -> TestResult<ExitStatus> {
+    let status = serving.exit()?;
     let mut stdout = Vec::new();
     serving
-        .0
+        .child
         .stdout
         .take()
         .ok_or("no standard output")?
         .read_to_end(&mut stdout)?;
-    let status = serving.0.wait()?;
-    assert_shows_no_mark(printed.as_bytes());
+    assert_shows_no_mark(&serving.printed);
     assert_shows_no_mark(&stdout);
     Ok(status)
 }
@@ -335,14 +320,16 @@ fn ended(
 #[cfg(target_os = "linux")]
 fn refused_once_noted(path: &str) -> TestResult {
     note_marked_file(path)?;
-    let (mut serving, mut stderr) = serve_binary(path)?;
-    let mut refusal = String::new();
-    while !refusal.contains("listening on") && stderr.read_line(&mut refusal)? != 0 {}
+    let mut serving = serve_binary(path)?;
+    let listening = serving.listening()?;
+    let refusal = String::from_utf8_lossy(&serving.printed);
+    assert!(listening.is_none(), "{refusal}");
     assert!(
         refusal.contains("serves only with --require-local-erasure"),
         "{refusal}"
     );
-    let status = ended(&mut serving, &mut stderr, &mut refusal)?;
+    let status = ended(&mut serving)?;
+    let refusal = String::from_utf8_lossy(&serving.printed);
     assert!(!status.success(), "{status}: {refusal}");
     Ok(())
 }
@@ -352,16 +339,11 @@ fn refused_once_noted(path: &str) -> TestResult {
 fn no_printed_line_of_the_served_gateway_shows_a_resident_record() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = marked_store(directory.path())?;
-    let (mut serving, mut stderr) = serve_binary(&path)?;
-    let mut printed = String::new();
-    let address = loop {
-        let from = printed.len();
-        if stderr.read_line(&mut printed)? == 0 {
-            return Err(format!("the Gateway never listened: {printed}").into());
-        }
-        if let Some((_, address)) = printed[from..].split_once("listening on http://") {
-            break address.trim().to_owned();
-        }
+    let mut serving = serve_binary(&path)?;
+    let listening = serving.listening()?;
+    let Some(address) = listening else {
+        let printed = String::from_utf8_lossy(&serving.printed);
+        return Err(format!("the Gateway never listened: {printed}").into());
     };
     for (method, uri, body, expected) in exchanges() {
         let shown = exchange(&address, method, &uri, body)?;
@@ -373,8 +355,9 @@ fn no_printed_line_of_the_served_gateway_shows_a_resident_record() -> TestResult
         );
         assert_shows_no_mark(&shown);
     }
-    kill_process(Pid::from_child(&serving.0), Signal::TERM)?;
-    let status = ended(&mut serving, &mut stderr, &mut printed)?;
+    kill_process(Pid::from_child(&serving.child), Signal::TERM)?;
+    let status = ended(&mut serving)?;
+    let printed = String::from_utf8_lossy(&serving.printed);
     assert!(status.success(), "{status}: {printed}");
     refused_once_noted(&path)
 }

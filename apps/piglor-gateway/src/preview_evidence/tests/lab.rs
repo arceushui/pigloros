@@ -14,14 +14,11 @@ use pos_conformance::{
     TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
-    factual_classification_bundle_digest, ArtifactClaimInputV1, ArtifactDataClassV1,
-    ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, EntityId,
-    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, EventId, PrincipalRefV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, TimelineId,
+    factual_classification_bundle_digest, EntityId, ErasureContainmentGateV1,
+    ErasureRecoveryLimitsV1, EventId, PrincipalRefV1, TimelineId,
 };
 use pos_experiment::society_scenario::SocietyScenarioV1;
-use pos_plugin_society::{SocietyArea, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID};
+use pos_plugin_society::{SocietyArea, AREA_A_INTERVENTION_FIELD};
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, PluginRegistry, PreviewRequestV1,
@@ -56,7 +53,7 @@ use crate::{
                 ClaimDispatcherV1, ClaimInputV1, ClaimOutcomeV1, ClaimRunPortsV1,
                 ClaimStorePortsV1, HeldMemberV1, HostWorkV1, ReplayHandlerV1, WriteRefusalV1,
             },
-            commit::{sources::tests::must, AdmittedInputsV1, CommitRequestV1},
+            commit::{sources::tests::must, CommitRequestV1},
             host::scan_requests,
             member_fork::tests::{fork_composition, fork_host},
             member_run::BackoffV1,
@@ -182,6 +179,8 @@ pub(super) fn trusted_read(installed: &InstalledAdmissionV1) -> InstalledEpf1V1 
         numeric_profile_digest: bindings.numeric_profile_digest,
         budget_digest: bindings.budget_digest,
         failure_policy_digest: bindings.failure_policy_digest,
+        evaluator_identity_digest: [0xa2; 32],
+        record: Arc::new(execution_profile("deterministic-local-v1")),
     };
     admitting(&profile, Some(values))
 }
@@ -214,54 +213,27 @@ fn trust_policy() -> TrustPolicySnapshotV1 {
     must(TrustPolicySnapshotV1::from_canonical_cbor(&bytes))
 }
 
-fn exact_evaluation() -> ReplayClaimEvaluationV1 {
-    let claim = ErasureReplayClaimV1::Exact;
-    must(ReplayClaimEvaluatorV1::evaluate(
-        claim,
-        &[ArtifactClaimInputV1 {
-            registration: RegisteredArtifactV1::new(
-                ErasureArtifactClassV1::Export,
-                ErasureReferenceV1::from_digest([201; 32]),
-                ArtifactDataClassV1::StructuralAuditMetadata,
-                None,
-                ErasureReferenceV1::from_digest([202; 32]),
-                ArtifactOptionalityV1::Required,
-                ArtifactTransitionRuleV1::PreserveExact,
-            ),
-            current_claim: claim,
-            state: ArtifactStateV1::Retained,
-        }],
-    ))
-}
-
 /// The host inputs of the first `members` members.
 struct SocietyInputs {
     installed: InstalledAdmissionV1,
     profile: &'static str,
     members: u8,
-    /// How many values the first member assigns; the second assigns one.
-    assignments: u16,
 }
 
 impl MemberInputsPortV1 for SocietyInputs {
     fn member_inputs(&self, claim: ClaimRefV1<'_>, member: u8) -> Option<MemberInputsV1> {
         (member < self.members).then(|| MemberInputsV1 {
-            admitted: AdmittedInputsV1 {
+            admission: InstalledAdmissionV1 {
                 bindings: PlanBindingsV1 {
                     parent_cut_tick: 0,
                     ..self.installed.bindings.clone()
                 },
-                room: claim.record.scenario_room.clone(),
-                mode_profile_digest: claim.record.mode_profile_digest,
                 profile_digest: claim.record.profile_digest,
-                schema_ids: [self.assignments, 1]
-                    .map(|count| vec![AREA_A_INTERVENTION_SCHEMA_ID; usize::from(count)])
-                    .to_vec(),
+                ..self.installed.clone()
             },
             host: MemberHostInputsV1 {
                 execution_profile: execution_profile(self.profile),
                 trust_policy: trust_policy(),
-                replay_claim: exact_evaluation(),
                 bounds: DependencyGraphBoundsV1 {
                     max_nodes: 5_000,
                     max_edges: 5_000,
@@ -641,18 +613,17 @@ impl<'a> ClaimRunPortsV1 for CutShort<'a> {
 async fn run_claim(
     lab: &LabV1,
     profile: &'static str,
-    (members, assignments): (u8, u16),
+    members: u8,
     cut_short: Option<u8>,
 ) -> TestResult {
     let claim = Arc::new(stored_claim(&lab.gateway, lab.ensemble_id).await?);
     let timelines = lab.gateway.counterfactual_timelines();
     let setup = Arc::new(MemberRunSetupV1 {
-        registries: Box::new(SocietyRegistries(lab.society)),
-        inputs: Box::new(SocietyInputs {
+        registries: Arc::new(SocietyRegistries(lab.society)),
+        inputs: Arc::new(SocietyInputs {
             installed: lab.installed.clone(),
             profile,
             members,
-            assignments,
         }),
         timelines,
         tick_budget: NonZeroU64::MIN.saturating_add(63),
@@ -779,7 +750,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         mode,
     };
     if let Some(members) = run {
-        run_claim(&lab, profile, (members, assignments), cut_short).await?;
+        run_claim(&lab, profile, members, cut_short).await?;
     }
     Ok(lab)
 }

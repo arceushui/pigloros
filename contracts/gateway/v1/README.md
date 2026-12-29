@@ -191,8 +191,7 @@ permitted. The operator hands two ids to the person:
   actor's consents with their `state` and `export_permitted`, but not their purpose, their data
   categories or whether they permit Forks, so a client that holds several cannot choose one.
 
-**The release composition can't run step 7 yet:** it installs no counterfactual admission inputs,
-so `createFork` answers `409 incompatible-profile` (see
+**Step 7 needs that whole set-up** (see
 [Forks, ensembles and Replays](#forks-ensembles-and-replays)). A client whose `createFork` is
 refused skips steps 7 to 9, still finishes with step 10, and then reports the walkthrough as
 failed.
@@ -671,10 +670,11 @@ theirs authorizes anything yet. Each operation has its own grant, `fork.create` 
 never authorizes another. Every operation is loopback-only. The acting entity is named in
 `x-piglor-actor-entity`, as for a Decision Preview.
 
-- **The release composition.** The current release composition installs no counterfactual
-  admission inputs, so every authorized, well-formed, fresh Fork or
-  ensemble request to a Gateway with a Local erasure composition is `409 incompatible-profile`,
-  and nothing is claimed. Every answer that precedes that step in the admission order is unchanged.
+- **The release composition.** The release composition admits and runs Forks and ensembles when
+  it has a Local erasure composition, was started with `--allow-positive-registration` over an
+  installed live profile and has the requested profile installed. With a Local erasure
+  composition but without the rest, every authorized, well-formed, fresh Fork or ensemble request
+  is `409 incompatible-profile`, and nothing is claimed. Without one, **Admission** applies.
 - **The room.** A Fork or ensemble needs a room revision that names `society-area-a`,
   `society-area-b` and `society-area-c` `0.1.0` and has exactly one `society` participant, and an
   Intervention on `signal_a`, `signal_b` or `signal_c` must target that participant: each of these
@@ -948,7 +948,8 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   `503 erasure-repeat-required`, after the `Host` and `Origin` check and before the Local
   Principal check, without reading the body or recording anything. The non-loopback listener,
   which has no erasure routes, answers it too, and the Fork-admission socket answers
-  `authority-unavailable`. The subject requests the erasure again; the routes reopen without a
+  `authority-unavailable`. Queued Forks and ensembles wait too: none of them is run or ended
+  until the routes reopen. The subject requests the erasure again; the routes reopen without a
   restart once it has run. A request that derives the `erasure_id` of a logged erasure of another
   class is `409 idempotency-conflict`.
 - **Admission.** A malformed body, a body whose `impact_acknowledged` is not `true` and a
@@ -1343,8 +1344,8 @@ window is enforced by the Gateway contract checks in CI.
    entry and the society area Plugins and installs a World composition only when it was started
    with `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision
    Preview requests return `409 incompatible-profile` in both modes, as does a simulated action
-   that finds no preview or no receipt. A fresh Fork or ensemble request is `409 incompatible-profile`
-   either way, because the release composition installs no admission inputs for one. An action is
+   that finds no preview or no receipt, and a fresh Fork or ensemble request on a Gateway with a
+   Local erasure composition. An action is
    admitted under the Gateway's live profile, which its request does not name: on a Gateway that
    registered, a fresh `submitAction` or `submitSimulatedAction` is `409 incompatible-profile` while
    the current trust policy refuses that profile, and an exact retry of an accepted action still

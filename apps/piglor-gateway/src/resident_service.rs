@@ -92,6 +92,9 @@ struct RunningV1 {
 pub(crate) struct ResidentKeysV1 {
     running: Mutex<RunningV1>,
     /// Set while an erasure that someone here can ask for has to be repeated.
+    ///
+    /// Repeats are found only at a start and their list only shrinks, so an
+    /// opened Gateway stays open.
     repeating: AtomicBool,
     paths: ResidentPathsV1,
     /// The erasure bundle's last moment in Unix seconds, or zero.

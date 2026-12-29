@@ -63,6 +63,22 @@ pub fn installed(sources: &Sources) -> AdmittedInputsV1 {
     }
 }
 
+/// What a host has installed when its Drivers declare `field` under the first
+/// schema of `admitted`, or nothing when it has none.
+#[must_use]
+pub fn admission_of(admitted: AdmittedInputsV1, field: &str) -> InstalledAdmissionV1 {
+    let first = admitted.schema_ids.iter().flatten().next();
+    InstalledAdmissionV1 {
+        targets: first
+            .map(|schema| (*schema, field.to_owned()))
+            .into_iter()
+            .collect(),
+        bindings: admitted.bindings,
+        profile_digest: admitted.profile_digest,
+        tick_events: 1,
+    }
+}
+
 /// The host bindings of a room with the composition `composition`, with every
 /// value the claim fixes deliberately wrong.
 #[must_use]
@@ -391,7 +407,8 @@ impl Fixture {
             entity: self.entity,
             record: &self.committed.claim,
         };
-        rebuild_member_plan(&mut self.sources.host, claim, member, installed, true)
+        let admission = admission_of(installed, "price");
+        rebuild_member_plan(&mut self.sources.host, claim, member, admission, true)
     }
 
     fn rebuild_changed(
@@ -727,7 +744,7 @@ fn a_changed_composition_profile_or_trust_policy_is_incompatible() {
 #[test]
 fn a_changed_structural_composition_is_incompatible() {
     let mut fixture = Fixture::fork();
-    let now = installed(&fixture.sources);
+    let now = admission_of(installed(&fixture.sources), "price");
     let claim = ClaimRefV1 {
         claim_event_id: fixture.committed.claim_event_id,
         entity: fixture.entity,
