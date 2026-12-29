@@ -1037,6 +1037,32 @@ fn a_scan_refuses_the_graphs_that_one_read_refuses() -> TestResult {
     Ok(())
 }
 
+/// A step stops reading nodes once their inputs take its share of bytes.
+#[test]
+fn a_step_reads_large_nodes_in_parts() -> TestResult {
+    let plan = plan(|_| {})?;
+    let mut graph = graph_with(&plan, &[])?;
+    let last = graph.nodes.last().ok_or("the graph has nodes")?.node.tick;
+    let inputs: Vec<[u8; 32]> = (0..4_096_u32)
+        .map(|number| {
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&number.to_be_bytes());
+            digest
+        })
+        .collect();
+    // About 6 MiB of nodes, in pages of eight.
+    for position in 0..48 {
+        let mut large = endogenous(last, 1_000 + position, "large", 200);
+        large.input_digests.clone_from(&inputs);
+        graph.nodes.push(large);
+    }
+    let source = recorded_source(&graph, 8)?;
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
+    assert_eq!(source.scan_recorded_graph(&plan, &mut scan)?, None);
+    assert_eq!(source.port().pages(true, RowKind::Nodes), 4);
+    Ok(())
+}
+
 /// A scan that checks one node in a step finishes with the digest of one read.
 #[test]
 fn a_scan_that_checks_one_node_in_a_step_keeps_the_digest() -> TestResult {
