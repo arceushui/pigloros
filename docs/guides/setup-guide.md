@@ -15,8 +15,9 @@ Not everything this guide needs can be downloaded yet:
 - **The web client in this version is a test page**, not the Workbench that the use guide
   describes. The test page only creates one Scenario Room and reads it back. It takes its two ids
   from the address:
-  `http://localhost:8081/#actor=<person id>&governance=<governance_record_id>`, both of which
-  step 2 writes.
+  `http://localhost:8081/#actor=<person id>&governance=<governance_record_id>`. Step 2 writes both:
+  the person id is in `/root/setup/person-id.txt`, and `governance_record_id` is a line of
+  `/root/setup/local-principal.toml`.
 - **The signing tool has to be built from the source code** too. See
   [For the person who signs](#for-the-person-who-signs).
 
@@ -87,7 +88,8 @@ mkdir /root/setup
 pos web setup-files /usr/share/pigloros-web/client --out /root/setup
 ```
 
-- `local-principal.toml`: what the one person of this host may do;
+- `local-principal.toml`: what the one person of this host may do, with their id and the
+  `governance_record_id`;
 - `world-bodies.toml`: the body a simulated action acts on;
 - `person-id.txt`: the id the person signs in with.
 
@@ -123,6 +125,9 @@ The reason for a refusal is in `journalctl --namespace=pigloros -u piglor-gatewa
 
 ## 4. Provision
 
+The `--tpm2-pcrs=` in the commands below binds each credential to this host's TPM but not to the
+state of Secure Boot, so a Secure Boot update does not lock it.
+
 The Gateway stays stopped. Each `systemctl start` here waits for its command and fails if the
 command fails. `journalctl -u <unit name>` says why.
 
@@ -130,7 +135,7 @@ command fails. `journalctl -u <unit name>` says why.
 expected; step 7 records them.
 
 ```bash
-systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 \
+systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 --tpm2-pcrs= \
   /root/setup/local-principal.toml /etc/credstore.encrypted/pigloros.local-principal.cred
 systemctl start piglor-gateway-local-principal-provision.service
 ```
@@ -138,7 +143,7 @@ systemctl start piglor-gateway-local-principal-provision.service
 **World bodies.**
 
 ```bash
-systemd-creds encrypt --name=pigloros.world-bodies --with-key=host+tpm2 \
+systemd-creds encrypt --name=pigloros.world-bodies --with-key=host+tpm2 --tpm2-pcrs= \
   /root/setup/world-bodies.toml /etc/credstore.encrypted/pigloros.world-bodies.cred
 systemctl start piglor-gateway-world-bodies-provision.service
 ```
@@ -147,7 +152,7 @@ systemctl start piglor-gateway-world-bodies-provision.service
 `release-trust.toml`.
 
 ```bash
-systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 \
+systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 --tpm2-pcrs= \
   release-trust.toml /etc/credstore.encrypted/pigloros.release-trust.cred
 install -d -o pigloros -g pigloros -m 0700 /var/lib/pigloros
 install -o root -g pigloros -m 0640 local-e1.tps1 /var/lib/pigloros/trust-policy-genesis.tps1
@@ -159,7 +164,7 @@ encrypted file is its only copy.
 
 ```bash
 head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.local-erasure-signer \
-  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
 ```
 
 On an Air-Gapped host only, name its own signing root:
@@ -182,10 +187,10 @@ Give the signer `/var/lib/pigloros/local-erasure-bundle.elb1` and the `signer_ke
 `local-erasure-bundle.elb1s` comes back:
 
 ```bash
-systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 \
+systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 --tpm2-pcrs= \
   /var/lib/pigloros/local-erasure-bundle.elb1 \
   /etc/credstore.encrypted/pigloros.local-erasure-bundle.cred
-systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 \
+systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 --tpm2-pcrs= \
   local-erasure-bundle.elb1s \
   /etc/credstore.encrypted/pigloros.local-erasure-bundle-signature.cred
 mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
@@ -195,12 +200,15 @@ mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
 
 ```bash
 head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-export-signer \
-  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
 systemctl start piglor-gateway-export-signer-provision.service
 journalctl -u piglor-gateway-export-signer-provision.service
 ```
 
-The Gateway does not sign exports yet: every export says `unsigned`.
+The Gateway does not sign exports yet: every export says `unsigned`. The encrypted credential is
+the only copy of this key. If it is lost, the Gateway no longer starts with the drop-in of step 5.
+Run the first two commands above again (they make a new key and register it),
+then start the Gateway. The journal shows a new public key line, which replaces the old one.
 
 ## 5. Serve with erasure
 
@@ -231,8 +239,8 @@ Check health as in step 3.
 
 ## 6. Switch on resident keys
 
-These keys protect what the person writes. Without them the Gateway refuses to save a Preference
-or an OptionSpec. Once they are on, the Gateway no longer starts without the erasure setup.
+These keys protect what the person writes and the purposes of their consents. Without them the
+Gateway refuses to save a Preference or an OptionSpec, and no consent is recorded. Once they are on, the Gateway no longer starts without the erasure setup.
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -242,7 +250,9 @@ piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
 
 **This guide does not set up a backup of the key file.** Until you set one up, losing the key file
 loses what it protects. **Never** copy the key file, `/etc/credstore.encrypted` or
-`/var/lib/systemd/credential.secret` into an ordinary backup or snapshot.
+`/var/lib/systemd/credential.secret` into an ordinary backup or snapshot. The
+[resident keys operator guide](../resident-keys-operator-guide.md) says how to back the keys up.
+Once you do, **a database backup may be at most 365 days old**.
 
 ## 7. Record the consents
 
@@ -250,12 +260,17 @@ The Gateway is still stopped:
 
 ```bash
 head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
-  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
 systemctl start piglor-gateway-local-principal-provision.service
 systemctl start piglor-gateway.service
 ```
 
 Check health again.
+
+The encrypted credential is the only copy of this signing key. The running Gateway does not read
+it. It is needed only by a run of the Local Principal unit that still has consents to record, and
+the database never replaces the key: if it is lost before the consents are recorded, you need a new
+database.
 
 ## 8. Start the web server
 
@@ -291,10 +306,18 @@ nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.ser
 
 No supported way to run a person's browser inside that network is shipped yet.
 
-To carry files to the host, use a small disk that holds only public files: the program,
-`deploy/systemd`, the web package, the trust record, the TOML documents and the bundle files.
-Never a private key or a seed. Note each file's `sha256sum` before, attach the disk read-only with
+To carry files to the host, use a small disk that never holds a private key or a seed: only the
+program, `deploy/systemd`, the web package, the trust record, `release-trust.toml` and the signed
+bundle file. Note each file's `sha256sum` before, attach the disk read-only with
 `mount -o ro,nosuid,nodev,noexec`, and compare the values after copying.
+
+To take `local-erasure-bundle.elb1` off the host for signing, attach such a disk and mount it
+without `ro` (`-o nosuid,nodev,noexec`). Copy the file, compare the `sha256sum` of both copies,
+unmount and detach the disk.
+
+`local-principal.toml`, `world-bodies.toml` and `person-id.txt` are made on the host and are
+private (only their owner may read them; `local-principal.toml` holds the id the person signs in
+with). Do not put them on the transfer disk.
 
 ## Decision Previews
 

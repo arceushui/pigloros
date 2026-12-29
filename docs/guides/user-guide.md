@@ -135,9 +135,16 @@ From then on, what the consent covered is refused. Taking back consent stops fut
 
 Under **Erase your data**, choose what to erase, tick **I understand what will be lost** and choose
 **Request erasure**. **This cannot be undone**, and you have one active request at a time.
+Requesting an erasure also **throws away your other unsettled requests**.
 
-What is erased: the Timelines you made, including those of your simulated actions. **Your private
-data** also erases your Preferences and OptionSpecs.
+Either choice covers the Timelines you made, including those of your simulated actions: they can
+no longer be used. What is destroyed depends on the choice:
+
+- **Your private data**: what is recorded in those Timelines, your Preferences and OptionSpecs, and
+  the key that protects your data.
+- **Data you shared by consent**: only what is recorded as shared by consent, including who your
+  exports were shared with. It does **not** destroy your private Timeline records, your
+  Preferences, your OptionSpecs or your key.
 
 What stays:
 

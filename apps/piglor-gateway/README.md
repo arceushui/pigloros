@@ -162,7 +162,7 @@ Fork-admission credentials and provision:
 
 ```bash
 systemd-creds encrypt --name=pigloros.local-principal \
-  --with-key=host+tpm2 local-principal.toml pigloros.local-principal.cred
+  --with-key=host+tpm2 --tpm2-pcrs= local-principal.toml pigloros.local-principal.cred
 install -o root -g root -m 0600 pigloros.local-principal.cred \
   /etc/credstore.encrypted/pigloros.local-principal.cred
 systemctl start piglor-gateway-local-principal-provision.service
@@ -236,7 +236,7 @@ With keys on, one run does all of it. A new host runs the command twice, with th
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
-     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+     --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
    ```
 
 7. Start `piglor-gateway-local-principal-provision.service` again, and then the Gateway.
@@ -315,7 +315,7 @@ bodies = ["01JC0GATEWAYQ0CA1B0DY00001", "01JC0GATEWAYQ0CA1B0DY00002"]
 
 ```bash
 systemd-creds encrypt --name=pigloros.world-bodies \
-  --with-key=host+tpm2 world-bodies.toml pigloros.world-bodies.cred
+  --with-key=host+tpm2 --tpm2-pcrs= world-bodies.toml pigloros.world-bodies.cred
 install -o root -g root -m 0600 pigloros.world-bodies.cred \
   /etc/credstore.encrypted/pigloros.world-bodies.cred
 systemctl start piglor-gateway-world-bodies-provision.service
@@ -802,7 +802,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    `gateway.network.v1`.
 
    ```bash
-   systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 --tpm2-pcrs= \
      local-principal.toml /etc/credstore.encrypted/pigloros.local-principal.cred
    systemctl start piglor-gateway-local-principal-provision.service
    ```
@@ -820,7 +820,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    the host, then, with your TPS1's file name:
 
    ```bash
-   systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 --tpm2-pcrs= \
      release-trust.toml /etc/credstore.encrypted/pigloros.release-trust.cred
    install -o root -g pigloros -m 0640 local-e1.tps1 \
      /var/lib/pigloros/trust-policy-genesis.tps1
@@ -832,7 +832,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.local-erasure-signer \
-     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
+     --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
    ```
 
    An Air-Gapped host names its own root first:
@@ -856,10 +856,10 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    key. Check that the `signer_key_id` shown is the one you noted. Copy the `.elb1s` back, then:
 
    ```bash
-   systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 --tpm2-pcrs= \
      /var/lib/pigloros/local-erasure-bundle.elb1 \
      /etc/credstore.encrypted/pigloros.local-erasure-bundle.cred
-   systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 \
+   systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 --tpm2-pcrs= \
      local-erasure-bundle.elb1s \
      /etc/credstore.encrypted/pigloros.local-erasure-bundle-signature.cred
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
@@ -870,7 +870,7 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-export-signer \
-     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
+     --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
    systemctl start piglor-gateway-export-signer-provision.service
    journalctl -u piglor-gateway-export-signer-provision.service
    ```
@@ -923,7 +923,7 @@ encrypted credential, and start the principal provisioning unit again:
 
 ```bash
 head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
-  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
 systemctl start piglor-gateway-local-principal-provision.service
 ```
 
@@ -1364,9 +1364,9 @@ Create separate envelopes; `host+tpm2` is the production default:
 
 ```bash
 systemd-creds encrypt --name=pigloros.fork-admission-auth \
-  --with-key=host+tpm2 FACR1.cbor pigloros.fork-admission-auth.cred
+  --with-key=host+tpm2 --tpm2-pcrs= FACR1.cbor pigloros.fork-admission-auth.cred
 systemd-creds encrypt --name=pigloros.fork-admission-host-signer \
-  --with-key=host+tpm2 FAHK1.cbor pigloros.fork-admission-host-signer.cred
+  --with-key=host+tpm2 --tpm2-pcrs= FAHK1.cbor pigloros.fork-admission-host-signer.cred
 install -o root -g root -m 0600 pigloros.fork-admission-auth.cred \
   /etc/credstore.encrypted/pigloros.fork-admission-auth.cred
 install -o root -g root -m 0600 pigloros.fork-admission-host-signer.cred \
@@ -1457,7 +1457,7 @@ plaintext before service start:
 
 ```bash
 systemd-creds encrypt --name=pigloros.fork-classifier-profile \
-  --with-key=host+tpm2 FCP1.cbor pigloros.fork-classifier-profile.cred
+  --with-key=host+tpm2 --tpm2-pcrs= FCP1.cbor pigloros.fork-classifier-profile.cred
 install -o root -g root -m 0600 pigloros.fork-classifier-profile.cred \
   /etc/credstore.encrypted/pigloros.fork-classifier-profile.cred
 ```
