@@ -166,7 +166,7 @@ fn installed(repair: &str) -> TestResult<Fixture> {
 
 /// An installed, unmodified store and its open qualified handle.
 fn opened() -> TestResult<(Fixture, QualifiedSqliteStoreV1)> {
-    let fixture = installed("PRAGMA user_version = 0")?;
+    let fixture = installed("PRAGMA application_id = 0")?;
     let store = fixture.open()?;
     Ok((fixture, store))
 }
@@ -754,7 +754,7 @@ fn the_qualified_open_validates_the_receipt_and_staging_tables() -> TestResult {
             "the refusal disposed of its connection: {repair}"
         );
     }
-    closed(installed("PRAGMA user_version = 0")?.open()?)?;
+    closed(installed("PRAGMA application_id = 0")?.open()?)?;
     Ok(())
 }
 
