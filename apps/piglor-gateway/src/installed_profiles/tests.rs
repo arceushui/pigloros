@@ -48,11 +48,13 @@ pub(crate) type Row = ExecutionProfileRowV1;
 const TREE: [u8; 20] = [7; 20];
 const CLOSURE: [u8; 32] = [0xcc; 32];
 const FAILURE_DOCUMENT: [u8; 32] = [0xfd; 32];
+/// The closure the Air-Gapped deterministic rows name, as a host verifies it.
+pub(crate) const VERIFIED_CLOSURE: VerifiedClosureV1<'static> = (CLOSURE, &[FAILURE_DOCUMENT]);
 const KEY_ID: &str = "pigloros.fixture.conformance-authority";
 /// `9999-12-31T23:59:59Z`, the expiry of the genesis trust policy.
 const EXPIRY: u64 = 253_402_300_799;
 pub(crate) const LOCAL: DeploymentScopeV1 = DeploymentScopeV1::Local;
-const AIR_GAPPED: DeploymentScopeV1 = DeploymentScopeV1::AirGapped;
+pub(crate) const AIR_GAPPED: DeploymentScopeV1 = DeploymentScopeV1::AirGapped;
 
 fn operator() -> SigningKey {
     SigningKey::from_bytes(&[41; 32])
@@ -64,8 +66,9 @@ fn signed(mut snapshot: TrustPolicySnapshotV1) -> TestResult<Vec<u8>> {
     Ok(snapshot.to_canonical_cbor()?)
 }
 
-/// The exact EPF1 bytes of one row.
-fn epf1(row: Row) -> TestResult<Vec<u8>> {
+/// The exact EPF1 bytes of one row, whose deterministic rows give unknown
+/// edges the policy `unknown_edges`.
+fn epf1(row: Row, unknown_edges: &str) -> TestResult<Vec<u8>> {
     let mut artifact_rules = vec!["draft-rule".to_owned()];
     if matches!(row, Row::LiveAirGapped | Row::DeterministicAirGapped) {
         artifact_rules.push(format!(
@@ -87,7 +90,7 @@ fn epf1(row: Row) -> TestResult<Vec<u8>> {
                 "{FAILURE_POLICY_PREFIX_V1}{}",
                 hex_digest(&FAILURE_DOCUMENT)
             ),
-            format!("{UNKNOWN_EDGE_POLICY_PREFIX_V1}reject"),
+            format!("{UNKNOWN_EDGE_POLICY_PREFIX_V1}{unknown_edges}"),
         ]);
     }
     let reproducibility_classes = match row {
@@ -138,13 +141,22 @@ pub(crate) struct Deployment {
 
 impl Deployment {
     pub(crate) fn provisioned(scope: DeploymentScopeV1) -> TestResult<Self> {
+        Self::provisioned_with(scope, "reject")
+    }
+
+    /// [`Self::provisioned`] whose deterministic rows give unknown edges the
+    /// policy `unknown_edges`.
+    pub(crate) fn provisioned_with(
+        scope: DeploymentScopeV1,
+        unknown_edges: &str,
+    ) -> TestResult<Self> {
         let bytes = pos_conformance::draft_trust_policy_snapshot_bytes_v1()?;
         let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?;
         "9999-12-31T23:59:59Z".clone_into(&mut snapshot.offline_valid_through);
         let genesis = signed(snapshot.clone())?;
         let profiles = Row::ALL
             .into_iter()
-            .map(|row| epf1(row).map(|bytes| (row, bytes)))
+            .map(|row| epf1(row, unknown_edges).map(|bytes| (row, bytes)))
             .collect::<TestResult<Vec<_>>>()?;
         let deployment = Self {
             directory: tempfile::tempdir()?,

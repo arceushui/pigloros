@@ -282,6 +282,8 @@ struct MemberV1 {
 }
 
 struct ReadV1 {
+    /// The entity every record of the claim shares.
+    entity: EntityId,
     resource: CounterfactualResourceV1,
     members: Vec<MemberV1>,
 }
@@ -668,7 +670,7 @@ const fn weakness(claim: RequestedClaimV1) -> u8 {
     }
 }
 
-fn weakest(claims: impl IntoIterator<Item = RequestedClaimV1>) -> RequestedClaimV1 {
+pub(crate) fn weakest(claims: impl IntoIterator<Item = RequestedClaimV1>) -> RequestedClaimV1 {
     claims
         .into_iter()
         .max_by_key(|claim| weakness(*claim))
@@ -885,6 +887,7 @@ fn read_resource(
         mode_profile,
     );
     Ok(ReadV1 {
+        entity: located.entity,
         resource: CounterfactualResourceV1 {
             claim_event_id: query.claim_event_id,
             claim: record,
@@ -901,7 +904,7 @@ fn read_resource(
 
 /// A room that no longer reads as the claim names it is lost. Its read says
 /// nothing about an erasure.
-fn room_error(error: RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
+pub(crate) fn room_error(error: RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
     match error {
         RoomStoreErrorV1::Store(CoreError::ConsentAuthority(error)) => {
             CounterfactualReadErrorV1::Authority(error)
@@ -997,8 +1000,38 @@ pub fn read_ensemble(
     timelines: &CounterfactualTimelinesV1,
     query: CounterfactualReadQueryV1,
 ) -> Result<EnsembleViewV1, CounterfactualReadErrorV1> {
+    read_ensemble_evidence(host, timelines, query).map(|read| read.view)
+}
+
+/// An Ensemble with what its evidence also reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnsembleEvidenceReadV1 {
+    /// The Ensemble.
+    pub view: EnsembleViewV1,
+    /// The entity every record of the claim shares.
+    pub entity: EntityId,
+    /// Each Fork's Replay claim and disclosed result digest, in ordinal
+    /// order.
+    pub forks: Vec<(RequestedClaimV1, Option<[u8; 32]>)>,
+}
+
+/// [`read_ensemble`] with each Fork's Replay claim and disclosed result
+/// digest.
+///
+/// # Errors
+/// Those of [`read_fork`].
+pub fn read_ensemble_evidence(
+    host: &mut ErasureExecutionHostV1,
+    timelines: &CounterfactualTimelinesV1,
+    query: CounterfactualReadQueryV1,
+) -> Result<EnsembleEvidenceReadV1, CounterfactualReadErrorV1> {
     let read = read_resource(host, timelines, CounterfactualKindV1::Ensemble, query)?;
     let state = ensemble_lifecycle(&read.members);
+    let evidence = read
+        .members
+        .iter()
+        .map(|member| (member.replay_claim, member.disclosed_digest))
+        .collect();
     // Every condition has one Fork, so its index is the Fork's ordinal.
     let forks = read
         .members
@@ -1012,12 +1045,31 @@ pub fn read_ensemble(
             member: member.view,
         })
         .collect();
-    Ok(EnsembleViewV1 {
-        resource: read.resource,
-        state,
-        counterfactual_claim: COUNTERFACTUAL_CLAIM,
-        forks,
+    Ok(EnsembleEvidenceReadV1 {
+        view: EnsembleViewV1 {
+            resource: read.resource,
+            state,
+            counterfactual_claim: COUNTERFACTUAL_CLAIM,
+            forks,
+        },
+        entity: read.entity,
+        forks: evidence,
     })
+}
+
+/// The preview of the requester's Ensemble claim, before any erasure check,
+/// so an Ensemble of another preview reads as a missing one.
+///
+/// # Errors
+/// [`CounterfactualReadErrorV1::NotFound`] for no such claim of the requester,
+/// and the causes of a failed read.
+pub fn ensemble_preview(
+    host: &mut ErasureExecutionHostV1,
+    query: CounterfactualReadQueryV1,
+) -> Result<Ulid, CounterfactualReadErrorV1> {
+    let scan = scan_requests(host).map_err(CommitErrorV1::from)?;
+    owned_claim(&scan.events, CounterfactualKindV1::Ensemble, query)
+        .map(|(_, record)| record.preview_id)
 }
 
 #[cfg(test)]

@@ -86,12 +86,12 @@ env:
 #
 # Fail fast in bounded stages. Pull-request diff and policy checks run before
 # any Cargo-heavy work. The core jobs then run together; the complete core set
-# releases at most seven heavy standard jobs. The lightweight cargo-crap
+# releases at most six heavy standard jobs. The lightweight cargo-crap
 # analysis starts as soon as hosted coverage (and the native lane, when in
 # scope) succeeds, so main publishes its trusted baseline without waiting for
-# the other core jobs. Mutation and the ASan archive build use no core job's
-# output, so they start with the core jobs, and the ASan shards start from the
-# archive build. The native Windows owner lane starts after the
+# the other core jobs. CodeQL, mutation and the ASan archive build use no core
+# job's output, so they start with the core jobs, and the ASan shards start from
+# the archive build. The native Windows owner lane starts after the
 # ledger Windows runner and runs beside every other stage: only cargo-crap
 # (native LCOV) waits for it. ci-gate requires every one of these results
 # directly.
@@ -1618,19 +1618,18 @@ jobs:
 
   # Always runs, including for documentation-only pull requests: the main
   # ruleset's code_scanning rule needs an uploaded analysis for the head commit,
-  # and a skipped job uploads none, which leaves the PR unmergeable. Rust PRs
-  # wait for the core pass rule; documentation-only PRs run it even if
-  # preflight fails.
+  # and a skipped job uploads none, which leaves the PR unmergeable. It uses
+  # no core job's output, so Rust PRs start it with the core jobs;
+  # documentation-only PRs run it even if preflight fails.
   codeql:
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-codeql-lane' || 'CodeQL (Rust)' }}
-    needs: *core-stage-needs
+    needs: *preflight-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
       !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
       !startsWith(github.head_ref, 'trunk-merge/')) &&
       (needs.ci_change_scope.outputs.tested == 'true' ||
-      ((needs.ci_change_scope.result == 'success' &&
-      needs.conformance-fixtures.result == 'success' &&
+      (needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
       ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
       (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
@@ -1645,16 +1644,8 @@ jobs:
       needs.source-policies.result == 'skipped' &&
       needs.owner-bridge-policies.result == 'skipped' &&
       needs.plugin-component-fixtures.result == 'skipped' &&
-      needs.third-party-notices.result == 'skipped')) &&
-      ((needs.ci_change_scope.outputs.rust != 'false' && needs.fmt.result == 'success' &&
-      needs.feature-matrix.result == 'success' && needs.test.result == 'success' &&
-      needs.test-shards.result == 'success' && needs.clippy.result == 'success' &&
-      needs.coverage.result == 'success') ||
-      (needs.ci_change_scope.outputs.rust == 'false' && needs.fmt.result == 'skipped' &&
-      needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
-      needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
-      needs.coverage.result == 'skipped'))) ||
-      needs.ci_change_scope.outputs.rust == 'false')) }}
+      needs.third-party-notices.result == 'skipped'))) ||
+      needs.ci_change_scope.outputs.rust == 'false') }}
     permissions:
       actions: read
       contents: read
@@ -1688,9 +1679,9 @@ jobs:
   # ASan compilation took most of each ASan shard's time, so it runs once,
   # beside the core jobs. Crates compile in parallel while scripts/asan/
   # serial-link.sh admits one link at a time; the build fails unless the
-  # wrapper's lock file exists afterwards. Two archives split by package hold
+  # wrapper's lock file exists afterwards. Three archives split by package hold
   # the selected test binaries outside pos-conformance, one per remainder
-  # shard, so a shard unpacks only what it runs; a third holds the conformance
+  # shard, so a shard unpacks only what it runs; a fourth holds the conformance
   # binaries for their dedicated shards. The shards only execute archived tests.
   asan-build:
     name: asan build (nextest archive)
@@ -1750,11 +1741,14 @@ jobs:
               --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \
               -E "$2" --archive-file "${RUNNER_TEMP}/asan-$1-tests.tar.zst"
           }
-          # The second filter is the complement of the first, so every test
-          # outside pos-conformance is in exactly one of the two archives.
+          # The second filter is the complement of the other two, which share
+          # no package, so every test outside pos-conformance is in exactly one
+          # of the three archives.
           first='package(pos-core) | package(pos-runtime) | package(pos-sandboxd) | package(pos-store)'
+          third='package(pos-resident-keys) | package(pos-crypto)'
           archive_remainder remainder-1 "${first}"
-          archive_remainder remainder-2 "not (${first}) & not package(pos-conformance)"
+          archive_remainder remainder-2 "not (${first}) & not (${third}) & not package(pos-conformance)"
+          archive_remainder remainder-3 "${third}"
           test -f "${RUNNER_TEMP}/asan-link.lock"
       - name: cargo nextest archive for conformance shards
         id: conformance-archive
@@ -1788,6 +1782,15 @@ jobs:
         with:
           name: asan-nextest-archive-remainder-2
           path: ${{ runner.temp }}/asan-remainder-2-tests.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+      - name: Upload ASan remainder-3 archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asan-nextest-archive-remainder-3
+          path: ${{ runner.temp }}/asan-remainder-3-tests.tar.zst
           retention-days: 3
           if-no-files-found: error
           overwrite: true
@@ -1850,6 +1853,7 @@ jobs:
         shard:
           - remainder-1
           - remainder-2
+          - remainder-3
           - conformance-remainder
           - bundle-coverage
           - bundle-public-1
@@ -1878,7 +1882,7 @@ jobs:
       # a cleared directory follows; if it also fails, the shard fails.
       - name: Download ASan test archive
         id: download-asan-archive
-        if: ${{ matrix.shard == 'remainder-1' || matrix.shard == 'remainder-2' }}
+        if: ${{ matrix.shard == 'remainder-1' || matrix.shard == 'remainder-2' || matrix.shard == 'remainder-3' }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1895,7 +1899,7 @@ jobs:
           path: ${{ runner.temp }}/asan-archive
       - name: Download conformance ASan test archive
         id: download-conformance-archive
-        if: ${{ matrix.shard != 'remainder-1' && matrix.shard != 'remainder-2' && needs.ci_change_scope.outputs.conformance == 'true' }}
+        if: ${{ matrix.shard != 'remainder-1' && matrix.shard != 'remainder-2' && matrix.shard != 'remainder-3' && needs.ci_change_scope.outputs.conformance == 'true' }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1959,7 +1963,7 @@ jobs:
           set -euo pipefail
           test -x "/usr/bin/llvm-symbolizer-18"
           archive_file="${RUNNER_TEMP}/asan-archive/asan-${ASAN_SHARD}-tests.tar.zst"
-          if [[ "${ASAN_SHARD}" != remainder-1 && "${ASAN_SHARD}" != remainder-2 ]]; then
+          if [[ "${ASAN_SHARD}" != remainder-1 && "${ASAN_SHARD}" != remainder-2 && "${ASAN_SHARD}" != remainder-3 ]]; then
             archive_file="${RUNNER_TEMP}/asan-archive/asan-conformance-tests.tar.zst"
           fi
           nextest_args=(
@@ -2008,7 +2012,7 @@ jobs:
               run_conformance_partition \
                 -E 'binary_id(pos-conformance::moat_proof_public)'
               ;;
-            remainder-1 | remainder-2)
+            remainder-1 | remainder-2 | remainder-3)
               run_asan_partition
               ;;
             conformance-remainder)

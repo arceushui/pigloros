@@ -3,8 +3,9 @@ use crate::{
     counterfactual_routes::route as counterfactual_route,
     operation::{
         CreateEnsembleOperation, CreateForkOperation, ReadEnsembleOperation,
-        ReadEnsembleResultOperation, ReadForkOperation,
+        ReadEnsembleResultOperation, ReadForkOperation, ReadPreviewEvidenceOperation,
     },
+    preview_evidence::route as evidence_route,
 };
 use crate::{
     decision_preview::route,
@@ -273,6 +274,10 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
 #[cfg(target_os = "linux")]
 fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {
     routes
+        .route(
+            "/v1/decision-previews/{preview_id}/evidence",
+            get(get_preview_evidence),
+        )
         .route("/v1/decision-previews/{preview_id}/forks", post(post_fork))
         .route("/v1/forks/{fork_id}", get(get_fork))
         .route(
@@ -344,6 +349,8 @@ pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/decision-previews"),
     ("GET", "/v1/decision-previews/{preview_id}"),
     ("POST", "/v1/decision-previews/{preview_id}/actions"),
+    #[cfg(target_os = "linux")]
+    ("GET", "/v1/decision-previews/{preview_id}/evidence"),
     #[cfg(target_os = "linux")]
     ("POST", "/v1/decision-previews/{preview_id}/forks"),
     #[cfg(target_os = "linux")]
@@ -1065,6 +1072,17 @@ async fn get_ensemble(
 }
 
 #[cfg(target_os = "linux")]
+async fn get_preview_evidence(
+    State(state): State<AppState>,
+    ContractPath(preview_id): ContractPath<String>,
+    RawQuery(raw_query): RawQuery,
+    authority: OperationAuthority<ReadPreviewEvidenceOperation>,
+) -> Response {
+    let query = raw_query.as_deref();
+    evidence_route::read_evidence_route(&state.gateway, authority, &preview_id, query).await
+}
+
+#[cfg(target_os = "linux")]
 async fn get_ensemble_result(
     State(state): State<AppState>,
     ContractPath(ensemble_id): ContractPath<String>,
@@ -1688,10 +1706,18 @@ mod tests {
         assert_commits(&gateway, "/v1/timelines", before);
         let id = created["id"].as_str().test_ok();
         let before = commits(&gateway);
-        let signal = json!({"entity_id": actor, "dimension": "trust", "value": 0.5});
+        let example = golden(include_str!(
+            "../../../contracts/gateway/v1/examples/signal-appended.json"
+        ));
+        let mut signal = example["request"]["body"].clone();
+        signal["entity_id"] = json!(actor);
         let path = format!("/v1/timelines/{id}/signals");
-        let (status, _) = json_request(app.clone(), "POST", &path, Some(signal)).await;
+        let (status, appended) = json_request(app.clone(), "POST", &path, Some(signal)).await;
         assert_eq!(status, StatusCode::CREATED);
+        let mut expected = example["response"]["body"].clone();
+        expected["id"] = appended["id"].clone();
+        expected["entity"] = json!(actor);
+        assert_eq!(appended, expected);
         assert_commits(&gateway, "/v1/timelines/{timeline_id}/signals", before);
         let before = commits(&gateway);
         let action = json!({
@@ -2020,6 +2046,43 @@ mod tests {
         .await
         .test_ok();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The golden example in `text`.
+    fn golden(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).test_ok()
+    }
+
+    #[tokio::test]
+    async fn the_public_read_examples_are_the_served_answers() {
+        let health = golden(include_str!(
+            "../../../contracts/gateway/v1/examples/health-ready.json"
+        ));
+        let ledger = golden(include_str!(
+            "../../../contracts/gateway/v1/examples/ledger-read.json"
+        ));
+        let entries = ledger["response"]["body"]["ledger"].clone();
+        let view = LedgerView {
+            entries: serde_json::from_value(entries).test_ok(),
+            ..LedgerView::default()
+        };
+        for (app, uri, example) in [
+            (spectator_test_app(), "/health", health),
+            (test_app_with_ledger_view(view), "/v1/ledger", ledger),
+        ] {
+            let request = Request::builder().header("host", "localhost").uri(uri);
+            let response = app
+                .oneshot(request.body(Body::empty()).test_ok())
+                .await
+                .test_ok();
+            let status = response.status().as_u16();
+            assert_eq!(json!(status), example["response"]["status"], "{uri}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .test_ok();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).test_ok();
+            assert_eq!(body, example["response"]["body"], "{uri}");
+        }
     }
 
     fn test_app_with_ledger_view(ledger_view: LedgerView) -> Router {
@@ -3967,16 +4030,18 @@ osf_link = \"https://osf.io/example\"\n";
         let store: Box<dyn LedgerStore + Send> =
             Box::new(pos_plugin_ledger::TomlLedgerStore::new(dir.clone()));
         let app = test_app_with_ledger(store);
-        let (status, json) = json_request(
-            app,
-            "POST",
-            "/v1/ledger/predictions",
-            Some(sample_prediction_body()),
-        )
-        .await;
+        let example = golden(include_str!(
+            "../../../contracts/gateway/v1/examples/prediction-created.json"
+        ));
+        let request = example["request"]["body"].clone();
+        let (status, json) =
+            json_request(app, "POST", "/v1/ledger/predictions", Some(request)).await;
         assert_eq!(status, StatusCode::CREATED);
         let prediction_id = json["prediction_id"].as_str().test_ok();
         assert!(!prediction_id.is_empty());
+        let mut expected = example["response"]["body"].clone();
+        expected["prediction_id"] = json!(prediction_id);
+        assert_eq!(json, expected);
         drop(std::fs::remove_dir_all(dir));
     }
 

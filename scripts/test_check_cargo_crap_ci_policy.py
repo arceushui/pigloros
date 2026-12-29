@@ -1359,12 +1359,12 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
             )
         )
 
-    def test_codeql_waits_for_core_gate_except_on_documentation_only_prs(self) -> None:
+    def test_codeql_waits_for_preflight_except_on_documentation_only_prs(self) -> None:
         condition = self.workflow["jobs"]["codeql"]["if"]
         for before, after in (
             (" || needs.ci_change_scope.outputs.rust == 'false')", ")"),
             ("|| needs.ci_change_scope.outputs.rust == 'false'", "|| needs.ci_change_scope.outputs.rust != 'true'"),
-            ("needs.coverage.result == 'success') ||", "needs.coverage.result != 'failure') ||"),
+            ("needs.source-policies.result == 'success' &&", "needs.source-policies.result != 'failure' &&"),
             ("${{ !cancelled() && needs.ci_change_scope.result == 'success' && ", "${{ !cancelled() && "),
         ):
             with self.subTest(before=before):

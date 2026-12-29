@@ -408,22 +408,38 @@ async fn every_descriptor_vector_other_than_one_root_mount_is_rejected() -> Test
     Ok(())
 }
 
-#[tokio::test]
-async fn one_descriptor_in_a_later_read_is_still_the_one_vector() -> TestResult {
+/// A valid reply in two chunks, split where zlink's 256-byte first read ends so
+/// that one read can never return both.
+fn split_reply(first: usize, second: usize) -> Result<Vec<Chunk>, BoxError> {
     let reply = message(&valid_reply())?;
-    let later = vec![
-        Chunk {
-            bytes: reply[..16].to_vec(),
-            descriptors: 0,
+    let (head, tail) = reply.split_at(256);
+    Ok([(head, first), (tail, second)]
+        .map(|(bytes, descriptors)| Chunk {
+            bytes: bytes.to_vec(),
+            descriptors,
             ..Chunk::default()
-        },
-        Chunk {
-            bytes: reply[16..].to_vec(),
-            descriptors: 1,
-            ..Chunk::default()
-        },
-    ];
-    assert!(transact(later).await?.outcome.is_ok());
+        })
+        .into())
+}
+
+#[tokio::test]
+async fn a_descriptor_sent_with_the_start_of_a_long_reply_is_accepted() -> TestResult {
+    let transaction = transact(split_reply(1, 0)?).await?;
+    assert!(transaction.outcome.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_descriptor_sent_in_the_middle_of_a_reply_is_malformed() -> TestResult {
+    let (mut reader, extra) = closure_probe(1)?;
+    let mut script = split_reply(0, 0)?;
+    script[1].extra = extra;
+    assert_eq!(
+        transact(script).await?.outcome.err(),
+        Some(ImageActivationError::MalformedReply)
+    );
+    let mut byte = [0_u8; 1];
+    assert_eq!(std::io::Read::read(&mut reader, &mut byte)?, 0);
     Ok(())
 }
 

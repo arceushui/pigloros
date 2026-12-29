@@ -161,7 +161,8 @@ The grantable operations are `consent.revoke`, `session.read`, `timeline.create`
 `ledger.predictions.create`,
 `world.action.v1.submit`, `preference.create`, `preference.read`, `option-spec.create`,
 `option-spec.read`, `scenario-room.create`, `scenario-room.derive`, `scenario-room.read`,
-`decision-preview.create`, `decision-preview.read`, `export.create`, `export.read`,
+`decision-preview.create`, `decision-preview.read`, `preview-evidence.read`, `export.create`,
+`export.read`,
 `export.member.read`, `fork.create`, `fork.read`, `ensemble.create`, `ensemble.read` and
 `ensemble.result.read`, plus the Principal network
 capability `gateway.network.v1`, which authorizes no operation in v1
@@ -595,8 +596,8 @@ also leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is saf
 `serve --require-local-erasure` composes the Local erasure authority over the `SQLite` store; it
 needs the store path and runs only under the serve unit, whose credential directory
 `/run/credentials/piglor-gateway.service` then holds exactly these four credentials (and the three
-Fork-admission credentials when `--require-local-fork-authority` is also given, and the file key on
-a host with [resident keys](#resident-keys)):
+Fork-admission credentials when `--require-local-fork-authority` is also given, the file key on
+a host with [resident keys](#resident-keys), and the [export signing key](#export-signing-key)):
 
 | Credential | Content |
 |---|---|
@@ -617,7 +618,8 @@ back to the closed erasure authority when the flag is given. Without the flag (a
 store, which the flag refuses, or a non-Linux build) the Gateway composes the closed erasure
 authority, which admits no Local erasure and refuses a store that holds erasure requests.
 
-The shipped serve units do not pass the flag. A drop-in adds it with the four credentials: install
+The shipped serve units do not pass the flag. A drop-in adds it with the four credentials, and adds
+`--require-export-signer` with the [export signing key](#export-signing-key): install
 [`local-erasure.conf`](../../deploy/systemd/drop-ins/local-erasure.conf) for the Local unit, or
 [`air-gapped-local-erasure.conf`](../../deploy/systemd/drop-ins/air-gapped-local-erasure.conf) for
 the Air-Gapped unit, as `/etc/systemd/system/piglor-gateway.service.d/local-erasure.conf`. To serve
@@ -627,7 +629,7 @@ the Air-Gapped unit, as `/etc/systemd/system/piglor-gateway.service.d/local-eras
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --require-export-signer
 ```
 
 On an Air-Gapped host use `gateway-mode-air-gapped-v1` there.
@@ -884,6 +886,18 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
    ```
 
+6. **Export signing key.** Make its seed on the host, again straight into the encrypted credential,
+   then register it and read the public key line:
+
+   ```bash
+   head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-export-signer \
+     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-export-signer.cred
+   systemctl start piglor-gateway-export-signer-provision.service
+   journalctl -u piglor-gateway-export-signer-provision.service
+   ```
+
+   Keep the line; [Export signing key](#export-signing-key) says what to do with it.
+
 ### Serve
 
 Add the erasure drop-in. On a Local host:
@@ -943,6 +957,31 @@ systemctl start piglor-gateway.service
 Check `/health` again.
 [The operator's guide](../../docs/resident-keys-operator-guide.md#switching-keys-on) says what
 `switch-on` writes, what to keep and how to set up the backup.
+
+### Export signing key
+
+The Gateway's export signing key is its own, with the owner `piglor-gateway`. Step 6 above registers
+it in the store and prints its public key in the form `piglor-ledger verify --pubkey` takes:
+
+```text
+cGlnbG9yLWdhdGV3YXk/11/1=<64 hexadecimal digits>
+```
+
+Give that line to whoever checks your exports, apart from the exports themselves. The seed exists
+only in the encrypted credential.
+
+The erasure drop-ins pass `--require-export-signer`: `serve` then refuses to start when the
+credential is missing, unreadable or not the store's active export key. `serve` never registers a
+key for a database. Without the flag, exports still work. The Gateway doesn't sign an export yet:
+every export manifest says `unsigned`. A Gateway without a database file makes a key in memory, which
+ends with the process.
+
+To replace the key, make a new seed with the command of step 6, start the provision unit again (it
+stops a running Gateway), then start the Gateway. The new key gets the next epoch and prints a new
+line; the old key signs no more, but the store does not mark it destroyed. Running the unit again
+with the same seed changes nothing. If the old key may be stolen, tell everyone who holds the old
+public key to stop trusting it and have people download their exports again: nothing revokes it for
+them.
 
 ### Reaching an Air-Gapped Gateway
 
@@ -1141,6 +1180,7 @@ are HTML conveniences outside the JSON contract.
 | `GET` | `/v1/option-specs/{option_spec_id}/revisions/{revision}` |
 | `POST` | `/v1/decision-previews` |
 | `GET` | `/v1/decision-previews/{preview_id}` |
+| `GET` | `/v1/decision-previews/{preview_id}/evidence` |
 | `POST` | `/v1/decision-previews/{preview_id}/actions` |
 | `POST` | `/v1/decision-previews/{preview_id}/forks` |
 | `GET` | `/v1/forks/{fork_id}` |
@@ -1162,6 +1202,7 @@ The optional OwnTracks route requires its paired enrollment credential.
 - **Owner:** `POST /v1/timelines` records the actor its decision admitted as the owner of the new root, so a Local erasure of that actor selects the root and the Forks that inherit its owner; an unprotected composition creates an unowned root. Scenario Room Timelines stay unowned and are never selected by an erasure.
 - **Subject exports:** `POST /v1/me/exports` admits one export of the acting subject's own data, `GET /v1/me/exports/{export_id}` pages its members and `GET /v1/me/exports/{export_id}/members/{member_index}` answers one member's canonical CBOR (`application/cbor`). `export.create` is governed by a consent that lists the data category `export` with purpose `operation` and `export_permitted`; `export.read` is consent-exempt; `export.member.read` re-checks the consent the export was created under. An export is pinned at creation to the Timelines the subject owns (Fork descendants included) with their heads and, when `include` lists `revisions`, to the subject's Preference and OptionSpec revisions; the claim is one `export.request.v1` Event on the host Timeline `exports`, and every read rebuilds the members of that cut, so an erasure shows as a weaker member state on a later read. Builds share one store-wide slot (a second concurrent build is a retryable `429`), run in one store command under a two-second budget (`504` past it), and are bounded by 8 per minute per Principal, 1,024 per store and the export byte limits. The first export of a store publishes a new inventory generation, so outstanding Event cursors then answer `409` `append-conflict`. A build can hold the store executor long enough that another route's command waits past its executor deadline. An `include` of `revisions` pins every Preference and OptionSpec revision of the subject at creation; an erased revision is a structural-only tombstone member. See `contracts/gateway/v1/README.md`, section *Subject exports*.
 - **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition has no counterfactual admission inputs, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
+- **Preview evidence:** `GET /v1/decision-previews/{preview_id}/evidence` is registered on Linux. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and is built on every read and stored nowhere. One read of the current trust policy judges the profile of the preview or ensemble: one it no longer admits reads as not installed. The active registration and the live profile, which gate new Forks, change nothing. See `contracts/gateway/v1/README.md`, section *Preview evidence*.
 - **Host Timelines:** no client route reads, appends to or acts on a host Timeline, and a local Fork admission naming one as its parent is refused exactly as for a parent the store does not hold (`404 not-found-or-unavailable` on HTTP, code 4 on the Fork-admission socket).
 - **Event bound:** each Timeline accepts at most 10,000 **owned** Events. A Fork's inherited parent Events remain readable but do not consume its own ceiling. This bounds incremental storage per Timeline without discouraging Forks.
 - **Errors:** every failure, including malformed JSON bodies, unknown paths and unserved methods (`405`), is an RFC 9457 `application/problem+json` body whose `code` is one of the closed families of `problem-types.json` (see the [contract guide](../../contracts/gateway/v1/README.md#problems)). A path under another API major such as `/v2/...` is `400` `unsupported-version`; any other unrouted path is `404` `not-found-or-unavailable`. `detail` wording is not part of the contract.

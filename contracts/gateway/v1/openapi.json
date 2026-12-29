@@ -578,6 +578,7 @@
         "x-pigloros-listeners": [
           "loopback"
         ],
+        "description": "Submit one typed ProposedAction to a Timeline. The acting entity is the body's `entity_id`; `x-piglor-actor-entity` is not read.",
         "parameters": [
           {
             "$ref": "#/components/parameters/TimelineId"
@@ -2865,7 +2866,7 @@
         "tags": [
           "simulated-action"
         ],
-        "description": "Submit one typed simulated ProposedAction to the preview's factual Timeline under the `world.action.v1.submit` grant: Principal decision, host-owned ActionApprover, then an atomic commit. It mutates simulation state only; no Actuation. It answers synchronously with the committed receipt, not a 202 admission. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`413`, `415`, `400`, `400 unsupported-version` for another `world.action` version); the payload structure is checked (`422 admission-rejected`); the Principal decision (`401`, `403`, `429` once the denial-record bound is reached, `503`); the host's World composition (`503` while receipt maintenance holds action admission; without a World composition only an exact retry is answered, and a request that finds no preview or receipt is `409 incompatible-profile`); the in-flight quota (`429`); the preview, which must be the acting entity's own and `committed` (`404`, or `409 incompatible-profile` on a host without a World composition); the preview's consent (`403 revoked`); then one store command that answers the factual Timeline's state (`403 deleted`), an exact retry (`200`), `idempotency-conflict` (`409`), `append-conflict` for an absent factual Timeline (`409`), a live profile the current trust policy refuses (`409 incompatible-profile`, which a stale `observed_seq` of a recorded factual Timeline gets too), the per-minute quota and the Timeline ceilings (`429`), the approver (`422 approval-rejected`) and the commit (`201`). An indeterminate commit is a retryable `503` that the same key resolves. The receipt's `next_cursor` continues `listEvents` after the Event; the Projection that contains the Event is read at `at_seq` = `seq`.",
+        "description": "Submit one typed simulated ProposedAction to the preview's factual Timeline under the `world.action.v1.submit` grant: Principal decision, host-owned ActionApprover, then an atomic commit. It mutates simulation state only; no Actuation. It answers synchronously with the committed receipt, not a 202 admission. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`413`, `415`, `400`, `400 unsupported-version` for another `world.action` version); the payload structure is checked (`422 admission-rejected`); the Principal decision (`401`, `403`, `429` once the denial-record bound is reached, `503`); the host's World composition (`503` while receipt maintenance holds action admission; without a World composition only an exact retry is answered, and a request that finds no preview or receipt is `409 incompatible-profile`); the in-flight quota (`429`); the preview, which must be the acting entity's own and `committed` (`404`, or `409 incompatible-profile` on a host without a World composition); the preview's consent (`403 revoked`); then one store command that answers the factual Timeline's state (`403 deleted`), an exact retry (`200`), `idempotency-conflict` (`409`), `append-conflict` for an absent factual Timeline (`409`), a live profile the current trust policy refuses (`409 incompatible-profile`, which a stale `observed_seq` of a recorded factual Timeline gets too), the per-minute quota and the Timeline ceilings (`429`), the approver (`422 approval-rejected`) and the commit (`201`). An indeterminate commit is a retryable `503` that the same key resolves. The receipt's `next_cursor` continues `listEvents` after the Event; the Projection that contains the Event is read at `at_seq` = `seq`. The acting entity is the body's `entity_id`; `x-piglor-actor-entity` is not read.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3087,7 +3088,7 @@
         "tags": [
           "projection"
         ],
-        "description": "Observe the Projection of a root Timeline, or of the caller's own counterfactual Fork, at a Projection Cut: the fold of the committed prefix up to `at_seq`, computed on demand by a fresh World reducer, in entity order, with a resumable cursor. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`400` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, a cursor of another Timeline, or a cursor whose cut differs from `at_seq`); the Principal decision for `timeline.projection.read` (`401`, `403`, `429` once the denial-record bound is reached, `503`); then one `404` for a host Timeline, an unknown Timeline, any Fork except the caller's own counterfactual Fork, and an `at_seq` above the Logical Head; `403 deleted` for an erased Timeline; `403 revoked` or `consent-invalid` for a consent of the caller's own counterfactual Fork that no longer holds; `409 resource-limit-exceeded` when the prefix exceeds the fold budget (`projection_fold_bytes`), which no retry changes; `504` when the fold exceeds its time budget; then the page. No partial page is ever answered. A World value is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise it is withheld as `unauthorized` in `availability`. Every Timeline the Gateway can write folds to an empty page, because no route appends a World observation.",
+        "description": "Observe the Projection of a root Timeline, or of the caller's own counterfactual Fork, at a Projection Cut: the fold of the committed prefix up to `at_seq`, computed on demand by a fresh World reducer, in entity order, with a resumable cursor. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`400` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, a cursor of another Timeline, or a cursor whose cut differs from `at_seq`); the Principal decision for `timeline.projection.read` (`401`, `403`, `429` once the denial-record bound is reached, `503`); then one `404` for a host Timeline, an unknown Timeline, any Fork except the caller's own counterfactual Fork, and an `at_seq` above the Logical Head; `403 deleted` for an erased Timeline; `403 revoked` or `consent-invalid` for a consent of the caller's own counterfactual Fork that no longer holds; `409 resource-limit-exceeded` when the prefix exceeds the fold budget (`projection_fold_bytes`), which no retry changes; `504` when the fold exceeds its time budget; then the page. No partial page is ever answered. A World value is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise it is withheld as `unauthorized` in `availability`. Every Timeline the Gateway can write folds to an empty page, because no route appends a World observation. The request names the acting entity in the `x-piglor-actor-entity` header, which the Local Principal's grant must cover; without it the decision is `401 unauthenticated`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/TimelineId"
@@ -4651,14 +4652,14 @@
     "/v1/decision-previews/{preview_id}/evidence": {
       "get": {
         "operationId": "getPreviewEvidence",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "evidence"
         ],
-        "description": "Draft: Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -4762,7 +4763,7 @@
             }
           },
           "409": {
-            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor) or `append-conflict` (the redaction generation changed under a cursor).",
+            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor or while the answer was built, or is not the one the ensemble recorded) or `append-conflict` (the redaction generation changed under a cursor or while the answer was built).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4807,7 +4808,7 @@
             }
           },
           "500": {
-            "description": "`internal-safe-failure`, also when a recomputed node digest differs from the recorded one.",
+            "description": "`internal-safe-failure`: a stored record is damaged, also when a recomputed node digest differs from the recorded one, or the store reports a fault that can't be told from damage. Damage to a stored value that only the plan digest covers is instead a `200` whose `replay_claim` is `incompatible-profile`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4822,7 +4823,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable`.",
+            "description": "`temporarily-unavailable`: the store is busy or closed to this read for now; retryable.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6276,7 +6277,7 @@
             "minimum": 1
           },
           "payload": {
-            "description": "The decoded payload when the canonical CBOR is JSON-compatible; absent otherwise."
+            "description": "The decoded payload when the canonical CBOR is JSON-compatible; absent otherwise. A `society.signal.area_a`, `_b` or `_c` Event of a Fork holds `{dimension, value, subject, object}`: `dimension` is `trust`, `opinion` or `economy`, `value` a JSON number and `subject` and `object` are null. The Event holds no Tick: a Fork commits one per area per Tick, in the order A, B, C, about the room's `society` participant."
           },
           "payload_hex": {
             "type": "string",
@@ -6340,7 +6341,8 @@
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
           },
           "body_entity_id": {
-            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "One of `AuthoringContext.world_bodies`."
           },
           "action_kind": {
             "enum": [
@@ -6366,11 +6368,13 @@
           },
           "catalogue_version": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "The Gateway ships catalogue 1 only; another is `422 approval-rejected`."
           },
           "tick": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "The Gateway records it and does not check it and does not number Ticks by it."
           }
         }
       },
@@ -6621,7 +6625,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:execution-profile",
         "type": "object",
         "additionalProperties": false,
-        "description": "The EPF1 execution profile a resource was produced under, or its explicit absence. It does not carry the serving mode, which is `mode_profile`. Every Gateway resource reports `state: unavailable` with `reason: not-installed`, except a Decision Preview, which reports the EPF1 it was admitted under, and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or uninstall changes neither. The release composition registers the live Gateway action entry only when it was started with `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests fail with `409 incompatible-profile`. When `installed`, `profile_id` is the execution-profile family and `profile_digest` is the raw EPF1 digest. `profile_id` is always in the servable set of the resource mode.",
+        "description": "The EPF1 execution profile a resource was produced under, or its explicit absence. It does not carry the serving mode, which is `mode_profile`. Every Gateway resource reports `state: unavailable` with `reason: not-installed`, except a Decision Preview, which reports the EPF1 it was admitted under, and a Fork or ensemble, which reports the EPF1 it was admitted under. A later revocation or uninstall changes neither. Preview evidence is a further exception: it reports the EPF1 of the preview or ensemble only while it is installed. The release composition registers the live Gateway action entry only when it was started with `--allow-positive-registration` over an installed live profile; otherwise fresh preview requests fail with `409 incompatible-profile`. When `installed`, `profile_id` is the execution-profile family and `profile_digest` is the raw EPF1 digest. `profile_id` is always in the servable set of the resource mode.",
         "required": [
           "profile_kind",
           "state"
@@ -7199,7 +7203,8 @@
                 "maxItems": 32,
                 "items": {
                   "$ref": "urn:pigloros:gateway:v1:schema:ulid"
-                }
+                },
+                "description": "Every entity the Principal may act as. `getSession` itself needs one of them in `x-piglor-actor-entity`, so a client gets its first actor id from the operator."
               }
             }
           },
@@ -7238,7 +7243,8 @@
                   "type": "boolean"
                 }
               }
-            }
+            },
+            "description": "The consents the acting entity is a party to. An item does not say its purpose, data categories or whether it permits Forks: a client that must name one as a room's `privacy_export_ref` gets the reference from the operator."
           },
           "contract": {
             "type": "object",
@@ -7332,7 +7338,7 @@
                 }
               }
             },
-            "description": "Plugins already admitted and bundled by the deployment trust policy; a room cannot discover, install or retrieve a Plugin."
+            "description": "Plugins already admitted and bundled by the deployment trust policy; a room cannot discover, install or retrieve a Plugin. The Gateway bundles `gateway-world-actions`, `society-area-a`, `society-area-b` and `society-area-c`, each `0.1.0`; `getAuthoringContext` lists them. A room that a Fork runs names all four."
           },
           "rules": {
             "type": "array",
@@ -8435,7 +8441,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:intervention",
         "type": "object",
         "additionalProperties": false,
-        "description": "One ordered Intervention. `ordinal` is contiguous from 0 within its effective Tick, and a request lists its Interventions in `(effective_tick, ordinal)` order. Only `set` exists. `rationale` defaults to `gateway-intervention`. The Gateway derives the identity, the authority and consent fields, the target schema and the value digest; a client never supplies them. An Intervention cannot target consent, capability, trust, erasure, Timeline identity or audit state: such a target is `422 admission-rejected`.",
+        "description": "One ordered Intervention. `ordinal` is contiguous from 0 within its effective Tick, and a request lists its Interventions in `(effective_tick, ordinal)` order. Only `set` exists. `rationale` defaults to `gateway-intervention`. The Gateway derives the identity, the authority and consent fields, the target schema and the value digest; a client never supplies them. An Intervention cannot target consent, capability, trust, erasure, Timeline identity or audit state: such a target is `422 admission-rejected`. The fields are `signal_a`, `signal_b` and `signal_c`, the values of areas A (trust), B (opinion) and C (economy) of the room's society. `set` makes the area's value `value_micro / 1000000` from `effective_tick` to the horizon, replacing its reaction for good: without one, area A is 0, area B is half of area A's value of the Tick before and area C three quarters of area B's.",
         "required": [
           "ordinal",
           "effective_tick",
@@ -8454,7 +8460,8 @@
           "effective_tick": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 9007199254740991
+            "maximum": 9007199254740991,
+            "description": "One of the Fork's Ticks: c + 1 to c + `horizon_ticks`, c being the cut Tick (see `CreateForkRequest`)."
           },
           "target_entity_id": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid",
@@ -8472,7 +8479,7 @@
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991,
-            "description": "A value in integer micro-units (10^-6) for deterministic Replay."
+            "description": "A value in integer micro-units (10^-6) for deterministic Replay. The society areas use any value in this range as it is, without a unit and without clamping."
           },
           "rationale": {
             "allOf": [
@@ -8539,7 +8546,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier. The recorded tier of the mode's recording profile is not served yet: that profile, `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`. The room must name `society-area-a`, `society-area-b` and `society-area-c` `0.1.0` and have exactly one `society` participant, and an Intervention on `signal_a`, `signal_b` or `signal_c` must target it (`422 admission-rejected`); a room whose Plugins are not the four the Gateway ships is `409 incompatible-profile`. The factual Timeline must hold an Event. Each World action admitted on it is one Tick of it and nothing else is, so every `parent_cut.seq` from 1 to its Logical Head is a Tick boundary. With c the number of `world.action.v1` Events up to `parent_cut.seq` (1 after the first simulated action), the Fork's Ticks are c + 1 to c + `horizon_ticks`, and c + `horizon_ticks` may not exceed the room's `max_ticks`.",
         "required": [
           "parent_cut",
           "horizon_ticks",
@@ -8562,7 +8569,8 @@
               "seq": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 9007199254740991
+                "maximum": 9007199254740991,
+                "description": "The `seq` of the latest simulated-action receipt, or any lower one."
               }
             }
           },
@@ -9004,7 +9012,7 @@
             "uniqueItems": true
           }
         },
-        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions, a non-empty `measures`, and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`."
+        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions, a non-empty `measures`, and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`. The room, target and cut rules of `CreateForkRequest` apply to every condition."
       },
       "Ensemble": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
@@ -9624,9 +9632,8 @@
       },
       "PreviewEvidence": {
         "$id": "urn:pigloros:gateway:v1:schema:preview-evidence",
-        "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's.",
+        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's. `claims.replay_claim` is the weakest of the ensemble's claim, the preview's and `incompatible-profile` when this server cannot check it; each Fork has its own. `availability` gives `unauthorized` or `deleted` before `unavailable`.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10103,7 +10110,7 @@
                 }
               ]
             },
-            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`."
+            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`. It is empty, and listed in `availability` as `unavailable`, when the installed Drivers are not those of the run, an entry would name more than 32 Event types in `writes` or `reads`, or the room does not name exactly one `society` participant."
           },
           "knowledge_next_cursor": {
             "oneOf": [
@@ -12605,7 +12612,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12619,7 +12626,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12633,7 +12640,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12647,7 +12654,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12661,7 +12668,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12675,7 +12682,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12689,7 +12696,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12703,7 +12710,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12717,7 +12724,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12731,7 +12738,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12745,7 +12752,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 evidence read budget: declared inputs of one Fork generation (pos-runtime MAX_EVIDENCE_DECLARED_INPUTS_V1)",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {

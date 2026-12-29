@@ -174,6 +174,40 @@ mod lifecycle_coverage_tests {
     }
 
     #[test]
+    fn only_an_unrecorded_timeline_the_fence_cannot_vouch_for_is_not_found() {
+        use super::{consent_read::FencedReadErrorV1, page_refusal, StoreExecutorError};
+        use pos_core::TimelineId;
+
+        let host = ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        );
+        let mut host =
+            host.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        let created = host
+            .command_sender()
+            .and_then(|mut commands| commands.create_timeline("recorded"));
+        let recorded = created
+            .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+            .id();
+        let unrecorded = TimelineId::new();
+        let mut refused =
+            |timeline, error| page_refusal(&mut host, timeline, FencedReadErrorV1::Host(error));
+        assert!(matches!(
+            refused(unrecorded, ErasureHostErrorV1::RecoveryUnavailable),
+            StoreExecutorError::Store(CoreError::TimelineNotFound(id)) if id == unrecorded
+        ));
+        assert!(matches!(
+            refused(recorded, ErasureHostErrorV1::RecoveryUnavailable),
+            StoreExecutorError::Store(CoreError::ErasureContainmentUnavailable)
+        ));
+        assert!(matches!(
+            refused(unrecorded, ErasureHostErrorV1::AccessFrozen),
+            StoreExecutorError::Store(CoreError::ErasureAccessFrozen)
+        ));
+    }
+
+    #[test]
     fn worker_shutdown_exits_after_an_empty_drain() {
         let lifecycle = Arc::new(Mutex::new(LifecycleState::Open));
         let shutdown = Arc::new(Notify::new());
@@ -3750,6 +3784,31 @@ fn execute_create_command(
     );
 }
 
+/// The error of a refused page read of `timeline`.
+///
+/// The read fence cannot vouch for a Timeline the store does not record, so
+/// that one is answered as not found rather than as unreadable state. The
+/// callers authorize the read before it, and every other refusal stands.
+fn page_refusal(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    error: consent_read::FencedReadErrorV1,
+) -> StoreExecutorError {
+    let refusal = consent_read::executor_error(error);
+    let unvouched = matches!(
+        refusal,
+        StoreExecutorError::Store(CoreError::ErasureContainmentUnavailable)
+    );
+    let recorded = host
+        .command_sender()
+        .and_then(|mut commands| commands.records_timeline(timeline));
+    if unvouched && recorded == Ok(false) {
+        StoreExecutorError::Store(CoreError::TimelineNotFound(timeline))
+    } else {
+        refusal
+    }
+}
+
 #[inline(never)]
 fn execute_read_page_command(
     state: &mut ExecutorState,
@@ -3768,7 +3827,7 @@ fn execute_read_page_command(
                 events,
                 generation: Some(generation),
             })
-            .map_err(consent_read::executor_error),
+            .map_err(|error| page_refusal(host, timeline, error)),
         #[cfg(test)]
         ExecutorStore::Generic(store) => store
             .read_bounded(timeline, range, bounds)
