@@ -213,9 +213,11 @@ pub(super) fn commit_appends(
             if claimed.is_some() {
                 return Ok(false);
             }
-            derive_request(host, inputs, command, entity)?;
-            check_reservation(host, state, limits, command)?;
-            Ok(true)
+            current_root(host, command.requester.actor).and_then(|current| {
+                derive_request(host, inputs, command, entity, current)?;
+                check_reservation(host, state, limits, command, current)?;
+                Ok(true)
+            })
         })
         .unwrap_or(false)
 }
