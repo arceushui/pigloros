@@ -233,6 +233,16 @@ impl Gateway {
         self
     }
 
+    /// This Gateway with a Local erasure composition, as the startup rebuild
+    /// records it, for a test that runs no rebuild.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_composed_for_test(self) -> Self {
+        self.counterfactual.composed.store(true, Ordering::SeqCst);
+        self
+    }
+
     /// The one set of counterfactual Timelines, which the Fork listener reads.
     pub(crate) fn counterfactual_timelines(&self) -> Arc<RwLock<CounterfactualTimelinesV1>> {
         Arc::clone(&self.counterfactual.timelines)

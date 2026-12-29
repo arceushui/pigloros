@@ -13,7 +13,7 @@ use crate::{
     decision_preview::tests::served_in,
     executor::{
         counterfactual::{
-            claim_ports::{GatewayClaimRunV1, StoredClaimV1},
+            claim_ports::{store::tests::stored_claim_of, GatewayClaimRunV1, StoredClaimV1},
             claim_records::ParentCheckV1,
             claim_run::{
                 ClaimDispatcherV1, ClaimOutcomeV1, ClaimRunPortsV1, ClaimStorePortsV1, HostWorkV1,
@@ -21,7 +21,6 @@ use crate::{
             },
             commit::sources::tests::must,
             member_run::{BackoffV1, MemberPortsV1, SuffixOutcomeV1},
-            rebuild::{HostClaimV1, HostClassificationV1},
             records::{MemberResultV1, MemberStateV1},
         },
         decision_preview::tests::{entity, ACTOR, SOCIETY},
@@ -93,6 +92,8 @@ const AIR_GAPPED_MODE: Mode = Mode {
     strict: Row::DeterministicAirGapped,
 };
 
+mod worker;
+
 struct NoPause;
 
 impl BackoffV1 for NoPause {
@@ -108,19 +109,26 @@ impl ReplayHandlerV1 for NoReplay {
 }
 
 /// Run the whole claim over `ports` and give the result of its one member.
-async fn run_claim(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) -> TestResult<MemberResultV1> {
+async fn run_claim(ports: GatewayClaimRunV1<'_>, claim: Ulid) -> TestResult<MemberResultV1> {
+    let results = run_members(ports, claim, 1).await?;
+    Ok(results.into_iter().next().ok_or("no member result")?)
+}
+
+/// Run the claim's `members` to its marker and give their results.
+async fn run_members(
+    mut ports: GatewayClaimRunV1<'_>,
+    claim: Ulid,
+    members: u8,
+) -> TestResult<Vec<MemberResultV1>> {
     let work = HostWorkV1::Counterfactual {
         claim_event_id: claim,
-        members: 1,
+        members,
     };
     let outcome = ClaimDispatcherV1::<NoReplay>::new(None)
         .run(work, &mut ports, &mut NoPause)
         .await;
     assert_eq!(outcome, ClaimOutcomeV1::Marked);
-    Ok(must(ports.written_results().await)
-        .into_iter()
-        .next()
-        .ok_or("no member result")?)
+    Ok(must(ports.written_results().await))
 }
 
 /// The host of the store at `directory`, attached to its mode binding, under
@@ -141,7 +149,7 @@ fn reopened(directory: &tempfile::TempDir, mode: Mode) -> TestResult<ErasureExec
 /// A served Gateway with the release launch composition over one store.
 struct Town {
     directory: tempfile::TempDir,
-    deployment: Deployment,
+    deployment: Arc<Deployment>,
     mode: Mode,
     gateway: Gateway,
     preview_id: EventId,
@@ -153,18 +161,48 @@ fn composed(
     mode: Mode,
     deployment: &Deployment,
 ) -> TestResult<Gateway> {
+    let allowed = PositiveRegistrationV1::Allowed;
+    composed_with(directory, mode, deployment, (allowed, |gateway| gateway))
+}
+
+/// [`composed`] under `registration`, with `wrap` applied to the installed
+/// profiles before the launch composition takes them.
+fn composed_with(
+    directory: &tempfile::TempDir,
+    mode: Mode,
+    deployment: &Deployment,
+    (registration, wrap): (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
+) -> TestResult<Gateway> {
     let binding = test_binding(mode.id, []);
     let tuples = deployment.tuples(&Row::ALL);
     let install = |gateway: Gateway| {
         let closure = Some(VERIFIED_CLOSURE);
-        gateway.with_table_profiles(&tuples, &deployment.path(), mode.scope, closure)
+        wrap(gateway.with_table_profiles(&tuples, &deployment.path(), mode.scope, closure))
     };
-    Ok(local_gateway_over(
+    let gateway = local_gateway_over(
         reopened(directory, mode)?,
         None,
         &binding,
-        (PositiveRegistrationV1::Allowed, install),
-    )?)
+        (registration, install),
+    )?;
+    Ok(gateway.with_composed_for_test())
+}
+
+/// The Interventions of `sets`, each aimed at `target`.
+fn interventions(sets: &[Set], target: &str) -> Vec<Value> {
+    // Every set of a case starts at its own Tick.
+    sets.iter()
+        .map(|(tick, field, value_micro)| {
+            json!({
+                "ordinal": 0,
+                "effective_tick": CUT_TICK + tick,
+                "target_entity_id": target,
+                "field": field,
+                "operation": "set",
+                "value_micro": value_micro,
+            })
+        })
+        .collect()
 }
 
 impl Town {
@@ -173,6 +211,7 @@ impl Town {
     async fn new(mode: Mode) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let deployment = Deployment::provisioned_with(mode.scope, "full-suffix-from-cut")?;
+        let deployment = Arc::new(deployment);
         let grant = LocalConsentGrantDraftV1 {
             purpose: "operation".to_owned(),
             data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
@@ -233,37 +272,54 @@ impl Town {
         sets: &[Set],
         target: &str,
     ) -> TestResult<(StatusCode, Value)> {
-        // Every set of a case starts at its own Tick.
-        let interventions: Vec<Value> = sets
-            .iter()
-            .map(|(tick, field, value_micro)| {
-                json!({
-                    "ordinal": 0,
-                    "effective_tick": CUT_TICK + tick,
-                    "target_entity_id": target,
-                    "field": field,
-                    "operation": "set",
-                    "value_micro": value_micro,
-                })
-            })
-            .collect();
         let parent = factual_timeline_id(self.preview_id);
         let body = json!({
             "parent_cut": {"timeline_id": parent.inner().to_string(), "seq": 1},
             "horizon_ticks": horizon,
             "profile_id": self.mode.strict.profile_id(),
             "label": key,
-            "interventions": interventions,
+            "interventions": interventions(sets, target),
         });
+        self.post("forks", key, &body).await
+    }
+
+    /// The answer of `POST /v1/decision-previews/{preview_id}/{route}`.
+    async fn post(&self, route: &str, key: &str, body: &Value) -> TestResult<(StatusCode, Value)> {
         let app = crate::router(crate::AppState {
             gateway: self.gateway.clone(),
             ledger_view: piglor_ledger::LedgerView::default(),
             ledger_write: crate::LedgerWriteMode::Disabled,
         });
-        let uri = format!("/v1/decision-previews/{}/forks", self.preview_id);
-        let answer = send(&app, "POST", &uri, Some(key), Some(&body)).await?;
+        let uri = format!("/v1/decision-previews/{}/{route}", self.preview_id);
+        let answer = send(&app, "POST", &uri, Some(key), Some(body)).await?;
         drop(app);
         Ok(answer)
+    }
+
+    /// The claim of an admitted ensemble of an ordinary and an adversarial
+    /// Fork of the society over three Ticks.
+    async fn ensemble(&self) -> TestResult<Ulid> {
+        let condition = |condition: &str, sets: &[Set]| {
+            json!({
+                "label": condition,
+                "condition": condition,
+                "interventions": interventions(sets, SOCIETY),
+            })
+        };
+        let parent = factual_timeline_id(self.preview_id);
+        let body = json!({
+            "parent_cut": {"timeline_id": parent.inner().to_string(), "seq": 1},
+            "horizon_ticks": 3,
+            "profile_id": self.mode.strict.profile_id(),
+            "conditions": [
+                condition("ordinary", &ORDINARY),
+                condition("adversarial", &ADVERSARIAL),
+            ],
+        });
+        let (status, answer) = self.post("ensembles", "ensemble", &body).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let id = answer["request_id"].as_str().ok_or("no request_id")?;
+        Ok(Ulid::from_string(id)?)
     }
 
     /// The claim of an admitted Fork of the society with `sets`.
@@ -324,31 +380,8 @@ impl Town {
     }
 
     async fn claim(&self, claim: Ulid) -> TestResult<Arc<StoredClaimV1>> {
-        let events = on_host(&self.gateway, |host| {
-            scan_requests(host)
-                .map(|scan| scan.events)
-                .map_err(|error| format!("{error:?}"))
-        })
-        .await?;
-        let entity = events
-            .iter()
-            .find(|event| event.id.inner() == claim)
-            .ok_or("no claim Event")?
-            .entity;
-        let record = HostClassificationV1::of(&events)
-            .claims
-            .into_iter()
-            .find(|classified| classified.claim_event_id == claim)
-            .and_then(|classified| match classified.claim {
-                HostClaimV1::Readable(record) => Some(*record),
-                HostClaimV1::Corrupt | HostClaimV1::Replay => None,
-            })
-            .ok_or("no readable claim")?;
-        Ok(Arc::new(StoredClaimV1 {
-            claim_event_id: claim,
-            entity,
-            record,
-        }))
+        let stored = on_host(&self.gateway, move |host| Ok(stored_claim_of(host, claim))).await?;
+        Ok(Arc::new(stored))
     }
 
     /// The release ports of a claim, committing at most `budget` Ticks a
@@ -379,7 +412,12 @@ impl Town {
 
     /// The area Events of the Fork of `result`, in Timeline order.
     async fn emitted(&self, result: &MemberResultV1) -> TestResult<Vec<Emitted>> {
-        let fork = TimelineId::from_ulid(result.timeline_id.ok_or("no Fork")?);
+        self.emitted_on(result.timeline_id.ok_or("no Fork")?).await
+    }
+
+    /// The area Events of the Fork Timeline `fork`, in Timeline order.
+    async fn emitted_on(&self, fork: Ulid) -> TestResult<Vec<Emitted>> {
+        let fork = TimelineId::from_ulid(fork);
         let events = on_host(&self.gateway, move |host| {
             host.read_fenced(|reads| {
                 let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
@@ -550,7 +588,7 @@ async fn stop_mid_suffix(town: &Town, claim: Ulid) -> TestResult {
 /// What outlives the Gateway of a [`Town`].
 struct Stored {
     directory: tempfile::TempDir,
-    deployment: Deployment,
+    deployment: Arc<Deployment>,
     mode: Mode,
     preview_id: EventId,
 }
@@ -587,8 +625,17 @@ impl Town {
 impl Stored {
     /// A Gateway composed over the store, as after a restart.
     fn served(self) -> TestResult<Town> {
+        let allowed = PositiveRegistrationV1::Allowed;
+        self.served_with((allowed, |gateway| gateway))
+    }
+
+    /// [`Self::served`], composed as [`composed_with`] composes.
+    fn served_with(
+        self,
+        composition: (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
+    ) -> TestResult<Town> {
         Ok(Town {
-            gateway: composed(&self.directory, self.mode, &self.deployment)?,
+            gateway: composed_with(&self.directory, self.mode, &self.deployment, composition)?,
             directory: self.directory,
             deployment: self.deployment,
             mode: self.mode,
@@ -608,7 +655,10 @@ impl Stored {
         }
         Ok(Self {
             directory,
-            deployment: Deployment::provisioned_with(self.mode.scope, "full-suffix-from-cut")?,
+            deployment: Arc::new(Deployment::provisioned_with(
+                self.mode.scope,
+                "full-suffix-from-cut",
+            )?),
             mode: self.mode,
             preview_id: self.preview_id,
         })

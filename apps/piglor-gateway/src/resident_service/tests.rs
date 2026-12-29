@@ -327,6 +327,18 @@ impl Host {
         &self,
         place: ResidentPlaceRunnerV1,
     ) -> TestResult<(Gateway, LocalErasureStartV1, GatewayModeBindingV1)> {
+        self.composed_with(place, |host, binding| {
+            let refused = crate::PositiveRegistrationV1::Refused;
+            Ok(local_gateway(host, None, binding, refused)?)
+        })
+    }
+
+    /// [`Self::composed`], with the Gateway `compose` puts over the host.
+    fn composed_with(
+        &self,
+        place: ResidentPlaceRunnerV1,
+        compose: impl FnOnce(ErasureExecutionHostV1, &GatewayModeBindingV1) -> TestResult<Gateway>,
+    ) -> TestResult<(Gateway, LocalErasureStartV1, GatewayModeBindingV1)> {
         let credentials = self.credentials(&[])?;
         let mut erasure = LocalErasureServeV1::for_serve(Some(self.world.inputs(&credentials)))?
             .naming_second_place(Some(self.place.path()));
@@ -337,7 +349,7 @@ impl Host {
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let mut host = self.world.host(erasure.composition())?;
         let started = erasure.hold_resident_keys(&mut host)?.start(&mut host);
-        let gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
+        let gateway = compose(host, &binding)?;
         Ok((gateway, started, binding))
     }
 
@@ -2003,4 +2015,5 @@ fn a_serve_looks_for_the_keys_where_the_unit_keeps_them() {
 }
 
 /// The counterfactual worker behind the repeat gate.
+mod release;
 mod worker;

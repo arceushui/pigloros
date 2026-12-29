@@ -1,0 +1,581 @@
+//! The release launch composition on a host with resident keys: admitted
+//! claims whose Forks then meet erasures, older databases and persons nobody
+//! can ask for.
+
+use pos_core::{ErasureReferenceV1, EventReadBounds, SeqRange};
+use pos_runtime::{ErasureCoordinatorAuthorityV1, PreviewRequestV1};
+
+use super::*;
+use crate::counterfactual_service::tests::{markers_of, results_of, settles, until_marked};
+use crate::counterfactual_service::{rebuild_counterfactual_state, CounterfactualWorkerTaskV1};
+use crate::decision_preview::tests::{permit, seed, send, Served};
+use crate::executor::counterfactual::claim_ports::store::tests::{copy_claim_for, stored_claim_of};
+use crate::executor::counterfactual::claim_ports::store::GatewayClaimStoreV1;
+use crate::executor::counterfactual::claim_ports::{GatewayClaimRunV1, StoredClaimV1};
+use crate::executor::counterfactual::claim_records::ParentCheckV1;
+use crate::executor::counterfactual::claim_run::{
+    ClaimRunPortsV1 as _, ClaimStorePortsV1 as _, HeldMemberV1,
+};
+use crate::executor::counterfactual::commit::sources::tests::must;
+use crate::executor::counterfactual::member_run::MemberPortsV1 as _;
+use crate::executor::counterfactual::records::{MemberStateV1, TerminalMarkerV1};
+use crate::executor::decision_preview::tests::{actor as persona, SOCIETY};
+use crate::installed_profiles::tests::{Deployment, Row, LOCAL, VERIFIED_CLOSURE};
+use crate::launch_composition::tests::{move_of, provision_body, BODY};
+use crate::local_erasure_composition::tests::{erasure_world_provisioned, principal};
+use crate::local_fork_service::tests::ForkTestAuthority;
+use crate::local_principal::{
+    local_gateway_over, LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+};
+use crate::simulated_action::{factual_timeline_id, SimulatedActionRequestV1};
+use crate::PositiveRegistrationV1;
+
+/// Long enough for a worker that is not held to have run its claims.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// How far a member has run.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Stage {
+    Claim,
+    Fork,
+    FirstTick,
+    MidSuffix,
+    Complete,
+}
+
+/// A host with Local erasure whose persona may Fork and erase, with resident
+/// keys still switched off.
+fn provisioned() -> TestResult<Host> {
+    let person = persona()?;
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
+        export_permitted: true,
+        fork_permitted: true,
+    };
+    let consent = LocalConsentDraftV1 {
+        subject: person,
+        grantee: person,
+        grants: vec![grant],
+    };
+    let provision = LocalPrincipalProvisionV1::try_new_provisioned(
+        &principal()?,
+        [person, actor()?],
+        [
+            GatewayOperationV1::CREATE_DECISION_PREVIEW,
+            GatewayOperationV1::CREATE_TIMELINE,
+            GatewayOperationV1::READ_DECISION_PREVIEW,
+            GatewayOperationV1::READ_SESSION,
+            GatewayOperationV1::REVOKE_CONSENT,
+            GatewayOperationV1::SUBMIT_WORLD_ACTION,
+            GatewayOperationV1::CREATE_FORK,
+            GatewayOperationV1::READ_FORK,
+            GatewayOperationV1::CREATE_ENSEMBLE,
+            GatewayOperationV1::READ_ENSEMBLE,
+            GatewayOperationV1::READ_EVENTS,
+            GatewayOperationV1::REQUEST_ERASURE,
+            GatewayOperationV1::READ_ERASURE,
+        ],
+        Some(&consent),
+        None,
+    )?;
+    let world = erasure_world_provisioned(&provision, GatewayModeProfileIdV1::Local)?;
+    {
+        let mut opened = world.host(&ErasureCoordinatorCompositionV1::closed())?;
+        opened
+            .command_sender()?
+            .create_owned_timeline("owned", actor()?)?;
+        provision_body(&mut opened)?;
+    }
+    let host = Host {
+        world,
+        state: private(None)?,
+        other: private(None)?,
+        commands: private(None)?,
+        place: private(Some("/dev/shm"))?,
+    };
+    credential(host.commands.path(), &KEY)?;
+    Ok(host)
+}
+
+/// The release launch composition over `host`.
+fn release_gateway(
+    host: ErasureExecutionHostV1,
+    binding: &GatewayModeBindingV1,
+    deployment: &Deployment,
+) -> TestResult<Gateway> {
+    let tuples = deployment.tuples(&Row::ALL);
+    let install = |gateway: Gateway| {
+        let closure = Some(VERIFIED_CLOSURE);
+        gateway.with_table_profiles(&tuples, &deployment.path(), LOCAL, closure)
+    };
+    let registration = PositiveRegistrationV1::Allowed;
+    let gateway = local_gateway_over(host, None, binding, (registration, install))?;
+    assert!(gateway.registration_active());
+    Ok(gateway.with_composed_for_test())
+}
+
+/// The preview of the persona's one simulated action.
+async fn previewed(gateway: &Gateway) -> TestResult<EventId> {
+    let app = router(state_of(gateway));
+    let (_, session) = send(&app, "GET", "/v1/session", None, None).await?;
+    let consent = session["consents"][0]["consent_ref"]
+        .as_str()
+        .ok_or("no consent_ref")?;
+    let served = Served {
+        gateway: gateway.clone(),
+        app,
+        consent: EntityId::from_ulid(Ulid::from_string(consent)?),
+    };
+    let request = PreviewRequestV1 {
+        profile_id: Row::DeterministicLocal.profile_id().to_owned(),
+        ..seed(&served).await?
+    };
+    drop(served);
+    let permit = permit(gateway).await?;
+    let preview_id = gateway
+        .create_decision_preview(permit, "preview", request)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .preview_id;
+    let action = SimulatedActionRequestV1 {
+        preview_id,
+        idempotency_key: "action".to_owned(),
+        proposal: move_of(persona()?, BODY, 1)?,
+        observed_seq: 0,
+    };
+    gateway
+        .submit_simulated_action(action)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(preview_id)
+}
+
+/// The claim the public route admits over that preview: a Fork, or an
+/// ensemble of an ordinary and an adversarial Fork.
+async fn admit(gateway: &Gateway, ensemble: bool) -> TestResult<Ulid> {
+    let preview_id = previewed(gateway).await?;
+    let set = |value_micro: i64| {
+        json!([{
+            "ordinal": 0,
+            "effective_tick": 2,
+            "target_entity_id": SOCIETY,
+            "field": "signal_a",
+            "operation": "set",
+            "value_micro": value_micro,
+        }])
+    };
+    let parent = factual_timeline_id(preview_id);
+    let mut body = json!({
+        "parent_cut": {"timeline_id": parent.inner().to_string(), "seq": 1},
+        "horizon_ticks": 3,
+        "profile_id": Row::DeterministicLocal.profile_id(),
+    });
+    let route = if ensemble {
+        body["conditions"] = json!([
+            {"label": "ordinary", "condition": "ordinary", "interventions": set(250_000)},
+            {"label": "adversarial", "condition": "adversarial", "interventions": set(-750_000)},
+        ]);
+        "ensembles"
+    } else {
+        body["label"] = json!("fork");
+        body["interventions"] = set(250_000);
+        "forks"
+    };
+    let app = router(state_of(gateway));
+    let uri = format!("/v1/decision-previews/{preview_id}/{route}");
+    let (status, answer) = send(&app, "POST", &uri, Some("claim"), Some(&body)).await?;
+    drop(app);
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let claim = answer["request_id"].as_str().ok_or("no request_id")?;
+    Ok(Ulid::from_string(claim)?)
+}
+
+/// The claim `claim` as the store holds it.
+async fn stored(gateway: &Gateway, claim: Ulid) -> TestResult<Arc<StoredClaimV1>> {
+    let read = gateway
+        .store
+        .run_on_host(move |host| stored_claim_of(host, claim))
+        .await;
+    Ok(Arc::new(read.ok().flatten().ok_or("the claim did not read")?))
+}
+
+/// The release ports of `claim`, committing one Tick a suffix step.
+async fn ports(gateway: &Gateway, claim: Ulid) -> TestResult<GatewayClaimRunV1<'_>> {
+    let claim = stored(gateway, claim).await?;
+    let setup = Arc::new(gateway.counterfactual.member_setup(NonZeroU64::MIN));
+    Ok(GatewayClaimRunV1::new(
+        gateway,
+        claim,
+        ParentCheckV1::Skip,
+        setup,
+    ))
+}
+
+/// Run member `member` of `claim` up to `stage`, and give its Fork Timeline.
+async fn run_to(
+    gateway: &Gateway,
+    claim: Ulid,
+    member: u8,
+    stage: Stage,
+) -> TestResult<Option<Ulid>> {
+    if stage == Stage::Claim {
+        return Ok(None);
+    }
+    let mut claim_ports = ports(gateway, claim).await?;
+    let mut steps = claim_ports.member_ports(member);
+    drop(claim_ports);
+    let child = must(steps.fork_step().await);
+    if stage > Stage::Fork {
+        let read = must(steps.guarded_read(false).await);
+        let declared = must(steps.declare(&read.snapshot).await);
+        must(steps.publish(&declared, read.revocation_epoch).await);
+        must(steps.admit(&declared, read.revocation_epoch).await);
+        let suffixes = match stage {
+            Stage::FirstTick => 1,
+            Stage::MidSuffix => 2,
+            _ => 3,
+        };
+        for _ in 0..suffixes {
+            must(steps.suffix_step().await);
+        }
+    }
+    drop(steps);
+    Ok(Some(child))
+}
+
+/// Request the persona's erasure and return its receipt.
+async fn erase(app: &Router) -> TestResult<Value> {
+    let body = erasure_body("private-subject-data");
+    let key = Some("erasure-1");
+    let (status, receipt) = send(app, "POST", "/v1/me/erasures", key, Some(&body)).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    Ok(receipt)
+}
+
+/// Wait for the first receipt of the persona's erasure, so it is frozen.
+async fn frozen(app: &Router, receipt: &Value) -> TestResult {
+    let id = receipt["request_id"].as_str().ok_or("no request id")?;
+    let uri = format!("/v1/me/erasures/{id}");
+    eventually!("no first receipt", {
+        let (_, erasure) = send(app, "GET", &uri, None, None).await?;
+        matches!(
+            erasure["state"].as_str(),
+            Some("complete" | "partial-failure")
+        )
+    });
+    Ok(())
+}
+
+/// The marker of a claim whose person was erased.
+fn input_deleted(claim: Ulid) -> TerminalMarkerV1 {
+    TerminalMarkerV1 {
+        claim_event_id: claim,
+        state: MemberStateV1::Failed,
+        code: Some("input-deleted".to_owned()),
+    }
+}
+
+/// A host whose database holds one admitted claim of the persona, made before
+/// the resident keys were switched on.
+struct Released {
+    host: Host,
+    deployment: Deployment,
+    claim: Ulid,
+    /// The copy of the claim that names another actor.
+    copy: Option<Ulid>,
+}
+
+impl Released {
+    async fn admitted(ensemble: bool, stranger: Option<EntityId>) -> TestResult<Self> {
+        let host = provisioned()?;
+        let deployment = Deployment::provisioned_with(LOCAL, "full-suffix-from-cut")?;
+        pos_runtime::install_test_host_execution_profile_v1(
+            Row::LiveLocal.profile_id(),
+            LOCAL,
+            deployment.bytes(Row::LiveLocal).to_vec(),
+        );
+        let authority: Arc<dyn ErasureCoordinatorAuthorityV1> =
+            Arc::new(ForkTestAuthority::default());
+        let coordinator = ErasureReferenceV1::from_digest([30; 32]);
+        let composition = ErasureCoordinatorCompositionV1::new(authority, coordinator)?;
+        let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+        let gateway = release_gateway(host.world.host(&composition)?, &binding, &deployment)?;
+        let claim = admit(&gateway, ensemble).await?;
+        let copy = match stranger {
+            Some(actor) => {
+                let actor = actor.inner();
+                let copied = gateway
+                    .store
+                    .run_on_host(move |host| {
+                        let admitted = stored_claim_of(host, claim);
+                        copy_claim_for(host, &admitted, actor)
+                    })
+                    .await;
+                copied.ok().flatten()
+            }
+            None => None,
+        };
+        gateway.shutdown().await?;
+        drop(gateway);
+        host.command(&["switch-on", &host.world.fixture.path])?;
+        Ok(Self {
+            host,
+            deployment,
+            claim,
+            copy,
+        })
+    }
+
+    /// The release composition of one serve start, with nothing running yet.
+    fn composed(&self) -> TestResult<(Gateway, LocalErasureStartV1, GatewayModeBindingV1)> {
+        let place = ResidentPlaceRunnerV1::default();
+        self.host.composed_with(place, |host, binding| {
+            release_gateway(host, binding, &self.deployment)
+        })
+    }
+
+    /// Serve without the counterfactual worker, so that a test runs the member
+    /// steps itself.
+    fn serve(&self) -> TestResult<Serving> {
+        let (gateway, started, _) = self.composed()?;
+        let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
+        Ok(Serving {
+            app: router(state_of(&gateway)),
+            gateway,
+            driver,
+        })
+    }
+
+    /// Serve with the worker, as the serve paths do.
+    async fn serve_working(&self) -> TestResult<(Serving, CounterfactualWorkerTaskV1)> {
+        let (gateway, started, mode) = self.composed()?;
+        let rebuilt = rebuild_counterfactual_state(&gateway, &started, &mode).await?;
+        let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
+        let worker = rebuilt.spawn(&driver);
+        let serving = Serving {
+            app: router(state_of(&gateway)),
+            gateway,
+            driver,
+        };
+        Ok((serving, worker))
+    }
+
+    /// The Events the store holds on the Fork Timeline `fork` itself.
+    fn fork_events(&self, fork: Option<Ulid>) -> TestResult<i64> {
+        let connection = rusqlite::Connection::open(&self.host.world.fixture.path)?;
+        let query = "SELECT COUNT(*) FROM events WHERE timeline_id = ?1";
+        let id = fork.map(|fork| fork.to_string()).unwrap_or_default();
+        let count = connection.query_row(query, [id], |row| row.get(0));
+        drop(connection);
+        Ok(count?)
+    }
+
+    /// Serve with the worker until the claim ends for the erasure, and check
+    /// that the Fork `fork` gained no Event.
+    async fn ends_input_deleted(&self, fork: Option<Ulid>, before: i64) -> TestResult {
+        let ended = {
+            let (serving, worker) = self.serve_working().await?;
+            assert_eq!(until_marked(&serving.gateway, 1).await.len(), 1);
+            let markers = markers_of(&serving.gateway).await;
+            assert_eq!(markers, [input_deleted(self.claim)]);
+            assert!(self.fork_events(fork)? <= before);
+            worker.stop().await;
+            serving.stop().await
+        };
+        ended
+    }
+}
+
+/// An older database, taken when the claim's member had run to `stage`, is put
+/// back after the persona's erasure. The worker reads no claim and writes
+/// nothing until the erasure is repeated; then the claim ends with its marker
+/// alone.
+async fn older_database_after(stage: Stage) -> TestResult {
+    let released = Released::admitted(false, None).await?;
+    let claim = released.claim;
+    let person = persona()?;
+    let fork = {
+        let serving = released.serve()?;
+        serving.person_key(person).await?;
+        let fork = run_to(&serving.gateway, claim, 0, stage).await;
+        serving.stop().await?;
+        fork?
+    };
+    let backup = released.host.back_up_database()?;
+    let erased = {
+        let serving = released.serve()?;
+        let receipt = erase(&serving.app).await?;
+        frozen(&serving.app, &receipt).await?;
+        serving.stop().await
+    };
+    erased?;
+    released.host.put_back(&backup)?;
+    let before = released.fork_events(fork)?;
+    // Only a member past its Fork has written Events of its own.
+    assert_eq!(before > 0, stage > Stage::Fork);
+    let held = {
+        let (serving, worker) = released.serve_working().await?;
+        let status = serving.status_of("/v1/ledger").await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(settles(&serving.gateway).await);
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(markers_of(&serving.gateway).await, Vec::new());
+        let open = stored(&serving.gateway, claim).await?;
+        assert_eq!(results_of(&serving.gateway, &open).await, Vec::new());
+        assert_eq!(released.fork_events(fork)?, before);
+
+        let again = erase(&serving.app).await?;
+        frozen(&serving.app, &again).await?;
+        assert_eq!(until_marked(&serving.gateway, 1).await.len(), 1);
+        let markers = markers_of(&serving.gateway).await;
+        assert_eq!(markers, [input_deleted(claim)]);
+        assert!(released.fork_events(fork)? <= before);
+        worker.stop().await;
+        serving.stop().await
+    };
+    held?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_database_with_an_open_claim_writes_nothing() -> TestResult {
+    older_database_after(Stage::Claim).await
+}
+
+#[tokio::test]
+async fn an_older_database_with_a_fork_writes_nothing() -> TestResult {
+    older_database_after(Stage::Fork).await
+}
+
+#[tokio::test]
+async fn an_older_database_after_the_first_tick_writes_nothing() -> TestResult {
+    older_database_after(Stage::FirstTick).await
+}
+
+#[tokio::test]
+async fn an_older_database_in_the_suffix_writes_nothing() -> TestResult {
+    older_database_after(Stage::MidSuffix).await
+}
+
+/// An erasure of a person nobody here can ask for leaves the gate open. The
+/// persona's claim is worked to a Fork; the same claim naming that person ends
+/// without one.
+#[tokio::test]
+async fn a_person_nobody_here_can_ask_for_gets_no_fork_from_the_release_worker() -> TestResult {
+    let person = EntityId::from_ulid(Ulid::from_bytes([0x5e; 16]));
+    let released = Released::admitted(false, Some(person)).await?;
+    let copy = released.copy.ok_or("the claim was not copied")?;
+    released.host.put_back_nobody_can_ask(person).await?;
+
+    let worked = {
+        let (serving, worker) = released.serve_working().await?;
+        assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
+        assert_eq!(until_marked(&serving.gateway, 2).await.len(), 2);
+
+        let held = stored(&serving.gateway, released.claim).await?;
+        let results = results_of(&serving.gateway, &held).await;
+        let states: Vec<MemberStateV1> = results.iter().map(|result| result.state).collect();
+        assert_eq!(states, [MemberStateV1::Complete]);
+
+        let theirs = stored(&serving.gateway, copy).await?;
+        let results = results_of(&serving.gateway, &theirs).await;
+        let refused: Vec<(Option<&str>, Option<Ulid>)> = results
+            .iter()
+            .map(|result| {
+                let code = result.failure.as_ref().map(|failure| failure.code.as_str());
+                (code, result.timeline_id)
+            })
+            .collect();
+        assert_eq!(refused, [(Some("consent-invalid"), None)]);
+        let mut ports = GatewayClaimStoreV1::new(&serving.gateway, theirs, ParentCheckV1::Skip);
+        let child = ports.held_member(0).await;
+        drop(ports);
+        assert_eq!(child, Ok(HeldMemberV1::NoChild));
+        worker.stop().await;
+        serving.stop().await
+    };
+    worked?;
+    Ok(())
+}
+
+/// An erasure frozen after the first member of an ensemble, and after the
+/// second member's dry run: neither Fork gains an Event.
+#[tokio::test]
+async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestResult {
+    let released = Released::admitted(true, None).await?;
+    let claim = released.claim;
+    let person = persona()?;
+    let forks = {
+        let serving = released.serve()?;
+        serving.person_key(person).await?;
+        let first = run_to(&serving.gateway, claim, 0, Stage::Complete).await?;
+        let mut claim_ports = ports(&serving.gateway, claim).await?;
+        let mut second = claim_ports.member_ports(1);
+        drop(claim_ports);
+        let child = Some(must(second.fork_step().await));
+        let read = must(second.guarded_read(false).await);
+        let declared = must(second.declare(&read.snapshot).await);
+        let before = [released.fork_events(first)?, released.fork_events(child)?];
+
+        let receipt = erase(&serving.app).await?;
+        frozen(&serving.app, &receipt).await?;
+        let published = second.publish(&declared, read.revocation_epoch).await;
+        assert!(published.is_err());
+        let admitted = second.admit(&declared, read.revocation_epoch).await;
+        assert!(admitted.is_err());
+        assert!(released.fork_events(first)? <= before[0]);
+        assert!(released.fork_events(child)? <= before[1]);
+        drop(second);
+        serving.stop().await.map(|()| (child, before[1]))
+    };
+    let (child, before) = forks?;
+    released.ends_input_deleted(child, before).await
+}
+
+/// A Fork made after the erasure was asked for and before it froze is frozen
+/// with the person's Timelines.
+#[tokio::test]
+async fn a_fork_made_between_an_erasure_request_and_its_freeze_is_frozen_too() -> TestResult {
+    let released = Released::admitted(false, None).await?;
+    let claim = released.claim;
+    let person = persona()?;
+    let asked = {
+        let serving = released.serve()?;
+        serving.person_key(person).await?;
+        let Serving {
+            gateway,
+            driver,
+            app,
+        } = serving;
+        // Nothing freezes the erasure while no driver runs.
+        driver.stop().await;
+        let receipt = erase(&app).await?;
+        let fork = run_to(&gateway, claim, 0, Stage::Fork).await;
+        drop(app);
+        gateway.shutdown().await?;
+        drop(gateway);
+        (fork?, receipt)
+    };
+    let (fork, receipt) = asked;
+    let child = TimelineId::from_ulid(fork.ok_or("no Fork")?);
+    let covered = {
+        let serving = released.serve()?;
+        frozen(&serving.app, &receipt).await?;
+        let read = serving
+            .gateway
+            .store
+            .run_on_host(move |host| {
+                host.read_fenced(|reads| {
+                    let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+                    reads.read_bounded(child, SeqRange::all(), bounds)
+                })
+                .is_err()
+            })
+            .await;
+        assert!(matches!(read, Ok(Some(true))));
+        serving.stop().await
+    };
+    covered?;
+    released.ends_input_deleted(fork, 0).await
+}
