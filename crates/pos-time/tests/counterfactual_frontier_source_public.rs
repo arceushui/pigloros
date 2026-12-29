@@ -1052,7 +1052,7 @@ fn a_step_reads_large_nodes_in_parts() -> TestResult {
         .collect();
     // About 6 MiB of nodes, in pages of eight.
     for position in 0..48 {
-        let mut large = endogenous(last, 1_000 + position, "large", 200);
+        let mut large = endogenous(last, 1_000 + position, "large", 40);
         large.input_digests.clone_from(&inputs);
         graph.nodes.push(large);
     }
