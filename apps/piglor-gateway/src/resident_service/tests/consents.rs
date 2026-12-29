@@ -945,3 +945,201 @@ async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() 
     stopped?;
     Ok(())
 }
+
+/// Set only in the child of
+/// [`a_grants_purpose_shows_in_no_file_or_printed_line`], to the file that it
+/// writes once it has run.
+const RAN_FILE: &str = "PIGLOROS_TEST_PURPOSE_RAN";
+
+/// Each form in which the purpose `purpose` could show in clear other than as
+/// the bare word: its CBOR bytes, their hex and their `Debug` list.
+fn purpose_forms(purpose: &str) -> TestResult<[Vec<u8>; 3]> {
+    use std::fmt::Write as _;
+
+    let plaintext = consent_purpose_plaintext(purpose)?;
+    let hex = plaintext.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").ok();
+        hex
+    });
+    let listed = format!("{plaintext:?}");
+    let listed = listed.trim_matches(['[', ']']).as_bytes().to_vec();
+    Ok([plaintext, hex.into_bytes(), listed])
+}
+
+/// Whether `written` holds `word` by itself: not as a part of a longer word or
+/// of an operation's name, such as `session.read`.
+fn says(written: &[u8], word: &[u8]) -> bool {
+    let joined = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    written
+        .windows(word.len())
+        .enumerate()
+        .any(|(start, window)| {
+            let before = written[..start].last();
+            let after = written.get(start + word.len());
+            window == word
+                && !before.is_some_and(|byte| joined(byte) || *byte == b'.')
+                && !after.is_some_and(joined)
+        })
+}
+
+/// The purpose of [`PURPOSES`] that `written` shows in any form.
+fn shown_purpose(written: &[u8]) -> TestResult<Option<&'static str>> {
+    for purpose in PURPOSES {
+        let formed = purpose_forms(purpose)?
+            .iter()
+            .any(|form| shows(written, form));
+        if formed || says(written, purpose.as_bytes()) {
+            return Ok(Some(purpose));
+        }
+    }
+    Ok(None)
+}
+
+fn assert_no_purpose(written: &[u8], place: &str) -> TestResult {
+    let shown = shown_purpose(written)?;
+    let text = String::from_utf8_lossy(written);
+    assert_eq!(shown, None, "{place} shows a purpose: {text}");
+    Ok(())
+}
+
+/// The search finds each purpose in each form in which it could show, in a
+/// stored value too, and no longer word or operation's name.
+#[test]
+fn each_form_of_a_purpose_is_found() -> TestResult {
+    for purpose in PURPOSES {
+        let [bytes, hex, listed] = purpose_forms(purpose)?;
+        let samples = [
+            bytes,
+            hex,
+            listed,
+            purpose.into(),
+            format!("purpose={purpose}").into_bytes(),
+            format!("{{\"purpose\":\"{purpose}\"}}").into_bytes(),
+            format!("the purpose is {purpose}.").into_bytes(),
+        ];
+        let directory = private(None)?;
+        let database = text(&directory.path().join("samples.db"))?;
+        let connection = rusqlite::Connection::open(&database)?;
+        connection.execute_batch("CREATE TABLE samples (value)")?;
+        for sample in samples {
+            assert_eq!(shown_purpose(&sample)?, Some(purpose));
+            connection.execute("INSERT INTO samples VALUES (?1)", [&sample])?;
+            assert_eq!(rows_showing_a_purpose(&database)?, ["samples"]);
+            connection.execute("DELETE FROM samples", [])?;
+        }
+    }
+    for other in ["session.read", "already", "read_only", "cooperation"] {
+        assert_eq!(shown_purpose(other.as_bytes())?, None, "{other}");
+    }
+    Ok(())
+}
+
+/// The tables, `authority_state` left out, that hold a value which shows a
+/// purpose. That one holds the purposes of the Principal's authority grants in
+/// clear, so that a permission is checked without a key.
+fn rows_showing_a_purpose(database: &str) -> TestResult<Vec<String>> {
+    use rusqlite::types::ValueRef;
+
+    let connection = rusqlite::Connection::open(database)?;
+    let mut tables = connection.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'authority_state'",
+    )?;
+    let names = tables
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    let mut showing = Vec::new();
+    for table in names {
+        let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                if let ValueRef::Blob(value) | ValueRef::Text(value) = row.get_ref(column)? {
+                    if shown_purpose(value)?.is_some() {
+                        showing.push(table.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(showing)
+}
+
+/// Record the consents, have a run refused and serve what they govern, check
+/// the stored rows and the errors, and write `ran_file`.
+async fn serve_the_consents(ran_file: &Path) -> TestResult {
+    let host = keyed()?;
+    assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    let why = refusal(run_with(&host, &document(&[WRITING_WITHOUT_EXPORT]), &[])?)?;
+    assert_no_purpose(why.as_bytes(), "the refused run")?;
+    let stopped = {
+        let serving = host.serve()?;
+        let body = Some(json!({"name": "governed"}));
+        let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let showing = rows_showing_a_purpose(&host.world.fixture.path)?;
+        assert!(showing.is_empty(), "{showing:?}");
+        assert_no_purpose(host.status().as_bytes(), "the status file")?;
+        serving.stop().await
+    };
+    stopped?;
+    fs::write(ran_file, "ran")?;
+    Ok(())
+}
+
+/// Neither a stored row, the status file, a refused run nor a printed line
+/// shows the purpose of a recorded grant. The scenario runs in a process
+/// of its own, so that what it prints can be read.
+#[tokio::test]
+async fn a_grants_purpose_shows_in_no_file_or_printed_line() -> TestResult {
+    if let Some(ran_file) = std::env::var_os(RAN_FILE) {
+        return serve_the_consents(Path::new(&ran_file)).await;
+    }
+    let directory = private(None)?;
+    let ran_file = directory.path().join("ran");
+    let test =
+        "resident_service::tests::consents::a_grants_purpose_shows_in_no_file_or_printed_line";
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(RAN_FILE, &ran_file)
+        .output()?;
+    let printed = [output.stdout, output.stderr].concat();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&printed)
+    );
+    // The child ran the scenario, or it wrote nothing.
+    assert_eq!(fs::read_to_string(&ran_file)?, "ran");
+    assert_no_purpose(&printed, "a printed line")
+}
+
+/// After the key file is lost and the host starts again without it, an old
+/// revision answers 410 and the recorded permissions still work.
+#[tokio::test]
+async fn permissions_work_after_starting_again_without_the_old_file() -> TestResult {
+    let host = keyed()?;
+    assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    let uri = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        stop(&host, serving).await.map(|()| uri)
+    };
+    let uri = uri?;
+    fs::remove_file(host.key_file_path())?;
+    let report = host.report(&["start-again-without-old-file", &host.world.fixture.path])?;
+    assert!(report.contains("erased now: 1."), "{report}");
+
+    let stopped = {
+        let serving = host.serve()?;
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
+        let (_, session) = call(&serving.app, "GET", "/v1/session", None).await?;
+        assert_eq!(session["consents"].as_array().map(Vec::len), Some(2));
+        let body = Some(json!({"name": "governed"}));
+        let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        serving.stop().await
+    };
+    stopped?;
+    Ok(())
+}

@@ -12,6 +12,7 @@ mod place;
 mod recovery;
 mod restore;
 mod restore_record;
+mod session;
 mod text;
 mod unknown;
 

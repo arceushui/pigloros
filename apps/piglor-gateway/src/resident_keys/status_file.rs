@@ -25,6 +25,9 @@ pub const RESIDENT_STATUS_FILE: &str = "/run/pigloros/resident-keys.status.v1";
 /// The note of whether the resident key credential was bound to a TPM.
 pub const RESIDENT_BINDING_NOTE: &str = "/etc/pigloros/resident-keys.credential";
 
+/// What the status and the set-up of a backup say until a copy is proven.
+pub(super) const NO_PROVEN_BACKUP: &str = "No proven backup of the key file. If the key file is lost, everything people did on this host becomes unreadable for good.";
+
 const HEADER: &str = "PiglorOS.ResidentKeysStatus.v1";
 const MAX_STATUS_BYTES: u64 = 65_536;
 
@@ -110,7 +113,7 @@ pub fn resident_status_text(
         format!("Deletions not yet final: {}", status.deletions_not_final),
         receipt_line(status.receipt),
     ];
-    lines.extend(backup_lines(status.checking_key, status.check_code_entered));
+    lines.extend(backup_lines(status));
     lines.push(ready_line(&status.ready));
     lines.push(size_line(status.file_is_large).to_owned());
     lines.push(restore_line(status.restore));
@@ -139,7 +142,16 @@ fn receipt_line(receipt: ResidentReceiptStateV1) -> String {
     }
 }
 
-fn backup_lines(checking_key: Option<ResidentCheckingKeyV1>, entered: bool) -> Vec<String> {
+/// The lines of the backup, with a warning until a copy is confirmed and its
+/// check code is entered.
+fn backup_lines(status: &ResidentStatusV1) -> Vec<String> {
+    let mut lines = backup_state_lines(status.checking_key, status.check_code_entered);
+    let proven = status.confirmed_number.is_some() && status.check_code_entered;
+    lines.extend((!proven).then(|| NO_PROVEN_BACKUP.to_owned()));
+    lines
+}
+
+fn backup_state_lines(checking_key: Option<ResidentCheckingKeyV1>, entered: bool) -> Vec<String> {
     let Some(checking_key) = checking_key else {
         return vec!["Backup: none. Set one up with set-up-backup.".to_owned()];
     };
