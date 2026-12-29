@@ -2,12 +2,39 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>PiglorOS test page</title>
-    <script src="app.js" defer></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>PiglorOS Workbench</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
   </head>
   <body>
-    <h1>PiglorOS test page</h1>
-    <p>This page stands in for the web client. It creates one room and reads it back.</p>
-    <output id="result">working</output>
+    <a class="skip" href="#main">Skip to the content</a>
+    <header>
+      <h1>PiglorOS Workbench</h1>
+    </header>
+    <!-- Outside the header, so that it stays in view while the whole page scrolls. -->
+    <p class="badges">
+      <span id="mode" class="badge" role="status">Mode: not known until you sign in</span>
+      <span class="badge simulated">Everything here is simulated. Nothing reaches the real world.</span>
+    </p>
+    <div class="account">
+      <div id="account"></div>
+      <div id="missing"></div>
+    </div>
+    <noscript>This page needs JavaScript.</noscript>
+    <div id="announce" role="status" aria-live="polite"></div>
+    <div id="signin"></div>
+    <div id="workbench" hidden>
+      <nav id="views" aria-label="Views"></nav>
+      <div class="columns">
+        <main id="main"></main>
+        <aside aria-label="Your things">
+          <section id="unsettled"></section>
+          <section id="things"></section>
+        </aside>
+      </div>
+    </div>
   </body>
 </html>

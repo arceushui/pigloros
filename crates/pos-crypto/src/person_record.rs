@@ -8,7 +8,7 @@ mod tests;
 use std::num::NonZeroU64;
 
 use pos_core::{
-    EntityId, GatewayRevisionKeyV1, GatewayRevisionKindV1, PersonRowKeyV1,
+    EntityId, GatewayRevisionKeyV1, GatewayRevisionKindV1, PersonRecordSaltV1, PersonRowKeyV1,
     EXPORT_SEAL_PERSON_ROW_KIND_V1, MAX_EXPORT_SEAL_ROW_BYTES,
 };
 use thiserror::Error;
@@ -16,8 +16,8 @@ use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use crate::resident::keys::ResidentKeyV1;
+use crate::resident::length_prefixed;
 use crate::resident::record::{derived_content_key, ContentKey};
-use crate::resident::{entropy, length_prefixed};
 use crate::strict_cbor::{Reader, StrictCborError};
 use crate::subject_cbor::{self, aes_gcm_open, aes_gcm_seal};
 use crate::subject_ciphertext::{
@@ -103,7 +103,7 @@ pub struct PersonRowV1 {
     person: [u8; 16],
     epoch: u64,
     revision: PersonRowKeyV1,
-    salt: [u8; 32],
+    salt: PersonRecordSaltV1,
     ciphertext_and_tag: Vec<u8>,
     bytes: Vec<u8>,
 }
@@ -147,7 +147,7 @@ impl PersonRowV1 {
     pub(crate) fn encrypt_with_salt(
         key: PersonKeyV1<'_>,
         revision: impl Into<PersonRowKeyV1>,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
         plaintext: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         let revision = revision.into();
@@ -256,13 +256,18 @@ impl PersonRowV1 {
 }
 
 /// The array head and the ten elements that a row authenticates.
-fn row_fields(person: &[u8; 16], epoch: u64, revision: PersonRowKeyV1, salt: &[u8; 32]) -> Vec<u8> {
+fn row_fields(
+    person: &[u8; 16],
+    epoch: u64,
+    revision: PersonRowKeyV1,
+    salt: &PersonRecordSaltV1,
+) -> Vec<u8> {
     let mut output = vec![0x8a];
     write_owner(&mut output, ROW_MAGIC, ROW_VERSION, person, epoch);
     subject_cbor::unsigned(&mut output, u64::from(revision.kind_code()));
     subject_cbor::byte_string(&mut output, &revision.resource_id());
     subject_cbor::unsigned(&mut output, revision.revision().get());
-    subject_cbor::byte_string(&mut output, salt);
+    subject_cbor::byte_string(&mut output, salt.as_slice());
     output
 }
 
@@ -334,7 +339,7 @@ pub(crate) fn info(key: PersonKeyV1<'_>, key_use: u8) -> Vec<u8> {
 pub(crate) fn content_key(
     key: PersonKeyV1<'_>,
     key_use: u8,
-    salt: &[u8; 32],
+    salt: &PersonRecordSaltV1,
 ) -> Result<ContentKey, PersonRecordErrorV1> {
     derived_content_key(&[key.key], salt, &info(key, key_use))
         .or(Err(PersonRecordErrorV1::EncryptionFailed))
@@ -342,8 +347,8 @@ pub(crate) fn content_key(
 
 pub(crate) fn draw_salt(
     fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
-) -> Result<[u8; 32], PersonRecordErrorV1> {
-    entropy(fill).or(Err(PersonRecordErrorV1::EntropyUnavailable))
+) -> Result<PersonRecordSaltV1, PersonRecordErrorV1> {
+    PersonRecordSaltV1::drawn(fill).or(Err(PersonRecordErrorV1::EntropyUnavailable))
 }
 
 /// Encrypts `plaintext` and returns the whole record, which is the
@@ -353,7 +358,7 @@ pub(crate) fn draw_salt(
 pub(crate) fn seal_record(
     key: PersonKeyV1<'_>,
     key_use: u8,
-    salt: &[u8; 32],
+    salt: &PersonRecordSaltV1,
     associated_data: Vec<u8>,
     plaintext: &[u8],
     (document, maximum): (u8, usize),
@@ -387,7 +392,7 @@ pub(crate) fn seal_record(
 pub(crate) fn open_record(
     key: PersonKeyV1<'_>,
     key_use: u8,
-    salt: &[u8; 32],
+    salt: &PersonRecordSaltV1,
     associated_data: &[u8],
     ciphertext_and_tag: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
@@ -410,9 +415,9 @@ pub(crate) fn read_sealed(
     reader: &mut Reader<'_, PersonRecordErrorV1>,
     salt_ordinal: u8,
     maximum: usize,
-) -> Result<([u8; 32], Vec<u8>), PersonRecordErrorV1> {
+) -> Result<(PersonRecordSaltV1, Vec<u8>), PersonRecordErrorV1> {
     reader.at(salt_ordinal);
-    let salt = reader.bytes()?;
+    let salt = PersonRecordSaltV1::from_stored_bytes(reader.bytes()?);
     let ordinal = salt_ordinal + 1;
     reader.at(ordinal);
     let ciphertext_and_tag = reader.byte_string(maximum)?;

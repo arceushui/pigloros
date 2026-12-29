@@ -29,7 +29,7 @@ fn check_names_the_release_the_digest_and_each_missing_grant() -> TestResult {
     let client = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/web/client");
     let digest = blake3::hash(&fs::read(client.join("manifest.json"))?);
     let header =
-        format!("client stand-in-1, tested with Gateway release 0.1.0\nmanifest digest {digest}\n");
+        format!("client 1.0.0, tested with Gateway release 0.1.0\nmanifest digest {digest}\n");
     let client = client.to_str().ok_or("UTF-8 client path")?;
     let out = tempfile::tempdir()?;
     let document = out.path().join("local-principal.toml");
@@ -47,8 +47,29 @@ fn check_names_the_release_the_digest_and_each_missing_grant() -> TestResult {
 
     fs::write(document, "operations = [\"session.read\"]")?;
     let missing = "missing permission scenario-room.create\n\
+                   missing permission scenario-room.derive\n\
                    missing permission scenario-room.read\n\
-                   missing consent operation scenario-room\n";
+                   missing permission preference.create\n\
+                   missing permission preference.read\n\
+                   missing permission option-spec.create\n\
+                   missing permission option-spec.read\n\
+                   missing permission decision-preview.create\n\
+                   missing permission decision-preview.read\n\
+                   missing permission world.action.v1.submit\n\
+                   missing permission timeline.events.read\n\
+                   missing permission timeline.projection.read\n\
+                   missing permission export.create\n\
+                   missing permission export.read\n\
+                   missing permission export.member.read\n\
+                   missing permission consent.revoke\n\
+                   missing permission erasure.request\n\
+                   missing permission erasure.read\n\
+                   missing consent operation scenario-room\n\
+                   missing consent operation scenario-room.revision\n\
+                   missing consent operation preference\n\
+                   missing consent operation option-spec\n\
+                   missing consent operation decision-preview\n\
+                   missing consent operation export with export\n";
     assert_eq!(
         pos_web(&["check", client, "--setup", document])?,
         (false, format!("{header}{missing}"))

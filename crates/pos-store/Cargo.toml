@@ -13,7 +13,7 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 # Exposes acceptance fixtures and protected owner/store primitives. Never enable
 # this in a deployable dependency graph; CI enforces that policy.
-test-support = ["sqlite", "pos-core/test-support"]
+test-support = ["sqlite", "pos-core/test-support", "pos-crypto/test-support"]
 
 [dependencies]
 # The Memory and SQLite counterfactual adapters mint ADR-064 commit evidence;

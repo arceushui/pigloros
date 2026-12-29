@@ -297,6 +297,8 @@ impl Fixture {
 const SWITCHED_ON_TAIL: &str =
     "The new credential has to be put in place before the Gateway starts; the script does that.";
 
+const NO_BACKUP_WARNING: &str = "No proven backup of the key file. If the key file is lost, everything people did on this host becomes unreadable for good.";
+
 #[test]
 fn switching_on_writes_the_first_key_file() -> TestResult {
     let fixture = Fixture::new()?;
@@ -304,7 +306,7 @@ fn switching_on_writes_the_first_key_file() -> TestResult {
     assert_eq!(
         report,
         format!(
-            "Resident keys are switched on: the key file is written under the new file key.\nKey file: id {}, number 1.\n{SWITCHED_ON_TAIL}",
+            "Resident keys are switched on: the key file is written under the new file key.\nKey file: id {}, number 1.\n{SWITCHED_ON_TAIL}\n{NO_BACKUP_WARNING}",
             fixture.file_id()?
         )
     );
@@ -334,7 +336,7 @@ fn a_second_run_finishes_the_first() -> TestResult {
     assert_eq!(
         fixture.switch_on()?,
         format!(
-            "An earlier run had written the key file under the new file key. It is on disk now.\nKey file: id {id}, number 1, written 2027-01-15 08:00:00 UTC.\n{SWITCHED_ON_TAIL}"
+            "An earlier run had written the key file under the new file key. It is on disk now.\nKey file: id {id}, number 1, written 2027-01-15 08:00:00 UTC.\n{SWITCHED_ON_TAIL}\n{NO_BACKUP_WARNING}"
         )
     );
     Ok(())
@@ -674,7 +676,7 @@ fn setting_up_a_backup_gives_the_checking_key_and_sets_up_the_place() -> TestRes
     assert_eq!(
         report,
         format!(
-            "The backup is set up and the second place is ready.\nChecking key: {}\nKeep the checking key with the recovery key, away from the database backup.\n{NEXT_DROP_IN} Then start the Gateway, which writes the copy there. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code.",
+            "The backup is set up and the second place is ready.\nChecking key: {}\nKeep the checking key with the recovery key, away from the database backup.\n{NEXT_DROP_IN} Then start the Gateway, which writes the copy there. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code.\n{NO_BACKUP_WARNING}",
             fixture.signer()?
         )
     );
@@ -845,7 +847,7 @@ fn a_mark_that_cannot_be_written_leaves_the_backup_set_up() -> TestResult {
     assert_eq!(
         fixture.add_second_place(place.path())??.report,
         format!(
-            "The second place is ready. Copies hold a new check code, which isn't entered yet.\n{NEXT_DROP_IN} Then start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+            "The second place is ready. Copies hold a new check code, which isn't entered yet.\n{NEXT_DROP_IN} Then start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.\n{NO_BACKUP_WARNING}"
         )
     );
     // Compared apart, so that a failure shows no code.
@@ -930,7 +932,7 @@ fn the_recovery_key_is_changed() -> TestResult {
     let new = ResidentRecoveryPairV1::generate()?.public_key;
     assert_eq!(
         fixture.done(&["change-recovery-key", &database, &new.to_text()])?,
-        "The recovery key is changed. Copies from now on are sealed to it and hold a new check code, which isn't entered yet.\nKeep the old private key until a new copy is proven, then destroy it.\nNext: start the Gateway, which writes a new copy. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+        format!("The recovery key is changed. Copies from now on are sealed to it and hold a new check code, which isn't entered yet.\nKeep the old private key until a new copy is proven, then destroy it.\nNext: start the Gateway, which writes a new copy. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.\n{NO_BACKUP_WARNING}")
     );
     let backup = fixture.file()?.host.backup.ok_or("no backup")?;
     assert_eq!(backup.recovery_public_key, new);
@@ -992,7 +994,7 @@ const UNKNOWN: &str = "Second place, copy tries, erasures to repeat and refusals
 fn status_reads_the_key_file_when_its_lock_is_free() -> TestResult {
     let fixture = Fixture::switched_on()?;
     let expected = format!(
-        "The key file was read. What only the running Gateway knows is shown as unknown.\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nReady keys: person data 0, room speech 0, person speech 0, memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not recorded\n{UNKNOWN}"
+        "The key file was read. What only the running Gateway knows is shown as unknown.\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\n{NO_BACKUP_WARNING}\nReady keys: person data 0, room speech 0, person speech 0, memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not recorded\n{UNKNOWN}"
     );
     assert_eq!(fixture.done(&["status"])?, expected);
     // A status file that a stopped Gateway left is not read.
@@ -1042,7 +1044,7 @@ fn status_reads_the_status_file_while_the_lock_is_held() -> TestResult {
     )?;
     assert_eq!(
         fixture.done(&["status"])?,
-        "The key file is in use. The status that the Gateway wrote at 2027-01-15 08:00:00 UTC:\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nReady keys: memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not bound\nSecond place: not named; last look: none yet\nCopy that isn't ours: nothing held back\nNext copy try: none\nCopy job: none\nErasures still to be repeated: 2\nOf those, nobody here can ask for: 1\nNew erasure requests: accepted\nKeys that an erasure can't delete: none"
+        "The key file is in use. The status that the Gateway wrote at 2027-01-15 08:00:00 UTC:\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nNo proven backup of the key file. If the key file is lost, everything people did on this host becomes unreadable for good.\nReady keys: memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not bound\nSecond place: not named; last look: none yet\nCopy that isn't ours: nothing held back\nNext copy try: none\nCopy job: none\nErasures still to be repeated: 2\nOf those, nobody here can ask for: 1\nNew erasure requests: accepted\nKeys that an erasure can't delete: none"
     );
     fs::write(fixture.status_path(), "half a st")?;
     assert_eq!(
