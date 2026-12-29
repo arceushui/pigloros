@@ -223,6 +223,66 @@ fn only_the_registered_active_key_loads() -> TestResult {
     Ok(())
 }
 
+/// The message an export key signs, written out by hand.
+fn signed_message(owner: &str, role: u8, epoch: u64, digest: [u8; 32]) -> TestResult<Vec<u8>> {
+    Ok([
+        b"pigloros/role-signature/v1".as_slice(),
+        &u32::try_from(owner.len())?.to_be_bytes(),
+        owner.as_bytes(),
+        &[role],
+        &epoch.to_be_bytes(),
+        b"PiglorOS.GatewayExportManifestSignature.v1\0",
+        &digest,
+    ]
+    .concat())
+}
+
+#[test]
+fn a_manifest_signature_binds_the_key_identity_and_the_digest() -> TestResult {
+    let fixture = Fixture::new(false)?;
+    let held = seed();
+    provision_export_signer(&fixture.path, &credentials(&fixture, "held", &held)?)?;
+    let mut registry = registry(&fixture)?;
+    let signer = ExportSignerV1::from_registered_seed(&held, &registry)?;
+    let signature = signer.sign_export_manifest(&mut registry, [7; 32])?;
+    let public_key =
+        ed25519_dalek::VerifyingKey::from_bytes(signer.public_verification_key().as_bytes())?;
+    let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
+    let message = signed_message("piglor-gateway", 11, 1, [7; 32])?;
+    public_key.verify_strict(&message, &signature)?;
+    for (owner, role, epoch, digest) in [
+        ("piglor-gateway", 11, 1, [8; 32]),
+        ("piglor-ledger", 11, 1, [7; 32]),
+        ("piglor-gateway", 10, 1, [7; 32]),
+        ("piglor-gateway", 11, 2, [7; 32]),
+    ] {
+        let other = signed_message(owner, role, epoch, digest)?;
+        assert!(public_key.verify_strict(&other, &signature).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_registry_that_does_not_authorize_the_key_signs_nothing() -> TestResult {
+    let fixture = Fixture::new(false)?;
+    let held = seed();
+    provision_export_signer(&fixture.path, &credentials(&fixture, "held", &held)?)?;
+    let mut registry = registry(&fixture)?;
+    let signer = ExportSignerV1::from_registered_seed(&held, &registry)?;
+    assert!(signer
+        .sign_export_manifest(&mut KeyRegistryStateV1::default(), [7; 32])
+        .is_err());
+    let material = SigningKeyMaterial::from_seed(&held);
+    let request = KeyDestructionRequestV1::new(
+        signer.identity(),
+        material.material_digest(),
+        material.material_digest(),
+    );
+    registry.begin_key_destruction(request)?;
+    assert!(signer.sign_export_manifest(&mut registry, [7; 32]).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_memory_store_gets_a_key_of_its_own() -> TestResult {
     let (mut memory, mode) = host(StoreConfig::Memory)?;
