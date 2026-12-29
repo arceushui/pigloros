@@ -251,7 +251,9 @@ piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
 **This guide does not set up a backup of the key file.** Until you set one up, losing the key file
 loses what it protects. **Never** copy the key file, `/etc/credstore.encrypted` or
 `/var/lib/systemd/credential.secret` into an ordinary backup or snapshot. The
-[resident keys operator guide](../resident-keys-operator-guide.md) says how to back the keys up.
+[resident keys operator guide](../resident-keys-operator-guide.md) says how to back the keys up, and the
+[operator runbook](../gateway-operator-runbook.md) covers backup, restore and
+upgrade of the database.
 Once you do, **a database backup may be at most 365 days old**.
 
 ## 7. Record the consents
