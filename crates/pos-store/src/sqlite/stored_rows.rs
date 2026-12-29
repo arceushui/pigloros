@@ -247,9 +247,11 @@ fn page_sql(source: &SealedRowsV1, key: &[String], resumed: bool) -> String {
 }
 
 fn key_columns(conn: &Connection, table: &str) -> Result<Vec<String>, rusqlite::Error> {
-    conn.prepare(KEY_COLUMNS_SQL)?
-        .query_map([table], |row| row.get(0))?
-        .collect()
+    conn.prepare(KEY_COLUMNS_SQL).and_then(|mut statement| {
+        statement
+            .query_map([table], |row| row.get(0))
+            .and_then(Iterator::collect)
+    })
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
