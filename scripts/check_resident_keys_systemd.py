@@ -35,6 +35,10 @@ SOURCE = "drill-place"
 UNIT = "piglor-gateway-resident-keys"
 UNITS = "/etc/systemd/system"
 PRINCIPAL_UNIT = "piglor-gateway-local-principal-provision"
+# Where the Air-Gapped unit looks for its bundle closure, and the small one the drills put there.
+CLOSURE_HOME = "/usr/share/pigloros"
+CLOSURE_FIXTURE = ROOT / "apps/piglor-gateway/tests/data/air_gapped_closure"
+MANIFEST = "manifest.json"
 ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 SIGNER = "pigloros.gateway-revocation-signer"
 # What the Local Principal's unit holds once keys are on.
@@ -162,6 +166,14 @@ def install(gateway: str) -> None:
     root("install", "-m", "0755", str(ROOT / "deploy/systemd/piglor-gateway-resident-keys.sh"), SCRIPT)
     root("mkdir", "-p", PLACE)
     root("mount", "-t", "tmpfs", "-o", "mode=0700,uid=pigloros,gid=pigloros", SOURCE, PLACE)
+
+
+def install_closure() -> None:
+    """Puts the drills' bundle closure where the Air-Gapped unit looks for it."""
+    closure = f"{CLOSURE_HOME}/closure"
+    root("install", "-d", "-m", "0755", CLOSURE_HOME, closure)
+    for name in (MANIFEST, "notice.txt"):
+        root("install", "-m", "0644", str(CLOSURE_FIXTURE / name), f"{closure}/{name}")
 
 
 def gateway_command(*run_options: str, erasure: bool) -> list[str]:

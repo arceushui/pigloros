@@ -23,9 +23,12 @@ import time
 
 from check_resident_keys_systemd import (
     BINARY,
+    CLOSURE_FIXTURE,
+    CLOSURE_HOME,
     CREDENTIALS,
     DATABASE,
     KEY_FILE,
+    MANIFEST,
     ROOT,
     SCRIPT,
     STATE,
@@ -34,16 +37,13 @@ from check_resident_keys_systemd import (
     check,
     digest,
     exists,
+    install_closure,
     keys,
     root,
     set_up_local_erasure,
 )
 
 DATABASE_TOOL = "/usr/local/sbin/piglor-gateway-database"
-# Where the Air-Gapped unit looks for its bundle closure, and the small one the drill puts there.
-SHARE = "/usr/share/pigloros"
-CLOSURE_FIXTURE = ROOT / "apps/piglor-gateway/tests/data/air_gapped_closure"
-MANIFEST = "manifest.json"
 UNIT = "piglor-gateway.service"
 BACKUPS = "/mnt/drill-backup"
 COPIES = "/mnt/drill-copied"
@@ -139,7 +139,7 @@ def reset_host() -> None:
         f"{UNITS}/piglor-gateway*", f"{CREDENTIALS}/pigloros.*", STATE, BACKUPS,
         "/etc/pigloros", "/run/pigloros", "/etc/systemd/journald@pigloros.conf",
         f"{UNITS}/multi-user.target.wants/piglor-gateway*", BINARY, SCRIPT, DATABASE_TOOL,
-        COPIES, PREVIOUS, SHARE,
+        COPIES, PREVIOUS, CLOSURE_HOME,
     )
     root("bash", "-c", f"rm -rf {' '.join(gone)}")
     root("systemctl", "daemon-reload")
@@ -176,9 +176,7 @@ def install(gateway: str, mode: str) -> None:
     ):
         root("install", "-m", "0644", str(ROOT / "deploy/systemd" / source), target)
     if mode == "air-gapped":
-        root("install", "-d", "-m", "0755", SHARE, f"{SHARE}/closure")
-        for name in (MANIFEST, "notice.txt"):
-            root("install", "-m", "0644", str(CLOSURE_FIXTURE / name), f"{SHARE}/closure/{name}")
+        install_closure()
     root("install", "-d", "-m", "0700", CREDENTIALS)
     run_block(runbook_blocks("## Back up", 3)[0])
     root("systemctl", "daemon-reload")
@@ -462,7 +460,7 @@ def closure_moves_with_the_program(gateway: Gateway, binary: str) -> None:
     """The runbook's closure blocks: an upgrade replaces the folder, a rollback puts it back."""
     chain, replace, _ = runbook_blocks("## Upgrade", 3)
     put_back = runbook_blocks("## Roll back", 6)[3]
-    present, saved = f"{SHARE}/closure", f"{PREVIOUS}/closure"
+    present, saved = f"{CLOSURE_HOME}/closure", f"{PREVIOUS}/closure"
     old = digest(f"{present}/{MANIFEST}")
     text = (CLOSURE_FIXTURE / MANIFEST).read_bytes().replace(b'"0.0.0"', b'"0.0.1"')
     with tempfile.TemporaryDirectory() as work:
