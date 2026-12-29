@@ -410,6 +410,9 @@ fn a_degraded_or_failed_preview_and_an_erased_timeline_say_so() -> TestResult {
         "t.click('Ask for a preview')",
         "t.sees('The Recommendation: erased')",
         "t.sees('Calibration Report: not available: no prediction has been resolved yet.')",
+        // The Timeline is listed only once the preview's read goes on to it, and reading the
+        // preview again before that would leave it out.
+        &format!("t.sees('Factual Timeline {TIMELINE}')"),
     ])?;
     browser.holds("document.querySelector('.preview .badge[data-state=degraded]') !== null")?;
     browser.run(&[
