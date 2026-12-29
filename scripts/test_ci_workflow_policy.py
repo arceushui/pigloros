@@ -463,6 +463,12 @@ PREFLIGHT_POLICY_STEPS = {
             "name": "Test the web package script and units",
             "run": "python scripts/test_package_web.py",
         },
+        {
+            "name": "Test the clean-room command-line client",
+            "run": "cd clients/clean-room-cli && "
+            'PIGLOROS_CONTRACT="${GITHUB_WORKSPACE}/contracts/gateway/v1" '
+            "python -I -B -m unittest",
+        },
     ),
     "source-policies": (
         {

@@ -2303,6 +2303,9 @@ jobs:
           python scripts/test_third_party_notices.py
       - name: Test the web package script and units
         run: python scripts/test_package_web.py
+      # The client is run unchanged, so its own tests are the ones its author delivered.
+      - name: Test the clean-room command-line client
+        run: cd clients/clean-room-cli && PIGLOROS_CONTRACT="${GITHUB_WORKSPACE}/contracts/gateway/v1" python -I -B -m unittest
 
   # Source-confinement policy checks, split from pinned-dependencies so each
   # preflight policy job finishes well inside its timeout.

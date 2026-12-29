@@ -1,7 +1,7 @@
 //! A headless browser against `pos web` and an in-process Gateway, in Local and in Air-Gapped
 //! mode: a stand-in page creates a room and reads it back, a page from a foreign address
 //! reaches neither the client nor the Gateway, and the committed client is driven through its
-//! views.
+//! views. The clean-room command-line client runs against the same Gateway.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -14,6 +14,8 @@ pub mod grant_fixture;
 pub mod answers;
 #[path = "web_client/cdp.rs"]
 pub mod cdp;
+#[path = "web_client/clean_room.rs"]
+mod clean_room;
 #[path = "web_client/journey.rs"]
 mod journey;
 #[path = "web_client/late.rs"]
@@ -48,6 +50,7 @@ use piglor_gateway::{
     },
     router_for_addr,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
+    world_bodies::provision_world_bodies_on_host,
     AppState, LedgerWriteMode,
 };
 use piglor_ledger::LedgerView;
@@ -360,6 +363,8 @@ impl Host {
         let store = out.join("store.sqlite");
         let store = store.to_str().ok_or("UTF-8 store path")?;
         provision(store, mode, &text, &person, &parsed)?;
+        let bodies = fs::read_to_string(out.join("world-bodies.toml"))?;
+        provision_world_bodies_on_host(&mut open_host(store)?, &bodies)?;
         Ok(Self {
             gateway: serve_gateway(store, mode)?,
             directory,
