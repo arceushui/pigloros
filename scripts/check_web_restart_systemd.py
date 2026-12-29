@@ -207,6 +207,7 @@ def install(mode: str, gateway: str, pos: str, work: pathlib.Path) -> Host:
     systemctl("stop", GATEWAY)
 
     setup = str(work / mode)
+    root("mkdir", "-m", "0700", setup)
     root(POS, "web", "setup-files", CLIENT, "--out", setup)
     document = said("cat", f"{setup}/local-principal.toml")
     person = tomllib.loads(document)["actor_entity_ids"][0]
