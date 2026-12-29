@@ -4104,15 +4104,15 @@ fn an_export_leaves_rooms_out() {
     let mut host = export_host();
     let actor = EntityId::new();
     let root = owned_root(&mut host, actor, 1);
-    let room = |host: &mut ErasureExecutionHostV1, name: &str| {
+    let owned_as = |host: &mut ErasureExecutionHostV1, name: &str| {
         host.command_sender()
             .must()
             .create_owned_timeline(name, actor)
             .must()
             .id()
     };
-    room(&mut host, "scenario-room/open");
-    let frozen = room(&mut host, "scenario-room/frozen");
+    owned_as(&mut host, "scenario-room/open");
+    let frozen = owned_as(&mut host, "scenario-room/frozen");
     host.freeze_timeline_for_test(frozen);
     let admission = export_admission_of(ExportLimitsV1::SERVED);
     let admitted = admitted_export(&mut host, actor, "k-1", EVENTS, &admission);
