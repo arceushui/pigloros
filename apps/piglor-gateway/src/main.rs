@@ -2938,7 +2938,8 @@ mod tests {
                 .test_ok()?
                 .as_nanos()
         ));
-        run_with_args_and_shutdown(
+        // The command's own refusal of a missing database shows the dispatch.
+        let refused = run_with_args_and_shutdown(
             &[
                 String::from("piglor-gateway"),
                 String::from("owntracks"),
@@ -2947,8 +2948,10 @@ mod tests {
             ],
             Box::pin(async {}),
         )
-        .test_ok()?;
-        drop(std::fs::remove_file(database));
+        .err()
+        .ok_or("status read a missing database")?;
+        assert!(refused.to_string().contains("not bound"), "{refused}");
+        assert!(!database.exists());
 
         Ok(())
     }

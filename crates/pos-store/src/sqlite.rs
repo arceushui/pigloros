@@ -264,6 +264,7 @@ mod plugin_trust_registry_schema;
 pub mod qualified_host_store;
 mod registry_durability;
 mod resident_keys;
+mod store_version;
 mod stored_rows;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
@@ -1712,6 +1713,11 @@ pub(crate) fn open_ordinary_filename(
         .map_err(|error| CoreError::Storage(error.to_string()))
 }
 
+/// Pass on a connection only to a finished database of this store version.
+pub(crate) fn require_finished_store(conn: Connection) -> Result<Connection, CoreError> {
+    store_version::require_finished_database(&conn).map(|()| conn)
+}
+
 /// Preserve adapter-specific errors for namespace refusal versus a failed
 /// filesystem/native operation, without an unchecked path callback.
 #[cfg(target_os = "linux")]
@@ -2531,7 +2537,8 @@ impl SqliteStore {
     /// Open a `SQLite` WAL store at the given path. Use `":memory:"` for in-memory.
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened or schema initialisation fails.
+    /// Returns [`CoreError::StoreVersion`] for a database of another store version, and
+    /// `CoreError::Storage` if it cannot be opened or schema initialisation fails.
     pub fn open(path: &str) -> Result<Self, CoreError> {
         Self::open_with_hasher(path, Box::new(pos_crypto::chain::Blake3Hasher))
     }
@@ -2542,8 +2549,9 @@ impl SqliteStore {
     /// The database must already exist and contain the current schema.
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened, has an
-    /// unsupported encoding/schema, or fails invariant validation.
+    /// Returns [`CoreError::StoreVersion`] for a database of another store version, and
+    /// `CoreError::Storage` if it cannot be opened, is not finished, has an unsupported
+    /// encoding/schema, or fails invariant validation.
     pub fn open_read_only(path: &str) -> Result<Self, CoreError> {
         Self::open_connections(
             path,
@@ -2557,7 +2565,7 @@ impl SqliteStore {
     /// Open a `SQLite` WAL store with a custom hasher.
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened or schema initialisation fails.
+    /// Returns the [`Self::open`] refusals.
     pub fn open_with_hasher(path: &str, hasher: Box<dyn Hasher>) -> Result<Self, CoreError> {
         Self::open_read_write(path, hasher, SqliteStoreOpenOptionsV1::default())
     }
@@ -2566,7 +2574,7 @@ impl SqliteStore {
     /// [`SqliteStoreOpenOptionsV1::default`].
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened or schema initialisation fails.
+    /// Returns the [`Self::open`] refusals.
     pub fn open_with_options(
         path: &str,
         options: SqliteStoreOpenOptionsV1,
@@ -2603,12 +2611,7 @@ impl SqliteStore {
         let writer_reservation_connection =
             Self::open_writer_reservation_connection(path, flags, options);
 
-        Self::configure_busy_timeout(&conn, options.busy_timeout)
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Self::require_utf8_encoding(&conn)?;
-        let erasure_inventory_data_version =
-            sqlite_data_version(&conn).map_err(|error| CoreError::Storage(error.to_string()))?;
+        let erasure_inventory_data_version = Self::prepare_connection(&conn, options.busy_timeout)?;
 
         let mut store = Self::with_connection(
             conn,
@@ -2621,6 +2624,16 @@ impl SqliteStore {
             flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY),
         )?;
         Ok(store)
+    }
+
+    /// Set up a fresh connection and return its data version.
+    fn prepare_connection(conn: &Connection, busy_timeout: Duration) -> Result<i64, CoreError> {
+        Self::configure_busy_timeout(conn, busy_timeout)
+            .map_err(Self::into_storage_error)
+            .and_then(|()| Self::require_utf8_encoding(conn))
+            .and_then(|()| sqlite_data_version(conn).map_err(Self::into_storage_error))
+            // The store version is unread, so a close must not fold a log into the file.
+            .inspect_err(|_| store_version::keep_log(conn))
     }
 
     /// Wrap an opened connection in a store with no schema work done yet.
@@ -2685,7 +2698,8 @@ impl SqliteStore {
     }
 
     fn finish_open(&mut self, initialize_schema: bool, read_only: bool) -> Result<(), CoreError> {
-        self.prepare_schema(initialize_schema, read_only)?;
+        store_version::require_store_version(&self.conn)
+            .and_then(|()| self.prepare_schema(initialize_schema, read_only))?;
         self.validate_event_signature_schema()?;
         self.validate_event_sequence_invariant()?;
         // WAL initialization may advance this connection's data_version. The
@@ -2699,7 +2713,7 @@ impl SqliteStore {
         self.should_initialize_schema(initialize)
             .and_then(|should_initialize| {
                 if should_initialize {
-                    self.init_schema()
+                    self.create_store()
                 } else {
                     self.validate_erasure_schema()
                 }
@@ -2734,6 +2748,8 @@ impl SqliteStore {
                         .and_then(|()| self.prepare_counterfactual_schema())
                 }
             })
+            // Last: the number says that every step above is done.
+            .and_then(|()| self.finish_store(read_only))
     }
 
     fn prepare_artifact_registration_schema(&self, read_only: bool) -> Result<(), CoreError> {
@@ -2860,9 +2876,7 @@ impl SqliteStore {
     fn init_schema(&self) -> Result<(), CoreError> {
         self.conn
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             CREATE TABLE IF NOT EXISTS timelines (
+                "CREATE TABLE IF NOT EXISTS timelines (
                  id          TEXT PRIMARY KEY,
                  name        TEXT,
                  mode        TEXT NOT NULL,
@@ -22397,6 +22411,7 @@ mod tests {
             let conn = Connection::open(file.path()).test_ok();
             conn.execute("CREATE TABLE events (unexpected_column INTEGER)", [])
                 .test_ok();
+            conn.execute_batch("PRAGMA user_version = 2").test_ok();
         }
 
         let result = SqliteStore::open(file.path().to_str().test_ok());
@@ -22436,6 +22451,7 @@ mod tests {
             {
                 let conn = Connection::open(file.path()).test_ok();
                 conn.execute(schema, []).test_ok();
+                conn.execute_batch("PRAGMA user_version = 2").test_ok();
             }
             let error = SqliteStore::open(file.path().to_str().test_ok())
                 .err()

@@ -155,8 +155,9 @@ const fn outer_result(
             Err(
                 OwnerStoreBindingErrorV1::Unavailable
                 | OwnerStoreBindingErrorV1::ModeBinding(_)
-                // Only the constructor returns `IdentityMismatch`; `guarded`
-                // never does, so this arm exists for exhaustiveness alone.
+                // Only the constructor returns the next two; `guarded` never
+                // does, so they are listed for exhaustiveness alone.
+                | OwnerStoreBindingErrorV1::StoreVersion(_)
                 | OwnerStoreBindingErrorV1::IdentityMismatch,
             ),
             _,
