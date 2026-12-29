@@ -13,7 +13,8 @@ transient systemd units. The Gateway keeps its trust state and its key file unde
 ``/var/lib/pigloros`` whatever database it serves: the drill makes that directory
 and removes it. It backs up and restores with
 ``deploy/systemd/piglor-gateway-database.py``. The prior program must be a build
-that puts a store version in its database and has resident keys.
+that puts a store version in its database, has resident keys and has the export
+signer.
 """
 
 from __future__ import annotations
