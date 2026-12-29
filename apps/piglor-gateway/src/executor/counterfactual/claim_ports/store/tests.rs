@@ -7,7 +7,7 @@ use std::{
 
 use pos_core::{
     counterfactual_requests_timeline, CanonicalBytes, EntityId, ErasureRecoveryLimitsV1,
-    EventDraft, EventId, Kind, TimelineId,
+    EventDraft, EventId, EventReadBounds, Kind, SeqRange, TimelineId,
 };
 use pos_store::{memory::MemoryStore, StoreConfig};
 use ulid::Ulid;
@@ -17,7 +17,8 @@ use crate::{
     executor::counterfactual::{
         claim_consents::RoomParticipantsV1,
         commit::{ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE},
-        host::{open_requests_timeline, REQUEST_EVENT_TYPE},
+        host::{open_requests_timeline, scan_requests, REQUEST_EVENT_TYPE},
+        rebuild::{HostClaimV1, HostClassificationV1},
         records::{
             ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, FailureV1,
             ForkContentV1, ForkRequestV1, InterventionRequestV1, MemberStateV1, ParentCutV1,
@@ -136,6 +137,61 @@ pub fn append_event(
     must(appended.into_iter().next().ok_or("no Event")).id
 }
 
+/// The readable claim `claim_event_id` as the host requests Timeline holds it.
+#[must_use]
+pub fn stored_claim_of(host: &mut ErasureExecutionHostV1, claim_event_id: Ulid) -> StoredClaimV1 {
+    let events = must(scan_requests(host)).events;
+    let claimed = events
+        .iter()
+        .find(|event| event.id.inner() == claim_event_id);
+    let entity = must(claimed.ok_or("no claim Event")).entity;
+    let record = HostClassificationV1::of(&events)
+        .claims
+        .into_iter()
+        .find(|classified| classified.claim_event_id == claim_event_id)
+        .and_then(|classified| match classified.claim {
+            HostClaimV1::Readable(record) => Some(*record),
+            HostClaimV1::Corrupt | HostClaimV1::Replay => None,
+        });
+    StoredClaimV1 {
+        claim_event_id,
+        entity,
+        record: must(record.ok_or("no readable claim")),
+    }
+}
+
+/// Append a copy of `claim` whose actor is `actor`, with a copy of its content
+/// on the results root of `actor`.
+pub fn copy_claim_for(
+    host: &mut ErasureExecutionHostV1,
+    claim: &StoredClaimV1,
+    actor: Ulid,
+) -> Ulid {
+    let content = &claim.record.request_content_ref;
+    let source = TimelineId::from_ulid(content.timeline_id);
+    let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+    let events = must(must(host.read_sender()).read_bounded(source, SeqRange::all(), bounds));
+    let found = events
+        .into_iter()
+        .find(|event| event.id.inner() == content.event_id);
+    let payload = must(found.ok_or("no content Event")).payload;
+    let root = actor_results_root(actor);
+    {
+        let mut commands = must(host.command_sender());
+        must(commands.create_owned_root_with_id(root, ACTOR_ROOT_NAME, EntityId::from_ulid(actor)));
+    }
+    let copied = append_event(host, root, CONTENT_EVENT_TYPE, payload.as_slice().to_vec());
+    let mut record = claim.record.clone();
+    record.actor_entity_id = actor;
+    record.request_content_ref = EventRefV1 {
+        timeline_id: root.inner(),
+        event_id: copied.inner(),
+    };
+    let payload = must(record.to_payload());
+    let requests = counterfactual_requests_timeline();
+    append_event(host, requests, REQUEST_EVENT_TYPE, payload).inner()
+}
+
 /// Write the parent, the host Timelines and one claim with its content.
 pub fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
     {
@@ -148,18 +204,24 @@ pub fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
 /// [`seed`] with a parent Timeline that was never created.
 #[must_use]
 pub fn seed_without_parent(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
+    seed_claim_of(host, Ulid::from(ACTOR))
+}
+
+/// [`seed_without_parent`] for a claim of `actor`, with its content on the
+/// results root of `actor`.
+#[must_use]
+pub fn seed_claim_of(host: &mut ErasureExecutionHostV1, actor: Ulid) -> StoredClaimV1 {
+    let root = actor_results_root(actor);
     must(open_requests_timeline(host));
     {
         let mut commands = must(host.command_sender());
-        must(commands.create_owned_root_with_id(
-            root(),
-            ACTOR_ROOT_NAME,
-            EntityId::from_ulid(Ulid::from(ACTOR)),
-        ));
+        must(commands.create_owned_root_with_id(root, ACTOR_ROOT_NAME, EntityId::from_ulid(actor)));
     }
     let payload = must(content().to_payload());
-    let content_event = append_event(host, root(), CONTENT_EVENT_TYPE, payload);
-    let record = record(content_event);
+    let content_event = append_event(host, root, CONTENT_EVENT_TYPE, payload);
+    let mut record = record(content_event);
+    record.actor_entity_id = actor;
+    record.request_content_ref.timeline_id = root.inner();
     let payload = must(record.to_payload());
     let requests = counterfactual_requests_timeline();
     let claim = append_event(host, requests, REQUEST_EVENT_TYPE, payload);

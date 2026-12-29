@@ -22,6 +22,7 @@ use super::{
     },
     host_inputs::authority::{target_is_intervenable, DeclaredTargetsV1, RoomScopeV1},
     records::{ConditionV1, ConsentRefsV1, InterventionRequestV1, ParentCutV1, RoomRevisionRefV1},
+    replay_claim::requested_claim,
 };
 use crate::{
     decision_preview::DecisionPreviewErrorV1,
@@ -261,7 +262,7 @@ fn schema_of(targets: &[(u32, String)], field: &str) -> Option<u32> {
 }
 
 /// The declared schema of every Intervention, per member.
-fn member_schemas(
+pub(super) fn member_schemas(
     members: &[&[InterventionRequestV1]],
     targets: &[(u32, String)],
 ) -> Result<Vec<Vec<u32>>, AdmissionErrorV1> {
@@ -419,6 +420,7 @@ fn bound_inputs(
     let inputs = AdmittedInputsV1 {
         bindings: PlanBindingsV1 {
             parent_cut_tick: bound.parent_cut_tick,
+            replay_claim: requested_claim(sources.parent_cut_digest),
             ..sources.bind(request.parent_cut(), admission.installed.bindings.clone())
         },
         room: bound.room,

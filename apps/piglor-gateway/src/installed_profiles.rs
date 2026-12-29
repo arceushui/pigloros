@@ -14,13 +14,15 @@ use std::{
 
 use pos_conformance::{
     budget_digest_v1, check_execution_profile_v1, counterfactual::plan::PlanExecutionProfileRefV1,
-    draft_execution_profile_bytes_v1, numeric_profile_digest_v1, scheduler_digest_v1,
-    CheckedExecutionProfileV1, DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileRowV1,
-    ExecutionProfileRuleErrorV1, ReleaseTupleV1, UnknownEdgePolicyV1, COMPILED_RELEASE_TABLE_V1,
+    draft_execution_profile_bytes_v1, evaluator_identity_digest_v1, numeric_profile_digest_v1,
+    scheduler_digest_v1, CheckedExecutionProfileV1, DeploymentScopeV1, DeploymentTupleV1,
+    ExecutionProfileRowV1, ExecutionProfileRuleErrorV1, ExecutionProfileV1, ReleaseTupleV1,
+    UnknownEdgePolicyV1, COMPILED_RELEASE_TABLE_V1,
 };
 use pos_local_erasure_loader::deployment_trust::{
     AIR_GAPPED_DRIFT_MARGIN_SECONDS, DEPLOYMENT_TRUST_STATE_PATH,
 };
+use pos_runtime::{ExportReplayReleaseV1, ExportTrustContinuityV1};
 use pos_store::trust_policy_registry::{
     CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1, Epf1TrustVerdictV1,
     GatewayEpf1TrustRequestV1, OperatorReleaseTrustV1, TrustPolicyRegistryErrorV1,
@@ -59,9 +61,10 @@ pub(crate) enum InstallErrorV1 {
     Refused(&'static str, TrustPolicyRegistryErrorV1),
 }
 
-/// One tuple's exact EPF1 bytes and signing claims.
+/// One tuple's exact EPF1 bytes, reviewed source tree and signing claims.
 struct ClaimV1 {
     epf1: Vec<u8>,
+    source_tree_id: [u8; 20],
     signing_key_id: String,
     signing_root_version: u64,
 }
@@ -70,6 +73,7 @@ impl ClaimV1 {
     fn of(tuple: &ReleaseTupleV1<'_>) -> Self {
         Self {
             epf1: tuple.epf1.to_vec(),
+            source_tree_id: tuple.source_tree_id,
             signing_key_id: tuple.signing_key_id.to_owned(),
             signing_root_version: tuple.signing_root_version,
         }
@@ -95,6 +99,9 @@ pub(crate) struct ProfilePlanValuesV1 {
     pub(crate) numeric_profile_digest: [u8; 32],
     pub(crate) budget_digest: [u8; 32],
     pub(crate) failure_policy_digest: [u8; 32],
+    pub(crate) evaluator_identity_digest: [u8; 32],
+    /// The whole record, which a Fork is admitted under.
+    pub(crate) record: Arc<ExecutionProfileV1>,
 }
 
 impl ProfilePlanValuesV1 {
@@ -106,10 +113,14 @@ impl ProfilePlanValuesV1 {
         execution_profile
             .zip(values.classification_bundle)
             .zip(values.unknown_edge_policy.zip(values.failure_policy))
+            .zip(values.evaluator_identity)
             .map(
                 |(
-                    (execution_profile, classification_bundle_digest),
-                    (unknown_edge_policy, failure_policy_digest),
+                    (
+                        (execution_profile, classification_bundle_digest),
+                        (unknown_edge_policy, failure_policy_digest),
+                    ),
+                    evaluator_identity_digest,
                 )| Self {
                     execution_profile,
                     classification_bundle_digest,
@@ -118,6 +129,8 @@ impl ProfilePlanValuesV1 {
                     numeric_profile_digest: numeric_profile_digest_v1(profile),
                     budget_digest: budget_digest_v1(profile),
                     failure_policy_digest,
+                    evaluator_identity_digest,
+                    record: Arc::new(profile.clone()),
                 },
             )
     }
@@ -247,6 +260,39 @@ fn open_trust_state(
         })
 }
 
+/// Whether `row` is the Replay row of its scope.
+const fn is_replay_row(row: ExecutionProfileRowV1) -> bool {
+    matches!(
+        row,
+        ExecutionProfileRowV1::ReplayLocal | ExecutionProfileRowV1::ReplayAirGapped
+    )
+}
+
+/// The answer for the Replay `claim` admitted under `current`, which succeeds
+/// the policy of `previous_epoch`.
+fn replay_answer(
+    claim: &ClaimV1,
+    current: &CurrentTrustPolicyV1,
+    previous_epoch: Option<u64>,
+) -> Option<ExportReplayReleaseV1> {
+    let continuity = previous_epoch
+        .zip(current.snapshot().previous_snapshot_digest)
+        .map(
+            |(previous_epoch, previous_digest)| ExportTrustContinuityV1 {
+                previous_epoch,
+                previous_digest,
+            },
+        );
+    evaluator_identity_digest_v1(&claim.source_tree_id)
+        .ok()
+        .map(|evaluator_digest| ExportReplayReleaseV1 {
+            epf1: claim.epf1.clone(),
+            tps1: current.bytes().to_vec(),
+            continuity,
+            evaluator_digest,
+        })
+}
+
 /// The installed profiles of one deployment scope, over the one trust state
 /// registry instance of the process.
 pub(crate) struct DeploymentProfilesV1 {
@@ -344,7 +390,27 @@ impl DeploymentProfilesV1 {
     }
 }
 
+impl DeploymentProfilesV1 {
+    /// The answer of the installed Replay row under the trust policy current
+    /// at `now`, with the policy before it from the same read of the store.
+    fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
+        let (_, claim, _) = self
+            .installed
+            .iter()
+            .find(|(row, ..)| is_replay_row(*row))?;
+        let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        registry
+            .verify_current_epf1_with_previous_epoch(claim.request(), now)
+            .ok()
+            .and_then(|(current, epoch)| replay_answer(claim, &current, epoch))
+    }
+}
+
 impl InstalledProfilesV1 for DeploymentProfilesV1 {
+    fn replay_release(&self) -> Option<ExportReplayReleaseV1> {
+        self.replay_release_at(SystemTime::now())
+    }
+
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
         self.installed_at(profile_id, SystemTime::now())
     }

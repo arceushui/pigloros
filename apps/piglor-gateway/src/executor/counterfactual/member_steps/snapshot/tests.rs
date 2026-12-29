@@ -263,6 +263,7 @@ fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) {
         member: 0,
         forked: &forked,
         inputs: &lab.inputs,
+        replay_claim: &lab.replay_claim,
     };
     let mut registry = restored(history).with_consent_gate(consent());
     let targets = DeclaredTargetsV1::new(
