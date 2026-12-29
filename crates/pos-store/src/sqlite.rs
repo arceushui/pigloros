@@ -5431,8 +5431,8 @@ impl SqliteStore {
             opened
                 .and_then(|payload| GeographicObservationV1::decode(&payload).ok())
                 .is_some_and(|observation| {
-                    observation.snapshot_id() == &row.snapshot_id
-                        && observation.snapshot_hash() == row.snapshot_hash
+                    (observation.snapshot_id(), observation.snapshot_hash())
+                        == (&row.snapshot_id, row.snapshot_hash)
                 })
         })
     }
