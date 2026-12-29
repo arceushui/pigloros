@@ -271,8 +271,8 @@ Check health again.
 
 The encrypted credential is the only copy of this signing key. The running Gateway does not read
 it. It is needed only by a run of the Local Principal unit that still has consents to record, and
-the database never replaces the key: if it is lost before the consents are recorded, you need a new
-database.
+the database never replaces a key it has registered: if the key is lost after a run registered it
+and before every consent is recorded, you need a new database.
 
 ## 8. Start the web server
 

@@ -140,8 +140,9 @@ Requesting an erasure also **throws away your other unsettled requests**.
 Either choice covers the Timelines you made, including those of your simulated actions: they can
 no longer be used. What is destroyed depends on the choice:
 
-- **Your private data**: what is recorded in those Timelines, your Preferences and OptionSpecs, and
-  the key that protects your data.
+- **Your private data**: your Preferences and OptionSpecs, and the key that protects them and your
+  consent purposes. What is recorded in those Timelines is **not** destroyed: the Gateway refuses to
+  read it, but it stays in the database and in earlier copies of the database.
 - **Data you shared by consent**: only what is recorded as shared by consent, including who your
   exports were shared with. It does **not** destroy your private Timeline records, your
   Preferences, your OptionSpecs or your key.
