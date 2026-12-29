@@ -246,13 +246,23 @@ fn bundle_signer(
 fn open_bound_store(sqlite_path: &str) -> Result<SqliteStore, LocalErasureServeErrorV1> {
     Some(sqlite_path)
         .filter(|path| Path::new(path).is_file())
-        .and_then(|path| SqliteStore::open(path).ok())
+        .ok_or(LocalErasureServeErrorV1::StoreUnavailable)
+        .and_then(|path| SqliteStore::open(path).map_err(bound_store_error))
         .and_then(|mut store| {
             crate::mode_profile::attach_offline_writer_v1(&mut store)
                 .ok()
                 .map(|_| store)
+                .ok_or(LocalErasureServeErrorV1::StoreUnavailable)
         })
-        .ok_or(LocalErasureServeErrorV1::StoreUnavailable)
+}
+
+/// A failed store open: a version refusal keeps its message.
+fn bound_store_error(error: pos_core::error::CoreError) -> LocalErasureServeErrorV1 {
+    error
+        .into_store_version()
+        .map_or(LocalErasureServeErrorV1::StoreUnavailable, |refusal| {
+            LocalErasureServeErrorV1::Load(LocalErasureLoadErrorV1::StoreVersion(refusal))
+        })
 }
 
 /// The erasure authority one serve composes: the closed authority, or the

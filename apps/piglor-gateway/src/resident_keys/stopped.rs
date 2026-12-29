@@ -22,7 +22,7 @@ use super::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, RESIDENT_EARLIER_RUN_EXIT_CODE,
     ROLES,
 };
-use crate::mode_profile::{attach_offline_writer_v1, GatewayModeStoreLockV1};
+use crate::mode_profile::{attach_offline_writer_v1, GatewayModeErrorV1, GatewayModeStoreLockV1};
 
 pub(super) const PUT_CREDENTIAL_IN_PLACE: &str =
     "The new credential has to be put in place before the Gateway starts; the script does that.";
@@ -49,13 +49,24 @@ pub(super) fn open_database(
 ) -> Result<(GatewayModeStoreLockV1, SqliteStore), ResidentCommandErrorV1> {
     existing_database(database)?;
     GatewayModeStoreLockV1::shared(database)
-        .ok()
+        .map_err(lock_refusal)
         .and_then(|lock| {
-            let mut store = SqliteStore::open(database).ok()?;
+            let mut store = SqliteStore::open(database)
+                .map_err(GatewayModeErrorV1::from_open)
+                .map_err(lock_refusal)?;
             let attached = attach_offline_writer_v1(&mut store).ok();
-            attached.map(|_| (lock, store))
+            attached
+                .map(|_| (lock, store))
+                .ok_or(ResidentCommandErrorV1::Database)
         })
-        .ok_or(ResidentCommandErrorV1::Database)
+}
+
+/// A database of another store version keeps its own message.
+const fn lock_refusal(error: GatewayModeErrorV1) -> ResidentCommandErrorV1 {
+    match error {
+        GatewayModeErrorV1::StoreVersion(refusal) => ResidentCommandErrorV1::StoreVersion(refusal),
+        _ => ResidentCommandErrorV1::Database,
+    }
 }
 
 fn existing_database(database: &str) -> Result<(), ResidentCommandErrorV1> {

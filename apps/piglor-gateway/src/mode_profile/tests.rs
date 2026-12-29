@@ -1178,3 +1178,16 @@ fn only_another_binding_makes_a_host_check_stale() {
         ));
     }
 }
+
+#[test]
+fn a_failed_open_keeps_a_version_refusal() {
+    let refusal = pos_core::StoreVersionRefusalV1::Newer { found: 2 };
+    assert_eq!(
+        GatewayModeErrorV1::from_open(pos_core::CoreError::from(refusal)),
+        GatewayModeErrorV1::StoreVersion(refusal)
+    );
+    assert_eq!(
+        GatewayModeErrorV1::from_open(pos_core::CoreError::Storage("gone".to_owned())),
+        GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unavailable)
+    );
+}

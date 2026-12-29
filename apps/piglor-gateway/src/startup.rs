@@ -41,7 +41,8 @@ pub enum GatewayHostStoreV1 {
 /// Open and recover the one erasure host of `config` with `composition`.
 ///
 /// # Errors
-/// Returns a payload-free recovery error that carries only the closed host
+/// Returns the refusal of a database of another store version or of an unread
+/// one, else a payload-free recovery error that carries only the closed host
 /// error code.
 pub fn open_recovered_erasure_host(
     config: StoreConfig,
@@ -49,15 +50,30 @@ pub fn open_recovered_erasure_host(
     composition: &ErasureCoordinatorCompositionV1,
 ) -> io::Result<ErasureExecutionHostV1> {
     let limits = pos_core::ErasureRecoveryLimitsV1::compiled_maximum();
-    let host = match store {
-        GatewayHostStoreV1::Standard => {
-            ErasureExecutionHostV1::open_with_authority(config, composition, limits)
+    // The host's errors are payload-free, so the version is read before it opens.
+    require_store_version(&config).and_then(|()| {
+        let host = match store {
+            GatewayHostStoreV1::Standard => {
+                ErasureExecutionHostV1::open_with_authority(config, composition, limits)
+            }
+            GatewayHostStoreV1::OwnTracks => {
+                ErasureExecutionHostV1::open_gateway_with_authority(config, composition, limits)
+            }
+        };
+        host.map_err(erasure_host_failure)
+    })
+}
+
+/// Refuse the database of `config` when it has another store version.
+fn require_store_version(config: &StoreConfig) -> io::Result<()> {
+    match config {
+        StoreConfig::Sqlite { path } => {
+            pos_store::sqlite::SqliteStore::refuse_other_store_version(path)
+                .map_err(crate::mode_profile::GatewayModeErrorV1::from_open)
+                .map_err(io::Error::other)
         }
-        GatewayHostStoreV1::OwnTracks => {
-            ErasureExecutionHostV1::open_gateway_with_authority(config, composition, limits)
-        }
-    };
-    host.map_err(erasure_host_failure)
+        StoreConfig::Memory | StoreConfig::SqliteInMemory => Ok(()),
+    }
 }
 
 /// The payload-free startup error of a host that is not ready: it carries
@@ -264,6 +280,28 @@ mod tests {
                 .to_string()
                 .starts_with("erasure host recovery failed ("));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_names_a_newer_database() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("gateway.db");
+        let path = database.to_str().ok_or("non-UTF-8 path")?.to_owned();
+        drop(pos_store::sqlite::SqliteStore::open(&path)?);
+        rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 3")?;
+        let error = open_recovered_erasure_host(
+            StoreConfig::Sqlite { path },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )
+        .err()
+        .ok_or("a newer database recovered")?;
+        assert!(
+            error.to_string().contains("newer than this program"),
+            "{error}"
+        );
         Ok(())
     }
 }
