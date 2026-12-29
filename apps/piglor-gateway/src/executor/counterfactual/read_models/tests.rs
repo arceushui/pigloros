@@ -28,6 +28,7 @@ use crate::executor::counterfactual::{
     },
     worker::ClaimEndV1,
 };
+use crate::host_timelines::actor_results_root;
 
 const ACTOR: u128 = 0x52;
 const PRINCIPAL: u128 = 3;
