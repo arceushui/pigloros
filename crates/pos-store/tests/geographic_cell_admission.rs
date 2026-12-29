@@ -2773,10 +2773,13 @@ fn sqlite_cell_retry_over_altered_sealed_bytes_has_an_unknown_outcome() {
             .test_ok(),
         1
     );
-    assert!(matches!(
-        store.admit(request(timeline, entity)),
-        Ok(GeographicAdmissionOutcome::OutcomeUnknown)
-    ));
+    // A handle that saw the outside write would refuse to admit at all.
+    drop(store);
+    let retried = gated(SqliteStore::open(path).test_ok()).admit(request(timeline, entity));
+    assert!(
+        matches!(retried, Ok(GeographicAdmissionOutcome::OutcomeUnknown)),
+        "{retried:?}"
+    );
 }
 
 /// Cell bytes that were altered after sealing, with the stored hash following
