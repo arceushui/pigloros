@@ -100,7 +100,8 @@ async fn filled(host: &Host) -> TestResult<[String; 2]> {
         }
         refused_as_full(timeline(&serving, "one-too-many").await?);
         refused_as_full(room(&serving, "room-too-many").await?);
-        let roots = serving.gateway.store.root_count(MAX_TIMELINES).await?;
+        let counted = serving.gateway.store.root_count(MAX_TIMELINES).await;
+        let roots = counted.map_err(|error| format!("{error:?}"))?;
         assert_eq!(roots, MAX_TIMELINES);
         serving.stop().await.map(|()| (room_id, first))
     };
