@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use pos_core::{
     EventId, Kind, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
-    PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1, ResidentKeyAssignmentV1,
-    ResidentKeyStateV1, SchemaVersion, Seq, TimelineId, WallTime,
+    PersonRecordSaltV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
+    ResidentKeyAssignmentV1, ResidentKeyStateV1, SchemaVersion, Seq, TimelineId, WallTime,
 };
 use ulid::Ulid;
 
@@ -213,7 +213,12 @@ fn what_does_not_fit_the_key_is_refused() -> TestResult {
     );
     assert_eq!(nobody.room_request_mac(&[6; 32]).err(), refused);
     assert_eq!(nobody.seal_tick(&tick()).err(), refused);
-    assert_eq!(nobody.open_tick(&tick(), &[7; 32]).err(), refused);
+    assert_eq!(
+        nobody
+            .open_tick(&tick(), &PersonRecordSaltV1::from_stored_bytes([7; 32]))
+            .err(),
+        refused
+    );
     Ok(())
 }
 

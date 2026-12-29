@@ -5,8 +5,8 @@ use std::fmt;
 
 use pos_core::{
     EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
-    PersonSealErrorV1, PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1,
-    PersonTickRowRefV1, PersonTickTableV1, PersonTickWriterV1,
+    PersonRecordSaltV1, PersonSealErrorV1, PersonSealSessionV1, PersonTickReaderV1,
+    PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1, PersonTickWriterV1,
 };
 use zeroize::Zeroizing;
 
@@ -243,7 +243,7 @@ impl PersonSealSessionV1 for PersonKeySessionV1 {
     fn open_tick(
         &self,
         tick: &PersonTickRefV1,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
     ) -> Result<Box<dyn PersonTickReaderV1 + '_>, PersonSealErrorV1> {
         PersonTickOpenerV1::new(self.key(), tick_of(tick), salt)
             .map(|opener| Box::new(TickReaderV1(opener)) as Box<dyn PersonTickReaderV1>)
@@ -254,7 +254,7 @@ impl PersonSealSessionV1 for PersonKeySessionV1 {
 struct TickWriterV1(PersonTickSealerV1);
 
 impl PersonTickWriterV1 for TickWriterV1 {
-    fn salt(&self) -> [u8; 32] {
+    fn salt(&self) -> PersonRecordSaltV1 {
         self.0.salt()
     }
 

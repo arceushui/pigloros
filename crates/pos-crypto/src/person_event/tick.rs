@@ -5,7 +5,7 @@
 use std::fmt;
 
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
-use pos_core::TimelineId;
+use pos_core::{PersonRecordSaltV1, TimelineId};
 use zeroize::Zeroizing;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -55,7 +55,7 @@ impl TickCipher {
     fn derive(
         key: PersonKeyV1<'_>,
         tick: PersonTickV1,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
     ) -> Result<Self, PersonRecordErrorV1> {
         key.check()?;
         nonzero_id::<PersonRecordErrorV1>(tick.timeline.inner().to_bytes(), 5)?;
@@ -106,7 +106,7 @@ fn row_nonce(table: PersonTickTableV1, position: u64) -> [u8; 12] {
 /// Encrypts the rows of one Tick's record while it is written.
 pub struct PersonTickSealerV1 {
     cipher: TickCipher,
-    salt: [u8; 32],
+    salt: PersonRecordSaltV1,
     last_node: Option<u64>,
     last_edge: Option<u64>,
 }
@@ -160,7 +160,7 @@ impl PersonTickSealerV1 {
     fn with_salt(
         key: PersonKeyV1<'_>,
         tick: PersonTickV1,
-        salt: [u8; 32],
+        salt: PersonRecordSaltV1,
     ) -> Result<Self, PersonRecordErrorV1> {
         TickCipher::derive(key, tick, &salt).map(|cipher| Self {
             cipher,
@@ -172,7 +172,7 @@ impl PersonTickSealerV1 {
 
     /// The salt that the record's row stores, for its readers.
     #[must_use]
-    pub const fn salt(&self) -> [u8; 32] {
+    pub const fn salt(&self) -> PersonRecordSaltV1 {
         self.salt
     }
 
@@ -234,7 +234,7 @@ impl PersonTickOpenerV1 {
     pub fn new(
         key: PersonKeyV1<'_>,
         tick: PersonTickV1,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
     ) -> Result<Self, PersonRecordErrorV1> {
         TickCipher::derive(key, tick, salt).map(Self)
     }

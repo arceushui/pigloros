@@ -347,8 +347,9 @@ pub use manifest_roster_comparison::{
 };
 pub use person_seal::{
     person_key_of_row_v1, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonKeyRefV1,
-    PersonRecordRefV1, PersonSealErrorV1, PersonSealPortV1, PersonSealSessionV1,
-    PersonTickReaderV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1, PersonTickWriterV1,
+    PersonRecordRefV1, PersonRecordSaltV1, PersonSealErrorV1, PersonSealPortV1,
+    PersonSealSessionV1, PersonTickReaderV1, PersonTickRefV1, PersonTickRowRefV1,
+    PersonTickTableV1, PersonTickWriterV1,
 };
 pub use repro_manifest_root::{
     ReproManifestRootErrorV1, ReproManifestRootInputV1, ReproManifestRootV1,

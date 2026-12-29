@@ -1,11 +1,11 @@
 //! `PVL1`: all random-salt values of one row, sealed as one record.
 
-use pos_core::TimelineId;
+use pos_core::{PersonRecordSaltV1, TimelineId};
 use zeroize::Zeroizing;
 
-#[cfg(any(test, feature = "test-support"))]
-use super::row_salt;
 use super::{read_magic, TAG_BYTES, VERSION};
+#[cfg(any(test, feature = "test-support"))]
+use super::{row_salt, IDENTITY_SALT};
 use crate::person_record::{content_key, draw_salt, open_record, PersonKeyV1, PersonRecordErrorV1};
 use crate::strict_cbor::Reader;
 use crate::subject_cbor::{self, aes_gcm_seal};
@@ -73,7 +73,7 @@ pub struct PersonRowPlaceV1<'a> {
 /// `PVL1`: the encrypted columns of one row, under a salt of one write.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersonRowRecordV1 {
-    pub(super) salt: [u8; 32],
+    pub(super) salt: PersonRecordSaltV1,
     ciphertext_start: usize,
     bytes: Vec<u8>,
 }
@@ -108,7 +108,7 @@ impl PersonRowRecordV1 {
         values: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         let person = key.person.inner().to_bytes();
-        let salt = row_salt(&row_fields(&person, key.epoch, place, &[0; 32]));
+        let salt = row_salt(&row_fields(&person, key.epoch, place, &IDENTITY_SALT));
         Self::seal_with_salt(key, place, &salt, values)
     }
 
@@ -124,7 +124,7 @@ impl PersonRowRecordV1 {
     fn seal_with_salt(
         key: PersonKeyV1<'_>,
         place: &PersonRowPlaceV1<'_>,
-        salt: &[u8; 32],
+        salt: &PersonRecordSaltV1,
         values: &[u8],
     ) -> Result<Self, PersonRecordErrorV1> {
         key.check()?;
@@ -144,7 +144,7 @@ impl PersonRowRecordV1 {
                 let mut bytes = vec![0x84];
                 subject_cbor::byte_string(&mut bytes, &ROW_MAGIC);
                 subject_cbor::unsigned(&mut bytes, VERSION);
-                subject_cbor::byte_string(&mut bytes, salt);
+                subject_cbor::byte_string(&mut bytes, salt.as_slice());
                 subject_cbor::byte_string(&mut bytes, &sealed);
                 Self {
                     salt: *salt,
@@ -182,7 +182,7 @@ impl PersonRowRecordV1 {
         reader.fixed_array(4)?;
         read_magic(&mut reader, ROW_MAGIC)?;
         reader.at(2);
-        let salt = reader.bytes()?;
+        let salt = PersonRecordSaltV1::from_stored_bytes(reader.bytes()?);
         reader.at(3);
         let sealed = reader.byte_string(MAX_ROW_SEALED_BYTES)?.len();
         if sealed < TAG_BYTES {
@@ -215,7 +215,7 @@ fn row_fields(
     person: &[u8; 16],
     epoch: u64,
     place: &PersonRowPlaceV1<'_>,
-    salt: &[u8; 32],
+    salt: &PersonRecordSaltV1,
 ) -> Vec<u8> {
     let mut output = vec![0x89];
     subject_cbor::byte_string(&mut output, &ROW_MAGIC);
@@ -226,6 +226,6 @@ fn row_fields(
     subject_cbor::byte_string(&mut output, &place.timeline.inner().to_bytes());
     subject_cbor::text(&mut output, place.table);
     output.extend_from_slice(place.row_key.as_cbor());
-    subject_cbor::byte_string(&mut output, salt);
+    subject_cbor::byte_string(&mut output, salt.as_slice());
     output
 }

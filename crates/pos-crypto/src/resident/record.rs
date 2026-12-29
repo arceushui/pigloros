@@ -1,6 +1,8 @@
 //! `RSR1`: one record encrypted under a fresh key made from one or more
 //! resident keys.
 
+use std::borrow::Borrow;
+
 use hkdf::Hkdf;
 use pos_core::ResidentRoleV1;
 use sha2::Sha256;
@@ -210,22 +212,39 @@ pub(crate) fn info(domain: &str, role: ResidentRoleV1, ids: &[[u8; 16]]) -> Vec<
     info
 }
 
-fn derive<const N: usize>(
-    keys: &[&ResidentKeyV1],
-    salt: &[u8; 32],
+/// The keys' material, one after the other, as HKDF takes it.
+fn key_input(keys: &[&ResidentKeyV1]) -> Zeroizing<Vec<[u8; 32]>> {
+    Zeroizing::new(keys.iter().map(|key| *key.material()).collect())
+}
+
+fn expand<const N: usize>(
+    extracted: &Hkdf<Sha256>,
     info: &[u8],
 ) -> Result<Zeroizing<[u8; N]>, ResidentErrorV1> {
-    let input = Zeroizing::new(
-        keys.iter()
-            .map(|key| *key.material())
-            .collect::<Vec<[u8; 32]>>(),
-    );
     let mut output = Zeroizing::new([0; N]);
-    let expanded =
-        Hkdf::<Sha256>::new(Some(salt), input.as_flattened()).expand(info, output.as_mut_slice());
+    let expanded = extracted.expand(info, output.as_mut_slice());
     expanded
         .or(Err(ResidentErrorV1::EncryptionFailed))
         .map(|()| output)
+}
+
+fn derive<const N: usize>(
+    keys: &[&ResidentKeyV1],
+    salt: &impl Borrow<[u8; 32]>,
+    info: &[u8],
+) -> Result<Zeroizing<[u8; N]>, ResidentErrorV1> {
+    let input = key_input(keys);
+    expand(&Hkdf::new(Some(salt.borrow()), input.as_flattened()), info)
+}
+
+/// The key that the keys and info give with no HKDF salt, which HKDF reads as
+/// 32 zero bytes.
+pub(crate) fn unsalted_key(
+    keys: &[&ResidentKeyV1],
+    info: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, ResidentErrorV1> {
+    let input = key_input(keys);
+    expand(&Hkdf::new(None, input.as_flattened()), info)
 }
 
 pub(crate) type ContentKey = (Zeroizing<[u8; 32]>, [u8; 12]);
@@ -242,7 +261,7 @@ pub(crate) fn content_key(
 /// The AES-256-GCM key and nonce that the keys, salt and info give.
 pub(crate) fn derived_content_key(
     keys: &[&ResidentKeyV1],
-    salt: &[u8; 32],
+    salt: &impl Borrow<[u8; 32]>,
     info: &[u8],
 ) -> Result<ContentKey, ResidentErrorV1> {
     derive::<44>(keys, salt, info).map(|output| {
