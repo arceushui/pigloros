@@ -695,6 +695,11 @@ async fn a_gateway_answers_the_replay_release_of_its_installed_profiles() -> Tes
     let directory = tempfile::tempdir()?;
     let served = served(&directory).await?;
     assert_eq!(served.gateway.export_replay_release(), None);
+    // A port without its own answer has no Replay release.
+    let mut without = served.gateway.clone();
+    without.decision_previews.installed = Some(Arc::new(LiveRefused));
+    assert_eq!(without.export_replay_release(), None);
+    drop(without);
     let gateway = served.gateway.clone().with_table_profiles(
         &deployment.tuples(&Row::ALL),
         &deployment.path(),
