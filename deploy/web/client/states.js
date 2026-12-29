@@ -156,7 +156,7 @@ export const WITHHELD = {
 const WITHHELD_MEMBERS = [
   [/^\/recommendation$/, () => "The Recommendation"],
   [/^\/last_action$/, () => "The last simulated action"],
-  [/^\/members\/(\d+)\//, ([, position], members) => `Export member ${members[position].index}`],
+  [/^\/members\/(\d+)\//, ([, position], members) => `Export member ${members?.[position]?.index ?? position}`],
   [/^\/entries\/(\d+)\//, ([, entry]) => `The value of Projection entry ${Number(entry) + 1}`],
 ];
 

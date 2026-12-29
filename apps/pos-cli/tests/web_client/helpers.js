@@ -37,7 +37,17 @@
   const send = window.fetch.bind(window);
   window.fetch = (...request) => {
     asked += 1;
-    return send(...request);
+    // A request that fails has no answer to read.
+    return send(...request).catch((error) => {
+      answered += 1;
+      throw error;
+    });
+  };
+  // A downloaded file is saved without being read as text.
+  const save = URL.createObjectURL.bind(URL);
+  URL.createObjectURL = (blob) => {
+    answered += 1;
+    return save(blob);
   };
   const readText = Blob.prototype.text;
   Blob.prototype.text = function () {

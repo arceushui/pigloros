@@ -48,8 +48,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 19090,
-      "blake3": "c086c22417d2947f992458a01facfc83100d355b8aae8998938c09fd2a4b3d0d"
+      "size": 19332,
+      "blake3": "0efc0c5664d8825354f26a004541bfb32cb4e33dd91960de533d3e59182ea772"
     },
     {
       "path": "dom.js",
@@ -78,8 +78,8 @@
     },
     {
       "path": "states.js",
-      "size": 11134,
-      "blake3": "685c3f0fb1ef30c8ed5705dda1e9e54054991af138e1ea4d6bc61e0895861905"
+      "size": 11149,
+      "blake3": "9d782cf1b77c545bd90627bb4b886a4dbd1a591571cf5e117954a51ac976f3a2"
     },
     {
       "path": "style.css",

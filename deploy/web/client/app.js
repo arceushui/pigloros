@@ -87,7 +87,8 @@ async function readContext() {
 }
 
 async function reloadContext() {
-  if (!(await readContext())) {
+  // A higher generation has already begun to read everything again, and shows the view itself.
+  if (!(await readContext()) || signed.dropping) {
     return;
   }
   show(signed.view);
@@ -111,6 +112,8 @@ async function dropCopies(params = {}) {
   signed.checked.clear();
   signed.context = null;
   signed.listeners = [];
+  // The view left behind must not act on a read that was under way.
+  signed.leaving.splice(0).forEach((action) => action());
   replace(at("main"), h("p", {}, "Data was erased. Reading again…"));
   signed.requests.dropAllBut("requestErasure");
   Object.assign(signed.pending, params);
