@@ -1,4 +1,5 @@
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
+use aes_gcm_siv::Aes256GcmSiv;
 use hkdf::Hkdf;
 use pos_core::KeyRoleV1;
 use sha2::Sha256;
@@ -83,6 +84,30 @@ pub(crate) fn aes_gcm_open(
     tag: &[u8; 16],
 ) -> bool {
     Aes256Gcm::new(key.into())
+        .decrypt_inout_detached(nonce.into(), associated_data, buffer.into(), tag.into())
+        .is_ok()
+}
+
+pub(crate) fn aes_gcm_siv_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    associated_data: &[u8],
+    buffer: &mut [u8],
+) -> Option<[u8; 16]> {
+    Aes256GcmSiv::new(key.into())
+        .encrypt_inout_detached(nonce.into(), associated_data, buffer.into())
+        .ok()
+        .map(Into::into)
+}
+
+pub(crate) fn aes_gcm_siv_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    associated_data: &[u8],
+    buffer: &mut [u8],
+    tag: &[u8; 16],
+) -> bool {
+    Aes256GcmSiv::new(key.into())
         .decrypt_inout_detached(nonce.into(), associated_data, buffer.into(), tag.into())
         .is_ok()
 }
