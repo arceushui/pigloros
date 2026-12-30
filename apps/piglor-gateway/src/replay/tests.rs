@@ -116,15 +116,15 @@ fn events_of(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Vec<Eve
         .must()
 }
 
-/// What a fresh composition of `deployment` says of the Replay profile now.
-fn trust_of(deployment: &Deployment) -> Option<ReplayTrustV1> {
+/// The profiles a Gateway that starts now composes from `deployment`.
+fn composed(deployment: &Deployment) -> DeploymentProfilesV1 {
     let tuples = deployment.tuples(&Row::ALL);
     let (profiles, _) = DeploymentProfilesV1::compose(&tuples, &deployment.path(), LOCAL, None);
-    profiles.ok_or("nothing was composed").must().replay_trust()
+    profiles.ok_or("nothing was composed").must()
 }
 
 fn release_of(deployment: &Deployment) -> ReplayReleaseV1 {
-    match trust_of(deployment) {
+    match composed(deployment).replay_trust() {
         Some(ReplayTrustV1::Installed(installed)) => Some(installed),
         _ => None,
     }
@@ -595,9 +595,13 @@ fn a_changed_release_refuses_a_waiting_replay_without_reading_on_both_stores() {
 
 /// What the deployment's current policy says after `change`, for a waiting
 /// Replay; `change` also gets the digests the Replay names.
+///
+/// The Gateway that runs it started before the change, or after it when
+/// `restarted`.
 fn under_a_successor(
     digest: usize,
     change: fn(&mut TrustPolicySnapshotV1, [u8; 32]),
+    restarted: bool,
 ) -> (String, Option<SafeErrorCodeV1>) {
     let mut lab = Lab::new(StoreConfig::Memory);
     let (mut run, request) = lab.admitted_fork();
@@ -613,10 +617,16 @@ fn under_a_successor(
         record.member_digest,
         recorded_replay_closure_digest_v1(record.member_digest, &record.shared.licence),
     ];
+    let running = composed(&lab.deployment);
     lab.deployment
         .advance(|successor| change(successor, named[digest]))
         .must();
-    run.trust = trust_of(&lab.deployment);
+    let profiles = if restarted {
+        composed(&lab.deployment)
+    } else {
+        running
+    };
+    run.trust = profiles.replay_trust();
     refused(&run_replay(&mut lab.host, &run))
 }
 
@@ -629,21 +639,29 @@ fn a_successor_policy_stops_a_waiting_replay_without_reading() {
         "InvalidManifest".to_owned(),
         Some(SafeErrorCodeV1::ArtifactRevoked),
     );
-    for digest in 0..7 {
+    let unsupported = (
+        "IncompatibleProfile".to_owned(),
+        Some(SafeErrorCodeV1::ProfileUnsupported),
+    );
+    for restarted in [false, true] {
+        for digest in 0..7 {
+            assert_eq!(
+                under_a_successor(digest, revoke_digest, restarted),
+                revoked,
+                "{digest} {restarted}"
+            );
+        }
         assert_eq!(
-            under_a_successor(digest, revoke_digest),
+            under_a_successor(0, revoke_signing_key, restarted),
             revoked,
-            "{digest}"
+            "{restarted}"
+        );
+        assert_eq!(
+            under_a_successor(0, replace_signing_root, restarted),
+            unsupported,
+            "{restarted}"
         );
     }
-    assert_eq!(under_a_successor(0, revoke_signing_key), revoked);
-    assert_eq!(
-        under_a_successor(0, replace_signing_root),
-        (
-            "IncompatibleProfile".to_owned(),
-            Some(SafeErrorCodeV1::ProfileUnsupported)
-        )
-    );
 }
 
 /// The signature is made and checked by the key of the serve that runs.

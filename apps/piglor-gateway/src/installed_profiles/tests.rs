@@ -717,13 +717,17 @@ fn the_replay_trust_says_why_there_is_no_replay_profile() -> TestResult {
         let digest = deployment.digest(Row::ReplayLocal);
         deployment.advance(|successor| change(successor, digest))?;
         let current = stored_tps1(&deployment)?;
-        match port.replay_trust() {
-            Some(ReplayTrustV1::Revoked) => assert!(revokes),
-            Some(ReplayTrustV1::NotInstalled(Some(tps1))) => {
-                assert!(!revokes);
-                assert_eq!(tps1, current);
+        // The running Gateway, then one composed under the successor.
+        let (restarted, _) = deployment.compose(&deployment.tuples(&Row::ALL), None);
+        for port in [port, restarted.ok_or("nothing was composed")?] {
+            match port.replay_trust() {
+                Some(ReplayTrustV1::Revoked) => assert!(revokes),
+                Some(ReplayTrustV1::NotInstalled(Some(tps1))) => {
+                    assert!(!revokes);
+                    assert_eq!(tps1, current);
+                }
+                other => return Err(format!("{other:?}").into()),
             }
-            other => return Err(format!("{other:?}").into()),
         }
     }
     Ok(())

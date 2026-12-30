@@ -155,6 +155,14 @@ const fn live_row(scope: DeploymentScopeV1) -> ExecutionProfileRowV1 {
     }
 }
 
+/// The Replay row of `scope`.
+const fn replay_row(scope: DeploymentScopeV1) -> ExecutionProfileRowV1 {
+    match scope {
+        DeploymentScopeV1::Local => ExecutionProfileRowV1::ReplayLocal,
+        DeploymentScopeV1::AirGapped => ExecutionProfileRowV1::ReplayAirGapped,
+    }
+}
+
 /// The first tuple of `table` keyed by `row`.
 fn tuple_of<'t, 'a>(
     table: &'t [ReleaseTupleV1<'a>],
@@ -293,6 +301,32 @@ fn replay_answer(
         })
 }
 
+/// What the trust policy current at `now` says when no installed Replay row
+/// answers; `None` when the trust state gives no answer.
+///
+/// A policy that already revoked the release's Replay tuple `claim` at startup
+/// kept it from being installed, so it is checked here all the same.
+fn uninstalled_replay_trust(
+    registry: &DeploymentTrustPolicyRegistryV1,
+    claim: Option<&ClaimV1>,
+    now: SystemTime,
+) -> Option<ReplayTrustV1> {
+    let requests: Vec<_> = claim.into_iter().map(ClaimV1::request).collect();
+    registry
+        .verify_current_epf1s(&requests, now)
+        .ok()
+        .map(|(current, verdicts)| {
+            if matches!(
+                verdicts.first(),
+                Some(Err(TrustPolicyRegistryErrorV1::Revoked))
+            ) {
+                ReplayTrustV1::Revoked
+            } else {
+                ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))
+            }
+        })
+}
+
 /// The installed profiles of one deployment scope, over the one trust state
 /// registry instance of the process.
 pub(crate) struct DeploymentProfilesV1 {
@@ -300,6 +334,8 @@ pub(crate) struct DeploymentProfilesV1 {
     /// Only [`install`] makes an entry.
     installed: Vec<InstalledRowV1>,
     live: Option<ClaimV1>,
+    /// The release's Replay tuple of the scope, installed or not.
+    replay: Option<ClaimV1>,
     /// The operator key of the scope's release anchor.
     operator_key: Option<[u8; 32]>,
 }
@@ -347,6 +383,7 @@ impl DeploymentProfilesV1 {
             registry: Mutex::new(registry),
             installed: passed.into_iter().flatten().collect(),
             live: tuple_of(table, live).map(ClaimV1::of),
+            replay: tuple_of(table, replay_row(scope)).map(ClaimV1::of),
             operator_key: table
                 .iter()
                 .find(|tuple| tuple.scope == scope)
@@ -422,10 +459,7 @@ impl DeploymentProfilesV1 {
             None
             | Some(Err(
                 Refusal::UnsupportedRoot | Refusal::UnsupportedVersion | Refusal::InvalidEpf1,
-            )) => registry
-                .verify_current_epf1s(&[], now)
-                .ok()
-                .map(|(current, _)| ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))),
+            )) => uninstalled_replay_trust(&registry, self.replay.as_ref(), now),
             Some(Err(_)) => None,
         }
     }

@@ -210,7 +210,7 @@ pub(crate) enum ReplayTrustV1 {
     /// No Replay profile is installed, or the policy no longer supports it,
     /// with the current TPS1 bytes when there is a trust state.
     NotInstalled(Option<Vec<u8>>),
-    /// The policy revokes the installed Replay profile or its signing key.
+    /// The policy revokes the release's Replay profile or its signing key.
     Revoked,
 }
 
