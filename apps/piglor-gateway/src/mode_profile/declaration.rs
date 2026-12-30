@@ -42,13 +42,14 @@ const INGRESS: [(&str, u8); 3] = [
     ("public-read-only", 2),
     ("fork-admission-socket", 3),
 ];
-const PREDICATES: [(&str, u8); 6] = [
+const PREDICATES: [(&str, u8); 7] = [
     ("linux", 1),
     ("listeners-within-ingress", 2),
     ("network-features-granted", 3),
     ("no-network-ledger-source", 4),
     ("store-mode-binding", 5),
     ("air-gapped-no-route", 6),
+    ("bundle-closure-verified", 7),
 ];
 const FRESHNESS: [(&str, u8); 2] = [("current-by-construction", 1), ("observed-persisted", 2)];
 

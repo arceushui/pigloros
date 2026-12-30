@@ -18,6 +18,9 @@ pub(super) const AIR_GAPPED_MODE_PROFILE_ID: &str = "gateway-mode-air-gapped-v1"
 /// Startup predicate tag 6, `air-gapped-no-route` (ADR-135 §4), valid only in
 /// the Air-Gapped profile.
 pub(super) const AIR_GAPPED_NO_ROUTE: u8 = 6;
+/// Startup predicate tag 7, `bundle-closure-verified`, valid only in the
+/// Air-Gapped profile.
+pub(super) const BUNDLE_CLOSURE_VERIFIED: u8 = 7;
 
 /// The reviewed meaning of one identifier: fields 2 and 4 to 9. Changing it
 /// needs an ADR-134 amendment.
@@ -28,7 +31,7 @@ struct ReviewedMeaningV1 {
     ingress: &'static [u8],
     /// linux, listeners-within-ingress, network-features-granted,
     /// no-network-ledger-source and store-mode-binding in both modes, plus
-    /// `air-gapped-no-route` in Air-Gapped (ADR-135 §7.1).
+    /// `air-gapped-no-route` and `bundle-closure-verified` in Air-Gapped.
     startup_predicates: &'static [u8],
     revocation_freshness: u8,
     registration_profile_id: &'static str,
@@ -40,7 +43,7 @@ const REVIEWED_MEANINGS: [ReviewedMeaningV1; 2] = [
         mode: 2,
         network_allowed: false,
         ingress: &[1, 3],
-        startup_predicates: &[1, 2, 3, 4, 5, AIR_GAPPED_NO_ROUTE],
+        startup_predicates: &[1, 2, 3, 4, 5, AIR_GAPPED_NO_ROUTE, BUNDLE_CLOSURE_VERIFIED],
         revocation_freshness: 1,
         registration_profile_id: "live-air-gapped-v1",
     },

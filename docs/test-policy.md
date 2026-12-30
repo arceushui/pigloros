@@ -61,7 +61,7 @@ nightly-only harness arguments work.
 
 `mutation-plan` lists the diff's mutants without building, with the shards' own
 selection arguments, cuts each package's mutants into equal slices and spreads
-them over at most sixteen shards, counting each run's build and baseline as six
+them over at most twenty-four shards, counting each run's build and baseline as six
 mutants. It cuts the largest slice further while that lightens the heaviest
 shard, but never a slice of ten mutants or fewer. It plans none only when cargo-mutants reports that
 the diff selects no mutant; any other unexpected output fails the job. Each
@@ -283,14 +283,17 @@ with serialized links, peaking at 5.5 GB memory with about 54 GB disk free.
 
 `-Z build-std` builds the standard library with the test profile, so without
 optimization. The archive build therefore sets `opt-level = 1` for `std`,
-`core`, `alloc`, `pos-core`, `pos-crypto` and `pos-resident-keys`: the tests of
-the largest key file took about 30% of the shard time. The three project
-crates forbid unsafe code, debug assertions and overflow checks stay on, and
-every other workspace crate stays unoptimized. In one hosted run the build took
-about 20 minutes, as before, and the slowest shard job 18 minutes; in three
-earlier full runs that job took 26 to 38. `opt-level = 1` for all crates, or
-for all outside libraries, more than doubled the build to 43 or 44 minutes, so
-the job took longer.
+`core`, `alloc`, `pos-core` and `pos-resident-keys`: the tests of the largest
+key file took about 30% of the shard time. It sets `opt-level = 3` for
+`pos-crypto`, because sealing and opening records is generic code compiled with
+that crate's level, and at level 1 reading an 8 MiB record took longer than the
+store's 2 s read limit on a loaded runner. The three project crates forbid
+unsafe code, debug assertions and overflow checks stay on, and every other
+workspace crate stays unoptimized. In one hosted run with those six crates,
+`pos-crypto` included, at level 1, the build took about 20 minutes, as before,
+and the slowest shard job 18 minutes; in three earlier full runs that job took
+26 to 38. `opt-level = 1` for all crates, or for all outside libraries, more
+than doubled the build to 43 or 44 minutes, so the job took longer.
 
 Hosted measurements of the thread cap and the archive split, on the 4-vCPU,
 16 GB ubuntu-24.04 runner, with one archive of all tests outside

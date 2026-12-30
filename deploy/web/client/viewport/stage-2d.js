@@ -34,7 +34,7 @@ function area(position, { id, label, value }, onSelect) {
     "data-area": id,
     "aria-label": `${label}, ${valueText(value)}, simulated`,
   });
-  const height = value === null ? 0 : Math.round(Math.abs(value) * HALF_BAR);
+  const height = value === null ? 0 : Math.round(Math.min(Math.abs(value), 1) * HALF_BAR);
   group.append(
     node("rect", { class: "box", x: left + 1, y: 1, width: WIDTH - 2, height: 238, rx: 8 }),
     node("text", { x: middle, y: 28, class: "name" }, label),
@@ -85,11 +85,14 @@ export function createStage(element, { onSelectEntity, onProposeAction }) {
     role: "group",
     "aria-label": "Map of the three areas, joined by arrows",
   });
-  const propose = document.createElement("button");
-  propose.type = "button";
-  propose.textContent = "Propose a simulated action";
-  propose.addEventListener("click", () => onProposeAction());
-  element.replaceChildren(caption, drawing, propose);
+  element.replaceChildren(caption, drawing);
+  if (onProposeAction) {
+    const propose = document.createElement("button");
+    propose.type = "button";
+    propose.textContent = "Propose a simulated action";
+    propose.addEventListener("click", () => onProposeAction());
+    element.append(propose);
+  }
 
   return {
     unmount() {
