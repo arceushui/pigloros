@@ -685,6 +685,46 @@ fn a_trust_state_without_its_records_answers_no_replay_release() -> TestResult {
         deployment.advance(|_| {})?;
         rusqlite::Connection::open(deployment.path())?.execute(tamper, [])?;
         assert_eq!(port.replay_release(), None);
+        assert!(port.replay_trust().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_replay_trust_says_why_there_is_no_replay_profile() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let port = deployment.installed()?;
+    assert!(matches!(
+        port.replay_trust(),
+        Some(ReplayTrustV1::Installed(_))
+    ));
+    let (live, _) = deployment.compose(&deployment.tuples(&[Row::LiveLocal]), None);
+    let current = stored_tps1(&deployment)?;
+    assert!(matches!(
+        live.ok_or("nothing was composed")?.replay_trust(),
+        Some(ReplayTrustV1::NotInstalled(Some(tps1))) if tps1 == current
+    ));
+    let changes: [(Change, bool); 5] = [
+        (revoke_digest, true),
+        (revoke_signing_key, true),
+        (replace_signing_root, false),
+        (remove_minimum, false),
+        (raise_minimum, false),
+    ];
+    for (change, revokes) in changes {
+        let deployment = Deployment::provisioned(LOCAL)?;
+        let port = deployment.installed()?;
+        let digest = deployment.digest(Row::ReplayLocal);
+        deployment.advance(|successor| change(successor, digest))?;
+        let current = stored_tps1(&deployment)?;
+        match port.replay_trust() {
+            Some(ReplayTrustV1::Revoked) => assert!(revokes),
+            Some(ReplayTrustV1::NotInstalled(Some(tps1))) => {
+                assert!(!revokes);
+                assert_eq!(tps1, current);
+            }
+            other => return Err(format!("{other:?}").into()),
+        }
     }
     Ok(())
 }
@@ -699,6 +739,12 @@ async fn a_gateway_answers_the_replay_release_of_its_installed_profiles() -> Tes
     let mut without = served.gateway.clone();
     without.decision_previews.installed = Some(Arc::new(LiveRefused));
     assert_eq!(without.export_replay_release(), None);
+    for gateway in [&served.gateway, &without] {
+        assert!(matches!(
+            gateway.replay_trust_now(),
+            Some(ReplayTrustV1::NotInstalled(None))
+        ));
+    }
     drop(without);
     let gateway = served.gateway.clone().with_table_profiles(
         &deployment.tuples(&Row::ALL),

@@ -6,7 +6,8 @@ use pos_conformance::{
     execute_export_replay_v1, export_manifest_signature_invalid,
     recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1},
     verification_execution::{
-        trust_signature_evidence_v1, ResultHeader, VerificationExecutionOutcomeV1,
+        preflight_bound_closure, recorded_replay_closure_digest_v1, trust_signature_evidence_v1,
+        Refusal, ResultHeader, VerificationExecutionOutcomeV1,
     },
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, ExecutionProfileV1, ExportReplayErrorV1,
     ExportReplayInputV1, ExportResultDisclosureV1, ProfileSupportStatusV1, ReproManifestV1,
@@ -22,8 +23,7 @@ use pos_core::{
 };
 use pos_runtime::{
     export_owner_ref_v1, export_record_digest_v1, ErasureExecutionHostV1, ExportExpectedFormV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayReleaseV1, ExportSealV1,
-    SubjectExportClassV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportSealV1, SubjectExportClassV1,
 };
 
 use super::{append_replay_result, replay_records, ReplayInputErrorV1, StoredReplayV1};
@@ -43,6 +43,7 @@ use crate::{
             ExportLimitsV1, ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
         },
     },
+    decision_preview::{ReplayReleaseV1, ReplayTrustV1},
     export_signer::ExportSignerV1,
     subject_export::SubjectExportFailureV1,
 };
@@ -51,20 +52,13 @@ use crate::{
 const REPORT_BYTES_LIMIT: u64 = 16_384;
 const MANIFEST_DOMAIN: &[u8] = b"PiglorOS.ReproManifest.v1\0";
 
-/// What the installed release gives a Replay, read before its store command.
-#[derive(Clone, Debug)]
-pub(crate) struct ReplayReleaseV1 {
-    pub(crate) release: ExportReplayReleaseV1,
-    /// The release anchor's operator key, which signs the trust policy.
-    pub(crate) operator_key: [u8; 32],
-}
-
 /// Everything one run step takes besides the store.
 #[derive(Clone)]
 pub(crate) struct ReplayRunV1 {
     pub(crate) replay: Arc<StoredReplayV1>,
-    /// `None` when no Replay profile is installed.
-    pub(crate) release: Option<ReplayReleaseV1>,
+    /// What the current trust policy says, read before the step; `None` when
+    /// the trust state gave no answer.
+    pub(crate) trust: Option<ReplayTrustV1>,
     pub(crate) signer: Option<Arc<ExportSignerV1>>,
     /// How the claim's consent stops it, read under the authority fence.
     pub(crate) stop: Option<ConsentStopV1>,
@@ -204,7 +198,11 @@ fn verify(
     let Some(inputs) = Inputs::decode(&record, &seal, timeline) else {
         return Ok(internal());
     };
-    execute(host, run, content, &export, &inputs)
+    // Repeated, then ended as temporarily unavailable.
+    let Some(trust) = &run.trust else {
+        return Err(ReplayStepV1::Retry);
+    };
+    execute(host, run, content, &export, &inputs, trust)
 }
 
 /// The decoded inputs of one Timeline's record.
@@ -265,8 +263,20 @@ impl<'a> Inputs<'a> {
             && self.plugin_versions == self.manifest.plugin_versions
     }
 
-    /// Whether the current trust policy revokes an artifact of the record.
-    fn revoked(&self, release: &ReplayReleaseV1) -> bool {
+    /// Whether the current trust policy revokes the installed profile or an
+    /// artifact of the record.
+    fn revoked(&self, trust: &ReplayTrustV1) -> bool {
+        match trust {
+            ReplayTrustV1::Revoked => true,
+            ReplayTrustV1::Installed(installed) => self.revoked_by(&installed.release.tps1),
+            ReplayTrustV1::NotInstalled(current) => current
+                .as_deref()
+                .is_some_and(|current| self.revoked_by(current)),
+        }
+    }
+
+    /// Whether the TPS1 bytes `current` revoke an artifact of the record.
+    fn revoked_by(&self, current: &[u8]) -> bool {
         let named = [
             export_record_digest_v1(&self.record.manifest),
             *blake3::hash(&self.record.shared.epf1).as_bytes(),
@@ -276,7 +286,7 @@ impl<'a> Inputs<'a> {
             self.manifest.evaluator_digest,
             self.record.member_digest,
         ];
-        TrustPolicySnapshotV1::from_canonical_cbor(&release.release.tps1).is_ok_and(|current| {
+        TrustPolicySnapshotV1::from_canonical_cbor(current).is_ok_and(|current| {
             current
                 .revoked_artifact_digests
                 .iter()
@@ -284,17 +294,24 @@ impl<'a> Inputs<'a> {
         })
     }
 
-    /// The preflight evidence of this record under the installed release.
-    fn evidence(&self, run: &ReplayRunV1) -> VerificationPreflightEvidenceV1 {
-        let release = run.release.as_ref();
+    /// The preflight evidence of this record under `trust`.
+    fn evidence(
+        &self,
+        run: &ReplayRunV1,
+        trust: &ReplayTrustV1,
+    ) -> VerificationPreflightEvidenceV1 {
+        let release = match trust {
+            ReplayTrustV1::Installed(installed) => Some(installed),
+            ReplayTrustV1::NotInstalled(_) | ReplayTrustV1::Revoked => None,
+        };
         let profile_digest = run.replay.claim.profile_digest;
         let supported = release.is_some_and(|release| self.supported(release, profile_digest));
-        let revoked = release.is_some_and(|release| self.revoked(release));
+        let revoked = self.revoked(trust);
         let continuity = self.record.shared.continuity;
         VerificationPreflightEvidenceV1 {
             trust_root: TrustRootStatusV1::Known,
             // Without an installed release nothing checks the signature, and
-            // the profile is unsupported anyway.
+            // the profile is unsupported or revoked anyway.
             trust_signature: release.map_or(TrustSignatureStatusV1::Valid, |release| {
                 trust_signature_evidence_v1(&self.trust, &release.operator_key)
             }),
@@ -371,6 +388,19 @@ fn completed(outcome: &VerificationExecutionOutcomeV1) -> ReplayOutcomeV1 {
         })
 }
 
+/// The result of a refusal that read no history.
+fn refused(
+    preflight: &VerificationPreflightInputV1<'_>,
+    inputs: &Inputs<'_>,
+    refusal: Refusal,
+) -> ReplayOutcomeV1 {
+    let member = Some(inputs.record.member_digest);
+    let licence = Some(inputs.record.shared.licence.as_slice());
+    ResultHeader::new(preflight, member, licence, None)
+        .refuse(refusal)
+        .map_or_else(|_| internal(), |outcome| completed(&outcome))
+}
+
 /// Check the manifest signature, then the preflight, the fold and the
 /// comparison.
 fn execute(
@@ -379,6 +409,7 @@ fn execute(
     content: &ReplayContentV1,
     export: &ReplayExportV1,
     inputs: &Inputs<'_>,
+    trust: &ReplayTrustV1,
 ) -> Verdict {
     let request = inputs.request(content.request_digest);
     let Some((bytes, digest)) = request.to_canonical_cbor().ok().zip(request.digest().ok()) else {
@@ -391,17 +422,21 @@ fn execute(
         manifest: &inputs.manifest,
         execution_profile: &inputs.profile,
         trust_policy_snapshot: &inputs.trust,
-        evidence: inputs.evidence(run),
+        evidence: inputs.evidence(run, trust),
     };
     let signed = export_manifest_signed(host, run.signer.as_deref(), export.manifest_digest())
         .map_err(host_step)?;
     if !signed {
-        let member = Some(inputs.record.member_digest);
-        let licence = Some(inputs.record.shared.licence.as_slice());
         let refusal = export_manifest_signature_invalid(inputs.manifest.replay_claim);
-        return Ok(ResultHeader::new(&preflight, member, licence, None)
-            .refuse(refusal)
-            .map_or_else(|_| internal(), |outcome| completed(&outcome)));
+        return Ok(refused(&preflight, inputs, refusal));
+    }
+    // Refuse before any history is read.
+    let closure = recorded_replay_closure_digest_v1(
+        inputs.record.member_digest,
+        &inputs.record.shared.licence,
+    );
+    if let Err(refusal) = preflight_bound_closure(&preflight, closure) {
+        return Ok(refused(&preflight, inputs, refusal));
     }
     fold(host, run, export, inputs, preflight)
 }

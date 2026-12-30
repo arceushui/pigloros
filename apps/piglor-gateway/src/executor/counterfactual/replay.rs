@@ -1,8 +1,6 @@
 //! The stored records of a Replay claim and the reads every step shares.
 
-use pos_core::{
-    CanonicalBytes, CoreError, EntityId, Event, EventDraft, EventId, Kind, Seq, TimelineId,
-};
+use pos_core::{CanonicalBytes, EntityId, Event, EventDraft, EventId, Kind, Seq, TimelineId};
 use pos_runtime::ErasureExecutionHostV1;
 use ulid::Ulid;
 
@@ -14,11 +12,7 @@ use super::{
         ReplayClaimRecordV1, ReplayContentV1, ReplayOutcomeV1, ReplayResultRecordV1,
     },
 };
-use crate::{
-    executor::subject_export::{replay_export_claim, ReplayExportQueryV1},
-    host_timelines::ResultsRootsV1,
-    subject_export::SubjectExportFailureV1,
-};
+use crate::{executor::subject_export::ReplayExportQueryV1, host_timelines::ResultsRootsV1};
 
 pub mod run;
 
@@ -103,7 +97,7 @@ fn replay_result(events: &[Event], replay: &StoredReplayV1) -> Result<Option<Sto
 /// Why the records of a Replay claim do not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayInputErrorV1 {
-    /// An erasure reached the content or a source Timeline of the export.
+    /// The acting subject's erasure reached the content or the results root.
     Erased,
     /// A record the claim depends on is corrupt or lost.
     Corrupt,
@@ -146,32 +140,6 @@ fn replay_root_events(
         })
 }
 
-const fn export_error(failure: &SubjectExportFailureV1) -> ReplayInputErrorV1 {
-    match failure {
-        SubjectExportFailureV1::Store(CoreError::ErasureAccessFrozen) => ReplayInputErrorV1::Erased,
-        SubjectExportFailureV1::Store(_) | SubjectExportFailureV1::Gateway(_) => {
-            ReplayInputErrorV1::Read(WriteRefusalV1::Refused)
-        }
-        _ => ReplayInputErrorV1::Corrupt,
-    }
-}
-
-/// Refuse a claim whose export had a Timeline available that an erasure has
-/// reached since.
-fn require_sources(
-    host: &mut ErasureExecutionHostV1,
-    replay: &StoredReplayV1,
-) -> Result<(), ReplayInputErrorV1> {
-    let sources = replay_export_claim(host, replay.export_query())
-        .map_err(|failure| export_error(&failure))?
-        .sources;
-    sources.into_iter().try_for_each(|timeline| {
-        host.read_fenced(|reads| reads.timeline(timeline))
-            .map(drop)
-            .map_err(|error| input_error(read_refusal(error)))
-    })
-}
-
 /// The records of `replay`, once no erasure reached its inputs.
 ///
 /// # Errors
@@ -180,8 +148,9 @@ pub(crate) fn replay_records(
     host: &mut ErasureExecutionHostV1,
     replay: &StoredReplayV1,
 ) -> Result<ReplayRecordsV1, ReplayInputErrorV1> {
+    // Only the acting subject's erasure counts, and it freezes the root too.
+    // A source Timeline another owner's erasure froze changes the manifest.
     let events = replay_root_events(host, &replay.claim)?;
-    require_sources(host, replay)?;
     let content = replay_content(&events, replay.entity, &replay.claim);
     content
         .zip(replay_result(&events, replay).ok())

@@ -67,8 +67,8 @@ fn minimum_claim(name: &str) -> Option<RequestedClaimV1> {
     .find(|claim| claim.as_str() == name)
 }
 
-/// The request of a body; `None` inside for a class that is not served.
-fn replay_request(body: &Value) -> Result<Option<ReplayRequestV1>, ProblemV1> {
+/// The request of a body, and whether its reproducibility class is served.
+fn replay_request(body: &Value) -> Result<(ReplayRequestV1, bool), ProblemV1> {
     let body = body
         .is_object()
         .then(|| ReplayBodyV1::deserialize(body).ok())
@@ -96,7 +96,7 @@ fn replay_request(body: &Value) -> Result<Option<ReplayRequestV1>, ProblemV1> {
             },
         )
         .ok_or_else(malformed)?;
-    Ok(served.then_some(request))
+    Ok((request, served))
 }
 
 /// `digest` in lower-case hex.
@@ -213,7 +213,7 @@ pub(crate) async fn create_replay_route(
     idempotency_key: String,
     body: &Value,
 ) -> Response {
-    let request = match replay_request(body) {
+    let (request, served) = match replay_request(body) {
         Ok(request) => request,
         Err(problem) => return problem.into_response(),
     };
@@ -224,7 +224,7 @@ pub(crate) async fn create_replay_route(
     let gateway = gateway.clone();
     tokio::spawn(async move {
         gateway
-            .create_replay(permit, &idempotency_key, request)
+            .create_replay(permit, &idempotency_key, request, served)
             .await
     })
     .await

@@ -29,7 +29,7 @@ use pos_store::trust_policy_registry::{
 };
 
 use crate::{
-    decision_preview::{InstalledEpf1V1, InstalledProfilesV1},
+    decision_preview::{InstalledEpf1V1, InstalledProfilesV1, ReplayReleaseV1, ReplayTrustV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeProfileIdV1},
     Gateway,
 };
@@ -397,24 +397,51 @@ impl DeploymentProfilesV1 {
 }
 
 impl DeploymentProfilesV1 {
-    /// The answer of the installed Replay row under the trust policy current
-    /// at `now`, with the policy before it from the same read of the store.
-    fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
-        let (_, claim, _) = self
-            .installed
-            .iter()
-            .find(|(row, ..)| is_replay_row(*row))?;
+    /// What the trust policy current at `now` says of the installed Replay
+    /// row, with the policy before it from the same read of the store; `None`
+    /// when the trust state gives no answer.
+    fn replay_trust_at(&self, now: SystemTime) -> Option<ReplayTrustV1> {
+        use TrustPolicyRegistryErrorV1 as Refusal;
+        let row = self.installed.iter().find(|(row, ..)| is_replay_row(*row));
         let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        registry
-            .verify_current_epf1_with_previous_epoch(claim.request(), now)
-            .ok()
-            .and_then(|(current, epoch)| replay_answer(claim, &current, epoch))
+        let checked = row.map(|(_, claim, _)| {
+            registry
+                .verify_current_epf1_with_previous_epoch(claim.request(), now)
+                .map(|(current, epoch)| replay_answer(claim, &current, epoch))
+        });
+        match checked {
+            Some(Ok(answer)) => answer
+                .zip(self.operator_key)
+                .map(|(release, operator_key)| {
+                    ReplayTrustV1::Installed(ReplayReleaseV1 {
+                        release,
+                        operator_key,
+                    })
+                }),
+            Some(Err(Refusal::Revoked)) => Some(ReplayTrustV1::Revoked),
+            None
+            | Some(Err(
+                Refusal::UnsupportedRoot | Refusal::UnsupportedVersion | Refusal::InvalidEpf1,
+            )) => registry
+                .verify_current_epf1s(&[], now)
+                .ok()
+                .map(|(current, _)| ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))),
+            Some(Err(_)) => None,
+        }
+    }
+
+    /// The answer of the installed Replay row, when it is admitted at `now`.
+    fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
+        match self.replay_trust_at(now) {
+            Some(ReplayTrustV1::Installed(installed)) => Some(installed.release),
+            _ => None,
+        }
     }
 }
 
 impl InstalledProfilesV1 for DeploymentProfilesV1 {
-    fn replay_operator_key(&self) -> Option<[u8; 32]> {
-        self.operator_key
+    fn replay_trust(&self) -> Option<ReplayTrustV1> {
+        self.replay_trust_at(SystemTime::now())
     }
 
     fn replay_release(&self) -> Option<ExportReplayReleaseV1> {

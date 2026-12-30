@@ -72,7 +72,7 @@ impl GatewayReplayHandlerV1 {
     async fn run_of(&self, replay: Arc<StoredReplayV1>) -> ReplayRunV1 {
         ReplayRunV1 {
             replay,
-            release: self.gateway.replay_release().await,
+            trust: self.gateway.replay_trust().await,
             signer: self.gateway.subject_exports.signer.clone(),
             stop: None,
             limits: self.gateway.subject_exports.limits,

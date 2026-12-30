@@ -64,7 +64,7 @@ use pos_runtime::{
     SubjectExportMemberFactV1, EXPORT_READ_EVENT_OVERHEAD_V1, EXPORT_REPLAY_TIME_LIMIT_V1,
     MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1,
     MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1, MAX_EXPORT_REPLAY_READ_BYTES_V1,
-    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    MAX_EXPORT_REPLAY_RECORDS_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 use tokio::sync::oneshot;
 
@@ -166,6 +166,8 @@ pub(crate) struct ExportLimitsV1 {
     pub(crate) replay_read_bytes: u64,
     /// The time all folds of one new export have together.
     pub(crate) replay_time: Duration,
+    /// The most bytes of the `EXP1` member of a new export.
+    pub(crate) replay_records_bytes: usize,
 }
 
 impl ExportLimitsV1 {
@@ -180,6 +182,7 @@ impl ExportLimitsV1 {
         build_budget: Duration::from_secs(2),
         replay_read_bytes: MAX_EXPORT_REPLAY_READ_BYTES_V1,
         replay_time: EXPORT_REPLAY_TIME_LIMIT_V1,
+        replay_records_bytes: MAX_EXPORT_REPLAY_RECORDS_BYTES_V1,
     };
 
     /// The build budget in microseconds, as a passed deadline reports it.

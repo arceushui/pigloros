@@ -27,7 +27,6 @@ use crate::{
                 CounterfactualReadQueryV1,
             },
             records::{replay::ReplayRequestV1, RequestedClaimV1},
-            replay::run::ReplayReleaseV1,
             worker::ConsentStopV1,
         },
         subject_export::{
@@ -35,6 +34,7 @@ use crate::{
             ReplayExportRecordV1, ReplayExportV1,
         },
     },
+    decision_preview::ReplayTrustV1,
     subject_export::SubjectExportFailureV1,
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
@@ -45,6 +45,10 @@ pub mod worker;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
+
+/// The digest of a request for a reproducibility class that is not served,
+/// which no stored request has.
+const UNSERVED_REQUEST_DIGEST: [u8; 32] = [0; 32];
 
 /// Why a Replay operation was not answered with its resource.
 #[derive(Debug)]
@@ -225,12 +229,12 @@ fn admit_replay(
 
 impl Gateway {
     /// Admit one `createReplay` request under its decision's `permit`;
-    /// `request` is `None` for a reproducibility class that is not served.
+    /// `served` says whether its reproducibility class is served.
     ///
     /// The steps run in this order: the Principal's in-flight slot, the claim
-    /// of the key, then either the exact retry or the installed profile, the
-    /// source export and, under the export build slot, the rebuild and the
-    /// commit.
+    /// of the key, then either the exact retry or the served class, the
+    /// installed profile, the source export and, under the export build slot,
+    /// the rebuild and the commit.
     ///
     /// # Errors
     /// The [`ReplayErrorV1`] of the first step that fails.
@@ -238,7 +242,8 @@ impl Gateway {
         &self,
         permit: GatewayOperationPermitV1,
         idempotency_key: &str,
-        request: Option<ReplayRequestV1>,
+        request: ReplayRequestV1,
+        served: bool,
     ) -> Result<ReplayReceiptV1, ReplayErrorV1> {
         let acting = acting(&permit)?;
         let _slot = self
@@ -246,10 +251,13 @@ impl Gateway {
             .take_slot(Ulid::from_bytes(acting.principal_id))
             .map_err(CounterfactualErrorV1::Quota)?;
         self.require_person_data()?;
-        let request = request.ok_or(ReplayErrorV1::ProfileNotInstalled)?;
-        let request_digest = request
-            .request_digest()
-            .or(Err(CounterfactualErrorV1::Internal))?;
+        let request_digest = if served {
+            request
+                .request_digest()
+                .or(Err(CounterfactualErrorV1::Internal))?
+        } else {
+            UNSERVED_REQUEST_DIGEST
+        };
         let commit = ReplayCommitV1 {
             principal_id: acting.principal_id,
             actor: acting.actor.inner(),
@@ -264,7 +272,8 @@ impl Gateway {
         };
         let (permit, committed) = match self.held_replay(commit.clone()).await? {
             Some(committed) => self.retried_replay(permit, &acting, committed).await?,
-            None => self.fresh_replay(permit, &acting, commit).await?,
+            None if served => self.fresh_replay(permit, &acting, commit).await?,
+            None => return Err(ReplayErrorV1::ProfileNotInstalled),
         };
         drop(permit);
         Ok(receipt(&committed, idempotency_key))
@@ -317,11 +326,11 @@ impl Gateway {
         acting: &ActingV1,
         commit: ReplayCommitV1,
     ) -> Result<(GatewayOperationPermitV1, CommittedReplayV1), ReplayErrorV1> {
-        let release = self
-            .replay_release()
-            .await
-            .ok_or(ReplayErrorV1::ProfileNotInstalled)?
-            .release;
+        let release = match self.replay_trust().await {
+            Some(ReplayTrustV1::Installed(installed)) => installed.release,
+            Some(_) => return Err(ReplayErrorV1::ProfileNotInstalled),
+            None => return Err(CounterfactualErrorV1::Unavailable.into()),
+        };
         let profile_digest = installed_profile_digest(&release, &commit.request.profile_id)
             .ok_or(ReplayErrorV1::ProfileNotInstalled)?;
         let query = ReplayExportQueryV1 {
@@ -377,17 +386,14 @@ impl Gateway {
         }
     }
 
-    /// What the installed release gives a Replay, read off the async runtime.
-    pub(crate) async fn replay_release(&self) -> Option<ReplayReleaseV1> {
+    /// What the installed release gives a Replay, read off the async runtime;
+    /// `None` when the trust state gave no answer.
+    pub(crate) async fn replay_trust(&self) -> Option<ReplayTrustV1> {
         let gateway = self.clone();
-        tokio::task::spawn_blocking(move || gateway.replay_release_with_key())
+        tokio::task::spawn_blocking(move || gateway.replay_trust_now())
             .await
             .ok()
             .flatten()
-            .map(|(release, operator_key)| ReplayReleaseV1 {
-                release,
-                operator_key,
-            })
     }
 
     /// Read one Replay under its decision's `permit`.

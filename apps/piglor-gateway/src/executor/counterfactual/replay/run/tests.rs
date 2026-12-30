@@ -1,6 +1,6 @@
 use pos_core::ConsentAuthorityErrorV1;
 
-use super::{super::export_error, *};
+use super::*;
 
 #[test]
 fn a_refused_write_or_read_ends_its_step() {
@@ -27,20 +27,11 @@ fn a_refused_write_or_read_ends_its_step() {
 fn a_failed_rebuild_repeats_erases_or_fails() {
     let frozen = SubjectExportFailureV1::Store(CoreError::ErasureAccessFrozen);
     assert_eq!(export_failure(&frozen), Err(ReplayStepV1::Erased));
-    assert_eq!(export_error(&frozen), ReplayInputErrorV1::Erased);
     let store = SubjectExportFailureV1::Store(CoreError::ModeBindingStale);
     assert_eq!(export_failure(&store), Err(ReplayStepV1::Retry));
     assert_eq!(
-        export_error(&store),
-        ReplayInputErrorV1::Read(WriteRefusalV1::Refused)
-    );
-    assert_eq!(
         export_failure(&SubjectExportFailureV1::Internal),
         Ok(internal())
-    );
-    assert_eq!(
-        export_error(&SubjectExportFailureV1::Internal),
-        ReplayInputErrorV1::Corrupt
     );
 }
 

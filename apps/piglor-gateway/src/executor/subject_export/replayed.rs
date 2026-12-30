@@ -31,8 +31,6 @@ pub(crate) struct ReplayExportClaimV1 {
     pub(crate) consent_ref: EventId,
     /// The Timelines of the `events` members.
     pub(crate) events: Vec<TimelineId>,
-    /// Every Timeline that was available when the export was made.
-    pub(crate) sources: Vec<TimelineId>,
 }
 
 /// What an export holds to replay one of its Timelines.
@@ -80,13 +78,6 @@ pub(crate) fn replay_export_claim(
     stored_export(host, query).map(|stored| ReplayExportClaimV1 {
         consent_ref: stored.claim.consent_ref,
         events: export_pinned_events(&stored.claim, &stored.roots)
-            .map(|pinned| pinned.timeline_id)
-            .collect(),
-        sources: stored
-            .claim
-            .timelines
-            .iter()
-            .filter(|pinned| pinned.available_at_creation)
             .map(|pinned| pinned.timeline_id)
             .collect(),
     })

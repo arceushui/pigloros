@@ -2,7 +2,11 @@
 //! the worker's handler of the claim.
 
 use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
-use pos_core::{counterfactual_requests_timeline, CanonicalBytes, EventDraft, Kind};
+use pos_core::{
+    counterfactual_requests_timeline,
+    store::{EventReadBounds, SeqRange},
+    CanonicalBytes, EventDraft, Kind, Seq,
+};
 use pos_runtime::{decode_export_replay_records_v1, ExportEnsembleRowV1};
 use ulid::Ulid;
 
@@ -14,12 +18,15 @@ use crate::{
             claim_run::{ClaimOutcomeV1, ReplayHandlerV1},
             commit::CONTENT_EVENT_TYPE,
             host::REQUEST_EVENT_TYPE,
-            records::replay::{ReplayContentV1, ReplayResultRecordV1},
+            records::replay::{ReplayContentV1, ReplayOutcomeV1, ReplayResultRecordV1},
         },
         subject_export::tests::append_export_event,
     },
     export_signer::serve_export_signer,
-    installed_profiles::tests::{Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE},
+    host_timelines::ResultsRootsV1,
+    installed_profiles::tests::{
+        revoke_digest, Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE,
+    },
     replay::worker::GatewayReplayHandlerV1,
 };
 
@@ -364,10 +371,18 @@ async fn a_replay_of_an_own_export_is_admitted_run_and_read() {
         "minimum_replay_claim",
         "exact-authoritative-with-redacted-views",
     );
-    assert_eq!(
-        answer(&replay(app, "r-1", &other).await),
-        (StatusCode::CONFLICT, json!("idempotency-conflict"))
+    let unserved = with(
+        body.clone(),
+        "reproducibility_class",
+        "profile-recomputation",
     );
+    // The key is looked up before the class is refused.
+    for other in [other, unserved] {
+        assert_eq!(
+            answer(&replay(app, "r-1", &other).await),
+            (StatusCode::CONFLICT, json!("idempotency-conflict"))
+        );
+    }
 
     let waiting = read(app, &id).await.json();
     assert_eq!(
@@ -491,14 +506,66 @@ async fn a_replay_the_export_cannot_serve_is_refused() {
     drop(scene);
 }
 
+/// Fork the scene's Timeline at its first Event and give the Fork's ID.
+async fn forked(scene: &Scene) -> String {
+    let timeline = TimelineId::from_ulid(Ulid::from_string(&scene.timeline).must());
+    scene
+        .served
+        .gateway
+        .store
+        .run_on_host(move |host| {
+            host.command_sender()
+                .and_then(|mut commands| {
+                    commands.fork_timeline(timeline, Seq::from_u64(1), "f")
+                })
+                .must()
+                .id()
+                .to_string()
+        })
+        .await
+        .must()
+        .ok_or("the host forked the Timeline")
+        .must()
+}
+
+/// The failure code of the last `RRS1` on the actor's results root.
+async fn stored_failure(scene: &Scene) -> String {
+    let actor = actor().must();
+    scene
+        .served
+        .gateway
+        .store
+        .run_on_host(move |host| {
+            let root = ResultsRootsV1::of_host(host).must().current(actor);
+            let bounds = EventReadBounds::new(1 << 20, 256, 0, 256);
+            let events = host
+                .read_fenced(|reads| reads.read_bounded(root, SeqRange::all(), bounds))
+                .must();
+            let payload = events.last().ok_or("no result").must().payload.clone();
+            match ReplayResultRecordV1::from_payload(payload.as_slice())
+                .must()
+                .outcome
+            {
+                ReplayOutcomeV1::Failed(failure) => failure.code,
+                ReplayOutcomeV1::Complete { .. } => "complete".to_owned(),
+            }
+        })
+        .await
+        .must()
+        .ok_or("the host read the result")
+        .must()
+}
+
 #[tokio::test]
 async fn a_revoked_consent_stops_the_replay_and_its_reads() {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(LOCAL).must();
     let scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let fork = forked(&scene).await;
     let (app, gateway) = (&scene.served.app, &scene.served.gateway);
     let export = exported(app, "e-1").await;
-    let body = replay_of(&export, &scene.timeline);
+    let body = replay_of(&export, &fork);
     let id = export_id_of(&replay(app, "r-1", &body).await);
     let revoked = call(
         app,
@@ -514,10 +581,52 @@ async fn a_revoked_consent_stops_the_replay_and_its_reads() {
     assert_eq!(answer(&replay(app, "r-1", &body).await), denied);
     assert_eq!(answer(&replay(app, "r-2", &body).await), denied);
     assert_eq!(answer(&read(app, &id).await), denied);
-    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
+    // A read of the Fork's history would fail as `internal-safe-failure`.
+    let unreadable = gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            replay_read_bytes: 0,
+            ..ExportLimitsV1::SERVED
+        });
+    assert_eq!(handle(&unreadable, &id).await, ClaimOutcomeV1::Marked);
+    drop(unreadable);
+    assert_eq!(stored_failure(&scene).await, "revoked");
     assert_eq!(answer(&read(app, &id).await), denied);
     finish(&scene.served).await;
     drop(scene);
+}
+
+/// An unreadable trust state is retryable at admission, and one that revokes
+/// the profile refuses it for good.
+#[tokio::test]
+async fn an_admission_tells_an_unreadable_trust_state_from_a_revoked_profile() {
+    for revoked in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let scene = installed(scene(&directory).await, &deployment);
+        let app = &scene.served.app;
+        let export = exported(app, "e-1").await;
+        let expected = if revoked {
+            let digest = deployment.digest(Row::ReplayLocal);
+            deployment
+                .advance(|successor| revoke_digest(successor, digest))
+                .must();
+            (StatusCode::CONFLICT, json!("incompatible-profile"))
+        } else {
+            rusqlite::Connection::open(deployment.path())
+                .must()
+                .execute("DELETE FROM deployment_trust_audit", [])
+                .must();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("temporarily-unavailable"),
+            )
+        };
+        let body = replay_of(&export, &scene.timeline);
+        assert_eq!(answer(&replay(app, "r-1", &body).await), expected);
+        finish(&scene.served).await;
+        drop(scene);
+    }
 }
 
 /// A step that can't take the authority fence is repeated, then the Replay

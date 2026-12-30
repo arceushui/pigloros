@@ -450,3 +450,59 @@ fn a_loaded_seal_is_opened_erased_or_refused() {
         assert_eq!(refusal_text(export_loaded_seal(loaded)), "Internal");
     }
 }
+
+/// The `EXP1` member holds as many results as its limit allows, ascending by
+/// Timeline; the others are past the limit, and a member too large even
+/// without results is left out.
+#[test]
+fn records_past_the_member_limit_are_skipped_at_creation() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let mut timelines = [
+        owned_root(&mut host, actor, 1),
+        owned_root(&mut host, actor, 1),
+        owned_root(&mut host, actor, 1),
+    ];
+    timelines.sort();
+    let whole = admitted(&mut host, actor, ExportLimitsV1::SERVED);
+    let bytes = export_ok(member_bytes_of(&mut host, actor, whole.export_id, 4)).must();
+    let size = bytes.len();
+    let mut under = |key: &str, limit: usize| {
+        let limits = ExportLimitsV1 {
+            replay_records_bytes: limit,
+            ..ExportLimitsV1::SERVED
+        };
+        let commit = fresh_export_commit(actor, key, EVENTS);
+        let export = export_ok(admit_export(&mut host, &commit, &sealing(limits))).must();
+        let page = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+        let records = (page.member_count == 5)
+            .then(|| records_of(&mut host, actor, &export, 4));
+        (page.member_count, records)
+    };
+    let kept = |records: &ExportReplayRecordsV1| {
+        let skipped: Vec<_> = records
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.timeline_id, skipped.reason))
+            .collect();
+        let entries: Vec<_> = records
+            .entries
+            .iter()
+            .map(|entry| entry.timeline_id)
+            .collect();
+        (entries, skipped)
+    };
+
+    let past = ExportSkipReasonV1::PastLimit;
+    let (_, exact) = under("k-2", size);
+    assert_eq!(
+        exact.as_ref().map(&kept),
+        Some((timelines.to_vec(), vec![]))
+    );
+    let (_, short) = under("k-3", size - 1);
+    assert_eq!(
+        short.as_ref().map(&kept),
+        Some((timelines[..2].to_vec(), vec![(timelines[2], past)]))
+    );
+    assert_eq!(under("k-4", 0), (4, None));
+}

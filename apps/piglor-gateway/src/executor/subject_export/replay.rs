@@ -29,6 +29,7 @@ use pos_runtime::{
     MAX_EXPORT_SEALED_DATA_MEMBERS_V1,
 };
 use rand::RngExt as _;
+use ulid::Ulid;
 
 use super::{
     BuiltExportMemberV1, ExportBuiltRecordsV1, ExportLimitsV1, ExportMemberReadBackV1,
@@ -76,7 +77,12 @@ pub(super) fn seal_new_export(
         .filter(|_| export_can_seal(claim, built))
         .map(|release| {
             fold_export(host, claim, built, limits).and_then(|folded| {
-                commit_new_seal(host, claim.actor_entity_id, release.clone(), folded)
+                let seal = new_seal(release.clone(), folded);
+                let members: Vec<_> = built.iter().filter_map(export_replay_member).collect();
+                fit_export_seal(seal, &members, limits.replay_records_bytes)
+                    .map_or(Ok(None), |seal| {
+                        commit_new_seal(host, claim.actor_entity_id, &seal)
+                    })
             })
         })
         .transpose()
@@ -256,24 +262,73 @@ const fn export_fold_skip(error: &ExportTimelineResultErrorV1) -> ExportResult<E
     }
 }
 
-/// Store the seal of `folded` under a fresh ID and secret.
-///
-/// A seal too large to encode or store gives an export without one.
-fn commit_new_seal(
-    host: &mut ErasureExecutionHostV1,
-    actor: EntityId,
-    release: ExportReplayReleaseV1,
-    folded: FoldedExportV1,
-) -> ExportResult<Option<[u8; 16]>> {
-    let seal_id: [u8; 16] = rand::rng().random();
-    let seal = ExportSealV1::new(
+/// The seal of `folded` under a fresh secret.
+fn new_seal(release: ExportReplayReleaseV1, folded: FoldedExportV1) -> ExportSealV1 {
+    ExportSealV1::new(
         rand::rng().random(),
         release,
         folded.plugin_versions,
         folded.results,
         folded.skipped,
-    );
-    encode_export_seal_v1(&seal)
+    )
+}
+
+/// `seal` with only its first `kept` results; the others are past the limit.
+fn keep_export_results(seal: &ExportSealV1, kept: usize) -> ExportSealV1 {
+    let mut seal = seal.clone();
+    let cut = seal.results.split_off(kept);
+    seal.skipped
+        .extend(cut.iter().map(|result| ExportSkippedTimelineV1 {
+            timeline_id: result.timeline_id,
+            reason: ExportSkipReasonV1::PastLimit,
+        }));
+    seal.skipped.sort_by_key(|skipped| skipped.timeline_id);
+    seal
+}
+
+/// Whether the `EXP1` member of `seal` beside `members` is at most `limit`
+/// bytes.
+fn export_records_fit(seal: &ExportSealV1, members: &[ExportReplayMemberV1], limit: usize) -> bool {
+    // The export ID takes the same bytes whatever it is.
+    export_replay_records_v1(EventId::from_ulid(Ulid::nil()), Some(seal), members)
+        .and_then(|records| encode_export_replay_records_v1(&records))
+        .is_ok_and(|bytes| bytes.len() <= limit)
+}
+
+/// `seal` with as many results, ascending by Timeline, as its `EXP1` member
+/// holds in `limit` bytes, or `None` when not even the skipped ones fit.
+fn fit_export_seal(
+    seal: ExportSealV1,
+    members: &[ExportReplayMemberV1],
+    limit: usize,
+) -> Option<ExportSealV1> {
+    if export_records_fit(&seal, members, limit) {
+        return Some(seal);
+    }
+    let fits = |kept: usize| export_records_fit(&keep_export_results(&seal, kept), members, limit);
+    // The most results that fit are between `low`, which fits, and `high`.
+    let (mut low, mut high) = (0, seal.results.len());
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    fits(low).then(|| keep_export_results(&seal, low))
+}
+
+/// Store `seal` under a fresh ID.
+///
+/// A seal too large to encode or store gives an export without one.
+fn commit_new_seal(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    seal: &ExportSealV1,
+) -> ExportResult<Option<[u8; 16]>> {
+    let seal_id: [u8; 16] = rand::rng().random();
+    encode_export_seal_v1(seal)
         .ok()
         .and_then(|bytes| ExportSealDraftV1::try_new(seal_id, actor, bytes).ok())
         .map_or(Ok(None), |draft| {
