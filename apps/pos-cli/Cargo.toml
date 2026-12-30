@@ -61,6 +61,8 @@ pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", fea
   "hand-built-credentials",
 ] }
 pos-crypto = { path = "../../crates/pos-crypto" }
+# Judges the recorded client transcripts.
+pos-reference = { path = "../../crates/pos-reference" }
 
 # The ADR-136 acceptance tests include shared signing and key-less store
 # fixtures via #[path]. cargo-shear follows those module edges, so these
