@@ -1371,7 +1371,7 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
         ("DelayedDelivery", "DELAYED_DELIVERY", "delayed_delivery", "1bf521a4a1ff47ccf652d1ec9859c717b169412fde00e4ab3e743e9f8f31e653"),
         ("Pending", "PENDING", "pending", "592560cb9ec82f5a93945c0b04ec6ed38b5bf78215eca0dad8eb9730c2918479"),
         ("SuccessfulGetReleaseDelay", "SUCCESSFUL_GET_RELEASE_DELAY", "successful_get_release_delay", "0f53a843004fe73e87a7a0585d1a9d711fef8c72eefad5e679570e7df34b57cd"),
-        ("SuccessfulGetWritingDelay", "SUCCESSFUL_GET_WRITING_DELAY", "successful_get_writing_delay", "835d8dcc1fb948e541e4c05bed41ef528adbf6dbc9c48ef09e5f07a5a8f35b65"),
+        ("SuccessfulGetWritingDelay", "SUCCESSFUL_GET_WRITING_DELAY", "successful_get_writing_delay", "3d7a3f41718d1f9d9411f224bb7ae72c7e33c3dd39ab14aab6213eaa6595f978"),
         ("WithheldDelivery", "WITHHELD_DELIVERY", "withheld_delivery", "cd8dfa06a751630390ab12db964bb347862671a8b75fa31a214e8cd814ea841a"),
     ):
         asset = root / f"crates/pos-owner-bridge/assets/qualification/{filename}.html"
@@ -1891,7 +1891,7 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 
 
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '09ad1143b142c3a57ed4b534c33ebd0ec291ffbecdf39e5879c1247eb574cdb1',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '469ae5b467a37e86d127fc6fc13665f681dc2dc926e96fe8c68261bb8c5f48bf',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': 'cb1b4c9d619fdd1f4424458a8616ca8a8f615b82feb3a8675a619eac2ab7697c',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '817846763fdfcafff0b779934ec732e1b445b2d1f10ef9dd42d5ff911898a4ea',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': '70564a90c7176826d0e22124b6b3019f1494f1650cfe6b5bc198f4ef212045b8',
@@ -1927,11 +1927,11 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/ffi/events/resource.rs': '45a67ad7beb6d2fd518428e95f3b83f951ef26b8eace0b31cae52ef940c8315c',
     'crates/pos-owner-bridge-windows/src/ffi/events/control_fixture.rs': '7bccb277d733e1d1f1b57f2c678259ba511183e61f98be366ea7d6adaf91caa3',
     'crates/pos-owner-bridge-windows/src/ffi/events/control_denial.rs': '3fee8a9ea7609019c88fce323b9e5ecd8cadc372e69c14d477d1c4c66d235157',
-    'scripts/owner_bridge_assets.py': 'eaa6dac6ddded64b2976050d80fdfb0523bd77511f1307d36d00facfee4f7021',
+    'scripts/owner_bridge_assets.py': '90cc259039c129a8032a35ed3d3c9b26ea40aabae381fedb360d12b6cf42e5b6',
     'crates/pos-owner-bridge/assets/qualification/external.html': '45c476fa75fd4ac257c62148a1b288eb7f13ab411d371d8b8842eec48a9e96b4',
-    'crates/pos-owner-bridge/assets/qualification/manifest.json': '7ca9553412b01df90c31519a4a14350aaf33da7d5e87392a135f712ec7382fd1',
-    'crates/pos-owner-bridge/src/listener/fixture_assets.rs': '67733a32e8dc163531d22367da4e1245c47141610df0c9e2fd9a1679ae14c38c',
-    'crates/pos-owner-bridge/src/listener/fixtures.rs': 'f0ea46d42e1fd51b84048417f59b58403840caa0e7e699893ccae47f962bbfe8',
+    'crates/pos-owner-bridge/assets/qualification/manifest.json': '5d299b23aebe9955e8156dbcdd3d4ffc7ba4132ccbced94388177342113d986a',
+    'crates/pos-owner-bridge/src/listener/fixture_assets.rs': '9af1e2ea0b74f6e0e3d944cd6d2997d8af32910170e44068f56248423a58259a',
+    'crates/pos-owner-bridge/src/listener/fixtures.rs': 'd0ea2dded2d2c15649002f2828158c7b036f98d509bc943e1600b4715296ec02',
 }
 
 

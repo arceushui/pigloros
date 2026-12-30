@@ -63,8 +63,8 @@
       "response_sha256": "c3d699d408b115cae1823bfabebfddfea67b071a4a898580443c5fd0f4dc3a1a"
     },
     "successful_get_writing_delay": {
-      "html_sha256": "835d8dcc1fb948e541e4c05bed41ef528adbf6dbc9c48ef09e5f07a5a8f35b65",
-      "response_sha256": "3b4162f9fca0d6a658dd43a56d92d6ad7b8916873491941d530ea2f2b4bc2967"
+      "html_sha256": "3d7a3f41718d1f9d9411f224bb7ae72c7e33c3dd39ab14aab6213eaa6595f978",
+      "response_sha256": "3195a235e2aaf2540b46d30795f1c466201a6af738eb9f8d6c4b01ec2224479e"
     },
     "withheld_delivery": {
       "html_sha256": "cd8dfa06a751630390ab12db964bb347862671a8b75fa31a214e8cd814ea841a",

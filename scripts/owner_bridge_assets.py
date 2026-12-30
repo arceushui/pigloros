@@ -129,15 +129,16 @@ def successful_get_bootstrap(pause: str = "none") -> str:
     auth = digest(b"localhost") + b"\x05\x00\x00\x00\x01"
     r, s = ecdsa_signature_values(auth + digest(client))
     signature = ecdsa_der_signature(r, min(s, N - s))
-    # One adversarial variant holds the page after READY until the host wipes the
-    # reply, so the release window expires on a live page however slow the host
-    # is. It then drops the reply buffer, so it never rewrites the header. The
-    # time bound only ends a hung case. The other variant holds this getter after
-    # the core's real WRITING CAS, before bytes are encoded. Neither changes core
-    # bytes, host clocks, or normal G3 delivery.
+    # Two adversarial variants hold the page until the host acts, however slow it
+    # is; their time bound only ends a hung case. One holds it after READY until
+    # the host wipes the reply, so the release window expires on a live page, and
+    # then drops the reply buffer, so it never rewrites the header. The other
+    # holds this getter after the core's real WRITING CAS, before bytes are
+    # encoded, until the host moves the state on. Neither changes core bytes, host
+    # clocks, or normal G3 delivery.
     prelude = ""
     native = "function () { return window.chrome && window.chrome.webview; }"
-    if pause == "release":
+    if pause != "none":
         prelude = (
             "  var delivered = null;\n"
             "  function holdingPort() {\n"
@@ -168,8 +169,9 @@ def successful_get_bootstrap(pause: str = "none") -> str:
             "          });\n"
         ),
         "writing": (
-            "          var until = performance.now() + 1500;\n"
-            "          while (performance.now() < until) { /* declared writing delay */ }\n"
+            "          var words = new Int32Array(delivered, 0, 16);\n"
+            "          var hung = performance.now() + 300000;\n"
+            "          while (Atomics.load(words, 10) === 1 && performance.now() < hung) { /* declared writing delay */ }\n"
         ),
     }
     return (

@@ -1370,8 +1370,7 @@ fn native_interaction_cutpoints_outlive_fixture_readiness_ceiling() -> TestResul
         let mut fixture = Fixture::new_stepped(Path::new(&runtime), &root.0, number, profile);
         fixture.ceiling = Some(READINESS);
         let _zero_witness = ZeroWitness::arm();
-        let mut driver =
-            readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.now());
+        let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.now());
         let attempt = catch_unwind(AssertUnwindSafe(|| {
             drive(
                 &mut fixture,

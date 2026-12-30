@@ -43,7 +43,8 @@ pub enum FixtureProfile {
     /// the reply. Exercises release expiry and host zeroization of a nonzero
     /// reply.
     SuccessfulGetReleaseDelay,
-    /// Hold the getter for 1.5 s after the core enters `WRITING`, before encoding.
+    /// Hold the getter after the core enters `WRITING`, before encoding, until
+    /// the host moves the state on.
     /// Adversarial fault scheduling; never part of normal G3 delivery.
     SuccessfulGetWritingDelay,
     /// Retain real SDK events until teardown, exercising all real EMPTY retries.
