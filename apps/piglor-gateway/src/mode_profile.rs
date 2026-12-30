@@ -21,6 +21,7 @@
 //!     composition: unimplemented!(),
 //!     binding_epoch: unimplemented!(),
 //!     stale: Default::default(),
+//!     closure: None,
 //! };
 //! ```
 //!
@@ -58,6 +59,7 @@ use std::{
     },
 };
 
+use crate::bundle_closure::{verify_bundle_closure, BundleClosureErrorV1, VerifiedBundleClosureV1};
 use crate::origin_check::ListedHostV1;
 use ciborium::Value;
 use pos_core::{
@@ -66,7 +68,10 @@ use pos_core::{
 };
 use pos_runtime::ErasureExecutionHostV1;
 
-use gmp1::{Gmp1RecordV1, AIR_GAPPED_MODE_PROFILE_ID, AIR_GAPPED_NO_ROUTE, LOCAL_MODE_PROFILE_ID};
+use gmp1::{
+    Gmp1RecordV1, AIR_GAPPED_MODE_PROFILE_ID, AIR_GAPPED_NO_ROUTE, BUNDLE_CLOSURE_VERIFIED,
+    LOCAL_MODE_PROFILE_ID,
+};
 
 mod compiled {
     include!(concat!(env!("OUT_DIR"), "/gateway_mode_profiles.rs"));
@@ -95,7 +100,7 @@ const EPF1_EXPLICIT_ABSENT: u8 = 0x00;
 
 /// Closed failures of composing, binding and migrating a Gateway execution
 /// mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum GatewayModeErrorV1 {
     /// The `--profile` value names no compiled execution-mode profile.
     #[error("unknown gateway execution-mode profile")]
@@ -128,6 +133,16 @@ pub enum GatewayModeErrorV1 {
     /// network capability (ADR-135 §4).
     #[error("air-gapped-no-route refused the Air-Gapped mode: {0}")]
     NetworkPathPresent(AirGappedNoRouteDenialV1),
+    /// The execution mode declares `bundle-closure-verified` and `serve` named
+    /// no `--bundle` folder.
+    #[error("the Air-Gapped mode requires --bundle <folder>")]
+    BundleRequired,
+    /// `--bundle` was given to a mode that does not check a bundle.
+    #[error("only the Air-Gapped mode accepts --bundle")]
+    BundleRefused,
+    /// Startup predicate 7, `bundle-closure-verified`, refused the folder.
+    #[error(transparent)]
+    BundleClosure(#[from] BundleClosureErrorV1),
     /// The store refused or failed the binding operation.
     #[error("store execution-mode binding failed: {0}")]
     Store(#[from] pos_core::GatewayModeBindingErrorV1),
@@ -266,6 +281,8 @@ pub struct GatewayServeCompositionV1 {
     pub network_grants: BTreeSet<GatewayNetworkGrantV1>,
     /// The `--allowed-host` names the loopback listener also answers to.
     pub listed_hosts: BTreeSet<ListedHostV1>,
+    /// The `--bundle` folder of the Air-Gapped bundle closure.
+    pub bundle: Option<PathBuf>,
 }
 
 /// A GMP1 digest. It has no conversion to `pos_core::Hash`, `[u8; 32]` or any
@@ -414,9 +431,9 @@ pub(crate) fn installed_gateway_mode_profile_v1(
 /// Run the step-2 startup predicates of `id` before any lock or store.
 ///
 /// These are predicates 1 to 4, the pure configuration checks, and, for a
-/// profile that declares it, predicate 6 `air-gapped-no-route` over this
-/// process's `/proc/self` facts; they run before any lock, store, ledger or
-/// listener (ADR-134 §4, ADR-135 §4).
+/// profile that declares them, predicate 6 `air-gapped-no-route` over this
+/// process's `/proc/self` facts and predicate 7 `bundle-closure-verified` over
+/// the `--bundle` folder; they run before any lock, store, ledger or listener.
 ///
 /// # Errors
 /// Returns the first refused predicate.
@@ -426,16 +443,39 @@ pub fn verify_gateway_serve_composition_v1(
 ) -> Result<(), GatewayModeErrorV1> {
     installed_gateway_mode_profile_v1(id)
         .and_then(|profile| verify_predicates(&profile, composition))
+        .map(drop)
 }
 
 fn verify_predicates(
     profile: &GatewayModeProfileV1,
     composition: &GatewayServeCompositionV1,
-) -> Result<(), GatewayModeErrorV1> {
+) -> Result<Option<VerifiedBundleClosureV1>, GatewayModeErrorV1> {
     listeners_within_ingress(profile, composition)
         .and_then(|()| network_features_granted(profile, composition))
         .and_then(|()| no_network_ledger_source(composition))
         .and_then(|()| air_gapped_no_route(profile))
+        .and_then(|()| bundle_closure_verified(profile, composition.bundle.as_deref()))
+}
+
+/// Predicate 7: a profile that declares `bundle-closure-verified` runs only
+/// with a `bundle` folder that matches its manifest, and every other profile
+/// accepts none.
+fn bundle_closure_verified(
+    profile: &GatewayModeProfileV1,
+    bundle: Option<&Path>,
+) -> Result<Option<VerifiedBundleClosureV1>, GatewayModeErrorV1> {
+    let declared = profile
+        .record
+        .startup_predicates
+        .contains(&BUNDLE_CLOSURE_VERIFIED);
+    match (declared, bundle) {
+        (true, Some(folder)) => verify_bundle_closure(folder)
+            .map(Some)
+            .map_err(GatewayModeErrorV1::BundleClosure),
+        (true, None) => Err(GatewayModeErrorV1::BundleRequired),
+        (false, Some(_)) => Err(GatewayModeErrorV1::BundleRefused),
+        (false, None) => Ok(None),
+    }
 }
 
 /// Predicate 6: a profile that declares `air-gapped-no-route` runs only in a
@@ -454,7 +494,7 @@ fn air_gapped_no_route(profile: &GatewayModeProfileV1) -> Result<(), GatewayMode
     }
 }
 
-const fn refuse(refused: bool, error: GatewayModeErrorV1) -> Result<(), GatewayModeErrorV1> {
+fn refuse(refused: bool, error: GatewayModeErrorV1) -> Result<(), GatewayModeErrorV1> {
     if refused {
         Err(error)
     } else {
@@ -787,6 +827,7 @@ pub struct GatewayModeBindingV1 {
     composition: GatewayServeCompositionV1,
     binding_epoch: NonZeroU64,
     stale: Arc<GatewayModeStaleSignalV1>,
+    closure: Option<Arc<VerifiedBundleClosureV1>>,
 }
 
 impl fmt::Debug for GatewayModeBindingV1 {
@@ -809,7 +850,22 @@ impl GatewayModeBindingV1 {
             composition,
             binding_epoch,
             stale: Arc::default(),
+            closure: None,
         }
+    }
+
+    /// This binding with the bundle closure that predicate 7 verified.
+    fn holding(mut self, closure: Option<VerifiedBundleClosureV1>) -> Self {
+        self.closure = closure.map(Arc::new);
+        self
+    }
+
+    /// The digests of the verified bundle closure and of each of its files.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verified_closure(&self) -> Option<([u8; 32], &[[u8; 32]])> {
+        self.closure
+            .as_deref()
+            .map(|closure| (closure.manifest_digest, closure.member_digests.as_slice()))
     }
 
     /// The TCP bind the startup predicates verified; the listener binds it.
@@ -874,7 +930,7 @@ impl GatewayModeBindingV1 {
         authorization: crate::GatewayAuthorization,
     ) -> Result<crate::GatewayAuthorization, crate::GatewayError> {
         self.verify_host(host)
-            .map_err(binding_check_error)
+            .map_err(|error| binding_check_error(&error))
             .and_then(|()| {
                 authorization
                     .with_mode_binding(self)
@@ -960,8 +1016,12 @@ pub fn bind_gateway_mode_v1(
     host: &mut ErasureExecutionHostV1,
 ) -> Result<GatewayModeBindingV1, GatewayModeErrorV1> {
     installed_gateway_mode_profile_v1(id)
-        .and_then(|profile| verify_predicates(&profile, &composition).map(|()| profile))
-        .and_then(|profile| bind_verified(profile, composition, host))
+        .and_then(|profile| {
+            verify_predicates(&profile, &composition).map(|closure| (profile, closure))
+        })
+        .and_then(|(profile, closure)| {
+            bind_verified(profile, composition, host).map(|binding| binding.holding(closure))
+        })
 }
 
 /// Bind, attach or rotate `host`'s store to `profile`, whose predicates over
@@ -979,7 +1039,7 @@ fn bind_verified(
 /// another mode, or unbound, makes this handle stale (the process stops); a
 /// binding that cannot be read is an unavailable store, not a stale one.
 #[cfg(any(test, feature = "test-support"))]
-fn binding_check_error(error: GatewayModeErrorV1) -> crate::GatewayError {
+fn binding_check_error(error: &GatewayModeErrorV1) -> crate::GatewayError {
     match error {
         GatewayModeErrorV1::ModeMismatch
         | GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unbound) => {
@@ -1104,7 +1164,7 @@ fn compiled_profile_of(
 
 /// ADR-134 §4 and D6: a profile without network refuses a Local Principal
 /// whose grant `names_network`.
-const fn refuse_principal_network(
+fn refuse_principal_network(
     profile: &GatewayModeProfileV1,
     names_network: bool,
 ) -> Result<(), GatewayModeErrorV1> {
@@ -1126,9 +1186,7 @@ pub(crate) fn refuse_principal_network_v1(
 }
 
 /// Refuse an operation the Air-Gapped mode never composes.
-pub(crate) const fn refuse_air_gapped(
-    mode: GatewayModeProfileIdV1,
-) -> Result<(), GatewayModeErrorV1> {
+pub(crate) fn refuse_air_gapped(mode: GatewayModeProfileIdV1) -> Result<(), GatewayModeErrorV1> {
     refuse(
         matches!(mode, GatewayModeProfileIdV1::AirGapped),
         GatewayModeErrorV1::RefusedInMode,
@@ -1346,6 +1404,7 @@ pub(crate) fn test_binding(
             ledger_source: None,
             network_grants: grants.into_iter().collect(),
             listed_hosts: BTreeSet::new(),
+            bundle: None,
         },
     )
 }

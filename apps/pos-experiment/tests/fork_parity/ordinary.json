@@ -1,0 +1,15 @@
+{
+  "case": "society-areas-ordinary-fork",
+  "parent": {"timeline": 24832, "fork": 25088, "entity": 9, "cut_tick": 2, "cut_seq": 7},
+  "events": [
+    {"seq": 8, "event_type": "society.signal.area_a", "schema_version": 1, "payload": "a46964696d656e73696f6e6574727573746576616c7565f93400677375626a656374f6666f626a656374f6"},
+    {"seq": 9, "event_type": "society.signal.area_b", "schema_version": 1, "payload": "a46964696d656e73696f6e676f70696e696f6e6576616c7565f90000677375626a656374f6666f626a656374f6"},
+    {"seq": 10, "event_type": "society.signal.area_c", "schema_version": 1, "payload": "a46964696d656e73696f6e6765636f6e6f6d796576616c7565f90000677375626a656374f6666f626a656374f6"},
+    {"seq": 11, "event_type": "society.signal.area_a", "schema_version": 1, "payload": "a46964696d656e73696f6e6574727573746576616c7565f93400677375626a656374f6666f626a656374f6"},
+    {"seq": 12, "event_type": "society.signal.area_b", "schema_version": 1, "payload": "a46964696d656e73696f6e676f70696e696f6e6576616c7565f93000677375626a656374f6666f626a656374f6"},
+    {"seq": 13, "event_type": "society.signal.area_c", "schema_version": 1, "payload": "a46964696d656e73696f6e6765636f6e6f6d796576616c7565f90000677375626a656374f6666f626a656374f6"},
+    {"seq": 15, "event_type": "society.signal.area_a", "schema_version": 1, "payload": "a46964696d656e73696f6e6574727573746576616c7565f93400677375626a656374f6666f626a656374f6"},
+    {"seq": 16, "event_type": "society.signal.area_b", "schema_version": 1, "payload": "a46964696d656e73696f6e676f70696e696f6e6576616c7565f93000677375626a656374f6666f626a656374f6"},
+    {"seq": 17, "event_type": "society.signal.area_c", "schema_version": 1, "payload": "a46964696d656e73696f6e6765636f6e6f6d796576616c7565f92e00677375626a656374f6666f626a656374f6"}
+  ]
+}

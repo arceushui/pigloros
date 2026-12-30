@@ -146,9 +146,9 @@ fn drive(mode: GatewayModeProfileIdV1, host: &ServedHost) -> TestResult {
     export_and_erasure(&cli, &consent)
 }
 
-/// A client folder whose setup grants what the committed client's does and
-/// `timeline.create`, so that the actor owns a Timeline and its export has a data member
-/// beside the manifest.
+/// A client folder whose setup grants what the committed client's does, but no Fork or
+/// evidence operation, and `timeline.create`, so that the actor owns a Timeline and its export
+/// has a data member beside the manifest.
 fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
     let read = |folder: PathBuf| -> TestResult<Value> {
         Ok(serde_json::from_slice(&fs::read(
@@ -158,10 +158,12 @@ fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
     let stand_in = stand_in_client();
     let mut manifest = read(stand_in.clone())?;
     let mut committed = read(committed_client())?;
-    committed["operations"]
+    let operations = committed["operations"]
         .as_array_mut()
-        .ok_or("the operations of the client")?
-        .push(json!("timeline.create"));
+        .ok_or("the operations of the client")?;
+    let withheld = ["ensemble.create", "ensemble.read", "preview-evidence.read"];
+    operations.retain(|each| !withheld.iter().any(|name| each == name));
+    operations.push(json!("timeline.create"));
     for member in ["operations", "consents"] {
         manifest[member] = committed[member].take();
     }

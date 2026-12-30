@@ -144,6 +144,7 @@ fn bind_local_mode(
             ledger_source: None,
             network_grants: std::collections::BTreeSet::new(),
             listed_hosts: std::collections::BTreeSet::new(),
+            bundle: None,
         },
         host,
     )

@@ -134,8 +134,18 @@ impl Sources {
 
     /// [`Self::on`] with a room of `participants`.
     #[must_use]
-    pub fn of(mut host: ErasureExecutionHostV1, participants: Vec<RoomParticipantV1>) -> Self {
-        drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
+    pub fn of(host: ErasureExecutionHostV1, participants: Vec<RoomParticipantV1>) -> Self {
+        Self::in_mode(host, participants, GatewayModeProfileIdV1::Local)
+    }
+
+    /// [`Self::of`] on a store bound to `mode`.
+    #[must_use]
+    pub fn in_mode(
+        mut host: ErasureExecutionHostV1,
+        participants: Vec<RoomParticipantV1>,
+        mode: GatewayModeProfileIdV1,
+    ) -> Self {
+        drop(test_bound_host(&mut host, mode));
         let (room, stored) = create_room(&mut host, participants);
         let draft = EventDraft::new(
             EntityId::from_ulid(Ulid::from(0x0e_u128)),

@@ -25,7 +25,7 @@ import sys
 RUN_WEIGHT = 6
 # The planner does not cut a slice of this many mutants or fewer.
 MUTANTS_PER_SLICE = 10
-MAX_SHARDS = 16
+MAX_SHARDS = 24
 PACKAGE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # cargo-mutants 27.1.0 exits 0 with an empty stdout and one of these lines on
 # stderr when a diff selects nothing.
