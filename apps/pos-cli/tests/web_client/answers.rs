@@ -69,7 +69,7 @@ struct State {
 }
 
 pub(super) struct Stub {
-    address: SocketAddr,
+    pub(super) address: SocketAddr,
     state: Arc<State>,
 }
 

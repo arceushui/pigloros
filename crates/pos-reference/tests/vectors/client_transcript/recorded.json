@@ -1,0 +1,111 @@
+{
+ "format": "pigloros.client-transcript.v1",
+ "peer": "stand-in",
+ "truncated": false,
+ "exchanges": [
+  {
+   "n": 1,
+   "method": "GET",
+   "target": "/v1/session",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "2"
+     ]
+    ],
+    "body": "7b7d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 2,
+   "method": "POST",
+   "target": "/v1/me/exports",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "export-1"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "75"
+    ]
+   ],
+   "body": "7b22736368656d615f76657273696f6e223a312c22696e636c756465223a5b226576656e7473225d2c2265787465726e616c5f636f70795f61636b6e6f776c6564676564223a747275657d",
+   "answer": null,
+   "dropped": true
+  },
+  {
+   "n": 3,
+   "method": "POST",
+   "target": "/v1/me/exports",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "export-1"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "75"
+    ]
+   ],
+   "body": "7b22736368656d615f76657273696f6e223a312c22696e636c756465223a5b226576656e7473225d2c2265787465726e616c5f636f70795f61636b6e6f776c6564676564223a747275657d",
+   "answer": {
+    "status": 202,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "43"
+     ]
+    ],
+    "body": "7b22726571756573745f6964223a2230314a4330474154455741595739304558503052543030303031227d"
+   },
+   "dropped": false
+  }
+ ]
+}

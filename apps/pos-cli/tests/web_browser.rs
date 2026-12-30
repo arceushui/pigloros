@@ -24,6 +24,8 @@ mod late;
 pub mod rules;
 #[path = "web_client/sources.rs"]
 mod sources;
+#[path = "web_client/transcript_proxy.rs"]
+pub mod transcript_proxy;
 
 use std::{
     collections::BTreeSet,

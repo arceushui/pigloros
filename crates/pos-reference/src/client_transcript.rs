@@ -1,0 +1,1471 @@
+//! Offline check of a recorded client transcript and its canonical outcome.
+//!
+//! This module documents the encodings of the delegated client provider contract.
+//!
+//! # Transcript
+//!
+//! One JSON object with exactly these members; unknown members are refused:
+//!
+//! * `format`: `pigloros.client-transcript.v1`;
+//! * `peer`: `real-gateway` or `stand-in`;
+//! * `truncated`: `true` when the recorder could not record something in full;
+//! * `exchanges`: in the order the recorder forwarded them, one at a time. Each has `n`
+//!   (from 1, without gaps), `method`, `target` (path and query as sent), `headers` (pairs
+//!   of name and value, connection headers left out), `body` (lower-case hex), `answer`
+//!   (`null` when none reached the client, else `status`, `headers` and `body`) and
+//!   `dropped` (`true` when the recorder withheld the answer; then `answer` is `null`, and
+//!   at most one exchange says so).
+//!
+//! Limits: the file [`MAX_TRANSCRIPT_BYTES`], exchanges [`MAX_EXCHANGES`], each decoded
+//! body [`MAX_BODY_BYTES`], headers of one message [`MAX_HEADERS`], a header name
+//! [`MAX_HEADER_NAME_BYTES`], a header value [`MAX_HEADER_VALUE_BYTES`] and a target
+//! [`MAX_TARGET_BYTES`].
+//!
+//! # Fixture rules
+//!
+//! One JSON object with `format` `pigloros.client-fixture-rules.v1`, `peer`,
+//! `request_fields` (operation id to the JSON pointers of the request body that the outcome
+//! keeps), `drop` and `label` (member names that the outcome leaves out or renames) and
+//! `refused_reads` (`operation`, `status` and optional `code` of each refused read the case
+//! expects).
+//!
+//! # How exchanges are read
+//!
+//! A request is valid when its method, path, declared parameters and body pass the schemas
+//! of one served operation; an undeclared or repeated query parameter is refused. The
+//! actor is the `x-piglor-actor-entity` header. An `Idempotency-Key` keeps the exact bytes
+//! of its body, while the other rules compare a body as its JSON value. A key retries a
+//! request only where the operation declares it. Page cursors come from the `next_cursor`
+//! and `knowledge_next_cursor` members of successful answers. Events are read from
+//! successful `listEvents`, `submitAction` and `appendSignal` answers, and claim states
+//! from the `state` of a `GET` answer below status 400. A `GET` answered 400 or above is a
+//! refused read.
+//!
+//! # Canonical outcome
+//!
+//! Deterministic CBOR (map keys ordered by their encoded bytes, shortest number forms) of a
+//! map with these members. Its digest is the plain BLAKE3 of these bytes.
+//!
+//! * `format`: `pigloros.client-outcome.v1`;
+//! * `operations`: in first-attempt order, `operation`, then `status` and, for a problem,
+//!   `code`, or `unsettled: true`; `fields` maps each listed pointer to its value;
+//! * `events`: `event_type` with `payload`, or with `payload_hex` for an Event without a
+//!   decoded payload, ordered by sequence, then by the bytes of the entry with every
+//!   renamed value masked, then by Event id;
+//! * `claims`: `operation`, `of` (the index in `operations` of the first one whose answer
+//!   names the resource, else `null`), `state` and any `replay_claim`, ordered by `of`
+//!   (`null` last) and then by entry bytes;
+//! * `refused_reads`: each distinct `operation`, `status` and `code`, ordered by them.
+//!
+//! A renamed value becomes `label:N`, numbered from 1 by first appearance in the order
+//! above; a list is renamed element by element and `null` stays `null`.
+//!
+//! # Error codes
+//!
+//! [`TranscriptRejectionV1::code`] and [`TranscriptSetupErrorV1::code`] name every one.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use ciborium::value::Value as Cbor;
+use serde::Deserialize;
+use serde_json::{json, Map, Number, Value};
+
+use crate::evaluator_protocol::encode_with_limit;
+
+/// Largest transcript the checker reads.
+pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
+/// Most exchanges in one transcript.
+pub const MAX_EXCHANGES: usize = 4096;
+/// Largest decoded body of one request or answer.
+pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Most headers on one request or answer.
+pub const MAX_HEADERS: usize = 64;
+/// Longest header name.
+pub const MAX_HEADER_NAME_BYTES: usize = 256;
+/// Longest header value.
+pub const MAX_HEADER_VALUE_BYTES: usize = 8192;
+/// Longest request target.
+pub const MAX_TARGET_BYTES: usize = 8192;
+
+const TRANSCRIPT_FORMAT: &str = "pigloros.client-transcript.v1";
+const RULES_FORMAT: &str = "pigloros.client-fixture-rules.v1";
+const OUTCOME_FORMAT: &str = "pigloros.client-outcome.v1";
+const BODY_SCHEMA: &str = "/requestBody/content/application~1json/schema";
+
+/// Who the recorder talked to.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptPeerV1 {
+    /// A real Gateway.
+    RealGateway,
+    /// A stand-in that answers in place of a Gateway.
+    StandIn,
+}
+
+/// Why a transcript counts as not executed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranscriptUnavailableV1 {
+    /// The transcript does not have its format.
+    Unreadable,
+    /// The transcript ends early or says that its recorder left something out.
+    Truncated,
+    /// The transcript is over one of its limits.
+    OverLimit,
+}
+
+/// The rule a readable transcript breaks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranscriptRuleV1 {
+    /// The recorder talked to another kind of peer than the fixture names.
+    PeerMismatch,
+    /// A request names no operation the contract serves.
+    OperationNotServed,
+    /// A request is not valid under the contract.
+    InvalidRequest,
+    /// An `Idempotency-Key` carries another method, target, actor or body.
+    KeyReused,
+    /// An unsettled request is sent again without its key.
+    UnsettledResent,
+    /// A request answered `unsupported-version` is sent again.
+    UnsupportedVersionResent,
+    /// A page cursor that no earlier answer gave.
+    UnknownCursor,
+    /// A read is refused that the case does not expect.
+    UnexpectedRefusal,
+    /// An answer that should hold Events does not.
+    InvalidAnswer,
+    /// Two reads of one Event differ.
+    ConflictingEvent,
+}
+
+/// Why a transcript has no canonical outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranscriptRejectionV1 {
+    /// The case is non-executed.
+    Unavailable(TranscriptUnavailableV1),
+    /// The case fails at exchange `n`, or at no exchange when `n` is 0.
+    Fail {
+        /// The broken rule.
+        rule: TranscriptRuleV1,
+        /// The number of the exchange.
+        exchange: u64,
+    },
+}
+
+impl TranscriptRejectionV1 {
+    /// The stable error code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable(TranscriptUnavailableV1::Unreadable) => "transcript-unreadable",
+            Self::Unavailable(TranscriptUnavailableV1::Truncated) => "transcript-truncated",
+            Self::Unavailable(TranscriptUnavailableV1::OverLimit) => "transcript-over-limit",
+            Self::Fail { rule, .. } => match rule {
+                TranscriptRuleV1::PeerMismatch => "peer-mismatch",
+                TranscriptRuleV1::OperationNotServed => "operation-not-served",
+                TranscriptRuleV1::InvalidRequest => "invalid-request",
+                TranscriptRuleV1::KeyReused => "idempotency-key-reused",
+                TranscriptRuleV1::UnsettledResent => "unsettled-request-resent",
+                TranscriptRuleV1::UnsupportedVersionResent => "unsupported-version-resent",
+                TranscriptRuleV1::UnknownCursor => "unknown-cursor",
+                TranscriptRuleV1::UnexpectedRefusal => "unexpected-refusal",
+                TranscriptRuleV1::InvalidAnswer => "invalid-answer",
+                TranscriptRuleV1::ConflictingEvent => "conflicting-event",
+            },
+        }
+    }
+}
+
+/// An input of the checker itself that it cannot use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranscriptSetupErrorV1 {
+    /// The Gateway contract is unreadable or uses something the checker does not support.
+    Contract,
+    /// The fixture rules do not have their format.
+    Rules,
+}
+
+impl TranscriptSetupErrorV1 {
+    /// The stable error code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Contract => "contract-unsupported",
+            Self::Rules => "fixture-rules-invalid",
+        }
+    }
+}
+
+/// The fixture data that says how to judge one client case.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientFixtureRulesV1 {
+    format: String,
+    peer: TranscriptPeerV1,
+    request_fields: BTreeMap<String, Vec<String>>,
+    drop: BTreeSet<String>,
+    label: BTreeSet<String>,
+    refused_reads: Vec<RefusedRead>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefusedRead {
+    operation: String,
+    status: u16,
+    code: Option<String>,
+}
+
+impl ClientFixtureRulesV1 {
+    /// Read fixture rules.
+    ///
+    /// # Errors
+    /// Returns [`TranscriptSetupErrorV1::Rules`] when the bytes do not have the format.
+    pub fn parse(bytes: &[u8]) -> Result<Self, TranscriptSetupErrorV1> {
+        serde_json::from_slice::<Self>(bytes)
+            .ok()
+            .filter(|rules| rules.format == RULES_FORMAT)
+            .ok_or(TranscriptSetupErrorV1::Rules)
+    }
+
+    fn expects(&self, operation: &str, status: u16, code: Option<&str>) -> bool {
+        self.refused_reads.iter().any(|expected| {
+            expected.operation == operation
+                && expected.status == status
+                && expected.code.as_deref() == code
+        })
+    }
+}
+
+/// The pinned Gateway contract, as far as requests are judged against it.
+#[derive(Debug)]
+pub struct GatewayContractV1 {
+    document: Value,
+    schemas: BTreeMap<String, Value>,
+    operations: Vec<Operation>,
+    digest: [u8; 32],
+}
+
+#[derive(Debug)]
+struct Operation {
+    method: String,
+    segments: Vec<String>,
+    id: String,
+    served: bool,
+    parameters: Vec<Parameter>,
+    body: Option<RequestBody>,
+    basic: bool,
+}
+
+#[derive(Debug)]
+struct Parameter {
+    location: String,
+    name: String,
+    required: bool,
+    schema: Value,
+}
+
+#[derive(Debug)]
+struct RequestBody {
+    required: bool,
+    schema: Value,
+}
+
+impl GatewayContractV1 {
+    /// Read the `OpenAPI` description of the Gateway.
+    ///
+    /// # Errors
+    /// Returns [`TranscriptSetupErrorV1::Contract`] when the description is unreadable, or a
+    /// request schema of a served operation uses a keyword or pattern the checker lacks.
+    pub fn parse(bytes: &[u8]) -> Result<Self, TranscriptSetupErrorV1> {
+        Self::read(bytes).ok_or(TranscriptSetupErrorV1::Contract)
+    }
+
+    /// The BLAKE3 digest of the contract bytes.
+    #[must_use]
+    pub const fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let document: Value = serde_json::from_slice(bytes).ok()?;
+        let schemas = document
+            .pointer("/components/schemas")?
+            .as_object()?
+            .values()
+            .filter_map(|schema| {
+                Some((schema.get("$id")?.as_str()?.to_owned(), schema.clone()))
+            })
+            .collect();
+        let mut contract = Self {
+            schemas,
+            operations: Vec::new(),
+            digest: *blake3::hash(bytes).as_bytes(),
+            document,
+        };
+        contract.operations = contract.read_operations()?;
+        contract.all_supported().then_some(contract)
+    }
+
+    fn read_operations(&self) -> Option<Vec<Operation>> {
+        let mut operations = Vec::new();
+        for (path, item) in self.document.get("paths")?.as_object()? {
+            for (method, operation) in item.as_object()? {
+                operations.push(self.read_operation(path, method, operation)?);
+            }
+        }
+        Some(operations)
+    }
+
+    fn read_operation(&self, path: &str, method: &str, operation: &Value) -> Option<Operation> {
+        let parameters = operation
+            .get("parameters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|parameter| self.read_parameter(parameter))
+            .collect::<Option<_>>()?;
+        let body = match operation.get("requestBody") {
+            Some(body) => Some(RequestBody {
+                required: body.get("required") == Some(&Value::Bool(true)),
+                schema: operation.pointer(BODY_SCHEMA)?.clone(),
+            }),
+            None => None,
+        };
+        Some(Operation {
+            method: method.to_ascii_uppercase(),
+            segments: path.split('/').map(str::to_owned).collect(),
+            id: operation.get("operationId")?.as_str()?.to_owned(),
+            served: operation.get("x-pigloros-status") == Some(&json!("served")),
+            parameters,
+            body,
+            basic: operation.pointer("/security/0/ownTracksBasic").is_some(),
+        })
+    }
+
+    fn read_parameter(&self, parameter: &Value) -> Option<Parameter> {
+        let parameter = match parameter.get("$ref") {
+            Some(reference) => self.resolve(reference.as_str()?)?,
+            None => parameter,
+        };
+        Some(Parameter {
+            location: parameter.get("in")?.as_str()?.to_owned(),
+            name: parameter.get("name")?.as_str()?.to_owned(),
+            required: parameter.get("required") == Some(&Value::Bool(true)),
+            schema: parameter.get("schema")?.clone(),
+        })
+    }
+
+    fn resolve(&self, reference: &str) -> Option<&Value> {
+        reference.strip_prefix('#').map_or_else(
+            || self.schemas.get(reference),
+            |pointer| self.document.pointer(pointer),
+        )
+    }
+
+    fn all_supported(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        self.operations
+            .iter()
+            .filter(|operation| operation.served)
+            .all(|operation| {
+                operation
+                    .parameters
+                    .iter()
+                    .map(|parameter| &parameter.schema)
+                    .chain(operation.body.iter().map(|body| &body.schema))
+                    .all(|schema| self.supported(schema, &mut seen))
+            })
+    }
+
+    fn supported(&self, schema: &Value, seen: &mut BTreeSet<String>) -> bool {
+        match schema {
+            Value::Bool(_) => true,
+            Value::Object(keywords) => keywords
+                .iter()
+                .all(|(keyword, rule)| {
+                    self.keyword_supported(keyword, rule, seen)
+                }),
+            _ => false,
+        }
+    }
+
+    fn keyword_supported(&self, keyword: &str, rule: &Value, seen: &mut BTreeSet<String>) -> bool {
+        match keyword {
+            "$ref" => rule.as_str().is_some_and(|reference| {
+                let known = !seen.insert(reference.to_owned());
+                known || self.reference_supported(reference, seen)
+            }),
+            "pattern" => rule.as_str().and_then(pattern).is_some(),
+            "properties" => rule.as_object().is_some_and(|members| {
+                members.values().all(|schema| self.supported(schema, seen))
+            }),
+            "items" | "additionalProperties" | "not" => self.supported(rule, seen),
+            "allOf" | "prefixItems" => rule.as_array().is_some_and(|schemas| {
+                schemas.iter().all(|schema| self.supported(schema, seen))
+            }),
+            "type" | "const" | "enum" | "minimum" | "maximum" | "minLength" | "maxLength"
+            | "minItems" | "maxItems" | "uniqueItems" | "required" | "default" | "$id"
+            | "description" => true,
+            _ => false,
+        }
+    }
+
+    fn reference_supported(&self, reference: &str, seen: &mut BTreeSet<String>) -> bool {
+        let target = self.resolve(reference);
+        target.is_some_and(|schema| self.supported(schema, seen))
+    }
+
+    fn reference_holds(&self, reference: &Value, value: &Value) -> bool {
+        let target = reference.as_str().and_then(|name| self.resolve(name));
+        target.is_some_and(|schema| self.valid(schema, value))
+    }
+
+    fn valid(&self, schema: &Value, value: &Value) -> bool {
+        match schema {
+            Value::Object(keywords) => keywords
+                .iter()
+                .all(|(keyword, rule)| self.holds(schema, keyword, rule, value)),
+            other => other == &Value::Bool(true),
+        }
+    }
+
+    fn holds(&self, schema: &Value, keyword: &str, rule: &Value, value: &Value) -> bool {
+        match keyword {
+            "$ref" => self.reference_holds(rule, value),
+            "not" => !self.valid(rule, value),
+            "allOf" => list(rule).iter().all(|each| self.valid(each, value)),
+            "properties" | "additionalProperties" | "required" => value
+                .as_object()
+                .is_none_or(|members| self.object_holds(schema, keyword, rule, members)),
+            "items" | "prefixItems" | "minItems" | "maxItems" | "uniqueItems" => value
+                .as_array()
+                .is_none_or(|elements| self.array_holds(schema, keyword, rule, elements)),
+            _ => scalar_holds(keyword, rule, value),
+        }
+    }
+
+    fn object_holds(
+        &self,
+        schema: &Value,
+        keyword: &str,
+        rule: &Value,
+        members: &Map<String, Value>,
+    ) -> bool {
+        match keyword {
+            "required" => rule.as_array().is_some_and(|names| {
+                names.iter().all(|name| {
+                    name.as_str().is_some_and(|name| members.contains_key(name))
+                })
+            }),
+            "properties" => members.iter().all(|(name, member)| {
+                rule.get(name)
+                    .is_none_or(|schema| self.valid(schema, member))
+            }),
+            _ => members.iter().all(|(name, member)| {
+                schema
+                    .get("properties")
+                    .and_then(|named| named.get(name))
+                    .is_some()
+                    || self.valid(rule, member)
+            }),
+        }
+    }
+
+    fn array_holds(&self, schema: &Value, keyword: &str, rule: &Value, elements: &[Value]) -> bool {
+        match keyword {
+            "minItems" => bounded(elements.len(), rule, Ordering::Greater),
+            "maxItems" => bounded(elements.len(), rule, Ordering::Less),
+            "uniqueItems" => {
+                rule != &Value::Bool(true)
+                    || elements
+                        .iter()
+                        .enumerate()
+                        .all(|(index, element)| !elements[..index].contains(element))
+            }
+            "prefixItems" => rule.as_array().is_some_and(|schemas| {
+                schemas
+                    .iter()
+                    .zip(elements)
+                    .all(|(schema, element)| self.valid(schema, element))
+            }),
+            _ => {
+                let prefix = schema.get("prefixItems").and_then(Value::as_array);
+                elements
+                    .iter()
+                    .skip(prefix.map_or(0, Vec::len))
+                    .all(|element| self.valid(rule, element))
+            }
+        }
+    }
+
+    fn operation(&self, method: &str, path: &str) -> Option<(&Operation, Bound)> {
+        let segments: Vec<&str> = path.split('/').collect();
+        self.operations
+            .iter()
+            .filter(|operation| operation.served && operation.method == method)
+            .find_map(|operation| Some((operation, operation.bind(&segments)?)))
+    }
+
+    /// Judge one request against the contract.
+    fn judge(&self, request: &Recorded) -> Result<Judged<'_>, TranscriptRuleV1> {
+        let (path, query) = split_target(&request.target);
+        let route = self.operation(&request.method, path);
+        let (operation, bound) = route.ok_or(TranscriptRuleV1::OperationNotServed)?;
+        let body = serde_json::from_slice::<Value>(&request.body).ok();
+        let query = query_pairs(query);
+        let valid = query.as_ref().is_some_and(|query| {
+            self.parameters_valid(operation, request, &bound, query)
+                && self.body_valid(operation, request, body.as_ref())
+        });
+        if !valid {
+            return Err(TranscriptRuleV1::InvalidRequest);
+        }
+        let header = |name: &str| request.header(name).map(str::to_owned);
+        let declares_key = operation.declares("header", "Idempotency-Key");
+        let key = header("idempotency-key");
+        Ok(Judged {
+            operation,
+            retry_key: key.clone().filter(|_| declares_key),
+            key,
+            actor: header("x-piglor-actor-entity"),
+            query: query.unwrap_or_default(),
+            body,
+        })
+    }
+
+    fn parameters_valid(
+        &self,
+        operation: &Operation,
+        request: &Recorded,
+        bound: &[(String, String)],
+        query: &[(String, String)],
+    ) -> bool {
+        let declared = query.iter().enumerate().all(|(index, (name, _))| {
+            operation.declares("query", name)
+                && query[..index].iter().all(|(other, _)| other != name)
+        });
+        let mut parameters = operation.parameters.iter();
+        declared && parameters.all(|each| self.occurs(each, request, bound, query))
+    }
+
+    /// Whether the request carries one declared parameter as its schema asks.
+    fn occurs(
+        &self,
+        parameter: &Parameter,
+        request: &Recorded,
+        bound: &[(String, String)],
+        query: &[(String, String)],
+    ) -> bool {
+        let values: Vec<&str> = match parameter.location.as_str() {
+            "path" => values_of(bound, &parameter.name),
+            "query" => values_of(query, &parameter.name),
+            _ => request.headers_named(&parameter.name).collect(),
+        };
+        match values.as_slice() {
+            [] => !parameter.required,
+            [value] => self.parameter_valid(&parameter.schema, value),
+            _ => false,
+        }
+    }
+
+    fn parameter_valid(&self, schema: &Value, text: &str) -> bool {
+        let target = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| self.resolve(reference))
+            .unwrap_or(schema);
+        let value = if target.get("type") == Some(&json!("integer")) {
+            text.parse::<i64>().ok().map(Value::from)
+        } else {
+            Some(Value::from(text))
+        };
+        value.is_some_and(|value| self.valid(schema, &value))
+    }
+
+    fn body_valid(&self, operation: &Operation, request: &Recorded, body: Option<&Value>) -> bool {
+        let authorized = !operation.basic
+            || request
+                .header("authorization")
+                .is_some_and(|value| value.starts_with("Basic "));
+        let fits = match &operation.body {
+            None => request.body.is_empty(),
+            Some(expected) if request.body.is_empty() => !expected.required,
+            Some(expected) => {
+                let media = request.header("content-type").unwrap_or_default();
+                let media = media.split(';').next().unwrap_or_default().trim();
+                media.eq_ignore_ascii_case("application/json")
+                    && body.is_some_and(|body| self.valid(&expected.schema, body))
+            }
+        };
+        authorized && fits
+    }
+}
+
+/// The path parameters of a request, by name.
+type Bound = Vec<(String, String)>;
+
+fn values_of<'a>(pairs: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    pairs
+        .iter()
+        .filter(|(each, _)| each == name)
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+impl Operation {
+    fn declares(&self, location: &str, name: &str) -> bool {
+        let mut parameters = self.parameters.iter();
+        parameters.any(|each| each.location == location && each.name == name)
+    }
+
+    /// The path parameters, when `segments` has the shape of this operation's path.
+    fn bind(&self, segments: &[&str]) -> Option<Bound> {
+        if segments.len() != self.segments.len() {
+            return None;
+        }
+        let mut bound = Vec::new();
+        for (expected, segment) in self.segments.iter().zip(segments) {
+            match expected
+                .strip_prefix('{')
+                .and_then(|name| name.strip_suffix('}'))
+            {
+                Some(name) if !segment.is_empty() => {
+                    bound.push((name.to_owned(), percent_decode(segment)?));
+                }
+                _ if expected == segment => {}
+                _ => return None,
+            }
+        }
+        Some(bound)
+    }
+}
+
+/// The elements of a list, none for anything else.
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn scalar_holds(keyword: &str, rule: &Value, value: &Value) -> bool {
+    match keyword {
+        "type" => type_holds(rule, value),
+        "const" => rule == value,
+        "enum" => rule.as_array().is_some_and(|all| all.contains(value)),
+        "minimum" => value
+            .as_f64()
+            .is_none_or(|number| rule.as_f64().is_some_and(|least| number >= least)),
+        "maximum" => value
+            .as_f64()
+            .is_none_or(|number| rule.as_f64().is_some_and(|most| number <= most)),
+        "minLength" => within_length(value, rule, Ordering::Greater),
+        "maxLength" => within_length(value, rule, Ordering::Less),
+        "pattern" => matches_pattern(value, rule),
+        // The remaining keywords only describe.
+        _ => true,
+    }
+}
+
+/// Whether `value` has the type, or one of the types, that `rule` names.
+fn type_holds(rule: &Value, value: &Value) -> bool {
+    if rule.is_array() {
+        list(rule).iter().any(|name| has_type(name, value))
+    } else {
+        has_type(rule, value)
+    }
+}
+
+fn within_length(value: &Value, bound: &Value, allowed: Ordering) -> bool {
+    let length = value.as_str().map(|text| text.chars().count());
+    length.is_none_or(|length| bounded(length, bound, allowed))
+}
+
+fn matches_pattern(value: &Value, source: &Value) -> bool {
+    let matcher = source.as_str().and_then(pattern);
+    value
+        .as_str()
+        .is_none_or(|text| matcher.is_some_and(|matches| matches(text)))
+}
+
+/// Whether `count` equals the bound or lies on its `allowed` side.
+fn bounded(count: usize, bound: &Value, allowed: Ordering) -> bool {
+    bound.as_u64().is_some_and(|bound| {
+        let order = (count as u64).cmp(&bound);
+        order == Ordering::Equal || order == allowed
+    })
+}
+
+fn has_type(name: &Value, value: &Value) -> bool {
+    match name.as_str() {
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => value.is_string(),
+        Some("number") => value.is_number(),
+        Some("integer") => value.as_f64().is_some_and(|number| number.fract() == 0.0),
+        Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
+        _ => false,
+    }
+}
+
+type Matcher = fn(&str) -> bool;
+
+/// The matcher of one pattern of the contract.
+fn pattern(source: &str) -> Option<Matcher> {
+    let matcher: Matcher = match source {
+        r"^[a-z][a-z0-9_.-]*$" => |text| starts_lower(text, b"_.-"),
+        r"^[a-z][a-z0-9_.:-]*$" => |text| starts_lower(text, b"_.:-"),
+        r"^[!-~]+$" => visible_ascii,
+        r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$" => ulid,
+        r"^v1\.[0-9a-f]{64}\.[0-7][0-9A-HJKMNP-TV-Z]{25}\.[1-9][0-9]*$" => event_cursor,
+        r"^[^\u0000-\u001f\u007f-\u009f]+$" => {
+            |text| !text.is_empty() && !text.chars().any(char::is_control)
+        }
+        r"^[^\u0000-\u001f\u007f]+$" => {
+            |text| !text.is_empty() && !text.chars().any(|each| each.is_ascii_control())
+        }
+        r"^gateway-mode-" => |text| text.starts_with("gateway-mode-"),
+        r"^[a-z][a-z0-9]*(-[a-z0-9]+)*-v[1-9][0-9]*$" => versioned_slug,
+        r"^[0-9]+\.[0-9]+\.[0-9]+$" => semantic_version,
+        r"^[0-9a-f]{64}$" => digest_hex,
+        _ => return None,
+    };
+    Some(matcher)
+}
+
+const fn lower_or_digit(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+fn starts_lower(text: &str, punctuation: &[u8]) -> bool {
+    let allowed = |byte| lower_or_digit(byte) || punctuation.contains(&byte);
+    text.starts_with(|first: char| first.is_ascii_lowercase()) && text.bytes().all(allowed)
+}
+
+fn visible_ascii(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn ulid(text: &str) -> bool {
+    text.len() == 26
+        && text.starts_with(|first: char| ('0'..='7').contains(&first))
+        && text.bytes().all(|byte| {
+            byte.is_ascii_digit() || (byte.is_ascii_uppercase() && !b"ILOU".contains(&byte))
+        })
+}
+
+fn digest_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| hex_digit(byte).is_some())
+}
+
+fn positive_number(text: &str) -> bool {
+    !text.starts_with('0') && number(text)
+}
+
+fn number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn event_cursor(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    let ["v1", digest, id, sequence] = parts.as_slice() else {
+        return false;
+    };
+    digest_hex(digest) && ulid(id) && positive_number(sequence)
+}
+
+fn slug_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(lower_or_digit)
+}
+
+fn versioned_slug(text: &str) -> bool {
+    text.rsplit_once("-v").is_some_and(|(name, version)| {
+        positive_number(version)
+            && name.starts_with(|first: char| first.is_ascii_lowercase())
+            && name.split('-').all(slug_word)
+    })
+}
+
+fn semantic_version(text: &str) -> bool {
+    text.split('.').count() == 3 && text.split('.').all(number)
+}
+
+/// The value of a lower-case hex digit.
+const fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let pairs = text.as_bytes().chunks(2);
+    pairs
+        .map(|pair| match pair {
+            [high, low] => Some(hex_digit(*high)? * 16 + hex_digit(*low)?),
+            _ => None,
+        })
+        .collect()
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::new();
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let high = hex_digit(bytes.next()?.to_ascii_lowercase())?;
+            high * 16 + hex_digit(bytes.next()?.to_ascii_lowercase())?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn split_target(target: &str) -> (&str, &str) {
+    target.split_once('?').unwrap_or((target, ""))
+}
+
+fn query_pairs(query: &str) -> Option<Vec<(String, String)>> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = value.replace('+', " ");
+            Some((percent_decode(name)?, percent_decode(&value)?))
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transcript {
+    format: String,
+    peer: TranscriptPeerV1,
+    truncated: bool,
+    exchanges: Vec<Exchange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exchange {
+    n: u64,
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    answer: Option<Answer>,
+    dropped: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+/// One exchange with its bodies decoded.
+struct Recorded {
+    n: u64,
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    answer: Option<(u16, Vec<u8>)>,
+}
+
+impl Recorded {
+    fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(each, _)| each.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.headers_named(name).next()
+    }
+}
+
+const fn unavailable(reason: TranscriptUnavailableV1) -> TranscriptRejectionV1 {
+    TranscriptRejectionV1::Unavailable(reason)
+}
+
+fn within(holds: bool) -> Result<(), TranscriptRejectionV1> {
+    let over = unavailable(TranscriptUnavailableV1::OverLimit);
+    holds.then_some(()).ok_or(over)
+}
+
+fn headers_within(headers: &[(String, String)]) -> bool {
+    headers.len() <= MAX_HEADERS
+        && headers.iter().all(|(name, value)| {
+            name.len() <= MAX_HEADER_NAME_BYTES && value.len() <= MAX_HEADER_VALUE_BYTES
+        })
+}
+
+fn body_bytes(text: &str) -> Result<Vec<u8>, TranscriptRejectionV1> {
+    within(text.len() <= MAX_BODY_BYTES * 2)?;
+    let unreadable = unavailable(TranscriptUnavailableV1::Unreadable);
+    hex_bytes(text).ok_or(unreadable)
+}
+
+fn decode_exchange(exchange: Exchange) -> Result<Recorded, TranscriptRejectionV1> {
+    let short = exchange.target.len() <= MAX_TARGET_BYTES;
+    within(short && headers_within(&exchange.headers))?;
+    let answer = match exchange.answer {
+        Some(answer) => {
+            within(headers_within(&answer.headers))?;
+            Some((answer.status, body_bytes(&answer.body)?))
+        }
+        None => None,
+    };
+    Ok(Recorded {
+        n: exchange.n,
+        method: exchange.method,
+        target: exchange.target,
+        headers: exchange.headers,
+        body: body_bytes(&exchange.body)?,
+        answer,
+    })
+}
+
+/// Whether the numbering has no gap and at most one answer, a missing one, is dropped.
+fn well_formed(exchanges: &[Exchange]) -> bool {
+    let numbered = (1..).zip(exchanges).all(|(n, exchange)| exchange.n == n);
+    let dropped: Vec<&Exchange> = exchanges.iter().filter(|each| each.dropped).collect();
+    numbered && dropped.len() <= 1 && dropped.iter().all(|each| each.answer.is_none())
+}
+
+fn read_transcript(
+    bytes: &[u8],
+) -> Result<(TranscriptPeerV1, Vec<Recorded>), TranscriptRejectionV1> {
+    within(bytes.len() <= MAX_TRANSCRIPT_BYTES)?;
+    let transcript: Transcript = serde_json::from_slice(bytes).map_err(|error| {
+        unavailable(if error.is_eof() {
+            TranscriptUnavailableV1::Truncated
+        } else {
+            TranscriptUnavailableV1::Unreadable
+        })
+    })?;
+    if transcript.format != TRANSCRIPT_FORMAT || !well_formed(&transcript.exchanges) {
+        return Err(unavailable(TranscriptUnavailableV1::Unreadable));
+    }
+    if transcript.truncated {
+        return Err(unavailable(TranscriptUnavailableV1::Truncated));
+    }
+    within(transcript.exchanges.len() <= MAX_EXCHANGES)?;
+    let exchanges = transcript.exchanges.into_iter().map(decode_exchange);
+    Ok((transcript.peer, exchanges.collect::<Result<_, _>>()?))
+}
+
+/// A request that is valid under the contract.
+struct Judged<'a> {
+    operation: &'a Operation,
+    key: Option<String>,
+    /// The key, when the operation takes one.
+    retry_key: Option<String>,
+    actor: Option<String>,
+    query: Vec<(String, String)>,
+    body: Option<Value>,
+}
+
+/// Method, target, actor and body.
+type Identity = (String, String, Option<String>, Vec<u8>);
+
+struct Item {
+    operation: String,
+    fields: Vec<(String, Value)>,
+    settled: Option<(u16, Option<String>)>,
+    answer: Vec<u8>,
+}
+
+struct Event {
+    sequence: u64,
+    kind: String,
+    payload_hex: String,
+    payload: Option<Value>,
+}
+
+/// What the exchanges so far have established.
+#[derive(Default)]
+struct Run {
+    keys: BTreeMap<String, Identity>,
+    unsettled: BTreeMap<Identity, Option<String>>,
+    unsupported: BTreeSet<(String, String, Vec<u8>)>,
+    cursors: BTreeSet<String>,
+    retries: BTreeMap<(Identity, String), usize>,
+    items: Vec<Item>,
+    events: BTreeMap<String, Event>,
+    claims: BTreeMap<String, (String, String, Option<String>)>,
+    refused: BTreeSet<(String, u16, Option<String>)>,
+}
+
+/// What an answer says about its request.
+struct Answered {
+    status: u16,
+    body: Option<Value>,
+}
+
+impl Answered {
+    fn code(&self) -> Option<&str> {
+        self.body.as_ref()?.get("code")?.as_str()
+    }
+
+    fn settles(&self) -> bool {
+        let retryable = self.body.as_ref().and_then(|body| body.get("retryable"));
+        !matches!(self.status, 500 | 503 | 504) && retryable != Some(&Value::Bool(true))
+    }
+
+    const fn succeeded(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+}
+
+/// The body as compared between attempts: its JSON value when it is one.
+fn comparable(request: &Recorded, judged: &Judged<'_>) -> Vec<u8> {
+    judged.body.as_ref().map_or_else(
+        || request.body.clone(),
+        |body| body.to_string().into_bytes(),
+    )
+}
+
+impl Run {
+    fn apply(
+        &mut self,
+        rules: &ClientFixtureRulesV1,
+        request: &Recorded,
+        judged: &Judged<'_>,
+    ) -> Result<(), TranscriptRuleV1> {
+        let identity = (
+            request.method.clone(),
+            request.target.clone(),
+            judged.actor.clone(),
+            comparable(request, judged),
+        );
+        self.check_sending(request, judged, &identity)?;
+        let answered = request.answer.as_ref().map(|(status, body)| Answered {
+            status: *status,
+            body: serde_json::from_slice(body).ok(),
+        });
+        self.remember(judged, &identity, answered.as_ref());
+        if request.method == "GET" {
+            if let Some(answered) = &answered {
+                self.read(rules, request, judged, answered)?;
+            }
+        } else {
+            self.change(rules, request, judged, &identity, answered.as_ref());
+        }
+        match &answered {
+            Some(answered) if answered.succeeded() => self.observe(judged, answered),
+            _ => Ok(()),
+        }
+    }
+
+    /// The rules on sending a request at all.
+    fn check_sending(
+        &mut self,
+        request: &Recorded,
+        judged: &Judged<'_>,
+        identity: &Identity,
+    ) -> Result<(), TranscriptRuleV1> {
+        if let Some(key) = &judged.key {
+            let exact = (
+                identity.0.clone(),
+                identity.1.clone(),
+                identity.2.clone(),
+                request.body.clone(),
+            );
+            let first = self.keys.entry(key.clone());
+            if *first.or_insert_with(|| exact.clone()) != exact {
+                return Err(TranscriptRuleV1::KeyReused);
+            }
+        }
+        if let Some(pending) = self.unsettled.get(identity) {
+            if pending.is_none() || *pending != judged.retry_key {
+                return Err(TranscriptRuleV1::UnsettledResent);
+            }
+        }
+        let sent = (identity.0.clone(), identity.1.clone(), identity.3.clone());
+        if self.unsupported.contains(&sent) {
+            return Err(TranscriptRuleV1::UnsupportedVersionResent);
+        }
+        let known = judged.query.iter().all(|(name, value)| {
+            !matches!(name.as_str(), "cursor" | "knowledge_cursor") || self.cursors.contains(value)
+        });
+        known.then_some(()).ok_or(TranscriptRuleV1::UnknownCursor)
+    }
+
+    fn remember(&mut self, judged: &Judged<'_>, identity: &Identity, answered: Option<&Answered>) {
+        if answered.is_some_and(Answered::settles) {
+            self.unsettled.remove(identity);
+        } else {
+            self.unsettled
+                .insert(identity.clone(), judged.retry_key.clone());
+        }
+        if answered.and_then(Answered::code) == Some("unsupported-version") {
+            let sent = (identity.0.clone(), identity.1.clone(), identity.3.clone());
+            self.unsupported.insert(sent);
+        }
+    }
+
+    fn read(
+        &mut self,
+        rules: &ClientFixtureRulesV1,
+        request: &Recorded,
+        judged: &Judged<'_>,
+        answered: &Answered,
+    ) -> Result<(), TranscriptRuleV1> {
+        let operation = judged.operation.id.as_str();
+        if answered.status >= 400 {
+            let code = answered.code();
+            if !rules.expects(operation, answered.status, code) {
+                return Err(TranscriptRuleV1::UnexpectedRefusal);
+            }
+            let refused = (
+                operation.to_owned(),
+                answered.status,
+                code.map(str::to_owned),
+            );
+            self.refused.insert(refused);
+            return Ok(());
+        }
+        let body = answered.body.as_ref();
+        if let Some(state) = member_text(body, "state") {
+            let path = split_target(&request.target).0.to_owned();
+            let replay_claim = member_text(body, "replay_claim");
+            let claim = (operation.to_owned(), state, replay_claim);
+            self.claims.insert(path, claim);
+        }
+        Ok(())
+    }
+
+    fn change(
+        &mut self,
+        rules: &ClientFixtureRulesV1,
+        request: &Recorded,
+        judged: &Judged<'_>,
+        identity: &Identity,
+        answered: Option<&Answered>,
+    ) {
+        let retry = judged
+            .retry_key
+            .as_ref()
+            .map(|key| (identity.clone(), key.clone()));
+        let known = retry.as_ref().and_then(|retry| self.retries.get(retry));
+        let index = known.copied().unwrap_or(self.items.len());
+        if index == self.items.len() {
+            let operation = judged.operation.id.clone();
+            let listed = rules.request_fields.get(&operation).into_iter().flatten();
+            let fields = listed
+                .filter_map(|pointer| {
+                    let value = judged.body.as_ref()?.pointer(pointer)?;
+                    Some((pointer.clone(), value.clone()))
+                })
+                .collect();
+            self.items.push(Item {
+                operation,
+                fields,
+                settled: None,
+                answer: Vec::new(),
+            });
+            if let Some(retry) = retry {
+                self.retries.insert(retry, index);
+            }
+        }
+        if let Some(answered) = answered.filter(|answered| answered.settles()) {
+            let item = &mut self.items[index];
+            if item.settled.is_none() {
+                item.settled = Some((answered.status, answered.code().map(str::to_owned)));
+                item.answer = request
+                    .answer
+                    .iter()
+                    .flat_map(|(_, body)| body.clone())
+                    .collect();
+            }
+        }
+    }
+
+    /// Keep the cursors and Events a successful answer gives.
+    fn observe(
+        &mut self,
+        judged: &Judged<'_>,
+        answered: &Answered,
+    ) -> Result<(), TranscriptRuleV1> {
+        let body = answered.body.as_ref();
+        for name in ["next_cursor", "knowledge_next_cursor"] {
+            if let Some(cursor) = body.and_then(|body| body.get(name)?.as_str()) {
+                self.cursors.insert(cursor.to_owned());
+            }
+        }
+        let events: Vec<Option<&Value>> = match judged.operation.id.as_str() {
+            "listEvents" => match body.and_then(|body| body.get("events")?.as_array()) {
+                Some(events) => events.iter().map(Some).collect(),
+                None => return Err(TranscriptRuleV1::InvalidAnswer),
+            },
+            "submitAction" | "appendSignal" => vec![body],
+            _ => Vec::new(),
+        };
+        events.into_iter().try_for_each(|event| self.event(event))
+    }
+
+    fn event(&mut self, view: Option<&Value>) -> Result<(), TranscriptRuleV1> {
+        let read = view.and_then(read_event);
+        let (id, event) = read.ok_or(TranscriptRuleV1::InvalidAnswer)?;
+        let same = self.events.get(&id).is_none_or(|known| {
+            known.sequence == event.sequence
+                && known.kind == event.kind
+                && known.payload_hex == event.payload_hex
+                && known.payload == event.payload
+        });
+        if !same {
+            return Err(TranscriptRuleV1::ConflictingEvent);
+        }
+        self.events.insert(id, event);
+        Ok(())
+    }
+}
+
+fn member_text(object: Option<&Value>, name: &str) -> Option<String> {
+    object?.get(name)?.as_str().map(str::to_owned)
+}
+
+fn read_event(view: &Value) -> Option<(String, Event)> {
+    let event = Event {
+        sequence: view.get("seq")?.as_u64()?,
+        kind: member_text(Some(view), "event_type")?,
+        payload_hex: member_text(Some(view), "payload_hex")?,
+        payload: view.get("payload").cloned(),
+    };
+    Some((member_text(Some(view), "id")?, event))
+}
+
+/// Gives each renamed value its name.
+type Rename<'a> = dyn FnMut(&Value) -> Value + 'a;
+
+fn scrubbed(value: &Value, rules: &ClientFixtureRulesV1, rename: &mut Rename<'_>) -> Value {
+    match value {
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .filter_map(|(name, member)| {
+                    let member = scrubbed_member(name, member, rules, rename)?;
+                    Some((name.clone(), member))
+                })
+                .collect(),
+        ),
+        Value::Array(elements) => elements
+            .iter()
+            .map(|element| scrubbed(element, rules, rename))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+fn scrubbed_member(
+    name: &str,
+    value: &Value,
+    rules: &ClientFixtureRulesV1,
+    rename: &mut Rename<'_>,
+) -> Option<Value> {
+    if rules.drop.contains(name) {
+        None
+    } else if rules.label.contains(name) {
+        Some(renamed(value, rename))
+    } else {
+        Some(scrubbed(value, rules, rename))
+    }
+}
+
+fn renamed(value: &Value, rename: &mut Rename<'_>) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Array(elements) => elements
+            .iter()
+            .map(|element| renamed(element, rename))
+            .collect(),
+        other => rename(other),
+    }
+}
+
+fn canonical_number(number: &Number) -> Cbor {
+    let unsigned = number.as_u64().map(Cbor::from);
+    unsigned
+        .or_else(|| number.as_i64().map(Cbor::from))
+        .unwrap_or_else(|| Cbor::Float(number.as_f64().unwrap_or_default()))
+}
+
+/// The deterministic CBOR form of a JSON value.
+fn canonical(value: &Value) -> Cbor {
+    match value {
+        Value::Null => Cbor::Null,
+        Value::Bool(flag) => Cbor::Bool(*flag),
+        Value::Number(number) => canonical_number(number),
+        Value::String(text) => Cbor::Text(text.clone()),
+        Value::Array(elements) => Cbor::Array(elements.iter().map(canonical).collect()),
+        Value::Object(members) => {
+            let mut members: Vec<_> = members.iter().collect();
+            // A shorter text key has the smaller encoded bytes.
+            members.sort_by_key(|&(name, _)| (name.len(), name));
+            Cbor::Map(
+                members
+                    .into_iter()
+                    .map(|(name, member)| {
+                        (Cbor::Text(name.clone()), canonical(member))
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn canonical_bytes(value: &Value) -> Vec<u8> {
+    let encoded = encode_with_limit(&canonical(value), usize::MAX);
+    encoded.unwrap_or_default()
+}
+
+fn event_entry(event: &Event, rules: &ClientFixtureRulesV1, rename: &mut Rename<'_>) -> Value {
+    let (name, payload) = event.payload.as_ref().map_or_else(
+        || ("payload_hex", Value::from(event.payload_hex.as_str())),
+        |payload| ("payload", payload.clone()),
+    );
+    let mut entry = Map::new();
+    entry.insert("event_type".to_owned(), json!(event.kind));
+    let payload = scrubbed_member(name, &payload, rules, rename);
+    entry.extend(payload.map(|payload| (name.to_owned(), payload)));
+    Value::Object(entry)
+}
+
+fn operation_entry(item: &Item, rules: &ClientFixtureRulesV1, rename: &mut Rename<'_>) -> Value {
+    let mut entry = Map::new();
+    entry.insert("operation".to_owned(), json!(item.operation));
+    if item.settled.is_none() {
+        entry.insert("unsettled".to_owned(), Value::Bool(true));
+    }
+    if let Some((status, code)) = &item.settled {
+        entry.insert("status".to_owned(), json!(status));
+        entry.extend(code.iter().map(|code| ("code".to_owned(), json!(code))));
+    }
+    let fields: Map<String, Value> = item
+        .fields
+        .iter()
+        .filter_map(|(pointer, value)| {
+            let name = pointer.rsplit('/').next().unwrap_or_default();
+            let value = scrubbed_member(name, value, rules, rename)?;
+            Some((pointer.clone(), value))
+        })
+        .collect();
+    if !fields.is_empty() {
+        entry.insert("fields".to_owned(), Value::Object(fields));
+    }
+    Value::Object(entry)
+}
+
+impl Run {
+    fn claim_entries(&self) -> Vec<Value> {
+        let mut entries: Vec<(usize, Vec<u8>, Value)> = self
+            .claims
+            .iter()
+            .map(|(path, (operation, state, replay_claim))| {
+                let id = path.rsplit('/').next().unwrap_or_default().as_bytes();
+                let of = self.items.iter().position(|item| {
+                    item.answer.windows(id.len()).any(|window| window == id)
+                });
+                let mut entry = Map::new();
+                entry.insert("operation".to_owned(), json!(operation));
+                entry.insert("of".to_owned(), json!(of));
+                entry.insert("state".to_owned(), json!(state));
+                entry.extend(
+                    replay_claim
+                        .iter()
+                        .map(|claim| ("replay_claim".to_owned(), json!(claim))),
+                );
+                let entry = Value::Object(entry);
+                (of.unwrap_or(usize::MAX), canonical_bytes(&entry), entry)
+            })
+            .collect();
+        entries.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+        entries.into_iter().map(|(_, _, entry)| entry).collect()
+    }
+
+    fn outcome(&self, rules: &ClientFixtureRulesV1) -> Vec<u8> {
+        let mut labels: Vec<Value> = Vec::new();
+        let mut name_value = |value: &Value| {
+            let index = labels
+                .iter()
+                .position(|known| known == value)
+                .unwrap_or_else(|| {
+                    labels.push(value.clone());
+                    labels.len() - 1
+                });
+            json!(format!("label:{}", index + 1))
+        };
+        let operations: Vec<Value> = self
+            .items
+            .iter()
+            .map(|item| operation_entry(item, rules, &mut name_value))
+            .collect();
+        let mut ordered: Vec<(u64, Vec<u8>, &String, &Event)> = self
+            .events
+            .iter()
+            .map(|(id, event)| {
+                let masked = event_entry(event, rules, &mut |_| json!("label"));
+                (event.sequence, canonical_bytes(&masked), id, event)
+            })
+            .collect();
+        ordered.sort_by(|left, right| {
+            (left.0, &left.1, left.2).cmp(&(right.0, &right.1, right.2))
+        });
+        let events: Vec<Value> = ordered
+            .into_iter()
+            .map(|entry| event_entry(entry.3, rules, &mut name_value))
+            .collect();
+        let refused: Vec<Value> = self
+            .refused
+            .iter()
+            .map(|(operation, status, code)| {
+                json!({"operation": operation, "status": status, "code": code})
+            })
+            .collect();
+        canonical_bytes(&json!({
+            "format": OUTCOME_FORMAT,
+            "operations": operations,
+            "events": events,
+            "claims": self.claim_entries(),
+            "refused_reads": refused,
+        }))
+    }
+}
+
+/// Judge a transcript and give the bytes of its canonical outcome.
+///
+/// # Errors
+/// Returns [`TranscriptRejectionV1::Unavailable`] for a transcript that cannot be judged and
+/// [`TranscriptRejectionV1::Fail`] for one that breaks a rule.
+pub fn check_client_transcript_v1(
+    contract: &GatewayContractV1,
+    rules: &ClientFixtureRulesV1,
+    transcript: &[u8],
+) -> Result<Vec<u8>, TranscriptRejectionV1> {
+    let (peer, exchanges) = read_transcript(transcript)?;
+    if peer != rules.peer {
+        return Err(TranscriptRejectionV1::Fail {
+            rule: TranscriptRuleV1::PeerMismatch,
+            exchange: 0,
+        });
+    }
+    let mut run = Run::default();
+    for request in &exchanges {
+        contract
+            .judge(request)
+            .and_then(|judged| run.apply(rules, request, &judged))
+            .map_err(|rule| TranscriptRejectionV1::Fail {
+                rule,
+                exchange: request.n,
+            })?;
+    }
+    Ok(run.outcome(rules))
+}
