@@ -1,0 +1,31 @@
+{
+ "format": "pigloros.client-fixture-rules.v1",
+ "peer": "real-gateway",
+ "request_fields": {
+  "createTimeline": [
+   "/name"
+  ],
+  "createExport": [
+   "/include",
+   "/absent"
+  ],
+  "revokeConsent": [
+   "/consent_ref"
+  ]
+ },
+ "drop": [
+  "at"
+ ],
+ "label": [
+  "consent_ref",
+  "entity_id",
+  "list"
+ ],
+ "refused_reads": [
+  {
+   "operation": "getExport",
+   "status": 403,
+   "code": "revoked"
+  }
+ ]
+}

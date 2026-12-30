@@ -1,0 +1,509 @@
+{
+ "format": "pigloros.client-transcript.v1",
+ "peer": "real-gateway",
+ "truncated": false,
+ "exchanges": [
+  {
+   "n": 1,
+   "method": "GET",
+   "target": "/v1/session",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "35"
+     ]
+    ],
+    "body": "7b226964223a2230314a4330474154455741594631585456524541435430523030227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 2,
+   "method": "POST",
+   "target": "/v1/timelines",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "15"
+    ]
+   ],
+   "body": "7b226e616d65223a226d696e65227d",
+   "answer": {
+    "status": 201,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "58"
+     ]
+    ],
+    "body": "7b226964223a2230314a433047415445574159573954314d4531314e4530303031222c226e616d65223a226d696e65222c2268656164223a307d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 3,
+   "method": "POST",
+   "target": "/v1/timelines/01JC0GATEWAYW9T1ME11NE0001/signals",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "74"
+    ]
+   ],
+   "body": "7b22656e746974795f6964223a2230314a4330474154455741595739454e54315459303030303031222c2264696d656e73696f6e223a227472757374222c2276616c7565223a302e357d",
+   "answer": {
+    "status": 201,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "296"
+     ]
+    ],
+    "body": "7b226964223a2230314a43304741544557415957394556454e5430303030303032222c22656e74697479223a2230314a4330474154455741595739454e54315459303030303031222c226576656e745f74797065223a22736f63696574792e7369676e616c222c22736571223a322c227061796c6f6164223a7b2264696d656e73696f6e223a227472757374222c2276616c7565223a2d332c22726174696f223a302e352c226e6f6e65223a6e756c6c2c22666c6167223a747275652c22656e746974795f6964223a2230314a4330474154455741595739454e54315459303030303031222c226c697374223a5b2230314a4330474154455741595739454e54315459303030303031225d2c226174223a31377d2c227061796c6f61645f686578223a226130227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 4,
+   "method": "GET",
+   "target": "/v1/timelines/01JC0GATEWAYW9T1ME11NE0001/events?limit=1",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "276"
+     ]
+    ],
+    "body": "7b226576656e7473223a5b7b226964223a2230314a43304741544557415957394556454e5430303030303031222c22656e74697479223a2230314a4330474154455741595739454e54315459303030303031222c226576656e745f74797065223a2274696d656c696e652e63726561746564222c22736571223a312c227061796c6f61645f686578223a226130227d5d2c226e6578745f66726f6d5f736571223a322c226e6578745f637572736f72223a2276312e306130613061306130613061306130613061306130613061306130613061306130613061306130613061306130613061306130613061306130613061306130612e30314a433047415445574159573954314d4531314e45303030312e31227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 5,
+   "method": "GET",
+   "target": "/v1/timelines/01JC0GATEWAYW9T1ME11NE0001/events?cursor=v1.0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.01JC0GATEWAYW9T1ME11NE0001.1",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "349"
+     ]
+    ],
+    "body": "7b226576656e7473223a5b7b226964223a2230314a43304741544557415957394556454e5430303030303032222c22656e74697479223a2230314a4330474154455741595739454e54315459303030303031222c226576656e745f74797065223a22736f63696574792e7369676e616c222c22736571223a322c227061796c6f6164223a7b2264696d656e73696f6e223a227472757374222c2276616c7565223a2d332c22726174696f223a302e352c226e6f6e65223a6e756c6c2c22666c6167223a747275652c22656e746974795f6964223a2230314a4330474154455741595739454e54315459303030303031222c226c697374223a5b2230314a4330474154455741595739454e54315459303030303031225d2c226174223a31377d2c227061796c6f61645f686578223a226130227d5d2c226e6578745f66726f6d5f736571223a6e756c6c2c226e6578745f637572736f72223a6e756c6c7d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 6,
+   "method": "POST",
+   "target": "/v1/me/exports",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "export-1"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "75"
+    ]
+   ],
+   "body": "7b22736368656d615f76657273696f6e223a312c22696e636c756465223a5b226576656e7473225d2c2265787465726e616c5f636f70795f61636b6e6f776c6564676564223a747275657d",
+   "answer": null,
+   "dropped": true
+  },
+  {
+   "n": 7,
+   "method": "POST",
+   "target": "/v1/me/exports",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "export-1"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "75"
+    ]
+   ],
+   "body": "7b22736368656d615f76657273696f6e223a312c22696e636c756465223a5b226576656e7473225d2c2265787465726e616c5f636f70795f61636b6e6f776c6564676564223a747275657d",
+   "answer": {
+    "status": 202,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "103"
+     ]
+    ],
+    "body": "7b22726571756573745f6964223a2230314a4330474154455741595739304558503052543030303031222c226f7065726174696f6e5f75726c223a222f76312f6d652f6578706f7274732f30314a4330474154455741595739304558503052543030303031227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 8,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 503,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "51"
+     ]
+    ],
+    "body": "7b22636f6465223a2274656d706f726172696c792d756e617661696c61626c65222c22726574727961626c65223a747275657d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 9,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": null,
+   "dropped": false
+  },
+  {
+   "n": 10,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "20"
+     ]
+    ],
+    "body": "7b227374617465223a2261646d6974746564227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 11,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "43"
+     ]
+    ],
+    "body": "7b227374617465223a226578706f72746564222c227265706c61795f636c61696d223a226578616374227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 12,
+   "method": "POST",
+   "target": "/v1/me/consent-revocations",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "revoke-1"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "44"
+    ]
+   ],
+   "body": "7b22636f6e73656e745f726566223a2230314a43304741544557415957393043304e53454e5430303032227d",
+   "answer": {
+    "status": 201,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "19"
+     ]
+    ],
+    "body": "7b227374617465223a227265766f6b6564227d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 13,
+   "method": "POST",
+   "target": "/v1/me/exports",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "export-2"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "75"
+    ]
+   ],
+   "body": "7b22736368656d615f76657273696f6e223a312c22696e636c756465223a5b226576656e7473225d2c2265787465726e616c5f636f70795f61636b6e6f776c6564676564223a747275657d",
+   "answer": {
+    "status": 403,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "36"
+     ]
+    ],
+    "body": "7b22636f6465223a227265766f6b6564222c22726574727961626c65223a66616c73657d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 14,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
+    "status": 403,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "36"
+     ]
+    ],
+    "body": "7b22636f6465223a227265766f6b6564222c22726574727961626c65223a66616c73657d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 15,
+   "method": "POST",
+   "target": "/v1/me/erasures",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ],
+    [
+     "Idempotency-Key",
+     "erase-1"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "Content-Length",
+     "59"
+    ]
+   ],
+   "body": "7b2273636f7065223a22707269766174652d7375626a6563742d64617461222c22696d706163745f61636b6e6f776c6564676564223a747275657d",
+   "answer": null,
+   "dropped": false
+  }
+ ]
+}
