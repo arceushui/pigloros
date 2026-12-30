@@ -16,6 +16,8 @@ pub mod answers;
 pub mod cdp;
 #[path = "web_client/clean_room.rs"]
 mod clean_room;
+#[path = "web_client/comparison.rs"]
+mod comparison;
 #[path = "web_client/journey.rs"]
 mod journey;
 #[path = "web_client/late.rs"]

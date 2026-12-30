@@ -275,6 +275,23 @@ td {
   overflow-wrap: anywhere;
 }
 
+/* The two Forks of a comparison stand side by side where there is room. */
+.forks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.forks > section {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.compared,
+.evidence {
+  overflow-x: auto;
+}
+
 .stage {
   width: 100%;
   max-width: 40rem;
