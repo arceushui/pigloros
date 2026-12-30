@@ -1346,28 +1346,27 @@ fn draft_bundle_validator_checks_collection_and_revocation_bounds() -> TestResul
     );
 
     let template_option = base_bundle["option_spec_drafts"][0].clone();
-    let make_options = |count: usize| -> Vec<JsonValue> {
-        (0..count)
-            .map(|index| {
-                let mut item = template_option.clone();
-                item["key"] = json!(format!("opt_{index}"));
-                item
-            })
-            .collect()
-    };
 
     let mut max_options = base_bundle.clone();
-    max_options["option_spec_drafts"] = JsonValue::Array(make_options(8));
+    max_options["option_spec_drafts"] = JsonValue::Array(vec![template_option.clone(); 8]);
     assert!(validate_draft_bundle(&max_options, None).is_ok());
 
     let mut over_options = base_bundle.clone();
-    over_options["option_spec_drafts"] = JsonValue::Array(make_options(9));
+    over_options["option_spec_drafts"] = JsonValue::Array(vec![template_option; 9]);
     assert_code(
         validate_draft_bundle(&over_options, None),
         "schema-validation-failed",
     );
 
-    let mut revoked_conflict = ctx.clone();
+    let mut unlisted_consent = base_bundle.clone();
+    unlisted_consent["scenario_room_draft"]["descriptor"]["privacy_export_ref"] =
+        json!(CONSENT_HIGH);
+    assert_code(
+        validate_draft_bundle(&unlisted_consent, Some(&ctx)),
+        "schema-validation-failed",
+    );
+
+    let mut revoked_conflict = ctx;
     revoked_conflict.consents.push(SessionConsent {
         consent_ref: CONSENT_LOW.to_owned(),
         state: "revoked".to_owned(),
