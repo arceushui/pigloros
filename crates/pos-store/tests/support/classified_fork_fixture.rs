@@ -71,7 +71,7 @@ pub const WRITTEN_ROWS_SQL: [&str; 9] = [
     "SELECT count(*) FROM counterfactual_artifacts WHERE fork_id = ?1",
     "SELECT count(*) FROM counterfactual_dependency_records WHERE timeline_id = ?1",
     "SELECT count(*) FROM counterfactual_dependency_nodes WHERE timeline_id = ?1",
-    "SELECT count(*) FROM counterfactual_dependency_edges WHERE timeline_id = ?1",
+    "SELECT count(*) FROM counterfactual_dependency_edge_blocks WHERE timeline_id = ?1",
 ];
 
 /// The names of every table of one `SQLite` database, in a stable order.

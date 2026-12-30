@@ -64,12 +64,13 @@ const ROOT: RecordedDependencyClassV1 = RecordedDependencyClassV1::InterventionA
 const FIRST_TICK: u64 = 17;
 /// Every column of a node row, in table order.
 const NODE_COLUMNS: &str = "timeline_id, generation, tick, scheduler_position, owner_id,
-    output_ordinal, schema_id, artifact_digest, class, origin, sealed, record_tick, record_position";
+    output_ordinal, schema_id, artifact_digest, class, origin, sealed, record_tick, record_position,
+    first_edge, edge_count";
 /// Faults that fail one insert of a record.
 const RECORD_FAULTS: [&str; 3] = [
     "BEFORE INSERT ON counterfactual_dependency_records",
     "BEFORE INSERT ON counterfactual_dependency_nodes",
-    "BEFORE INSERT ON counterfactual_dependency_edges",
+    "BEFORE INSERT ON counterfactual_dependency_edge_blocks",
 ];
 
 fn hex(bytes: &[u8]) -> String {
@@ -262,12 +263,12 @@ fn written_rows(path: &Path, fork: TimelineId) -> [i64; 4] {
     .map(|sql| scalar(path, sql, fork))
 }
 
-/// Dependency rows of one Timeline: Tick records, nodes, then edges.
+/// Dependency rows of one Timeline: Tick records, nodes, then edge blocks.
 fn recorded_rows(path: &Path, timeline: TimelineId) -> RecordedCounts {
     [
         "SELECT count(*) FROM counterfactual_dependency_records WHERE timeline_id = ?1",
         "SELECT count(*) FROM counterfactual_dependency_nodes WHERE timeline_id = ?1",
-        "SELECT count(*) FROM counterfactual_dependency_edges WHERE timeline_id = ?1",
+        "SELECT count(*) FROM counterfactual_dependency_edge_blocks WHERE timeline_id = ?1",
     ]
     .map(|sql| scalar(path, sql, timeline))
 }
@@ -919,7 +920,8 @@ fn node_copy(verb: &str, tick: &str, digest: &str) -> String {
     format!(
         "{verb} INTO counterfactual_dependency_nodes ({NODE_COLUMNS})
          SELECT timeline_id, generation, {tick}, scheduler_position, owner_id, output_ordinal,
-                schema_id, {digest}, class, origin, sealed, record_tick, record_position
+                schema_id, {digest}, class, origin, sealed, record_tick, record_position,
+                first_edge, edge_count
          FROM counterfactual_dependency_nodes LIMIT 1"
     )
 }
@@ -932,8 +934,8 @@ fn c4_the_database_refuses_repeated_keys_and_replacements() {
     let same_digest = node_copy("INSERT", "tick + 100", "artifact_digest");
     let replacing = node_copy("INSERT OR REPLACE", "tick", "randomblob(32)");
     let replace_digest = node_copy("INSERT OR REPLACE", "tick + 100", "artifact_digest");
-    let same_edge = "INSERT INTO counterfactual_dependency_edges
-                     SELECT * FROM counterfactual_dependency_edges";
+    let same_block = "INSERT INTO counterfactual_dependency_edge_blocks
+                      SELECT * FROM counterfactual_dependency_edge_blocks";
     let same_record = "INSERT INTO counterfactual_dependency_records
                        SELECT * FROM counterfactual_dependency_records";
     let refused_inserts = [
@@ -941,7 +943,7 @@ fn c4_the_database_refuses_repeated_keys_and_replacements() {
         same_digest.as_str(),
         replacing.as_str(),
         replace_digest.as_str(),
-        same_edge,
+        same_block,
         same_record,
     ];
     for sql in refused_inserts {
@@ -951,7 +953,7 @@ fn c4_the_database_refuses_repeated_keys_and_replacements() {
     for (guard, sql) in [
         ("nodes_key_not_replaced", same_position.as_str()),
         ("nodes_digest_not_replaced", same_digest.as_str()),
-        ("edges_not_replaced", same_edge),
+        ("edge_blocks_not_replaced", same_block),
         ("records_monotonic", same_record),
     ] {
         let drop_guard = format!("DROP TRIGGER IF EXISTS counterfactual_dependency_{guard};");
@@ -1287,23 +1289,31 @@ const NODE_CORRUPTIONS: [&str; 11] = [
     "sealed = X'00'",
 ];
 
-const EDGE_CORRUPTIONS: [&str; 7] = [
-    "sealed = X'00'",
+/// Corrupt one column of the sample edge's block: its sealed edges and the
+/// names that find it.
+const BLOCK_CORRUPTIONS: [&str; 3] = ["sealed = X'00'", "record_tick = 9", "block = 1"];
+
+/// Corrupt one column of the sample edge's consumer node `b`, which an edge
+/// page reads to find and check the edge.
+const CONSUMER_CORRUPTIONS: [&str; 12] = [
     "tick = -1",
     "owner_id = ''",
     "scheduler_position = 4294967296",
-    "consumer_schema_id = 0",
-    "consumer_schema_id = 8",
-    "source_digest = zeroblob(32)",
+    "schema_id = 0",
+    "schema_id = 8",
+    "artifact_digest = X'00'",
+    "artifact_digest = zeroblob(32)",
+    "record_tick = 9",
+    "first_edge = 1",
+    "first_edge = -1",
+    "edge_count = 2",
+    "edge_count = -1",
 ];
 
 /// Corrupt values of a node's record: its input digests, then its provenance
 /// digest.
 const NODE_VALUE_CORRUPTIONS: [(usize, &[u8]); 4] =
     [(1, &[0; 32]), (1, &[0]), (0, &[0]), (0, &[0; 32])];
-
-/// Corrupt values of an edge's record: its consumer digest, then its bytes.
-const EDGE_VALUE_CORRUPTIONS: [(usize, &[u8]); 3] = [(1, &[0]), (0, &[0]), (0, &[0; 32])];
 
 /// Replace one of the two values of the record that `filter` selects in
 /// `table`. The fixture's Timelines are unowned, so the record is in clear.
@@ -1364,10 +1374,10 @@ fn c8_corrupted_stored_rows_read_back_as_corrupt_state() {
         );
         assert_eq!(ok(edges(&store, fork_scope(fork, 1), 5)).len(), 1);
     }
-    for assignment in EDGE_CORRUPTIONS {
+    for assignment in BLOCK_CORRUPTIONS {
         let fixture = recorded_fixture();
         let fork = fixture.fork;
-        corrupt(&fixture.path, "edges", assignment, "");
+        corrupt(&fixture.path, "edge_blocks", assignment, "");
         let store = open(&fixture.path);
         assert_eq!(
             err(edges(&store, fork_scope(fork, 1), 5)),
@@ -1376,15 +1386,33 @@ fn c8_corrupted_stored_rows_read_back_as_corrupt_state() {
         );
         assert_eq!(ok(nodes(&store, fork_scope(fork, 1), 5)).len(), 2);
     }
-    for (column, value) in EDGE_VALUE_CORRUPTIONS {
+    for assignment in CONSUMER_CORRUPTIONS {
         let fixture = recorded_fixture();
         let fork = fixture.fork;
-        corrupt_value(&fixture.path, "edges", column, value, "");
+        corrupt(&fixture.path, "nodes", assignment, "WHERE owner_id = 'b'");
         let store = open(&fixture.path);
         assert_eq!(
             err(edges(&store, fork_scope(fork, 1), 5)),
             StoreError::CorruptState,
-            "{column} {value:?}"
+            "{assignment}"
+        );
+    }
+    // A block that isn't a list of edges, one that lists too few, and one whose
+    // edge is not one.
+    for block in [
+        vec![0],
+        encode_row_values_v1(&[]),
+        encode_row_values_v1(&[&[0]]),
+    ] {
+        let fixture = recorded_fixture();
+        let fork = fixture.fork;
+        let assignment = format!("sealed = X'{}'", hex(&block));
+        corrupt(&fixture.path, "edge_blocks", &assignment, "");
+        let store = open(&fixture.path);
+        assert_eq!(
+            err(edges(&store, fork_scope(fork, 1), 5)),
+            StoreError::CorruptState,
+            "{block:?}"
         );
         assert_eq!(ok(nodes(&store, fork_scope(fork, 1), 5)).len(), 2);
     }
@@ -1940,7 +1968,7 @@ fn c12_deleting_a_parent_timeline_purges_its_prefix_rows() {
 
 /// Direct deletes and updates that no purge marker authorizes.
 const DEPENDENCY_DELETES: [&str; 3] = [
-    "DELETE FROM counterfactual_dependency_edges",
+    "DELETE FROM counterfactual_dependency_edge_blocks",
     "DELETE FROM counterfactual_dependency_nodes",
     "DELETE FROM counterfactual_dependency_records",
 ];
@@ -1948,7 +1976,7 @@ const DEPENDENCY_UPDATES: [&str; 4] = [
     "UPDATE counterfactual_dependency_records SET node_count = 0",
     "UPDATE counterfactual_dependency_nodes SET schema_id = 8",
     "UPDATE counterfactual_dependency_nodes SET timeline_id = 'moved'",
-    "UPDATE counterfactual_dependency_edges SET consumer_schema_id = 8",
+    "UPDATE counterfactual_dependency_edge_blocks SET block = 8",
 ];
 
 #[test]
@@ -1985,7 +2013,7 @@ fn c12_only_a_marked_purge_passes_the_dependency_guards() {
 
     let scoped = format!(
         "BEGIN; {mark}
-         DELETE FROM counterfactual_dependency_edges WHERE timeline_id = '{fork}';
+         DELETE FROM counterfactual_dependency_edge_blocks WHERE timeline_id = '{fork}';
          DELETE FROM counterfactual_dependency_nodes WHERE timeline_id = '{fork}';
          DELETE FROM counterfactual_dependency_records WHERE timeline_id = '{fork}';
          DELETE FROM counterfactual_purge_fence;
@@ -1999,7 +2027,7 @@ fn c12_only_a_marked_purge_passes_the_dependency_guards() {
 
 /// Faults that fail one dependency statement of the delete transaction.
 const DEPENDENCY_DELETE_FAULTS: [&str; 3] = [
-    "BEFORE DELETE ON counterfactual_dependency_edges",
+    "BEFORE DELETE ON counterfactual_dependency_edge_blocks",
     "BEFORE DELETE ON counterfactual_dependency_nodes",
     "BEFORE DELETE ON counterfactual_dependency_records",
 ];
@@ -2200,7 +2228,7 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
         ),
         ("nodes", "CHECK (class BETWEEN 0 AND 4), "),
         ("nodes", "CHECK ((generation = -1) = (origin = 0)), "),
-        ("edges", "CHECK (length(source_digest) IN (32, 48)), "),
+        ("edge_blocks", "CHECK (record_tick >= 0), "),
         ("records", "CHECK (node_count >= 0), "),
         ("commit_ranges", "CHECK (last_seq >= first_seq), "),
         ("event_nodes", "UNIQUE (timeline_id, artifact_digest), "),
@@ -2224,7 +2252,7 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
     let tables = [
         "records",
         "nodes",
-        "edges",
+        "edge_blocks",
         "commit_ranges",
         "event_nodes",
         "fold_heads",
@@ -2250,7 +2278,7 @@ fn c14_a_file_without_the_dependency_tables_fails_closed_read_only() {
         &fixture.path,
         "DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",
@@ -2283,7 +2311,7 @@ fn c14_a_pre_schema_file_reads_dependencies_as_not_found() {
          DROP TABLE counterfactual_purge_fence;
          DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",

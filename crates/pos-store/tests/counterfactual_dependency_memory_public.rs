@@ -17,7 +17,7 @@ use pos_core::counterfactual_store::test_fixtures::{
     assert_ok, class_row, collect_rows, coord, coord_at, draft, edge_row as edge, err, facts,
     fork_scope, frontier_frame, hash, hash_field, id_field, indexed_hash, invalidation_frame,
     invalidation_middle, ok, prefix_scope, provisional_row, record_of as record, request,
-    typed_draft, uint,
+    typed_draft, uint, wide_record,
 };
 use pos_core::{
     CounterfactualBasisV1, CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
@@ -294,6 +294,22 @@ fn c1_a_record_commits_with_the_tick_and_reads_return_it() {
     assert_eq!(later, Ok(CounterfactualTickOutcomeV1::Committed { head }));
     assert_eq!(seqs(store, fork), vec![1, 2, 3, 4]);
     assert_recorded(store, fork_scope(fork, 1), &[tick_17(), tick_18()]);
+}
+
+#[test]
+fn c1_edges_in_more_than_one_block_are_read_the_same_at_any_page_size() {
+    let mut fixture = published();
+    let fork = fixture.fork;
+    let store = &mut fixture.store;
+    let wide = wide_record(FIRST_TICK);
+    committed(store, &command(fork, 1, 0), &wide);
+    let scope = fork_scope(fork, 1);
+
+    assert_eq!(ok(store.count_dependency_edges(scope)), 600);
+    for limit in [7, 255, 256, 257, 1_024] {
+        let edges = ok(collect_edges(store, scope, limit));
+        assert_eq!(edges, wide.edges(), "{limit}");
+    }
 }
 
 #[test]

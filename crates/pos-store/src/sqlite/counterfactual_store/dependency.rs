@@ -22,13 +22,17 @@
 //!   index is the canonical read order, so rows are served ordered by
 //!   position key across records, never by insertion order. A node stores its
 //!   class code, origin code, schema ID, artifact digest, the declared input
-//!   digests as one blob of concatenated 32-byte digests, and its provenance
-//!   digest.
-//! - `counterfactual_dependency_edges` holds the edges keyed by their set,
-//!   consumer position key, and source digest (the `IDP1` edge-list order). An
-//!   edge stores the exact `IDP1` bytes and the consumer's schema ID and
-//!   artifact digest, which are not part of the key; a read re-validates the
-//!   bytes against them with `DependencyEdgeRecordV1::try_from_canonical`.
+//!   digests as one blob of concatenated 32-byte digests, its provenance
+//!   digest, and where its edges are in its record: the position of the first
+//!   and their number.
+//! - `counterfactual_dependency_edge_blocks` holds the edges of each record,
+//!   keyed by their set, the record Tick, and a block number. A block is the
+//!   CBOR array of the exact `IDP1` bytes of up to 256 edges that follow each
+//!   other in the record, which orders them by consumer node and source digest.
+//!   A page opens the blocks that hold a node's edges and re-validates each
+//!   edge's bytes against the node with
+//!   `DependencyEdgeRecordV1::try_from_consumer_bytes`. No edge digest is
+//!   searched.
 //! - `counterfactual_dependency_commit_ranges` holds, per Timeline, one row per
 //!   committed factual Tick of the Timeline's own set: the Tick and the
 //!   first and last `seq` it owns. Its primary key is `(timeline_id, tick)`,
@@ -177,7 +181,7 @@
 //!   the tables do not exist there and cannot be created, so the read fails
 //!   closed as not found.
 //! - **Deletion.** The marked purge of a deleted Timeline also deletes its
-//!   edges, nodes, records, commit ranges, Event bindings, and fold heads,
+//!   edge blocks, nodes, records, commit ranges, Event bindings, and fold heads,
 //!   whether they are its Fork generations' or its own committed prefix. A
 //!   re-created generic Fork's Timeline ID starts with empty sets. An
 //!   admitted (ADR-099) Fork is never deleted (ADR-099 revision 13), so its
@@ -216,6 +220,9 @@ use super::sealed_row::{
 use super::{
     counterfactual_schema_present, lift, read_fork_state, settle, sql_integer, stored_hash,
     stored_u64, then_staged, CounterfactualSchemaObjectV1, Staged, StoreError,
+};
+use crate::edge_blocks::{
+    edge_blocks, edge_spans, gather_edges, node_edges, EdgeBlockNameV1, EdgeSpanV1, LastBlockV1,
 };
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
@@ -306,6 +313,8 @@ pub(super) const NODES_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         data_column!("sealed", "BLOB"),
         data_column!("record_tick", "INTEGER"),
         data_column!("record_position", "INTEGER"),
+        data_column!("first_edge", "INTEGER"),
+        data_column!("edge_count", "INTEGER"),
     ],
     constraints: &[
         GENERATION_CHECK,
@@ -320,37 +329,28 @@ pub(super) const NODES_TABLE: SqliteSchemaTable = SqliteSchemaTable {
         "CHECK (origin IN (0, 1))",
         "CHECK (record_tick >= 0)",
         "CHECK (record_position >= 0)",
+        "CHECK (first_edge >= 0)",
+        "CHECK (edge_count >= 0)",
         "UNIQUE (timeline_id, generation, artifact_digest)",
     ],
 };
 
-/// Edges keyed by their set, consumer position key, and source digest.
-pub(super) const EDGES_TABLE: SqliteSchemaTable = SqliteSchemaTable {
-    name: "counterfactual_dependency_edges",
-    columns_query: "PRAGMA table_info(counterfactual_dependency_edges)",
+/// The edges of each record in blocks, keyed by their set, the record Tick,
+/// and the block number.
+pub(super) const EDGE_BLOCKS_TABLE: SqliteSchemaTable = SqliteSchemaTable {
+    name: "counterfactual_dependency_edge_blocks",
+    columns_query: "PRAGMA table_info(counterfactual_dependency_edge_blocks)",
     columns: &[
         key_column!("timeline_id", "TEXT"),
         key_column!("generation", "INTEGER"),
-        key_column!("tick", "INTEGER"),
-        key_column!("scheduler_position", "INTEGER"),
-        key_column!("owner_id", "TEXT"),
-        key_column!("output_ordinal", "INTEGER"),
-        key_column!("source_digest", "BLOB"),
-        data_column!("consumer_schema_id", "INTEGER"),
+        key_column!("record_tick", "INTEGER"),
+        key_column!("block", "INTEGER"),
         data_column!("sealed", "BLOB"),
-        data_column!("record_tick", "INTEGER"),
-        data_column!("record_position", "INTEGER"),
     ],
     constraints: &[
         GENERATION_CHECK,
-        "CHECK (tick >= 0)",
-        "CHECK (scheduler_position BETWEEN 0 AND 4294967295)",
-        "CHECK (length(CAST(owner_id AS BLOB)) BETWEEN 1 AND 128)",
-        "CHECK (output_ordinal BETWEEN 0 AND 4294967295)",
-        "CHECK (length(source_digest) IN (32, 48))",
-        "CHECK (consumer_schema_id BETWEEN 1 AND 4294967295)",
         "CHECK (record_tick >= 0)",
-        "CHECK (record_position >= 0)",
+        "CHECK (block >= 0)",
     ],
 };
 
@@ -493,36 +493,37 @@ pub(super) const NODES_KEY_NOT_REPLACED: CounterfactualSchemaObjectV1 =
            BEGIN SELECT RAISE(ABORT, 'dependency node key is already recorded'); END",
     };
 
-pub(super) const EDGES_RETAINED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
-    kind: "trigger",
-    name: "counterfactual_dependency_edges_retained",
-    body: "BEFORE DELETE ON counterfactual_dependency_edges
+pub(super) const EDGE_BLOCKS_RETAINED: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_edge_blocks_retained",
+        body: "BEFORE DELETE ON counterfactual_dependency_edge_blocks
            WHEN NOT EXISTS (
                SELECT 1 FROM counterfactual_purge_fence WHERE fork_id = OLD.timeline_id
            )
-           BEGIN SELECT RAISE(ABORT, 'dependency edge is retained'); END",
-};
+           BEGIN SELECT RAISE(ABORT, 'dependency edge block is retained'); END",
+    };
 
-pub(super) const EDGES_IMMUTABLE: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
-    kind: "trigger",
-    name: "counterfactual_dependency_edges_immutable",
-    body: "BEFORE UPDATE ON counterfactual_dependency_edges
-           BEGIN SELECT RAISE(ABORT, 'dependency edge is immutable'); END",
-};
+pub(super) const EDGE_BLOCKS_IMMUTABLE: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_edge_blocks_immutable",
+        body: "BEFORE UPDATE ON counterfactual_dependency_edge_blocks
+           BEGIN SELECT RAISE(ABORT, 'dependency edge block is immutable'); END",
+    };
 
-pub(super) const EDGES_NOT_REPLACED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
-    kind: "trigger",
-    name: "counterfactual_dependency_edges_not_replaced",
-    body: "BEFORE INSERT ON counterfactual_dependency_edges
+pub(super) const EDGE_BLOCKS_NOT_REPLACED: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_edge_blocks_not_replaced",
+        body: "BEFORE INSERT ON counterfactual_dependency_edge_blocks
            WHEN EXISTS (
-               SELECT 1 FROM counterfactual_dependency_edges
+               SELECT 1 FROM counterfactual_dependency_edge_blocks
                WHERE timeline_id = NEW.timeline_id AND generation = NEW.generation
-                 AND tick = NEW.tick AND scheduler_position = NEW.scheduler_position
-                 AND owner_id = NEW.owner_id AND output_ordinal = NEW.output_ordinal
-                 AND source_digest = NEW.source_digest
+                 AND record_tick = NEW.record_tick AND block = NEW.block
            )
-           BEGIN SELECT RAISE(ABORT, 'dependency edge is already recorded'); END",
-};
+           BEGIN SELECT RAISE(ABORT, 'dependency edge block is already recorded'); END",
+    };
 
 pub(super) const RANGES_RETAINED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
     kind: "trigger",
@@ -663,8 +664,7 @@ impl DependencySetV1 {
         }
     }
 
-    /// The row key of a node of this set: its primary key columns. An edge
-    /// row's key adds its stored source digest.
+    /// The row key of a node of this set: its primary key columns.
     fn row_key<'a>(
         &'a self,
         tick: i64,
@@ -707,10 +707,10 @@ type NodeRowV1 = (
     i64,
 );
 
-/// Raw edge columns after the set, in the edge SELECT column order: position
-/// key, sealed source digest, the consumer's schema ID, the sealed consumer
-/// digest and `IDP1` bytes, and the Tick and position of the row in its record.
-type EdgeRowV1 = (i64, i64, String, i64, Vec<u8>, i64, Vec<u8>, i64, i64);
+/// The columns of a node row that place its edges, in the `EDGE_NODES_SQL`
+/// column order: position key, schema ID, sealed artifact digest, the record
+/// Tick, and the position and number of its edges.
+type EdgeNodeRowV1 = (i64, i64, String, i64, i64, Vec<u8>, i64, i64, i64);
 
 /// Raw set aggregates, in the `SET_STATE_SQL` column order: recorded node,
 /// edge, and declared-input totals, the highest record Tick, and the
@@ -723,6 +723,8 @@ type SetStateRowV1 = (i64, i64, i64, Option<i64>, Option<i64>);
 struct PageWindowV1<'a> {
     tick_bound: i64,
     after: &'a CursorKeyV1,
+    /// The request's cursor, which an edge page compares edges with.
+    cursor: Option<&'a DependencyPageCursorV1>,
     row_limit: i64,
 }
 
@@ -856,76 +858,6 @@ fn open_node(
     })
 }
 
-/// Open and decode one stored edge, re-validating its `IDP1` bytes against its
-/// key.
-fn decode_edge(
-    read: &SealedReadV1<'_>,
-    set: &DependencySetV1,
-    row: EdgeRowV1,
-) -> Staged<DependencyEdgeRecordV1> {
-    let tick = read.tick(set.owner, set.generation, row.7);
-    then_staged(tick, |tick| open_edge(&tick, set, row))
-}
-
-/// An edge row's key: its consumer's, then its sealed source digest.
-fn edge_row_key<'a>(
-    consumer: [PersonKeyColumnV1<'a>; 6],
-    source: &'a [u8],
-) -> [PersonKeyColumnV1<'a>; 7] {
-    let source = PersonKeyColumnV1::Blob(source);
-    std::array::from_fn(|column| consumer.get(column).copied().unwrap_or(source))
-}
-
-/// An edge's source digest is the one its bytes carry; the stored source
-/// column must be that digest sealed.
-fn open_edge(
-    record: &OpenTickV1,
-    set: &DependencySetV1,
-    row: EdgeRowV1,
-) -> Staged<DependencyEdgeRecordV1> {
-    // Destructure in the `EdgeRowV1` column order.
-    let (tick, position, owner, ordinal, source, schema, sealed, _, place) = row;
-    let values = stored_u64(place).and_then(|place| {
-        let consumer = set.row_key(tick, position, &owner, ordinal);
-        let row_key = edge_row_key(consumer, &source);
-        let row = PersonTickRowRefV1 {
-            table: PersonTickTableV1::Edges,
-            row_key: &row_key,
-            position: place,
-        };
-        open_tick_values::<2>(record, &row, &sealed)
-    });
-    let edge = values.and_then(|[consumer, bytes]| {
-        match (
-            stored_u64(tick),
-            [position, ordinal, schema].map(stored_u32),
-            stored_hash(consumer),
-        ) {
-            (Ok(tick), [Ok(position), Ok(ordinal), Ok(schema)], Ok(consumer)) => {
-                DependencyNodeCoordinateV1::try_new(
-                    tick, position, owner, ordinal, schema, consumer,
-                )
-                .and_then(|coordinate| {
-                    DependencyEdgeRecordV1::try_from_consumer_bytes(bytes, coordinate)
-                })
-                .or(Err(DepError::READ_BACK_FAULT))
-            }
-            _ => Err(DepError::READ_BACK_FAULT),
-        }
-    });
-    then_staged(Ok(edge), |edge| {
-        let column = PersonColumnV1::Node(set.owner);
-        record
-            .key
-            .seal_column(column, edge.source_digest().as_bytes())
-            .map(|sealed| {
-                (sealed == source)
-                    .then_some(edge)
-                    .ok_or(DepError::READ_BACK_FAULT)
-            })
-    })
-}
-
 /// Decode the stored set aggregates; a negative or out-of-range value is corrupt.
 fn decode_set_state(row: SetStateRowV1) -> Result<SetStateV1, StoreError> {
     // Destructure in the `SetStateRowV1` column order.
@@ -977,29 +909,20 @@ const NODE_PAGE_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_o
      ORDER BY tick, scheduler_position, owner_id, output_ordinal
      LIMIT ?8";
 
-/// Keyset page of a set's edges by consumer node, each node's in the order of
-/// its record, which is the order of the source digests.
-const EDGE_PAGE_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_ordinal,
-            source_digest, consumer_schema_id, sealed, record_tick, record_position
-     FROM counterfactual_dependency_edges
+/// The nodes of a set that have edges, from a position key on, in canonical
+/// position-key order.
+const EDGE_NODES_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_ordinal,
+            schema_id, artifact_digest, record_tick, first_edge, edge_count
+     FROM counterfactual_dependency_nodes
      WHERE timeline_id = ?1 AND generation = ?2 AND tick <= ?3
-       AND (tick, scheduler_position, owner_id, output_ordinal, record_position)
-           > (?4, ?5, ?6, ?7, ?8)
-     ORDER BY tick, scheduler_position, owner_id, output_ordinal, record_position
-     LIMIT ?9";
+       AND (tick, scheduler_position, owner_id, output_ordinal) >= (?4, ?5, ?6, ?7)
+       AND edge_count != 0
+     ORDER BY tick, scheduler_position, owner_id, output_ordinal";
 
-/// The record position of one consumer node's edge with a sealed source digest.
-const EDGE_POSITION_SQL: &str = "SELECT record_position
-     FROM counterfactual_dependency_edges
-     WHERE timeline_id = ?1 AND generation = ?2 AND tick = ?3 AND scheduler_position = ?4
-       AND owner_id = ?5 AND output_ordinal = ?6 AND source_digest = ?7";
-
-/// The edges of one consumer node.
-const NODE_EDGES_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_ordinal,
-            source_digest, consumer_schema_id, sealed, record_tick, record_position
-     FROM counterfactual_dependency_edges
-     WHERE timeline_id = ?1 AND generation = ?2 AND tick = ?3 AND scheduler_position = ?4
-       AND owner_id = ?5 AND output_ordinal = ?6";
+/// One block of a record's edges.
+const EDGE_BLOCK_SQL: &str = "SELECT sealed
+     FROM counterfactual_dependency_edge_blocks
+     WHERE timeline_id = ?1 AND generation = ?2 AND record_tick = ?3 AND block = ?4";
 
 /// Collect the decoded rows of one page, or the first fault or rejection.
 fn decoded<R, T>(rows: Vec<R>, decode: impl Fn(R) -> Staged<T>) -> Staged<Vec<T>> {
@@ -1034,89 +957,121 @@ fn node_rows(
         .and_then(|raw| decoded(raw, |row| decode_node(read, query.set, row)))
 }
 
-/// Read and decode one page of edge rows after the cursor.
+/// Read and decode one page of edges after the cursor: those of the nodes from
+/// the cursor's node on, out of the blocks that hold them.
 fn edge_rows(
     read: &SealedReadV1<'_>,
     query: &PageQueryV1<'_>,
 ) -> Staged<Vec<DependencyEdgeRecordV1>> {
     let (tick, position, owner, ordinal, _) = query.window.after;
-    then_staged(cursor_position(read, query), |after| {
-        let values = params![
-            query.set.timeline,
-            query.set.generation,
-            query.window.tick_bound,
-            tick,
-            position,
-            owner,
-            ordinal,
-            after,
-            query.window.row_limit
-        ];
-        all_rows(read.conn, EDGE_PAGE_SQL, values, edge_row)
-            .and_then(|raw| decoded(raw, |row| decode_edge(read, query.set, row)))
-    })
-}
-
-/// The record position that an edge page resumes after in the cursor's
-/// consumer node. Without a cursor there is no such node, and the position is
-/// not used.
-///
-/// The digest is found by its sealed form. A set whose node has no edge with
-/// it opens the edges of that one node and resumes after the last one with a
-/// smaller source digest.
-fn cursor_position(read: &SealedReadV1<'_>, query: &PageQueryV1<'_>) -> Staged<i64> {
-    let (tick, position, owner, ordinal, source) = query.window.after;
-    let set = query.set;
-    source.map_or(Ok(Ok(0)), |source| {
-        let column = PersonColumnV1::Node(set.owner);
-        let found = read
-            .timeline_key(set.owner)
-            .and_then(|key| key.seal_column(column, source.as_bytes()))
-            .and_then(|sealed| {
-                let values = params![
-                    set.timeline,
-                    set.generation,
-                    tick,
-                    position,
-                    owner,
-                    ordinal,
-                    sealed
-                ];
-                optional_row(read.conn, EDGE_POSITION_SQL, values, first_column)
-            });
-        found.and_then(|found| {
-            found.map_or_else(
-                || last_smaller_position(read, query, source),
-                |place| Ok(Ok(place)),
-            )
+    let values = params![
+        query.set.timeline,
+        query.set.generation,
+        query.window.tick_bound,
+        tick,
+        position,
+        owner,
+        ordinal
+    ];
+    let room = usize::try_from(query.window.row_limit).unwrap_or_default();
+    let mut last = LastBlockV1::default();
+    read.conn
+        .prepare_cached(EDGE_NODES_SQL)
+        .and_then(|mut statement| {
+            statement.query_map(values, edge_node_row).map(|nodes| {
+                gather_edges(nodes, room, |node| {
+                    edges_of_node(read, query, &mut last, node)
+                })
+            })
         })
-    })
+        .map_err(SqliteStore::into_storage_error)
+        .and_then(|gathered| gathered)
 }
 
-/// The position of the last edge of the cursor's consumer node whose source
-/// digest is below `source`; -1 if there is none.
-fn last_smaller_position(
+/// The edges after the cursor of one node that `EDGE_NODES_SQL` returned.
+fn edges_of_node(
     read: &SealedReadV1<'_>,
     query: &PageQueryV1<'_>,
-    source: Hash,
-) -> Staged<i64> {
-    let (tick, position, owner, ordinal, _) = query.window.after;
-    let set = query.set;
-    let values = params![set.timeline, set.generation, tick, position, owner, ordinal];
-    all_rows(read.conn, NODE_EDGES_SQL, values, edge_row).and_then(|raw| {
-        let edges = decoded(raw, |row| {
-            let place = row.8;
-            then_staged(decode_edge(read, set, row), |edge| {
-                Ok(Ok((edge.source_digest(), place)))
+    last: &mut LastBlockV1,
+    node: rusqlite::Result<EdgeNodeRowV1>,
+) -> Staged<Vec<DependencyEdgeRecordV1>> {
+    node.map_err(SqliteStore::into_storage_error)
+        .and_then(|node| {
+            let tick = read.tick(query.set.owner, query.set.generation, node.6);
+            then_staged(tick, |tick| {
+                open_node_edges(read.conn, query, &tick, last, node)
             })
-        });
-        then_staged(edges, |edges| {
-            let smaller = edges
-                .into_iter()
-                .filter(|(digest, _)| (..source).contains(digest));
-            Ok(Ok(smaller.map(|(_, place)| place).max().unwrap_or(-1)))
+        })
+}
+
+fn open_node_edges(
+    conn: &Connection,
+    query: &PageQueryV1<'_>,
+    record: &OpenTickV1,
+    last: &mut LastBlockV1,
+    node: EdgeNodeRowV1,
+) -> Staged<Vec<DependencyEdgeRecordV1>> {
+    // Destructure in the `EdgeNodeRowV1` column order.
+    let (tick, position, owner, ordinal, schema, digest, record_tick, first, count) = node;
+    let set = query.set;
+    let consumer = record
+        .key
+        .open_column(PersonColumnV1::Node(set.owner), &digest)
+        .or(Err(StoreError::CorruptState))
+        .and_then(|digest| stored_coordinate(tick, position, owner, ordinal, schema, digest));
+    let span = stored_u64(first)
+        .and_then(|first| stored_u64(count).map(|count| EdgeSpanV1 { first, count }));
+    let placed = consumer.and_then(|consumer| span.map(|span| (consumer, span)));
+    then_staged(Ok(placed), |(consumer, span)| {
+        node_edges(&consumer, span, query.window.cursor, |number| {
+            last.get(record_tick, number, || {
+                let name = EdgeBlockNameV1 {
+                    timeline: &set.timeline,
+                    generation: set.generation,
+                    record_tick,
+                    block: number,
+                };
+                stored_block(conn, &name, record)
+            })
         })
     })
+}
+
+/// The coordinate that a node row's stored columns and opened digest name.
+fn stored_coordinate(
+    tick: i64,
+    position: i64,
+    owner: String,
+    ordinal: i64,
+    schema: i64,
+    digest: Hash,
+) -> Result<DependencyNodeCoordinateV1, StoreError> {
+    match (
+        stored_u64(tick),
+        [position, ordinal, schema].map(stored_u32),
+    ) {
+        (Ok(tick), [Ok(position), Ok(ordinal), Ok(schema)]) => {
+            DependencyNodeCoordinateV1::try_new(tick, position, owner, ordinal, schema, digest)
+                .or(Err(DepError::READ_BACK_FAULT))
+        }
+        _ => Err(DepError::READ_BACK_FAULT),
+    }
+}
+
+/// Open the stored block that `name` names, under its record's key.
+fn stored_block(
+    conn: &Connection,
+    name: &EdgeBlockNameV1<'_>,
+    record: &OpenTickV1,
+) -> Staged<Vec<Vec<u8>>> {
+    let values = params![
+        name.timeline,
+        name.generation,
+        name.record_tick,
+        name.number()
+    ];
+    optional_row(conn, EDGE_BLOCK_SQL, values, |row| row.get::<_, Vec<u8>>(0))
+        .map(|sealed| name.open(&record.rows, sealed.as_deref()))
 }
 
 /// Read the rows of every segment, in ancestry order, up to the window's row
@@ -1140,6 +1095,7 @@ fn window_rows<T>(
                 window: PageWindowV1 {
                     tick_bound: window.tick_bound.min(segment.tick_bound),
                     after: window.after,
+                    cursor: window.cursor,
                     row_limit,
                 },
             };
@@ -1384,64 +1340,70 @@ fn insert_nodes(
         .prepare_cached(
             "INSERT INTO counterfactual_dependency_nodes
              (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
-              schema_id, artifact_digest, class, origin, sealed, record_tick, record_position)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              schema_id, artifact_digest, class, origin, sealed, record_tick, record_position,
+              first_edge, edge_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )
         .map_err(SqliteStore::into_storage_error)
         .and_then(|mut statement| {
-            (0_u64..).zip(record.nodes()).try_for_each(|(place, node)| {
-                let coordinate = node.coordinate();
-                let tick = sql_tick(coordinate.tick());
-                let position = i64::from(coordinate.scheduler_position());
-                let owner = coordinate.owner_id();
-                let ordinal = i64::from(coordinate.output_ordinal());
-                let row_key = set.row_key(tick, position, owner, ordinal);
-                let row = PersonTickRowRefV1 {
-                    table: PersonTickTableV1::Nodes,
-                    row_key: &row_key,
-                    position: place,
-                };
-                let inputs = input_blob(node);
-                let provenance = node.provenance_digest();
-                let values = encode_row_values_v1(&[&inputs, provenance.as_bytes()]);
-                let column = PersonColumnV1::Node(set.owner);
-                write
-                    .key
-                    .seal_column(column, coordinate.artifact_digest().as_bytes())
-                    .and_then(|digest| {
-                        rows.seal(&row, &values).and_then(|sealed| {
-                            statement
-                                .execute(params![
-                                    set.timeline,
-                                    set.generation,
-                                    tick,
-                                    position,
-                                    owner,
-                                    ordinal,
-                                    i64::from(coordinate.schema_id()),
-                                    digest,
-                                    i64::from(node.class().code()),
-                                    i64::from(node.origin().code()),
-                                    sealed,
-                                    write.record_tick,
-                                    stored_place(place)
-                                ])
-                                .map(|_| ())
-                                .map_err(SqliteStore::into_storage_error)
+            let placed = record.nodes().iter().zip(edge_spans(record));
+            (0_u64..)
+                .zip(placed)
+                .try_for_each(|(place, (node, edges))| {
+                    let coordinate = node.coordinate();
+                    let tick = sql_tick(coordinate.tick());
+                    let position = i64::from(coordinate.scheduler_position());
+                    let owner = coordinate.owner_id();
+                    let ordinal = i64::from(coordinate.output_ordinal());
+                    let row_key = set.row_key(tick, position, owner, ordinal);
+                    let row = PersonTickRowRefV1 {
+                        table: PersonTickTableV1::Nodes,
+                        row_key: &row_key,
+                        position: place,
+                    };
+                    let inputs = input_blob(node);
+                    let provenance = node.provenance_digest();
+                    let values = encode_row_values_v1(&[&inputs, provenance.as_bytes()]);
+                    let column = PersonColumnV1::Node(set.owner);
+                    write
+                        .key
+                        .seal_column(column, coordinate.artifact_digest().as_bytes())
+                        .and_then(|digest| {
+                            rows.seal(&row, &values).and_then(|sealed| {
+                                statement
+                                    .execute(params![
+                                        set.timeline,
+                                        set.generation,
+                                        tick,
+                                        position,
+                                        owner,
+                                        ordinal,
+                                        i64::from(coordinate.schema_id()),
+                                        digest,
+                                        i64::from(node.class().code()),
+                                        i64::from(node.origin().code()),
+                                        sealed,
+                                        write.record_tick,
+                                        stored_place(place),
+                                        stored_place(edges.first),
+                                        stored_place(edges.count)
+                                    ])
+                                    .map(|_| ())
+                                    .map_err(SqliteStore::into_storage_error)
+                            })
                         })
-                    })
-            })
+                })
         })
 }
 
-/// A position in a record as stored.
+/// A position or count in a record as stored.
 // The saturation is never reached: positions are bounded by the per-record caps.
 fn stored_place(place: u64) -> i64 {
     i64::try_from(place).unwrap_or(i64::MAX)
 }
 
-/// Insert every edge of the record under the set, in the record's order.
-fn insert_edges(
+/// Insert the blocks of the record's edges under the set.
+fn insert_edge_blocks(
     write: &RecordWriteV1<'_>,
     rows: &mut PersonStoreTickSealerV1,
     record: &TickDependencyRecordV1,
@@ -1450,51 +1412,31 @@ fn insert_edges(
     write
         .conn
         .prepare_cached(
-            "INSERT INTO counterfactual_dependency_edges
-             (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
-              source_digest, consumer_schema_id, sealed, record_tick, record_position)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO counterfactual_dependency_edge_blocks
+             (timeline_id, generation, record_tick, block, sealed)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .map_err(SqliteStore::into_storage_error)
         .and_then(|mut statement| {
-            (0_u64..).zip(record.edges()).try_for_each(|(place, edge)| {
-                let consumer = edge.consumer();
-                let tick = sql_tick(consumer.tick());
-                let position = i64::from(consumer.scheduler_position());
-                let owner = consumer.owner_id();
-                let ordinal = i64::from(consumer.output_ordinal());
-                let column = PersonColumnV1::Node(set.owner);
-                write
-                    .key
-                    .seal_column(column, edge.source_digest().as_bytes())
-                    .and_then(|source| {
-                        let key_of_consumer = set.row_key(tick, position, owner, ordinal);
-                        let row_key = edge_row_key(key_of_consumer, &source);
-                        let row = PersonTickRowRefV1 {
-                            table: PersonTickTableV1::Edges,
-                            row_key: &row_key,
-                            position: place,
-                        };
-                        let digest = consumer.artifact_digest();
-                        let values = encode_row_values_v1(&[digest.as_bytes(), edge.as_bytes()]);
-                        rows.seal(&row, &values).and_then(|sealed| {
-                            statement
-                                .execute(params![
-                                    set.timeline,
-                                    set.generation,
-                                    tick,
-                                    position,
-                                    owner,
-                                    ordinal,
-                                    source,
-                                    i64::from(consumer.schema_id()),
-                                    sealed,
-                                    write.record_tick,
-                                    stored_place(place)
-                                ])
-                                .map(|_| ())
-                                .map_err(SqliteStore::into_storage_error)
-                        })
+            edge_blocks(record).try_for_each(|(block, edges)| {
+                let name = EdgeBlockNameV1 {
+                    timeline: &set.timeline,
+                    generation: set.generation,
+                    record_tick: write.record_tick,
+                    block,
+                };
+                name.with_row(|row| rows.seal(row, &edges))
+                    .and_then(|sealed| {
+                        statement
+                            .execute(params![
+                                set.timeline,
+                                set.generation,
+                                write.record_tick,
+                                name.number(),
+                                sealed
+                            ])
+                            .map(|_| ())
+                            .map_err(SqliteStore::into_storage_error)
                     })
             })
         })
@@ -1523,7 +1465,7 @@ fn insert_dependency_record(
     key.seal_tick(&tick_ref).and_then(|mut rows| {
         insert_record_row(conn, key, set, tick, record, rows.salt())
             .and_then(|()| insert_nodes(&write, &mut rows, record))
-            .and_then(|()| insert_edges(&write, &mut rows, record))
+            .and_then(|()| insert_edge_blocks(&write, &mut rows, record))
     })
 }
 
@@ -1564,6 +1506,7 @@ impl SqliteStore {
                 let window = PageWindowV1 {
                     tick_bound: scope.through_tick().map_or(i64::MAX, sql_tick),
                     after: &after,
+                    cursor: request.after(),
                     row_limit: sql_count(request.limit().saturating_add(1)),
                 };
                 let fence = fence_timeline(scope);
@@ -1963,9 +1906,9 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeRowV1> {
     <NodeRowV1>::try_from(row)
 }
 
-/// The columns of an edge row.
-fn edge_row(row: &Row<'_>) -> rusqlite::Result<EdgeRowV1> {
-    <EdgeRowV1>::try_from(row)
+/// The columns of a node row that place its edges.
+fn edge_node_row(row: &Row<'_>) -> rusqlite::Result<EdgeNodeRowV1> {
+    <EdgeNodeRowV1>::try_from(row)
 }
 
 /// Decode a stored node; a row that fails the contract's checks is corrupt.
@@ -2897,7 +2840,7 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use pos_core::counterfactual_store::test_fixtures::{
-        collect_rows, coord, edge_row, fork_scope, hash, node_row, record_of, request,
+        collect_rows, coord, edge_row, fork_scope, hash, node_row, record_of, request, wide_record,
     };
     use pos_core::{CounterfactualStorePortV1, Seq, MAX_DEPENDENCY_OWNER_ID_BYTES_V1};
 
@@ -2938,7 +2881,7 @@ mod tests {
         ok(store.conn.query_row(
             "SELECT (SELECT count(*) FROM counterfactual_dependency_records)
                   + (SELECT count(*) FROM counterfactual_dependency_nodes)
-                  + (SELECT count(*) FROM counterfactual_dependency_edges)",
+                  + (SELECT count(*) FROM counterfactual_dependency_edge_blocks)",
             [],
             |row| row.get::<_, i64>(0),
         ))
@@ -3121,7 +3064,6 @@ mod tests {
         let owner = MAX_DEPENDENCY_OWNER_ID_BYTES_V1;
         let word = u32::MAX;
         let node_text = NODES_TABLE.constraints.join("\n");
-        let edge_text = EDGES_TABLE.constraints.join("\n");
         let checks = [
             (&node_text, format!("BETWEEN 1 AND {owner})")),
             (
@@ -3130,16 +3072,6 @@ mod tests {
             ),
             (&node_text, format!("output_ordinal BETWEEN 0 AND {word})")),
             (&node_text, format!("schema_id BETWEEN 1 AND {word})")),
-            (&edge_text, format!("BETWEEN 1 AND {owner})")),
-            (
-                &edge_text,
-                format!("scheduler_position BETWEEN 0 AND {word})"),
-            ),
-            (&edge_text, format!("output_ordinal BETWEEN 0 AND {word})")),
-            (
-                &edge_text,
-                format!("consumer_schema_id BETWEEN 1 AND {word})"),
-            ),
         ];
         for (text, needle) in &checks {
             assert!(text.contains(needle.as_str()), "{needle}");
@@ -3151,7 +3083,7 @@ mod tests {
             "edge_bytes",
             "head_artifact_digest",
         ];
-        let tables = [NODES_TABLE, EDGES_TABLE, FOLD_HEADS_TABLE];
+        let tables = [NODES_TABLE, EDGE_BLOCKS_TABLE, FOLD_HEADS_TABLE];
         for column in tables.iter().flat_map(|table| table.columns) {
             assert!(!clear.contains(&column.name), "{}", column.name);
         }
@@ -3230,20 +3162,33 @@ mod tests {
         assert_eq!(sources_after(&store, fork, "aa", 5), all[3..]);
     }
 
-    /// A node or edge row that doesn't open, that no record holds, or whose
-    /// source column isn't its sealed source digest, is corrupt.
+    /// A node or edge block row that doesn't open or that no record holds, or
+    /// a node that places its edges wrongly, is corrupt.
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_row_that_does_not_open_is_corrupt_state() {
-        for (table, assignment) in [
-            ("nodes", "record_tick = 9"),
-            ("nodes", "record_position = -1"),
-            ("nodes", "artifact_digest = X'00' WHERE owner_id = 'a'"),
-            ("nodes", "sealed = X'00'"),
-            ("edges", "record_tick = 9"),
-            ("edges", "record_position = -1"),
-            ("edges", "source_digest = randomblob(32)"),
-            ("edges", "sealed = X'00'"),
+        for (table, assignment, reads_edges) in [
+            ("nodes", "record_tick = 9", false),
+            ("nodes", "record_position = -1", false),
+            (
+                "nodes",
+                "artifact_digest = X'00' WHERE owner_id = 'a'",
+                false,
+            ),
+            ("nodes", "sealed = X'00'", false),
+            ("nodes", "record_tick = 9", true),
+            (
+                "nodes",
+                "artifact_digest = X'00' WHERE owner_id = 'a'",
+                true,
+            ),
+            ("nodes", "first_edge = -1", true),
+            ("nodes", "edge_count = -1", true),
+            ("nodes", "edge_count = 9", true),
+            ("nodes", "first_edge = 1 WHERE owner_id = 'a'", true),
+            ("edge_blocks", "record_tick = 9", true),
+            ("edge_blocks", "block = 1", true),
+            ("edge_blocks", "sealed = X'00'", true),
         ] {
             let (mut store, fork) = published_store();
             ok(store.commit_counterfactual_invalidation_with_dependencies(
@@ -3256,16 +3201,65 @@ mod tests {
                  UPDATE counterfactual_dependency_{table} SET {assignment};"
             )));
             let page = request(fork_scope(fork, 1), None, 8);
-            let found = if table == "nodes" {
-                store.read_dependency_nodes(&page).err()
-            } else {
+            let found = if reads_edges {
                 store.read_dependency_edges(&page).err()
+            } else {
+                store.read_dependency_nodes(&page).err()
             };
             assert_eq!(
                 found,
                 Some(StoreError::CorruptState),
                 "{table} {assignment}"
             );
+        }
+    }
+
+    /// An edge page whose node or block read fails is a storage failure.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_failed_edge_read_is_a_storage_failure() {
+        for fault in [
+            "DROP TABLE counterfactual_dependency_nodes",
+            "DROP TABLE counterfactual_dependency_edge_blocks",
+            "DROP TRIGGER counterfactual_dependency_nodes_immutable;
+             UPDATE counterfactual_dependency_nodes SET owner_id = X'00' WHERE edge_count != 0",
+        ] {
+            let (mut store, fork) = published_store();
+            ok(store.commit_counterfactual_invalidation_with_dependencies(
+                &command(fork),
+                &two_consumers(),
+            ));
+            ok(store.conn.execute_batch(fault));
+            let page = request(fork_scope(fork, 1), None, 8);
+            assert_eq!(
+                store.read_dependency_edges(&page).err(),
+                Some(StoreError::StorageFailure),
+                "{fault}"
+            );
+        }
+    }
+
+    /// Edges in more than one block are read the same at any page size, also
+    /// when a page starts inside a block or a node spans two.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn edge_pages_cross_block_boundaries() {
+        let (mut store, fork) = published_store();
+        let record = wide_record(1);
+        ok(store.commit_counterfactual_invalidation_with_dependencies(&command(fork), &record));
+        let blocks: i64 = ok(store.conn.query_row(
+            "SELECT count(*) FROM counterfactual_dependency_edge_blocks",
+            [],
+            |row| row.get(0),
+        ));
+        assert_eq!(blocks, 3);
+        let scope = fork_scope(fork, 1);
+        assert_eq!(ok(store.count_dependency_edges(scope)), 600);
+        for limit in [7, 255, 256, 257, 1_024] {
+            let edges = ok(collect_rows(scope, limit, |page| {
+                store.read_dependency_edges(page)
+            }));
+            assert_eq!(edges, record.edges(), "{limit}");
         }
     }
 }

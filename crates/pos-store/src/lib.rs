@@ -107,6 +107,10 @@ pub mod consent_seed;
 #[path = "../tests/support/composition_fallback_fixtures.rs"]
 pub mod composition_fallback_fixtures;
 
+// Public module reachability keeps the crate-only items of the edge blocks
+// compatible with both visibility lints.
+#[doc(hidden)]
+pub mod edge_blocks;
 // Public module reachability keeps the crate-only items of the two factual Tick modules
 // compatible with both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
 #[doc(hidden)]

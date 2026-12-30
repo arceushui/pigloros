@@ -1091,11 +1091,20 @@ pub fn encode_row_values_v1(values: &[&[u8]]) -> Vec<u8> {
 /// any other bytes.
 #[must_use]
 pub fn decode_row_values_v1<const N: usize>(bytes: &[u8]) -> Option<[Vec<u8>; N]> {
+    decode_row_value_list_v1(bytes).and_then(|values| <[Vec<u8>; N]>::try_from(values).ok())
+}
+
+/// The byte strings that [`encode_row_values_v1`] encoded, however many, or
+/// `None` for any other bytes.
+#[must_use]
+pub fn decode_row_value_list_v1(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut cursor = CborCursor::new(bytes);
     let count = cursor.head(ARRAY_MAJOR).ok();
-    let values: Vec<_> = (0..N).map_while(|_| read_row_value(&mut cursor)).collect();
-    let complete = count == Some(N as u64) && cursor.is_finished();
-    <[Vec<u8>; N]>::try_from(values).ok().filter(|_| complete)
+    let values: Vec<_> = (0..count.unwrap_or_default())
+        .map_while(|_| read_row_value(&mut cursor))
+        .collect();
+    let complete = count == Some(values.len() as u64) && cursor.is_finished();
+    Some(values).filter(|_| complete)
 }
 
 /// The next byte string of a row's values, if one follows.
@@ -1664,7 +1673,16 @@ mod tests {
         let longer = [encoded.as_slice(), &[0]].concat();
         for bytes in [&encoded[..4], longer.as_slice(), &[0x41, b'a'], &[]] {
             assert_eq!(decode_row_values_v1::<2>(bytes), None, "{bytes:?}");
+            assert_eq!(decode_row_value_list_v1(bytes), None, "{bytes:?}");
         }
+        assert_eq!(
+            decode_row_value_list_v1(&encoded),
+            Some(vec![b"one".to_vec(), Vec::new()])
+        );
+        assert_eq!(
+            decode_row_value_list_v1(&encode_row_values_v1(&[])),
+            Some(Vec::new())
+        );
     }
 
     #[test]
