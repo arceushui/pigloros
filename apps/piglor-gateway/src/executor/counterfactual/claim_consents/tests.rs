@@ -434,6 +434,7 @@ fn every_room_failure_of_the_check_has_its_answer() {
     let gone = Ok(RoomParticipantsV1::Unavailable);
     assert_eq!(room_unread(RoomSourcesErrorV1::NotFound), gone);
     assert_eq!(room_unread(RoomSourcesErrorV1::Unreadable), gone);
+    assert_eq!(room_unread(RoomSourcesErrorV1::Erased), gone);
     let stale = RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale);
     assert_eq!(room_unread(stale), Err(WriteRefusalV1::Stale));
     let frozen = RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen);

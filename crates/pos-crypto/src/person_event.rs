@@ -10,8 +10,8 @@ mod tests;
 mod tick;
 
 pub use column::{
-    open_person_column, person_room_request_mac, seal_person_column, PersonColumnV1,
-    PERSON_COLUMN_BYTES, SEALED_PERSON_COLUMN_BYTES,
+    open_person_column, person_room_request_mac, seal_person_column, PersonColumnSealerV1,
+    PersonColumnV1, PERSON_COLUMN_BYTES, SEALED_PERSON_COLUMN_BYTES,
 };
 pub use row::{
     PersonRowPlaceV1, PersonRowRecordV1, SealedRowKeyColumnV1, SealedRowKeyV1,

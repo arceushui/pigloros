@@ -18,9 +18,10 @@ use pos_core::{
 };
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualHostPortsV1};
+use pos_runtime::counterfactual::suffix::CounterfactualSuffixKeptV1;
 use pos_runtime::{
-    ErasureExecutionHostV1, PluginComposition, PluginRegistry, RoomParticipantKindV1,
-    RoomParticipantV1, TimelineHistorySegment,
+    ErasureExecutionHostV1, OpenedDataHoldV1, PluginComposition, PluginRegistry,
+    RoomParticipantKindV1, RoomParticipantV1, TimelineHistorySegment,
 };
 use ulid::Ulid;
 
@@ -46,11 +47,12 @@ use crate::executor::counterfactual::{
     replay_claim::parent_history_evaluation,
     run::{
         read_prefix, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, ForkConsentGateV1,
-        StepFailureV1, PREFIX_READ_BOUNDS,
+        RecordedGraphProgressV1, StepFailureV1, PREFIX_READ_BOUNDS,
     },
     timelines::CounterfactualTimelinesV1,
     worker::stale_pin,
 };
+use crate::executor::scenario_room::recorded_room;
 use crate::Gateway;
 
 const INTERNAL_ANSWER: FailureAnswerV1 = FailureAnswerV1::Code {
@@ -133,6 +135,15 @@ pub struct MemberRunSetupV1 {
     pub tick_budget: NonZeroU64,
 }
 
+/// What the suffix steps of one member go on from.
+#[derive(Default)]
+struct SuffixFromV1 {
+    /// The receipt of the admission.
+    receipt: Option<CounterfactualGenerationReceiptV1>,
+    /// What the last step rebuilt, with its opened Events.
+    kept: CounterfactualSuffixKeptV1,
+}
+
 /// What one member keeps between its steps once its Fork is open.
 struct LiveMemberV1 {
     forked: ForkedMemberV1,
@@ -140,7 +151,11 @@ struct LiveMemberV1 {
     replay_claim: ReplayClaimEvaluationV1,
     registry: PluginRegistry,
     gate: Arc<ForkConsentGateV1>,
-    receipt: Option<CounterfactualGenerationReceiptV1>,
+    suffix: SuffixFromV1,
+    /// The Timeline of the claim's room.
+    room: TimelineId,
+    /// Held while the member's opened data is in memory.
+    _holds: [OpenedDataHoldV1; 3],
 }
 
 /// The value of `slot`; a poisoned lock still holds it.
@@ -184,6 +199,15 @@ fn listed(room: &RoomParticipantsV1) -> &[RoomParticipantV1] {
     }
 }
 
+/// `failure`, or once the run was told to stop, that its input may be gone.
+fn stopped_or(stop: &AtomicBool, failure: StepFailureV1) -> StepFailureV1 {
+    if stop.load(Ordering::SeqCst) {
+        StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased)
+    } else {
+        failure
+    }
+}
+
 /// Restore the Drivers over the parent prefix of the Fork.
 fn restore_over(
     ports: &dyn CounterfactualHostPortsV1,
@@ -212,35 +236,52 @@ fn restore_over(
 /// Bind the consent gate to `registry` and restore it over the parent prefix.
 ///
 /// `parent` says whether this step read the parent cut digest. A member that
-/// committed a generation did not, and is never admitted again.
+/// committed a generation did not, and is never admitted again. An erasure of
+/// the parent, the Fork or the room sets `stop` while the member is live.
 fn open_live(
     host: &mut ErasureExecutionHostV1,
     record: &ClaimRecordV1,
     (forked, parent): (ForkedMemberV1, ArtifactStateV1),
     registry: PluginRegistry,
     inputs: MemberHostInputsV1,
+    stop: &Arc<AtomicBool>,
 ) -> Result<LiveMemberV1, GuardFailureV1> {
     let actor = EntityId::from_ulid(record.actor_entity_id);
     let participants = &forked.rebuilt.participants;
     let gate = Arc::new(ForkConsentGateV1::new(actor, non_personas(participants)));
     let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
     let fork = forked.timeline_id;
-    parent_history_evaluation(forked.rebuilt.plan.parent_cut_digest, parent)
-        .or(Err(GuardFailureV1::Step(INTERNAL)))
-        .and_then(|replay_claim| {
-            lend(host, fork, |ports| {
-                restore_over(ports, &forked, &mut registry)
+    let parent_timeline = TimelineId::from_ulid(record.parent_cut.timeline_id);
+    // The room's maker may be another entity than the one that acts.
+    let room_id = EntityId::from_ulid(record.scenario_room.room_id);
+    let room = recorded_room(host, room_id).ok().flatten();
+    room.ok_or(GuardFailureV1::Step(INTERNAL)).and_then(|room| {
+        let holds =
+            [fork, parent_timeline, room].map(|held| host.hold_opened_data(held, Arc::clone(stop)));
+        parent_history_evaluation(forked.rebuilt.plan.parent_cut_digest, parent)
+            .or(Err(GuardFailureV1::Step(INTERNAL)))
+            .and_then(|replay_claim| {
+                lend(host, fork, |ports| {
+                    restore_over(ports, &forked, &mut registry)
+                })
+                .map(|()| LiveMemberV1 {
+                    forked,
+                    inputs,
+                    replay_claim,
+                    registry,
+                    gate,
+                    suffix: SuffixFromV1::default(),
+                    room,
+                    _holds: holds,
+                })
             })
-            .map(|()| LiveMemberV1 {
-                forked,
-                inputs,
-                replay_claim,
-                registry,
-                gate,
-                receipt: None,
-            })
-        })
+    })
 }
+
+/// The most calls of the final graph check one member makes in a test, so a
+/// check that never finishes fails the test instead of looping.
+#[cfg(test)]
+const MAX_TEST_CHECK_CALLS: usize = 4_096;
 
 /// Keep the receipt of an admission for the suffix steps.
 fn keep(
@@ -263,6 +304,12 @@ pub struct GatewayMemberPortsV1<'a> {
     room: ClaimRoomV1,
     setup: Arc<MemberRunSetupV1>,
     live: Arc<Mutex<Option<LiveMemberV1>>>,
+    graph: Arc<Mutex<RecordedGraphProgressV1>>,
+    /// Set when an erasure waits for the member's opened data.
+    stop: Arc<AtomicBool>,
+    /// The calls of the final graph check so far.
+    #[cfg(test)]
+    checks: usize,
 }
 
 impl<'a> GatewayMemberPortsV1<'a> {
@@ -291,7 +338,28 @@ impl<'a> GatewayMemberPortsV1<'a> {
             room,
             setup,
             live: Arc::default(),
+            graph: Arc::default(),
+            stop: Arc::default(),
+            #[cfg(test)]
+            checks: 0,
         }
+    }
+
+    /// Read at most `rows` rows of the recorded graph in one call.
+    #[cfg(test)]
+    pub(crate) fn read_graph_in(&self, rows: usize) {
+        locked(&self.graph).step_rows = rows;
+    }
+
+    /// Count one call of the final graph check.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    const fn count_check(&mut self) {
+        self.checks += 1;
+        assert!(
+            self.checks <= MAX_TEST_CHECK_CALLS,
+            "the final graph check did not finish"
+        );
     }
 
     /// The inputs a Fork is opened with, read on a blocking thread.
@@ -366,6 +434,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
         let setup = Arc::clone(&self.setup);
         let live = Arc::clone(&self.live);
         let child = Arc::clone(&self.child);
+        let stop = Arc::clone(&self.stop);
         let member = self.member;
         let ran = self
             .gateway
@@ -380,7 +449,8 @@ impl<'a> GatewayMemberPortsV1<'a> {
                     .inspect(|forked| *locked(&child) = Some(forked.timeline_id));
                 let opened = created.and_then(|forked| {
                     let (built, host_inputs) = (registry.registry, inputs.host);
-                    open_live(host, &claim.record, (forked, parent), built, host_inputs)
+                    let forked = (forked, parent);
+                    open_live(host, &claim.record, forked, built, host_inputs, &stop)
                         .map_err(guarded)
                 });
                 drop(guard);
@@ -403,7 +473,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
                 &mut ErasureExecutionHostV1,
                 &MemberStepsV1<'_>,
                 &mut PluginRegistry,
-                &mut Option<CounterfactualGenerationReceiptV1>,
+                &mut SuffixFromV1,
                 &MemberGuardV1,
             ) -> Result<T, GuardFailureV1>
             + Send
@@ -412,15 +482,18 @@ impl<'a> GatewayMemberPortsV1<'a> {
         let (guard, _) = self.guard().await?;
         let claim = Arc::clone(&self.claim);
         let live = Arc::clone(&self.live);
+        let stop = Arc::clone(&self.stop);
         let member = self.member;
         let ran = self
             .gateway
             .store
             .run_on_host(move |host| {
-                let answer =
-                    locked(&live)
-                        .as_mut()
-                        .map_or(Err(GuardFailureV1::Step(INTERNAL)), |live| {
+                let answer = locked(&live)
+                    .as_mut()
+                    .filter(|_| !stop.load(Ordering::SeqCst))
+                    .map_or_else(
+                        || Err(GuardFailureV1::Step(stopped_or(&stop, INTERNAL))),
+                        |live| {
                             let steps = MemberStepsV1 {
                                 claim: claim.claim_ref(),
                                 member,
@@ -428,8 +501,9 @@ impl<'a> GatewayMemberPortsV1<'a> {
                                 inputs: &live.inputs,
                                 replay_claim: &live.replay_claim,
                             };
-                            command(host, &steps, &mut live.registry, &mut live.receipt, &guard)
-                        });
+                            command(host, &steps, &mut live.registry, &mut live.suffix, &guard)
+                        },
+                    );
                 drop(guard);
                 answer
             })
@@ -454,6 +528,10 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     fn fork_child(&self) -> Option<Ulid> {
         locked(&self.child).map(|child| child.inner())
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
     }
 
     async fn host_poisoned(&mut self) -> bool {
@@ -500,7 +578,19 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         let member = self.member;
         let abandon = AbandonOnDrop::default();
         let abandoned = Arc::clone(&abandon.0);
+        // The dry run stages no further Tick once an erasure waits for the
+        // Fork's data, and holds it until this thread returns.
+        let room = locked(&self.live).as_ref().map(|live| live.room);
+        let (data, flag) = ([*locked(&self.child), room], Arc::clone(&abandon.0));
+        let held = self
+            .gateway
+            .store
+            .run_on_host(move |host| {
+                data.map(|held| held.map(|held| host.hold_opened_data(held, Arc::clone(&flag))))
+            })
+            .await;
         let ran = tokio::task::spawn_blocking(move || {
+            let _held = held;
             let mut slot = locked(&live);
             slot.as_mut().map_or(Err(INTERNAL), |live| {
                 let steps = MemberStepsV1 {
@@ -517,6 +607,7 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         })
         .await;
         ran.unwrap_or(Err(INTERNAL))
+            .map_err(|failure| stopped_or(&self.stop, failure))
     }
 
     async fn publish(
@@ -539,11 +630,11 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         read_epoch: u64,
     ) -> Result<AdmittedV1, GuardFailureV1> {
         let declared = Arc::clone(declared);
-        self.step(move |host, steps, registry, receipt, guard| {
+        self.step(move |host, steps, registry, suffix, guard| {
             let admitted = guard
                 .revocation_epoch()
                 .and_then(|epoch| steps.admit(host, registry, &declared, read_epoch, epoch));
-            keep(receipt, admitted)
+            keep(&mut suffix.receipt, admitted)
         })
         .await
     }
@@ -552,8 +643,8 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         &mut self,
         pending: CounterfactualPendingCommitV1,
     ) -> Result<AdmittedV1, GuardFailureV1> {
-        self.step(move |host, steps, _, receipt, _| {
-            keep(receipt, steps.resolve_pending(host, pending))
+        self.step(move |host, steps, _, suffix, _| {
+            keep(&mut suffix.receipt, steps.resolve_pending(host, pending))
         })
         .await
     }
@@ -584,12 +675,13 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn load_receipt(&mut self, generation: u64) -> Result<(), ResumeStepRefusalV1> {
         let loaded = self
-            .step(move |host, steps, _, receipt, _| {
+            .step(move |host, steps, _, suffix, _| {
                 let at = ForkGenerationV1 {
                     fork: steps.forked.timeline_id,
                     generation,
                 };
-                Ok(reload_receipt(host, steps.claim, at).map(|found| *receipt = Some(found)))
+                let read = reload_receipt(host, steps.claim, at);
+                Ok(read.map(|found| suffix.receipt = Some(found)))
             })
             .await;
         loaded
@@ -599,18 +691,30 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         let tick_budget = self.setup.tick_budget;
-        self.step(move |host, steps, registry, receipt, _| {
-            (*receipt)
+        self.step(move |host, steps, registry, suffix, _| {
+            let kept = &mut suffix.kept;
+            (suffix.receipt)
                 .ok_or(GuardFailureV1::Step(INTERNAL))
-                .and_then(|receipt| steps.suffix_step(host, registry, receipt, tick_budget))
+                .and_then(|receipt| steps.suffix_step(host, registry, receipt, tick_budget, kept))
         })
         .await
     }
 
     async fn verify_recorded_graph(&mut self) -> Result<RecordedGraphCheckV1, GuardFailureV1> {
-        self.step(|host, steps, _, _, _| steps.verify_recorded_graph(host))
-            .await
-            .map(|()| RecordedGraphCheckV1::Verified)
+        #[cfg(test)]
+        self.count_check();
+        let graph = Arc::clone(&self.graph);
+        self.step(move |host, steps, _, _, _| {
+            steps.verify_recorded_graph(host, &mut locked(&graph))
+        })
+        .await
+        .map(|finished| {
+            if finished {
+                RecordedGraphCheckV1::Verified
+            } else {
+                RecordedGraphCheckV1::Unfinished
+            }
+        })
     }
 }
 

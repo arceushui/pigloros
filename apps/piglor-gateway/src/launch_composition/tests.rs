@@ -592,7 +592,8 @@ impl Accepted {
             &deployment,
             &Row::ALL,
         )?;
-        let room = gateway.create_timeline("actions", None).await?.id();
+        let owner = Some(crate::operation::AdmittedActorV1::admitted_in_test(actor()?));
+        let room = gateway.create_timeline("actions", owner).await?.id();
         let preview = committed_preview(&gateway, "p-1", &request).await?;
         let unused_preview = committed_preview(&gateway, "p-2", &request).await?;
         let first = move_of(actor()?, BODY, 1)?;

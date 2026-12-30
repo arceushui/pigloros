@@ -341,6 +341,23 @@ impl LocalErasureServeV1 {
         self
     }
 
+    /// [`Self`] with its resident keys at `paths` instead of the host's own places.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn with_resident_paths(mut self, paths: ResidentPathsV1) -> Self {
+        if let Some(source) = self.resident.as_mut() {
+            source.paths = paths;
+        }
+        self
+    }
+
+    /// Whether the composition names where its resident keys are.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) const fn holds_resident_source(&self) -> bool {
+        self.resident.is_some()
+    }
+
     /// The composition the erasure host opens with.
     #[must_use]
     pub const fn composition(&self) -> &ErasureCoordinatorCompositionV1 {

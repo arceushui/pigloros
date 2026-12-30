@@ -73,6 +73,7 @@ fn create_room(
         ..input()
     };
     let admission = RoomAdmissionV1 {
+        actor: None,
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: Some(input.governance_ref),
         max_events: 16,
@@ -388,14 +389,13 @@ fn a_refused_revision_is_missing_or_unreadable() {
     );
 }
 
-// A frozen Timeline is not listed by name. Only an offline import or a manual
-// database edit can freeze a room, so it reads as a missing one.
+// An erasure of its maker freezes a room, so a frozen room reads as erased.
 #[test]
-fn a_frozen_room_reads_as_not_found() {
+fn a_frozen_room_reads_as_erased() {
     let mut sources = Sources::over(StoreConfig::Memory);
     sources.host.freeze_timeline_for_test(sources.room_timeline);
     assert_eq!(
         sources.load(1),
-        Err(CommitSourcesErrorV1::Room(RoomSourcesErrorV1::NotFound))
+        Err(CommitSourcesErrorV1::Room(RoomSourcesErrorV1::Erased))
     );
 }

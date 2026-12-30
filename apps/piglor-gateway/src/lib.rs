@@ -5,7 +5,10 @@
 //! JSON HTTP envelope; CBOR payloads into [`pos_core::store::EventStore`]. The production serve
 //! composition ([`local_principal::local_gateway`]) requires host-bound Principal authorization
 //! ([`GatewayAuthorization`]) for every protected operation.
-#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+#![cfg_attr(
+    all(coverage_nightly, any(test, feature = "test-support")),
+    feature(coverage_attribute)
+)]
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -124,6 +127,8 @@ pub mod store_installation;
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
 pub mod telemetry;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod test_composition;
 #[cfg(target_os = "linux")]
 pub mod trust_policy_operator;
 pub mod world_bodies;
@@ -174,7 +179,7 @@ use pos_plugin_world::{
 use pos_runtime::{
     counterfactual::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1, ActionRejectionOriginV1,
     ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
-    HumanActionAdmissionErrorV1, PluginRegistry,
+    HumanActionAdmissionErrorV1, PersonDataSupportV1, PluginRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1527,6 +1532,8 @@ pub const MAX_EVENTS_PER_TIMELINE: u64 = 10_000;
 
 /// Default broadcast channel capacity for live event fan-out.
 pub const EVENT_BUS_CAPACITY: usize = 256;
+/// The name stored for every Timeline that a client creates.
+const CLIENT_TIMELINE_NAME: &str = "client";
 
 const CONSENT_LOCK_STRIPES: usize = 64;
 const CONSENT_LOCK_STRIPES_U64: u64 = 64;
@@ -2051,6 +2058,10 @@ pub enum GatewayError {
     /// action needs; no approver ran and nothing was committed.
     #[error("the current trust policy refuses the live execution profile")]
     IncompatibleProfile,
+    /// The host has no resident key file, so it takes no person's data.
+    /// Nothing was stored.
+    #[error("the host has no resident key file, so it takes no person's data")]
+    NoResidentKeys,
     /// Requested poll page is outside the Gateway bounds.
     #[error("event poll limit must be between 1 and {maximum}")]
     InvalidPageLimit { maximum: usize },
@@ -3327,8 +3338,7 @@ impl Gateway {
     ) -> Result<GeoLocationAdmissionOutcome, GatewayError> {
         let consent_timeline_guard = self.lock_consent_timeline(request.timeline()).await;
         let timeline_head = self
-            .store
-            .location_writer_head(request.timeline(), request.entity())
+            .person_writer_head(request.timeline(), request.entity())
             .await?;
         self.consent_authority.validate_on_timeline(
             request.timeline(),
@@ -3360,7 +3370,7 @@ impl Gateway {
         let timeline = request.timeline();
         let entity = request.entity();
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
-        let timeline_head = self.store.location_writer_head(timeline, entity).await?;
+        let timeline_head = self.person_writer_head(timeline, entity).await?;
         self.consent_authority
             .validate_location_subject_on_timeline(timeline, entity, timeline_head.as_u64(), 0)?;
         let admitting = self.store.admit_geo_location(request);
@@ -3456,6 +3466,9 @@ impl Gateway {
 
     /// Create a root Timeline, owned by `owner` when one is given.
     ///
+    /// The store keeps one fixed name for every Timeline a client creates, so
+    /// a name is never stored; the returned Timeline carries `name`.
+    ///
     /// The owner is recorded at creation. It is only ever the
     /// actor a decision admitted ([`operation::AdmittedActorV1`]): a
     /// protected composition passes it, and an unprotected one creates an
@@ -3465,16 +3478,25 @@ impl Gateway {
     /// root-Timeline ceiling.
     ///
     /// # Errors
-    /// Returns [`GatewayError::Store`] on backend failure.
+    /// Returns [`GatewayError::NoResidentKeys`] on a database without a
+    /// person key service, and [`GatewayError::Store`] on backend failure.
     pub async fn create_timeline(
         &self,
         name: &str,
         owner: Option<operation::AdmittedActorV1>,
     ) -> Result<Timeline, GatewayError> {
         let owner = owner.map(operation::AdmittedActorV1::entity_id);
-        Box::pin(self.admit_root(owner)).await?;
-        let created = self.store.create(name.to_owned(), owner);
-        Ok(self.telemetry.commit(created).await?)
+        Box::pin(self.admit_person_root(owner)).await?;
+        let created = self.store.create(CLIENT_TIMELINE_NAME.to_owned(), owner);
+        let mut timeline = self.telemetry.commit(created).await?;
+        timeline.meta.name = Some(name.to_owned());
+        Ok(timeline)
+    }
+
+    /// [`Self::admit_root`] on a database that takes what a person writes.
+    async fn admit_person_root(&self, owner: Option<EntityId>) -> Result<(), GatewayError> {
+        self.require_person_data()?;
+        self.admit_root(owner).await
     }
 
     /// Refuse a root past the ceiling, and give its owner a key before the
@@ -3490,6 +3512,42 @@ impl Gateway {
             self.assign_person_key(person).await?;
         }
         Ok(())
+    }
+
+    /// The head that a location of `subject` on `timeline` is written after,
+    /// on a database that takes it.
+    async fn person_writer_head(
+        &self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, GatewayError> {
+        self.require_person_data()?;
+        Ok(self.store.location_writer_head(timeline, subject).await?)
+    }
+
+    /// Refuse a request that stores what a person wrote on a database that
+    /// holds no key for it, before anything is looked up or stored.
+    pub(crate) fn require_person_data(&self) -> Result<(), GatewayError> {
+        if self.store.person_data_support() == PersonDataSupportV1::Refused {
+            Err(GatewayError::NoResidentKeys)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`Self::require_person_data`], then refuse a client's write to a
+    /// Timeline without an owner: nothing would seal it on disk.
+    async fn require_client_write(&self, timeline: TimelineId) -> Result<(), GatewayError> {
+        self.require_person_data()?;
+        let sealed = self.store.person_data_support() == PersonDataSupportV1::Sealed;
+        if !(sealed && self.authorization_required) {
+            return Ok(());
+        }
+        if self.store.records_no_owner(timeline).await? {
+            Err(GatewayError::ResourceUnavailable)
+        } else {
+            Ok(())
+        }
     }
 
     /// Give `person` a key before the first write of theirs that needs one,
@@ -4038,12 +4096,8 @@ impl Gateway {
         request: HumanActionRequest<'_>,
         authorization: Arc<GatewayAuthorization>,
     ) -> Result<AdmittedAction, GatewayError> {
-        let timeline = match parse_timeline_id(request.timeline_id)
-            .and_then(|timeline| self.client_timeline(timeline))
-        {
-            Ok(timeline) => timeline,
-            Err(error) => return Err(error),
-        };
+        let timeline = parse_timeline_id(request.timeline_id)
+            .and_then(|timeline| self.client_timeline(timeline))?;
         let fence = self.current_fence(&authorization).await;
         let maximum = self.limits.max_events_per_timeline;
         let admitted = match fence.authorize(
@@ -4057,6 +4111,7 @@ impl Gateway {
             ),
         ) {
             Ok(decision) => {
+                self.require_client_write(timeline).await?;
                 self.admit_when_ready((timeline, maximum), request, (&authorization, decision))
                     .await
             }
@@ -4312,6 +4367,15 @@ impl Gateway {
             .and_then(|timeline| parse_entity_id(entity_id).map(|entity| (timeline, entity)))?;
         let draft = draft_signal(entity, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
+        self.append_client_draft(timeline, draft).await
+    }
+
+    async fn append_client_draft(
+        &self,
+        timeline: TimelineId,
+        draft: EventDraft,
+    ) -> Result<Event, GatewayError> {
+        self.require_client_write(timeline).await?;
         self.append_draft(timeline, draft).await
     }
 

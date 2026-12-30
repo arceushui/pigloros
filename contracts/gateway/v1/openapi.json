@@ -365,6 +365,21 @@
               }
             }
           },
+          "409": {
+            "description": "`incompatible-profile`: the host has no resident key file, so it takes no person's data. Nothing is recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "default": {
             "$ref": "#/components/responses/Problem"
           }
@@ -888,6 +903,21 @@
               }
             }
           },
+          "409": {
+            "description": "`incompatible-profile`: the host has no resident key file, so it takes no person's data. Nothing is recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "default": {
             "$ref": "#/components/responses/Problem"
           }
@@ -972,6 +1002,36 @@
                   "minimum": 1
                 }
               },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`incompatible-profile`: the host has no resident key file, so it takes no person's data. Nothing is recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: the person's key cannot be used at the moment; retryable.",
+            "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
               }
@@ -1313,7 +1373,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict`.",
+            "description": "`idempotency-conflict`. Also `incompatible-profile`: the host has no resident key file.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1374,6 +1434,21 @@
           },
           "503": {
             "description": "`temporarily-unavailable`; retryable.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: an exact retry of a creation whose room an erasure of its maker reached, or whose key is lost.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1505,7 +1580,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict`, or `append-conflict`: `parent_revision` is not the room's head revision and the proposal differs from the revision derived from it.",
+            "description": "`idempotency-conflict`, or `append-conflict`: `parent_revision` is not the room's head revision and the proposal differs from the revision derived from it. Also `incompatible-profile`: the host has no resident key file.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1581,6 +1656,21 @@
           },
           "503": {
             "description": "`temporarily-unavailable`; retryable.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the room's maker erased it, or its key is lost; answered only to its maker.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1718,6 +1808,21 @@
           },
           "429": {
             "description": "`resource-limit-exceeded`: the denial-record bound; retryable, with `Retry-After`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the room's maker erased it, or its key is lost; answered only to its maker.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -13006,7 +13111,7 @@
       "unit": "Timelines",
       "scope": "per-principal",
       "origin": "new",
-      "source": "Gateway v1 factual Timeline ceiling: each is created by a first simulated-action attempt and counted for the store's life, erased ones included; a share of root_timelines",
+      "source": "Gateway v1 factual Timeline ceiling: each is created by a first simulated-action attempt and counted while it can be read, erased ones not included; a share of root_timelines",
       "surface": "served",
       "direction": "request",
       "enforced_by": {

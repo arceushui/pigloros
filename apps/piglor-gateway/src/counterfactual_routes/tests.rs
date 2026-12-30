@@ -1143,7 +1143,7 @@ async fn a_read_that_fails_after_its_consents_hold_keeps_its_cause() -> TestResu
     // A member result that does not decode, on the actor root.
     for claim in [fork, ensemble] {
         let (entity, _) = stored_claim(&forking.gateway, claim).await?;
-        let root = actor_results_root(actor.inner());
+        let root = actor_results_root(actor.inner(), 1);
         appended(
             &forking.gateway,
             root,

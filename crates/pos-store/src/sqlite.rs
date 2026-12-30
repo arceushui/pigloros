@@ -6207,6 +6207,58 @@ impl GeoLocationReplayVerifier for SqliteStore {
 }
 
 impl SqliteStore {
+    /// The Timelines whose name starts with `prefix`, for the erasure host,
+    /// also those that an erasure has frozen. Only identities are returned.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for Timelines that
+    /// can't be read.
+    pub fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        self.all_timelines_unfiltered()
+            .map(|timelines| crate::timeline_ids_named_from(timelines.iter(), prefix))
+    }
+
+    /// The owner recorded for `timeline`, also for one that an erasure has
+    /// frozen. No content is read.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for an owner that
+    /// can't be read.
+    pub fn recorded_timeline_owner(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        self.timeline_owner(timeline)
+    }
+
+    /// The keyed digest that stands for the plain digest of a room request
+    /// under `person`'s key of `epoch`, or of their highest epoch without one,
+    /// with that key's epoch.
+    ///
+    /// # Errors
+    /// [`CoreError::ErasureAccessFrozen`] for a key that is not active, else
+    /// the errors of a key that cannot be used.
+    pub fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        self.sealer()
+            .sqlite_request_mac(&self.conn, person, epoch, digest)
+    }
+
     fn ensure_host_transition_permit(
         &self,
         permit: &ErasureTopologyTransitionPermitV1,

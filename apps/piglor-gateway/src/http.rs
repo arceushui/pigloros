@@ -860,8 +860,9 @@ async fn get_scenario_room_revision(
 ) -> Result<Response, ProblemV1> {
     let room_id = crate::scenario_room::parse_room_id(&room_id)?;
     let outcome = authority
-        .run(&state.gateway, None, move |gateway| async move {
-            Ok(gateway.read_scenario_room(room_id, revision).await)
+        .run_as_actor(&state.gateway, None, move |gateway, actor| async move {
+            let actor = actor.map(crate::operation::AdmittedActorV1::entity_id);
+            Ok(gateway.read_scenario_room(room_id, revision, actor).await)
         })
         .await?;
     room_response(outcome)
@@ -1284,9 +1285,9 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ActionAuthorizationUnavailable | GatewayError::AuthorizationUnavailable => {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
-        GatewayError::IngressConflict | GatewayError::IncompatibleProfile => {
-            conflict_problem(error)
-        }
+        GatewayError::IngressConflict
+        | GatewayError::IncompatibleProfile
+        | GatewayError::NoResidentKeys => conflict_problem(error),
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
         }
@@ -1316,12 +1317,13 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
 }
 
 /// A request the current state of the Gateway refuses: a key another request
-/// holds, or a live profile the current trust policy refuses.
+/// holds, a live profile the current trust policy refuses, or a host without a
+/// resident key file.
 const fn conflict_problem(error: &GatewayError) -> ProblemShape {
-    let code = if matches!(error, GatewayError::IncompatibleProfile) {
-        ProblemCodeV1::IncompatibleProfile
-    } else {
+    let code = if matches!(error, GatewayError::IngressConflict) {
         ProblemCodeV1::IdempotencyConflict
+    } else {
+        ProblemCodeV1::IncompatibleProfile
     };
     (code, StatusCode::CONFLICT, false)
 }
@@ -2806,7 +2808,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 20] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 21] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2855,6 +2857,7 @@ osf_link = \"https://osf.io/example\"\n";
                 "incompatible-profile",
                 false,
             ),
+            (GatewayError::NoResidentKeys, "incompatible-profile", false),
             (GatewayError::StaleEventCursor, "append-conflict", false),
             (
                 GatewayError::ResourceUnavailable,

@@ -615,7 +615,9 @@ pub(super) fn bound_room(
 /// one, and a room the store cannot decode is the internal-failure arm.
 fn room_error(error: RoomStoreErrorV1) -> DecisionPreviewErrorV1 {
     match error {
-        RoomStoreErrorV1::NotFound => DecisionPreviewErrorV1::NotFound,
+        // A new request that names an erased room is told there is no such
+        // room.
+        RoomStoreErrorV1::NotFound | RoomStoreErrorV1::Deleted => DecisionPreviewErrorV1::NotFound,
         RoomStoreErrorV1::Store(error) => DecisionPreviewErrorV1::Store(error),
         _ => DecisionPreviewErrorV1::Internal,
     }
@@ -684,6 +686,37 @@ fn stored_inputs(
     host: &mut ErasureExecutionHostV1,
     claim: &PreviewClaimV1,
 ) -> PreviewResult<Option<RecommendationV1>> {
+    if room_is_erased(host, claim) {
+        return Ok(None);
+    }
+    let (preference, option_spec) = named_revisions(host, claim)?;
+    preference
+        .zip(option_spec)
+        .map(|(preference, option_spec)| recommendation(&preference, &option_spec))
+        .transpose()
+}
+
+/// Whether the content of the claim's room is gone: an erased input, also for
+/// an entity that didn't make the room.
+fn room_is_erased(host: &mut ErasureExecutionHostV1, claim: &PreviewClaimV1) -> bool {
+    let room = &claim.request.scenario_room;
+    let read = bound_revision::<RoomStoreErrorV1>(
+        host,
+        EntityId::from_ulid(room.id),
+        room.revision.get(),
+        room.digest,
+    );
+    matches!(read, Err(RoomStoreErrorV1::Deleted))
+}
+
+/// The preference and option revisions that the claim names.
+fn named_revisions(
+    host: &mut ErasureExecutionHostV1,
+    claim: &PreviewClaimV1,
+) -> PreviewResult<(
+    Option<GatewayRevisionRecordV1>,
+    Option<GatewayRevisionRecordV1>,
+)> {
     let preference = stored_revision(
         host,
         GatewayRevisionKindV1::Preference,
@@ -696,10 +729,7 @@ fn stored_inputs(
         &claim.request.option_spec,
         claim.actor_entity_id,
     )?;
-    preference
-        .zip(option_spec)
-        .map(|(preference, option_spec)| recommendation(&preference, &option_spec))
-        .transpose()
+    Ok((preference, option_spec))
 }
 
 /// The `pigloros.match-score.v1` Recommendation of two stored revisions.

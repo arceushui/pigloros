@@ -5,8 +5,9 @@ use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, EntityId, ErasureArtifactClassV1,
     ErasureContainmentGateV1, ErasureGate, ErasureProtectedOperationV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, EventDraft, HostTimelineScopeRowV1, KeyRegistryStateV1, Kind,
-    RegisteredArtifactV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq, TimelineId, TimelineMeta,
+    ErasureReplayClaimV1, EventDraft, HostTimelineReadPermitV1, HostTimelineScopeRowV1,
+    KeyRegistryStateV1, Kind, RegisteredArtifactV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq,
+    TimelineId, TimelineMeta,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
@@ -548,4 +549,64 @@ fn memory_store_subject_scope_of_an_empty_store_is_empty() -> Result<(), Box<dyn
 fn sqlite_store_subject_scope_of_an_empty_store_is_empty() -> Result<(), Box<dyn std::error::Error>>
 {
     assert_subject_scope_of_an_empty_store_is_empty(SqliteStore::open_in_memory()?)
+}
+
+type PrefixList<S> =
+    fn(&S, &HostTimelineReadPermitV1, &str) -> Result<Vec<TimelineId>, pos_core::CoreError>;
+
+/// A name prefix finds open and frozen Timelines, for the bound gate only.
+fn assert_name_prefix_listing<S: EventStore>(
+    mut store: S,
+    list: PrefixList<S>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let other = ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
+    assert!(list(&store, &other, "kind/").is_err());
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let open = store.create_timeline("kind/open")?.id();
+    let frozen = store.create_timeline("kind/frozen")?.id();
+    store.create_timeline("other kind/")?;
+    gate.freeze_timeline_for_test(frozen);
+    let mut found = list(&store, &gate.host_timeline_read_permit(), "kind/")?;
+    found.sort();
+    let mut expected = [open, frozen];
+    expected.sort();
+    assert_eq!(found, expected);
+    assert!(list(&store, &other, "kind/").is_err());
+    Ok(())
+}
+
+fn assert_name_prefix_listing_needs_an_available_gate<S: EventStore>(
+    mut store: S,
+    list: PrefixList<S>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let permit = gate.host_timeline_read_permit();
+    assert!(list(&store, &permit, "kind/").is_err());
+    Ok(())
+}
+
+#[test]
+fn memory_store_lists_timelines_by_name_prefix() -> Result<(), Box<dyn std::error::Error>> {
+    assert_name_prefix_listing(
+        MemoryStore::new(),
+        MemoryStore::timeline_ids_with_name_prefix,
+    )?;
+    assert_name_prefix_listing_needs_an_available_gate(
+        MemoryStore::new(),
+        MemoryStore::timeline_ids_with_name_prefix,
+    )
+}
+
+#[test]
+fn sqlite_store_lists_timelines_by_name_prefix() -> Result<(), Box<dyn std::error::Error>> {
+    assert_name_prefix_listing(
+        SqliteStore::open_in_memory()?,
+        SqliteStore::timeline_ids_with_name_prefix,
+    )?;
+    assert_name_prefix_listing_needs_an_available_gate(
+        SqliteStore::open_in_memory()?,
+        SqliteStore::timeline_ids_with_name_prefix,
+    )
 }

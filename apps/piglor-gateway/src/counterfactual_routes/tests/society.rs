@@ -325,7 +325,7 @@ impl Town {
     async fn in_memory(mode: Mode) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let deployment = deployed(mode)?;
-        let provisioned = provision(&OPERATIONS, fork_grant())?;
+        let provisioned = provision(&OPERATIONS, vec![fork_grant()])?;
         let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
         bind_test_store(&mut store, mode.id)?;
         let store =

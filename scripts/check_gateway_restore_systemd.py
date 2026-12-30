@@ -56,8 +56,9 @@ ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0001"
 # A name that only the content of a Preference holds.
 SEALED_WORD = "sealed-drill-dimension"
-# A name of a Timeline, which the database holds in clear.
-CLEAR_WORD = "clear-drill-timeline"
+# The name stored for every Timeline that a client creates: clear text of a backup.
+CLEAR_WORD = "client"
+TIMELINE_NAME = "named-drill-timeline"
 PRINCIPAL = f"""\
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
@@ -270,6 +271,16 @@ class Gateway:
     def erased(self, path: str) -> None:
         check(self.answer(403, "GET", path)["code"] == "deleted", f"{path} isn't erased")
 
+    def absent(self, path: str) -> None:
+        """The Events of a Timeline that the database doesn't have answer 503 or 404."""
+        found = self.call("GET", path)
+        print(f"a Timeline the restore removed: {found}", flush=True)
+        check(found is not None and found[0] in (404, 503), f"{path} is still there")
+        if found[0] == 503:
+            # Any other 503 would say nothing about the Timeline.
+            code = json.loads(found[1])["code"]
+            check(code == "temporarily-unavailable", f"{path} is {code}")
+
     def request_erasure(self, key: str) -> str:
         body = {"scope": "private-subject-data", "impact_acknowledged": True}
         return self.answer(202, "POST", "/v1/me/erasures", body, key)["operation_id"]
@@ -398,8 +409,8 @@ def crash_leaves_a_whole_backup(gateway: Gateway) -> str:
 def without_resident_keys(gateway: Gateway) -> None:
     """A host without a key file takes no person's data, and a restore there undoes
     an erasure without anything asking for it."""
-    refused = gateway.answer(500, "POST", "/v1/timelines", {"name": "refused"})
-    check(refused["code"] == "internal-safe-failure", f"refused as {refused['code']}")
+    refused = gateway.answer(409, "POST", "/v1/timelines", {"name": "refused"})
+    check(refused["code"] == "incompatible-profile", f"refused as {refused['code']}")
     kept = gateway.erase("before-the-backup")
     status_beside_the_gateway(gateway, kept)
     # The receipt is written after the erasure empties the log, so only a backup
@@ -529,9 +540,18 @@ def with_resident_keys(gateway: Gateway, binary: str) -> tuple[str, str]:
 
     events = gateway.timeline("kept")
     status_beside_the_gateway(gateway, events)
+    before = gateway.events(events)
     gateway.stop()
     backup = back_up()
     gateway.start()
+
+    # A restore brings back the data of its backup and nothing written after it.
+    later = gateway.timeline("after-the-backup")
+    gateway.stop()
+    restore(gateway, backup, record=False)
+    gateway.start()
+    check(gateway.events(events) == before, "the data didn't come back as it was")
+    gateway.absent(later)
 
     if gateway.mode == "local":
         # The rollback's own restart writes the erasure into the key file.
@@ -626,7 +646,7 @@ def sealed_preferences(gateway: Gateway) -> None:
     gateway.stop()
     keys("switch-on", DATABASE)
     gateway.start()
-    gateway.timeline(CLEAR_WORD)
+    gateway.timeline(TIMELINE_NAME)
     path = gateway.preference("sealed")
     check(SEALED_WORD.encode() in gateway.events(path), "the Preference doesn't hold the word")
     gateway.stop()
@@ -634,7 +654,8 @@ def sealed_preferences(gateway: Gateway) -> None:
     content = root("cat", backup, capture_output=True).stdout
     # Without this, a search that can't see clear text would pass the next check.
     check(CLEAR_WORD.encode() in content, "the backup's clear text isn't found")
-    check(SEALED_WORD.encode() not in content, "the backup holds the content in clear")
+    for sealed in (SEALED_WORD, TIMELINE_NAME):
+        check(sealed.encode() not in content, f"the backup holds {sealed} in clear")
     gateway.start()
     gateway.final(gateway.erase("sealed"))
     gateway.deleted(path)

@@ -103,6 +103,25 @@ impl ErasureExecutionHostV1 {
             })
     }
 
+    /// Assign `person`, whose first test key is destroyed, a further test key
+    /// of the next epoch.
+    ///
+    /// # Errors
+    /// Returns the store's refusal.
+    pub fn renew_test_person_key(
+        &mut self,
+        person: EntityId,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        let digest = *blake3::hash(&person.inner().to_bytes()).as_bytes();
+        let mut key_id = [0; 16];
+        key_id.copy_from_slice(&digest[..16]);
+        let material = Hash::from_bytes(*blake3::hash(&key_id).as_bytes());
+        let rows = self.store.host_store().resident_key_store();
+        rows.resident_highest_time()
+            .and_then(|highest| rows.assign_resident_person_key(key_id, person, material, highest))
+            .map(drop)
+    }
+
     /// Make `person`'s test key wait for its destruction.
     ///
     /// An erasure's key step does the same. No row under the key is removed.

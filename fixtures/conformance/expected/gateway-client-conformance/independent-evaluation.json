@@ -2,7 +2,7 @@
   "claim_layer": "gateway-client-conformance",
   "case_id": "gateway-client-conformance-independent-evaluation",
   "family": "independent-evaluation",
-  "input_blake3_digest": "414e3fbcc1ccd9c1ecfb291085d35921933fd7c7aabaf8f800a5a818663abf0d",
+  "input_blake3_digest": "c346a13ea6783ffe068e47f1577378843cd64d5119634bf268bee016e57bcdc4",
   "status": "executed",
   "execution_result": {
     "evidence": "local-relaxation",

@@ -218,7 +218,14 @@ struct SocietyInputs {
     installed: InstalledAdmissionV1,
     profile: &'static str,
     members: u8,
+    bounds: DependencyGraphBoundsV1,
 }
+
+/// The graph bounds of a lab's run, far above what its Forks record.
+const BOUNDS: DependencyGraphBoundsV1 = DependencyGraphBoundsV1 {
+    max_nodes: 5_000,
+    max_edges: 5_000,
+};
 
 impl MemberInputsPortV1 for SocietyInputs {
     fn member_inputs(&self, claim: ClaimRefV1<'_>, member: u8) -> Option<MemberInputsV1> {
@@ -234,10 +241,7 @@ impl MemberInputsPortV1 for SocietyInputs {
             host: MemberHostInputsV1 {
                 execution_profile: execution_profile(self.profile),
                 trust_policy: trust_policy(),
-                bounds: DependencyGraphBoundsV1 {
-                    max_nodes: 5_000,
-                    max_edges: 5_000,
-                },
+                bounds: self.bounds,
                 evaluator_identity_digest: [0xa2; 32],
             },
         })
@@ -410,8 +414,11 @@ fn society_room(
     host: &mut ErasureExecutionHostV1,
     society: EntityId,
     consent: EntityId,
+    horizon: u16,
 ) -> Result<pos_runtime::PreviewRevisionRefV1, String> {
-    let input = room_input(&[society], consent)?;
+    let mut input = room_input(&[society], consent)?;
+    // A Fork runs no further than its room's Ticks.
+    input.max_ticks = input.max_ticks.max(u32::from(horizon));
     let catalogue = society_registry(society).scenario_room_catalogue_v1();
     committed_room(host, input, catalogue)
 }
@@ -610,24 +617,9 @@ impl<'a> ClaimRunPortsV1 for CutShort<'a> {
 }
 
 /// Run both members of the claim, giving the first `members` their inputs.
-async fn run_claim(
-    lab: &LabV1,
-    profile: &'static str,
-    members: u8,
-    cut_short: Option<u8>,
-) -> TestResult {
+async fn run_claim(lab: &LabV1, members: u8, cut_short: Option<u8>) -> TestResult {
     let claim = Arc::new(stored_claim(&lab.gateway, lab.ensemble_id).await?);
-    let timelines = lab.gateway.counterfactual_timelines();
-    let setup = Arc::new(MemberRunSetupV1 {
-        registries: Arc::new(SocietyRegistries(lab.society)),
-        inputs: Arc::new(SocietyInputs {
-            installed: lab.installed.clone(),
-            profile,
-            members,
-        }),
-        timelines,
-        tick_budget: NonZeroU64::MIN.saturating_add(63),
-    });
+    let setup = lab.setup(members, NonZeroU64::MIN.saturating_add(63), BOUNDS);
     let mut ports = CutShort {
         ports: GatewayClaimRunV1::new(&lab.gateway, claim, ParentCheckV1::Skip, setup),
         cut_short,
@@ -650,6 +642,7 @@ async fn society_request(
     gateway: &Gateway,
     society: EntityId,
     profile: &'static str,
+    horizon: u16,
 ) -> TestResult<(EntityId, PreviewRequestV1)> {
     let app = app_of(gateway.clone());
     let (_, session) = send(&app, "GET", "/v1/session", None, None).await?;
@@ -657,7 +650,7 @@ async fn society_request(
     let consent = entity(consent.ok_or("the Principal discloses its consent")?)?;
     let request = on_host(gateway, move |host| {
         let mut request = seeded(host, consent)?;
-        request.scenario_room = society_room(host, society, consent)?;
+        request.scenario_room = society_room(host, society, consent, horizon)?;
         request.profile_id = profile.to_owned();
         Ok(request)
     })
@@ -703,7 +696,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
     };
     let profile = profile_of(mode);
     let society = EntityId::new();
-    let (consent, request) = society_request(&gateway, society, profile).await?;
+    let (consent, request) = society_request(&gateway, society, profile, horizon).await?;
     let seamed = gateway
         .clone()
         .with_installed_profiles_for_test(Arc::new(Profiles(admitting(profile, None))))
@@ -750,12 +743,33 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         mode,
     };
     if let Some(members) = run {
-        run_claim(&lab, profile, members, cut_short).await?;
+        run_claim(&lab, members, cut_short).await?;
     }
     Ok(lab)
 }
 
 impl LabV1 {
+    /// What runs the first `members` members of the claim: the area Plugins,
+    /// `tick_budget` Ticks a suffix step and graphs within `bounds`.
+    pub(super) fn setup(
+        &self,
+        members: u8,
+        tick_budget: NonZeroU64,
+        bounds: DependencyGraphBoundsV1,
+    ) -> Arc<MemberRunSetupV1> {
+        Arc::new(MemberRunSetupV1 {
+            registries: Arc::new(SocietyRegistries(self.society)),
+            inputs: Arc::new(SocietyInputs {
+                installed: self.installed.clone(),
+                profile: profile_of(self.mode),
+                members,
+                bounds,
+            }),
+            timelines: self.gateway.counterfactual_timelines(),
+            tick_budget,
+        })
+    }
+
     /// The evidence of the preview alone.
     pub(super) fn alone(&self) -> String {
         format!("/v1/decision-previews/{}/evidence", self.preview_id)

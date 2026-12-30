@@ -23,6 +23,7 @@ use crate::executor::counterfactual::{
         TerminalMarkerV1,
     },
 };
+use crate::host_timelines::actor_results_root;
 
 mod values;
 
@@ -267,7 +268,11 @@ impl Fixture {
     }
 
     fn contents(&mut self) -> Vec<Event> {
-        must(actor_root(&mut self.host, Ulid::from(ACTOR))).events
+        must(actor_root(
+            &mut self.host,
+            actor_results_root(Ulid::from(ACTOR), 1),
+        ))
+        .events
     }
 
     fn counts(&mut self) -> (usize, usize) {
@@ -347,7 +352,7 @@ fn expected_claim(
         consent_refs: requester("k").consent_refs,
         member_count: members,
         request_content_ref: EventRefV1 {
-            timeline_id: actor_results_root(Ulid::from(ACTOR)).inner(),
+            timeline_id: actor_results_root(Ulid::from(ACTOR), 1).inner(),
             event_id: content_event.inner(),
         },
         mode_profile_digest: [0x4c; 32],
@@ -398,7 +403,7 @@ fn assert_fork_commit(mut fixture: Fixture) {
         expected_claim(CounterfactualKindV1::Fork, 1, content_id)
     );
     assert!(!committed.retried);
-    let root = actor_results_root(Ulid::from(ACTOR));
+    let root = actor_results_root(Ulid::from(ACTOR), 1);
     assert!(fixture.timelines.contains(root));
     let mut quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
     let principal = Ulid::from_bytes(PRINCIPAL);
@@ -819,7 +824,7 @@ fn a_claim_that_names_an_event_of_another_type_is_internal() {
     let mut fixture = Fixture::new();
     let committed = fixture.commit(&command("other"));
     let entity = expected_entity(0x01, "key");
-    let root = actor_results_root(Ulid::from(ACTOR));
+    let root = actor_results_root(Ulid::from(ACTOR), 1);
     let payload = must(committed.content.to_payload());
     let mut claim = committed.claim;
     claim.request_content_ref.event_id = must(append(
@@ -836,12 +841,37 @@ fn a_claim_that_names_an_event_of_another_type_is_internal() {
 }
 
 #[test]
+fn a_commit_writes_to_the_results_root_of_the_current_key_epoch() {
+    let mut fixture = Fixture::new();
+    let person = EntityId::from_ulid(Ulid::from(ACTOR));
+    must(fixture.host.assign_test_person_key(person));
+    let first = fixture.commit(&command("first"));
+    let old = actor_results_root(Ulid::from(ACTOR), 1);
+    assert_eq!(first.claim.request_content_ref.timeline_id, old.inner());
+    fixture.host.freeze_timeline_for_test(old);
+    must(fixture.host.destroy_test_person_key(person));
+    must(fixture.host.renew_test_person_key(person));
+    let second = fixture.commit(&command("second"));
+    let current = actor_results_root(Ulid::from(ACTOR), 2);
+    assert_eq!(
+        second.claim.request_content_ref.timeline_id,
+        current.inner()
+    );
+    assert!(fixture.timelines.contains(current));
+    // The retry of the earlier claim reads the root that the claim names.
+    assert_eq!(
+        fixture.refused(&limits(), &command("first")),
+        CommitErrorV1::Deleted
+    );
+}
+
+#[test]
 fn a_retry_of_a_frozen_content_event_is_deleted() {
     let mut fixture = Fixture::new();
     fixture.commit(&command("key"));
     fixture
         .host
-        .freeze_timeline_for_test(actor_results_root(Ulid::from(ACTOR)));
+        .freeze_timeline_for_test(actor_results_root(Ulid::from(ACTOR), 1));
     assert_eq!(
         fixture.refused(&limits(), &command("key")),
         CommitErrorV1::Deleted
@@ -1033,7 +1063,7 @@ fn frozen_after_a_commit(timeline: TimelineId, key: &str) -> CommitErrorV1 {
 fn a_frozen_requests_timeline_or_actor_root_is_deleted() {
     for timeline in [
         counterfactual_requests_timeline(),
-        actor_results_root(Ulid::from(ACTOR)),
+        actor_results_root(Ulid::from(ACTOR), 1),
     ] {
         assert_eq!(
             frozen_after_a_commit(timeline, "second"),
@@ -1166,7 +1196,7 @@ fn a_content_record_too_large_for_its_event_is_refused() {
 fn an_actor_root_holding_every_reserved_type_still_commits() {
     let mut fixture = Fixture::new();
     fixture.commit(&command("first"));
-    let root = actor_results_root(Ulid::from(ACTOR));
+    let root = actor_results_root(Ulid::from(ACTOR), 1);
     let entity = expected_entity(0x01, "elsewhere");
     for event_type in [
         "gateway.counterfactual.request-content.v1",

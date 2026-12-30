@@ -132,10 +132,10 @@ and do not change `expected/replay-conformance/deletion-redaction.json`.
 
 The `gateway-http-v1` adapter (`scripts/conformance-fixture-adapters/gateway-http-v1.sh`) owns the
 `gateway-client-conformance` layer; provider
-`pigloros.fixture.gateway-client-conformance@2.0.0` replaces the 1.0.0 placeholder with no reader or
+`pigloros.fixture.gateway-client-conformance@3.0.0` replaces the earlier contracts with no reader or
 alias and declares no auxiliary member. `scripts/generate_gateway_conformance_fixtures.py` is the
 only writer of its seven schemas, payloads (`inputs/gateway-client-conformance/<family>.json`, JCS,
-schema `pigloros.gateway-client-conformance.case.v2`: ordered HTTP exchanges with their expected
+schema `pigloros.gateway-client-conformance.case.v3`: ordered HTTP exchanges with their expected
 normalized observations), oracles and evidence-status records, and of the subject adapter's
 `apps/pos-gateway-conformance-adapter/src/subject/schema_digests.rs`. It runs offline, calls no Rust and
 writes every expected exchange from its checked-in route cases; `--check` decodes every

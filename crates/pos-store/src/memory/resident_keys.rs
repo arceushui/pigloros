@@ -13,7 +13,7 @@ use super::MemoryStore;
 use crate::resident_keys::person::{
     complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
 };
-use crate::resident_keys::{person_row, ResidentHostV1, ResidentRecordsV1};
+use crate::resident_keys::{person_epochs, person_row, ResidentHostV1, ResidentRecordsV1};
 
 /// Every resident key record of one adapter instance, by kind and key.
 #[derive(Clone, Debug, Default)]
@@ -104,6 +104,14 @@ impl MemoryStore {
     ) -> Result<Option<ResidentKeyRowV1>, CoreError> {
         person_row(&self.resident_records, person, epoch)
             .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    /// The highest data key epoch of every person that has a key row.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] for key records that can't be read.
+    pub fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        person_epochs(&self.resident_records).map_err(|error| CoreError::Storage(error.to_string()))
     }
 
     fn resident_read<T>(

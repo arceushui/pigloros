@@ -71,7 +71,7 @@ fn seed_run(world: &World, claimed: bool) -> TestResult<Run> {
     let note = EventDraft::new(actor, Kind::new("note"), CanonicalBytes::from_static(b"n"));
     host.command_sender()?.append(factual, &[note])?;
     open_requests_timeline(&mut host).map_err(|error| format!("{error:?}"))?;
-    let root = actor_results_root(actor.inner());
+    let root = actor_results_root(actor.inner(), 1);
     host.command_sender()?
         .create_owned_root_with_id(root, ACTOR_ROOT_NAME, actor)?;
     let payload = content()

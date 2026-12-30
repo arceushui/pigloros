@@ -62,7 +62,7 @@ LOCAL_PRINCIPAL = f"""\
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
 actor_entity_ids = ["{ACTOR}"]
-operations = ["session.read", "timeline.create"]
+operations = ["session.read", "timeline.create", "timeline.signals.append"]
 
 [consent]
 subject_entity_id = "{ACTOR}"
@@ -397,6 +397,25 @@ def consents() -> list:
         return json.load(response)["consents"]
 
 
+def post(path: str, body: dict) -> dict:
+    """The answer of a write that must be accepted."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:18480{path}",
+        data=json.dumps(body).encode(),
+        headers={"x-piglor-actor-entity": ACTOR, "content-type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        check(response.status == 201, f"{path} answered {response.status}")
+        return json.load(response)
+
+
+def writing_under_the_key() -> None:
+    """The shipped build stores a signal of a person who has a key."""
+    timeline = post("/v1/timelines", {"name": "drill"})
+    signal = {"entity_id": ACTOR, "dimension": "trust", "value": 0.5, "subject": "drill"}
+    post(f"/v1/timelines/{timeline['id']}/signals", signal)
+
+
 def recording_consents(work: str) -> None:
     """Once keys are on, a second run of the shipped unit records the consent
     that the first one left waiting. It is refused while the Gateway runs.
@@ -436,6 +455,7 @@ def recording_consents(work: str) -> None:
     root("systemctl", "start", unit)
     start_gateway(erasure=True)
     check(len(consents()) == 1, "the Session lists no consent")
+    writing_under_the_key()
     stop_gateway()
 
 

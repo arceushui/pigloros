@@ -161,7 +161,7 @@ fn naming(
 ) -> ClaimRecordV1 {
     let event_id = must(append(
         &mut fixture.host,
-        actor_results_root(Ulid::from(ACTOR)),
+        actor_results_root(Ulid::from(ACTOR), 1),
         (entity, event_type, payload),
         100,
     ));
@@ -241,7 +241,7 @@ fn assert_refusals(mut fixture: Fixture) {
     assert_other_claim_content(&mut fixture, &committed.claim);
     fixture
         .host
-        .freeze_timeline_for_test(actor_results_root(Ulid::from(ACTOR)));
+        .freeze_timeline_for_test(actor_results_root(Ulid::from(ACTOR), 1));
     assert_eq!(
         refusal(&mut fixture, &committed.claim),
         InterventionValuesErrorV1::Erased

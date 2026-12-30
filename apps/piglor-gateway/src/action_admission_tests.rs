@@ -26,6 +26,7 @@ use crate::{
         test_revoked_authority_for, GatewayAuthorizationRequest, LocalAuthenticationAdapter,
     },
     executor, gateway_empty_action_registry, gateway_with_erasure_host_and_authorization,
+    operation::AdmittedActorV1,
     AdmittedAction, Gateway, GatewayAuthorityDenial, GatewayAuthorization, GatewayError,
     GatewayLimits, HumanActionRequest, EVENT_BUS_CAPACITY, EVENT_TYPE_ACTION,
 };
@@ -87,7 +88,8 @@ async fn fixture_with(
     body: EntityId,
 ) -> TestResult<Fixture> {
     let gateway = gateway_with_erasure_host_and_authorization(host, [body], authorization.clone())?;
-    let timeline = gateway.create_timeline("human-action", None).await?.id();
+    let owner = Some(AdmittedActorV1::admitted_in_test(actor));
+    let timeline = gateway.create_timeline("human-action", owner).await?.id();
     Ok(Fixture {
         gateway,
         authorization,
@@ -1709,16 +1711,15 @@ async fn settled(authorization: &GatewayAuthorization) -> TestResult {
 
 #[tokio::test]
 async fn the_window_timer_records_a_flood_followed_by_silence_by_itself() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let config = sqlite_config(&directory, "timer.sqlite")?;
     let actor = EntityId::new();
     // A paused Tokio clock would also move every executor deadline, which
     // the store worker measures on the system clock, so the timer runs in
-    // real time on a short window instead. The flood takes milliseconds, far
-    // inside the window; the outcome checks below would fail if it did not.
+    // real time on a short window instead. The flood must end inside the
+    // window, and every store call has a deadline, so the store is in memory:
+    // no disk latency can reach either. Other tests cover the restart.
     let window = std::time::Duration::from_secs(3);
     let fixture = fixture_with(
-        host(&config)?,
+        host(&StoreConfig::Memory)?,
         test_authorization_for(actor).with_denial_window(window),
         actor,
         EntityId::new(),
@@ -1739,10 +1740,14 @@ async fn the_window_timer_records_a_flood_followed_by_silence_by_itself() -> Tes
     // can write the marker, at the window's end.
     tokio::time::sleep(window).await;
     settled(&fixture.authorization).await?;
+    let records = fixture
+        .gateway
+        .store
+        .authorization_denials_for_test()
+        .map_err(|error| format!("{error:?}"))?;
     fixture.gateway.shutdown().await?;
     drop(fixture);
 
-    let records = denials_after_restart(&config)?;
     assert_eq!(records.len(), limit_index + 1);
     assert_eq!(
         records[limit_index].1,

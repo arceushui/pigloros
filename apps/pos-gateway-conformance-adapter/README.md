@@ -2,7 +2,7 @@
 
 The EAI1/EAO1 `public-gateway-protocol` subject adapter for the Gateway client conformance
 profile `pigloros.w8.gateway-client-seam` (provider
-`pigloros.fixture.gateway-client-conformance@2.0.0`).
+`pigloros.fixture.gateway-client-conformance@3.0.0`).
 
 Results are Local-relaxation engineering evidence, not hosted conformance. The adapter exercises
 the cases in the checked-in profile fixtures. It does not claim conformance for Gateway operations
@@ -13,7 +13,7 @@ that those cases do not cover. The wire contract is documented in
 
 `pos-gateway-conformance-adapter` reads one EAI1 attempt from standard input, runs the HTTP
 exchanges of its payload and writes one EAO1 observation to standard output. On a wire fault, or
-when the schema member is not the pinned provider 2.0.0 digest, it writes nothing and exits with a
+when the schema member is not the pinned provider 3.0.0 digest, it writes nothing and exits with a
 non-zero code. It runs the attempts of claim layer `gateway-client-conformance` in the Local and
 Air-Gapped modes; any other claim layer or mode is `Unavailable`.
 
@@ -40,7 +40,9 @@ fixture document. The `authorized-consented` composition also grants
   fixture governance record and binds one export-permitted consent; an exchange that captures
   `room` fills the `{room}` slot of later paths with the room `id`. It also holds the three
   export operations; an exchange that captures `export` fills the `{export}` slot of later
-  paths with the receipt's `request_id`. It also holds the Fork and Ensemble operations, but
+  paths with the receipt's `request_id`. It also holds the Preference, OptionSpec and preview
+  evidence operations. The subject holds no person keys, so no Preference or OptionSpec is
+  stored. It also holds the Fork and Ensemble operations, but
   the subject runs no counterfactual composition, so its fixtures send only requests the
   Gateway refuses before that composition is consulted, and reads of unknown resources.
 - The `authorized-erasure` compositions grant only `erasure.request` and
@@ -52,6 +54,13 @@ fixture document. The `authorized-consented` composition also grants
   `authorized-erasure-expired` signs a bundle that expired at Unix second 1, and
   `authorized-erasure-closed` serves the closed authority. An exchange that captures `erasure`
   fills the `{erasure}` slot of later paths with the receipt's `request_id`.
+- The `authorized-keyed` composition sets a host up with resident keys, fixture execution
+  profiles and Local erasure, and serves it with the Fork worker running. Its captures fill the
+  Preference, OptionSpec, preview, profile digest, factual Timeline, Fork and Ensemble slots and
+  the Fork and member Timeline slots, an exchange may name its own idempotency `key`, and a
+  `GET` with `until` is sent again until it holds or its sub-case is 80 seconds old. It uses
+  the `test-support` seams of `piglor-gateway`, so the key file never leaves the sub-case's
+  directory.
 - No subject export member read is a `200` case: its CBOR body is not JSON.
 - Observations are normalized as the profile text states: a value equal to the captured
   consent, room, erasure or export becomes `{consent}`, `{room}`, `{erasure}` or `{export}`, and

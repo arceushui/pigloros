@@ -13,7 +13,7 @@ use pos_core::{
     ErasureReplayClaimV1, EventDraft, ForkGenerationV1, Hash, Kind, Plugin, PluginId,
     RegisteredArtifactV1, ReplayClaimEvaluatorV1,
 };
-use pos_runtime::counterfactual::suffix::CounterfactualSuffixRunV1;
+use pos_runtime::counterfactual::suffix::{CounterfactualSuffixKeptV1, CounterfactualSuffixRunV1};
 use pos_runtime::driver::InterventionTargetV1;
 use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
@@ -342,12 +342,23 @@ impl Lab {
         receipt: CounterfactualGenerationReceiptV1,
     ) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         self.run(|steps, host, registry| {
-            steps.suffix_step(host, registry, receipt, NonZeroU64::MIN)
+            steps.suffix_step(
+                host,
+                registry,
+                receipt,
+                NonZeroU64::MIN,
+                &mut CounterfactualSuffixKeptV1::default(),
+            )
         })
     }
 
     fn verify(&mut self) -> Result<(), GuardFailureV1> {
-        self.run(|steps, host, _| steps.verify_recorded_graph(host))
+        self.run(|steps, host, _| {
+            let mut progress = RecordedGraphProgressV1::default();
+            steps
+                .verify_recorded_graph(host, &mut progress)
+                .map(|finished| assert!(finished))
+        })
     }
 }
 
@@ -569,7 +580,7 @@ fn a_frozen_fork_refuses_the_lending() {
 fn an_erased_content_record_ends_a_step_as_a_deleted_input() {
     let mut lab = Lab::new(StoreConfig::Memory);
     let (declared, admitted) = lab.admitted();
-    let root = actor_results_root(lab.fixture.committed.claim.actor_entity_id);
+    let root = actor_results_root(lab.fixture.committed.claim.actor_entity_id, 1);
     lab.fixture.sources.host.freeze_timeline_for_test(root);
     let deleted = GuardFailureV1::Step(INPUT_DELETED);
     assert_eq!(lab.read(false), Err(deleted));

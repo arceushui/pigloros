@@ -58,7 +58,7 @@ fn entity() -> EntityId {
 
 #[must_use]
 pub fn root() -> TimelineId {
-    actor_results_root(Ulid::from(ACTOR))
+    actor_results_root(Ulid::from(ACTOR), 1)
 }
 
 #[must_use]
@@ -175,7 +175,7 @@ pub fn copy_claim_for(
         .into_iter()
         .find(|event| event.id.inner() == content.event_id);
     let payload = must(found.ok_or("no content Event")).payload;
-    let root = actor_results_root(actor);
+    let root = actor_results_root(actor, 1);
     {
         let mut commands = must(host.command_sender());
         must(commands.create_owned_root_with_id(root, ACTOR_ROOT_NAME, EntityId::from_ulid(actor)));
@@ -211,7 +211,7 @@ pub fn seed_without_parent(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
 /// results root of `actor`.
 #[must_use]
 pub fn seed_claim_of(host: &mut ErasureExecutionHostV1, actor: Ulid) -> StoredClaimV1 {
-    let root = actor_results_root(actor);
+    let root = actor_results_root(actor, 1);
     must(open_requests_timeline(host));
     {
         let mut commands = must(host.command_sender());
