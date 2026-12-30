@@ -108,9 +108,7 @@ fn an_unsupported_version_is_not_resent_by_either_client() -> TestResult {
         command_line: |cli| cli.refused(7, "unsupported-version", &MAKE_EXPORT),
         web: |browser| {
             make_export(browser)?;
-            browser.run(&[
-                "t.sees('(code: unsupported-version)', 'Export your data')",
-            ])
+            browser.run(&["t.sees('(code: unsupported-version)', 'Export your data')"])
         },
     })
 }
@@ -226,8 +224,9 @@ fn judge(case: &Case, transcript: &Value) -> TestResult {
         GatewayContractV1::parse(&fs::read(CONTRACT)?).map_err(|error| error.code().to_owned())?;
     let rules = ClientFixtureRulesV1::parse(&fs::read(folder.join("rules.json"))?)
         .map_err(|error| error.code().to_owned())?;
-    let outcome = check_client_transcript_v1(&contract, &rules, &serde_json::to_vec(transcript)?)
-        .map_err(|rejection| format!("{}: {rejection:?} in {transcript}", rejection.code()))?;
+    let outcome =
+        check_client_transcript_v1(&contract, &rules, &serde_json::to_vec(transcript)?)
+            .map_err(|rejection| format!("{}: {rejection:?} in {transcript}", rejection.code()))?;
     assert_eq!(
         outcome,
         fs::read(folder.join("outcome.cbor"))?,
