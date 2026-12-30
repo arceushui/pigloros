@@ -1886,7 +1886,11 @@ impl Run {
                         .map(|claim| ("replay_claim".to_owned(), json!(claim))),
                 );
                 let entry = Value::Object(entry);
-                (of.unwrap_or(usize::MAX), client_outcome_bytes_v1(&entry), entry)
+                (
+                    of.unwrap_or(usize::MAX),
+                    client_outcome_bytes_v1(&entry),
+                    entry,
+                )
             })
             .collect();
         entries.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));

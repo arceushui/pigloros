@@ -282,13 +282,21 @@ fn expected_operations(profile: &str) -> Value {
 /// each of the Tick before. Sequence 8 is a checkpoint Event that no client sees.
 fn expected_events(setup: &Path) -> TestResult<Vec<Value>> {
     let mut events = vec![expected_action(setup)?];
-    let ordinary = [[0.25, 0.0, 0.0], [0.25, 0.125, 0.0], [0.25, 0.125, 0.093_75]];
+    let ordinary = [
+        [0.25, 0.0, 0.0],
+        [0.25, 0.125, 0.0],
+        [0.25, 0.125, 0.093_75],
+    ];
     let adversarial = [
         [-0.75, 0.0, 0.0],
         [-0.75, -0.375, 0.0],
         [-0.75, -0.375, -0.281_25],
     ];
-    let areas = [("area_a", "trust"), ("area_b", "opinion"), ("area_c", "economy")];
+    let areas = [
+        ("area_a", "trust"),
+        ("area_b", "opinion"),
+        ("area_c", "economy"),
+    ];
     for (first, second) in ordinary.into_iter().zip(adversarial) {
         for (area, (name, dimension)) in areas.into_iter().enumerate() {
             events.extend([first[area], second[area]].map(|value| {
