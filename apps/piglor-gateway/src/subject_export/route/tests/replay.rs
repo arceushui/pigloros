@@ -199,8 +199,7 @@ async fn installed_after_a_refusal(
 async fn a_replay_the_export_cannot_serve_is_refused() {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(LOCAL).must();
-    let (scene, unrecorded) =
-        installed_after_a_refusal(scene(&directory).await, &deployment).await;
+    let (scene, unrecorded) = installed_after_a_refusal(scene(&directory).await, &deployment).await;
     let (app, gateway) = (&scene.served.app, &scene.served.gateway);
     let export = exported(app, "e-1").await;
     let body = replay_of(&export, &scene.timeline);
