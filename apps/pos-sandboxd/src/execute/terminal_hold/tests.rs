@@ -199,7 +199,6 @@ impl SupervisorScenario {
         ..Self::STANDARD
     };
     const HELPER_STARTS_DURING_KILL: Self = Self {
-        fixture: FixtureMode::DelayedHelperExec,
         cancel_before_capture: true,
         helper: HelperSetup::Hidden,
         processes: ProcessObservation::Escalate {
