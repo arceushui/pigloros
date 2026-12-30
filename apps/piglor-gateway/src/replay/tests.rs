@@ -737,6 +737,9 @@ fn a_fork_chain_replays_verified_exact_with_its_claim_on_both_stores() {
 
 /// The unsealed `wall_time` of a withheld Event is in no member, only in the
 /// history digest.
+///
+/// A running host reads nothing more once its store was written from outside,
+/// so the change is found after a restart.
 #[test]
 fn a_tampered_withheld_event_is_an_invalid_manifest() {
     let directory = tempfile::tempdir().must();
@@ -748,6 +751,7 @@ fn a_tampered_withheld_event_is_an_invalid_manifest() {
     request.minimum_replay_claim = CLAIMS[1];
     let release = lab.release.release.clone();
     let id = lab.admit(request, release).must();
+    let run = lab.run_of(id);
     let changed = rusqlite::Connection::open(&path)
         .must()
         .execute(
@@ -756,7 +760,14 @@ fn a_tampered_withheld_event_is_an_invalid_manifest() {
         )
         .must();
     assert_eq!(changed, 1);
-    let run = lab.run_of(id);
+    assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Retry);
+    drop(lab.host);
+    lab.host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    lab.host.assign_test_person_key(lab.actor).must();
     assert_eq!(
         refused(&run_replay(&mut lab.host, &run)),
         (
