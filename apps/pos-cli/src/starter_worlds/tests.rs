@@ -886,9 +886,11 @@ fn draft_bundle_validator_enforces_exact_descriptor_byte_limit() -> TestResult {
         Ok(serde_json::to_string(&wire)?.len())
     };
 
+    // Each padded rule adds 90 bytes (`28` prefix + `31` filler + `31` JSON), so stopping at
+    // `remaining <= 150` leaves `remaining` in `[61, 150]` and `pad_len` in `[4, 93]`.
     let mut idx = 0_usize;
-    while MAX_ROOM_DESCRIPTOR_BYTES_V1.saturating_sub(wire_len(&bundle)?) > 140 {
-        let rule_id = format!("gateway-world-actions.pad{idx:02}.{}", "a".repeat(80));
+    while MAX_ROOM_DESCRIPTOR_BYTES_V1.saturating_sub(wire_len(&bundle)?) > 150 {
+        let rule_id = format!("gateway-world-actions.pad{idx:02}.{}", "a".repeat(31));
         bundle["scenario_room_draft"]["descriptor"]["rules"]
             .as_array_mut()
             .ok_or("rules array")?
