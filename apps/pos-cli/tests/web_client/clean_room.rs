@@ -1,5 +1,6 @@
-//! The clean-room command-line client, run unchanged as its own process against the
-//! in-process Gateway in Local and in Air-Gapped mode.
+//! The clean-room command-line client against the in-process Gateway.
+//!
+//! It runs unchanged as its own process, in Local and in Air-Gapped mode.
 //!
 //! The client is code this project did not write. The Gateway runs in a child of the test,
 //! in a network namespace that holds only loopback. Each client command joins that
@@ -85,11 +86,11 @@ struct Served {
 }
 
 /// What the client and the test need to know of the served host.
-struct ServedHost {
-    process: u64,
-    address: String,
-    person: String,
-    governance: String,
+pub struct ServedHost {
+    pub(super) process: u64,
+    pub(super) address: String,
+    pub(super) person: String,
+    pub(super) governance: String,
 }
 
 impl Served {
@@ -178,7 +179,7 @@ fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
 }
 
 /// The client as a user of this host runs it.
-struct Cli {
+pub struct Cli {
     /// Input files the test writes; the client can only read them.
     inputs: tempfile::TempDir,
     /// The only folder the client can write.
@@ -190,15 +191,15 @@ struct Cli {
 }
 
 /// One run of the client.
-struct Ran {
+pub struct Ran {
     code: Option<i32>,
     lines: usize,
-    documents: Vec<Value>,
-    report: String,
+    pub(super) documents: Vec<Value>,
+    pub(super) report: String,
 }
 
 impl Cli {
-    fn new(host: &ServedHost) -> TestResult<Self> {
+    pub(super) fn new(host: &ServedHost) -> TestResult<Self> {
         Ok(Self {
             inputs: tempfile::tempdir()?,
             directory: tempfile::tempdir()?,
@@ -212,7 +213,7 @@ impl Cli {
         self.directory.path().join(name)
     }
 
-    fn file(&self, name: &str, body: &Value) -> TestResult<String> {
+    pub(super) fn file(&self, name: &str, body: &Value) -> TestResult<String> {
         let path = self.inputs.path().join(name);
         fs::write(&path, serde_json::to_vec(body)?)?;
         Ok(path.to_str().ok_or("a UTF-8 path")?.to_owned())
@@ -332,14 +333,14 @@ impl Cli {
     }
 
     /// Run a command that must end with `code`.
-    fn expect(&self, code: i32, arguments: &[&str]) -> TestResult<Ran> {
+    pub(super) fn expect(&self, code: i32, arguments: &[&str]) -> TestResult<Ran> {
         let ran = self.run(arguments)?;
         assert_eq!(ran.code, Some(code), "{}", ran.report);
         Ok(ran)
     }
 
     /// Run a command the Gateway must refuse with the problem `problem`.
-    fn refused(&self, code: i32, problem: &str, arguments: &[&str]) -> TestResult {
+    pub(super) fn refused(&self, code: i32, problem: &str, arguments: &[&str]) -> TestResult {
         let ran = self.expect(code, arguments)?;
         let last = ran.documents.last().ok_or("a problem document")?;
         assert_eq!(last["problem"]["code"], problem, "{}", ran.report);
@@ -347,7 +348,7 @@ impl Cli {
     }
 
     /// The data of a command that must succeed.
-    fn data(&self, arguments: &[&str]) -> TestResult<Value> {
+    pub(super) fn data(&self, arguments: &[&str]) -> TestResult<Value> {
         let mut ran = self.expect(0, arguments)?;
         let mut last = ran.documents.pop().ok_or("a result document")?;
         Ok(last["data"].take())
@@ -417,7 +418,13 @@ fn walkthrough(cli: &Cli) -> TestResult {
 }
 
 /// The one consent that permits an export, as the Session lists it.
-fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String> {
+///
+/// # Errors
+/// The client could not be run or printed no such consent.
+///
+/// # Panics
+/// The host's health or mode is not the expected one.
+pub fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String> {
     assert_eq!(cli.data(&["host", "health"])?["ok"], true);
     let session = cli.data(&["session", "show"])?;
     let name = match mode {

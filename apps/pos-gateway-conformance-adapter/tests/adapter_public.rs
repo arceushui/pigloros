@@ -1,7 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 //! Public-interface tests of the gateway-client-conformance subject adapter (provider contract
-//! 2.0.0, #1295).
+//! 3.0.0).
 //!
 //! The attempts are built from the checked-in files of `fixtures/conformance` the way the
 //! evaluator delivers them (the schema member, the payload, then the evidence-status record and
@@ -220,6 +220,14 @@ fn failure(code: &str) -> SubjectResult {
     })
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn readable(result: &SubjectResult) -> String {
+    match result {
+        SubjectResult::Output(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// The sent exchanges and committed Events the requirements text meters for `attempt`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn wanted_steps_and_events(attempt: &CaseAttempt) -> TestResult<(u64, u64)> {
@@ -269,7 +277,12 @@ fn every_family_meets_its_oracle_identically_in_local_and_air_gapped_body() -> T
             let wanted = oracle["oracle"]["code_id"]
                 .as_str()
                 .map_or(SubjectResult::Output(oracle_bytes), failure);
-            assert_eq!(result.result, wanted, "{family:?} {mode:?}");
+            // As text, so a mismatch prints the observed record.
+            assert_eq!(
+                readable(&result.result),
+                readable(&wanted),
+                "{family:?} {mode:?}"
+            );
             let (steps, events) = wanted_steps_and_events(&attempt)?;
             let usage = result.usage;
             assert_eq!(usage.execution_steps, steps, "{family:?} steps");
@@ -440,6 +453,13 @@ fn grammar_violations() -> Vec<Rewrite> {
         case("slot before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/timelines/{timeline}/events");
         }),
+    ]
+}
+
+/// The rewrites of one exchange that leave the grammar.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn exchange_violations() -> Vec<Rewrite> {
+    vec![
         case("erasure before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/me/erasures/{erasure}");
         }),
@@ -455,6 +475,20 @@ fn grammar_violations() -> Vec<Rewrite> {
         case("consent before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/me/consent-revocations");
             first_exchange(p)["body"] = json!({"consent_ref": "{consent}"});
+        }),
+        case("body slot before capture", |p| {
+            first_exchange(p)["body"] = json!({"digest": "{preference_digest}"});
+        }),
+        case("waiting POST", |p| {
+            first_exchange(p)["method"] = json!("POST");
+            first_exchange(p)["until"] = json!({"pointer": "/state", "value": "complete"});
+        }),
+        case("wait member", |p| {
+            first_exchange(p)["until"] = json!({"pointer": "/state", "value": "x", "more": 1});
+        }),
+        case("empty key", |p| first_exchange(p)["key"] = json!("")),
+        case("long key", |p| {
+            first_exchange(p)["key"] = json!("k".repeat(65));
         }),
     ]
 }
@@ -476,7 +510,10 @@ fn payloads_outside_the_grammar_are_payload_invalid_body() -> TestResult {
     let mut not_json = base.clone();
     not_json.payload = artifact(b"{".to_vec());
     assert_eq!(observation(&not_json)?, invalid, "not JSON");
-    for (label, rewrite) in grammar_violations() {
+    for (label, rewrite) in grammar_violations()
+        .into_iter()
+        .chain(exchange_violations())
+    {
         let attempt = with_payload(base.clone(), rewrite)?;
         assert_eq!(observation(&attempt)?, invalid, "{label}");
     }
@@ -761,7 +798,7 @@ fn normalization_masks_an_export_and_its_receipt() {
 fn the_executor_declaration_names_the_exact_provider_and_every_route_capability() {
     let declaration = executor_declaration([7; 32]);
     assert_eq!(declaration.provider.provider_id, PROVIDER_ID);
-    assert_eq!(declaration.provider.contract_version, "2.0.0");
+    assert_eq!(declaration.provider.contract_version, "3.0.0");
     assert_eq!(
         (
             declaration.provider.abi_major,

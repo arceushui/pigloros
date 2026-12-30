@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The fixture adapter of the gateway-client-conformance provider 2.0.0 (#1295). It validates the
+# The fixture adapter of the gateway-client-conformance provider 3.0.0. It validates the
 # provider declaration and renders the payload, oracle and evidence-status record of one family
 # by calling the fixture generator, which is their only writer. The provider declares no
 # auxiliary member: every request of a sub-case is in its payload.
@@ -19,7 +19,7 @@ validate_provider() {
     ([$families[0].families[].name]) as $names |
     .fixture_adapter == {id: "gateway-http-v1", config: {}} and
     .provider_id == "pigloros.fixture.gateway-client-conformance" and
-    .contract_version == "2.0.0" and .abi_major == 1 and .abi_minor == 0 and
+    .contract_version == "3.0.0" and .abi_major == 1 and .abi_minor == 0 and
     .claim_layer == "gateway-client-conformance" and
     .subject_adapter == "public-gateway-protocol" and
     .artifact_media_types == {
@@ -34,7 +34,7 @@ validate_provider() {
     all(.fixture_contracts[]; .network_allowed == false)
   ' "${provider_manifest}" >/dev/null
   while IFS= read -r schema; do
-    jq -e '.properties.schema.const == "pigloros.gateway-client-conformance.case.v2"' \
+    jq -e '.properties.schema.const == "pigloros.gateway-client-conformance.case.v3"' \
       "${fixture_root}/${schema}" >/dev/null
   done < <(jq -r '.schemas[]' "${provider_manifest}")
 }

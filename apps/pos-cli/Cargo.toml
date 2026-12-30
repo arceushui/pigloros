@@ -52,7 +52,7 @@ rusqlite = { workspace = true }
 # shared signing fixtures it provisions with.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ed25519-dalek = { workspace = true }
-piglor-gateway = { path = "../piglor-gateway" }
+piglor-gateway = { path = "../piglor-gateway", features = ["test-support"] }
 # The browser test serves the Gateway in process and seeds the consent its room names.
 piglor-ledger = { path = "../piglor-ledger" }
 pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
@@ -63,6 +63,8 @@ pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", fea
   "hand-built-credentials",
 ] }
 pos-crypto = { path = "../../crates/pos-crypto" }
+# Judges the recorded client transcripts.
+pos-reference = { path = "../../crates/pos-reference" }
 
 # The ADR-136 acceptance tests include shared signing and key-less store
 # fixtures via #[path]. cargo-shear follows those module edges, so these

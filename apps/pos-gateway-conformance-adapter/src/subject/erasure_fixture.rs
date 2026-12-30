@@ -41,7 +41,7 @@ const OPERATOR_SEED: [u8; 32] = [0x71; 32];
 /// The seed of the fixture `erasure-bundle/` TPS1 root key.
 const BUNDLE_ROOT_SEED: [u8; 32] = [0x72; 32];
 /// The seed of the fixture role-2 erasure signer.
-const SIGNER_SEED: [u8; 32] = [0x73; 32];
+pub(super) const SIGNER_SEED: [u8; 32] = [0x73; 32];
 /// The key id of the fixture bundle root.
 const BUNDLE_ROOT: &str = "erasure-bundle/fixture";
 /// The key-registry owner of the fixture signer.
@@ -85,8 +85,8 @@ fn trust_snapshot() -> Option<TrustPolicySnapshotV1> {
 }
 
 /// The fixture deployment trust state of one sub-case: its store and release anchor.
-struct DeploymentV1 {
-    state: PathBuf,
+pub(super) struct DeploymentV1 {
+    pub(super) state: PathBuf,
     policy_id: String,
     genesis_digest: [u8; 32],
 }
@@ -103,7 +103,7 @@ impl DeploymentV1 {
     }
 
     /// The release anchor as its systemd credential document.
-    fn credential(&self) -> String {
+    pub(super) fn credential(&self) -> String {
         format!(
             "policy_id = \"{}\"\noperator_public_key = \"{}\"\ngenesis_digest = \"{}\"\ndeployment_scope = \"local\"\n",
             self.policy_id,
@@ -114,7 +114,7 @@ impl DeploymentV1 {
 }
 
 /// Provision the deployment trust state store in `directory` with the fixture TPS1.
-fn deployment(directory: &Path) -> Option<DeploymentV1> {
+pub(super) fn deployment(directory: &Path) -> Option<DeploymentV1> {
     trust_snapshot()
         .and_then(|snapshot| {
             snapshot
@@ -157,7 +157,7 @@ fn bundle_signature(bundle: &[u8]) -> Option<Vec<u8>> {
 
 /// Provision Local erasure on the store at `sqlite_path` for the fixture signer under a
 /// bundle expiring at Unix second `expiry`, and return the ELB1 and its ELB1S.
-fn signed_bundle(
+pub(super) fn signed_bundle(
     sqlite_path: &str,
     directory: &Path,
     deployment: &DeploymentV1,
@@ -186,7 +186,10 @@ fn signed_bundle(
 }
 
 /// A protected credential directory in `directory` holding exactly `credentials`.
-fn credential_directory(directory: &Path, credentials: &[(&str, &[u8])]) -> Option<PathBuf> {
+pub(super) fn credential_directory(
+    directory: &Path,
+    credentials: &[(&str, &[u8])],
+) -> Option<PathBuf> {
     let path = directory.join("credentials");
     std::fs::create_dir(&path)
         .and_then(|()| std::fs::set_permissions(&path, Permissions::from_mode(0o700)))

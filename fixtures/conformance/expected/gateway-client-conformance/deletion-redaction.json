@@ -2,7 +2,7 @@
   "claim_layer": "gateway-client-conformance",
   "case_id": "gateway-client-conformance-deletion-redaction",
   "family": "deletion-redaction",
-  "input_blake3_digest": "16a4d165b18223dc7d88791cccc97f6e32d6d4a5623cdfe18a03aba01f31ea57",
+  "input_blake3_digest": "926f3f0fc7f809637fbb1593e07f118657af06827e3781fd59a22429adb23baf",
   "status": "executed",
   "execution_result": {
     "evidence": "local-relaxation",
@@ -10,12 +10,12 @@
       {
         "mode": "local",
         "outcome": "pass",
-        "actual_digest": "9016cf0779dbd2547faf4cfd921eb8d5458e207741a45284474ec6a2b84d1979"
+        "actual_digest": "470542fcadbd5e13004f6f2d760db37f51c2f753ef9e1b98ae8e4d9135792ff7"
       },
       {
         "mode": "air-gapped",
         "outcome": "pass",
-        "actual_digest": "9016cf0779dbd2547faf4cfd921eb8d5458e207741a45284474ec6a2b84d1979"
+        "actual_digest": "470542fcadbd5e13004f6f2d760db37f51c2f753ef9e1b98ae8e4d9135792ff7"
       }
     ]
   },

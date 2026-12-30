@@ -608,11 +608,11 @@ class CheckGatewayContractTest(unittest.TestCase):
         subject = contract()
         self.assertGreater(checker.check_fixtures(subject), 0)
         with rotated_local_chain():
-            with self.assertRaisesRegex(checker.ContractError, "oracle positive.json: .*head"):
+            with self.assertRaisesRegex(checker.ContractError, "oracle deletion-redaction.json: .*head"):
                 checker.check_fixtures(subject)
             with tempfile.TemporaryDirectory() as only_head:
                 for path in checker.FIXTURE_ORACLES.glob("*.json"):
-                    if path.name != "positive.json":
+                    if path.name not in ("deletion-redaction.json", "positive.json"):
                         (Path(only_head) / path.name).write_bytes(path.read_bytes())
                 with self.assertRaisesRegex(
                     checker.ContractError, r"^(?!oracle )[\w-]+\.json: .*head"
@@ -621,6 +621,27 @@ class CheckGatewayContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             with self.assertRaisesRegex(checker.ContractError, "no gateway-client-conformance"):
                 checker.check_fixtures(subject, oracles=Path(empty))
+
+    def test_an_expected_answer_under_another_api_major_is_its_unsupported_version(self) -> None:
+        subject = contract()
+        body = {
+            "code": "unsupported-version",
+            "detail": "message",
+            "instance": "/v2/session",
+            "retryable": False,
+            "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+            "status": 400,
+            "title": "Unsupported version",
+            "type": "urn:pigloros:gateway:v1:problem:unsupported-version",
+        }
+
+        def errors(status: int, answer: dict) -> list[str]:
+            return checker.exchange_errors(subject, "GET", "/v2/session", status, answer)
+
+        self.assertEqual(errors(400, body), [])
+        self.assertEqual(errors(404, body), ["/v2/session answers 400 unsupported-version"])
+        self.assertTrue(errors(400, body | {"instance": "/v1/session"}))
+        self.assertTrue(errors(400, {"code": "unsupported-version"}))
 
     def test_the_generator_names_the_checker_chain_heads(self) -> None:
         source = (checker.ROOT / "scripts/check_gateway_contract.py").read_text(encoding="utf-8")
