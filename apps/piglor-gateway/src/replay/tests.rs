@@ -758,12 +758,17 @@ fn the_history_digest_is_never_disclosed() {
         principal_id: PRINCIPAL,
         actor: lab.actor,
     };
-    let seal = rebuild_replay_export(&mut lab.host, query, &ExportLimitsV1::SERVED, Instant::now())
-        .must()
-        .seal(&mut lab.host)
-        .must()
-        .ok_or("no seal")
-        .must();
+    let seal = rebuild_replay_export(
+        &mut lab.host,
+        query,
+        &ExportLimitsV1::SERVED,
+        Instant::now(),
+    )
+    .must()
+    .seal(&mut lab.host)
+    .must()
+    .ok_or("no seal")
+    .must();
     let page = read_export_page(&mut lab.host, lab.actor, export_id, None).must();
     let root = ResultsRootsV1::of_host(&mut lab.host)
         .must()
@@ -882,6 +887,9 @@ fn a_waiting_replay_holds_its_running_slot_after_a_restart_on_both_stores() {
         lab.quota = Mutex::new(restored);
         let release = lab.release.release.clone();
         let refusal = lab.admit_as(b"r-2", request, release);
-        assert!(format!("{refusal:?}").contains("Quota(Running)"), "{refusal:?}");
+        assert!(
+            format!("{refusal:?}").contains("Quota(Running)"),
+            "{refusal:?}"
+        );
     }
 }
