@@ -178,10 +178,10 @@ fn compare(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
 
 /// The canonical outcome of a transcript that passes the offline checker.
 fn judge(transcript: &Value) -> TestResult<Vec<u8>> {
-    let contract = GatewayContractV1::parse(&fs::read(CONTRACT)?)
-        .map_err(|error| error.code().to_owned())?;
-    let rules = ClientFixtureRulesV1::parse(RULES.as_bytes())
-        .map_err(|error| error.code().to_owned())?;
+    let contract =
+        GatewayContractV1::parse(&fs::read(CONTRACT)?).map_err(|error| error.code().to_owned())?;
+    let rules =
+        ClientFixtureRulesV1::parse(RULES.as_bytes()).map_err(|error| error.code().to_owned())?;
     let bytes = serde_json::to_vec(transcript)?;
     check_client_transcript_v1(&contract, &rules, &bytes).map_err(|rejection| {
         let seen = exchanges(transcript, |_| true);
@@ -485,7 +485,14 @@ fn act_and_fork(cli: &Cli, mode: GatewayModeProfileIdV1, preview: &str) -> TestR
             "measures": [],
         }),
     )?;
-    let receipt = cli.data(&["ensemble", "create", "--preview", preview, "--file", &request])?;
+    let receipt = cli.data(&[
+        "ensemble",
+        "create",
+        "--preview",
+        preview,
+        "--file",
+        &request,
+    ])?;
     let id = text(&receipt["request_id"])?;
     let ensemble = cli.data(&["ensemble", "get", id, "--wait"])?;
     assert_eq!(ensemble["state"], "complete", "{ensemble}");
@@ -596,7 +603,11 @@ fn act_and_compare(browser: &mut Browser) -> TestResult {
         "t.pick('Decision Preview', '', 'Compare two Forks')",
         "t.click('Compare the Forks', 'Compare two Forks')",
         "t.sees('was accepted.', 'Compare two Forks')",
-        &read_until("Read comparison again", ".compared .state-line", "Finished."),
+        &read_until(
+            "Read comparison again",
+            ".compared .state-line",
+            "Finished.",
+        ),
     ])
 }
 
