@@ -556,10 +556,7 @@ fn a_record_that_does_not_fit_is_skipped_and_a_later_smaller_one_is_kept() {
             .collect::<Vec<_>>()
     });
     assert_eq!(skipped, Some(vec![ids[1]]));
-    assert_eq!(
-        fitted.as_ref().map(kept_of),
-        Some(vec![ids[0], ids[2]])
-    );
+    assert_eq!(fitted.as_ref().map(kept_of), Some(vec![ids[0], ids[2]]));
     // One byte less leaves no room for the third record.
     assert_eq!(
         fit_export_seal(seal, &members, limit - 1)
