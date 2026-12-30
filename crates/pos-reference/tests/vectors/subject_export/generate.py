@@ -596,15 +596,16 @@ def member(timeline, parent, fork_seq, events):
 
 
 def plain_fork(
-    *, root=None, grand=None, parent=ROOT, fork_seq=1, rows=None, **changes
+    *, root=None, grand=None, parent=ROOT, fork_seq=1, rows=None,
+    inherits_withheld=False, **changes
 ):
     """An export whose Fork publishes a plain result.
 
-    A `root` with withheld rows publishes a commitment. With `grand`, the
-    frozen row becomes a readable Timeline holding it.
+    A `root` that has or inherits withheld rows publishes a commitment. With
+    `grand`, the frozen row becomes a readable Timeline holding it.
     """
     root = root or member(ROOT, None, None, [kept(1)])
-    redacted = any(item[0] == 1 for item in root[7])
+    redacted = inherits_withheld or any(item[0] == 1 for item in root[7])
 
     def table(items):
         items[1].update(state=0, claim=0, evaluator=[0, 0, 1, 0, 0])
@@ -646,9 +647,11 @@ bad_records("plain: a parent's withheld row at the Fork point",
 FORKED = member(ROOT, FROZEN, 2, [kept(1)])
 TAIL = member(FROZEN, None, None, [kept(1), withheld(2)])
 passes("plain: a grandparent's withheld row after the Fork point",
-       **plain_fork(root=FORKED, grand=TAIL, fork_seq=1))
+       **plain_fork(root=FORKED, grand=TAIL, fork_seq=1,
+                    inherits_withheld=True))
 bad_records("plain: a grandparent's withheld row at the Fork point",
-            **plain_fork(root=FORKED, grand=TAIL, fork_seq=2))
+            **plain_fork(root=FORKED, grand=TAIL, fork_seq=2,
+                         inherits_withheld=True))
 bad_records("plain: an ancestor that is not an EXE2",
             **plain_fork(root=FORKED, grand=["EXE1"] + CLEAN[1:]))
 
