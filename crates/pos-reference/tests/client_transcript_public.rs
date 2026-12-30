@@ -545,9 +545,8 @@ fn a_target_is_the_same_however_it_is_spelled() -> TestResult {
 fn an_action_answer_holds_its_event() -> TestResult {
     let mut action = synthetic(&json!(true));
     action["paths"]["/x"]["post"]["operationId"] = json!("submitAction");
-    let loaded =
-        GatewayContractV1::parse(action.to_string().as_bytes())
-            .map_err(TranscriptSetupErrorV1::code)?;
+    let loaded = GatewayContractV1::parse(action.to_string().as_bytes())
+        .map_err(TranscriptSetupErrorV1::code)?;
     let send = |reply: Value| -> TestResult<Result<Vec<u8>, TranscriptRejectionV1>> {
         let one = exchange("POST", "/x", None, "{}", reply);
         let bytes = transcript_value(vec![one]).to_string().into_bytes();
