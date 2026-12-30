@@ -55,8 +55,10 @@ use crate::{
 
 mod release;
 
-/// The most Ticks one suffix step commits, kept well inside the shutdown deadline.
-const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(15);
+/// The most Ticks one suffix step commits. It holds the store worker for the
+/// whole step, so near the end of the largest Fork it stays well under half a
+/// second, and well inside the shutdown deadline.
+const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(3);
 
 /// The longest wait between two repeats.
 const LONGEST_REPEAT_DELAY: Duration = Duration::from_mins(5);
