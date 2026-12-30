@@ -34,6 +34,7 @@ normal install. See [Decision Previews](#decision-previews).
   - the files and folders inside the release folder's `systemd` folder;
   - the release folder's `closure` folder, for an Air-Gapped host;
   - the web package, in a folder named `web`.
+
 To check and unpack the archive, and put its files in place, run this in that directory, after
 `umask 077`, with your version:
 
