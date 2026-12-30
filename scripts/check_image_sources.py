@@ -70,6 +70,15 @@ REVIEWED_LINES = {
         "docker image ls --digests",
         SMOKE_RUN + "ci",
         "docker stop pigloros-smoke",
+        # The clean-room client's own tests: no network, two read-only folders and Python.
+        'docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL'
+        ' --security-opt no-new-privileges --user 65534:65534 --workdir /client'
+        ' --volume "${PWD}/clients/clean-room-cli:/client:ro"'
+        ' --volume "${PWD}/contracts/gateway/v1:/contract:ro"'
+        ' --volume "${pythonLocation}:${pythonLocation}:ro"'
+        ' --env PIGLOROS_CONTRACT=/contract --env LD_LIBRARY_PATH="${pythonLocation}/lib"'
+        ' ghcr.io/arceushui/pigloros/base/ubuntu@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254'
+        ' "${pythonLocation}/bin/python3" -I -B -m unittest',
     },
     ".github/workflows/deploy.yml": {
         SMOKE_RUN + "${{ inputs.environment }}",
