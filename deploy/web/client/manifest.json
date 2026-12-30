@@ -112,8 +112,8 @@
     },
     {
       "path": "views/compare.js",
-      "size": 10775,
-      "blake3": "22506b90435fb9ea6642b0edbaf806107c650deb22bf05fabcb5b87fb3ece508"
+      "size": 11783,
+      "blake3": "c372c128e238810934ee0f5bd8e9fbca8bb39d06df83cbfe658b58ad32e695dc"
     },
     {
       "path": "views/finish.js",
@@ -122,8 +122,8 @@
     },
     {
       "path": "views/inspect.js",
-      "size": 6445,
-      "blake3": "e92389ee634ee93737449d32900175d88ef08b80985fbd793339efa620e5498e"
+      "size": 7665,
+      "blake3": "c113b1f0cd43d8779d573599e232e7ca2be940ec400ae1a9ae117dbac9f0342a"
     },
     {
       "path": "views/repeat.js",

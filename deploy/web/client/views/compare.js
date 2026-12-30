@@ -31,6 +31,10 @@ const CONDITIONS = [
   ["adversarial", "Adversarial", "-0.75"],
 ];
 
+// The most Ticks a Fork may be asked for.
+const MOST_TICKS = 65535;
+const NO_ACTION = "Submit a simulated action on Stage first. A Fork starts from its Timeline.";
+
 const text = (value) => h("input", { type: "text", value });
 const valueCell = (value) => h("td", {}, value === null || value === undefined ? "no value" : String(value));
 
@@ -51,18 +55,28 @@ function conditionInputs([condition, title, first]) {
 function conditionOf({ condition, title, name, values }, tick, society) {
   const interventions = values
     .filter(([, , input]) => input.value.trim() !== "")
-    .map(([signal, area, input], ordinal) => ({
-      ordinal,
-      effective_tick: tick,
-      target_entity_id: society,
-      field: signal,
-      operation: "set",
-      value_micro: micro(input.value.trim(), `The ${area} value`),
-    }));
+    .map(([signal, area, input], ordinal) => {
+      const value = micro(input.value.trim(), `The ${area} value`);
+      if (!Number.isSafeInteger(value)) {
+        throw new Error(`The ${area} value of the ${title} Fork is too large.`);
+      }
+      return {
+        ordinal,
+        effective_tick: tick,
+        target_entity_id: society,
+        field: signal,
+        operation: "set",
+        value_micro: value,
+      };
+    });
   if (interventions.length === 0) {
     throw new Error(`Set at least one area value of the ${title} Fork.`);
   }
-  return { label: name.value.trim(), condition, interventions };
+  const label = name.value.trim();
+  if (label === "") {
+    throw new Error(`Give the ${title} Fork a name.`);
+  }
+  return { label, condition, interventions };
 }
 
 function ensembleNode(ensemble) {
@@ -117,6 +131,8 @@ export function render(root, ctx) {
   const preview = thingSelect(ctx, "preview", "Choose a Decision Preview");
   const chooser = thingSelect(ctx, "ensemble", "Choose a comparison");
   const horizon = text("3");
+  // The comparison the slider stands in.
+  let seen;
   const inputs = CONDITIONS.map(conditionInputs);
 
   const shown = h("div", { class: "compared" });
@@ -127,26 +143,17 @@ export function render(root, ctx) {
   const sliderText = h("output", {});
   const selected = h("p", { role: "status" });
 
-  // What the two stages draw: the Ticks before the Fork, its horizon and each Fork's values.
+  // What the stages draw: the Ticks before the Forks, their horizon and each Fork's values.
   let drawn = null;
-  const stages = CONDITIONS.map(([condition, title]) => {
-    const world = h("div", { class: "world", "data-condition": condition });
-    const stage = mount(world, {
-      onSelectEntity(area) {
-        const { label } = AREAS.find((each) => each.id === area);
-        const value = drawn.columns.find((each) => each.condition === condition)?.ticks[slider.value - 1]?.[area];
-        replace(selected, `${title} Fork, ${label}: ${value ?? "no value"} (simulated).`);
-      },
-    });
-    ctx.onLeave(stage.unmount);
-    return { condition, stage, element: h("section", {}, h("h4", {}, `${title} Fork (simulated)`), world) };
-  });
+  // One stage for each Fork whose values were read.
+  let stages = [];
+  const forks = h("div", { class: "forks" });
   const sides = h(
     "div",
     { hidden: true },
     field("Tick of the Forks", slider),
     h("p", {}, "Tick ", sliderText),
-    h("div", { class: "forks" }, stages.map((each) => each.element)),
+    forks,
     selected,
   );
 
@@ -154,18 +161,42 @@ export function render(root, ctx) {
     const index = Number(slider.value);
     const tick = drawn.cut + index;
     replace(sliderText, String(tick));
-    for (const { condition, stage } of stages) {
-      const column = drawn.columns.find((each) => each.condition === condition);
-      stage.show(worldFrame(tick, drawn.cut + drawn.horizon, column?.ticks[index - 1]));
-    }
+    stages.forEach((stage, position) => {
+      stage.show(worldFrame(tick, drawn.cut + drawn.horizon, drawn.columns[position].ticks[index - 1]));
+    });
   };
   slider.addEventListener("input", draw);
 
+  function mountStages(columns) {
+    stages = columns.map(({ ordinal, title, ticks }) => {
+      const world = h("div", { class: "world", "data-fork": ordinal });
+      append(forks, h("section", {}, h("h4", {}, `${title}, simulated`), world));
+      return mount(world, {
+        onSelectEntity(area) {
+          const { label } = AREAS.find((each) => each.id === area);
+          const value = ticks[slider.value - 1]?.[area];
+          replace(selected, `${title}, ${label}: ${value ?? "no value"} (simulated).`);
+        },
+      });
+    });
+  }
+
+  function unmountStages() {
+    stages.splice(0).forEach((stage) => stage.unmount());
+    replace(forks);
+  }
+
   const turn = turns(ctx);
+  let left = false;
+  ctx.onLeave(() => {
+    left = true;
+    unmountStages();
+  });
 
   function clear() {
     drawn = null;
     sides.hidden = true;
+    unmountStages();
     replace(factual);
     replace(notes);
     replace(table);
@@ -184,10 +215,11 @@ export function render(root, ctx) {
     }
     const actions = actionRows(events).filter((row) => row.seq <= seq);
     const columns = [];
-    for (const [condition, title] of CONDITIONS) {
-      const fork = ensemble.forks.find((each) => each.condition === condition);
-      if (!fork || fork.timeline_id === null) {
-        append(notes, h("p", {}, `The ${title} Fork has no Timeline, so it has no values.`));
+    for (const fork of ensemble.forks) {
+      const { ordinal } = fork;
+      const title = `Fork ${ordinal}, ${fork.label} (${fork.condition})`;
+      if (fork.timeline_id === null) {
+        append(notes, h("p", {}, `${title} has no Timeline, so it has no values.`));
         continue;
       }
       const read = await allEvents(ctx, fork.timeline_id, seq + 1);
@@ -195,13 +227,13 @@ export function render(root, ctx) {
         return;
       }
       if (read.answer) {
-        append(notes, h("p", {}, `The ${title} Fork could not be read.`), problemNode(read.answer));
+        append(notes, h("p", {}, `${title} could not be read.`), problemNode(read.answer));
         continue;
       }
       if (read.partial) {
-        append(notes, h("p", { class: "problem" }, `Only the first Ticks of the ${title} Fork are shown.`));
+        append(notes, h("p", { class: "problem" }, `Only the first Ticks of ${title} are shown.`));
       }
-      columns.push({ condition, title, ticks: forkTicks(read.events, seq) });
+      columns.push({ ordinal, title, ticks: forkTicks(read.events, seq) });
     }
     drawn = { cut: actions.length, horizon: ensemble.horizon_ticks, columns };
     replace(
@@ -220,9 +252,12 @@ export function render(root, ctx) {
     );
     const rows = Math.max(0, ...columns.map((each) => each.ticks.length));
     replace(table, rows > 0 && valueTable(columns, drawn.cut + 1, rows));
-    slider.max = String(ensemble.horizon_ticks);
-    sides.hidden = false;
-    draw();
+    if (columns.length > 0) {
+      slider.max = String(ensemble.horizon_ticks);
+      mountStages(columns);
+      sides.hidden = false;
+      draw();
+    }
   }
 
   async function load() {
@@ -230,6 +265,10 @@ export function render(root, ctx) {
     const thing = chosenThing(ctx, "ensemble", chooser);
     clear();
     replace(shown);
+    if (thing?.id !== seen) {
+      seen = thing?.id;
+      slider.value = "1";
+    }
     if (!thing) {
       return;
     }
@@ -251,13 +290,16 @@ export function render(root, ctx) {
         throw new Error("Choose a Decision Preview first.");
       }
       const ticks = Number(whole(horizon.value.trim(), "Number of Ticks"));
+      if (ticks < 1 || ticks > MOST_TICKS) {
+        throw new Error(`Number of Ticks must be from 1 to ${MOST_TICKS}.`);
+      }
       const read = await readThing(ctx, "preview", thing, requests.preview(thing.id), status);
       if (!read) {
         return;
       }
       const timeline = read.factual_timeline_id;
       if (timeline === null) {
-        throw new Error("Submit a simulated action on Stage first. A Fork starts from its Timeline.");
+        throw new Error(NO_ACTION);
       }
       const used = read.inputs.scenario_room;
       const room = await readThing(ctx, "room", used, requests.room(used.id, used.revision), status);
@@ -272,16 +314,21 @@ export function render(root, ctx) {
       if (events === null) {
         return;
       }
-      const tick = actionRows(events).length + 1;
+      // A refused first action leaves a Timeline that holds no Event.
+      const actions = actionRows(events).length;
+      if (actions === 0) {
+        throw new Error(NO_ACTION);
+      }
+      const tick = actions + 1;
       const spec = requests.createEnsemble(thing.id, {
-        parent_cut: { timeline_id: timeline, seq: events.at(-1)?.seq ?? 0 },
+        parent_cut: { timeline_id: timeline, seq: events.at(-1).seq },
         horizon_ticks: ticks,
         profile_id: `deterministic-${mode}-v1`,
         conditions: inputs.map((each) => conditionOf(each, tick, societies[0].entity_id)),
         measures: [],
       });
       const receipt = await change(ctx, spec, "Compare two Forks", status);
-      if (receipt) {
+      if (receipt && !left) {
         done(status, "admitted", `Comparison ${receipt.request_id} was accepted.`);
         chooser.value = thingKey({ id: receipt.request_id, revision: null });
         await load();

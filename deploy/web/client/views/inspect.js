@@ -14,6 +14,10 @@ import {
 } from "../states.js";
 import { chosenThing, thingSelect, turns } from "./shared.js";
 
+// The pages shown before any next one is asked for.
+const FIRST = { reactions: null, knowledge: null };
+const PROFILE_REASONS = { "not-installed": "not installed" };
+
 const claim = (value) => words(REPLAY_CLAIMS, value);
 const list = (names) => names.join(", ") || "nothing";
 
@@ -31,31 +35,60 @@ function inputWords(input) {
   return `another input (${input.class ?? input.kind})`;
 }
 
+function whereWords({ fork_ordinal, tick }) {
+  if (fork_ordinal === null) {
+    return "Factual Timeline";
+  }
+  return `Fork ${fork_ordinal}, ${tick === null ? "Tick not known" : `Tick ${tick}`}`;
+}
+
+function inputNodes({ inputs, inputs_total }) {
+  if (inputs === null) {
+    return h("p", {}, "What it read is not recorded.");
+  }
+  const unlisted = inputs_total - inputs.length;
+  return [
+    inputs.length === 0
+      ? h("p", {}, "No input of it is listed.")
+      : h("ul", {}, inputs.map((input) => h("li", {}, `Read ${inputWords(input)}`))),
+    unlisted > 0 && h("p", {}, `${unlisted} more inputs are not listed.`),
+  ];
+}
+
 function reactionItem(reaction) {
-  const { fork_ordinal, tick, seq, event_schema_id, inputs, inputs_total } = reaction;
-  const where = fork_ordinal === null ? "Factual Timeline" : `Fork ${fork_ordinal}, Tick ${tick}`;
+  const { seq, event_schema_id } = reaction;
   return h(
     "li",
     {},
-    `${where}: ${event_schema_id}, Event ${seq} (simulated)`,
-    inputs === null
-      ? h("p", {}, "What it read is not recorded.")
-      : h("ul", {}, inputs.map((input) => h("li", {}, `Read ${inputWords(input)}`))),
-    inputs !== null && inputs_total > inputs.length && h("p", {}, `${inputs_total - inputs.length} more inputs are not listed.`),
+    `${whereWords(reaction)}: ${event_schema_id}, Event ${seq} (simulated)`,
+    inputNodes(reaction),
   );
 }
 
+function givenWords({ basis, from_seq, through_seq }) {
+  if (basis !== "derived") {
+    return "which Events it was given is not stated";
+  }
+  return from_seq === null ? "was given no Events" : `was given Events ${from_seq} to ${through_seq}`;
+}
+
 function knowledgeItem(entry) {
-  const given = entry.from_seq === null ? "no Events" : `Events ${entry.from_seq} to ${entry.through_seq}`;
   return h(
     "li",
     {},
-    `Fork ${entry.fork_ordinal}: writes ${list(entry.writes)}; reads ${list(entry.reads)}; was given ${given} (simulated)`,
+    `Fork ${entry.fork_ordinal}: writes ${list(entry.writes)}; reads ${list(entry.reads)}; ${givenWords(entry)} (simulated)`,
     entry.changes !== null && h("ul", {}, entry.changes.map((each) => h("li", {}, changeWords(each)))),
     entry.changes !== null &&
       entry.changes_total > entry.changes.length &&
       h("p", {}, `${entry.changes_total - entry.changes.length} earlier changes are not listed.`),
   );
+}
+
+function profileWords({ state, profile_id, reason }) {
+  if (state === "installed") {
+    return `${profile_id}, installed`;
+  }
+  return `not available: ${words(PROFILE_REASONS, reason ?? "no reason given")}.`;
 }
 
 function table(caption, columns, rows) {
@@ -71,10 +104,11 @@ function table(caption, columns, rows) {
 export function render(root, ctx) {
   const preview = thingSelect(ctx, "preview", "Choose a Decision Preview");
   const ensemble = thingSelect(ctx, "ensemble", "No Forks: the preview part only");
+  const notice = h("div", {});
   const shown = h("div", { class: "evidence" });
   const turn = turns(ctx);
   // The pages of the two lists that are shown. Each moves without the other.
-  let pages = { reactions: null, knowledge: null };
+  let pages = FIRST;
 
   // A list with a heading of its own, and the way to its next page.
   function paged(name, title, items, next, note) {
@@ -91,9 +125,9 @@ export function render(root, ctx) {
             type: "button",
             class: "quiet",
             onclick: async () => {
-              pages[name] = next;
-              await load();
-              shown.querySelector(`[data-list="${name}"]`)?.focus();
+              if (await load({ ...pages, [name]: next })) {
+                shown.querySelector(`[data-list="${name}"]`)?.focus();
+              }
             },
           },
           `Next ${name}`,
@@ -107,7 +141,7 @@ export function render(root, ctx) {
       h("p", { class: "simulated" }, "Simulated. This is what the simulation recorded, not what caused what."),
       h("p", {}, `Replay claim: ${claim(claims.replay_claim)}`),
       h("p", {}, `Counterfactual claim: ${claims.counterfactual_claim ?? "none"}`),
-      h("p", {}, `Execution profile: ${profile.profile_id ?? "unknown"}, ${profile.state}`),
+      h("p", {}, `Execution profile: ${profileWords(profile)}`),
       h("p", {}, `Uncertainty: ${uncertaintyWords(evidence.uncertainty)}`),
       h("p", {}, `Calibration Report: ${calibrationWords(evidence.calibration)}`),
       h(
@@ -143,32 +177,45 @@ export function render(root, ctx) {
         evidence.plugins.map((plugin) => [
           plugin.plugin_id,
           plugin.version,
-          plugin.trust_state,
+          plugin.trust_state ?? "unknown",
           plugin.may_write === null ? "not known" : list(plugin.may_write),
         ]),
       ),
     ];
   }
 
-  async function load() {
+  // Reads the pages `wanted`. Returns whether this is still the latest read.
+  async function load(wanted) {
     const current = turn();
     const thing = chosenThing(ctx, "preview", preview);
+    // What a next page replaces comes back if that page can be asked for again.
+    const before = wanted === FIRST ? [] : [...shown.childNodes];
+    replace(notice);
     replace(shown);
     if (!thing) {
-      return;
+      return true;
     }
     const forks = chosenThing(ctx, "ensemble", ensemble);
-    const answer = await ctx.read(requests.evidence(thing.id, forks?.id, pages.reactions, pages.knowledge));
+    const answer = await ctx.read(requests.evidence(thing.id, forks?.id, wanted.reactions, wanted.knowledge));
     if (!current()) {
-      return;
+      return false;
     }
-    // A refusal may be about the Forks, so the preview is not marked by it.
-    replace(shown, answer.ok && answer.data !== null ? evidenceNodes(answer.data) : problemNode(answer));
+    if (answer.ok && answer.data !== null) {
+      pages = wanted;
+      replace(shown, evidenceNodes(answer.data));
+    } else {
+      // A refusal may be about the Forks, so the preview is not marked by it.
+      replace(notice, problemNode(answer));
+      if (answer.status === 0 || answer.problem?.retryable) {
+        append(shown, before);
+      }
+    }
+    return true;
   }
 
   const restart = () => {
-    pages = { reactions: null, knowledge: null };
-    return load();
+    pages = FIRST;
+    return load(FIRST);
   };
   preview.addEventListener("change", restart);
   ensemble.addEventListener("change", restart);
@@ -179,6 +226,7 @@ export function render(root, ctx) {
     field("Decision Preview", preview),
     field("Forks of", ensemble),
     h("button", { type: "button", class: "quiet", onclick: restart }, "Read evidence"),
+    notice,
     shown,
   );
 }
