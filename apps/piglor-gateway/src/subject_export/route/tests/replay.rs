@@ -12,7 +12,7 @@ use ulid::Ulid;
 
 use super::*;
 use crate::{
-    counterfactual_service::pass_once,
+    counterfactual_service::tests::settles,
     executor::{
         counterfactual::{
             claim_ports::store::GatewayClaimStoreV1,
@@ -395,7 +395,7 @@ async fn a_replay_of_an_own_export_is_admitted_run_and_read() {
         (&waiting["state"], &waiting["generation"]),
         (&json!("admitted"), &json!(1))
     );
-    assert!(pass_once(gateway).await);
+    assert!(settles(gateway).await);
     let done = read(app, &id).await.json();
     assert_eq!(
         (&done["state"], &done["generation"], &done["failure"]),

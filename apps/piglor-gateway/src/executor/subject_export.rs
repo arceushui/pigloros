@@ -1944,7 +1944,10 @@ fn export_manifest_inputs(
     #[cfg(target_os = "linux")]
     let records = export_built_records(host, stored, members)?;
     #[cfg(not(target_os = "linux"))]
-    let records: Option<ExportBuiltRecordsV1> = None;
+    let records = {
+        let _ = members;
+        None::<ExportBuiltRecordsV1>
+    };
     Ok((produced_under, records))
 }
 
