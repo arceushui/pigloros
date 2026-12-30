@@ -2712,6 +2712,33 @@ impl WorkerCommandV1 for WorkerBlockForTestV1 {
     fn expire_unrun(self: Box<Self>) {}
 }
 
+/// Test-only worker command that reads the live authority store's denials.
+#[cfg(test)]
+struct LoadDenialsForTestV1 {
+    reply: std::sync::mpsc::SyncSender<Vec<(u64, pos_core::AuthorizationDenialEvidenceV1)>>,
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+impl WorkerCommandV1 for LoadDenialsForTestV1 {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let ExecutorStore::Host(host, _) = &mut state.store else {
+            return;
+        };
+        let Ok(mut sender) = host.command_sender() else {
+            return;
+        };
+        let loaded = sender.with_scheduled_admission(|ports| {
+            ports.load_authorization_denials(0, pos_core::MAX_AUTHORIZATION_DENIALS_PER_READ)
+        });
+        if let Ok(Ok(records)) = loaded {
+            drop(self.reply.send(records));
+        }
+    }
+
+    fn expire_unrun(self: Box<Self>) {}
+}
+
 /// Purge one bounded batch of expired human action admission receipts.
 ///
 /// It shares the boxed worker seam because only the host-owned store exposes
@@ -3073,6 +3100,19 @@ impl StoreExecutor {
             .recv()
             .map_err(|_| StoreExecutorError::Unhealthy)?;
         Ok(release)
+    }
+
+    /// The denial records the running host's authority store holds.
+    pub(crate) fn authorization_denials_for_test(
+        &self,
+    ) -> Result<Vec<(u64, pos_core::AuthorizationDenialEvidenceV1)>, StoreExecutorError> {
+        let (reply, records) = std::sync::mpsc::sync_channel(1);
+        self.try_submit(
+            Command::Action(Box::new(LoadDenialsForTestV1 { reply })),
+            Instant::now() + Duration::from_mins(1),
+            Arc::new(CommandLifecycle::new()),
+        )?;
+        records.recv().map_err(|_| StoreExecutorError::Unhealthy)
     }
 
     /// Admit no-op writes until the queue is saturated; returns their count.
