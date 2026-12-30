@@ -1,7 +1,8 @@
 //! The offline Subject Export check through its public function and binary.
 //!
 //! `vectors/subject_export/saved_export.json` comes from the independent
-//! Python encoder beside it.
+//! Python encoder beside it: one export that passes and one variant for each
+//! rule.
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -180,8 +181,7 @@ fn key_line() -> TestResult<String> {
 }
 
 fn trusted() -> TestResult<TrustedExportKey> {
-    TrustedExportKey::parse(&key_line()?)
-        .ok_or_else(|| "key line".into())
+    TrustedExportKey::parse(&key_line()?).ok_or_else(|| "key line".into())
 }
 
 fn report(records: bool, not_saved: &[u64]) -> SubjectExportReport {
@@ -208,10 +208,11 @@ fn report(records: bool, not_saved: &[u64]) -> SubjectExportReport {
 }
 
 const SUMMARY: &str = "signature: verified
+results not re-computed
 replay claim: unverifiable-artifacts-missing
 members without bytes: [3]
 members not saved: []
-timeline 21212121212121212121212121212121: signed; the result was not recomputed
+timeline 21212121212121212121212121212121: signed; results not re-computed
 timeline 22222222222222222222222222222222: signed, but the result can only be checked by the Gateway that made it
 all members with bytes checked";
 
@@ -221,6 +222,77 @@ fn a_saved_export_of_the_independent_encoder_passes() -> TestResult {
     assert_eq!(passed, report(true, &[]));
     assert!(passed.is_complete());
     assert_eq!(passed.summary(), SUMMARY);
+    Ok(())
+}
+
+/// The bytes the encoder stores at `index`.
+fn case_blob(corpus: &serde_json::Value, index: &serde_json::Value) -> TestResult<Vec<u8>> {
+    let index = usize::try_from(index.as_u64().ok_or("index")?)?;
+    unhex(corpus["blobs"][index].as_str().ok_or("blob")?)
+}
+
+/// The export of one case of the encoder.
+fn case_export(corpus: &serde_json::Value, case: &serde_json::Value) -> TestResult<TempDir> {
+    let members = case["members"]
+        .as_array()
+        .ok_or("members")?
+        .iter()
+        .map(|index| {
+            (!index.is_null())
+                .then(|| case_blob(corpus, index))
+                .transpose()
+        })
+        .collect::<TestResult<_>>()?;
+    let saved = Saved {
+        signature: case["signature"].clone(),
+        members,
+    };
+    let directory = saved.write()?;
+    if let Some(text) = case["signature_text"].as_str() {
+        fs::write(directory.path().join("signature.json"), text)?;
+    }
+    Ok(directory)
+}
+
+#[test]
+fn every_case_of_the_encoder_has_its_outcome() -> TestResult {
+    let corpus: serde_json::Value = serde_json::from_str(CORPUS)?;
+    for case in corpus["cases"].as_array().ok_or("cases")? {
+        let line = case["trusted_key"].as_str().map(str::to_owned);
+        let line = line.map_or_else(key_line, Ok)?;
+        let key = TrustedExportKey::parse(&line).ok_or("key line")?;
+        let directory = case_export(&corpus, case)?;
+        let outcome = verify_saved_subject_export(directory.path(), &key)
+            .err()
+            .map(|error| format!("{error:?}"));
+        assert_eq!(
+            outcome.as_deref(),
+            case["error"].as_str(),
+            "{}",
+            case["name"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_report_names_an_unknown_claim() {
+    let mut unknown = report(false, &[]);
+    unknown.replay_claim = 9;
+    assert!(unknown.summary().contains("\nreplay claim: unknown\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_members_directory_that_cannot_be_listed_fails() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = Saved::load()?.write()?;
+    let members = directory.path().join("members");
+    fs::set_permissions(&members, fs::Permissions::from_mode(0o300))?;
+    let outcome = verify_saved_subject_export(directory.path(), &trusted()?);
+    fs::set_permissions(&members, fs::Permissions::from_mode(0o700))?;
+    assert_eq!(outcome, Err(Failure::UnexpectedFile));
     Ok(())
 }
 
@@ -408,15 +480,30 @@ fn the_replay_records_row_is_the_last_and_names_this_export() -> TestResult {
     Ok(())
 }
 
+/// A frozen Timeline row, with the `ref` of its Timeline.
+fn frozen_row(template: &Value, number: u128) -> TestResult<Value> {
+    let source_key = Value::Array(vec![Value::Bytes(number.to_be_bytes().to_vec())]);
+    let listed = encode(&Value::Array(vec![uint(1), source_key.clone()]))?;
+    let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &listed);
+    let mut row = template.clone();
+    let fields = items(&mut row)?;
+    fields[1] = source_key;
+    fields[2] = Value::Bytes(reference.to_vec());
+    Ok(row)
+}
+
 #[test]
 fn a_manifest_holds_at_most_1023_rows() -> TestResult {
-    for (count, passes) in [(0, true), (1_023, true), (1_024, false)] {
+    for (count, passes) in [(0_u128, true), (1_023, true), (1_024, false)] {
         let mut saved = Saved::load()?;
         saved.members.truncate(1);
         saved.edit_manifest(|manifest| {
             let frozen = items(&mut manifest[8])?[2].clone();
+            let rows = (0..count)
+                .map(|number| frozen_row(&frozen, number))
+                .collect::<TestResult<_>>()?;
             manifest[7] = uint(if count == 0 { 0 } else { 3 });
-            manifest[8] = Value::Array(vec![frozen; count]);
+            manifest[8] = Value::Array(rows);
             Ok(())
         })?;
         assert_eq!(saved.check()?.is_ok(), passes, "{count}");
@@ -447,19 +534,35 @@ fn a_member_that_differs_from_the_manifest_fails() -> TestResult {
     Ok(())
 }
 
+/// The signed manifest, padded to `length` bytes by a mode profile ID.
+fn padded_manifest(length: usize) -> TestResult<Saved> {
+    let pad = |saved: &mut Saved, width: usize| -> TestResult {
+        saved.edit_manifest(|manifest| {
+            let binding = items(&mut items(&mut manifest[6])?[0])?;
+            binding[0] = Value::Text("m".repeat(width));
+            Ok(())
+        })?;
+        Ok(())
+    };
+    let mut saved = Saved::load()?;
+    pad(&mut saved, 200_000)?;
+    let width = 200_000 + length - saved.member(0)?.len();
+    pad(&mut saved, width)?;
+    assert_eq!(saved.member(0)?.len(), length);
+    Ok(saved)
+}
+
 #[test]
 fn members_are_read_up_to_their_bounds() -> TestResult {
+    // A revision is in no record, so only the manifest binds its bytes.
     let mut largest = Saved::load()?;
-    largest.relist(1, vec![0; 8 * 1024 * 1024])?;
-    // The root record binds the old member.
-    assert_eq!(largest.check()?, Err(Failure::ReplayRecords));
-    largest.members[RECORDS_MEMBER] = None;
-    assert_eq!(largest.check()??, report(false, &[7]));
-    largest.relist(1, vec![0; 8 * 1024 * 1024 + 1])?;
-    assert_eq!(largest.check()?, Err(Failure::MemberUnreadable(1)));
+    largest.relist(4, vec![0; 8 * 1024 * 1024])?;
+    assert_eq!(largest.check()??, report(true, &[]));
+    largest.members[4] = Some(vec![0; 8 * 1024 * 1024 + 1]);
+    assert_eq!(largest.check()?, Err(Failure::MemberUnreadable(4)));
 
-    let mut manifest = Saved::load()?;
-    manifest.members[0] = Some(vec![0; 256 * 1024 + 1]);
+    assert!(padded_manifest(256 * 1024)?.check()?.is_ok());
+    let mut manifest = padded_manifest(256 * 1024 + 1)?;
     assert_eq!(manifest.check()?, Err(Failure::MemberUnreadable(0)));
     manifest.members[0] = None;
     assert_eq!(manifest.check()?, Err(Failure::MemberUnreadable(0)));
@@ -709,5 +812,30 @@ fn the_command_reports_by_text_and_exit_code() -> TestResult {
         assert_eq!(code, Some(2));
         assert!(text.starts_with("usage: "));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_that_is_not_text_is_a_usage_error() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = Saved::load()?.write()?;
+    let (code, text) = run(&[directory.path().as_os_str(), OsStr::from_bytes(&[0xff])])?;
+    assert_eq!(code, Some(2));
+    assert!(text.starts_with("usage: "));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_report_that_cannot_be_written_fails_the_command() -> TestResult {
+    let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let status = Command::new(env!("CARGO_BIN_EXE_pos-subject-export-verifier"))
+        .arg(Saved::load()?.write()?.path())
+        .arg(key_line()?)
+        .stdout(full)
+        .status()?;
+    assert_eq!(status.code(), Some(1));
     Ok(())
 }

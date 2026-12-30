@@ -7,11 +7,12 @@
 //! signature of the `EXM2` manifest with a key the caller trusts, every member
 //! against its manifest digest, and every Replay record of the `EXP1` member.
 //!
-//! It folds no Events, so it never says that a published result is correct.
+//! It folds no Events, so results are not re-computed and it never says that a
+//! published result is correct.
 //! The layouts are implemented here from the published formats; no `PiglorOS`
 //! implementation crate is used.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -36,6 +37,12 @@ const MEMBER_REF_DOMAIN: &[u8] = b"PiglorOS.GatewayExportMemberRef.v1\0";
 const RECORD_DOMAIN: &[u8] = b"PiglorOS.ReproManifest.v1\0";
 const INPUT_DOMAIN: &[u8] = b"PiglorOS.GatewayExportReplayInput.v1\0";
 const CLOSURE_DOMAIN: &[u8] = b"PiglorOS.RecordedReplayClosure.v1\0";
+const PROFILE_DOMAIN: &[u8] = b"PiglorOS.ExecutionProfile.v1\0";
+const BUDGET_DOMAIN: &[u8] = b"PiglorOS.ExecutionProfile.BudgetDigest.v1\0";
+const NO_ROOM_DOMAIN: &[u8] = b"PiglorOS.ReproManifest.NoScenarioRoom.v1\0";
+const NO_SCHEDULER_DOMAIN: &[u8] = b"PiglorOS.ReproManifest.NoScheduler.v1\0";
+/// The one profile an export can be replayed under.
+const REPLAY_PROFILE: &str = "replay-v1";
 /// The closure of a record: the exported Timeline and the licence.
 const CLOSURE_MEMBERS: u64 = 2;
 const EXPORTED_TIMELINE_ROLE: u8 = 1;
@@ -44,9 +51,18 @@ const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DATA_MEMBERS: usize = 1_023;
+const MAX_BINDINGS: usize = 64;
+const MAX_RECORD_BYTES: usize = 16 * 1024;
+const MAX_PLUGIN_VERSIONS: usize = 256;
 /// The class code of the `EXP1` row; the manifest itself has no row.
 const RECORDS_CLASS: u64 = 0;
 const EVENTS_CLASS: u64 = 1;
+const REVISIONS_CLASS: u64 = 2;
+const ENSEMBLE_CLASS: u64 = 6;
+/// The classes a request can include.
+const INCLUDABLE: [u64; 3] = [EVENTS_CLASS, REVISIONS_CLASS, ENSEMBLE_CLASS];
+/// The state code of a member with withheld rows.
+const REDACTED_VIEWS: u64 = 1;
 /// The state code of a member that has no bytes.
 const EVIDENCE_MISSING: u64 = 3;
 const CLAIMS: [&str; 4] = [
@@ -178,6 +194,7 @@ impl SubjectExportReport {
             .and_then(|code| CLAIMS.get(code));
         let mut lines = vec![
             "signature: verified".to_owned(),
+            "results not re-computed".to_owned(),
             format!("replay claim: {}", claim.copied().unwrap_or("unknown")),
             format!("members without bytes: {:?}", self.without_bytes),
             format!("members not saved: {:?}", self.not_saved),
@@ -185,7 +202,7 @@ impl SubjectExportReport {
         lines.extend(self.records.iter().map(|record| {
             let timeline = u128::from_be_bytes(record.timeline_id);
             let result = match record.result {
-                SubjectExportResult::NotRecomputed => "signed; the result was not recomputed",
+                SubjectExportResult::NotRecomputed => "signed; results not re-computed",
                 SubjectExportResult::OnlyGatewayCanCheck => {
                     "signed, but the result can only be checked by the Gateway that made it"
                 }
@@ -272,7 +289,7 @@ struct Row(
     Option<Fixed<32>>,
 );
 
-/// The `EXP1` shared inputs: EPF1, TPS1, continuity and licence.
+/// The `EXP1` shared inputs: `EPF1`, `TPS1`, continuity and licence.
 type Shared = (Blob, Blob, Option<(u64, Fixed<32>)>, Blob);
 
 /// One `EXP1` entry: Timeline, Event count, record, disclosure and expected.
@@ -290,26 +307,58 @@ struct Records(
     Vec<(Fixed<16>, u64)>,
 );
 
-/// The two `ReproManifestV1` values the check recomputes.
+/// What a check takes from a `ReproManifestV1` itself.
+///
+/// The evaluator and Plugin versions only the seal holds, and the Fork point
+/// serves a Timeline whose member was not saved.
 #[derive(Deserialize)]
-struct ReplayRecord {
-    input_digest: [u8; 32],
-    artifact_closure_digest: [u8; 32],
+struct StatedRecord {
+    evaluator_digest: [u8; 32],
+    plugin_versions: BTreeMap<String, String>,
+    fork_cut_seq: Option<u64>,
+}
+
+/// What every record takes from the `EXP1` shared inputs.
+struct ReplayInputs {
+    profile_digest: [u8; 32],
+    budget_digest: [u8; 32],
+    policy_digest: [u8; 32],
+    licence_digest: [u8; 32],
 }
 
 impl Manifest {
     /// Whether the header, every row and the replay claim agree.
     fn is_consistent(&self) -> bool {
-        let Self(magic, version, export_id, .., claim, rows) = self;
+        let Self(magic, version, export_id, .., include, bindings, claim, rows) = self;
         let weakest = rows.iter().map(|row| row.4).max().unwrap_or(0);
         let sealed = rows.last().is_some_and(|row| row.0 == RECORDS_CLASS);
-        magic == "EXM2"
-            && *version == 1
-            && *claim == weakest
+        let data_rows = rows.iter().filter(|row| row.0 != RECORDS_CLASS);
+        let keys: Option<Vec<_>> = data_rows.map(Row::order_key).collect();
+        let ensembles = rows.iter().filter(|row| row.0 == ENSEMBLE_CLASS).count();
+        let header = magic == "EXM2" && *version == 1 && *claim == weakest;
+        let classes = !include.is_empty()
+            && include.iter().all(|class| INCLUDABLE.contains(class))
+            && is_ascending(include);
+        let bound = bindings.len() <= MAX_BINDINGS
+            && bindings.first().is_none_or(|binding| binding.2 != 0)
+            && bindings.windows(2).all(|pair| pair[0].2 < pair[1].2);
+        let ordered = keys.is_some_and(|keys| is_ascending(&keys)) && ensembles <= 1;
+        header
+            && classes
+            && bound
+            && ordered
             && rows.len() <= MAX_DATA_MEMBERS
             && rows.iter().enumerate().all(|(position, row)| {
                 let last = position + 1 == rows.len();
-                row.is_consistent(export_id, last) && (row.9.is_none() || sealed)
+                // The `EXP1` member exists only in an export of Events.
+                let class = if row.0 == RECORDS_CLASS {
+                    EVENTS_CLASS
+                } else {
+                    row.0
+                };
+                row.is_consistent(export_id, last)
+                    && include.contains(&class)
+                    && (row.9.is_none() || sealed)
             })
     }
 }
@@ -334,8 +383,36 @@ impl Row {
             && *optionality == 0
             && digest.is_some() == has_bytes
             && byte_size.is_some() == has_bytes
+            && byte_size.is_none_or(|size| size <= MAX_MEMBER_BYTES)
             && (record_digest.is_none() || *class == EVENTS_CLASS && has_bytes)
     }
+
+    /// The place of a data row: class, revision kind, ID and revision.
+    ///
+    /// `None` when the source key has not the shape of its class.
+    fn order_key(&self) -> Option<(u64, u64, [u8; 16], u64)> {
+        match (self.0, self.1.as_array()?.as_slice()) {
+            (EVENTS_CLASS | ENSEMBLE_CLASS, [id]) => Some((self.0, 0, fixed(id)?, 0)),
+            (REVISIONS_CLASS, [kind, id, revision]) => {
+                let kind = unsigned(kind).filter(|kind| matches!(kind, 1 | 2))?;
+                let revision = unsigned(revision).filter(|revision| *revision != 0)?;
+                Some((self.0, kind, fixed(id)?, revision))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn is_ascending<T: Ord>(items: &[T]) -> bool {
+    items.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn fixed<const N: usize>(value: &Value) -> Option<[u8; N]> {
+    value.as_bytes()?.as_slice().try_into().ok()
+}
+
+fn unsigned(value: &Value) -> Option<u64> {
+    value.as_integer().and_then(|item| u64::try_from(item).ok())
 }
 
 /// Check the saved export in `directory` against `trusted`.
@@ -367,25 +444,30 @@ fn check_signature(
     trusted: &TrustedExportKey,
 ) -> Result<(), SubjectExportCheckError> {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct SignatureFile {
         algorithm: String,
         owner: String,
         role: u8,
         epoch: u64,
+        public_key: String,
         signature: String,
     }
-    let file: SignatureFile = serde_json::from_slice(file)
-        .map_err(|_| SubjectExportCheckError::SignatureFile)?;
+    let file: SignatureFile =
+        serde_json::from_slice(file).map_err(|_| SubjectExportCheckError::SignatureFile)?;
     let named = file.algorithm == "ed25519"
         && file.owner == KEY_OWNER
         && file.role == KEY_ROLE
-        && file.epoch == trusted.epoch;
+        && file.epoch == trusted.epoch
+        && from_lower_hex(&file.public_key) == Some(trusted.key.to_bytes());
     if !named {
         return Err(SubjectExportCheckError::SignatureKey);
     }
-    let signature = from_hex::<64>(&file.signature)
-        .ok_or(SubjectExportCheckError::SignatureFile)?;
-    let owner_length = 14_u32.to_be_bytes();
+    let signature =
+        from_lower_hex::<64>(&file.signature).ok_or(SubjectExportCheckError::SignatureFile)?;
+    let owner_length = u32::try_from(KEY_OWNER.len())
+        .unwrap_or_default()
+        .to_be_bytes();
     let message = [
         ROLE_SIGNATURE_DOMAIN,
         &owner_length,
@@ -416,6 +498,7 @@ fn check_members(
     };
     let mut listed = BTreeSet::from([OsString::from("0.cbor")]);
     let mut records = None;
+    let mut fork_points = BTreeMap::new();
     for (index, row) in (1_u64..).zip(rows) {
         let Some((digest, byte_size)) = row.6.as_ref().zip(row.7) else {
             report.without_bytes.push(index);
@@ -434,6 +517,10 @@ fn check_members(
         if !matches {
             return Err(SubjectExportCheckError::MemberMismatch(index));
         }
+        if row.9.is_some() {
+            let point = fork_point(&bytes, &row.1).ok_or(SubjectExportCheckError::ReplayRecords)?;
+            fork_points.insert(row.2 .0, point);
+        }
         if row.0 == RECORDS_CLASS {
             records = Some(bytes);
         }
@@ -442,59 +529,186 @@ fn check_members(
         return Err(SubjectExportCheckError::UnexpectedFile);
     }
     if let Some(bytes) = records {
-        report.records = check_records(&bytes, manifest)
+        report.records = check_records(&bytes, manifest, &fork_points)
             .ok_or(SubjectExportCheckError::ReplayRecords)?;
     }
     Ok(report)
 }
 
+/// The Fork point an `EXE2` member of the Timeline `source_key` states.
+fn fork_point(member: &[u8], source_key: &Value) -> Option<Option<u64>> {
+    let value = decode_canonical::<Value>(member)?;
+    let [magic, _, timeline, _, _, fork_seq, _, _] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let named =
+        magic.as_text() == Some("EXE2") && *source_key == Value::Array(vec![timeline.clone()]);
+    let point = if fork_seq.is_null() {
+        Some(None)
+    } else {
+        unsigned(fork_seq).map(Some)
+    };
+    point.filter(|_| named)
+}
+
+/// The `events` row of one Timeline.
+fn events_row<'rows>(rows: &'rows [Row], timeline: &[u8; 16]) -> Option<&'rows Row> {
+    let source_key = Value::Array(vec![Value::Bytes(timeline.to_vec())]);
+    rows.iter()
+        .find(|row| row.0 == EVENTS_CLASS && row.1 == source_key)
+}
+
 /// The records of `EXP1`, one for every row that has a record digest.
-fn check_records(bytes: &[u8], manifest: &Manifest) -> Option<Vec<SubjectExportRecord>> {
-    let Records(magic, version, export_id, shared, entries, _) = decode_canonical(bytes)?;
+///
+/// A skipped Timeline has bytes now and no record.
+fn check_records(
+    bytes: &[u8],
+    manifest: &Manifest,
+    fork_points: &BTreeMap<[u8; 32], Option<u64>>,
+) -> Option<Vec<SubjectExportRecord>> {
+    let Records(magic, version, export_id, shared, entries, skipped) = decode_canonical(bytes)?;
     let Manifest(_, _, manifest_export_id, .., rows) = manifest;
+    let inputs = match &shared {
+        Some(shared) => Some(replay_inputs(shared)?),
+        None => None,
+    };
     let recorded = rows.iter().filter(|row| row.9.is_some()).count();
-    let ascending = entries.windows(2).all(|pair| pair[0].0 .0 < pair[1].0 .0);
+    let entry_ids: Vec<_> = entries.iter().map(|entry| entry.0 .0).collect();
+    let skip_ids: Vec<_> = skipped.iter().map(|skip| skip.0 .0).collect();
+    let skips_hold = skipped.iter().all(|(timeline, reason)| {
+        matches!(reason, 1 | 2)
+            && events_row(rows, &timeline.0).is_some_and(|row| row.6.is_some() && row.9.is_none())
+    });
     let header = magic == "EXP1" && version == 1 && export_id.0 == manifest_export_id.0;
-    if !(header && ascending && entries.len() == recorded) {
+    let listed = is_ascending(&entry_ids) && is_ascending(&skip_ids);
+    let erased = inputs.is_none() && !skipped.is_empty();
+    if !(header && listed && skips_hold && !erased && entries.len() == recorded) {
         return None;
     }
     entries
         .iter()
-        .map(|entry| check_record(entry, shared.as_ref()?, rows))
+        .map(|entry| check_record(entry, inputs.as_ref()?, rows, fork_points))
         .collect()
 }
 
-fn check_record(entry: &Entry, shared: &Shared, rows: &[Row]) -> Option<SubjectExportRecord> {
+/// What the shared inputs give every record.
+///
+/// The licence is not empty and the `EPF1` is the Replay profile with its own
+/// digest.
+fn replay_inputs((epf1, tps1, _, licence): &Shared) -> Option<ReplayInputs> {
+    let value = decode_canonical::<Value>(&epf1.0)?;
+    let (embedded, unsigned_fields) = value.as_array()?.split_last()?;
+    let profile_digest = digest_of(PROFILE_DOMAIN, &encode(&unsigned_fields));
+    let head = [
+        Value::from("EPF1"),
+        Value::from(1_u8),
+        Value::from(REPLAY_PROFILE),
+    ];
+    let holds = unsigned_fields.len() == 16
+        && unsigned_fields[..3] == head
+        && *embedded == Value::from(profile_digest.to_vec())
+        && !licence.0.is_empty();
+    holds.then(|| ReplayInputs {
+        profile_digest,
+        budget_digest: digest_of(BUDGET_DOMAIN, &encode(&unsigned_fields[12])),
+        policy_digest: *blake3::hash(&tps1.0).as_bytes(),
+        licence_digest: *blake3::hash(&licence.0).as_bytes(),
+    })
+}
+
+fn check_record(
+    entry: &Entry,
+    inputs: &ReplayInputs,
+    rows: &[Row],
+    fork_points: &BTreeMap<[u8; 32], Option<u64>>,
+) -> Option<SubjectExportRecord> {
     let (timeline, event_count, record_bytes, disclosure, _) = entry;
-    let source_key = Value::Array(vec![Value::Bytes(timeline.0.to_vec())]);
-    let row = rows
-        .iter()
-        .find(|row| row.0 == EVENTS_CLASS && row.1 == source_key)?;
+    let row = events_row(rows, &timeline.0)?;
     let member_digest = row.6.as_ref()?.0;
     let record_digest = row.9.as_ref()?.0;
-    let record: ReplayRecord = ciborium::from_reader(record_bytes.0.as_slice()).ok()?;
-    let input = encode(&(Fixed(timeline.0), event_count, Fixed(member_digest)));
-    let licence = digest_of(&[], &shared.3 .0);
+    // A member with withheld rows never publishes a plain result.
+    let (result, claim) = match disclosure {
+        0 if row.3 != REDACTED_VIEWS => (SubjectExportResult::NotRecomputed, "exact"),
+        1 => (
+            SubjectExportResult::OnlyGatewayCanCheck,
+            "exact_authoritative_with_redacted_views",
+        ),
+        _ => return None,
+    };
+    let bytes = &record_bytes.0;
+    let stated: StatedRecord = ciborium::from_reader(bytes.as_slice()).ok()?;
+    let fork_seq = fork_points
+        .get(&row.2 .0)
+        .copied()
+        .unwrap_or(stated.fork_cut_seq);
+    let replayed = encode(&(Fixed(timeline.0), event_count, Fixed(member_digest)));
     let closure = [
         &CLOSURE_MEMBERS.to_be_bytes()[..],
         &[EXPORTED_TIMELINE_ROLE],
         &member_digest,
         &[LICENCE_ROLE],
-        &licence,
+        &inputs.licence_digest,
     ]
     .concat();
-    let agrees = record_digest == digest_of(RECORD_DOMAIN, &record_bytes.0)
-        && record.input_digest == digest_of(INPUT_DOMAIN, &input)
-        && record.artifact_closure_digest == digest_of(CLOSURE_DOMAIN, &closure);
-    let result = match disclosure {
-        0 => SubjectExportResult::NotRecomputed,
-        1 => SubjectExportResult::OnlyGatewayCanCheck,
-        _ => return None,
-    };
+    let plugins = stated
+        .plugin_versions
+        .iter()
+        .map(|(name, version)| (name.as_str(), Value::from(version.as_str())))
+        .collect();
+    let expected = canonical_map(vec![
+        ("format_version", Value::from(1_u8)),
+        ("input_digest", integers(digest_of(INPUT_DOMAIN, &replayed))),
+        ("execution_mode", Value::from("replay")),
+        ("fork_cut_seq", fork_seq.map_or(Value::Null, Value::from)),
+        ("seed", Value::from(0_u8)),
+        ("resource_limit", Value::from((*event_count).max(1))),
+        ("network_enabled", Value::from(false)),
+        ("reproducibility_class", Value::from("recorded_replay")),
+        ("execution_profile", Value::from(REPLAY_PROFILE)),
+        ("execution_profile_digest", integers(inputs.profile_digest)),
+        (
+            "trust_policy_snapshot_digest",
+            integers(inputs.policy_digest),
+        ),
+        (
+            "artifact_closure_digest",
+            integers(digest_of(CLOSURE_DOMAIN, &closure)),
+        ),
+        ("evaluator_digest", integers(stated.evaluator_digest)),
+        ("replay_claim", Value::from(claim)),
+        ("plugin_versions", canonical_map(plugins)),
+        (
+            "scenario_room_digest",
+            integers(digest_of(NO_ROOM_DOMAIN, &[])),
+        ),
+        (
+            "scheduler_digest",
+            integers(digest_of(NO_SCHEDULER_DOMAIN, &[])),
+        ),
+        ("budget_digest", integers(inputs.budget_digest)),
+    ]);
+    let agrees = bytes.len() <= MAX_RECORD_BYTES
+        && stated.plugin_versions.len() <= MAX_PLUGIN_VERSIONS
+        && record_digest == digest_of(RECORD_DOMAIN, bytes)
+        && *bytes == encode(&expected);
     agrees.then_some(SubjectExportRecord {
         timeline_id: timeline.0,
         result,
     })
+}
+
+/// A map with text keys in deterministic order: shorter keys first.
+fn canonical_map(mut fields: Vec<(&str, Value)>) -> Value {
+    fields.sort_unstable_by_key(|(key, _)| (key.len(), *key));
+    let pairs = fields
+        .into_iter()
+        .map(|(key, value)| (Value::from(key), value));
+    Value::Map(pairs.collect())
+}
+
+/// A digest as a `ReproManifestV1` holds it: an array of integers.
+fn integers(digest: [u8; 32]) -> Value {
+    Value::Array(digest.into_iter().map(Value::from).collect())
 }
 
 /// The bytes of a saved file, or `None` when there is no file.
@@ -536,6 +750,11 @@ fn digest_of(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     hasher.update(domain);
     hasher.update(bytes);
     *hasher.finalize().as_bytes()
+}
+
+/// Hexadecimal as a signature object writes it, in lowercase.
+fn from_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    from_hex(text).filter(|_| text == text.to_ascii_lowercase())
 }
 
 fn from_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
