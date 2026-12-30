@@ -2,8 +2,9 @@
 """Assemble the folder of the guides that ships beside the Gateway release bundle.
 
 The folder holds the setup and use guides and the documents they link to, at their paths in the
-repository, so that the links work without a network, and one digest list
-(`sha256sum --check SHA256SUMS`). Beside it are `<folder>.tar.gz`, the same bytes for the same
+repository, and one digest list (`sha256sum --check SHA256SUMS`). So that no link breaks without a
+network, a link of any of these documents to a file that the folder does not hold becomes its text
+and that file's path in the source code. Beside it are `<folder>.tar.gz`, the same bytes for the same
 input, and `<folder>.tar.gz.sha256`. Nothing of it is part of the bundle or of its closure.
 Nothing is published.
 
@@ -29,18 +30,23 @@ LINKED = (
     "docs/resident-keys-operator-guide.md",
     "apps/piglor-gateway/README.md",
 )
-# The target of a Markdown link, without its heading.
-LINK = re.compile(r"\]\(([^)#]*)(?:#[^)]*)?\)")
+# A Markdown link: its text, which may hold brackets, its target and the target's heading.
+LINK = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(([^)#\s]*)(#[^)\s]*)?\)")
 
 
-def check_links(root: Path, guide: str) -> None:
-    """Refuse a guide with a link to a file that the folder does not hold."""
-    for target in LINK.findall((root / guide).read_text(encoding="utf-8")):
+def offline_text(name: str, text: str) -> str:
+    """`text` of the document `name`, with no link to a file that the folder does not hold."""
+
+    def resolve(link: re.Match) -> str:
+        words, target, _ = link.groups()
         if not target or "://" in target:
-            continue
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(guide), target))
-        if path not in (*GUIDES, *LINKED):
-            raise PackageError(f"{guide} links to {target}, which is not packaged")
+            return link[0]
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+        if path in (*GUIDES, *LINKED):
+            return link[0]
+        return f"{words} (`{path}` in the source code)"
+
+    return LINK.sub(resolve, text)
 
 
 def assemble(root: Path, output: Path) -> None:
@@ -50,9 +56,10 @@ def assemble(root: Path, output: Path) -> None:
         package = Path(scratch) / "package"
         package.mkdir()
         for name in (*GUIDES, *LINKED):
-            copy(root / name, package / name, 0o644)
-        for guide in GUIDES:
-            check_links(package, guide)
+            copied = package / name
+            copy(root / name, copied, 0o644)
+            text = copied.read_bytes().decode("utf-8")
+            copied.write_bytes(offline_text(name, text).encode("utf-8"))
         publish_folder(package, output, archive, checksum)
 
 

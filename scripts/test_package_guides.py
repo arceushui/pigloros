@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import os
 import tarfile
 import tempfile
 import unittest
@@ -76,20 +77,50 @@ class PackageGuidesTest(unittest.TestCase):
         (self.root / package_guides.LINKED[0]).unlink()
         self.refused("is not a plain file")
 
-    def test_a_link_to_a_packaged_document_or_elsewhere_is_accepted(self) -> None:
-        self.write(
-            self.root / package_guides.GUIDES[0],
+    def test_a_link_to_a_packaged_document_or_elsewhere_is_kept(self) -> None:
+        text = (
             "[a](user-guide.md) [b](../gateway-operator-runbook.md#restore) "
-            "[c](#here) [d](https://example.org/x)",
+            "[c](#here) [d](https://example.org/x)"
         )
+        self.write(self.root / package_guides.GUIDES[0], text)
         self.assertEqual(self.run_packager(self.root, self.output), (0, ""))
+        packaged = self.output / package_guides.GUIDES[0]
+        self.assertEqual(packaged.read_text(encoding="utf-8"), text)
 
-    def test_a_link_to_a_file_that_is_not_packaged_is_refused(self) -> None:
-        self.write(self.root / package_guides.GUIDES[1], "[gone](../merge-queue.md)")
-        self.refused("links to ../merge-queue.md, which is not packaged")
+    def test_a_link_to_a_file_that_is_not_packaged_becomes_its_path(self) -> None:
+        for name in (package_guides.GUIDES[1], package_guides.LINKED[2]):
+            self.write(self.root / name, "See [the\n`[unit]` file](../../deploy/a.service#x).")
+        self.assertEqual(self.run_packager(self.root, self.output), (0, ""))
+        for name, path in (
+            (package_guides.GUIDES[1], "deploy/a.service"),
+            (package_guides.LINKED[2], "deploy/a.service"),
+        ):
+            self.assertEqual(
+                (self.output / name).read_text(encoding="utf-8"),
+                f"See the\n`[unit]` file (`{path}` in the source code).",
+            )
 
-    def test_the_committed_guides_package(self) -> None:
+    def test_the_same_input_gives_the_same_bytes(self) -> None:
+        self.assertEqual(self.run_packager(self.root, self.output), (0, ""))
+        os.utime(self.root / package_guides.GUIDES[0], (1, 1))
+        again = self.scratch / "again" / self.output.name
+        again.parent.mkdir()
+        self.assertEqual(self.run_packager(self.root, again), (0, ""))
+        for name in (f"{self.output.name}.tar.gz", f"{self.output.name}.tar.gz.sha256"):
+            self.assertEqual(
+                (self.scratch / name).read_bytes(), (again.parent / name).read_bytes()
+            )
+
+    def test_the_committed_documents_package_without_a_broken_link(self) -> None:
         self.assertEqual(self.run_packager(package_guides.ROOT, self.output), (0, ""))
+        for name in MEMBERS:
+            packaged = (self.output / name).read_text(encoding="utf-8")
+            for _, target, _heading in package_guides.LINK.findall(packaged):
+                if target and "://" not in target:
+                    self.assertTrue(((self.output / name).parent / target).is_file(), target)
+        for name in package_guides.GUIDES:
+            source = (package_guides.ROOT / name).read_bytes()
+            self.assertEqual((self.output / name).read_bytes(), source, name)
 
 
 if __name__ == "__main__":

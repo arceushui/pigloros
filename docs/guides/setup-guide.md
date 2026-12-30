@@ -27,14 +27,26 @@ normal install. See [Decision Previews](#decision-previews).
 - A host with systemd 255 or newer on Linux 6.4 or newer, a TPM2 (`systemd-creds has-tpm2`; a
   virtual TPM counts) and `curl`. You work as root.
 - A second computer that keeps the signing keys. They never go to the host.
+- The release folder's archive, `pigloros-gateway-<version>.tar.gz`, and its `.sha256` file. An
+  Air-Gapped host gets them on a [transfer disk](#air-gapped-mode).
 - In one directory on the host, for example `/root/import`:
   - the program `piglor-gateway`, from the release folder;
   - the files and folders inside the release folder's `systemd` folder;
   - the release folder's `closure` folder, for an Air-Gapped host;
   - the web package, in a folder named `web`.
-- Before you copy them, check the release folder from inside it:
-  `sha256sum --quiet --check SHA256SUMS`. This finds a damaged copy. It does not prove who made the
-  files.
+To check and unpack the archive, and put its files in place, run this in that directory, after
+`umask 077`, with your version:
+
+```bash
+sha256sum --check pigloros-gateway-<version>.tar.gz.sha256
+tar -xzf pigloros-gateway-<version>.tar.gz
+(cd pigloros-gateway-<version> && sha256sum --quiet --check SHA256SUMS)
+cp pigloros-gateway-<version>/piglor-gateway .
+cp -r pigloros-gateway-<version>/systemd/. .
+cp -r pigloros-gateway-<version>/closure .
+```
+
+Go on only if both checks pass. They find a damaged copy. They do not prove who made the files.
 
 Run every command below in that directory, after `umask 077`.
 
