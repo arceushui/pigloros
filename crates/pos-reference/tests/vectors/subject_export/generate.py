@@ -601,18 +601,23 @@ def plain_fork(
 ):
     """An export whose Fork publishes a plain result.
 
-    A `root` that has or inherits withheld rows publishes a commitment. With
-    `grand`, the frozen row becomes a readable Timeline holding it.
+    The record of a `root` that has or inherits withheld rows is a commitment;
+    a row is marked only for its own. With `grand`, the frozen row becomes a
+    readable Timeline holding it.
     """
     root = root or member(ROOT, None, None, [kept(1)])
-    redacted = inherits_withheld or any(item[0] == 1 for item in root[7])
+    own_withheld = any(item[0] == 1 for item in root[7])
+    redacted = inherits_withheld or own_withheld
+    marked = {"state": 1, "claim": 1, "evaluator": [0, 0, 1, 0, 1]}
 
     def table(items):
         items[1].update(state=0, claim=0, evaluator=[0, 0, 1, 0, 0])
-        if redacted:
-            items[0].update(state=1, claim=1, evaluator=[0, 0, 1, 0, 1])
+        if own_withheld:
+            items[0].update(marked)
         if grand:
             items[2].update(state=0, claim=0, evaluator=[0, 0, 1, 0, 0], data=cbor(grand))
+            if any(item[0] == 1 for item in grand[7]):
+                items[2].update(marked)
         if rows:
             rows(items)
 
