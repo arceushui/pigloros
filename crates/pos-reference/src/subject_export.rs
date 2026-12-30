@@ -751,10 +751,7 @@ fn check_record(
         ("reproducibility_class", Value::from("recorded_replay")),
         ("execution_profile", Value::from(REPLAY_PROFILE)),
         ("execution_profile_digest", integers(inputs.profile)),
-        (
-            "trust_policy_snapshot_digest",
-            integers(inputs.policy),
-        ),
+        ("trust_policy_snapshot_digest", integers(inputs.policy)),
         (
             "artifact_closure_digest",
             integers(digest_of(CLOSURE_DOMAIN, &closure)),
