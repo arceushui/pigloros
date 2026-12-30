@@ -182,6 +182,25 @@ fn a_sealed_export_lists_a_record_for_each_timeline_and_signs_them() {
 }
 
 #[test]
+fn only_the_registered_export_key_signs_a_manifest() {
+    let mut host = export_host();
+    let own = serve_export_signer(&mut host, true, None)
+        .must()
+        .ok_or("no signer")
+        .must();
+    let other = serve_export_signer(&mut export_host(), true, None)
+        .must()
+        .ok_or("no signer")
+        .must();
+    for (signer, signed) in [(Some(&own), true), (Some(&other), false), (None, false)] {
+        assert_eq!(
+            export_manifest_signed(&mut host, signer, [9; 32]),
+            Ok(signed)
+        );
+    }
+}
+
+#[test]
 fn an_actor_without_a_person_key_gets_an_export_without_a_seal() {
     let actor = EntityId::new();
     let mut host = export_host();

@@ -9,8 +9,8 @@ use pos_conformance::{
 };
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, ExportSealErasureHostV1,
-    Seq, TimelineId,
+    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, EventId,
+    ExportSealErasureHostV1, Seq, TimelineId,
 };
 use pos_runtime::{
     decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReplayReleaseV1,
@@ -34,6 +34,7 @@ use crate::{
             },
             replay::{
                 append_replay_result,
+                replay_content,
                 run::{give_up_replay, replay_failed, run_replay, ReplayRunV1, ReplayStepV1},
                 StoredReplayV1,
             },
@@ -983,6 +984,30 @@ fn a_retried_replay_counts_the_claim_the_ledger_missed_on_both_stores() {
         assert!(
             format!("{refusal:?}").contains("Quota(Running)"),
             "{refusal:?}"
+        );
+    }
+}
+
+/// Only the content Event the claim names is its content.
+#[test]
+fn another_content_event_of_the_claim_is_not_its_content() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let claim = &run.replay.claim;
+        let root = TimelineId::from_ulid(claim.request_content_ref.timeline_id);
+        let named = events_of(&mut lab.host, root)
+            .into_iter()
+            .find(|event| event.id.inner() == claim.request_content_ref.event_id)
+            .ok_or("no content")
+            .must();
+        let mut other = named.clone();
+        other.id = EventId::new();
+        other.payload = CanonicalBytes::from_vec(vec![0]);
+        assert!(
+            replay_content(&[other, named], run.replay.entity, claim).is_some()
         );
     }
 }

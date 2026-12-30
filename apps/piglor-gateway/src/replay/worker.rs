@@ -4,7 +4,7 @@
 //! under the shared authority fence. A step that could not run is repeated, and
 //! after the bound the Replay fails as temporarily unavailable.
 
-use std::{sync::Arc, time::Duration};
+use std::{iter, sync::Arc, time::Duration};
 
 use pos_core::{EntityId, EventId};
 use ulid::Ulid;
@@ -129,13 +129,15 @@ impl GatewayReplayHandlerV1 {
             Some(Some(replay)) => Arc::new(replay),
         };
         let mut step = self.step(&replay).await;
-        let mut delay = FIRST_REPEAT_DELAY;
-        for _ in 0..RETRY_BOUND {
-            if step != ReplayStepV1::Retry {
-                break;
-            }
+        let mut delays = iter::successors(Some(FIRST_REPEAT_DELAY), |delay| {
+            Some(delay.saturating_mul(2))
+        })
+        .zip(0..RETRY_BOUND);
+        while let Some((delay, _)) = delays
+            .next()
+            .filter(|_| matches!(step, ReplayStepV1::Retry))
+        {
             tokio::time::sleep(delay).await;
-            delay = delay.saturating_mul(2);
             step = self.step(&replay).await;
         }
         if step == ReplayStepV1::Retry {
