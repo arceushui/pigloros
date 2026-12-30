@@ -224,13 +224,13 @@ impl PersonSealSessionV1 for PersonKeySessionV1 {
     ) -> Result<[u8; 48], PersonSealErrorV1> {
         let of = column(of);
         let mut last = self.column.borrow_mut();
-        let sealer = match last.take().filter(|(sealed, _)| *sealed == of) {
-            Some((_, sealer)) => Ok(sealer),
-            None => PersonColumnSealerV1::new(self.key(), of),
-        };
-        sealer
-            .and_then(|sealer| last.insert((of, sealer)).1.seal(digest))
-            .map_err(refusal)
+        let held = last.take().filter(|(sealed, _)| *sealed == of);
+        held.map_or_else(
+            || PersonColumnSealerV1::new(self.key(), of),
+            |(_, sealer)| Ok(sealer),
+        )
+        .and_then(|sealer| last.insert((of, sealer)).1.seal(digest))
+        .map_err(refusal)
     }
 
     fn open_column(

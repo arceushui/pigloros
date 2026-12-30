@@ -86,6 +86,7 @@ pub struct RecordedGraphProgressV1 {
 }
 
 impl RecordedGraphProgressV1 {
+    /// Keep the scan of a check that hasn't finished.
     fn keep_unfinished(
         &mut self,
         checked: Result<bool, StepFailureV1>,
