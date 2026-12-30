@@ -69,7 +69,7 @@ struct State {
 }
 
 pub(super) struct Stub {
-    address: SocketAddr,
+    pub(super) address: SocketAddr,
     state: Arc<State>,
 }
 
@@ -189,8 +189,8 @@ fn serve(stream: &TcpStream, state: &State) -> TestResult {
         let mut writer = stream;
         write!(
             writer,
-            "HTTP/1.1 {status} Answer\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{text}",
+            "HTTP/1.1 {status} Answer\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
             text.len()
         )?;
     }
