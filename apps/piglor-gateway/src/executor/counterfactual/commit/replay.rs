@@ -68,10 +68,6 @@ pub(crate) fn replay_entity(
     keyed_entity(REPLAY_TAG, principal_id, actor, idempotency_key)
 }
 
-fn internal<E>(_: E) -> CommitErrorV1 {
-    CommitErrorV1::Internal
-}
-
 /// Count a stored claim the ledger missed after an append that errored.
 fn count_stored_replay(
     state: &CommitStateV1<'_>,
@@ -133,18 +129,22 @@ pub(crate) fn lookup_replay(
     state: &CommitStateV1<'_>,
     commit: &ReplayCommitV1,
 ) -> Result<Option<CommittedReplayV1>, CommitErrorV1> {
-    let scan = scan_requests(host)?;
-    claim_of(&scan.events, commit.entity)
-        .map(|event| {
-            ReplayClaimRecordV1::from_payload(event.payload.as_slice())
-                .map_err(internal)
-                .and_then(|claim| {
-                    let id = event.id.inner();
-                    count_stored_replay(state, &scan.events, id, &claim, commit.now);
-                    matched_replay(host, event, claim, commit)
+    scan_requests(host)
+        .map_err(CommitErrorV1::from)
+        .and_then(|scan| {
+            claim_of(&scan.events, commit.entity)
+                .map(|event| {
+                    ReplayClaimRecordV1::from_payload(event.payload.as_slice())
+                        .ok()
+                        .ok_or(CommitErrorV1::Internal)
+                        .and_then(|claim| {
+                            let id = event.id.inner();
+                            count_stored_replay(state, &scan.events, id, &claim, commit.now);
+                            matched_replay(host, event, claim, commit)
+                        })
                 })
+                .transpose()
         })
-        .transpose()
 }
 
 /// The content record and the claim, complete but for the content reference.
@@ -188,8 +188,6 @@ pub(crate) fn commit_replay(
     commit: &ReplayCommitV1,
     binding: ReplayBindingV1,
 ) -> Result<CommittedReplayV1, CommitErrorV1> {
-    let current = current_root(host, commit.actor)?;
-    let root = actor_root(host, current)?;
     let requested = RequestedMembers {
         principal: Ulid::from_bytes(commit.principal_id),
         actor: commit.actor,
@@ -198,44 +196,61 @@ pub(crate) fn commit_replay(
     };
     // A copy, so the ledger is not held across the root count.
     let ledger = state.quota().clone();
-    check_members(host, &ledger, &root, limits, requested)?;
-    let (content, mut claim) = records_of(commit, binding, root.id.inner());
-    let content_payload = content.to_payload().map_err(CommitErrorV1::Record)?;
-    claim.to_payload().map_err(CommitErrorV1::Record)?;
-    state
-        .timelines
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert_root(root.id);
-    open_timelines(host, &root, commit.actor)?;
-    claim.request_content_ref.event_id = content_event(
-        host,
-        &root,
-        commit.entity,
-        content_payload,
-        limits.actor_root_events,
-    )?;
-    let claim_event_id = claim
-        .to_payload()
-        .map_err(CommitErrorV1::Record)
-        .and_then(|payload| {
-            append(
-                host,
-                counterfactual_requests_timeline(),
-                (commit.entity, REQUEST_EVENT_TYPE, payload),
-                limits.requests_events,
-            )
-        })?;
-    state.quota().admit_claim(
-        claim_event_id,
-        claim.principal_id,
-        claim.actor_entity_id,
-        MEMBERS,
-        commit.now,
-    );
-    Ok(CommittedReplayV1 {
-        claim_event_id,
-        claim,
-        content,
-    })
+    current_root(host, commit.actor)
+        .and_then(|current| actor_root(host, current))
+        .and_then(|root| check_members(host, &ledger, &root, limits, requested).map(|()| root))
+        .and_then(|root| {
+            let (content, claim) = records_of(commit, binding, root.id.inner());
+            // Both records must encode before anything is written.
+            content
+                .to_payload()
+                .and_then(|payload| claim.to_payload().map(|_| payload))
+                .map_err(CommitErrorV1::Record)
+                .and_then(|payload| {
+                    state
+                        .timelines
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert_root(root.id);
+                    open_timelines(host, &root, commit.actor)
+                        .and_then(|()| {
+                            content_event(
+                                host,
+                                &root,
+                                commit.entity,
+                                payload,
+                                limits.actor_root_events,
+                            )
+                        })
+                        .map(|event_id| (content, claim, event_id))
+                })
+        })
+        .and_then(|(content, mut claim, event_id)| {
+            claim.request_content_ref.event_id = event_id;
+            claim
+                .to_payload()
+                .map_err(CommitErrorV1::Record)
+                .and_then(|payload| {
+                    append(
+                        host,
+                        counterfactual_requests_timeline(),
+                        (commit.entity, REQUEST_EVENT_TYPE, payload),
+                        limits.requests_events,
+                    )
+                })
+                .map(|claim_event_id| {
+                    state.quota().admit_claim(
+                        claim_event_id,
+                        claim.principal_id,
+                        claim.actor_entity_id,
+                        MEMBERS,
+                        commit.now,
+                    );
+                    CommittedReplayV1 {
+                        claim_event_id,
+                        claim,
+                        content,
+                    }
+                })
+        })
 }

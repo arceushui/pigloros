@@ -759,20 +759,18 @@ fn claim_subject_export(
         .check_export_quota(commit.principal_id, now, limits.per_minute)
         .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
     require_export_headroom(&scan.events, limits.exports)?;
-    let (claim, built) = build_export_claim(host, commit, (admission, roots), now)?;
     let release = admission.release.as_ref();
-    let seal_id = {
+    let cut = build_export_claim(host, commit, (admission, roots), now);
+    let claim = cut.and_then(|(claim, built)| {
         #[cfg(target_os = "linux")]
-        {
-            seal_new_export(host, &claim, &built, release, limits)?
-        }
+        let seal_id = seal_new_export(host, &claim, &built, release, limits);
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = release;
-            None
-        }
-    };
-    let claim = ExportClaimV2 { claim, seal_id };
+        let seal_id: ExportResult<Option<[u8; 16]>> = {
+            let _ = (release, built);
+            Ok(None)
+        };
+        seal_id.map(|seal_id| ExportClaimV2 { claim, seal_id })
+    })?;
     let appended =
         append_export_claim(host, scan.recorded, commit, (&claim, roots)).inspect(|_| {
             quota.count_export_claim(commit.principal_id, now);

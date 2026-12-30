@@ -13,6 +13,7 @@ use ulid::Ulid;
 
 use crate::{
     counterfactual_routes::{acting, ActingV1, CounterfactualErrorV1},
+    counterfactual_service::CounterfactualSlotV1,
     decision_preview::ReplayTrustV1,
     executor::{
         counterfactual::{
@@ -71,12 +72,6 @@ pub(crate) enum ReplayErrorV1 {
 impl From<CounterfactualErrorV1> for ReplayErrorV1 {
     fn from(error: CounterfactualErrorV1) -> Self {
         Self::Counterfactual(error)
-    }
-}
-
-impl From<GatewayError> for ReplayErrorV1 {
-    fn from(error: GatewayError) -> Self {
-        Self::Counterfactual(error.into())
     }
 }
 
@@ -168,20 +163,26 @@ fn admissible_record(
     if export.manifest_digest() != request.expected_manifest_digest {
         return Err(CounterfactualErrorV1::NotFound.into());
     }
-    let record: ReplayExportRecordV1 = export
-        .record(TimelineId::from_ulid(request.timeline_id))
-        .ok_or(ReplayErrorV1::ArtifactMissing)?;
-    let seal = export
+    let timeline = TimelineId::from_ulid(request.timeline_id);
+    let (record, seal): (ReplayExportRecordV1, _) = export
         .seal(host)
-        .map_err(source_failure)?
-        .ok_or(ReplayErrorV1::ArtifactMissing)?;
+        .map_err(source_failure)
+        .and_then(|seal| {
+            export
+                .record(timeline)
+                .zip(seal)
+                .ok_or(ReplayErrorV1::ArtifactMissing)
+        })?;
     if record.shared.epf1 != admit.release.epf1
         || seal.evaluator_digest != admit.release.evaluator_digest
     {
         return Err(ReplayErrorV1::OtherRelease);
     }
-    let claim = record_claim(&record.manifest).ok_or(CounterfactualErrorV1::Internal)?;
-    require_claim(request.minimum_replay_claim, claim).map(|()| claim)
+    record_claim(&record.manifest)
+        .ok_or(ReplayErrorV1::Counterfactual(
+            CounterfactualErrorV1::Internal,
+        ))
+        .and_then(|claim| require_claim(request.minimum_replay_claim, claim).map(|()| claim))
 }
 
 /// Refuse a record whose claim is weaker than `minimum`; the claims are
@@ -197,6 +198,24 @@ const fn require_claim(
     }
 }
 
+/// What the claim of an admissible record is bound to.
+fn replay_binding(
+    host: &mut ErasureExecutionHostV1,
+    admit: &AdmitReplayV1,
+    replay_claim: RequestedClaimV1,
+) -> Result<ReplayBindingV1, ReplayErrorV1> {
+    replay_export_claim(host, admit.query)
+        .and_then(|claim| {
+            ReplayExportV1::mode_digest(host).map(|mode_profile_digest| ReplayBindingV1 {
+                consent_ref: claim.consent_ref.inner(),
+                profile_digest: admit.profile_digest,
+                mode_profile_digest,
+                replay_claim,
+            })
+        })
+        .map_err(source_failure)
+}
+
 /// Look the key up again, rebuild the export, check it and append the claim.
 fn admit_replay(
     host: &mut ErasureExecutionHostV1,
@@ -209,19 +228,11 @@ fn admit_replay(
     }
     let export = rebuild_replay_export(host, admit.query, &admit.export_limits, Instant::now())
         .map_err(source_failure)?;
-    let replay_claim = admissible_record(host, &export, admit)?;
+    let binding = admissible_record(host, &export, admit)
+        .and_then(|replay_claim| replay_binding(host, admit, replay_claim))?;
     if let Some(stop) = admit.stop {
         return Ok(AdmittedV1::Stopped(stop));
     }
-    let binding = ReplayBindingV1 {
-        consent_ref: replay_export_claim(host, admit.query)
-            .map_err(source_failure)?
-            .consent_ref
-            .inner(),
-        profile_digest: admit.profile_digest,
-        mode_profile_digest: ReplayExportV1::mode_digest(host).map_err(source_failure)?,
-        replay_claim,
-    };
     commit_replay(host, ledger, &admit.limits, &admit.commit, binding)
         .map(AdmittedV1::Fresh)
         .map_err(|error| CounterfactualErrorV1::from(error).into())
@@ -245,38 +256,74 @@ impl Gateway {
         request: ReplayRequestV1,
         served: bool,
     ) -> Result<ReplayReceiptV1, ReplayErrorV1> {
-        let acting = acting(&permit)?;
-        let _slot = self
-            .counterfactual
-            .take_slot(Ulid::from_bytes(acting.principal_id))
-            .map_err(CounterfactualErrorV1::Quota)?;
-        self.require_person_data()?;
-        let request_digest = if served {
-            request
-                .request_digest()
-                .or(Err(CounterfactualErrorV1::Internal))?
-        } else {
-            UNSERVED_REQUEST_DIGEST
-        };
-        let commit = ReplayCommitV1 {
-            principal_id: acting.principal_id,
-            actor: acting.actor.inner(),
-            entity: replay_entity(
-                acting.principal_id,
-                acting.actor.inner(),
-                idempotency_key.as_bytes(),
-            ),
-            request,
-            request_digest,
-            now: Instant::now(),
-        };
-        let (permit, committed) = match self.held_replay(commit.clone()).await? {
-            Some(committed) => self.retried_replay(permit, &acting, committed).await?,
+        let (acting, _slot, commit) =
+            self.prepare_replay(&permit, idempotency_key, request, served)?;
+        let (permit, admitted) = match self.held_replay(commit.clone()).await? {
+            Some(committed) => (permit, AdmittedV1::Retried(committed)),
             None if served => self.fresh_replay(permit, &acting, commit).await?,
             None => return Err(ReplayErrorV1::ProfileNotInstalled),
         };
+        let (permit, committed) = match admitted {
+            AdmittedV1::Fresh(committed) => {
+                self.counterfactual.wake_worker();
+                (permit, committed)
+            }
+            AdmittedV1::Retried(committed) => {
+                self.retried_replay(permit, &acting, committed).await?
+            }
+            AdmittedV1::Stopped(stop) => {
+                return Err(self.refuse_stopped(permit, stop).await.into());
+            }
+        };
         drop(permit);
         Ok(receipt(&committed, idempotency_key))
+    }
+
+    /// The acting Principal, its in-flight slot and the commit of one request.
+    fn prepare_replay(
+        &self,
+        permit: &GatewayOperationPermitV1,
+        idempotency_key: &str,
+        request: ReplayRequestV1,
+        served: bool,
+    ) -> Result<(ActingV1, CounterfactualSlotV1, ReplayCommitV1), ReplayErrorV1> {
+        acting(permit)
+            .and_then(|acting| {
+                self.counterfactual
+                    .take_slot(Ulid::from_bytes(acting.principal_id))
+                    .map_err(CounterfactualErrorV1::Quota)
+                    .map(|slot| (acting, slot))
+            })
+            .and_then(|(acting, slot)| {
+                self.require_person_data()
+                    .map_err(CounterfactualErrorV1::from)
+                    .map(|()| (acting, slot))
+            })
+            .and_then(|(acting, slot)| {
+                let digest = if served {
+                    request
+                        .request_digest()
+                        .or(Err(CounterfactualErrorV1::Internal))
+                } else {
+                    Ok(UNSERVED_REQUEST_DIGEST)
+                };
+                digest.map(|request_digest| {
+                    let commit = ReplayCommitV1 {
+                        principal_id: acting.principal_id,
+                        actor: acting.actor.inner(),
+                        entity: replay_entity(
+                            acting.principal_id,
+                            acting.actor.inner(),
+                            idempotency_key.as_bytes(),
+                        ),
+                        request,
+                        request_digest,
+                        now: Instant::now(),
+                    };
+                    (acting, slot, commit)
+                })
+            })
+            .map_err(ReplayErrorV1::from)
     }
 
     /// Run one Replay store operation on the store worker.
@@ -287,7 +334,9 @@ impl Gateway {
         self.store
             .run_on_host(operation)
             .await
-            .map_err(|error| ReplayErrorV1::from(GatewayError::from(error)))
+            .map_err(GatewayError::from)
+            .map_err(CounterfactualErrorV1::from)
+            .map_err(ReplayErrorV1::from)
             .and_then(|ran| ran.unwrap_or(Err(CounterfactualErrorV1::Unavailable.into())))
     }
 
@@ -325,7 +374,7 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         acting: &ActingV1,
         commit: ReplayCommitV1,
-    ) -> Result<(GatewayOperationPermitV1, CommittedReplayV1), ReplayErrorV1> {
+    ) -> Result<(GatewayOperationPermitV1, AdmittedV1), ReplayErrorV1> {
         let release = match self.replay_trust().await {
             Some(ReplayTrustV1::Installed(installed)) => installed.release,
             Some(_) => return Err(ReplayErrorV1::ProfileNotInstalled),
@@ -339,7 +388,7 @@ impl Gateway {
             actor: acting.actor,
         };
         let timeline = TimelineId::from_ulid(commit.request.timeline_id);
-        let consent_ref = self
+        let claimed = self
             .replay_command(move |host| {
                 let claim = replay_export_claim(host, query).map_err(source_failure)?;
                 claim
@@ -348,11 +397,17 @@ impl Gateway {
                     .then_some(claim.consent_ref)
                     .ok_or_else(|| CounterfactualErrorV1::NotFound.into())
             })
-            .await?;
+            .await;
         // The actor's results root is their own Timeline.
-        self.assign_person_key(acting.actor)
-            .await
-            .or(Err(CounterfactualErrorV1::Unavailable))?;
+        let consent_ref = match claimed {
+            Ok(consent_ref) => {
+                self.assign_person_key(acting.actor)
+                    .await
+                    .map(|_| consent_ref)
+                    .or(Err(CounterfactualErrorV1::Unavailable.into()))
+            }
+            Err(error) => Err(error),
+        }?;
         let admit = AdmitReplayV1 {
             query,
             commit,
@@ -375,15 +430,7 @@ impl Gateway {
         let admitted = self.telemetry.commit(admitting).await;
         // Released before any denial is recorded.
         drop(slot);
-        let admitted = admitted?;
-        match admitted {
-            AdmittedV1::Fresh(committed) => {
-                self.counterfactual.wake_worker();
-                Ok((permit, committed))
-            }
-            AdmittedV1::Retried(committed) => self.retried_replay(permit, acting, committed).await,
-            AdmittedV1::Stopped(stop) => Err(self.refuse_stopped(permit, stop).await.into()),
-        }
+        admitted.map(|admitted| (permit, admitted))
     }
 
     /// What the installed release gives a Replay, read off the async runtime;
@@ -425,10 +472,12 @@ impl Gateway {
         let permit = self.unstopped(permit, stop).await?;
         let view = self
             .replay_command(move |host| {
-                read_replay(host, query).map_err(|error| CounterfactualErrorV1::from(error).into())
+                read_replay(host, query)
+                    .map_err(CounterfactualErrorV1::from)
+                    .map_err(ReplayErrorV1::from)
             })
-            .await?;
+            .await;
         drop(permit);
-        Ok(view)
+        view
     }
 }

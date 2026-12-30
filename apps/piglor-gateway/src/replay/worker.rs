@@ -48,6 +48,27 @@ pub(super) fn end_of(outcome: &ReplayOutcomeV1) -> ClaimEndV1 {
     }
 }
 
+/// What a marker append means for the claim.
+pub(super) const fn marked(appended: Result<(), WriteRefusalV1>) -> ClaimOutcomeV1 {
+    match appended {
+        Ok(()) => ClaimOutcomeV1::Marked,
+        Err(WriteRefusalV1::Stale) => ClaimOutcomeV1::StaleStopped,
+        Err(_) => ClaimOutcomeV1::Unwritten,
+    }
+}
+
+/// The end a last step gives the claim's marker, or how the claim is left
+/// without one.
+pub(super) fn step_end(step: &ReplayStepV1) -> Result<ClaimEndV1, ClaimOutcomeV1> {
+    match step {
+        ReplayStepV1::Recorded(outcome) => Ok(end_of(outcome)),
+        ReplayStepV1::Erased => Ok(ClaimEndV1::InputDeleted),
+        ReplayStepV1::Corrupt => Ok(ClaimEndV1::Corrupt),
+        ReplayStepV1::Retry => Err(ClaimOutcomeV1::Unwritten),
+        ReplayStepV1::Stale => Err(ClaimOutcomeV1::StaleStopped),
+    }
+}
+
 impl GatewayReplayHandlerV1 {
     pub(crate) fn new(gateway: &Gateway) -> Self {
         Self {
@@ -114,11 +135,7 @@ impl GatewayReplayHandlerV1 {
         let appended = GatewayClaimStoreV1::corrupt(&self.gateway)
             .append_marker(&marker)
             .await;
-        match appended {
-            Ok(()) => ClaimOutcomeV1::Marked,
-            Err(WriteRefusalV1::Stale) => ClaimOutcomeV1::StaleStopped,
-            Err(_) => ClaimOutcomeV1::Unwritten,
-        }
+        marked(appended)
     }
 
     /// Run the claim to its marker.
@@ -143,12 +160,9 @@ impl GatewayReplayHandlerV1 {
         if step == ReplayStepV1::Retry {
             step = self.give_up(&replay).await;
         }
-        match step {
-            ReplayStepV1::Recorded(outcome) => self.mark(claim_event_id, end_of(&outcome)).await,
-            ReplayStepV1::Erased => self.mark(claim_event_id, ClaimEndV1::InputDeleted).await,
-            ReplayStepV1::Corrupt => self.mark(claim_event_id, ClaimEndV1::Corrupt).await,
-            ReplayStepV1::Retry => ClaimOutcomeV1::Unwritten,
-            ReplayStepV1::Stale => ClaimOutcomeV1::StaleStopped,
+        match step_end(&step) {
+            Ok(end) => self.mark(claim_event_id, end).await,
+            Err(outcome) => outcome,
         }
     }
 }

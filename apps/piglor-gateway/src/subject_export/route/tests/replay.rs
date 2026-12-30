@@ -14,11 +14,16 @@ use super::*;
 use crate::{
     executor::{
         counterfactual::{
+            claim_ports::store::GatewayClaimStoreV1,
             claim_records::RESULT_EVENT_TYPE,
-            claim_run::{ClaimOutcomeV1, ReplayHandlerV1},
+            claim_run::{ClaimOutcomeV1, ClaimStorePortsV1, ReplayHandlerV1},
             commit::CONTENT_EVENT_TYPE,
             host::REQUEST_EVENT_TYPE,
-            records::replay::{ReplayContentV1, ReplayOutcomeV1, ReplayResultRecordV1},
+            records::{
+                replay::{ReplayContentV1, ReplayOutcomeV1, ReplayResultRecordV1},
+                MemberStateV1,
+            },
+            worker::{terminal_marker, ClaimEndV1},
         },
         subject_export::tests::append_export_event,
     },
@@ -400,6 +405,8 @@ async fn a_replay_of_an_own_export_is_admitted_run_and_read() {
     assert_eq!(done["reproducibility_class"], json!("recorded-replay"));
     assert_eq!(done["timeline_id"], json!(scene.timeline));
     assert_eq!(done["export_id"], json!(export.0));
+    // A retry of an ended Replay answers as the admission did.
+    assert_eq!(replay(app, "r-1", &body).await.body, admitted.body);
     finish(&scene.served).await;
     drop(scene);
 }
@@ -496,6 +503,19 @@ async fn a_replay_the_export_cannot_serve_is_refused() {
     );
     assert_eq!(busy.headers.get(header::RETRY_AFTER), None);
     drop(slot);
+    let principal = Ulid::from_bytes(PRINCIPAL);
+    let in_flight: Vec<_> =
+        std::iter::from_fn(|| gateway.counterfactual.take_slot(principal).ok())
+            .take(8)
+            .collect();
+    assert_eq!(
+        answer(&replay(app, "r-full", &body).await),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("resource-limit-exceeded")
+        )
+    );
+    drop(in_flight);
 
     assert_eq!(answer(&read(app, UNKNOWN_EXPORT).await), missing);
     assert_eq!(
@@ -697,5 +717,78 @@ async fn an_undecodable_claim_is_marked_and_read_as_damage() {
     finish(&scene.served).await;
     // A closed store reads nothing.
     assert_eq!(handle(gateway, &damaged).await, ClaimOutcomeV1::Unread);
+    drop(scene);
+}
+
+/// A Principal without the Replay grants neither creates nor reads one.
+#[tokio::test]
+async fn a_replay_needs_its_grants() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    let denied = (StatusCode::FORBIDDEN, json!("unauthorized"));
+    let export = (UNKNOWN_EXPORT.to_owned(), "0".repeat(64));
+    let body = replay_of(&export, UNKNOWN_EXPORT);
+    assert_eq!(answer(&replay(&served.app, "r-1", &body).await), denied);
+    assert_eq!(answer(&read(&served.app, UNKNOWN_EXPORT).await), denied);
+    finish(&served).await;
+    drop(served);
+}
+
+/// A frozen results root ends the Replay as deleted.
+#[tokio::test]
+async fn a_replay_of_an_erased_root_is_marked_and_read_as_deleted() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let export = exported(app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(app, "r-1", &body).await);
+    let actor = actor().must();
+    gateway
+        .store
+        .run_on_host(move |host| {
+            let root = ResultsRootsV1::of_host(host).must().current(actor);
+            host.freeze_timeline_for_test(root);
+        })
+        .await
+        .must()
+        .ok_or("the host froze the root")
+        .must();
+    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
+    assert_eq!(
+        answer(&read(app, &id).await),
+        (StatusCode::GONE, json!("deleted"))
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A claim marked as ended without a result is damage.
+#[tokio::test]
+async fn a_marked_replay_without_a_result_reads_as_damage() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let export = exported(app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(app, "r-1", &body).await);
+    let marker = terminal_marker(
+        Ulid::from_string(&id).must(),
+        ClaimEndV1::Settled(MemberStateV1::Complete),
+    );
+    GatewayClaimStoreV1::corrupt(gateway)
+        .append_marker(&marker)
+        .await
+        .must();
+    assert_eq!(
+        answer(&read(app, &id).await),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("internal-safe-failure")
+        )
+    );
+    finish(&scene.served).await;
     drop(scene);
 }

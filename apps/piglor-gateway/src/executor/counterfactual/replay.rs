@@ -128,7 +128,8 @@ fn replay_root_events(
     let actor = EntityId::from_ulid(claim.actor_entity_id);
     let root = TimelineId::from_ulid(claim.request_content_ref.timeline_id);
     ResultsRootsV1::of_host(host)
-        .map_err(|error| input_error(refusal_of(error)))
+        .map_err(refusal_of)
+        .map_err(input_error)
         .and_then(|roots| {
             roots
                 .is_results_root(actor, root)

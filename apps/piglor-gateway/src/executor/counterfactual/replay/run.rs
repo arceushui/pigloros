@@ -23,7 +23,8 @@ use pos_core::{
 };
 use pos_runtime::{
     export_owner_ref_v1, export_record_digest_v1, ErasureExecutionHostV1, ExportExpectedFormV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportSealV1, SubjectExportClassV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayReducersV1, ExportSealV1,
+    SubjectExportClassV1,
 };
 
 use super::{append_replay_result, replay_records, ReplayInputErrorV1, StoredReplayV1};
@@ -174,35 +175,41 @@ fn run_open(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
 }
 
 /// Rebuild the export and replay the claim's Timeline.
-fn verify(
+pub(crate) fn verify(
     host: &mut ErasureExecutionHostV1,
     run: &ReplayRunV1,
     content: &ReplayContentV1,
 ) -> Verdict {
     let query = run.replay.export_query();
-    let export = match rebuild_replay_export(host, query, &run.limits, Instant::now()) {
-        Ok(export) => export,
+    let opened = rebuild_replay_export(host, query, &run.limits, Instant::now())
+        .and_then(|export| export.seal(host).map(|seal| (export, seal)));
+    let (export, seal) = match opened {
+        Ok(opened) => opened,
         Err(failure) => return export_failure(&failure),
     };
     if export.manifest_digest() != content.request.expected_manifest_digest {
         return Ok(replay_failed("input-changed", false));
     }
-    let seal = match export.seal(host) {
-        Ok(seal) => seal,
-        Err(failure) => return export_failure(&failure),
-    };
     let timeline = TimelineId::from_ulid(run.replay.claim.timeline_id);
-    let Some((record, seal)) = export.record(timeline).zip(seal) else {
-        return Ok(internal());
-    };
-    let Some(inputs) = Inputs::decode(&record, &seal, timeline) else {
+    let record = export.record(timeline);
+    let decoded = world_reducers().ok().and_then(|reducers| {
+        record
+            .as_ref()
+            .zip(seal.as_ref())
+            .and_then(|(record, seal)| {
+                let versions = reducers.plugin_versions.clone();
+                Inputs::decode(record, seal, timeline, content.request_digest, versions)
+            })
+            .map(|inputs| (inputs, reducers))
+    });
+    let Some((inputs, mut reducers)) = decoded else {
         return Ok(internal());
     };
     // Repeated, then ended as temporarily unavailable.
     let Some(trust) = &run.trust else {
         return Err(ReplayStepV1::Retry);
     };
-    execute(host, run, content, &export, &inputs, trust)
+    execute(host, run, &export, &inputs, trust, &mut reducers)
 }
 
 /// The decoded inputs of one Timeline's record.
@@ -216,6 +223,11 @@ struct Inputs<'a> {
     expected_history: [u8; 32],
     /// The Plugin versions of the installed Reducers.
     plugin_versions: BTreeMap<String, String>,
+    /// The `RVR1` of this record for the request digest of the claim.
+    request: ReproVerificationRequestV1,
+    request_bytes: Vec<u8>,
+    request_digest: [u8; 32],
+    evaluation: ReplayClaimEvaluationV1,
 }
 
 impl<'a> Inputs<'a> {
@@ -223,9 +235,11 @@ impl<'a> Inputs<'a> {
         record: &'a ReplayExportRecordV1,
         seal: &'a ExportSealV1,
         timeline: TimelineId,
+        request_digest: [u8; 32],
+        plugin_versions: BTreeMap<String, String>,
     ) -> Option<Self> {
         let bytes = CanonicalBytes::from_vec(record.manifest.clone());
-        let manifest = pos_crypto::canonical::decode(&bytes).ok();
+        let manifest: Option<ReproManifestV1> = pos_crypto::canonical::decode(&bytes).ok();
         let profile = ExecutionProfileV1::from_canonical_cbor(&record.shared.epf1).ok();
         let trust = TrustPolicySnapshotV1::from_canonical_cbor(&record.shared.tps1).ok();
         let expected_history = seal
@@ -233,15 +247,26 @@ impl<'a> Inputs<'a> {
             .iter()
             .find(|result| result.timeline_id == timeline)
             .map(|result| result.history_digest);
-        let plugin_versions = world_reducers()
-            .ok()
-            .map(|reducers| reducers.plugin_versions);
+        let request = manifest
+            .as_ref()
+            .map(|manifest| verification_request(record, manifest, request_digest));
+        let encoded = request.and_then(|request| {
+            request
+                .to_canonical_cbor()
+                .ok()
+                .zip(request.digest().ok())
+                .map(|(bytes, digest)| (request, bytes, digest))
+        });
+        let evaluation = member_evaluation(record.member_digest).ok();
         manifest
             .zip(profile)
             .zip(trust.zip(expected_history))
-            .zip(plugin_versions)
+            .zip(encoded.zip(evaluation))
             .map(
-                |(((manifest, profile), (trust, expected_history)), plugin_versions)| Self {
+                |(
+                    ((manifest, profile), (trust, expected_history)),
+                    ((request, request_bytes, request_digest), evaluation),
+                )| Self {
                     record,
                     seal,
                     timeline,
@@ -250,6 +275,10 @@ impl<'a> Inputs<'a> {
                     trust,
                     expected_history,
                     plugin_versions,
+                    request,
+                    request_bytes,
+                    request_digest,
+                    evaluation,
                 },
             )
     }
@@ -332,22 +361,26 @@ impl<'a> Inputs<'a> {
             },
         }
     }
+}
 
-    /// The `RVR1` of this record for the request digest of the claim.
-    fn request(&self, request_digest: [u8; 32]) -> ReproVerificationRequestV1 {
-        let mut manifest_digest = blake3::Hasher::new();
-        manifest_digest.update(MANIFEST_DOMAIN);
-        manifest_digest.update(&self.record.manifest);
-        ReproVerificationRequestV1 {
-            request_digest,
-            manifest_digest: *manifest_digest.finalize().as_bytes(),
-            reproducibility_class: ReproducibilityClassV1::RecordedReplay,
-            execution_profile_digest: self.manifest.execution_profile_digest,
-            trust_policy_snapshot_digest: self.manifest.trust_policy_snapshot_digest,
-            artifact_closure_digest: self.manifest.artifact_closure_digest,
-            evaluator_digest: self.manifest.evaluator_digest,
-            report_bytes_limit: REPORT_BYTES_LIMIT,
-        }
+/// The `RVR1` of `record` for the request digest of the claim.
+fn verification_request(
+    record: &ReplayExportRecordV1,
+    manifest: &ReproManifestV1,
+    request_digest: [u8; 32],
+) -> ReproVerificationRequestV1 {
+    let mut manifest_digest = blake3::Hasher::new();
+    manifest_digest.update(MANIFEST_DOMAIN);
+    manifest_digest.update(&record.manifest);
+    ReproVerificationRequestV1 {
+        request_digest,
+        manifest_digest: *manifest_digest.finalize().as_bytes(),
+        reproducibility_class: ReproducibilityClassV1::RecordedReplay,
+        execution_profile_digest: manifest.execution_profile_digest,
+        trust_policy_snapshot_digest: manifest.trust_policy_snapshot_digest,
+        artifact_closure_digest: manifest.artifact_closure_digest,
+        evaluator_digest: manifest.evaluator_digest,
+        report_bytes_limit: REPORT_BYTES_LIMIT,
     }
 }
 
@@ -398,7 +431,9 @@ fn refused(
     let licence = Some(inputs.record.shared.licence.as_slice());
     ResultHeader::new(preflight, member, licence, None)
         .refuse(refusal)
-        .map_or_else(|_| internal(), |outcome| completed(&outcome))
+        .ok()
+        .as_ref()
+        .map_or_else(internal, completed)
 }
 
 /// Check the manifest signature, then the preflight, the fold and the
@@ -406,39 +441,37 @@ fn refused(
 fn execute(
     host: &mut ErasureExecutionHostV1,
     run: &ReplayRunV1,
-    content: &ReplayContentV1,
     export: &ReplayExportV1,
     inputs: &Inputs<'_>,
     trust: &ReplayTrustV1,
+    reducers: &mut ExportReplayReducersV1,
 ) -> Verdict {
-    let request = inputs.request(content.request_digest);
-    let Some((bytes, digest)) = request.to_canonical_cbor().ok().zip(request.digest().ok()) else {
-        return Ok(internal());
-    };
     let preflight = VerificationPreflightInputV1 {
-        request: &request,
-        canonical_request_bytes: &bytes,
-        canonical_request_digest: digest,
+        request: &inputs.request,
+        canonical_request_bytes: &inputs.request_bytes,
+        canonical_request_digest: inputs.request_digest,
         manifest: &inputs.manifest,
         execution_profile: &inputs.profile,
         trust_policy_snapshot: &inputs.trust,
         evidence: inputs.evidence(run, trust),
     };
-    let signed = export_manifest_signed(host, run.signer.as_deref(), export.manifest_digest())
-        .map_err(host_step)?;
-    if !signed {
-        let refusal = export_manifest_signature_invalid(inputs.manifest.replay_claim);
-        return Ok(refused(&preflight, inputs, refusal));
-    }
-    // Refuse before any history is read.
-    let closure = recorded_replay_closure_digest_v1(
-        inputs.record.member_digest,
-        &inputs.record.shared.licence,
-    );
-    if let Err(refusal) = preflight_bound_closure(&preflight, closure) {
-        return Ok(refused(&preflight, inputs, refusal));
-    }
-    fold(host, run, export, inputs, preflight)
+    export_manifest_signed(host, run.signer.as_deref(), export.manifest_digest())
+        .map_err(host_step)
+        .and_then(|signed| {
+            if !signed {
+                let refusal = export_manifest_signature_invalid(inputs.manifest.replay_claim);
+                return Ok(refused(&preflight, inputs, refusal));
+            }
+            // Refuse before any history is read.
+            let closure = recorded_replay_closure_digest_v1(
+                inputs.record.member_digest,
+                &inputs.record.shared.licence,
+            );
+            if let Err(refusal) = preflight_bound_closure(&preflight, closure) {
+                return Ok(refused(&preflight, inputs, refusal));
+            }
+            fold(host, run, export, inputs, preflight, reducers)
+        })
 }
 
 /// The history a Replay folds, `None` once an erasure reached what was read;
@@ -460,6 +493,7 @@ fn fold(
     export: &ReplayExportV1,
     inputs: &Inputs<'_>,
     preflight: VerificationPreflightInputV1<'_>,
+    reducers: &mut ExportReplayReducersV1,
 ) -> Verdict {
     let deadline = Instant::now() + run.limits.replay_time;
     let mut budget = ExportReadBudgetV1 {
@@ -469,9 +503,6 @@ fn fold(
     let history = match folded_history(export.history(host, inputs.timeline, &mut budget)) {
         Ok(history) => history,
         Err(verdict) => return verdict,
-    };
-    let Ok(evaluation) = member_evaluation(inputs.record.member_digest) else {
-        return Ok(internal());
     };
     let exported = history.as_ref().map(exported_timeline);
     let closure = RecordedReplayClosureV1 {
@@ -491,7 +522,7 @@ fn fold(
     let input = ExportReplayInputV1 {
         preflight,
         closure,
-        replay_claim_evaluation: &evaluation,
+        replay_claim_evaluation: &inputs.evaluation,
         ancestry: history
             .as_ref()
             .map_or(&[], |history| history.ancestry.as_slice()),
@@ -499,17 +530,13 @@ fn fold(
         expected: inputs.record.expected,
         expected_history: inputs.expected_history,
     };
-    let Ok(mut reducers) = world_reducers() else {
-        return Ok(internal());
-    };
     reducers
         .projections
         .bind_erasure_gate(host.containment_gate());
     let may_continue = || deadline.checked_duration_since(Instant::now()).is_some();
     match execute_export_replay_v1(input, &mut reducers.projections, may_continue) {
-        Ok(outcome) => Ok(completed(&outcome)),
         Err(ExportReplayErrorV1::Stopped) => Err(ReplayStepV1::Retry),
-        Err(ExportReplayErrorV1::Codec(_)) => Ok(internal()),
+        executed => Ok(executed.ok().as_ref().map_or_else(internal, completed)),
     }
 }
 

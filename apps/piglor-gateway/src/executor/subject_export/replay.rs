@@ -134,21 +134,28 @@ fn fold_export(
         deadline: Instant::now() + limits.replay_time,
         remaining_read_bytes: limits.replay_read_bytes,
     };
-    let mut folded = FoldedExportV1 {
-        plugin_versions: world_reducers()?.plugin_versions,
-        results: Vec::new(),
-        skipped: Vec::new(),
-    };
-    for (timeline_id, read) in &scope.reads {
-        match fold_timeline(host, &scope, read, &mut budget)? {
-            Ok(result) => folded.results.push(result),
-            Err(reason) => folded.skipped.push(ExportSkippedTimelineV1 {
-                timeline_id: *timeline_id,
-                reason,
-            }),
-        }
-    }
-    Ok(folded)
+    world_reducers().and_then(|reducers| {
+        let folded = FoldedExportV1 {
+            plugin_versions: reducers.plugin_versions,
+            results: Vec::new(),
+            skipped: Vec::new(),
+        };
+        scope
+            .reads
+            .iter()
+            .try_fold(folded, |mut folded, (timeline_id, read)| {
+                fold_timeline(host, &scope, read, &mut budget).map(|result| {
+                    match result {
+                        Ok(result) => folded.results.push(result),
+                        Err(reason) => folded.skipped.push(ExportSkippedTimelineV1 {
+                            timeline_id: *timeline_id,
+                            reason,
+                        }),
+                    }
+                    folded
+                })
+            })
+    })
 }
 
 /// The result of one Timeline's full history, or why it has none.
@@ -158,25 +165,28 @@ fn fold_timeline(
     read: &ExportMemberReadBackV1,
     budget: &mut ExportReadBudgetV1,
 ) -> ExportResult<Result<ExportSealResultV1, ExportSkipReasonV1>> {
-    let ancestry = host
-        .read_fenced(|reads| reads.fork_ancestry(read.meta.id))
-        .map_err(SubjectExportFailureV1::from)?;
-    if ancestry
-        .iter()
-        .any(|ancestor| scope.unavailable.contains(&ancestor.id))
-    {
-        return Ok(Err(ExportSkipReasonV1::AncestorUnreadable));
-    }
-    let own = ExportTimelineReadV1 {
-        events: read.events.clone(),
-    };
-    host.read_sender()
-        .map_err(ExportReadErrorV1::Host)
-        .and_then(|mut reads| reads.read_export_logical_history(&read.meta, own, budget))
-        .map_or_else(
-            |error| export_history_skip(error).map(Err),
-            |history| fold_logical_history(host, scope, &ancestry, &history, budget.deadline),
-        )
+    host.read_fenced(|reads| reads.fork_ancestry(read.meta.id))
+        .map_err(SubjectExportFailureV1::from)
+        .and_then(|ancestry| {
+            if ancestry
+                .iter()
+                .any(|ancestor| scope.unavailable.contains(&ancestor.id))
+            {
+                return Ok(Err(ExportSkipReasonV1::AncestorUnreadable));
+            }
+            let own = ExportTimelineReadV1 {
+                events: read.events.clone(),
+            };
+            host.read_sender()
+                .map_err(ExportReadErrorV1::Host)
+                .and_then(|mut reads| reads.read_export_logical_history(&read.meta, own, budget))
+                .map_or_else(
+                    |error| export_history_skip(error).map(Err),
+                    |history| {
+                        fold_logical_history(host, scope, &ancestry, &history, budget.deadline)
+                    },
+                )
+        })
 }
 
 /// Why a Timeline whose inherited history was not read has no result.
@@ -202,34 +212,40 @@ fn fold_logical_history(
     history: &[Event],
     deadline: Instant,
 ) -> ExportResult<Result<ExportSealResultV1, ExportSkipReasonV1>> {
-    let timeline_id = ancestry
+    ancestry
         .first()
         .map(|meta| meta.id)
-        .ok_or(SubjectExportFailureV1::Internal)?;
-    let hidden = export_history_is_hidden(scope, ancestry, history)?;
-    let mut reducers = world_reducers()?;
-    reducers
-        .projections
-        .bind_erasure_gate(host.containment_gate());
-    export_timeline_result_v1(
-        &mut reducers.projections,
-        timeline_id,
-        ancestry,
-        history,
-        || deadline.checked_duration_since(Instant::now()).is_some(),
-    )
-    .map_or_else(
-        |error| export_fold_skip(&error).map(Err),
-        |result| {
-            Ok(Ok(ExportSealResultV1 {
+        .ok_or(SubjectExportFailureV1::Internal)
+        .and_then(|timeline_id| {
+            export_history_is_hidden(scope, ancestry, history).map(|hidden| (timeline_id, hidden))
+        })
+        .and_then(|(timeline_id, hidden)| {
+            world_reducers().map(|reducers| (timeline_id, hidden, reducers))
+        })
+        .and_then(|(timeline_id, hidden, mut reducers)| {
+            reducers
+                .projections
+                .bind_erasure_gate(host.containment_gate());
+            export_timeline_result_v1(
+                &mut reducers.projections,
                 timeline_id,
-                event_count: result.event_count,
-                hidden,
-                result_digest: result.result_digest,
-                history_digest: result.history_digest,
-            }))
-        },
-    )
+                ancestry,
+                history,
+                || deadline.checked_duration_since(Instant::now()).is_some(),
+            )
+            .map_or_else(
+                |error| export_fold_skip(&error).map(Err),
+                |result| {
+                    Ok(Ok(ExportSealResultV1 {
+                        timeline_id,
+                        event_count: result.event_count,
+                        hidden,
+                        result_digest: result.result_digest,
+                        history_digest: result.history_digest,
+                    }))
+                },
+            )
+        })
 }
 
 /// Whether the history holds an Event the export withholds, or an ancestor

@@ -228,7 +228,7 @@ pub(crate) async fn create_replay_route(
             .await
     })
     .await
-    .unwrap_or_else(|_| Err(CounterfactualErrorV1::Internal.into()))
+    .unwrap_or(Err(CounterfactualErrorV1::Internal.into()))
     .map_or_else(replay_problem, |receipt| {
         (StatusCode::ACCEPTED, Json(receipt_json(&receipt))).into_response()
     })

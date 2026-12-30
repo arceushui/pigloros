@@ -108,10 +108,13 @@ pub(crate) fn locate_replay(
     }
     let records = replay_records(host, &replay).map_err(read_error)?;
     // A marked claim has its result, unless its inputs were erased.
-    if marker?.is_some() && records.result.is_none() {
-        return Err(CounterfactualReadErrorV1::Corrupt);
-    }
-    Ok(LocatedReplayV1 { replay, records })
+    marker
+        .and_then(|marker| {
+            (marker.is_none() || records.result.is_some())
+                .then_some(())
+                .ok_or(CounterfactualReadErrorV1::Corrupt)
+        })
+        .map(|()| LocatedReplayV1 { replay, records })
 }
 
 /// The served kebab-case text of a `VRR1` enum, which serializes in snake case.
@@ -158,40 +161,43 @@ pub(crate) fn read_replay(
     query: CounterfactualReadQueryV1,
 ) -> Result<ReplayViewV1, CounterfactualReadErrorV1> {
     let LocatedReplayV1 { replay, records } = locate_replay(host, query)?;
-    let mode = mode_profile(host, replay.seq, replay.claim.mode_profile_digest)?;
     let admitted_claim = records.content.replay_claim.as_str();
-    let generation = 1 + u64::from(records.result.is_some());
-    let (replay_claim, state) = records.result.as_ref().map_or_else(
+    let ended = records.result.as_ref().map_or_else(
         || Ok((admitted_claim.to_owned(), ReplayStateViewV1::Admitted)),
         |(record, _)| ended_state(record, admitted_claim),
-    )?;
-    let digests = [records
-        .result
-        .as_ref()
-        .map(|(_, bytes)| *blake3::hash(bytes).as_bytes())];
-    let provenance_digest = hashed_provenance(&ProvenanceV1 {
-        kind: PROVENANCE_KIND,
-        principal_id: replay.claim.principal_id,
-        actor_entity_id: replay.claim.actor_entity_id,
-        claim_event_id: replay.claim_event_id,
-        claim_digest: blake3::hash(&replay.payload).as_bytes(),
-        request_digest: &records.content.request_digest,
-        digests: &digests,
-        mode,
-    });
-    Ok(ReplayViewV1 {
-        claim_event_id: replay.claim_event_id,
-        export_id: replay.claim.export_id,
-        timeline_id: replay.claim.timeline_id,
-        generation,
-        provenance_digest,
-        mode_profile: mode,
-        profile_id: replay.claim.profile_id,
-        profile_digest: replay.claim.profile_digest,
-        manifest_digest: records.content.request.expected_manifest_digest,
-        replay_claim,
-        state,
-    })
+    );
+    mode_profile(host, replay.seq, replay.claim.mode_profile_digest)
+        .and_then(|mode| ended.map(|ended| (mode, ended)))
+        .map(|(mode, (replay_claim, state))| {
+            let generation = 1 + u64::from(records.result.is_some());
+            let digests = [records
+                .result
+                .as_ref()
+                .map(|(_, bytes)| *blake3::hash(bytes).as_bytes())];
+            let provenance_digest = hashed_provenance(&ProvenanceV1 {
+                kind: PROVENANCE_KIND,
+                principal_id: replay.claim.principal_id,
+                actor_entity_id: replay.claim.actor_entity_id,
+                claim_event_id: replay.claim_event_id,
+                claim_digest: blake3::hash(&replay.payload).as_bytes(),
+                request_digest: &records.content.request_digest,
+                digests: &digests,
+                mode,
+            });
+            ReplayViewV1 {
+                claim_event_id: replay.claim_event_id,
+                export_id: replay.claim.export_id,
+                timeline_id: replay.claim.timeline_id,
+                generation,
+                provenance_digest,
+                mode_profile: mode,
+                profile_id: replay.claim.profile_id,
+                profile_digest: replay.claim.profile_digest,
+                manifest_digest: records.content.request.expected_manifest_digest,
+                replay_claim,
+                state,
+            }
+        })
 }
 
 #[cfg(test)]
