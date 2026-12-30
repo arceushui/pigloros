@@ -417,6 +417,9 @@ fn walkthrough(cli: &Cli) -> TestResult {
 }
 
 /// The one consent that permits an export, as the Session lists it.
+///
+/// # Errors
+/// The client could not be run or printed no such consent.
 pub fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String> {
     assert_eq!(cli.data(&["host", "health"])?["ok"], true);
     let session = cli.data(&["session", "show"])?;
