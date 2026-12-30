@@ -834,7 +834,6 @@ fn factual_cut(sets: &[VisibleSetV1<'_>], at: u64) -> FactualCutV1 {
 /// One segment of a paged read: the rows of one set, the Timeline that owns
 /// it, and the highest Tick the segment may serve.
 struct Segment<'a> {
-    owner: TimelineId,
     rows: &'a DependencyRowsV1,
     bound: u64,
 }
@@ -843,7 +842,6 @@ struct Segment<'a> {
 fn segments_of<'a>(sets: &[VisibleSetV1<'a>]) -> Vec<Segment<'a>> {
     sets.iter()
         .map(|set| Segment {
-            owner: set.owner,
             rows: set.rows,
             bound: set.bound,
         })
@@ -1058,14 +1056,12 @@ impl CounterfactualForkStateV1 {
     fn page_of_current<T: DependencyPagedRowV1 + Clone>(
         &self,
         read: &MemoryReadV1<'_>,
-        fork: TimelineId,
         request: &DependencyPageRequestV1,
         window: WindowFnV1<T>,
     ) -> Staged<DependencyPageV1<T>> {
         then_staged(Ok(request.scope().ensure_current(self.generation)), |()| {
             let rows = self.current_set().map_or(&NO_ROWS, |held| &held.rows);
             let segment = Segment {
-                owner: fork,
                 rows,
                 bound: u64::MAX,
             };
@@ -1360,7 +1356,7 @@ impl MemoryStore {
             |rejected| Ok(Err(rejected)),
             |persisted| {
                 let read = MemoryReadV1::new(self);
-                persisted.page_of_current(&read, at.fork, request, window)
+                persisted.page_of_current(&read, request, window)
             },
         )
     }
