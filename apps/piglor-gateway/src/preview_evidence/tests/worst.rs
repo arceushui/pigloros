@@ -258,8 +258,9 @@ fn insert_tick(
     let mut insert = write.prepare_cached(
         "INSERT INTO counterfactual_dependency_nodes
          (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
-          schema_id, artifact_digest, class, origin, sealed, record_tick, record_position)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+          schema_id, artifact_digest, class, origin, sealed, record_tick, record_position,
+          first_edge, edge_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0)",
     )?;
     for (place, mut row) in (0_u64..).zip(rows) {
         row.inputs.sort_unstable();
