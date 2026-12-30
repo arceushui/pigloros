@@ -5,7 +5,8 @@ use std::time::Instant;
 use pos_core::{EntityId, ErasureHostErrorV1, Event, EventId, TimelineId, TimelineMeta};
 use pos_runtime::{
     ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ExportDataSourceV1, ExportExpectedFormV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportReplaySharedV1, ExportSealV1, ExportTimelineReadV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportReplaySharedV1, ExportSealV1,
+    ExportTimelineReadV1,
 };
 
 use super::{
