@@ -3230,7 +3230,7 @@ mod tests {
                 &command(fork),
                 &two_consumers(),
             ));
-            ok(store.conn.execute_batch(fault));
+            assert_eq!(store.conn.execute_batch(fault).err(), None, "{fault}");
             let page = request(fork_scope(fork, 1), None, 8);
             assert_eq!(
                 store.read_dependency_edges(&page).err(),
