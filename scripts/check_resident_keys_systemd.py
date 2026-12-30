@@ -35,6 +35,10 @@ SOURCE = "drill-place"
 UNIT = "piglor-gateway-resident-keys"
 UNITS = "/etc/systemd/system"
 PRINCIPAL_UNIT = "piglor-gateway-local-principal-provision"
+# Where the Air-Gapped unit looks for its bundle closure, and the small one the drills put there.
+CLOSURE_HOME = "/usr/share/pigloros"
+CLOSURE_FIXTURE = ROOT / "apps/piglor-gateway/tests/data/air_gapped_closure"
+MANIFEST = "manifest.json"
 ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 SIGNER = "pigloros.gateway-revocation-signer"
 # What the Local Principal's unit holds once keys are on.
@@ -46,8 +50,6 @@ PRINCIPAL_CREDENTIALS = (
     "pigloros.local-erasure-bundle-signature",
     "pigloros.release-trust",
 )
-# A public test seed, which no production host admits.
-OPERATOR_SEED = str(ROOT / "fixtures/conformance/trust/operator.seed")
 PASSPHRASE = "drill"
 ERASURE_CREDENTIALS = (
     "pigloros.local-erasure-bundle",
@@ -166,6 +168,14 @@ def install(gateway: str) -> None:
     root("mount", "-t", "tmpfs", "-o", "mode=0700,uid=pigloros,gid=pigloros", SOURCE, PLACE)
 
 
+def install_closure() -> None:
+    """Puts the drills' bundle closure where the Air-Gapped unit looks for it."""
+    closure = f"{CLOSURE_HOME}/closure"
+    root("install", "-d", "-m", "0755", CLOSURE_HOME, closure)
+    for name in (MANIFEST, "notice.txt"):
+        root("install", "-m", "0644", str(CLOSURE_FIXTURE / name), f"{closure}/{name}")
+
+
 def gateway_command(*run_options: str, erasure: bool) -> list[str]:
     """The Gateway as its unit runs it, with the runtime directory."""
     command = [
@@ -227,6 +237,9 @@ def set_up_local_erasure(
     def tool(*arguments: str) -> str:
         return run(signer_tool, *arguments, capture_output=True, text=True).stdout.split()[-1]
 
+    # A key of this run: the Gateway refuses the public test keys.
+    operator_seed = f"{work}/operator.seed"
+    pathlib.Path(operator_seed).write_text(f"{os.urandom(32).hex()}\n", encoding="ascii")
     bundle_key = f"{work}/bundle.pem"
     code, output = at_terminal(
         [signer_tool, "generate-key", "--out", bundle_key],
@@ -238,14 +251,14 @@ def set_up_local_erasure(
     valid_through = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 30 * 86400))
     genesis_digest = tool(
         "trust-snapshot",
-        *("--operator-key", OPERATOR_SEED),
+        *("--operator-key", operator_seed),
         *("--bundle-root", f"{root_id}={bundle_root}"),
         *("--policy-id", "pigloros-local", "--epoch", "1"),
         *("--valid-through", valid_through, "--out", genesis),
     )
     anchor = (
         'policy_id = "pigloros-local"\n'
-        f'operator_public_key = "{tool("public-key", "--key", OPERATOR_SEED)}"\n'
+        f'operator_public_key = "{tool("public-key", "--key", operator_seed)}"\n'
         f'genesis_digest = "{genesis_digest}"\n'
         f'deployment_scope = "{mode}"\n'
     )

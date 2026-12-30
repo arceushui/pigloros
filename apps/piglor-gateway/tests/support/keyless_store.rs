@@ -71,6 +71,7 @@ fn bind_local(host: &mut ErasureExecutionHostV1) -> TestResult {
             ledger_source: None,
             network_grants: BTreeSet::new(),
             listed_hosts: BTreeSet::new(),
+            bundle: None,
         },
         host,
     )?;
