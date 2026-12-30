@@ -333,14 +333,13 @@ fn uninstalled_replay_trust(
     now: SystemTime,
 ) -> Option<ReplayTrustV1> {
     let requests: Vec<_> = claim.into_iter().map(ClaimV1::request).collect();
-    registry
-        .verify_current_epf1s(&requests, now)
-        .ok()
-        .and_then(|(current, verdicts)| match verdicts.first() {
+    registry.verify_current_epf1s(&requests, now).ok().and_then(
+        |(current, verdicts)| match verdicts.first() {
             Some(Err(TrustPolicyRegistryErrorV1::Revoked)) => Some(ReplayTrustV1::Revoked),
             Some(Ok(_)) if deferred => None,
             _ => Some(ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))),
-        })
+        },
+    )
 }
 
 /// The installed profiles of one deployment scope, over the one trust state
