@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Each QEMU guest lane triggers on exactly the workspace inputs its guest builds.
+"""Each QEMU guest lane is in scope for exactly the workspace inputs its guest builds.
 
 The package set comes from the ``programs`` of the lane's ``guest.nix`` and the
 workspace manifests: every program is one ``cargo build`` with its own package
@@ -486,7 +486,7 @@ def outside_reads(root: pathlib.Path, package: str, architecture: str,
 
 
 def guest_inputs(root: pathlib.Path, guest: str) -> set[str]:
-    """Return the trigger patterns a lane needs for the workspace inputs of ``guest``."""
+    """Return the scope patterns a lane needs for the workspace inputs of ``guest``."""
     members = Workspace(root)
     built: set[tuple[str, str, frozenset[str]]] = set()
     for package, features, binaries in programs((root / guest).read_text(encoding="utf-8")):
@@ -518,12 +518,11 @@ def differences(patterns: list[str], needed: set[str]) -> tuple[set[str], set[st
 
 
 class QemuGuestPackageTests(unittest.TestCase):
-    def test_each_lane_triggers_on_exactly_the_guest_workspace_inputs(self) -> None:
+    def test_each_lane_is_in_scope_for_exactly_the_guest_workspace_inputs(self) -> None:
         for lane in LANES:
             with self.subTest(lane=lane):
-                text = (ROOT / f".github/workflows/{lane}-qemu.yml").read_text(encoding="utf-8")
                 needed = guest_inputs(ROOT, f"deploy/nixos/{lane}/guest.nix")
-                patterns = guest_sources.pull_request_paths(text)
+                patterns = guest_sources.lane_paths(lane)
                 self.assertEqual(differences(patterns, needed), (set(), set()))
                 rust_programs = ROOT / "deploy/nixos/rust-programs.nix"
                 self.assertIsNone(FEATURE_SWITCHES.search(rust_programs.read_text(encoding="utf-8")))

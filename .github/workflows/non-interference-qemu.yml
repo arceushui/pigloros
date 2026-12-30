@@ -1,67 +1,7 @@
 name: non-interference-qemu
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - .github/workflows/non-interference-qemu.yml
-      - deploy/nixos/flake.nix
-      - deploy/nixos/flake.lock
-      - deploy/nixos/qemu-accelerator.nix
-      - deploy/nixos/modules/mountfsd-activation.nix
-      - deploy/nixos/rust-programs.nix
-      - deploy/nixos/dev-trust/**
-      - deploy/nixos/non-interference/**
-      - deploy/sysctl.d/**
-      - Cargo.lock
-      - Cargo.toml
-      - apps/piglor-gateway/**
-      - apps/piglor-ledger/**
-      - apps/pos-experiment/**
-      - apps/pos-plugin-worker/**
-      - apps/pos-sandboxd/**
-      - contracts/gateway/v1/execution-mode-profiles.json
-      - crates/pos-conformance/**
-      - crates/pos-core/**
-      - crates/pos-crypto/**
-      - crates/pos-local-erasure-loader/**
-      - crates/pos-plugin-content/**
-      - crates/pos-plugin-host/**
-      - crates/pos-plugin-publisher/**
-      - crates/pos-plugin-release/**
-      - crates/pos-plugin-supervisor/**
-      - crates/pos-reference/**
-      - crates/pos-resident-keys/**
-      - crates/pos-runtime/**
-      - crates/pos-state/**
-      - crates/pos-store/**
-      - crates/pos-time/**
-      - fixtures/conformance/**
-      - plugins/agent/src/lib.rs
-      - plugins/agent/src/protocol.rs
-      - plugins/agent/src/provider.rs
-      - plugins/agent/src/provider_driver.rs
-      - plugins/agent/src/reducer.rs
-      - plugins/agent/src/replay.rs
-      - plugins/community/wit/pigloros-plugin.wit
-      - plugins/entities/rule-agent/src/lib.rs
-      - plugins/entities/rule-agent/src/reducer.rs
-      - plugins/eval/**
-      - plugins/geo/**
-      - plugins/ledger/**
-      - plugins/observations/synthetic/src/lib.rs
-      - plugins/observations/synthetic/src/reducer.rs
-      - plugins/persona/**
-      - plugins/society/**
-      - plugins/world/**
-      - scripts/qemu-non-interference.sh
-      - scripts/check_non_interference_qemu.py
-      - scripts/test_check_non_interference_qemu.py
-      - scripts/install-pinned-nix.sh
-      - scripts/qemu-kernel-cache.sh
-      - scripts/qemu_qmp_query_kvm.py
-      - scripts/qemu_accelerator.py
-      - scripts/test_qemu_accelerator.py
+  workflow_call:
   schedule:
     - cron: 23 1 * * *
   workflow_dispatch:
@@ -92,7 +32,7 @@ jobs:
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
-    # A draft pull request runs only the policy job above.
+    # A draft pull request leaves this job out.
     if: >-
       ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
       !startsWith(github.head_ref, 'trunk-merge/')) }}
@@ -173,3 +113,24 @@ jobs:
           path: ${{ runner.temp }}/non-interference-qemu/
           if-no-files-found: ignore
           retention-days: 7
+
+  # ci.yml sees this workflow succeed when the evidence job is skipped, so this
+  # job fails a run that had to produce evidence and did not.
+  verdict:
+    name: evidence verdict
+    needs: [policy, evidence]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the evidence unless the pull request is a draft
+        env:
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+          QUICK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') }}
+        run: |
+          expected=success
+          if [[ "${QUICK}" == true ]]; then expected=skipped; fi
+          if [[ "${EVIDENCE_RESULT}" != "${expected}" ]]; then
+            echo "::error::evidence is ${EVIDENCE_RESULT}, expected ${expected}"
+            exit 1
+          fi
