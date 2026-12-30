@@ -168,7 +168,7 @@ fn require_sources(
     sources.into_iter().try_for_each(|timeline| {
         host.read_fenced(|reads| reads.timeline(timeline))
             .map(drop)
-            .map_err(|error| input_error(refusal_of(error)))
+            .map_err(|error| input_error(read_refusal(error)))
     })
 }
 

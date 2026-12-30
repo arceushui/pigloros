@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use pos_core::{EntityId, ErasureHostErrorV1, Event, EventId, TimelineId, TimelineMeta};
 use pos_runtime::{
-    ErasureExecutionHostV1, ExportDataSourceV1, ExportExpectedFormV1, ExportReadBudgetV1,
-    ExportReadErrorV1, ExportReplaySharedV1, ExportSealV1, ExportTimelineReadV1,
+    ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ExportDataSourceV1, ExportExpectedFormV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportReplaySharedV1, ExportSealV1, ExportTimelineReadV1,
 };
 
 use super::{
@@ -186,7 +186,7 @@ impl ReplayExportV1 {
             .ok_or(ExportReadErrorV1::Incomplete)?;
         let ancestry = host
             .read_fenced(|reads| reads.fork_ancestry(timeline))
-            .map_err(ExportReadErrorV1::Host)?;
+            .map_err(ancestry_error)?;
         let own = ExportTimelineReadV1 {
             events: read.events.clone(),
         };
@@ -207,4 +207,40 @@ pub(crate) const fn is_erased_history(error: &ExportReadErrorV1) -> bool {
         error,
         ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen) | ExportReadErrorV1::Incomplete
     )
+}
+
+/// The read error of an ancestry read that was refused.
+const fn ancestry_error(
+    error: ConsentSnapshotReadErrorV1<ErasureHostErrorV1>,
+) -> ExportReadErrorV1 {
+    match error {
+        ConsentSnapshotReadErrorV1::Host(error) | ConsentSnapshotReadErrorV1::Read(error) => {
+            ExportReadErrorV1::Host(error)
+        }
+        ConsentSnapshotReadErrorV1::Authority(refusal) => ExportReadErrorV1::Consent(refusal),
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use pos_core::ConsentAuthorityErrorV1;
+
+    use super::*;
+
+    #[test]
+    fn an_ancestry_refusal_keeps_its_cause() {
+        let frozen = ErasureHostErrorV1::AccessFrozen;
+        for error in [
+            ConsentSnapshotReadErrorV1::Host(frozen),
+            ConsentSnapshotReadErrorV1::Read(frozen),
+        ] {
+            assert!(is_erased_history(&ancestry_error(error)));
+        }
+        let refusal = ConsentAuthorityErrorV1::Quarantined;
+        assert!(matches!(
+            ancestry_error(ConsentSnapshotReadErrorV1::Authority(refusal)),
+            ExportReadErrorV1::Consent(kept) if kept == refusal
+        ));
+    }
 }

@@ -112,7 +112,8 @@ impl GatewayReplayHandlerV1 {
     async fn mark(&self, claim_event_id: Ulid, end: ClaimEndV1) -> ClaimOutcomeV1 {
         let marker = terminal_marker(claim_event_id, end);
         let mut ports = GatewayClaimStoreV1::corrupt(&self.gateway);
-        match ports.append_marker(&marker).await {
+        let appended = ports.append_marker(&marker).await;
+        match appended {
             Ok(()) => ClaimOutcomeV1::Marked,
             Err(WriteRefusalV1::Stale) => ClaimOutcomeV1::StaleStopped,
             Err(_) => ClaimOutcomeV1::Unwritten,

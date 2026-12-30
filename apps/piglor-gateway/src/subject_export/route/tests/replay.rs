@@ -45,6 +45,7 @@ async fn scene(directory: &tempfile::TempDir) -> Scene {
         })
         .await
         .must()
+        .ok_or("the host ran the setup")
         .must();
     served.gateway = served.gateway.with_export_signer(signer);
     Scene { served, timeline }
