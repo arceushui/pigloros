@@ -274,7 +274,9 @@ impl std::fmt::Display for FrontierArtifactErrorV1 {
             Self::NonCanonicalOrder => "frontier artifact lists are not canonical",
             Self::DuplicateIdentity => "frontier artifact lists repeat an identity",
             Self::FrontierOutOfRange => "frontier artifact coordinate is out of range",
-            Self::PriorGenerationMismatch => "invalidation Fork generation does not follow its prior",
+            Self::PriorGenerationMismatch => {
+                "invalidation Fork generation does not follow its prior"
+            }
             Self::DigestMismatch => "frontier artifact digest does not match",
         })
     }
