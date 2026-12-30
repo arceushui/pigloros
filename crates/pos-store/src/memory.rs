@@ -83,8 +83,9 @@ use pos_core::{
     PersistedAuthorityV1, PersonSealPortV1, PreparedArtifactRegistrationBatchV1,
     PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
     PreparedLocalCutOwnerCommitV1, PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1,
-    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, Signature, StoredErasureManifestV1,
-    ERASURE_MAX_INVENTORY_REQUESTS, ERASURE_MAX_RECOVERY_ERRORS, GEOGRAPHIC_EVENT_TYPE,
+    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, ServedPersonKeysPortV1, Signature,
+    StoredErasureManifestV1, ERASURE_MAX_INVENTORY_REQUESTS, ERASURE_MAX_RECOVERY_ERRORS,
+    GEOGRAPHIC_EVENT_TYPE,
 };
 
 use crate::fork_admission_authority::{
@@ -104,9 +105,9 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, permitted_fork_admission,
-    preflight_classifier_sources, recover_classified_operation, AuthorityValidatorV1,
-    ValidatedAdmissionV1, ValidatedOriginV1,
+    classified_event_matches_operation, fork_append_request, history_open_error, keyed_write_error,
+    permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
+    AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
 use crate::fork_manifest_publication::{
     authorize_publication, publication_parent_head, publication_sources,
@@ -115,6 +116,9 @@ use crate::fork_manifest_publication::{
     PublicationSourceErrorV1, PublicationSourceResultV1, PublicationSourcesV1, PublicationSuffixV1,
 };
 use crate::fork_replay::NativeReadContextV1;
+use crate::person_seal::{
+    ensure_opened_bytes_bound, planned_event_bytes, PersonKeyAtV1, PersonSealerV1, PersonStoreKeyV1,
+};
 use crate::{
     ForkAppendSourcePermitV1, ForkClassifiedAppendReceiptV1, ForkClassifierRegistrarPermitV1,
     ForkClassifierRegistrationReceiptV1, ForkEventAuthorityErrorV1,
@@ -138,10 +142,14 @@ mod fork_replay_lineage;
 mod gateway_mode_binding;
 mod gateway_revision;
 mod local_erasure;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod person_faults;
 mod pipeline_admission;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry;
 mod resident_keys;
+mod stored_rows;
 
 #[cfg(test)]
 thread_local! {
@@ -268,6 +276,8 @@ pub struct MemoryStore {
     geographic_cell_links: HashMap<(TimelineId, EventId), GeographicCellLink>,
     /// The service that holds person keys, none on a host without a key file.
     person_keys: Option<Arc<dyn PersonSealPortV1>>,
+    /// The key epoch that each sealed Timeline started under.
+    key_epochs: HashMap<TimelineId, u64>,
     /// Trusted Gateway authority bound to this adapter's protected append port.
     consent_permits: crate::ConsentPermitBinding,
     /// Host-owned erasure containment gate for protected Timeline operations.
@@ -519,7 +529,11 @@ fn read_event_by_id(
                     .find(|event| event.seq.as_u64() <= limit && event.id == event_id)
                     .cloned()
                 {
-                    return MemoryStore::logical_event(prefix, event).map(Some);
+                    let mut event = event;
+                    return store
+                        .open_events(*timeline_id, std::slice::from_mut(&mut event))
+                        .and_then(|()| MemoryStore::logical_event(prefix, event))
+                        .map(Some);
                 }
             }
             Ok(None)
@@ -543,8 +557,9 @@ fn read_own(
                     event.seq >= range.from && (range.to.is_none() || range.to >= Some(event.seq))
                 })
                 .cloned()
-                .collect()
+                .collect::<Vec<_>>()
         })
+        .and_then(|mut events| store.open_events(timeline, &mut events).map(|()| events))
 }
 
 fn has_child_timeline(timelines: &HashMap<TimelineId, TimelineState>, parent: TimelineId) -> bool {
@@ -767,6 +782,20 @@ impl TimelineState {
             commit_epochs: Vec::new(),
         }
     }
+
+    /// A copy of the head that holds none of the committed Events, to stage a
+    /// batch on: nothing is written until [`Self::install`].
+    fn scratch_head(&self) -> Self {
+        Self::new(self.timeline.clone(), self.chain_head)
+    }
+
+    /// Add the Events staged on a [`Self::scratch_head`] of this Timeline.
+    fn install(&mut self, staged: Self) {
+        self.chain_head = staged.chain_head;
+        self.timeline.head = staged.timeline.head;
+        self.events.extend(staged.events);
+        self.commit_epochs.extend(staged.commit_epochs);
+    }
 }
 
 impl MemoryStore {
@@ -786,6 +815,197 @@ impl MemoryStore {
     #[must_use]
     pub fn person_keys(&self) -> Option<&Arc<dyn PersonSealPortV1>> {
         self.person_keys.as_ref()
+    }
+
+    /// A sealer for one command of this store.
+    pub(crate) fn sealer(&self) -> PersonSealerV1 {
+        PersonSealerV1::new(self.person_keys.clone())
+    }
+
+    /// Whether `timeline` is one of the host's own, which is never sealed.
+    fn is_host_timeline(&self, timeline: TimelineId) -> bool {
+        pos_core::fixed_host_timelines().contains(&timeline)
+            || self.erasure_store_identity.and_then(|identity| {
+                pos_core::local_erasure_host_timeline_v1(pos_core::ErasureReferenceV1::from_digest(
+                    *identity.as_bytes(),
+                ))
+                .ok()
+            }) == Some(timeline)
+    }
+
+    /// The person key that new Events of `timeline` are written under: none for
+    /// a Timeline without an owner and for a host Timeline.
+    pub(crate) fn person_key_at(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        self.timelines
+            .get(&timeline)
+            .and_then(|state| state.timeline.meta.owner)
+            .filter(|_| !self.is_host_timeline(timeline))
+            .map(|person| {
+                self.key_epochs
+                    .get(&timeline)
+                    .map(|epoch| PersonKeyAtV1 {
+                        person,
+                        epoch: *epoch,
+                    })
+                    .ok_or_else(|| {
+                        CoreError::Storage("an owned Timeline has no key epoch".to_owned())
+                    })
+            })
+            .transpose()
+    }
+
+    /// The key of one Timeline, held for one store command.
+    pub(crate) fn timeline_key(&self, timeline: TimelineId) -> Result<PersonStoreKeyV1, CoreError> {
+        self.sealer().memory_timeline_key(self, timeline)
+    }
+
+    /// Open the payload of one Event copied out of `timeline`'s own segment:
+    /// false for bytes that its key refuses or that don't match their hash. A
+    /// key that is gone or can't be used is an error.
+    fn open_evidence(&self, timeline: TimelineId, event: &mut Event) -> Result<bool, CoreError> {
+        self.timeline_key(timeline).and_then(|key| {
+            match key.open_held(self.hasher.as_ref(), timeline, event) {
+                Ok(()) => Ok(true),
+                Err(CoreError::Storage(_)) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    /// The Event that replay evidence names, with its payload opened, none for
+    /// a row or bytes that aren't the evidence's. The stored columns are checked
+    /// before the payload is opened, so that a row that isn't the evidence's is
+    /// bad evidence and not a key fault.
+    fn opened_evidence_event(
+        &self,
+        timeline: TimelineId,
+        (id, seq): (EventId, Seq),
+        event_type: &str,
+        payload_hash: Hash,
+    ) -> Result<Option<Event>, CoreError> {
+        self.timelines
+            .get(&timeline)
+            .and_then(|state| state.events.iter().find(|event| event.id == id))
+            .filter(|event| {
+                event.seq == seq
+                    && event.event_type.as_str() == event_type
+                    && event.schema_version == pos_core::SchemaVersion::V1
+                    && event.payload_hash == payload_hash
+            })
+            .cloned()
+            .map_or(Ok(None), |mut event| {
+                self.open_evidence(timeline, &mut event).map(|opened| {
+                    (opened && self.hasher.hash_payload(&event.payload) == event.payload_hash)
+                        .then_some(event)
+                })
+            })
+    }
+
+    /// A copy of one of `timeline`'s own Events with its payload opened, for a
+    /// history read.
+    fn opened_history_event(
+        &self,
+        timeline: TimelineId,
+        event: &Event,
+    ) -> Result<Event, ForkEventAuthorityErrorV1> {
+        let mut opened = event.clone();
+        self.open_events(timeline, std::slice::from_mut(&mut opened))
+            .map_err(|error| history_open_error(&error))
+            .map(|()| opened)
+    }
+
+    /// Open the payloads of Events copied out of `timeline`'s own segment,
+    /// which carry local sequences.
+    pub(crate) fn open_events(
+        &self,
+        timeline: TimelineId,
+        events: &mut [Event],
+    ) -> Result<(), CoreError> {
+        self.timeline_key(timeline).and_then(|key| {
+            events
+                .iter_mut()
+                .try_for_each(|event| key.open_held(self.hasher.as_ref(), timeline, event))
+        })
+    }
+
+    /// The chain hash at each sequence of the stitched prefix `1..=through`,
+    /// folded over the stored bytes.
+    pub(crate) fn stored_chain_hashes(
+        &self,
+        timeline: TimelineId,
+        through: Seq,
+    ) -> Result<Vec<Hash>, CoreError> {
+        let chain = self.fork_chain(timeline)?;
+        let mut previous = self.hasher.genesis_hash();
+        let mut hashes = Vec::new();
+        for (index, member) in chain.timelines.iter().enumerate() {
+            let length = chain.segment_length(self, index, *member)?;
+            let own = self.state(*member).events.iter();
+            for event in own.take_while(|event| event.seq.as_u64() <= length) {
+                previous = self.hasher.hash_event(
+                    &previous,
+                    event.id.to_string().as_bytes(),
+                    &event.payload,
+                );
+                hashes.push(previous);
+            }
+        }
+        hashes.truncate(usize::try_from(through.as_u64()).unwrap_or(usize::MAX));
+        Ok(hashes)
+    }
+
+    /// The key epoch that a new Timeline of `owner` starts under, none for a
+    /// Timeline that isn't sealed.
+    fn new_key_epoch(
+        &self,
+        timeline: TimelineId,
+        owner: Option<pos_core::EntityId>,
+    ) -> Result<Option<u64>, CoreError> {
+        owner
+            .filter(|_| !self.is_host_timeline(timeline))
+            .map(|person| self.sealer().memory_new_epoch(self, person))
+            .transpose()
+    }
+
+    fn note_key_epoch(&mut self, timeline: TimelineId, epoch: Option<u64>) {
+        if let Some(epoch) = epoch {
+            self.key_epochs.insert(timeline, epoch);
+        }
+    }
+
+    /// Install a new Timeline under the key epoch that its owner is at.
+    fn insert_keyed_timeline(
+        &mut self,
+        timeline: Timeline,
+        chain_head: Hash,
+    ) -> Result<Timeline, CoreError> {
+        self.new_key_epoch(timeline.id(), timeline.meta.owner)
+            .map(|epoch| {
+                self.note_key_epoch(timeline.id(), epoch);
+                self.timelines.insert(
+                    timeline.id(),
+                    TimelineState::new(timeline.clone(), chain_head),
+                );
+                timeline
+            })
+    }
+
+    /// Answers as erased unless the key of `timeline`, and of every owned
+    /// Timeline in its history, is active.
+    fn require_history_keys(&self, timeline: TimelineId) -> Result<(), CoreError> {
+        let parent = |id: &TimelineId| {
+            self.timelines
+                .get(id)
+                .and_then(|state| state.timeline.meta.fork_point)
+                .map(|(parent, _)| parent)
+        };
+        // Bounded, so that a broken chain can't loop.
+        std::iter::successors(Some(timeline), parent)
+            .take(self.timelines.len())
+            .try_for_each(|member| self.timeline_key(member).map(drop))
     }
 
     /// Start as a host without a key file does: the store of a test build
@@ -836,8 +1056,6 @@ impl MemoryStore {
 
     #[must_use]
     fn with_default_components(hasher: Box<dyn Hasher>) -> Self {
-        let erasure_gate = Some(Arc::new(ErasureContainmentGateV1::new_fail_closed()));
-
         Self {
             composition_fallback:
                 composition_fallback_registry::MemoryCompositionFallbackStateV1::default(),
@@ -858,10 +1076,11 @@ impl MemoryStore {
             geographic_cell_snapshots: HashMap::new(),
             geographic_cell_links: HashMap::new(),
             person_keys: crate::initial_person_keys(),
+            key_epochs: HashMap::new(),
             consent_permits: crate::ConsentPermitBinding::default(),
             // A store is not allowed to make protected operations available
             // before the composition root supplies the host-owned gate.
-            erasure_gate,
+            erasure_gate: Some(Arc::new(ErasureContainmentGateV1::new_fail_closed())),
             erasure_gate_bound: false,
             erasure_inventory_generation: None,
             erasure_topology_requires_permit: false,
@@ -1017,22 +1236,7 @@ impl MemoryStore {
             return Ok(None);
         }
         let expires_at = checked_append_identity_expires_at(admitted_at)?;
-        let event = {
-            let (timelines, event_ids, hasher, registry, mode) = (
-                &mut self.timelines,
-                &mut self.event_ids,
-                &self.hasher,
-                self.key_registry.as_ref(),
-                self.mode_binding.append_mode(),
-            );
-            mutable_state(timelines, timeline).and_then(|state| {
-                let event =
-                    Self::append_one_to_state(state, draft, hasher.as_ref(), registry, mode)?;
-                event_ids.insert(event.id);
-                Ok(event)
-            })
-        };
-        event.and_then(|event| {
+        self.append_keyed(timeline, draft).and_then(|event| {
             self.append_identities.insert(
                 identity.dedup_key,
                 AppendIdentityRecord {
@@ -1045,6 +1249,29 @@ impl MemoryStore {
             );
             Self::logical_event(logical_prefix, event)
                 .map(|event| Some(AppendOrDuplicateOutcome::Appended(Box::new(event))))
+        })
+    }
+
+    /// Append one draft to its Timeline, under the Timeline's key.
+    fn append_keyed(
+        &mut self,
+        timeline: TimelineId,
+        draft: &EventDraft,
+    ) -> Result<Event, CoreError> {
+        self.timeline_key(timeline).and_then(|key| {
+            let (timelines, event_ids, hasher, registry, mode) = (
+                &mut self.timelines,
+                &mut self.event_ids,
+                &self.hasher,
+                self.key_registry.as_ref(),
+                self.mode_binding.append_mode(),
+            );
+            mutable_state(timelines, timeline).and_then(|state| {
+                let event =
+                    Self::append_one_to_state(state, draft, hasher.as_ref(), registry, mode, &key)?;
+                event_ids.insert(event.id);
+                Ok(event)
+            })
         })
     }
 
@@ -1108,11 +1335,16 @@ impl MemoryStore {
         hasher: &dyn Hasher,
         registry: Option<&KeyRegistryStateV1>,
         mode: gateway_mode_binding::MemoryModeAppendV1,
+        key: &PersonStoreKeyV1,
     ) -> Result<Event, CoreError> {
-        Self::prepare_one_for_state(state, draft, hasher, registry)
+        Self::prepare_one_for_state(state, draft, hasher, registry, key)
             .and_then(|prepared| mode.commit_epoch().map(|epoch| (prepared, epoch)))
-            .map(|((event, chain_head), epoch)| {
-                Self::commit_prepared_to_state(state, event.clone(), chain_head, epoch);
+            .map(|((stored, chain_head), epoch)| {
+                let event = Event {
+                    payload: draft.payload.clone(),
+                    ..stored.clone()
+                };
+                Self::commit_prepared_to_state(state, stored, chain_head, epoch);
                 event
             })
     }
@@ -1131,12 +1363,14 @@ impl MemoryStore {
         state.events.push(event);
     }
 
-    /// Build the next Event and chain head without mutating Timeline state.
+    /// Build the next Event, in its stored form, and the chain head without
+    /// mutating Timeline state.
     fn prepare_one_for_state(
         state: &TimelineState,
         draft: &EventDraft,
         hasher: &dyn Hasher,
         registry: Option<&KeyRegistryStateV1>,
+        key: &PersonStoreKeyV1,
     ) -> Result<(Event, Hash), CoreError> {
         crate::ensure_plaintext_preference_allowed(
             registry,
@@ -1153,13 +1387,11 @@ impl MemoryStore {
                     .map_or(0, |(_, fork)| fork.as_u64()),
                 seq.as_u64(),
             )
-            .map(|origin_logical_seq| {
+            .and_then(|origin_logical_seq| {
                 let event_id = EventId::new();
                 let id_bytes = event_id.to_string();
                 let payload_hash = hasher.hash_payload(&draft.payload);
-                let chain_head =
-                    hasher.hash_event(&state.chain_head, id_bytes.as_bytes(), &draft.payload);
-                let event = Event {
+                let mut event = Event {
                     id: event_id,
                     entity: draft.entity,
                     event_type: draft.event_type.clone(),
@@ -1177,7 +1409,11 @@ impl MemoryStore {
                     }),
                     payload_hash,
                 };
-                (event, chain_head)
+                key.seal_held(state.timeline.id(), &mut event).map(|()| {
+                    let chain_head =
+                        hasher.hash_event(&state.chain_head, id_bytes.as_bytes(), &event.payload);
+                    (event, chain_head)
+                })
             })
         })
     }
@@ -1226,13 +1462,14 @@ impl MemoryStore {
                     let state = self.state(*tid);
                     let events = &state.events;
                     let length = chain.segment_length(self, i, *tid)?;
+                    let held = all.len();
                     all.extend(
                         events
                             .iter()
                             .filter(|event| event.seq.as_u64() <= length)
                             .cloned(),
                     );
-                    Ok(all)
+                    self.open_events(*tid, &mut all[held..]).map(|()| all)
                 })
             })
             .map(|all| crate::stitch::renumber_and_filter(all, range))
@@ -1344,6 +1581,7 @@ impl MemoryStore {
         let start_index = usize::try_from(page.raw_start - 1).unwrap_or(usize::MAX);
         let end_index = start_index.saturating_add(page.take);
         let slice = &events[start_index..end_index];
+        let sealed = self.person_key_at(timeline)?.is_some();
         for (offset, event) in slice.iter().enumerate() {
             #[cfg(test)]
             bounded_event_delay_for_test();
@@ -1360,19 +1598,13 @@ impl MemoryStore {
                     "timeline {timeline} violates the contiguous Event sequence invariant"
                 )));
             }
-            let payload_size = event.payload.as_slice().len();
-            if payload_size > bounds.max_payload_bytes() {
-                return Err(CoreError::PayloadTooLarge { size: payload_size });
-            }
-            let event_type_size = event.event_type.as_str().len();
-            if event_type_size > bounds.max_event_type_bytes() {
-                return Err(CoreError::EventMetadataTooLarge {
-                    field: "event_type",
-                    size: event_type_size,
-                });
-            }
-            *total_bytes =
-                (*total_bytes).saturating_add(payload_size.saturating_add(event_type_size));
+            let size = planned_event_bytes(
+                event.payload.len(),
+                event.event_type.as_str().len(),
+                sealed,
+                bounds,
+            )?;
+            *total_bytes = (*total_bytes).saturating_add(size);
             if *total_bytes > bounds.max_total_bytes() {
                 return Err(CoreError::ReadBytesTooLarge { size: *total_bytes });
             }
@@ -1428,26 +1660,41 @@ impl MemoryStore {
             if let Some(error) = bounded_elapsed_error(started, bounds.max_elapsed_micros()) {
                 return Err(error);
             }
-            let events = &self.state(plan.timeline).events;
-            let start_index = usize::try_from(plan.raw_start - 1).unwrap_or(usize::MAX);
-            let end_index = start_index.saturating_add(plan.take);
-            for event in &events[start_index..end_index] {
-                let mut event = event.clone();
-                #[cfg(test)]
-                bounded_clone_delay_for_test();
-                event.seq = Seq::from_u64(plan.logical_offset.saturating_add(event.seq.as_u64()));
-                selected.push(event);
-                if let Some(error) = bounded_elapsed_error(started, bounds.max_elapsed_micros()) {
-                    return Err(error);
-                }
-            }
+            self.materialize_bounded_segment(plan, bounds, started, &mut selected)?;
         }
+        ensure_opened_bytes_bound(&selected, bounds)?;
         #[cfg(test)]
         bounded_materialize_final_delay_for_test();
         if let Some(error) = bounded_elapsed_error(started, bounds.max_elapsed_micros()) {
             return Err(error);
         }
         Ok(selected)
+    }
+
+    /// Open the planned Events of one segment into `selected`.
+    fn materialize_bounded_segment(
+        &self,
+        plan: &BoundedSegmentPage,
+        bounds: EventReadBounds,
+        started: Instant,
+        selected: &mut Vec<Event>,
+    ) -> Result<(), CoreError> {
+        let key = self.timeline_key(plan.timeline)?;
+        let events = &self.state(plan.timeline).events;
+        let start_index = usize::try_from(plan.raw_start - 1).unwrap_or(usize::MAX);
+        let end_index = start_index.saturating_add(plan.take);
+        for event in &events[start_index..end_index] {
+            let mut event = event.clone();
+            key.open_held(self.hasher.as_ref(), plan.timeline, &mut event)?;
+            #[cfg(test)]
+            bounded_clone_delay_for_test();
+            event.seq = Seq::from_u64(plan.logical_offset.saturating_add(event.seq.as_u64()));
+            selected.push(event);
+            if let Some(error) = bounded_elapsed_error(started, bounds.max_elapsed_micros()) {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn append_bounded_with_boundary(
@@ -1507,7 +1754,9 @@ impl MemoryStore {
                             self.pending_append_identity_cleanup.push(scope);
                         }
                     }
-                    if let Some(owner) = owner {
+                    // Only the consent Timeline gets an owner this way.
+                    let consent = pos_core::local_principal_consent_timeline();
+                    if let Some(owner) = owner.filter(|_| timeline == consent) {
                         if let Some(state) = self.timelines.get_mut(&timeline) {
                             state.timeline.meta.owner = Some(owner);
                         }
@@ -1661,7 +1910,10 @@ impl MemoryStore {
         mut effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         let gate = self.validated_erasure_gate()?;
-        crate::with_validated_erasure_write_fence(&gate, timeline, operation, || effect(self))
+        crate::with_validated_erasure_write_fence(&gate, timeline, operation, || {
+            self.require_history_keys(timeline)
+                .and_then(|()| effect(self))
+        })
     }
 
     fn with_erasure_read_fence<T>(
@@ -1675,7 +1927,9 @@ impl MemoryStore {
             "erasure fence did not execute the protected operation".to_owned(),
         ));
         let mut run = || {
-            result = effect(self);
+            result = self
+                .require_history_keys(timeline)
+                .and_then(|()| effect(self));
         };
         let fenced = gate.with_fence(timeline, operation, &mut run);
         self.complete_erasure_read_fence(&gate, fenced, result)
@@ -1706,10 +1960,15 @@ impl MemoryStore {
             "erasure fence did not execute the protected operation".to_owned(),
         ));
         let mut run = || {
-            result = effect(self);
+            // A Timeline whose key isn't active is left out, as a frozen one is.
+            result = match self.require_history_keys(timeline) {
+                Err(CoreError::ErasureAccessFrozen) => Ok(None),
+                checked => checked.and_then(|()| effect(self)).map(Some),
+            };
         };
         let fenced = gate.with_fence(timeline, operation, &mut run);
         self.complete_erasure_read_filter(&gate, fenced, result)
+            .map(Option::flatten)
     }
 
     fn validated_erasure_gate(&self) -> Result<Arc<ErasureContainmentGateV1>, CoreError> {
@@ -1824,7 +2083,8 @@ impl MemoryStore {
                     draft.event_type.as_str(),
                 )
             })
-            .and_then(|()| {
+            .and_then(|()| self.timeline_key(timeline))
+            .and_then(|key| {
                 let (timelines, hasher, registry, mode) = (
                     &mut self.timelines,
                     &self.hasher,
@@ -1832,12 +2092,22 @@ impl MemoryStore {
                     self.mode_binding.append_mode(),
                 );
                 mutable_state(timelines, timeline).and_then(|state| {
+                    // The key service can stop at any draft of the batch.
+                    let mut staged = state.scratch_head();
                     drafts
                         .iter()
                         .map(|draft| {
-                            Self::append_one_to_state(state, draft, hasher.as_ref(), registry, mode)
+                            Self::append_one_to_state(
+                                &mut staged,
+                                draft,
+                                hasher.as_ref(),
+                                registry,
+                                mode,
+                                &key,
+                            )
                         })
                         .collect::<Result<Vec<_>, _>>()
+                        .inspect(|_| state.install(staged))
                 })
             });
         committed
@@ -1876,9 +2146,17 @@ impl MemoryStore {
             );
         let child = Timeline::new(meta);
         let fork_hash = self.compute_chain_hash_at_unchecked(parent, at_seq)?;
-        self.timelines
-            .insert(child.id(), TimelineState::new(child.clone(), fork_hash));
-        Ok(child)
+        self.insert_keyed_timeline(child, fork_hash)
+    }
+}
+
+impl ServedPersonKeysPortV1 for MemoryStore {
+    fn serve_person_keys(
+        &mut self,
+        service: Option<Arc<dyn PersonSealPortV1>>,
+    ) -> Result<(), CoreError> {
+        self.set_person_keys(service);
+        Ok(())
     }
 }
 
@@ -2544,25 +2822,36 @@ impl MemoryStore {
             .map_err(|_| ForkEventAuthorityErrorV1::ClassifierRejected)?;
         let hasher: &dyn Hasher = self.hasher.as_ref();
         let mode = self.mode_binding.append_mode();
+        let key = self
+            .timeline_key(request.child_timeline_id)
+            .map_err(|error| keyed_write_error(&error));
+        let child = self.timelines.get_mut(&request.child_timeline_id);
         // Every fallible step precedes the first mutation, matching SQLite's
         // all-or-nothing transaction.
-        let (event, provenance) = self
-            .timelines
-            .get_mut(&request.child_timeline_id)
-            .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
-            .and_then(|state| {
+        let (event, provenance) = key
+            .and_then(|key| {
+                child
+                    .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+                    .map(|state| (key, state))
+            })
+            .and_then(|(key, state)| {
                 let prefix = state
                     .timeline
                     .meta
                     .fork_point
                     .map_or(0, |(_, fork)| fork.as_u64());
-                Self::prepare_one_for_state(state, draft, hasher, self.key_registry.as_ref())
+                let registry = self.key_registry.as_ref();
+                Self::prepare_one_for_state(state, draft, hasher, registry, &key)
                     .and_then(|(local_event, chain_head)| {
-                        Self::logical_event(prefix, local_event.clone())
+                        let opened = Event {
+                            payload: draft.payload.clone(),
+                            ..local_event.clone()
+                        };
+                        Self::logical_event(prefix, opened)
                             .map(|event| (local_event, chain_head, event))
                     })
                     .and_then(|prepared| mode.commit_epoch().map(|epoch| (prepared, epoch)))
-                    .map_err(|error| ForkEventAuthorityErrorV1::from(&error))
+                    .map_err(|error| keyed_write_error(&error))
                     .and_then(|((local_event, chain_head, event), epoch)| {
                         ForkClassifiedProvenanceV1::derive(
                             request,
@@ -2619,8 +2908,11 @@ impl MemoryStore {
     ) -> Result<Event, ForkEventAuthorityErrorV1> {
         let input = operation.input();
         self.committed_logical_event(input.child_timeline_id, input.logical_seq)
-            .filter(|event| event.id == input.event_id)
-            .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+            .and_then(|event| {
+                (event.id == input.event_id)
+                    .then_some(event)
+                    .ok_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+            })
     }
 
     /// The child's committed Event at one logical sequence, in logical form.
@@ -2631,8 +2923,9 @@ impl MemoryStore {
         &self,
         child_timeline_id: TimelineId,
         logical_seq: u64,
-    ) -> Option<Event> {
-        let state = self.timelines.get(&child_timeline_id)?;
+    ) -> Result<Event, ForkEventAuthorityErrorV1> {
+        let corrupt = ForkEventAuthorityErrorV1::CorruptAuthority;
+        let state = self.timelines.get(&child_timeline_id).ok_or(corrupt)?;
         let prefix = state
             .timeline
             .meta
@@ -2643,8 +2936,10 @@ impl MemoryStore {
             .events
             .binary_search_by_key(&local_seq, |event| event.seq.as_u64())
             .ok()
-            .and_then(|index| state.events.get(index))?;
-        Self::logical_event(prefix, event.clone()).ok()
+            .and_then(|index| state.events.get(index))
+            .ok_or(corrupt)?;
+        self.opened_history_event(child_timeline_id, event)
+            .and_then(|event| Self::logical_event(prefix, event).or(Err(corrupt)))
     }
 
     fn validate_classified_provenance(
@@ -3450,9 +3745,14 @@ impl MemoryStore {
             owner,
             ..TimelineMeta::forked_from(parent_id, Seq::from_u64(cut), child_name)
         });
-        let chain_head = self
+        let (chain_head, epoch) = self
             .compute_chain_hash_at_unchecked(parent_id, Seq::from_u64(cut))
-            .map_err(|_| pos_core::ForkAdmissionErrorV1::ParentChanged)?;
+            .map_err(|_| pos_core::ForkAdmissionErrorV1::ParentChanged)
+            .and_then(|chain_head| {
+                self.new_key_epoch(child.id(), owner)
+                    .map(|epoch| (chain_head, epoch))
+                    .map_err(|_| pos_core::ForkAdmissionErrorV1::StorageIndeterminate)
+            })?;
         // Verified FCC1 facts and the fresh child ID satisfy every FAR1
         // invariant; any construction failure still fails closed.
         ForkAdmissionRecordV1::new(ForkAdmissionRecordInputV1 {
@@ -3477,6 +3777,7 @@ impl MemoryStore {
                 child_id: child.id(),
                 admission_digest: admission.digest(),
             };
+            self.note_key_epoch(receipt.child_id, epoch);
             self.timelines
                 .insert(child.id(), TimelineState::new(child, chain_head));
             self.fork_admissions.insert(receipt.child_id, admission);
@@ -4165,10 +4466,15 @@ impl MemoryStore {
         if generation != admission.expected_inventory_generation() {
             return Err(ErasureErrorV1::StaleGeneration);
         }
-        let chain_head = self
-            .compute_chain_hash_at_unchecked(parent, at_seq)
-            .map_err(|_| ErasureErrorV1::PolicyConflict)?;
         let timeline = Timeline::new(child);
+        let (chain_head, epoch) = self
+            .compute_chain_hash_at_unchecked(parent, at_seq)
+            .map_err(|_| ErasureErrorV1::PolicyConflict)
+            .and_then(|chain_head| {
+                self.new_key_epoch(timeline.id(), timeline.meta.owner)
+                    .map(|epoch| (chain_head, epoch))
+                    .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)
+            })?;
         let mut delta = MemoryErasureCasDelta::default();
         for prepared in admission.admissions() {
             let mutation = prepared.mutation();
@@ -4188,6 +4494,7 @@ impl MemoryStore {
                 ),
             );
         }
+        self.note_key_epoch(timeline.id(), epoch);
         self.timelines
             .insert(timeline.id(), TimelineState::new(timeline, chain_head));
         let result = admission.recovery_result()?;
@@ -4986,21 +5293,7 @@ impl MemoryStore {
             request.payload().clone(),
         )
         .with_wall_time(admitted_at);
-        let event = {
-            let (timelines, event_ids, hasher, registry, mode) = (
-                &mut self.timelines,
-                &mut self.event_ids,
-                &self.hasher,
-                self.key_registry.as_ref(),
-                self.mode_binding.append_mode(),
-            );
-            mutable_state(timelines, timeline).and_then(|state| {
-                let event =
-                    Self::append_one_to_state(state, &draft, hasher.as_ref(), registry, mode)?;
-                event_ids.insert(event.id);
-                Ok(event)
-            })?
-        };
+        let event = self.append_keyed(timeline, &draft)?;
         let snapshot = request.snapshot().clone();
         let link =
             GeoLocationAdmissionLinkV1::for_snapshot(timeline, event.id, event.seq, &snapshot);
@@ -5053,23 +5346,15 @@ impl GeoLocationReplayVerifier for MemoryStore {
         evidence: GeoLocationReplayEvidenceV1,
     ) -> Result<(), CoreError> {
         let validation_failure = || Err(CoreError::GeographicAdmissionValidationFailed);
-        let event = self.timelines.get(&evidence.timeline()).and_then(|state| {
-            state
-                .events
-                .iter()
-                .find(|event| event.id == evidence.event_id())
-        });
-        let Some(event) = event else {
+        let opened = self.opened_evidence_event(
+            evidence.timeline(),
+            (evidence.event_id(), evidence.event_seq()),
+            GEOGRAPHIC_EVENT_TYPE,
+            evidence.event_payload_hash(),
+        )?;
+        let Some(event) = opened else {
             return validation_failure();
         };
-        if event.seq != evidence.event_seq()
-            || event.event_type.as_str() != GEOGRAPHIC_EVENT_TYPE
-            || event.schema_version != pos_core::SchemaVersion::V1
-            || event.payload_hash != evidence.event_payload_hash()
-            || self.hasher.hash_payload(&event.payload) != event.payload_hash
-        {
-            return validation_failure();
-        }
         let Some(snapshot) = self
             .geographic_admission_snapshots
             .get(&evidence.event_id())
@@ -5170,13 +5455,7 @@ impl MemoryStore {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
         let existing_state = geo_cell_write_state(&self.timelines, fence, request)?;
-        let consent_record = self.resolve_admission_consent(
-            request.fence().draft().consent_record_id(),
-            request.fence().draft().consent_revision(),
-        )?;
-        if !consent_record.matches_draft(request.fence().draft()) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
+        self.require_drafted_consent(request)?;
         let mut staged_dedup = self.geographic_cell_dedup.clone();
         staged_dedup.retain(|_, record| record.expires_at > admitted_at);
         if let Some(record) = staged_dedup
@@ -5184,13 +5463,7 @@ impl MemoryStore {
             .filter(|record| record.expires_at > admitted_at)
             .cloned()
         {
-            if record.intent.as_persistence_bytes() != request.intent().as_persistence_bytes() {
-                self.geographic_cell_dedup = staged_dedup;
-                return Ok(GeographicAdmissionOutcome::Conflict);
-            }
-            let outcome = self
-                .verified_geo_cell_duplicate(&record)
-                .unwrap_or(GeographicAdmissionOutcome::OutcomeUnknown);
+            let outcome = self.repeated_geo_cell_outcome(request, &record)?;
             if !outcome.is_outcome_unknown() {
                 self.geographic_cell_dedup = staged_dedup;
             }
@@ -5225,11 +5498,6 @@ impl MemoryStore {
         let payload = observation.encode();
         let payload_hash = self.hasher.hash_payload(&payload);
         let event_id_bytes = event_id.to_string();
-        let next_chain_head = self.hasher.hash_event(
-            &staged_state.chain_head,
-            event_id_bytes.as_bytes(),
-            &payload,
-        );
         let event = Event {
             id: event_id,
             entity,
@@ -5248,9 +5516,14 @@ impl MemoryStore {
             }),
             payload_hash,
         };
+        let stored = self.sealed_event(timeline, &event)?;
         staged_state.timeline.head = event_seq;
-        staged_state.chain_head = next_chain_head;
-        staged_state.events.push(event.clone());
+        staged_state.chain_head = self.hasher.hash_event(
+            &staged_state.chain_head,
+            event_id_bytes.as_bytes(),
+            &stored.payload,
+        );
+        staged_state.events.push(stored);
         gateway_mode_binding::record_commit_epoch_in_state(
             &mut staged_state,
             commit_epoch,
@@ -5304,15 +5577,76 @@ impl GeographicAdmissionStore for MemoryStore {
 }
 
 impl MemoryStore {
+    /// Refuses unless the consent record that the request's fence names
+    /// matches the fence's draft.
+    fn require_drafted_consent(
+        &self,
+        request: &ValidatedGeographicAdmissionV1,
+    ) -> Result<(), CoreError> {
+        let draft = request.fence().draft();
+        self.resolve_admission_consent(draft.consent_record_id(), draft.consent_revision())
+            .and_then(|record| {
+                record
+                    .matches_draft(draft)
+                    .then_some(())
+                    .ok_or(CoreError::GeographicAdmissionValidationFailed)
+            })
+    }
+
+    /// The stored form of a new Event of `timeline`.
+    fn sealed_event(&self, timeline: TimelineId, event: &Event) -> Result<Event, CoreError> {
+        self.timeline_key(timeline).and_then(|key| {
+            let mut stored = event.clone();
+            key.seal_held(timeline, &mut stored).map(|()| stored)
+        })
+    }
+
+    /// The answer to a cell admission whose fingerprint is retained.
+    fn repeated_geo_cell_outcome(
+        &self,
+        request: &ValidatedGeographicAdmissionV1,
+        record: &GeographicCellDedupRecord,
+    ) -> Result<GeographicAdmissionOutcome, CoreError> {
+        if record.intent.as_persistence_bytes() != request.intent().as_persistence_bytes() {
+            return Ok(GeographicAdmissionOutcome::Conflict);
+        }
+        self.verified_geo_cell_duplicate(record)
+            .map(|found| found.unwrap_or(GeographicAdmissionOutcome::OutcomeUnknown))
+    }
+
+    /// The answer to a repeated cell admission, none for evidence that does
+    /// not match. A key that is gone or can't be used is an error.
     fn verified_geo_cell_duplicate(
         &self,
         record: &GeographicCellDedupRecord,
+    ) -> Result<Option<GeographicAdmissionOutcome>, CoreError> {
+        let Some(mut event) = self
+            .timelines
+            .get(&record.timeline)
+            .and_then(|state| {
+                state
+                    .events
+                    .iter()
+                    .find(|event| event.id == record.event_id)
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        self.open_evidence(record.timeline, &mut event)
+            .map(|opened| {
+                opened
+                    .then(|| self.matched_geo_cell_duplicate(record, &event))
+                    .flatten()
+            })
+    }
+
+    /// The duplicate that the opened Event and its private evidence describe.
+    fn matched_geo_cell_duplicate(
+        &self,
+        record: &GeographicCellDedupRecord,
+        event: &Event,
     ) -> Option<GeographicAdmissionOutcome> {
-        let state = self.timelines.get(&record.timeline)?;
-        let event = state
-            .events
-            .iter()
-            .find(|event| event.id == record.event_id)?;
         let record_event_seq = record.event_seq;
         if event.entity != record.entity
             || event.seq != record_event_seq
@@ -5365,24 +5699,15 @@ impl MemoryStore {
 impl GeographicReplayVerifier for MemoryStore {
     fn verify_geo_cell_event(&self, evidence: GeographicReplayEvidenceV1) -> Result<(), CoreError> {
         let fail = || Err(CoreError::GeographicAdmissionValidationFailed);
-        let Some(state) = self.timelines.get(&evidence.timeline()) else {
+        let opened = self.opened_evidence_event(
+            evidence.timeline(),
+            (evidence.event_id(), evidence.event_seq()),
+            pos_core::GEOGRAPHIC_CELL_EVENT_TYPE,
+            evidence.event_payload_hash(),
+        )?;
+        let Some(event) = opened else {
             return fail();
         };
-        let Some(event) = state
-            .events
-            .iter()
-            .find(|event| event.id == evidence.event_id())
-        else {
-            return fail();
-        };
-        if event.seq != evidence.event_seq()
-            || event.event_type.as_str() != pos_core::GEOGRAPHIC_CELL_EVENT_TYPE
-            || event.schema_version != pos_core::SchemaVersion::V1
-            || event.payload_hash != evidence.event_payload_hash()
-            || self.hasher.hash_payload(&event.payload) != event.payload_hash
-        {
-            return fail();
-        }
         let Ok(observation) =
             pos_core::geo_cell_admission::GeographicObservationV1::decode(&event.payload)
         else {
@@ -5656,11 +5981,7 @@ impl MemoryStore {
                 meta.id
             )));
         }
-        let id = meta.id;
-        let timeline = Timeline::new(meta.clone());
-        self.timelines
-            .insert(id, TimelineState::new(timeline.clone(), chain));
-        Ok(timeline)
+        self.insert_keyed_timeline(Timeline::new(meta.clone()), chain)
     }
 
     fn create_timeline_with_meta_with_erasure_fence(
@@ -5896,6 +6217,10 @@ impl MemoryStore {
                         &mut ordered,
                     )
                     .and_then(|()| mode.commit_epoch())?;
+                    let key = store.timeline_key(timeline)?;
+                    ordered
+                        .iter_mut()
+                        .try_for_each(|event| key.seal_held(timeline, event))?;
                     let mut new_head = head;
                     let mut previous_hash = store.chain_head(timeline);
                     for event in &ordered {
@@ -8121,6 +8446,7 @@ mod tests {
             table,
             ..
         } = classified_authority_fixture()?;
+        let key = store.timeline_key(child_timeline_id)?;
         let event = {
             let (timelines, hasher) = (&mut store.timelines, &store.hasher);
             let state = timelines
@@ -8132,6 +8458,7 @@ mod tests {
                 hasher.as_ref(),
                 None,
                 gateway_mode_binding::MemoryGatewayModeStateV1::default().append_mode(),
+                &key,
             )?
         };
         let origin = EventOriginRecordV1::new(EventOriginRecordInputV1 {
@@ -8907,6 +9234,7 @@ mod tests {
             .meta
             .fork_point = Some((TimelineId::new(), Seq::from_u64(u64::MAX)));
 
+        let key = store.timeline_key(timeline.id()).test_ok();
         let (timelines, hasher) = (&mut store.timelines, &store.hasher);
         let state = timelines.get_mut(&timeline.id()).test_ok();
         assert!(MemoryStore::append_one_to_state(
@@ -8915,6 +9243,7 @@ mod tests {
             hasher.as_ref(),
             None,
             gateway_mode_binding::MemoryGatewayModeStateV1::default().append_mode(),
+            &key,
         )
         .is_err());
         assert!(store
@@ -9615,7 +9944,10 @@ mod tests {
         let snapshot_hash = accepted.snapshot_hash().test_ok();
         let fingerprint = request.fingerprint();
         let valid = store.geographic_cell_dedup[&fingerprint].clone();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_some());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_some());
 
         let consent_key = (
             request.fence().draft().consent_record_id().clone(),
@@ -9626,7 +9958,10 @@ mod tests {
             .remove(&consent_key)
             .test_ok();
         assert!(store.admit(request.clone()).is_err());
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_consent_records
             .insert(consent_key.clone(), consent.clone());
@@ -9639,7 +9974,10 @@ mod tests {
             .geographic_cell_consent_records
             .insert(consent_key.clone(), alternate);
         assert!(store.admit(request.clone()).is_err());
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_consent_records
             .insert(consent_key.clone(), consent);
@@ -9700,47 +10038,59 @@ mod tests {
             .test_ok();
 
         let timeline_state = store.timelines.remove(&timeline.id()).test_ok();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .timelines
             .insert(timeline.id(), timeline_state.clone());
         let mut empty_timeline_state = timeline_state.clone();
         empty_timeline_state.events.clear();
         store.timelines.insert(timeline.id(), empty_timeline_state);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store.timelines.insert(timeline.id(), timeline_state);
 
         let mut bad = valid.clone();
         bad.timeline = TimelineId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.entity = EntityId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.event_id = EventId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.event_seq = Seq::from_u64(event_seq.as_u64() + 1);
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.snapshot_id = AdmissionSnapshotId::new();
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
         bad = valid.clone();
         bad.snapshot_hash = AdmissionSnapshotHash::from_bytes([0xff; 32]);
-        assert!(store.verified_geo_cell_duplicate(&bad).is_none());
+        assert!(store.verified_geo_cell_duplicate(&bad).test_ok().is_none());
 
         let original_event = store.timelines.get(&timeline.id()).test_ok().events[0].clone();
         let mut corrupt_event = original_event.clone();
         corrupt_event.payload_hash = Hash::zero();
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = corrupt_event;
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         assert!(store.admit(request.clone()).test_ok().is_outcome_unknown());
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = original_event.clone();
         let mut corrupt_event = original_event.clone();
         corrupt_event.payload = CanonicalBytes::from_static(b"not-a-geo-cell");
         corrupt_event.payload_hash = store.hasher.hash_payload(&corrupt_event.payload);
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = corrupt_event;
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = original_event.clone();
         let replacement_id = AdmissionSnapshotId::new();
         let replacement_hash = AdmissionSnapshotHash::from_bytes([31; 32]);
@@ -9749,14 +10099,20 @@ mod tests {
         corrupt_event.payload = replacement_payload.clone();
         corrupt_event.payload_hash = store.hasher.hash_payload(&replacement_payload);
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = corrupt_event;
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store.timelines.get_mut(&timeline.id()).test_ok().events[0] = original_event.clone();
 
         let snapshot = store
             .geographic_cell_snapshots
             .remove(&snapshot_id)
             .test_ok();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), snapshot.clone());
@@ -9769,7 +10125,10 @@ mod tests {
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), bad_snapshot);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         let bad_snapshot = AdmissionEntitlementSnapshotV1::new(
             snapshot_id.clone(),
             &request,
@@ -9779,7 +10138,10 @@ mod tests {
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), bad_snapshot);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_snapshots
             .insert(snapshot_id.clone(), snapshot);
@@ -9788,7 +10150,10 @@ mod tests {
             .geographic_cell_links
             .remove(&(timeline.id(), event_id))
             .test_ok();
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), link.clone());
@@ -9797,19 +10162,28 @@ mod tests {
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), bad_link);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         let mut bad_link = link.clone();
         bad_link.snapshot_hash = AdmissionSnapshotHash::from_bytes([0xee; 32]);
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), bad_link);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         let mut bad_link = link.clone();
         bad_link.snapshot_cbor = CanonicalBytes::from_static(b"bad-snapshot");
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), bad_link);
-        assert!(store.verified_geo_cell_duplicate(&valid).is_none());
+        assert!(store
+            .verified_geo_cell_duplicate(&valid)
+            .test_ok()
+            .is_none());
         store
             .geographic_cell_links
             .insert((timeline.id(), event_id), link);
@@ -9823,6 +10197,14 @@ mod tests {
             snapshot_hash,
         );
         assert!(store.verify_geo_cell_event(evidence.clone()).is_ok());
+
+        // A key that can't be used is reported as that, not as bad evidence.
+        let served = store.person_keys.take();
+        assert!(matches!(
+            store.verify_geo_cell_event(evidence.clone()),
+            Err(CoreError::Storage(text)) if text == "there is no person key service"
+        ));
+        store.person_keys = served;
 
         let consent_key = (
             request.fence().draft().consent_record_id().clone(),
@@ -10351,6 +10733,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_verifier_refuses_bytes_the_key_refuses_under_their_own_hash() {
+        let mut fixture = replay_fixture();
+        let altered = CanonicalBytes::from_static(b"not the sealed bytes");
+        let altered_hash = fixture.store.hasher.hash_payload(&altered);
+        let state = fixture.store.state_mut(fixture.timeline).test_ok();
+        state.events[0].payload = altered;
+        state.events[0].payload_hash = altered_hash;
+        assert_replay_validation(
+            fixture.store.verify_v1_event_snapshot_link(
+                fixture.evidence(altered_hash, fixture.snapshot_hash),
+            ),
+        );
+    }
+
+    #[test]
     fn replay_verifier_accepts_only_exact_event_evidence() {
         let mut fixture = replay_fixture();
 
@@ -10368,6 +10765,15 @@ mod tests {
                 fixture.evidence(fixture.event_hash, fixture.snapshot_hash)
             )
             .is_ok());
+        // A key that can't be used is reported as that, not as bad evidence.
+        let served = fixture.store.person_keys.take();
+        assert!(matches!(
+            fixture.store.verify_v1_event_snapshot_link(
+                fixture.evidence(fixture.event_hash, fixture.snapshot_hash)
+            ),
+            Err(CoreError::Storage(text)) if text == "there is no person key service"
+        ));
+        fixture.store.person_keys = served;
         assert_replay_validation(fixture.store.verify_v1_event_snapshot_link(
             fixture.evidence(fixture.event_hash, Hash::from_bytes([0; 32])),
         ));

@@ -296,6 +296,23 @@ impl CounterfactualDependencyReadPortV1 for DryRunSnapshotV1 {
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         page_of(&self.edge_pages, request)
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        let mut captured = self
+            .edge_pages
+            .iter()
+            .filter(|(request, _)| request.scope() == scope)
+            .peekable();
+        captured
+            .peek()
+            .is_some()
+            .then(|| captured.map(|(_, page)| page.items().len()).sum::<usize>())
+            .and_then(|edges| u64::try_from(edges).ok())
+            .ok_or(CounterfactualStoreErrorV1::StorageFailure)
+    }
 }
 
 #[cfg(test)]

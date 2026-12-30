@@ -491,6 +491,14 @@ impl CounterfactualDependencyReadPortV1 for Faulty<'_> {
         self.stored("edge pages")
             .and_then(|()| self.store.read_dependency_edges(request))
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: pos_core::DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.stored("edge pages")
+            .and_then(|()| self.store.count_dependency_edges(scope))
+    }
 }
 
 #[test]
@@ -522,4 +530,28 @@ fn a_failed_read_fails_the_capture_with_its_cause() {
             DryRunSnapshotV1::capture(&port, &history.plan, history.fork, BOUNDS, EPOCH, values);
         assert_eq!(captured.map(drop), Err(expected), "{fails}");
     }
+}
+
+#[test]
+fn a_capture_counts_the_edges_of_a_captured_scope_only() {
+    let history = history(MemoryStore::new());
+    let snapshot = capture(&history);
+    let captured = must(u64::try_from(row_count(&snapshot.edge_pages)));
+    assert!(captured > 0);
+    assert_eq!(
+        snapshot.count_dependency_edges(scope(&history)),
+        Ok(captured)
+    );
+    assert_eq!(
+        history.store.count_dependency_edges(scope(&history)),
+        Ok(captured)
+    );
+    let uncaptured = DependencyReadScopeV1::ParentPrefix {
+        timeline: history.root,
+        through_tick: 0,
+    };
+    assert_eq!(
+        snapshot.count_dependency_edges(uncaptured),
+        Err(CounterfactualStoreErrorV1::StorageFailure)
+    );
 }

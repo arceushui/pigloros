@@ -299,6 +299,14 @@ pub enum ForkReplayAuthorityReadErrorV1 {
     /// The adapter cannot establish the required serialized read.
     #[error("Fork Replay storage is unavailable")]
     StorageUnavailable,
+    /// A person key of the Fork's history is gone, so the Fork reads as
+    /// erased.
+    #[error("Fork Replay history is erased")]
+    Erased,
+    /// The person-key service can't answer for the Fork's history. The store
+    /// itself is sound.
+    #[error("Fork Replay keys are unavailable")]
+    KeyUnavailable,
 }
 
 type ReadResult<T> = Result<T, ForkReplayAuthorityReadErrorV1>;
@@ -763,7 +771,7 @@ impl ForkReplayLineageNodeV1 {
 /// Closed lineage failures; no native values or formatted provenance escape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ForkReplayLineageReadErrorV1 {
-    /// Existing bounded read failure, without changing its four-case contract.
+    /// Existing bounded read failure, without changing its closed cases.
     #[error("Fork Replay lineage read failed")]
     Read(ForkReplayAuthorityReadErrorV1),
     /// The member's installed erasure gate denied Read access.
@@ -893,6 +901,18 @@ impl<'carrier> ReplayEventStagingV1<'carrier> {
         &mut self.0[index]
     }
 
+    /// How many Events the operation holds.
+    #[cfg(feature = "sqlite")]
+    pub(crate) const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The Events pushed after the first `held`.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn after_mut(&mut self, held: usize) -> &mut [pos_core::Event] {
+        &mut self.0[held..]
+    }
+
     pub(crate) fn into_events(self) -> Vec<pos_core::Event> {
         std::mem::take(self.0)
     }
@@ -994,6 +1014,25 @@ pub(crate) const fn gate_error(error: ErasureContainmentErrorV1) -> ForkReplayLi
         ErasureContainmentErrorV1::RecoveryUnavailable => {
             ForkReplayLineageReadErrorV1::ContainmentUnavailable
         }
+    }
+}
+
+/// How a read answers when a history's person key can't be used.
+pub(crate) const fn key_error(error: &pos_core::CoreError) -> ForkReplayLineageReadErrorV1 {
+    match error {
+        pos_core::CoreError::ErasureAccessFrozen => ForkReplayLineageReadErrorV1::AccessFrozen,
+        _ => ForkReplayLineageReadErrorV1::ContainmentUnavailable,
+    }
+}
+
+/// How a read answers when a history's Events can't be opened: a key that is
+/// gone or can't be used reads as erased or unavailable, anything else as
+/// corrupt.
+pub(crate) const fn open_error(error: &pos_core::CoreError) -> ForkReplayLineageReadErrorV1 {
+    match error {
+        pos_core::CoreError::ErasureAccessFrozen
+        | pos_core::CoreError::ErasureContainmentUnavailable => key_error(error),
+        _ => ForkReplayLineageReadErrorV1::Read(ForkReplayAuthorityReadErrorV1::CorruptAuthority),
     }
 }
 

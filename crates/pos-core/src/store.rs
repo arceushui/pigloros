@@ -1543,6 +1543,9 @@ pub fn import_timeline(
 /// [`EventStore::append_committed`], [`EventStore::delete_timeline`], and
 /// [`EventStore::chain_hash_at`] (Memory + `SQLite` do; test stubs may not).
 ///
+/// An owned Timeline that isn't a host one is refused; moving a person's data
+/// to another host is the export route's work.
+///
 /// Forked exports must come from [`export_timeline_own`] (own events + `fork_point` +
 /// `parent_fork_hash`). Logical [`export_timeline`] snapshots of forks are flattened
 /// (no `fork_point`).
@@ -1577,7 +1580,8 @@ pub fn import_timeline_with_id(
         parent_fork_hash,
     } = export;
 
-    ensure_import_events_are_non_geographic(&events).and_then(|()| {
+    ensure_import_keeps_no_owned_identity(&timeline.meta).and_then(|()| {
+        ensure_import_events_are_non_geographic(&events)?;
         if let Some((parent, at_seq)) = timeline.meta.fork_point {
             let expected = parent_fork_hash.ok_or_else(|| {
                 CoreError::Storage(
@@ -1594,6 +1598,18 @@ pub fn import_timeline_with_id(
 
         store.import_committed(timeline.meta, &events)
     })
+}
+
+/// An owned Timeline, unless a host one, is sealed under its owner's key, so
+/// its stored bytes and chain can't move to another store with its ids.
+fn ensure_import_keeps_no_owned_identity(meta: &TimelineMeta) -> Result<(), CoreError> {
+    if meta.owner.is_some() && !crate::fixed_host_timelines().contains(&meta.id) {
+        Err(CoreError::Storage(
+            "an owned Timeline can't be copied with its ids".to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Refuse protected evidence before a generic import creates or mutates a Timeline.
@@ -1825,6 +1841,22 @@ mod tests {
         timeline::{Timeline, TimelineMeta},
     };
     use std::fmt::Debug;
+
+    #[test]
+    fn only_an_owned_timeline_that_is_no_host_one_keeps_its_ids_to_itself() {
+        let owned = TimelineMeta::root_owned("owned", EntityId::new());
+        assert!(matches!(
+            ensure_import_keeps_no_owned_identity(&owned),
+            Err(CoreError::Storage(text)) if text == "an owned Timeline can't be copied with its ids"
+        ));
+        let host = TimelineMeta {
+            id: crate::local_principal_consent_timeline(),
+            ..owned
+        };
+        for copied in [host, TimelineMeta::root("unowned")] {
+            assert!(ensure_import_keeps_no_owned_identity(&copied).is_ok());
+        }
+    }
 
     const EXPORT_DIGEST: crate::ErasureReferenceV1 =
         crate::ErasureReferenceV1::from_digest([201; 32]);

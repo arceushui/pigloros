@@ -6,8 +6,8 @@
 use pos_core::{
     error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
     ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore, KeyIdentityV1,
-    KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1,
-    SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
+    KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyRowV1,
+    ResidentKeyStoreErrorV1, SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -18,7 +18,7 @@ use super::{
 use crate::resident_keys::person::{
     complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
 };
-use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
+use crate::resident_keys::{person_row, ResidentHostV1, ResidentRecordsV1};
 
 /// The resident key record table, created and validated exactly.
 pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTable {
@@ -133,7 +133,13 @@ impl ResidentHostV1 for SqliteStore {
     }
 
     fn timeline_events(&self, timeline: TimelineId) -> Result<Vec<Event>, CoreError> {
-        Self::read_unchecked_on(&self.conn, timeline, SeqRange::all())
+        Self::read_opened_on(
+            &self.conn,
+            &self.sealer(),
+            self.hasher.as_ref(),
+            timeline,
+            SeqRange::all(),
+        )
     }
 }
 
@@ -208,6 +214,16 @@ fn durably<T, E>(
 }
 
 impl SqliteStore {
+    /// The key row of a person on `conn`, inside whatever transaction it holds.
+    pub(crate) fn person_key_row_on(
+        conn: &Connection,
+        person: EntityId,
+        epoch: Option<u64>,
+    ) -> Result<Option<ResidentKeyRowV1>, CoreError> {
+        person_row(&SqliteResidentRecords(conn), person, epoch)
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
     pub(super) fn validate_resident_key_schema(&self) -> Result<(), CoreError> {
         RESIDENT_KEY_SCHEMA_TABLES
             .iter()

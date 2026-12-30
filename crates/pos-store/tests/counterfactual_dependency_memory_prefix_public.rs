@@ -8,18 +8,20 @@
 
 use std::sync::Arc;
 
+use crate::failing_keys::{FailingKeysV1, KeyedStoreV1};
+
 use pos_core::counterfactual_store::test_fixtures::{
-    assert_ok, class_row, collect_rows, draft, err, hash, ok, prefix_scope, request,
-    SeededFactualTickV1,
+    assert_ok, class_row, collect_rows, coord, draft, edge_row, err, hash, ok, prefix_scope,
+    request, SeededFactualTickV1,
 };
 use pos_core::{
     CoreError, CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1,
     DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
-    DependencyPagedRowV1, DependencyReadScopeV1, ErasureContainmentGateV1, Event, EventDraft,
-    FactualCutV1, FactualFoldEventV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, Hash, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
-    MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
+    DependencyPagedRowV1, DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event,
+    EventDraft, FactualCutV1, FactualFoldEventV1, FactualFoldWindowV1, FactualHeadV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, PersonSealErrorV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
+    TimelineMeta, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
 };
 use pos_store::{memory::MemoryStore, EventStore};
 
@@ -540,6 +542,44 @@ fn f8_parent_prefix_reads_stitch_ancestors_through_their_cuts() {
     assert_eq!(ok(edges), Vec::<EdgeRow>::new());
 }
 
+/// A committed Tick of one node that declares `inputs` and has `edges`.
+fn one_node_tick(node: &Coordinate, inputs: Vec<Hash>, edges: Vec<EdgeRow>) -> SeededFactualTickV1 {
+    let class = RecordedDependencyClassV1::EndogenousRecomputed;
+    let held = class_row(node.clone(), class, COMMITTED, inputs);
+    let seq = Seq::from_u64(node.tick());
+    SeededFactualTickV1 {
+        record: ok(TickRecord::try_new(
+            node.tick(),
+            COMMITTED,
+            vec![held],
+            edges,
+        )),
+        first_seq: seq,
+        last_seq: seq,
+        event_nodes: Vec::new(),
+    }
+}
+
+#[test]
+fn f8_the_edge_count_of_a_prefix_stops_at_the_requested_tick() {
+    let mut store = lineage().store;
+    let root = ok(store.create_timeline("edge-root")).id();
+    let events: Vec<EventDraft> = (0..2).map(draft).collect();
+    assert_ok(store.append(root, &events));
+    let source = coord(1, "p", 71);
+    let consumer = coord(2, "p", 72);
+    let first = one_node_tick(&source, Vec::new(), Vec::new());
+    let edges = vec![edge_row(&consumer, &source)];
+    let second = one_node_tick(&consumer, vec![source.artifact_digest()], edges);
+    assert_ok(store.seed_factual_prefix(root, &[first, second]));
+    for (through, expected) in [(1, 0), (2, 1), (9, 1)] {
+        let scope = prefix_scope(root, through);
+        assert_eq!(ok(store.count_dependency_edges(scope)), expected);
+        let listed = ok(collect_edges(&store, scope, 3));
+        assert_eq!(u64::try_from(listed.len()), Ok(expected));
+    }
+}
+
 /// The case of a deleted ancestor under a live Fork is unreachable on Memory,
 /// which refuses to delete a Timeline while Forks of it exist, so Timelines are
 /// deleted leaf first here.
@@ -671,4 +711,30 @@ fn f8_paging_resumes_after_a_cursor_inside_an_ancestor_segment() {
         assert_eq!(page.items(), &rest[..rest.len().min(limit)]);
         assert_eq!(page.next().is_some(), rest.len() > limit);
     }
+}
+
+#[test]
+fn a_prefix_tick_of_an_owned_timeline_is_sealed_as_generation_zero() {
+    let keys = Arc::new(FailingKeysV1::new(
+        usize::MAX,
+        PersonSealErrorV1::Unavailable,
+    ));
+    let mut store = MemoryStore::new();
+    store.set_keys(keys.clone());
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    assert_ok(store.bind_erasure_gate(gate));
+    let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    let events: Vec<EventDraft> = (0..4).map(draft).collect();
+    assert_ok(store.append(root, &events));
+
+    assert_ok(store.seed_factual_prefix(root, &[seeded_tick(ROOT_LANE, 1, OWNER_A, 2, 4)]));
+
+    let ticks: Vec<_> = keys
+        .sealings()
+        .into_iter()
+        .filter(|(table, _)| table == "tick")
+        .map(|(_, key)| key)
+        .collect();
+    assert_eq!(ticks, [vec![0]]);
 }

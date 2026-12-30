@@ -1,5 +1,6 @@
 //! The test key service and the ways to set a key service on a store.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use pos_core::{
@@ -68,10 +69,11 @@ const fn tick_row(table: PersonTickTableV1, position: u64) -> PersonTickRowRefV1
 fn session_of(
     service: &dyn PersonSealPortV1,
     person: EntityId,
-) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
+) -> Result<Rc<dyn PersonSealSessionV1>, PersonSealErrorV1> {
     service
         .person_key(person, None, None)
         .and_then(|key| service.lend(&key))
+        .map(Rc::from)
 }
 
 fn row(epoch: u64, state: ResidentKeyStateV1) -> ResidentKeyRowV1 {
@@ -160,7 +162,7 @@ fn the_rows_of_a_tick_open_under_its_salt() -> TestResult {
 
     let salt = writer.salt();
     assert_eq!(session.seal_tick(&tick())?.salt(), salt);
-    let reader = session.open_tick(&tick(), &salt)?;
+    let reader = Rc::clone(&session).open_tick(&tick(), &salt)?;
     assert_eq!(reader.open(&node, &sealed_node)?.as_slice(), b"node");
     assert_eq!(reader.open(&edge, &sealed_edge)?.as_slice(), b"edge");
     assert_eq!(
@@ -214,7 +216,7 @@ fn what_does_not_fit_the_key_is_refused() -> TestResult {
     assert_eq!(nobody.room_request_mac(&[6; 32]).err(), refused);
     assert_eq!(nobody.seal_tick(&tick()).err(), refused);
     assert_eq!(
-        nobody
+        Rc::clone(&nobody)
             .open_tick(&tick(), &PersonRecordSaltV1::from_stored_bytes([7; 32]))
             .err(),
         refused

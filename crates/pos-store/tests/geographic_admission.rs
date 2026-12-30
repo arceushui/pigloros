@@ -6,16 +6,21 @@ use std::{
     },
 };
 
+use crate::failing_keys::{fails_whole, fails_whole_with, KeyedStoreV1};
 use pos_core::{
     geo_admission::{
-        GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
-        GeoLocationAdmissionStore,
+        GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionLinkV1,
+        GeoLocationAdmissionRequestV1, GeoLocationAdmissionStore, GeoLocationReplayEvidenceV1,
+        GeoLocationReplayVerifier,
     },
     AdmissionClock, CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventStore,
-    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Seq, Timeline, TimelineId,
-    TimelineMeta, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
+    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, PersonKeyColumnV1, PersonRecordRefV1,
+    PersonSealErrorV1, Seq, Timeline, TimelineId, TimelineMeta, WallTime,
+    APPEND_IDENTITY_RETENTION_MICROS,
 };
 use pos_store::memory::MemoryStore;
+use pos_store::person_seal::PersonSealerV1;
+use pos_store::person_seal_test_support::initial_person_keys;
 use pos_store::sqlite::SqliteStore;
 
 trait TestValueExt<T> {
@@ -785,6 +790,28 @@ fn sqlite_expired_geographic_dedup_allows_one_new_admission() {
     assert_expired_dedup_allows_one_new_admission(&mut store);
 }
 
+/// An identity has expired at the very moment of its expiry.
+fn expiry_moment_clock() -> SequenceClock {
+    SequenceClock::new([
+        WallTime::from_micros(1),
+        WallTime::from_micros(APPEND_IDENTITY_RETENTION_MICROS.saturating_add(1)),
+    ])
+}
+
+#[test]
+fn memory_geographic_dedup_has_expired_at_its_expiry_moment() {
+    let clock = Box::new(expiry_moment_clock());
+    let mut store = MemoryStore::with_clock(clock).with_unbound_open_gate_for_test();
+    assert_expired_dedup_allows_one_new_admission(&mut store);
+}
+
+#[test]
+fn sqlite_geographic_dedup_has_expired_at_its_expiry_moment() {
+    let clock = Box::new(expiry_moment_clock());
+    let store = SqliteStore::open_with_clock(":memory:", clock);
+    assert_expired_dedup_allows_one_new_admission(&mut gated(store.test_ok()));
+}
+
 #[test]
 fn memory_replaced_geographic_fence_rejects_stale_epoch() {
     assert_replaced_fence_rejects_stale_epoch(
@@ -827,16 +854,29 @@ fn sqlite_rejects_invalid_or_unreadable_geographic_dedup_records() {
         .test_ok()
         .is_accepted());
     let inspection = rusqlite::Connection::open(path).test_ok();
-    inspection
-        .execute_batch("PRAGMA ignore_check_constraints = ON")
+    // A sealed intent of one byte, under the Timeline's own key: the record
+    // of one value is a CBOR array that holds one byte string.
+    let fingerprint: Vec<u8> = inspection
+        .query_row(
+            "SELECT fingerprint FROM geographic_admission_dedup",
+            [],
+            |row| row.get(0),
+        )
         .test_ok();
+    let key = PersonSealerV1::new(initial_person_keys())
+        .sqlite_timeline_key(&inspection, timeline.id())
+        .test_ok();
+    let row_key = [PersonKeyColumnV1::Blob(&fingerprint)];
+    let record = PersonRecordRefV1 {
+        timeline: timeline.id(),
+        table: "geographic_admission_dedup",
+        row_key: &row_key,
+    };
+    let short = key.seal_record(&record, &[0x81, 0x41, 0x01]).test_ok();
     inspection
         .execute(
-            "UPDATE geographic_admission_dedup SET intent = ?1 WHERE fingerprint = ?2",
-            rusqlite::params![
-                vec![1_u8],
-                admission.fingerprint().as_owner_keyed_bytes().as_slice()
-            ],
+            "UPDATE geographic_admission_dedup SET sealed = ?1",
+            rusqlite::params![short],
         )
         .test_ok();
     assert!(store
@@ -957,4 +997,113 @@ fn sqlite_rejects_an_orphaned_geographic_snapshot_before_deduplication() {
         error,
         pos_core::CoreError::GeographicAdmissionValidationFailed
     ));
+}
+
+/// A key service that stops at any step of an admission, or of its repeat,
+/// leaves the Timeline as it was.
+fn assert_admissions_fail_whole<S>(mut store: S)
+where
+    S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore + KeyedStoreV1,
+{
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "stopping-keys", entity).id();
+    pair_state(&mut store, timeline, entity, initial_admission_state());
+    let head = |store: &S| -> Result<Seq, Box<dyn std::error::Error>> {
+        Ok(store.protected_logical_head(timeline)?)
+    };
+    let admit =
+        |store: &mut S| store.admit_geo_location(request(timeline, entity, ([4; 32], [5; 32])));
+    for expected in [Seq::from_u64(1), Seq::from_u64(1)] {
+        let (_, refused) = fails_whole(&mut store, head, admit).test_ok();
+        assert!(!refused.is_empty());
+        assert_eq!(head(&store).test_ok(), expected);
+    }
+}
+
+#[test]
+fn a_memory_admission_fails_whole_when_the_key_service_stops() {
+    assert_admissions_fail_whole(MemoryStore::new());
+}
+
+#[test]
+fn a_sqlite_admission_fails_whole_when_the_key_service_stops() {
+    assert_admissions_fail_whole(SqliteStore::open_in_memory().test_ok());
+}
+
+/// A key that is destroyed, or a service that is down, at any step of a replay
+/// check is answered as such and never as bad evidence. Sealed bytes that the
+/// key refuses to open are bad evidence.
+fn assert_replay_checks_report_key_failures<S>(mut store: S)
+where
+    S: EventStore
+        + GeoLocationAdmissionStore
+        + GeoLocationReplayVerifier
+        + OwnTracksEnrollmentStore
+        + KeyedStoreV1,
+{
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "replay-keys", entity).id();
+    pair_state(&mut store, timeline, entity, initial_admission_state());
+    let admitted = request(timeline, entity, ([4; 32], [5; 32]));
+    let snapshot = admitted.snapshot().clone();
+    let payload_hash = pos_crypto::chain::hash_payload(admitted.payload());
+    let accepted = store.admit_geo_location(admitted).test_ok();
+    let event = accepted.event_id().test_ok();
+    let seq = accepted.event_seq().test_ok();
+    let link = GeoLocationAdmissionLinkV1::for_snapshot(timeline, event, seq, &snapshot);
+    let evidence = GeoLocationReplayEvidenceV1::new(
+        timeline,
+        event,
+        seq,
+        payload_hash,
+        pos_crypto::chain::hash_payload(link.snapshot_cbor()),
+    );
+    let head = |store: &S| -> Result<Seq, Box<dyn std::error::Error>> {
+        Ok(store.protected_logical_head(timeline)?)
+    };
+    for (failure, expected) in [
+        (
+            PersonSealErrorV1::Unavailable,
+            CoreError::ErasureContainmentUnavailable,
+        ),
+        (
+            PersonSealErrorV1::KeyNotActive,
+            CoreError::ErasureAccessFrozen,
+        ),
+    ] {
+        let verify = |store: &mut S| store.verify_v1_event_snapshot_link(evidence);
+        let ((), refused) = fails_whole_with(&mut store, failure, head, verify).test_ok();
+        assert!(!refused.is_empty());
+        for error in &refused {
+            assert_eq!(
+                std::mem::discriminant(error),
+                std::mem::discriminant(&expected),
+                "{error:?}"
+            );
+        }
+    }
+    // The last use of the key opens the Event.
+    let verify = |store: &mut S| store.verify_v1_event_snapshot_link(evidence);
+    let refusal = PersonSealErrorV1::Refused;
+    let ((), refused) = fails_whole_with(&mut store, refusal, head, verify).test_ok();
+    assert!(matches!(
+        refused.last(),
+        Some(CoreError::GeographicAdmissionValidationFailed)
+    ));
+}
+
+#[test]
+fn a_memory_replay_check_reports_a_key_failure() {
+    assert_replay_checks_report_key_failures(MemoryStore::new());
+}
+
+#[test]
+fn a_sqlite_replay_check_reports_a_key_failure() {
+    assert_replay_checks_report_key_failures(SqliteStore::open_in_memory().test_ok());
 }

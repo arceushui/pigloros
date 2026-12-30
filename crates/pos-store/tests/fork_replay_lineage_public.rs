@@ -6,7 +6,7 @@ use pos_core::{
     trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1},
     CanonicalBytes, EntityId, ErasureContainmentGateV1, ErasureInventoryPersistencePortV1,
     ErasureProtectedEffectDispositionV1, EventDraft, EventReadBounds, EventStore, Kind, Seq,
-    SeqRange, TimelineId,
+    SeqRange, TimelineId, TimelineMeta,
 };
 use pos_store::{
     memory::MemoryStore, sqlite::SqliteStore, ForkReplayAuthorityReadErrorV1 as ReadError,
@@ -724,4 +724,51 @@ fn native_gate_denials<
 fn real_native_gate_denials_keep_both_closed_mappings_on_both_adapters() -> TestResult {
     native_gate_denials(|| Ok(MemoryStore::new()), 49 + 16 + 16)?;
     native_gate_denials(|| Ok(SqliteStore::open(":memory:")?), 3 * 26 + 49 + 16 + 16)
+}
+
+/// The probes see only the sealed lengths, so a read holds every opened
+/// segment to its payload and total bounds again.
+#[test]
+fn a_sealed_replay_read_bounds_the_opened_payloads() -> TestResult {
+    let mut store = SqliteStore::open(":memory:")?;
+    bind(&mut store)?;
+    let meta = TimelineMeta::root_owned("sealed replay root", EntityId::new());
+    let root = store.create_timeline_with_meta(meta)?.id();
+    let draft = |payload| EventDraft::new(EntityId::new(), Kind::new("x"), payload);
+    drop(store.append(root, &[draft(CanonicalBytes::from_static(b"one"))])?);
+    let child = store
+        .fork(root, Seq::from_u64(1), "sealed replay child")?
+        .id();
+    drop(store.append(child, &[draft(CanonicalBytes::from_static(b"kid"))])?);
+    let whole = Ok(vec![b"one".to_vec(), b"kid".to_vec()]);
+    let refused = Err(Error::Read(ReadError::BoundsExceeded));
+    let interval = store.begin_protected_effect_interval()?;
+    for (payload_bytes, total_bytes, expected) in
+        [(3, 8, whole), (2, 8, refused.clone()), (3, 7, refused)]
+    {
+        let bounds = EventReadBounds::new_with_total_bytes_and_elapsed(
+            payload_bytes,
+            1,
+            1,
+            2,
+            total_bytes,
+            1_000_000,
+        );
+        let limits = ForkReplayReadLimitsV1::new(8, 32, 256, 16_384, 1_000_000)?;
+        let mut clock = ScriptedGuardMonotonicSourceV1::new([Duration::ZERO]);
+        let start = clock.mark();
+        let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
+        let read = store
+            .read_fork_replay_events(child, SeqRange::all(), bounds, &mut budget)
+            .map(|events| {
+                let payloads = events.iter().map(|event| event.payload.as_slice().to_vec());
+                payloads.collect::<Vec<_>>()
+            });
+        assert_eq!(read, expected, "{payload_bytes} {total_bytes}");
+    }
+    store.finish_protected_effect_interval(
+        interval,
+        ErasureProtectedEffectDispositionV1::Rollback,
+    )?;
+    Ok(())
 }

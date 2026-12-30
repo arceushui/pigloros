@@ -220,6 +220,8 @@ impl ForkReplayAuthorityReadPortV1 for SqliteStore {
             crate::ForkManifestPublicationErrorV1::StorageIndeterminate => {
                 Error::StorageUnavailable
             }
+            crate::ForkManifestPublicationErrorV1::Unavailable => Error::KeyUnavailable,
+            crate::ForkManifestPublicationErrorV1::Erased => Error::Erased,
             _ => Error::CorruptAuthority,
         })?;
         ForkReplayAuthorityEvidenceV1::from_committed(*requirement, &committed, budget)

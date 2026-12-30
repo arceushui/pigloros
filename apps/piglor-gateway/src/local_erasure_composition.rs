@@ -59,7 +59,7 @@ use std::{
 };
 
 use pos_core::{
-    ErasureHostErrorV1, ErasureReferenceV1, LocalErasureBundleV1, OwnerIdV1,
+    ErasureHostErrorV1, ErasureReferenceV1, LocalErasureBundleV1, OwnerIdV1, PersonSealPortV1,
     ResidentKeyStoreErrorV1, WallTime,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
@@ -351,8 +351,10 @@ impl LocalErasureServeV1 {
     /// recovered and bound and before anything sweeps its store: a refused
     /// start changes nothing more.
     ///
-    /// The host is then given its key file step. A closed composition and a
-    /// host without resident keys hold none.
+    /// The host is then given its key file step, and its store the service
+    /// that holds person keys. A closed composition and a host without
+    /// resident keys hold none, and the store is told so. A caller does this
+    /// before it rebuilds the claims of running Forks.
     ///
     /// # Errors
     /// Returns the [`ResidentServeErrorV1`] that refuses startup.
@@ -362,7 +364,13 @@ impl LocalErasureServeV1 {
     ) -> Result<Self, ResidentServeErrorV1> {
         let held = self.resident.take().map(|source| source.hold(host));
         self.keys = held.transpose()?.flatten();
-        Ok(self)
+        let service = self
+            .keys
+            .clone()
+            .map(|keys| keys as Arc<dyn PersonSealPortV1>);
+        host.serve_person_keys(service)
+            .or(Err(ResidentServeErrorV1::Store))
+            .map(|()| self)
     }
 
     /// After the host is recovered, bound and holds its resident keys, run the
@@ -403,6 +411,14 @@ impl LocalErasureStartV1 {
 pub struct LocalErasureTriggerV1(Arc<Notify>, Option<Arc<ResidentKeysV1>>);
 
 impl LocalErasureTriggerV1 {
+    /// A trigger without a driver that only hands a test's `keys` to the
+    /// routes.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn of_keys_for_test(keys: Arc<ResidentKeysV1>) -> Self {
+        Self(Arc::default(), Some(keys))
+    }
+
     /// Report a new erasure admission.
     pub fn admitted(&self) {
         self.0.notify_one();

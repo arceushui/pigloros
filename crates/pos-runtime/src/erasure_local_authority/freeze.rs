@@ -45,6 +45,23 @@ use ErasureInventoryCategoryV1::{Artifact, Backup, Key, Replica};
 /// The request-local freeze position (ADR-136 §6).
 pub(super) const LOCAL_FREEZE_POSITION: u64 = 1;
 
+/// `CA("ELHR1", [store_identity])`, the target artifact of the one
+/// `host-record` obligation of a request.
+fn host_record_target(store: ErasureReferenceV1) -> ErasureReferenceV1 {
+    store_tagged(b"ELHR1", store)
+}
+
+/// `CA(tag, [store_identity])`.
+fn store_tagged(tag: &[u8], store: ErasureReferenceV1) -> ErasureReferenceV1 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag);
+    // The domain separator, then the head of the canonical CBOR array of one
+    // 32-byte string.
+    hasher.update(&[0, 0x81, 0x58, 0x20]);
+    hasher.update(&store.digest());
+    ErasureReferenceV1::from_digest(*hasher.finalize().as_bytes())
+}
+
 /// The absent key or artifact component of a target (ADR-136 amendment,
 /// target identity). Real ARD1 and key digests are domain hashes and are
 /// never zero.
@@ -292,7 +309,19 @@ impl LocalErasureAuthorityV1 {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(ShortfallV1::from)
-                        .and_then(|cells| extend_bounded(&mut closure, cells))
+                        .and_then(|mut cells| {
+                            // The one target that stands for the records about
+                            // the person that stay on host Timelines.
+                            cells.extend(private.then(|| {
+                                let digest = host_record_target(store);
+                                (
+                                    target(TimelineReplay, digest, NO_COMPONENT),
+                                    Artifact,
+                                    "host-record",
+                                )
+                            }));
+                            extend_bounded(&mut closure, cells)
+                        })
                 })
                 .and_then(|()| {
                     Self::revision_cells(view, (actor, subject), private, store, target)
@@ -1347,6 +1376,18 @@ mod tests {
             ErasureErrorV1::from(ShortfallV1::Failed(ErasureErrorV1::Unauthorized)),
             ErasureErrorV1::Unauthorized
         );
+    }
+
+    #[test]
+    fn the_host_record_target_is_a_tagged_digest_of_the_store() -> TestResult {
+        let store = ErasureReferenceV1::from_digest([0x04; 32]);
+        // The same rule as pos-core's store target.
+        assert_eq!(
+            store_tagged(b"ELST1", store),
+            local_erasure_store_target_v1(store)?
+        );
+        assert_ne!(host_record_target(store), store_tagged(b"ELST1", store));
+        Ok(())
     }
 
     #[test]

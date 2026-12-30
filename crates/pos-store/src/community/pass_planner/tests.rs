@@ -31,7 +31,7 @@ use pos_core::community_lifecycle::{
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
     AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, Event,
-    EventDraft, Kind, Seq,
+    EventDraft, Kind, Seq, TimelineMeta,
 };
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -1094,9 +1094,14 @@ fn source_catalogue() -> Fallible<CommunitySourceCatalogueV1<'static>> {
 
 /// A root Timeline with `events` Events on a fresh Memory store.
 fn history_store(events: usize) -> Fallible<(MemoryStore, TimelineId)> {
+    history_store_of(TimelineMeta::root("root"), events)
+}
+
+/// [`history_store`] for the root that `meta` describes.
+fn history_store_of(meta: TimelineMeta, events: usize) -> Fallible<(MemoryStore, TimelineId)> {
     let mut store = MemoryStore::new();
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let root = store.create_timeline("root")?.id();
+    let root = store.create_timeline_with_meta(meta)?.id();
     let drafts: Vec<EventDraft> = (0..events)
         .map(|index| {
             EventDraft::new(
@@ -1112,7 +1117,13 @@ fn history_store(events: usize) -> Fallible<(MemoryStore, TimelineId)> {
 
 /// The history's domain, its root and the root's whole stored prefix.
 fn history(events: usize) -> Fallible<(MemoryCommunityDomainV1, TimelineId, Vec<Event>)> {
-    let (store, root) = history_store(events)?;
+    history_over(history_store(events)?)
+}
+
+/// The domain over a store's root and the root's whole stored prefix.
+fn history_over(
+    (store, root): (MemoryStore, TimelineId),
+) -> Fallible<(MemoryCommunityDomainV1, TimelineId, Vec<Event>)> {
     let range = SeqRange {
         from: Seq::from_u64(1),
         to: Some(store.logical_head(root)?),
@@ -1162,6 +1173,37 @@ pub(in crate::community) fn minted_sources(
             &CommunityObservationMaterializationV1::new(&SEAL, observation_input(root, &stored)),
         )
         .map_err(Into::into)
+    })
+}
+
+/// The check folds the chain over the stored bytes, so it passes where those
+/// are sealed, and it refuses a row whose payload hash differs.
+#[test]
+fn an_owned_history_is_checked_over_its_stored_bytes() -> Fallible<()> {
+    static SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
+    let catalogue = source_catalogue()?;
+    let meta = TimelineMeta::root_owned("root", EntityId::new());
+    let (domain, root, stored) = history_over(history_store_of(meta, 2)?)?;
+    let mut changed = stored.clone();
+    changed[1].payload_hash = Hash::from_bytes([9; 32]);
+    with_minted_profile(catalogue.digest(), |profile| {
+        for (events, accepted) in [(&stored, true), (&changed, false)] {
+            let prepared = prepare_community_observation_v1(
+                &domain,
+                CommunityObservationInstallationV1 {
+                    profile,
+                    source_catalogue: catalogue,
+                    observation_schema_id: ENCODER,
+                },
+                CommunityObservationPassV1 {
+                    generation: G,
+                    reservation_operation_id: [0x30; 16],
+                },
+                &CommunityObservationMaterializationV1::new(&SEAL, observation_input(root, events)),
+            );
+            assert_eq!(prepared.is_ok(), accepted);
+        }
+        Ok(())
     })
 }
 

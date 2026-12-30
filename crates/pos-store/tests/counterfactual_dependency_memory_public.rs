@@ -17,7 +17,7 @@ use pos_core::counterfactual_store::test_fixtures::{
     assert_ok, class_row, collect_rows, coord, coord_at, draft, edge_row as edge, err, facts,
     fork_scope, frontier_frame, hash, hash_field, id_field, indexed_hash, invalidation_frame,
     invalidation_middle, ok, prefix_scope, provisional_row, record_of as record, request,
-    typed_draft, uint,
+    typed_draft, uint, wide_record,
 };
 use pos_core::{
     CounterfactualBasisV1, CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
@@ -230,6 +230,8 @@ fn edges_of(records: &[TickRecord]) -> Vec<EdgeRow> {
 fn assert_recorded(store: &MemoryStore, scope: Scope, records: &[TickRecord]) {
     assert_eq!(ok(collect_nodes(store, scope, 3)), nodes_of(records));
     assert_eq!(ok(collect_edges(store, scope, 3)), edges_of(records));
+    let counted = ok(store.count_dependency_edges(scope));
+    assert_eq!(usize::try_from(counted).ok(), Some(edges_of(records).len()));
 }
 
 fn committed(
@@ -292,6 +294,22 @@ fn c1_a_record_commits_with_the_tick_and_reads_return_it() {
     assert_eq!(later, Ok(CounterfactualTickOutcomeV1::Committed { head }));
     assert_eq!(seqs(store, fork), vec![1, 2, 3, 4]);
     assert_recorded(store, fork_scope(fork, 1), &[tick_17(), tick_18()]);
+}
+
+#[test]
+fn c1_edges_in_more_than_one_block_are_read_the_same_at_any_page_size() {
+    let mut fixture = published();
+    let fork = fixture.fork;
+    let store = &mut fixture.store;
+    let wide = wide_record(FIRST_TICK);
+    committed(store, &command(fork, 1, 0), &wide);
+    let scope = fork_scope(fork, 1);
+
+    assert_eq!(ok(store.count_dependency_edges(scope)), 600);
+    for limit in [7, 255, 256, 257, 1_024] {
+        let edges = ok(collect_edges(store, scope, limit));
+        assert_eq!(edges, wide.edges(), "{limit}");
+    }
 }
 
 #[test]
@@ -1053,6 +1071,32 @@ fn c10_a_cursor_between_rows_resumes_at_the_next_row() {
 
     assert_eq!(read.items(), &expected[500..503]);
     assert_eq!(read.next(), Some(&expected[502].cursor()));
+}
+
+#[test]
+fn c10_a_cursor_naming_no_edge_of_its_node_resumes_after_the_smaller_sources() {
+    let mut fixture = published();
+    let consumer = coord(FIRST_TICK, "a", 1);
+    let nodes = vec![provisional_row(consumer.clone(), vec![hash(50), hash(60)])];
+    let edges = vec![
+        edge(&consumer, &coord(10, "w", 50)),
+        edge(&consumer, &coord(10, "x", 60)),
+    ];
+    let two = record(FIRST_TICK, nodes, edges);
+    let first = command(fixture.fork, 1, 0);
+    committed(&mut fixture.store, &first, &two);
+    let between = ok(DependencyPageCursorV1::try_new(
+        FIRST_TICK,
+        0,
+        "a".to_owned(),
+        0,
+        Some(hash(55)),
+    ));
+
+    let page = request(fork_scope(fixture.fork, 1), Some(between), 5);
+    let read = ok(fixture.store.read_dependency_edges(&page));
+
+    assert_eq!(read.items(), &edges_of(&[two])[1..]);
 }
 
 #[test]

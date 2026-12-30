@@ -3,6 +3,8 @@
 //! A revision or seal commit of a subject is refused while one of the
 //! subject's erasure requests holds it at or past its access freeze. The fence
 //! is derived from the installed inventory on every commit and stores nothing.
+//! The same fence refuses a new Timeline of the subject while their person key
+//! is still there.
 //!
 //! A store keeps the content of each revision and seal encrypted under its
 //! subject's person key. This port encrypts new content and opens a stored
@@ -24,7 +26,10 @@ use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::subject_key::subject_owner_id;
 use zeroize::Zeroizing;
 
-use super::{ErasureCommandSenderV1, ErasureHostErrorV1, LocalErasurePreparationV1};
+use super::{
+    person_data::person_keys_destroyed, ErasureCommandSenderV1, ErasureHostErrorV1,
+    LocalErasurePreparationV1,
+};
 use crate::erasure_authority_view::ErasureAuthorityReadViewV1;
 
 /// A person and epoch with the key id of their person key, none for a key
@@ -346,22 +351,6 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
             })
     }
 
-    /// The fence read for `actor`'s subject. An installed inventory with no
-    /// request at or past its freeze cannot fence anyone, so no authority
-    /// view is built for it.
-    fn read_fence(
-        &mut self,
-        preparation: &dyn LocalErasurePreparationV1,
-        actor: EntityId,
-    ) -> Result<bool, ErasureHostErrorV1> {
-        let (_, _, installed) = self.sender.host.ready_state()?;
-        if !installed.states().any(|state| is_frozen(state.lifecycle())) {
-            return Ok(false);
-        }
-        self.sender
-            .with_local_view(installed, |view| subject_fenced(preparation, view, actor))
-    }
-
     /// The fence on `actor`'s subject: `SubjectFrozen` when it holds, and
     /// `Unavailable` when it cannot be read. Only a Local composition binds
     /// a submission, and only it admits erasure requests of a Gateway
@@ -376,11 +365,62 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
         else {
             return Ok(());
         };
-        match self.read_fence(preparation.as_ref(), actor) {
+        match self.sender.subject_fence(preparation.as_ref(), actor) {
             Ok(false) => Ok(()),
             Ok(true) => Err(GatewayRevisionErrorV1::SubjectFrozen),
             Err(_) => Err(GatewayRevisionErrorV1::Unavailable),
         }
+    }
+}
+
+impl ErasureCommandSenderV1<'_> {
+    /// The fence read for `actor`'s subject. An installed inventory with no
+    /// request at or past its freeze cannot fence anyone, so no authority
+    /// view is built for it.
+    fn subject_fence(
+        &mut self,
+        preparation: &dyn LocalErasurePreparationV1,
+        actor: EntityId,
+    ) -> Result<bool, ErasureHostErrorV1> {
+        let (_, _, installed) = self.host.ready_state()?;
+        if !installed.states().any(|state| is_frozen(state.lifecycle())) {
+            return Ok(false);
+        }
+        self.with_local_view(installed, |view| subject_fenced(preparation, view, actor))
+    }
+
+    /// `Conflict` from the freeze of `owner`'s erasure until their person key
+    /// is destroyed: a new Timeline would take that key and be lost with it.
+    /// Only a Local composition admits an erasure of a Gateway subject.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::Conflict`] as above, else the payload-free error
+    /// of a fence or key registry that cannot be read.
+    pub(super) fn refuse_fenced_owner(
+        &mut self,
+        owner: EntityId,
+    ) -> Result<(), ErasureHostErrorV1> {
+        self.host
+            .local_submission
+            .as_ref()
+            .map(|binding| binding.preparation.clone())
+            .map_or(Ok(false), |preparation| {
+                self.subject_fence(preparation.as_ref(), owner)
+            })
+            .and_then(|fenced| {
+                if fenced {
+                    self.host
+                        .store
+                        .host_store_ref()
+                        .load_key_registry()
+                        .ok()
+                        .ok_or(ErasureHostErrorV1::AdapterFailure)
+                        .map(|registry| person_keys_destroyed(registry.as_ref(), owner))
+                } else {
+                    Ok(true)
+                }
+            })
+            .and_then(|open| open.then_some(()).ok_or(ErasureHostErrorV1::Conflict))
     }
 }
 

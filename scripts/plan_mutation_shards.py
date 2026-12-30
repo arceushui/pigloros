@@ -2,8 +2,9 @@
 """Split the mutants the diff selects into shards of single-package runs.
 
 A shard's unmutated baseline tests every package it mutates under one per-test
-timeout, so each cargo-mutants run takes a slice of exactly one package. A shard
-may hold runs of several packages. `plan` publishes the mutant total and digest,
+timeout, so each cargo-mutants run takes a slice of exactly one package. A slice
+takes every nth mutant, so that a file whose mutants are all slow to test is
+spread over the package's slices. A shard may hold runs of several packages. `plan` publishes the mutant total and digest,
 the shard count and the matrix. `verify` lets a shard confirm, with the same
 listing command, that it cuts the planned mutants, and writes its package
 slices. Anything this script does not recognise is an error.
@@ -87,18 +88,18 @@ def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int
         return []
     slices = dict.fromkeys(counts, 1)
 
-    def size(package: str) -> int:
-        """Mutants in the package's largest slice, as cargo-mutants cuts it."""
-        return (counts[package] + slices[package] - 1) // slices[package]
+    def size(package: str, index: int = 0) -> int:
+        """Mutants in one slice, the largest by default, as round-robin cuts it."""
+        return len(range(index, counts[package], slices[package]))
 
     best_load, best_units = None, []
     while True:
         units = [
             (
-                RUN_WEIGHT + min(size(package), count - index * size(package)),
+                RUN_WEIGHT + size(package, index),
                 package, index, slices[package],
             )
-            for package, count in counts.items()
+            for package in counts
             for index in range(slices[package])
         ]
         load = spread(units, MAX_SHARDS)[0]

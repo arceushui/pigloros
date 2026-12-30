@@ -1,5 +1,6 @@
 use std::{fmt::Write as _, sync::Arc};
 
+use pos_core::counterfactual_dependency::encode_row_values_v1;
 use pos_core::counterfactual_store::test_fixtures::{
     draft, facts, frontier_frame, hash, hash_field, id_field, invalidation_frame,
     invalidation_middle, uint,
@@ -449,7 +450,7 @@ fn held_after(sql: &str) -> Result<HeldMemberV1, WriteRefusalV1> {
 fn an_erased_parent_is_asked_before_the_records() {
     let (_directory, mut fixture) = changed(
         "DROP TRIGGER counterfactual_artifacts_immutable;
-         UPDATE counterfactual_artifacts SET artifact_bytes = x'00'",
+         UPDATE counterfactual_artifacts SET sealed = x'00'",
     );
     assert_eq!(fixture.held(0), Ok(HeldMemberV1::Lost));
     fixture.sources.host.freeze_timeline_for_test(parent());
@@ -471,7 +472,7 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
         "DROP TRIGGER counterfactual_artifacts_immutable;
          UPDATE counterfactual_artifacts SET generation = 5",
         "DROP TRIGGER counterfactual_artifacts_immutable;
-         UPDATE counterfactual_artifacts SET artifact_bytes = x'00'",
+         UPDATE counterfactual_artifacts SET sealed = x'00'",
     ];
     for sql in statements {
         assert_eq!(held_after(sql), Ok(HeldMemberV1::Lost), "{sql}");
@@ -480,13 +481,14 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
 
 #[test]
 fn another_frontier_stored_under_the_receipt_digest_is_lost() {
+    // The parent has no owner, so a row's record holds its values as they are.
     let mut other = String::new();
-    for byte in frontier_of([0x43; 32]) {
+    for byte in encode_row_values_v1(&[&frontier_of([0x43; 32])]) {
         must(write!(other, "{byte:02x}"));
     }
     let sql = format!(
         "DROP TRIGGER counterfactual_artifacts_immutable;
-         UPDATE counterfactual_artifacts SET artifact_bytes = x'{other}'"
+         UPDATE counterfactual_artifacts SET sealed = x'{other}'"
     );
     assert_eq!(held_after(&sql), Ok(HeldMemberV1::Lost));
 }
@@ -494,7 +496,7 @@ fn another_frontier_stored_under_the_receipt_digest_is_lost() {
 #[test]
 fn a_read_that_may_pass_is_refused() {
     let sql = "DROP TRIGGER counterfactual_artifacts_immutable;
-               UPDATE counterfactual_artifacts SET artifact_bytes = 7";
+               UPDATE counterfactual_artifacts SET sealed = 7";
     assert_eq!(held_after(sql), Err(WriteRefusalV1::Refused));
 }
 

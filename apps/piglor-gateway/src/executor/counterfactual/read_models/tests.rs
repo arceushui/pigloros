@@ -1517,7 +1517,7 @@ fn a_damaged_generation_of_a_running_member_is_corrupt() {
          DELETE FROM counterfactual_artifacts",
         // The frontier does not verify.
         "DROP TRIGGER counterfactual_artifacts_immutable;
-         UPDATE counterfactual_artifacts SET artifact_bytes = x'00'",
+         UPDATE counterfactual_artifacts SET sealed = x'00'",
     ];
     for sql in statements {
         assert_eq!(
@@ -1531,7 +1531,7 @@ fn a_damaged_generation_of_a_running_member_is_corrupt() {
 #[test]
 fn a_frontier_read_that_may_pass_keeps_its_cause() {
     let sql = "DROP TRIGGER counterfactual_artifacts_immutable;
-               UPDATE counterfactual_artifacts SET artifact_bytes = 7";
+               UPDATE counterfactual_artifacts SET sealed = 7";
     let failed = CounterfactualStoreErrorV1::StorageFailure;
     assert_eq!(
         read_after(sql),

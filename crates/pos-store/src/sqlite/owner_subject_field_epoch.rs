@@ -30,7 +30,7 @@ pub fn latest_subject_field_epoch(
     subject: EntityId,
     field_tag: &str,
 ) -> Result<Option<u64>, CoreError> {
-    latest_subject_field_event(&binding.store().conn, (timeline, subject), field_tag)
+    latest_subject_field_event(binding.store(), (timeline, subject), field_tag)
         .ok()
         .and_then(|found| found.map_or(Some(None), |hit| header_epoch(&hit.event).map(Some)))
         .ok_or_else(|| CoreError::Storage(SUBJECT_FIELD_EPOCH_REFUSED.to_owned()))

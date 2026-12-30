@@ -576,10 +576,8 @@ fn command(request: CommitRequestV1) -> CommitCommandV1 {
     }
 }
 
-fn commit(
-    fixture: &mut Forkable,
-    request: CommitRequestV1,
-) -> Result<CommittedClaimV1, CommitRefusalV1> {
+/// Run `run` with the commit state and limits of an unused host.
+fn with_commit_state<T>(run: impl FnOnce(&CommitStateV1<'_>, &CommitLimitsV1) -> T) -> T {
     let limits = CommitLimitsV1 {
         max_roots: 64,
         host_roots: Vec::new(),
@@ -592,14 +590,37 @@ fn commit(
         quota: &quota,
         timelines: &timelines,
     };
+    run(&state, &limits)
+}
+
+fn commit(
+    fixture: &mut Forkable,
+    request: CommitRequestV1,
+) -> Result<CommittedClaimV1, CommitRefusalV1> {
     let command = command(request);
-    commit_admitted(
-        &mut fixture.host,
-        &fixture.admission,
-        &state,
-        &limits,
-        &command,
-    )
+    with_commit_state(|state, limits| {
+        commit_admitted(
+            &mut fixture.host,
+            &fixture.admission,
+            state,
+            limits,
+            &command,
+        )
+    })
+}
+
+/// Whether committing `request` would append.
+fn appends(fixture: &mut Forkable, request: CommitRequestV1) -> bool {
+    let command = command(request);
+    with_commit_state(|state, limits| {
+        commit_admitted_appends(
+            &mut fixture.host,
+            &fixture.admission,
+            state,
+            limits,
+            &command,
+        )
+    })
 }
 
 fn assert_commit(config: StoreConfig) {
@@ -611,15 +632,19 @@ fn assert_commit(config: StoreConfig) {
         .installed
         .bindings
         .plugin_composition_digest = [9; 32];
+    assert!(!appends(&mut fixture, fork.clone()));
     let refused = commit(&mut fixture, fork.clone()).err();
     assert_eq!(
         format!("{refused:?}"),
         "Some(Admission(IncompatibleProfile))"
     );
     fixture.admission.installed = installed;
-    let committed = commit(&mut fixture, fork);
+    assert!(appends(&mut fixture, fork.clone()));
+    let committed = commit(&mut fixture, fork.clone());
     let retried = committed.as_ref().map(|claim| claim.retried).ok();
     assert_eq!(retried, Some(false));
+    // An exact retry is answered from the claim, so it appends nothing.
+    assert!(!appends(&mut fixture, fork));
     let other = fixture.changed(|request| request.label = "second".to_owned());
     let conflict = commit(&mut fixture, other).err();
     assert_eq!(format!("{conflict:?}"), "Some(Commit(IdempotencyConflict))");

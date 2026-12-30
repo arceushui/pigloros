@@ -282,13 +282,15 @@ mod tests {
             [root_event.id.to_string()],
         )?;
         store.conn.execute(
-            "INSERT INTO fork_intervention_admissions VALUES (?1, x'00')",
+            "INSERT INTO fork_intervention_admissions (event_id, fia1_cbor) VALUES (?1, x'00')",
             [pos_core::EventId::new().to_string()],
         )?;
         // The FOP scan is selected through the child's index, so an unrelated
         // native-corrupt FOP is not visited or decoded by this operation.
         store.conn.execute(
-            "INSERT INTO fork_append_operations VALUES (?1, ?2, 1, ?3, x'00')",
+            "INSERT INTO fork_append_operations
+                 (operation_id, child_id, local_seq, event_id, fop1_cbor)
+             VALUES (?1, ?2, 1, ?3, x'00')",
             params![
                 vec![222_u8; 32],
                 TimelineId::new().to_string(),
@@ -322,9 +324,9 @@ mod tests {
             .remove(0)
             .id
             .to_string();
-        for (table, offset) in [
-            ("fork_event_origins", 8),
-            ("fork_intervention_admissions", 42),
+        for (table, record, offset) in [
+            ("fork_event_origins", "eor1_cbor", 8),
+            ("fork_intervention_admissions", "fia1_cbor", 42),
         ] {
             for event in [pos_core::EventId::new().to_string(), root.clone()] {
                 let mut malformed = vec![0_u8; offset + 16];
@@ -333,14 +335,17 @@ mod tests {
                     .conn
                     .execute_batch("SAVEPOINT malformed_child_claim")?;
                 store.conn.execute(
-                    &format!("INSERT INTO {table} VALUES (?1, ?2)"),
+                    &format!("INSERT INTO {table} (event_id, {record}) VALUES (?1, ?2)"),
                     params![event, malformed],
                 )?;
                 assert!(super::super::sqlite_has_orphaned_fork_provenance(
                     &store.conn,
                     child
                 )?);
-                assert!(super::super::sqlite_fork_suffix_rows(&store.conn, child).is_err());
+                assert!(
+                    super::super::sqlite_fork_suffix_rows(&store.conn, &store.sealer(), child)
+                        .is_err()
+                );
                 assert_eq!(
                     read(&store.conn, child, 32, 78)?.0,
                     Err(Error::CorruptAuthority)
@@ -371,7 +376,10 @@ mod tests {
             for replacement in [pos_core::EventId::new().to_string(), root.clone()] {
                 store.conn.execute_batch("SAVEPOINT orphan_fault")?;
                 store.conn.execute(&format!("UPDATE {table} SET event_id = ?1 WHERE rowid = (SELECT min(rowid) FROM {table})"), [&replacement])?;
-                assert!(super::super::sqlite_fork_suffix_rows(&store.conn, child).is_err());
+                assert!(
+                    super::super::sqlite_fork_suffix_rows(&store.conn, &store.sealer(), child)
+                        .is_err()
+                );
                 assert_eq!(
                     read(&store.conn, child, 128, 4096)?.0,
                     Err(Error::CorruptAuthority)

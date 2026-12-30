@@ -718,6 +718,13 @@ impl CounterfactualDependencyReadPortV1 for FailingReads {
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         Err(self.0)
     }
+
+    fn count_dependency_edges(
+        &self,
+        _: pos_core::DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        Err(self.0)
+    }
 }
 
 fn paused_through(progress: &SuffixProgressV1) -> TestResult<u64> {
@@ -1985,4 +1992,15 @@ fn a_driver_that_reads_a_stored_wall_time_ends_the_member_incomplete() -> TestRe
         Err(StepFailureV1::Terminal(INCOMPLETE))
     );
     Ok(())
+}
+
+#[test]
+fn the_read_view_passes_the_edge_count_through() {
+    let failed = CounterfactualStoreErrorV1::StorageFailure;
+    let store = FailingReads(failed);
+    let scope = pos_core::DependencyReadScopeV1::ParentPrefix {
+        timeline: TimelineId::new(),
+        through_tick: 1,
+    };
+    assert_eq!(ReadView(&store).count_dependency_edges(scope), Err(failed));
 }

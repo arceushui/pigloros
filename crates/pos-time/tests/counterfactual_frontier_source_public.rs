@@ -678,6 +678,16 @@ impl CounterfactualDependencyReadPortV1 for FakePort {
         let (_, edges) = self.rows(request.scope())?;
         self.page(RowKind::Edges, request, edges)
     }
+
+    fn count_dependency_edges(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        let (_, edges) = self.rows(scope)?;
+        let within = edges.iter().filter(|edge| {
+            scope
+                .through_tick()
+                .is_none_or(|tick| edge.consumer().tick() <= tick)
+        });
+        Ok(u64::try_from(within.count()).unwrap_or(u64::MAX))
+    }
 }
 
 fn production(
@@ -1158,6 +1168,10 @@ impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 f
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, StoreError> {
         self.lock().read_dependency_edges(request)
     }
+
+    fn count_dependency_edges(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        self.lock().count_dependency_edges(scope)
+    }
 }
 
 impl<B: FactualPrefixReadPortV1> FactualPrefixReadPortV1 for Shared<B> {
@@ -1622,6 +1636,13 @@ impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1
         match request.scope() {
             DependencyReadScopeV1::ParentPrefix { .. } => self.store.read_dependency_edges(request),
             DependencyReadScopeV1::ForkGeneration(_) => self.fork.read_dependency_edges(request),
+        }
+    }
+
+    fn count_dependency_edges(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        match scope {
+            DependencyReadScopeV1::ParentPrefix { .. } => self.store.count_dependency_edges(scope),
+            DependencyReadScopeV1::ForkGeneration(_) => self.fork.count_dependency_edges(scope),
         }
     }
 }

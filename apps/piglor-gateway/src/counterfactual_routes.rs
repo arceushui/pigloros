@@ -25,8 +25,9 @@ use crate::{
     decision_preview::{DecisionPreviewErrorV1, InstalledEpf1V1},
     executor::counterfactual::{
         admission::{
-            admit_request, commit_admitted, preview_digest, AdmissionErrorV1, AdmissionV1,
-            AdmittedRequestV1, CommitRefusalV1, InstalledAdmissionV1,
+            admit_request, commit_admitted, commit_admitted_appends, preview_digest,
+            AdmissionErrorV1, AdmissionV1, AdmittedRequestV1, CommitRefusalV1,
+            InstalledAdmissionV1,
         },
         claim_consents::{consent_subjects, participant_is_person, stop_of},
         commit::{
@@ -731,7 +732,33 @@ impl Gateway {
             actor_root_events: self.limits.max_events_per_timeline,
             requests_events: self.limits.max_events_per_timeline,
         };
+        Box::pin(self.commit_keyed(admission, command, limits)).await
+    }
+
+    /// Give the actor a key if the commit appends, then commit.
+    async fn commit_keyed(
+        &self,
+        admission: AdmissionV1,
+        command: CommitCommandV1,
+        limits: CommitLimitsV1,
+    ) -> Result<CommittedClaimV1, CounterfactualErrorV1> {
         let state = self.counterfactual.clone();
+        // The actor gets a person key only for a commit that appends, so a
+        // retry or a refusal needs none.
+        let appends = self
+            .counterfactual_command(append_check(
+                state.clone(),
+                admission.clone(),
+                command.clone(),
+                limits.clone(),
+            ))
+            .await?;
+        if appends {
+            // The actor's results root is their own Timeline.
+            self.assign_person_key(EntityId::from_ulid(command.requester.actor))
+                .await
+                .or(Err(CounterfactualErrorV1::Unavailable))?;
+        }
         let committing = self.counterfactual_command(move |host| {
             state
                 .commit_with(|ledger| commit_admitted(host, &admission, ledger, &limits, &command))
@@ -831,6 +858,22 @@ impl Gateway {
             .await
             .map_err(|error| CounterfactualErrorV1::from(GatewayError::from(error)))
             .and_then(|ran| ran.unwrap_or(Err(CounterfactualErrorV1::Unavailable)))
+    }
+}
+
+/// The store command that tells whether committing the request would append,
+/// without writing.
+fn append_check(
+    state: CounterfactualStateV1,
+    admission: AdmissionV1,
+    command: CommitCommandV1,
+    limits: CommitLimitsV1,
+) -> impl FnOnce(&mut ErasureExecutionHostV1) -> Result<bool, CounterfactualErrorV1> + Send + 'static
+{
+    move |host| {
+        Ok(state.commit_with(|ledger| {
+            commit_admitted_appends(host, &admission, ledger, &limits, &command)
+        }))
     }
 }
 

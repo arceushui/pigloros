@@ -85,7 +85,15 @@ fn export_of(owner: Option<EntityId>) -> TestResult<TimelineExport> {
 }
 
 fn import_owned_by(store: &mut dyn SeedStore, owner: Option<EntityId>) -> TestResult<TimelineId> {
-    let timeline = import_timeline_with_id(&mut *store, export_of(owner)?)?;
+    let export = export_of(owner)?;
+    // An owned Timeline is not copied between stores with its ids, so the
+    // store's own import takes it.
+    let timeline = if owner.is_some() {
+        assert!(import_timeline_with_id(&mut *store, export.clone()).is_err());
+        store.import_committed(export.timeline.meta, &export.events)?
+    } else {
+        import_timeline_with_id(&mut *store, export)?
+    };
     assert_eq!(timeline.meta.owner, owner);
     Ok(timeline.id())
 }
@@ -172,7 +180,11 @@ fn assert_partition(
     let mut affected = vec![memory_owned_timeline(), forks.of_owned, seeded.imported.own];
     affected.sort_unstable();
     assert_eq!(scope.scope_timeline_ids(), affected.as_slice());
-    let mut targets = vec![store_target()?, subject_key_cells()?[0].0];
+    let mut targets = vec![
+        store_target()?,
+        host_record_cell()?.0,
+        subject_key_cells()?[0].0,
+    ];
     for timeline in &affected {
         targets.push(payload_cell(*timeline)?.0);
     }
@@ -200,12 +212,17 @@ fn assert_partition(
     Ok(())
 }
 
-/// Create a root the actor owns after the freeze, and a Fork of it.
+/// After the freeze the actor, a held subject, gets no new owned root. Create
+/// the other actor's root instead, and a Fork of it.
 fn late_lineage(host: &mut ErasureExecutionHostV1) -> TestResult<[TimelineId; 2]> {
     let mut sender = host.command_sender()?;
-    let root = sender.create_owned_timeline("late-root", actor())?;
+    assert_eq!(
+        sender.create_owned_timeline("late-root", actor()).map(drop),
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    let root = sender.create_owned_timeline("late-root", other_actor())?;
     let fork = sender.fork_timeline(root.id(), Seq::ZERO, "late-fork")?;
-    assert_eq!(fork.meta.owner, Some(actor()));
+    assert_eq!(fork.meta.owner, Some(other_actor()));
     Ok([root.id(), fork.id()])
 }
 
@@ -383,11 +400,11 @@ fn each_export_grantee_is_one_negative_export_recipient_obligation() -> TestResu
 #[test]
 fn a_closure_that_outgrows_its_bound_commits_scope_invalid_at_freeze() -> TestResult {
     for adapter in ADAPTERS {
-        // The fixture's closure is the store target, the owned root's
-        // payload and the role-0 key: 4,093 more owned roots fill the
-        // 4,096-target bound exactly.
+        // The fixture's closure is the store target, the host record, the
+        // owned root's payload and the role-0 key: 4,092 more owned roots fill
+        // the 4,096-target bound exactly.
         let (mut fixture, roots) =
-            Fixture::new(adapter, |store| owned_roots_on(store, actor(), 4_093))?;
+            Fixture::new(adapter, |store| owned_roots_on(store, actor(), 4_092))?;
         let request = request_of(1)?;
         submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
         assert_eq!(
@@ -488,7 +505,7 @@ fn reordered_receipt(
         .into_iter()
         .filter(|command| command.destruction.category == ErasureInventoryCategoryV1::Artifact)
         .collect::<Vec<_>>();
-    assert_eq!(artifacts.len(), 2);
+    assert_eq!(artifacts.len(), 3);
     assert_ne!(
         artifacts[0].destruction.obligation,
         artifacts[1].destruction.obligation

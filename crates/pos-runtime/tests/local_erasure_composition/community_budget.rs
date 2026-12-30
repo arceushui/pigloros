@@ -88,10 +88,10 @@ fn community(seed: u64) -> TestResult<ArtifactRegistrationCatalogRowV1> {
 /// root, its Fork and the nested Fork.
 const FIXTURE_TIMELINES: u64 = 3;
 
-/// The targets the fixture's store counts before any padding: the store, its
-/// Timelines, two role-0 keys, the rows it binds and the two role-7 key
-/// targets of the actor's own rows.
-const FIXTURE_TARGETS: u64 = 1 + FIXTURE_TIMELINES + 2 + (6 + 3 + 1 + 2 + 2) + 2;
+/// The targets the fixture's store counts before any padding: the store, the
+/// host record, its Timelines, two role-0 keys, the rows it binds and the two
+/// role-7 key targets of the actor's own rows.
+const FIXTURE_TARGETS: u64 = 2 + FIXTURE_TIMELINES + 2 + (6 + 3 + 1 + 2 + 2) + 2;
 
 /// The Memory driver store with a Fork of the actor's root, the other
 /// actor's Fork of that Fork and its own root, rows of every kind on them,
@@ -157,11 +157,11 @@ fn budget_store(targets: u64) -> TestResult<MemoryStore> {
     store.bind_erasure_rows_for_test(fork, vec![shared]);
     store.bind_erasure_rows_for_test(nested, vec![community(12)?]);
     store.bind_erasure_rows_for_test(other, vec![crossing, community(13)?]);
-    // Store target; the root, its Fork and the nested Fork; two role-0
-    // keys; on the root three community rows, the two-key and keyless
+    // Store target; host record; the root, its Fork and the nested Fork; two
+    // role-0 keys; on the root three community rows, the two-key and keyless
     // private rows, the shared row and the crossing row; the nested Fork's
-    // row. The consented row, the role-7 key and the other root are not
-    // the actor's.
+    // row. The consented row, the role-7 key and the other root are not the
+    // actor's.
     let counted = store.erasure_targets_for_test(actor());
     assert_eq!(counted, FIXTURE_TARGETS);
     let padding = usize::try_from(targets - counted)?;
@@ -221,9 +221,9 @@ fn a_request_freezes_at_the_community_line() -> TestResult {
         .erasure_state(request_of(1)?)?
         .ok_or("request missing")?;
     assert_eq!(frozen.lifecycle(), ErasureLifecycleV1::AccessFrozen);
-    // Every target at the line that is not the fixture's store, role-0 keys
-    // or rows is one Timeline payload: the fixture's Timelines and the
-    // padding roots.
+    // Every target at the line that is not the fixture's store, host record,
+    // role-0 keys or rows is one Timeline payload: the fixture's Timelines and
+    // the padding roots.
     let affected =
         usize::try_from(COMMUNITY_ERASURE_TARGET_LINE_V1 - (FIXTURE_TARGETS - FIXTURE_TIMELINES))?;
     assert_eq!(

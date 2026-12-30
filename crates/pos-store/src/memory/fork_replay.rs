@@ -78,6 +78,9 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
             let timeline = node.timeline_id();
             self.with_replay_read_fence(*timeline, &mut context, |context| {
                 let state = self.state(*timeline);
+                let key = self
+                    .timeline_key(*timeline)
+                    .map_err(|error| crate::fork_replay::open_error(&error))?;
                 let raw_start = first - prefix;
                 let start = usize::try_from(raw_start - 1).unwrap_or(usize::MAX);
                 let take = usize::try_from(last - first + 1).unwrap_or(usize::MAX);
@@ -97,7 +100,11 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
                             crate::ForkReplayLineageReadErrorV1::Read(Error::CorruptAuthority)
                         })
                     })?;
-                    let payload = event.payload.as_slice().len();
+                    let header = crate::person_seal::event_header(*timeline, event);
+                    let mut opened = key
+                        .open_event(&header, event.payload.as_slice())
+                        .map_err(|error| crate::fork_replay::open_error(&error))?;
+                    let payload = opened.len();
                     let kind = event.event_type.as_str().len();
                     let bytes = payload.checked_add(kind);
                     let next_total = bytes.and_then(|bytes| total_bytes.checked_add(bytes));
@@ -112,9 +119,7 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
                     // P+T is copied once and remains scrubbable on refusal.
                     events.push(pos_core::Event {
                         event_type: event.event_type.clone(),
-                        payload: pos_core::CanonicalBytes::from_vec(
-                            event.payload.as_slice().to_vec(),
-                        ),
+                        payload: pos_core::CanonicalBytes::from_vec(std::mem::take(&mut *opened)),
                         seq: pos_core::Seq::from_u64(prefix + expected),
                         ..*event
                     });
@@ -160,7 +165,11 @@ impl ForkReplayAuthorityReadPortV1 for MemoryStore {
         );
         // Preserve the latched budget error over native error translation.
         budget.check_time()?;
-        let committed = committed.map_err(|_| Error::CorruptAuthority)?;
+        let committed = committed.map_err(|error| match error {
+            crate::ForkManifestPublicationErrorV1::Unavailable => Error::KeyUnavailable,
+            crate::ForkManifestPublicationErrorV1::Erased => Error::Erased,
+            _ => Error::CorruptAuthority,
+        })?;
         ForkReplayAuthorityEvidenceV1::from_committed(*requirement, &committed, budget)
     }
 }

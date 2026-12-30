@@ -12,6 +12,9 @@ pub mod composition_fallback_fixtures;
 pub mod erasure_support;
 #[path = "support/fae1_fixture.rs"]
 pub mod fae1;
+#[cfg(feature = "test-support")]
+#[path = "support/failing_keys.rs"]
+pub mod failing_keys;
 #[cfg(target_os = "linux")]
 #[path = "support/plugin_trust_registry_fixtures.rs"]
 pub mod plugin_trust_registry_fixtures;

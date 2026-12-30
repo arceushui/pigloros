@@ -257,6 +257,34 @@ async fn a_fork_is_admitted_and_read_over_the_routes() -> TestResult {
     Ok(())
 }
 
+/// While no key can be given to the actor, an exact retry still gets its
+/// claim and only a request that would append is refused.
+#[tokio::test]
+async fn without_a_person_key_only_an_appending_request_is_a_503() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let app = app(forking.gateway.clone());
+    let create = format!("/v1/decision-previews/{}/forks", forking.preview_id);
+    let request = fork_body(&forking)?;
+    let admitted = send(&app, "POST", &create, Some("k"), Some(&request)).await?;
+    assert_eq!(admitted.0, StatusCode::ACCEPTED);
+    let keys = crate::resident_service::refuse_person_keys(&forking.gateway)?;
+    let retried = send(&app, "POST", &create, Some("k"), Some(&request)).await?;
+    assert_eq!(retried, admitted);
+    let fresh = send(&app, "POST", &create, Some("k2"), Some(&request)).await?;
+    assert_eq!(
+        summary(fresh),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("temporarily-unavailable"),
+            json!(true)
+        )
+    );
+    forking.served.gateway.shutdown().await?;
+    drop((forking, app, keys));
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_ensemble_is_admitted_and_read_over_the_routes() -> TestResult {
     let directory = tempfile::tempdir()?;

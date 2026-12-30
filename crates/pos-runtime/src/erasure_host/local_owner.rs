@@ -18,9 +18,10 @@
 //! poisoned, and the driver runs the command again.
 //!
 //! A command is held back, with nothing committed, when the key file refuses
-//! its key step, and when it is a disposition that waits for a person key
-//! that is still to be destroyed. The driver passes over a held command and
-//! runs the others.
+//! its key step or a run holds opened data of the request's Timelines, and
+//! when it is a disposition or a `timeline-payload` check that waits for a
+//! person key that is still to be destroyed. The driver passes over a held
+//! command and runs the others.
 //!
 //! | ack class | effect |
 //! |---|---|
@@ -29,7 +30,8 @@
 //! | `gateway-revision` | the subject's Gateway revisions and export seals erased in one transaction: ELGR2 over their key and seal sets, else ELNEG1 `ArtifactDeletionFailed` |
 //! | `client-cache-signal` | ELCG1 at the attempt's admitted position, once the `gateway-revision` owner has an ELO1 |
 //! | `export-recipient` | the ADR-138 recipient-export withdrawal: ELXW1 once withdrawn, else ELNEG1 `ArtifactDeletionFailed` |
-//! | `timeline-payload` | ELNEG1 `ArtifactDeletionFailed` |
+//! | `timeline-payload` | after a paged check, ELAD1 (destroyed, structural only) when every row of the Timeline is sealed under a destroyed key of the subject, else ELNEG1 `ArtifactDeletionFailed` |
+//! | `host-record` | ELNEG1 `ArtifactDeletionFailed` |
 //! | `local-backup-inventory` | ELNEG1 `BackupInventoryIncomplete` |
 //! | `local-replica` | once every other owner has an ELO1, the F1 purge outside every fence, then ELRP1 or ELNEG1 |
 //!
@@ -52,16 +54,20 @@ use pos_core::{
     LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1, LocalErasureCacheGenerationV1,
     LocalErasureGatewayRevisionsV1, LocalErasureNegativeResultV1, LocalErasureOwnerResultV1,
     LocalErasureRedactionV1, LocalErasureReplicaPurgeV1, LocalOwnerEffectV1,
-    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1, TimelineId,
-    EXPORT_SEALS_PER_SUBJECT_MAX_V1, GATEWAY_REVISION_ERASURE_MAX_V1,
+    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1,
+    ResidentPersonKeyRemovalV1, TimelineId, EXPORT_SEALS_PER_SUBJECT_MAX_V1,
+    GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
 use super::{
-    map_erasure_error, ErasureCommandSenderV1, ErasureHostStore, LocalErasurePreparationV1,
+    map_erasure_error,
+    person_data::{person_keys_destroyed, OpenedDataHoldsV1},
+    ErasureCommandSenderV1, ErasureHostStore, LocalErasurePreparationV1, LocalOwnerRunV1,
 };
 use crate::erasure_authority_view::{ErasureAuthorityReadViewV1, VIEW_LIST_MAX};
 
 mod recipient_export;
+pub(super) mod timeline_payload;
 
 #[cfg(test)]
 pub(super) use recipient_export::resolved_export;
@@ -87,11 +93,13 @@ enum OwnerWorkV1 {
     RecipientExportWithdrawal,
     /// The erasure of the subject's Gateway revisions.
     GatewayRevisionErasure,
+    /// The paged check of one Timeline's stored content.
+    TimelinePayload,
 }
 
 /// Every acknowledgement class of the compiled ELP1 with its category and
 /// owner work (ADR-136 §5, *Acknowledgement classes*).
-const LOCAL_OWNER_WORK: [(ErasureInventoryCategoryV1, &str, OwnerWorkV1); 9] = [
+const LOCAL_OWNER_WORK: [(ErasureInventoryCategoryV1, &str, OwnerWorkV1); 10] = [
     (Artifact, "artifact-store", OwnerWorkV1::Disposition),
     (
         Artifact,
@@ -108,12 +116,13 @@ const LOCAL_OWNER_WORK: [(ErasureInventoryCategoryV1, &str, OwnerWorkV1); 9] = [
         "gateway-revision",
         OwnerWorkV1::GatewayRevisionErasure,
     ),
-    (Artifact, "managed-report", OwnerWorkV1::Disposition),
     (
         Artifact,
-        "timeline-payload",
+        "host-record",
         OwnerWorkV1::Refused(ErasureErrorV1::ArtifactDeletionFailed),
     ),
+    (Artifact, "managed-report", OwnerWorkV1::Disposition),
+    (Artifact, "timeline-payload", OwnerWorkV1::TimelinePayload),
     (Key, "key-registry", OwnerWorkV1::KeyDestruction),
     (Replica, "local-replica", OwnerWorkV1::ReplicaPurge),
     (
@@ -171,6 +180,7 @@ fn owner_tier(owners: &[StoreOwnerV1], owner: ErasureReferenceV1) -> u8 {
             OwnerWorkV1::CacheGeneration => 2,
             OwnerWorkV1::Disposition
             | OwnerWorkV1::RecipientExportWithdrawal
+            | OwnerWorkV1::TimelinePayload
             | OwnerWorkV1::Refused(_)
             | OwnerWorkV1::KeyDestruction
             | OwnerWorkV1::ReplicaPurge => 1,
@@ -232,7 +242,8 @@ impl ErasureCommandSenderV1<'_> {
     /// file step of [`super::ErasureExecutionHostV1::bind_resident_key_file`] takes
     /// it out of its key file. Without that step the command is refused
     /// before it writes anything, and a step that did not succeed leaves the
-    /// key pending.
+    /// key pending. While a run holds opened data of a Timeline of the
+    /// request, the step isn't tried and the key stays pending too.
     ///
     /// A crash between the transactions leaves the pending destruction; the
     /// next run of the same command finds it and completes it. A person key
@@ -343,6 +354,7 @@ impl ErasureCommandSenderV1<'_> {
         identity: KeyIdentityV1,
     ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         let key_file = self.host.resident_key_file.clone();
+        let opened = self.host.opened_data.clone();
         self.host
             .ensure_generation(self.generation)
             .and_then(|()| self.local_erasure_host_timeline())
@@ -351,7 +363,14 @@ impl ErasureCommandSenderV1<'_> {
                     self.generation,
                     host_timeline,
                     ErasureProtectedOperationV1::Append,
-                    |store| Ok(destroyed_key(store, key_file.as_deref(), command, identity)),
+                    |store| {
+                        Ok(destroyed_key(
+                            store,
+                            (key_file.as_deref(), &opened),
+                            command,
+                            identity,
+                        ))
+                    },
                 )
             })
             .and_then(std::convert::identity)
@@ -462,9 +481,10 @@ impl ErasureCommandSenderV1<'_> {
         })
     }
 
-    /// Run the owner work of one dispatched command and return its owner
-    /// result, or `None` when the command is held back with nothing committed
-    /// for it; `LocalErasureExecutorV1` is the only caller.
+    /// Run one store command of the owner work of one dispatched command;
+    /// `LocalErasureExecutorV1` is the only caller. It ends in the command's
+    /// owner result, or held back with nothing committed for it, or, for a
+    /// `timeline-payload` check with pages left, unfinished.
     ///
     /// A `key-registry` command whose target names no registered key is the
     /// permanent negative `KeyDestructionFailed`; every other key command
@@ -475,7 +495,8 @@ impl ErasureCommandSenderV1<'_> {
     ///
     /// A key command whose key step the key file refuses is held back, and
     /// leaves its key pending destruction. While it is, so are the local
-    /// replica and every artifact disposition that depends on that key.
+    /// replica and every artifact disposition that depends on that key, and
+    /// every `timeline-payload` check while it is a person key.
     ///
     /// # Errors
     /// [`ErasureHostErrorV1::Conflict`] for a command that is not
@@ -485,17 +506,29 @@ impl ErasureCommandSenderV1<'_> {
     pub(crate) fn execute_local_owner(
         &mut self,
         command: &ErasureOwnerCommandV1,
-    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+    ) -> Result<LocalOwnerRunV1, ErasureHostErrorV1> {
         self.host
             .ensure_generation(self.generation)
             .and_then(|()| owner_work(self.host.store.host_store(), command))
             .and_then(|(work, active)| match work {
-                OwnerWorkV1::KeyDestruction => self.registered_key_destruction(command),
+                OwnerWorkV1::KeyDestruction => self
+                    .registered_key_destruction(command)
+                    .map(LocalOwnerRunV1::from),
                 OwnerWorkV1::RecipientExportWithdrawal => self
                     .withdraw_recipient_export_for_erasure(command)
-                    .map(Some),
-                OwnerWorkV1::ReplicaPurge => self.replica_purge(command, &active),
-                other => self.artifact_owner_result(other, command, &active),
+                    .map(LocalOwnerRunV1::Ran),
+                OwnerWorkV1::ReplicaPurge => self
+                    .replica_purge(command, &active)
+                    .map(LocalOwnerRunV1::from),
+                OwnerWorkV1::TimelinePayload => timeline_payload::run(
+                    self.host.store.host_store(),
+                    &mut self.host.payload_checks,
+                    command,
+                    &active,
+                ),
+                other => self
+                    .artifact_owner_result(other, command, &active)
+                    .map(LocalOwnerRunV1::from),
             })
     }
 
@@ -520,9 +553,9 @@ impl ErasureCommandSenderV1<'_> {
         })
     }
 
-    /// The owner result of the classes with no key command and no replica:
-    /// the disposition, the revision erasure, the cache signal and the
-    /// refused classes.
+    /// The owner result of the classes with no key command, no replica and
+    /// no paged check: the disposition, the revision erasure, the cache signal
+    /// and the refused classes.
     fn artifact_owner_result(
         &mut self,
         work: OwnerWorkV1,
@@ -882,20 +915,33 @@ fn cache_record(
     .map(LocalOwnerEffectV1::CacheGeneration)
 }
 
-/// The ELAD1 effect of `command`: its artifact redacted with its views.
-fn disposition_record(
+/// The ELAD1 effect of `command`'s artifact with what was done to it.
+fn artifact_record(
     command: &ErasureOwnerCommandV1,
+    redaction: LocalErasureRedactionV1,
+    replay_claim_to: ErasureReplayClaimV1,
 ) -> Result<LocalOwnerEffectV1, ErasureErrorV1> {
     let target = command.destruction.target;
     LocalErasureArtifactDispositionV1 {
         request: command.request,
         artifact_class: target.artifact_class,
         artifact_digest: target.artifact_digest,
-        redaction: LocalErasureRedactionV1::Redacted,
-        replay_claim_to: ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+        redaction,
+        replay_claim_to,
     }
     .to_canonical_cbor()
     .map(LocalOwnerEffectV1::ArtifactDisposition)
+}
+
+/// The ELAD1 effect of `command`: its artifact redacted with its views.
+fn disposition_record(
+    command: &ErasureOwnerCommandV1,
+) -> Result<LocalOwnerEffectV1, ErasureErrorV1> {
+    artifact_record(
+        command,
+        LocalErasureRedactionV1::Redacted,
+        ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+    )
 }
 
 /// The ELRP1 effect of `command`'s purged replica.
@@ -932,7 +978,7 @@ fn key_identity(
 /// payload-free error of a registry or commit that failed.
 fn destroyed_key(
     store: &mut dyn ErasureHostStore,
-    key_file: Option<&dyn ResidentKeyFilePortV1>,
+    (key_file, opened): (Option<&dyn ResidentKeyFilePortV1>, &OpenedDataHoldsV1),
     command: &ErasureOwnerCommandV1,
     identity: KeyIdentityV1,
 ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
@@ -955,7 +1001,10 @@ fn destroyed_key(
                     .ok()
                     .ok_or(ErasureHostErrorV1::AdapterFailure)
                     .and_then(|row| match row {
-                        Some(_) => person_key_phases(store, key_file, command, identity),
+                        Some(_) => scope_timelines(store, command.request).and_then(|timelines| {
+                            let held = opened.holds_any(&timelines);
+                            person_key_phases(store, (key_file, held), command, identity)
+                        }),
                         None => key_phases(store, command, identity, registry).map(Some),
                     });
             };
@@ -970,13 +1019,14 @@ fn destroyed_key(
 }
 
 /// The destruction of a person key: its row and record pending, the key out
-/// of its key file, then both destroyed together with the ELO1.
+/// of its key file, then both destroyed together with the ELO1. While `held`,
+/// it stops after the first step, as when the key file refuses.
 ///
 /// Every failure is a host error that commits no owner result, so that a
 /// repeat of the command finishes the key.
 fn person_key_phases(
     store: &mut dyn ErasureHostStore,
-    key_file: Option<&dyn ResidentKeyFilePortV1>,
+    (key_file, held): (Option<&dyn ResidentKeyFilePortV1>, bool),
     command: &ErasureOwnerCommandV1,
     identity: KeyIdentityV1,
 ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
@@ -989,15 +1039,10 @@ fn person_key_phases(
                 .begin_resident_person_erasure(identity, command.request, authorization)
                 .ok()
                 .ok_or(ErasureHostErrorV1::AdapterFailure)
-                .map(|step| {
-                    key_file
-                        .remove_person_key(&step.removal)
-                        .ok()
-                        .map(|()| step.destruction)
-                })
+                .map(|step| taken_out(key_file, &step.removal, held).then_some(step.destruction))
         })
         .and_then(|removed| {
-            // A key file that refused leaves the key pending.
+            // A held or refused key step leaves the key pending.
             removed.map_or(Ok(None), |destruction| {
                 let effect = LocalOwnerEffectV1::KeyTombstone {
                     request: Box::new(destruction),
@@ -1006,6 +1051,16 @@ fn person_key_phases(
                 committed(store, command, None, effect).map(Some)
             })
         })
+}
+
+/// Whether the key step took the key out of its key file. While a run holds
+/// opened data it isn't tried.
+fn taken_out(
+    key_file: &dyn ResidentKeyFilePortV1,
+    removal: &ResidentPersonKeyRemovalV1,
+    held: bool,
+) -> bool {
+    !held && key_file.remove_person_key(removal).is_ok()
 }
 
 /// The two destruction transactions of a key the loaded `registry` has not
@@ -1231,6 +1286,25 @@ fn revision_owner(
     })
 }
 
+/// The retained ERQ1 of `request` and the ERAZ1 that authorizes it.
+///
+/// # Errors
+/// The read or decoding error of either.
+fn request_authorization(
+    store: &dyn ErasureHostStore,
+    request: ErasureReferenceV1,
+) -> Result<(ErasureRequestV1, LocalErasureAuthorizationV1), ErasureErrorV1> {
+    store
+        .read_object(request)
+        .and_then(|bytes| ErasureRequestV1::from_canonical_cbor(&bytes))
+        .and_then(|request| {
+            store
+                .read_object(request.authorization())
+                .and_then(|bytes| LocalErasureAuthorizationV1::from_canonical_cbor(&bytes))
+                .map(|authorization| (request, authorization))
+        })
+}
+
 /// The actor and subject of `command`'s request when the command targets
 /// that subject's Gateway revisions, `None` for any other command.
 ///
@@ -1248,15 +1322,7 @@ fn revision_subject(
     if command.destruction.target.artifact_class != ErasureArtifactClassV1::Export {
         return Ok(None);
     }
-    store
-        .read_object(command.request)
-        .and_then(|bytes| ErasureRequestV1::from_canonical_cbor(&bytes))
-        .and_then(|request| {
-            store
-                .read_object(request.authorization())
-                .and_then(|bytes| LocalErasureAuthorizationV1::from_canonical_cbor(&bytes))
-                .map(|authorization| (request, authorization))
-        })
+    request_authorization(store, command.request)
         .and_then(|(request, authorization)| {
             store
                 .erasure_store_identity()
@@ -1588,6 +1654,7 @@ fn candidate_effects(
     let mut candidates = vec![
         (None, cache_record(command, scope, generation)),
         (None, disposition_record(command)),
+        (None, timeline_payload::payload_record(command)),
         (None, purge_record(command)),
     ];
     candidates.extend(
@@ -1804,29 +1871,44 @@ fn emits(work: OwnerWorkV1, error: Option<ErasureErrorV1>, effect: &LocalOwnerEf
 }
 
 /// Whether the path for `work` commits `effect` as its positive record.
-const fn emits_positive(work: OwnerWorkV1, effect: &LocalOwnerEffectV1) -> bool {
-    matches!(
-        (work, effect),
-        (
-            OwnerWorkV1::Disposition,
-            LocalOwnerEffectV1::ArtifactDisposition(_)
-        ) | (
-            OwnerWorkV1::CacheGeneration,
-            LocalOwnerEffectV1::CacheGeneration(_)
-        ) | (
-            OwnerWorkV1::KeyDestruction,
-            LocalOwnerEffectV1::ExistingTombstone(_)
-        ) | (
-            OwnerWorkV1::ReplicaPurge,
-            LocalOwnerEffectV1::ReplicaPurge(_)
-        ) | (
-            OwnerWorkV1::RecipientExportWithdrawal,
-            LocalOwnerEffectV1::RecipientExportWithdrawal(_)
-        ) | (
-            OwnerWorkV1::GatewayRevisionErasure,
-            LocalOwnerEffectV1::GatewayRevisionErasure(_)
+fn emits_positive(work: OwnerWorkV1, effect: &LocalOwnerEffectV1) -> bool {
+    positive_work(effect) == Some(work)
+}
+
+/// The work whose path commits `effect` as its positive record, none for an
+/// effect that is no positive record.
+fn positive_work(effect: &LocalOwnerEffectV1) -> Option<OwnerWorkV1> {
+    match effect {
+        LocalOwnerEffectV1::ArtifactDisposition(record) => {
+            [OwnerWorkV1::Disposition, OwnerWorkV1::TimelinePayload]
+                .into_iter()
+                .find(|work| disposes(*work, record))
+        }
+        LocalOwnerEffectV1::CacheGeneration(_) => Some(OwnerWorkV1::CacheGeneration),
+        LocalOwnerEffectV1::ExistingTombstone(_) => Some(OwnerWorkV1::KeyDestruction),
+        LocalOwnerEffectV1::ReplicaPurge(_) => Some(OwnerWorkV1::ReplicaPurge),
+        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => {
+            Some(OwnerWorkV1::RecipientExportWithdrawal)
+        }
+        LocalOwnerEffectV1::GatewayRevisionErasure(_) => Some(OwnerWorkV1::GatewayRevisionErasure),
+        _ => None,
+    }
+}
+
+/// Whether the ELAD1 `record` is the one the path for `work` commits: a
+/// disposition redacts its artifact, a `timeline-payload` check finds the
+/// content destroyed.
+fn disposes(work: OwnerWorkV1, record: &[u8]) -> bool {
+    LocalErasureArtifactDispositionV1::from_canonical_cbor(record).is_ok_and(|record| {
+        matches!(
+            (work, record.redaction),
+            (OwnerWorkV1::Disposition, LocalErasureRedactionV1::Redacted)
+                | (
+                    OwnerWorkV1::TimelinePayload,
+                    LocalErasureRedactionV1::Destroyed
+                )
         )
-    )
+    })
 }
 
 /// Whether the path for `work` emits the negative `code`.
@@ -1843,7 +1925,8 @@ const fn negative_codes(work: OwnerWorkV1) -> &'static [ErasureErrorV1] {
     match work {
         OwnerWorkV1::Disposition
         | OwnerWorkV1::RecipientExportWithdrawal
-        | OwnerWorkV1::GatewayRevisionErasure => &[ErasureErrorV1::ArtifactDeletionFailed],
+        | OwnerWorkV1::GatewayRevisionErasure
+        | OwnerWorkV1::TimelinePayload => &[ErasureErrorV1::ArtifactDeletionFailed],
         OwnerWorkV1::KeyDestruction => &[ErasureErrorV1::KeyDestructionFailed],
         OwnerWorkV1::ReplicaPurge => &[
             ErasureErrorV1::ReplicaTimeout,
@@ -1939,9 +2022,10 @@ fn committed_outcome(
 }
 
 /// The rules a positive outcome must still meet when it is signed: a
-/// positive ELAD1 (`redactable`), every key the ARD1 row depends on
-/// tombstoned, as when the executor emitted it; a positive ELXW1 ADR-138
-/// §7 (`withdrawal_bound`) against its withdrawn row.
+/// redacted ELAD1 (`redactable`), every key the ARD1 row depends on
+/// tombstoned, as when the executor emitted it; a destroyed ELAD1 of a
+/// `timeline-payload` check, every person key of the subject tombstoned; a
+/// positive ELXW1 the withdrawal rules (`withdrawal_bound`) against its row.
 ///
 /// # Errors
 /// [`ErasureHostErrorV1::AuthorizationDenied`] when a rule fails;
@@ -1960,7 +2044,7 @@ fn positive_rules(
                 withdrawal_bound(recorded, command, owner_result, &evidence.timelines)
             }))
         }
-        other => revision_rule(store, other, evidence),
+        other => host_record_rule(store, command, other, evidence),
     }
     .and_then(|holds| {
         holds
@@ -1969,24 +2053,29 @@ fn positive_rules(
     })
 }
 
-/// The rule a positive `gateway-revision` outcome must still meet when it is
-/// signed: every revision and seal of the subject is erased. Every other
-/// outcome has no further rule.
+/// The rule a positive outcome about host records must still meet when it is
+/// signed: for `gateway-revision`, every revision and seal of the subject is
+/// erased; for a `timeline-payload` check, every person key of the subject is
+/// tombstoned. Every other outcome has no further rule.
 ///
 /// # Errors
-/// The payload-free read error of a revision that cannot be read.
-fn revision_rule(
+/// The payload-free read error of a record that cannot be read.
+fn host_record_rule(
     store: &dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
     outcome: (OwnerWorkV1, Option<ErasureErrorV1>),
     evidence: &OwnerEvidenceV1,
 ) -> Result<bool, ErasureHostErrorV1> {
-    if outcome == (OwnerWorkV1::GatewayRevisionErasure, None) {
-        evidence
+    match outcome {
+        (OwnerWorkV1::GatewayRevisionErasure, None) => evidence
             .revisions
             .as_ref()
-            .map_or(Ok(false), |revisions| revisions_erased(store, revisions))
-    } else {
-        Ok(true)
+            .map_or(Ok(false), |revisions| revisions_erased(store, revisions)),
+        (OwnerWorkV1::TimelinePayload, None) => {
+            timeline_payload::request_person(store, command.request)
+                .map(|person| person_keys_destroyed(evidence.registry.as_ref(), person))
+        }
+        _ => Ok(true),
     }
 }
 
@@ -2090,6 +2179,7 @@ mod tests {
             OwnerWorkV1::ReplicaPurge,
             OwnerWorkV1::RecipientExportWithdrawal,
             OwnerWorkV1::GatewayRevisionErasure,
+            OwnerWorkV1::TimelinePayload,
         ];
         for work in works {
             let positive = work == OwnerWorkV1::GatewayRevisionErasure;
@@ -2103,7 +2193,9 @@ mod tests {
                 positive
                     || matches!(
                         work,
-                        OwnerWorkV1::Disposition | OwnerWorkV1::RecipientExportWithdrawal
+                        OwnerWorkV1::Disposition
+                            | OwnerWorkV1::RecipientExportWithdrawal
+                            | OwnerWorkV1::TimelinePayload
                     )
             );
             assert!(!emits(
@@ -2132,6 +2224,59 @@ mod tests {
             Some(ErasureErrorV1::KeyDestructionFailed),
             &negative
         ));
+    }
+
+    #[test]
+    fn a_negative_result_is_no_work_s_positive_record() {
+        let negative = LocalOwnerEffectV1::Negative(vec![0]);
+        for work in [
+            OwnerWorkV1::Disposition,
+            OwnerWorkV1::TimelinePayload,
+            OwnerWorkV1::Refused(ErasureErrorV1::BackupInventoryIncomplete),
+        ] {
+            assert!(!emits(work, None, &negative));
+        }
+    }
+
+    #[test]
+    fn an_artifact_record_counts_only_for_the_work_that_disposes_so() -> Result<(), ErasureErrorV1>
+    {
+        let record = |redaction| {
+            LocalErasureArtifactDispositionV1 {
+                request: ErasureReferenceV1::from_digest([1; 32]),
+                artifact_class: ErasureArtifactClassV1::ForkOrSnapshot,
+                artifact_digest: ErasureReferenceV1::from_digest([2; 32]),
+                redaction,
+                replay_claim_to: ErasureReplayClaimV1::StructuralOnly,
+            }
+            .to_canonical_cbor()
+            .map(LocalOwnerEffectV1::ArtifactDisposition)
+        };
+        let redacted = record(LocalErasureRedactionV1::Redacted)?;
+        let destroyed = record(LocalErasureRedactionV1::Destroyed)?;
+        for (work, effect, emitted) in [
+            (OwnerWorkV1::Disposition, &redacted, true),
+            (OwnerWorkV1::Disposition, &destroyed, false),
+            (OwnerWorkV1::TimelinePayload, &destroyed, true),
+            (OwnerWorkV1::TimelinePayload, &redacted, false),
+            (OwnerWorkV1::CacheGeneration, &destroyed, false),
+        ] {
+            assert_eq!(emits(work, None, effect), emitted);
+        }
+        assert!(!disposes(OwnerWorkV1::Disposition, &[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn the_key_step_is_not_tried_while_a_run_holds_opened_data() {
+        let removal = ResidentPersonKeyRemovalV1 {
+            key_id: [1; 16],
+            person: EntityId::from_ulid(ulid::Ulid::from_bytes([3; 16])),
+            erasure: None,
+        };
+        let key_file = crate::erasure_host::test_person_keys::DerivedKeyFileV1;
+        assert!(taken_out(&key_file, &removal, false));
+        assert!(!taken_out(&key_file, &removal, true));
     }
 
     #[test]

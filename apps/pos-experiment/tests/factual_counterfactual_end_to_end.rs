@@ -629,6 +629,13 @@ impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 f
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, StoreError> {
         self.lock().read_dependency_edges(request)
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: pos_core::DependencyReadScopeV1,
+    ) -> Result<u64, StoreError> {
+        self.lock().count_dependency_edges(scope)
+    }
 }
 
 impl<B: FactualPrefixReadPortV1> FactualPrefixReadPortV1 for Shared<B> {

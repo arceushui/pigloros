@@ -69,9 +69,6 @@ use crate::{
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
 
-#[cfg(target_os = "linux")]
-use crate::resident_service::ResidentPersonKeyErrorV1;
-
 /// The only request and content schema version of both families.
 const SCHEMA_VERSION: u64 = 1;
 /// The largest revision number and coordinate magnitude a client can
@@ -916,28 +913,6 @@ fn recorded<F: GatewayRevisionFamilyV1>(
         })
 }
 
-/// Give `actor` a person key, and answer whether this Gateway holds resident
-/// keys. A Gateway without them has none to give.
-async fn person_key_file(
-    gateway: &Gateway,
-    actor: EntityId,
-) -> Result<bool, GatewayRevisionErrorV1> {
-    #[cfg(target_os = "linux")]
-    {
-        match gateway.resident_person_key(actor).await {
-            Ok(_) => Ok(true),
-            Err(ResidentPersonKeyErrorV1::NoKeyFile) => Ok(false),
-            Err(ResidentPersonKeyErrorV1::Unavailable) => Err(GatewayRevisionErrorV1::Unavailable),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Only Linux holds resident keys.
-        let _ = (gateway, actor);
-        Ok(false)
-    }
-}
-
 /// The answer to a create that no key can encrypt.
 fn no_key_file() -> ProblemV1 {
     ProblemV1::new(
@@ -952,7 +927,10 @@ async fn commit_new<F: GatewayRevisionFamilyV1>(
     gateway: &Gateway,
     admitted: AdmittedRevisionV1<F>,
 ) -> Result<GatewayRevisionCommitV1, RevisionFailureV1> {
-    let key_file = person_key_file(gateway, admitted.actor).await?;
+    let key_file = gateway
+        .assign_person_key(admitted.actor)
+        .await
+        .or(Err(GatewayRevisionErrorV1::Unavailable))?;
     let blind = fresh_blind();
     let committing = gateway.store.gateway_revision(move |port| {
         // A concurrent request of the same identity may have committed.

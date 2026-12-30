@@ -668,6 +668,20 @@ impl World {
         Ok(())
     }
 
+    /// [`Self::seed_destination`] for an owned world. The store takes the
+    /// parent with its ids past the check of a verified import; under the
+    /// keys of a test build it then holds the sealed chain of the source.
+    ///
+    /// # Errors
+    /// Returns the store or export error.
+    pub fn seed_sealed_destination(&self, store: &mut dyn EventStore) -> Fallible<()> {
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        store.save_key_registry(&self.registry)?;
+        let export = self.root_export()?;
+        store.import_committed(export.timeline.meta, &export.events)?;
+        Ok(())
+    }
+
     /// The Event evidence of `child`, with the requested deviation.
     fn evidence(child: &Child, spec: &Spec) -> Fallible<Vec<ForkEventEvidenceV1>> {
         let mut events = child.export.events.clone();

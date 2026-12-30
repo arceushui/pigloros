@@ -34,6 +34,7 @@ use pos_store::sqlite::{
 };
 use pos_store::StoreConfig;
 
+use super::super::person_data::PersonDataStoreV1;
 use super::super::{
     consent_revocation::ConsentRevocationJournalStoreV1, consent_snapshot::ConsentSnapshotPortV1,
     fence_ready::ErasureFenceReadyPortV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
@@ -469,6 +470,25 @@ fn the_journal_port_lists_the_row_timelines_and_fences_a_stale_generation() -> T
         &mut no_sleep,
     )?;
     assert_eq!(listed, vec![planted_timeline()]);
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn an_owner_store_view_takes_no_person_key_service() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    view.hand_person_keys(None)?;
+    let refused = view.hand_person_keys(pos_store::person_seal_test_support::initial_person_keys());
+    assert!(
+        matches!(&refused, Err(CoreError::Storage(why))
+            if why == "the owner store view takes no person key service"),
+        "{refused:?}"
+    );
+    let page = PersonDataStoreV1::stored_rows_page(&view, TimelineId::new(), None, 1, 1)?;
+    assert_eq!(page.next, None);
+    assert!(!page.clear);
+    assert!(page.keys.is_empty());
     view.close().map_err(|_| "close")?;
     Ok(())
 }
