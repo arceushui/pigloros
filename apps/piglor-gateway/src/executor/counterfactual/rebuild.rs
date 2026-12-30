@@ -74,8 +74,12 @@ fn restore_unrun(
     marked: bool,
 ) {
     match claim {
-        HostClaimV1::Replay(Some(record)) => quota.restore_replay(claim_event_id, record, marked),
-        _ => quota.restore_corrupt(claim_event_id),
+        HostClaimV1::Replay(Some(record)) => {
+            quota.restore_replay(claim_event_id, record, marked);
+        }
+        _ => {
+            quota.restore_corrupt(claim_event_id);
+        }
     }
 }
 
