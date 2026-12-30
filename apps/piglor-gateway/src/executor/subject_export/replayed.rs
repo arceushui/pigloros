@@ -4,9 +4,8 @@ use std::time::Instant;
 
 use pos_core::{EntityId, ErasureHostErrorV1, Event, EventId, TimelineId, TimelineMeta};
 use pos_runtime::{
-    ErasureExecutionHostV1, ExportDataSourceV1,
-    ExportExpectedFormV1, ExportReadBudgetV1, ExportReadErrorV1, ExportReplaySharedV1,
-    ExportSealV1, ExportTimelineReadV1,
+    ErasureExecutionHostV1, ExportDataSourceV1, ExportExpectedFormV1, ExportReadBudgetV1,
+    ExportReadErrorV1, ExportReplaySharedV1, ExportSealV1, ExportTimelineReadV1,
 };
 
 use super::{
@@ -115,10 +114,7 @@ impl ReplayExportV1 {
     }
 
     /// The digest of the current mode binding.
-    pub(crate) fn mode_digest(
-        &self,
-        host: &mut ErasureExecutionHostV1,
-    ) -> ExportResult<[u8; 32]> {
+    pub(crate) fn mode_digest(&self, host: &mut ErasureExecutionHostV1) -> ExportResult<[u8; 32]> {
         export_binding_digest(host.gateway_mode_binding())
     }
 

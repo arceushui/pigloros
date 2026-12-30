@@ -129,9 +129,7 @@ fn replay_json(view: &ReplayViewV1) -> Value {
             json!({"code": failure.code, "retryable": failure.retryable}),
             None,
         ),
-        ReplayStateViewV1::Complete(verification) => {
-            ("complete", Value::Null, Some(verification))
-        }
+        ReplayStateViewV1::Complete(verification) => ("complete", Value::Null, Some(verification)),
     };
     let mode = &view.mode_profile;
     json!({

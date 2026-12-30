@@ -140,9 +140,7 @@ impl GatewayReplayHandlerV1 {
             step = self.give_up(&replay).await;
         }
         match step {
-            ReplayStepV1::Recorded(outcome) => {
-                self.mark(claim_event_id, end_of(&outcome)).await
-            }
+            ReplayStepV1::Recorded(outcome) => self.mark(claim_event_id, end_of(&outcome)).await,
             ReplayStepV1::Erased => self.mark(claim_event_id, ClaimEndV1::InputDeleted).await,
             ReplayStepV1::Corrupt => self.mark(claim_event_id, ClaimEndV1::Corrupt).await,
             ReplayStepV1::Retry => ClaimOutcomeV1::Unwritten,

@@ -90,12 +90,12 @@ use replay::{export_built_records, export_manifest_signature, seal_new_export};
 #[cfg(target_os = "linux")]
 pub mod replayed;
 #[cfg(target_os = "linux")]
+pub(crate) use replay::{export_manifest_signed, world_reducers};
+#[cfg(target_os = "linux")]
 pub(crate) use replayed::{
     is_erased_history, rebuild_replay_export, replay_export_claim, ReplayExportClaimV1,
     ReplayExportQueryV1, ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
 };
-#[cfg(target_os = "linux")]
-pub(crate) use replay::{export_manifest_signed, world_reducers};
 
 use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
 #[cfg(target_os = "linux")]

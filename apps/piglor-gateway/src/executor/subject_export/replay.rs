@@ -22,11 +22,11 @@ use pos_plugin_world::WorldPlugin;
 use pos_runtime::{
     decode_export_seal_v1, encode_export_replay_records_v1, encode_export_seal_v1,
     export_event_rows_v1, export_manifest_signature_payload_v1, export_replay_records_v1,
-    ErasureExecutionHostV1, ExportClaimV1,
-    ExportDataSourceV1, ExportEventRowV1, ExportReadBudgetV1, ExportReadErrorV1,
-    ExportReplayMemberV1, ExportReplayReducersV1, ExportReplayReleaseV1, ExportSealResultV1,
-    ExportSealV1, ExportSkipReasonV1, ExportSkippedTimelineV1, ExportTimelineReadV1,
-    HostFoldEntryV1, MAX_EXPORT_SEALED_DATA_MEMBERS_V1,
+    ErasureExecutionHostV1, ExportClaimV1, ExportDataSourceV1, ExportEventRowV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayMemberV1, ExportReplayReducersV1,
+    ExportReplayReleaseV1, ExportSealResultV1, ExportSealV1, ExportSkipReasonV1,
+    ExportSkippedTimelineV1, ExportTimelineReadV1, HostFoldEntryV1,
+    MAX_EXPORT_SEALED_DATA_MEMBERS_V1,
 };
 use rand::RngExt as _;
 
@@ -247,9 +247,7 @@ fn export_history_is_hidden(
 }
 
 /// Why a Timeline whose history gave no result has none.
-const fn export_fold_skip(
-    error: &ExportTimelineResultErrorV1,
-) -> ExportResult<ExportSkipReasonV1> {
+const fn export_fold_skip(error: &ExportTimelineResultErrorV1) -> ExportResult<ExportSkipReasonV1> {
     match error {
         ExportTimelineResultErrorV1::Stopped => Ok(ExportSkipReasonV1::PastLimit),
         ExportTimelineResultErrorV1::Unavailable => Ok(ExportSkipReasonV1::AncestorUnreadable),
@@ -428,11 +426,9 @@ pub(crate) fn export_manifest_signed(
     host.read_sender()
         .and_then(|mut reads| reads.key_registry())
         .map(|registry| {
-            registry
-                .zip(signer)
-                .is_some_and(|(registry, signer)| {
-                    registry_verifies(&registry, signer, manifest_digest)
-                })
+            registry.zip(signer).is_some_and(|(registry, signer)| {
+                registry_verifies(&registry, signer, manifest_digest)
+            })
         })
 }
 
@@ -450,10 +446,9 @@ fn registry_verifies(
         .key_record(identity)
         .and_then(|record| record.public_verification_key)
         .and_then(|key| verifying_key_from_public_key(&key).ok());
-    key.zip(signature)
-        .is_some_and(|(key, signature)| {
-            verify_for_role(&key, identity, &payload, &signature).is_ok()
-        })
+    key.zip(signature).is_some_and(|(key, signature)| {
+        verify_for_role(&key, identity, &payload, &signature).is_ok()
+    })
 }
 
 #[cfg(test)]
