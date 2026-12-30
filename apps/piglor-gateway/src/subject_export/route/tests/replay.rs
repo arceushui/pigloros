@@ -515,9 +515,7 @@ async fn forked(scene: &Scene) -> String {
         .store
         .run_on_host(move |host| {
             host.command_sender()
-                .and_then(|mut commands| {
-                    commands.fork_timeline(timeline, Seq::from_u64(1), "f")
-                })
+                .and_then(|mut commands| commands.fork_timeline(timeline, Seq::from_u64(1), "f"))
                 .must()
                 .id()
                 .to_string()

@@ -13,6 +13,7 @@ use ulid::Ulid;
 
 use crate::{
     counterfactual_routes::{acting, ActingV1, CounterfactualErrorV1},
+    decision_preview::ReplayTrustV1,
     executor::{
         counterfactual::{
             commit::{
@@ -34,7 +35,6 @@ use crate::{
             ReplayExportRecordV1, ReplayExportV1,
         },
     },
-    decision_preview::ReplayTrustV1,
     subject_export::SubjectExportFailureV1,
     Gateway, GatewayError, GatewayOperationPermitV1,
 };

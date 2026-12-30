@@ -3,14 +3,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use pos_conformance::{
+    verification_execution::recorded_replay_closure_digest_v1, ReproManifestV1, SafeErrorCodeV1,
+    TrustPolicySnapshotV1, VerificationResultV1,
+};
 use pos_core::{
     store::{EventReadBounds, SeqRange},
     CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, ExportSealErasureHostV1,
     Seq, TimelineId,
-};
-use pos_conformance::{
-    verification_execution::recorded_replay_closure_digest_v1, ReproManifestV1, SafeErrorCodeV1,
-    TrustPolicySnapshotV1, VerificationResultV1,
 };
 use pos_runtime::{
     decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReplayReleaseV1,
@@ -293,11 +293,16 @@ impl Lab {
             principal_id: PRINCIPAL,
             actor: self.actor,
         };
-        rebuild_replay_export(&mut self.host, query, &ExportLimitsV1::SERVED, Instant::now())
-            .must()
-            .record(TimelineId::from_ulid(request.timeline_id))
-            .ok_or("no record")
-            .must()
+        rebuild_replay_export(
+            &mut self.host,
+            query,
+            &ExportLimitsV1::SERVED,
+            Instant::now(),
+        )
+        .must()
+        .record(TimelineId::from_ulid(request.timeline_id))
+        .ok_or("no record")
+        .must()
     }
 
     fn view(&mut self, id: Ulid) -> Result<ReplayViewV1, CounterfactualReadErrorV1> {
@@ -621,7 +626,11 @@ fn a_successor_policy_stops_a_waiting_replay_without_reading() {
         Some(SafeErrorCodeV1::ArtifactRevoked),
     );
     for digest in 0..7 {
-        assert_eq!(under_a_successor(digest, revoke_digest), revoked, "{digest}");
+        assert_eq!(
+            under_a_successor(digest, revoke_digest),
+            revoked,
+            "{digest}"
+        );
     }
     assert_eq!(under_a_successor(0, revoke_signing_key), revoked);
     assert_eq!(
@@ -749,9 +758,6 @@ fn the_history_digest_is_never_disclosed() {
         principal_id: PRINCIPAL,
         actor: lab.actor,
     };
-    let seal = rebuild_replay_export(&mut lab.host, query, &ExportLimitsV1::SERVED, Instant::now())
-        .must()
-        .seal(&mut lab.host)
         .must()
         .ok_or("no seal")
         .must();

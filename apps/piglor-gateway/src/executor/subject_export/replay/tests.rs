@@ -475,8 +475,7 @@ fn records_past_the_member_limit_are_skipped_at_creation() {
         let commit = fresh_export_commit(actor, key, EVENTS);
         let export = export_ok(admit_export(&mut host, &commit, &sealing(limits))).must();
         let page = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
-        let records = (page.member_count == 5)
-            .then(|| records_of(&mut host, actor, &export, 4));
+        let records = (page.member_count == 5).then(|| records_of(&mut host, actor, &export, 4));
         (page.member_count, records)
     };
     let kept = |records: &ExportReplayRecordsV1| {
