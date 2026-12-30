@@ -472,7 +472,11 @@ fn check_authority_refs(
     let consent_granted = ctx
         .consents
         .iter()
-        .any(|entry| entry.state == "granted" && entry.consent_ref == consent);
+        .any(|entry| entry.state == "granted" && entry.consent_ref == consent)
+        && !ctx
+            .consents
+            .iter()
+            .any(|entry| entry.state != "granted" && entry.consent_ref == consent);
     if !consent_granted {
         return Err(StarterWorldError::new(
             "schema-validation-failed",

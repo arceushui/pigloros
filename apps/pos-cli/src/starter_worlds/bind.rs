@@ -259,9 +259,17 @@ impl Binder<'_> {
     }
 
     fn resolve_consent(&self) -> Result<String, StarterWorldError> {
+        let revoked: BTreeSet<&str> = self
+            .ctx
+            .consents
+            .iter()
+            .filter(|consent| consent.state != "granted")
+            .map(|consent| consent.consent_ref.as_str())
+            .collect();
         let mut matching = BTreeSet::new();
         for consent in &self.ctx.consents {
             if consent.state == "granted"
+                && !revoked.contains(consent.consent_ref.as_str())
                 && (!self.options.require_export_permitted || consent.export_permitted)
             {
                 if !is_canonical_ulid(&consent.consent_ref) {

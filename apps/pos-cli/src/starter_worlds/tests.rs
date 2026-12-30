@@ -1206,6 +1206,77 @@ fn cli_handles_bind_flags() -> TestResult {
 }
 
 #[test]
+fn cli_enforces_exact_context_file_byte_limit() -> TestResult {
+    let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let dir = tempfile::tempdir()?;
+    let (session, context) = sample_gateway_snapshots()?;
+
+    let session_path = dir.path().join("session.json");
+    let context_path = dir.path().join("context.json");
+    let exact_session_path = dir.path().join("exact-session.json");
+    let exact_context_path = dir.path().join("exact-context.json");
+    let huge_session_path = dir.path().join("huge-session.json");
+    let huge_context_path = dir.path().join("huge-context.json");
+
+    let mut exact_session_bytes = serde_json::to_vec(&session)?;
+    exact_session_bytes.resize(MAX_CONTEXT_FILE_BYTES, b' ');
+    let mut exact_context_bytes = serde_json::to_vec(&context)?;
+    exact_context_bytes.resize(MAX_CONTEXT_FILE_BYTES, b' ');
+    let mut huge_session_bytes = exact_session_bytes.clone();
+    huge_session_bytes.push(b' ');
+    let mut huge_context_bytes = exact_context_bytes.clone();
+    huge_context_bytes.push(b' ');
+
+    fs::write(&session_path, serde_json::to_vec(&session)?)?;
+    fs::write(&context_path, serde_json::to_vec(&context)?)?;
+    fs::write(&exact_session_path, exact_session_bytes)?;
+    fs::write(&exact_context_path, exact_context_bytes)?;
+    fs::write(&huge_session_path, huge_session_bytes)?;
+    fs::write(&huge_context_path, huge_context_bytes)?;
+    let s = session_path.to_str().ok_or("UTF-8 session path")?;
+    let c = context_path.to_str().ok_or("UTF-8 context path")?;
+    let exact_s = exact_session_path
+        .to_str()
+        .ok_or("UTF-8 exact session path")?;
+    let exact_c = exact_context_path
+        .to_str()
+        .ok_or("UTF-8 exact context path")?;
+    let huge_s = huge_session_path
+        .to_str()
+        .ok_or("UTF-8 huge session path")?;
+    let huge_c = huge_context_path
+        .to_str()
+        .ok_or("UTF-8 huge context path")?;
+
+    handle_cli(&args(&[
+        "bind",
+        "civic-trust-misinformation",
+        "--session",
+        exact_s,
+        "--context",
+        exact_c,
+    ]))?;
+
+    for (sess, ctx_file) in [(huge_s, c), (s, huge_c)] {
+        let Err(err) = handle_cli(&args(&[
+            "bind",
+            "civic-trust-misinformation",
+            "--session",
+            sess,
+            "--context",
+            ctx_file,
+        ])) else {
+            return Err("oversized snapshot must fail".into());
+        };
+        assert!(
+            err.to_string().contains("context-too-large"),
+            "expected context-too-large for ({sess}, {ctx_file}), got {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_rejects_invalid_bind_inputs() -> TestResult {
     let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let dir = tempfile::tempdir()?;
@@ -1214,7 +1285,6 @@ fn cli_rejects_invalid_bind_inputs() -> TestResult {
     let session_path = dir.path().join("session.json");
     let context_path = dir.path().join("context.json");
     let bad_json_path = dir.path().join("bad.json");
-    let huge_ctx_path = dir.path().join("huge-ctx.json");
     let no_gov_path = dir.path().join("no-gov-ctx.json");
     let mut no_gov_ctx = context.clone();
     no_gov_ctx["governance_record_id"] = JsonValue::Null;
@@ -1222,19 +1292,16 @@ fn cli_rejects_invalid_bind_inputs() -> TestResult {
     fs::write(&session_path, serde_json::to_vec(&session)?)?;
     fs::write(&context_path, serde_json::to_vec(&context)?)?;
     fs::write(&bad_json_path, b"{")?;
-    fs::write(&huge_ctx_path, vec![b' '; MAX_CONTEXT_FILE_BYTES + 1])?;
     fs::write(&no_gov_path, serde_json::to_vec(&no_gov_ctx)?)?;
     let s = session_path.to_str().ok_or("UTF-8 session path")?;
     let c = context_path.to_str().ok_or("UTF-8 context path")?;
     let bad = bad_json_path.to_str().ok_or("UTF-8 bad path")?;
-    let huge = huge_ctx_path.to_str().ok_or("UTF-8 huge path")?;
     let no_gov = no_gov_path.to_str().ok_or("UTF-8 no-gov path")?;
 
     for (tpl, sess, ctx_file) in [
         ("no-such-world", s, c),
         ("civic-trust-misinformation", "/nonexistent/s", c),
         ("civic-trust-misinformation", s, "/nonexistent/c"),
-        ("civic-trust-misinformation", huge, c),
         ("civic-trust-misinformation", bad, c),
         ("civic-trust-misinformation", s, no_gov),
     ] {
@@ -1251,5 +1318,68 @@ fn cli_rejects_invalid_bind_inputs() -> TestResult {
             "expected err for ({tpl}, {sess}, {ctx_file})"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn draft_bundle_validator_checks_collection_and_revocation_bounds() -> TestResult {
+    let entry = find_bundled_template("housing-zoning-reform")?;
+    let ctx = sample_context();
+    let base_bundle = bind_template(&entry.template, &ctx, &BindOptions::default())?;
+
+    let mut max_warnings = base_bundle.clone();
+    max_warnings["warnings"] = json!(vec!["w"; 16]);
+    assert!(validate_draft_bundle(&max_warnings, None).is_ok());
+
+    let mut over_warnings = base_bundle.clone();
+    over_warnings["warnings"] = json!(vec!["w"; 17]);
+    assert_code(
+        validate_draft_bundle(&over_warnings, None),
+        "schema-validation-failed",
+    );
+
+    let mut empty_options = base_bundle.clone();
+    empty_options["option_spec_drafts"] = json!([]);
+    assert_code(
+        validate_draft_bundle(&empty_options, None),
+        "schema-validation-failed",
+    );
+
+    let template_option = base_bundle["option_spec_drafts"][0].clone();
+    let make_options = |count: usize| -> Vec<JsonValue> {
+        (0..count)
+            .map(|index| {
+                let mut item = template_option.clone();
+                item["key"] = json!(format!("opt_{index}"));
+                item
+            })
+            .collect()
+    };
+
+    let mut max_options = base_bundle.clone();
+    max_options["option_spec_drafts"] = JsonValue::Array(make_options(8));
+    assert!(validate_draft_bundle(&max_options, None).is_ok());
+
+    let mut over_options = base_bundle.clone();
+    over_options["option_spec_drafts"] = JsonValue::Array(make_options(9));
+    assert_code(
+        validate_draft_bundle(&over_options, None),
+        "schema-validation-failed",
+    );
+
+    let mut revoked_conflict = ctx.clone();
+    revoked_conflict.consents.push(SessionConsent {
+        consent_ref: CONSENT_LOW.to_owned(),
+        state: "revoked".to_owned(),
+        export_permitted: true,
+    });
+    assert_code(
+        bind_template(&entry.template, &revoked_conflict, &BindOptions::default()),
+        "missing-consent",
+    );
+    assert_code(
+        validate_draft_bundle(&base_bundle, Some(&revoked_conflict)),
+        "schema-validation-failed",
+    );
     Ok(())
 }
