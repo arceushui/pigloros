@@ -2309,6 +2309,17 @@ mod tests {
     }
 
     #[test]
+    fn the_world_source_bundle_holds_the_world_reducer() {
+        let names = OutputPolicySourceV1::World
+            .descriptor()
+            .source_files
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["src/lib.rs", "src/reducer.rs"]);
+    }
+
+    #[test]
     fn policy_source_descriptors_bind_native_types_and_event_types() {
         let plugin = FixturePlugin {
             id: PluginId::new(),
