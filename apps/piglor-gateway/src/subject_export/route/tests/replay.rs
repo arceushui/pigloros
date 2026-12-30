@@ -120,7 +120,8 @@ async fn replayed(scene: &Scene, key: &str, body: &Value) -> Value {
     let id = export_id_of(&admitted);
     let outcome = handle(&scene.served.gateway, &id).await;
     assert_eq!(outcome, ClaimOutcomeV1::Marked);
-    read(&scene.served.app, &id).await.json()
+    let done = read(&scene.served.app, &id).await.json();
+    done
 }
 
 /// The Plugins each Replay record of the export names.
