@@ -1094,7 +1094,7 @@ to the TRX1 `export_id`.
   cursor then answers `409 append-conflict`. The host Timeline is never reachable by a client
   route and is not in any erasure closure, so an export stays readable after its subject's
   erasure, weakened.
-- **Read.** The `Export` carries the manifest (member 0, class `repro-manifest`, unsigned) and a
+- **Read.** The `Export` carries the manifest (member 0, class `repro-manifest`) and a
   `members` page of at most `page_items`, each with `index`, `class`, `ref` (its stable
   identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
@@ -1107,6 +1107,20 @@ to the TRX1 `export_id`.
   unknown export, another subject's and another Principal's answer the same
   `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
   lookup. A read whose rebuild passes its budget is a retryable `504`.
+- **Signature.** Each read signs the manifest it has just built with the host export key and
+  answers `manifest_signature`, with `repro_manifest.signature` `signed`; a serve that holds no
+  export key answers `unsigned` and no `manifest_signature`.
+- **Replay records.** A new export whose `include` has `events` also gets a last member of class
+  `repro-manifest`: an `EXP1` record with one `ReproManifestV1` for each readable Timeline, so
+  that the records can be checked against the member bytes offline. The results are computed
+  once, when the export is created, and are kept under the subject's person key. The member is
+  listed and fetched as any other; once that key is destroyed it holds no records. While the key
+  cannot be used for a moment, the status read and the reads of members 0 and `EXP1` are a
+  retryable `503`. A Timeline past the replay limits, or with an ancestor that cannot be read, is
+  named in the record without a result, and no replay limit refuses an export. An export has no
+  replay records when no `replay-v1` profile is installed, no Timeline is readable, its data
+  members leave no room in 1,024, the subject already holds 4,096 of them or has no person key,
+  or an erasure of the subject is in progress.
 - **Cursor.** `next_cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`. A cursor of
   another export is `400 invalid-request`, as is one whose `next_index` is at or beyond
   `member_count`; a cursor of an older redaction generation is `409 append-conflict`. Member
@@ -1115,7 +1129,7 @@ to the TRX1 `export_id`.
 - **Members.** `GET .../members/{member_index}` answers `200` with `content-type:
   application/cbor` and the exact bytes; its body is bounded by `export_member_bytes`, not by
   `response_body_bytes`. The `digest` is BLAKE3 of the bytes under the domain
-  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v1`),
+  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v2`),
   each followed by a zero byte and the bytes. A member without evidence is `403 deleted`, or
   `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence, as the
   served reads answer that Timeline. A freeze takes precedence and answers `403 deleted`.
@@ -1149,7 +1163,9 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    writes before any request reaches the router, and a connection the server closes after a
    handler panic, carry no representation and so no header.
 2. **A supported client MUST NOT persist a managed representation.** It may hold one in memory
-   only for as long as it renders or acts on it. RFC 9111 §5.2.2.5 states that `no-store` is
+   only for as long as it renders or acts on it. The one exception is an export the person asked
+   the client to save: its `manifest_signature` as `signature.json` and its member bodies as
+   `members/<index>.cbor`. RFC 9111 §5.2.2.5 states that `no-store` is
    not a reliable or sufficient mechanism for ensuring privacy: it binds caches, not the
    application that already holds the bytes. This client rule, not the header alone, carries the
    guarantee.

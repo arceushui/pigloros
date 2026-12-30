@@ -8870,6 +8870,42 @@
               "$ref": "urn:pigloros:gateway:v1:schema:produced-under-mode-profile"
             },
             "description": "Every GMP1 binding epoch that covers an exported commit, sorted by `binding_epoch`. The source deployment's produced-under modes travel here; an importing store records them under its own importing epoch and does not re-assert them."
+          },
+          "manifest_signature": {
+            "type": "object",
+            "description": "The host export key's signature of this read's manifest, present exactly when `repro_manifest.signature` is `signed`. `signature` is the role-bound Ed25519 signature of `PiglorOS.GatewayExportManifestSignature.v1`, a zero byte and `repro_manifest.digest`.",
+            "additionalProperties": false,
+            "required": [
+              "algorithm",
+              "owner",
+              "role",
+              "epoch",
+              "public_key",
+              "signature"
+            ],
+            "properties": {
+              "algorithm": {
+                "const": "ed25519"
+              },
+              "owner": {
+                "const": "piglor-gateway"
+              },
+              "role": {
+                "const": 11
+              },
+              "epoch": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "public_key": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{128}$"
+              }
+            }
           }
         },
         "unevaluatedProperties": false

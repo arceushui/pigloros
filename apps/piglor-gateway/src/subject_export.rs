@@ -7,7 +7,8 @@
 //! section 8 and 9 reads: the acting Principal and entity of the operation
 //! permit, the consent the `export.create` decision was taken under (P3) and
 //! the stored consent re-check of a member read (P4), both with ADN1 denial
-//! evidence, the store-wide single-flight build slot
+//! evidence, the export seal of a new export, the signature of a served
+//! manifest, the store-wide single-flight build slot
 //! (`export_builds_in_flight`) and the typed outcomes. Each store step runs as
 //! one command on the store worker ([`crate::executor::subject_export`]), and
 //! the per-minute quota is checked and counted inside the commit command.
@@ -26,19 +27,19 @@ use std::{
 use pos_core::{
     ArtifactRedactionStateV1, AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1,
     ConsentGrantRefV1, CoreError, EntityId, ErasureReplayClaimV1, EventId,
-    GatewayModeBindingRecordV1,
+    GatewayModeBindingRecordV1, KeyIdentityV1,
 };
 use pos_runtime::{
     export_cut_digest_v1, export_idempotency_key_digest_v1, subject_export_claim_key_v1,
     ErasureExecutionHostV1, ExportClaimV1, ExportIncludeV1, ExportMemberContentV1,
-    SubjectExportClassV1, SubjectExportLifecycleV1,
+    ExportReplayReleaseV1, SubjectExportClassV1, SubjectExportLifecycleV1,
 };
 
 use crate::{
     authorization::{GatewayConsentV1, PendingAuthorityDenial},
     executor::subject_export::{
         build_subject_export_member, commit_subject_export, lookup_subject_export,
-        lookup_subject_export_member, read_subject_export_page, AdmittedExportV1,
+        lookup_subject_export_member, read_subject_export_page, sign_export_page, AdmittedExportV1,
         ExportAdmissionV1, ExportCommitV1, ExportExcludedV1, ExportLimitsV1, ExportMemberReadV1,
         ExportPageReadV1, ExportQuotaV1,
     },
@@ -97,7 +98,7 @@ impl From<GatewayError> for SubjectExportFailureV1 {
 
 /// The `202` admission of one Subject Export (ADR-142 P31).
 ///
-/// Every member is a function of the stored `EXQ1` and the presented key,
+/// Every member is a function of the stored `EXQ2` and the presented key,
 /// so an exact retry answers exactly these values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubjectExportReceiptV1 {
@@ -106,11 +107,11 @@ pub struct SubjectExportReceiptV1 {
     pub export_id: EventId,
     /// BLAKE3 of the presented `Idempotency-Key` bytes.
     pub idempotency_key_digest: [u8; 32],
-    /// `bound_inputs.cut`: the digest of `EXQ1` fields 9 and 10.
+    /// `bound_inputs.cut`: the digest of `EXQ2` fields 9 and 10.
     pub cut: [u8; 32],
-    /// `bound_inputs.consent`: `EXQ1` field 6.
+    /// `bound_inputs.consent`: `EXQ2` field 6.
     pub consent: [u8; 32],
-    /// `bound_inputs.mode_profile`: `EXQ1` field 7.
+    /// `bound_inputs.mode_profile`: `EXQ2` field 7.
     pub mode_profile: [u8; 32],
 }
 
@@ -148,7 +149,7 @@ pub struct SubjectExportMemberItemV1 {
 pub struct SubjectExportPageV1 {
     /// The export ID.
     pub export_id: EventId,
-    /// The stored `EXQ1`.
+    /// The stored claim, without the seal it names.
     pub claim: ExportClaimV1,
     /// The store's redaction generation (P37).
     pub generation: u64,
@@ -156,7 +157,7 @@ pub struct SubjectExportPageV1 {
     pub mode_profile: GatewayModeBindingRecordV1,
     /// The `provenance.digest` of P38.
     pub provenance_digest: [u8; 32],
-    /// The digest and size of this read's `EXM1`.
+    /// The digest and size of this read's `EXM2`.
     pub manifest: ExportMemberContentV1,
     /// The export's claim.
     pub replay_claim: ErasureReplayClaimV1,
@@ -170,6 +171,19 @@ pub struct SubjectExportPageV1 {
     pub members: Vec<SubjectExportMemberItemV1>,
     /// The continuation, or `None` after the last member.
     pub next: Option<SubjectExportCursorV1>,
+    /// The signature of the manifest, when the serve holds the export key.
+    pub signature: Option<SubjectExportSignatureV1>,
+}
+
+/// The export key's signature of one served manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubjectExportSignatureV1 {
+    /// The registered identity of the key.
+    pub identity: KeyIdentityV1,
+    /// The Ed25519 public key.
+    pub public_key: [u8; 32],
+    /// The role-bound Ed25519 signature.
+    pub signature: [u8; 64],
 }
 
 /// The Subject Export state one Gateway holds in memory.
@@ -261,7 +275,7 @@ impl Gateway {
     ///
     /// This is ADR-142 section 7 from step 4 on; the route answers steps 1
     /// to 3. The consent check comes first, then a read-only claim lookup:
-    /// an exact retry is answered from its stored `EXQ1` without a build
+    /// an exact retry is answered from its stored `EXQ2` without a build
     /// slot. A fresh request takes the store-wide build slot and runs the
     /// commit command. The permit is held until the last store command
     /// settles and released before any denial is recorded.
@@ -323,9 +337,11 @@ impl Gateway {
             cursor,
         };
         let limits = self.subject_exports.limits;
+        let signer = self.subject_exports.signer.clone();
         let page = self
             .export_command(move |host| {
                 read_subject_export_page(host, &read, &limits, Instant::now())
+                    .and_then(|page| sign_export_page(host, page, signer.as_deref()))
             })
             .await;
         drop(slot);
@@ -386,6 +402,7 @@ impl Gateway {
             return Ok(admitted);
         }
         let slot = self.export_build_slot()?;
+        let release = self.export_release().await;
         let admission = ExportAdmissionV1 {
             limits: self.subject_exports.limits,
             quota: Arc::clone(&self.subject_exports.quota),
@@ -394,6 +411,7 @@ impl Gateway {
                 #[cfg(target_os = "linux")]
                 counterfactual: self.counterfactual_timelines(),
             },
+            release,
         };
         let committing = self.export_command(move |host| {
             commit_subject_export(host, &commit, &admission, Instant::now())
@@ -401,6 +419,16 @@ impl Gateway {
         let admitted = self.telemetry.commit(committing).await;
         drop(slot);
         admitted
+    }
+
+    /// What the installed release answers for a replayable export, read off
+    /// the async runtime.
+    async fn export_release(&self) -> Option<ExportReplayReleaseV1> {
+        let gateway = self.clone();
+        tokio::task::spawn_blocking(move || gateway.export_replay_release())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The store-wide build slot, or [`SubjectExportFailureV1::BuildBusy`].

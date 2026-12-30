@@ -9,8 +9,9 @@
 //!   is a function of the stored claim and the presented key alone, so an
 //!   exact retry answers the same bytes.
 //! - `GET /v1/me/exports/{export_id}` (`getExport`, grant `export.read`): one
-//!   page of the subject's own export, resumable through `cursor`. The
-//!   operation is consent-exempt.
+//!   page of the subject's own export, resumable through `cursor`, with
+//!   `manifest_signature` when the serve holds the export key. The operation
+//!   is consent-exempt.
 //! - `GET /v1/me/exports/{export_id}/members/{member_index}`
 //!   (`getExportMember`, grant `export.member.read`): the canonical CBOR bytes
 //!   of one member, as `application/cbor`.
@@ -34,7 +35,7 @@ use serde_json::{json, Value};
 
 use super::{
     SubjectExportCursorV1, SubjectExportFailureV1, SubjectExportMemberItemV1, SubjectExportPageV1,
-    SubjectExportReceiptV1,
+    SubjectExportReceiptV1, SubjectExportSignatureV1,
 };
 use crate::{
     decision_preview::route::{
@@ -268,7 +269,44 @@ fn export_resource(page: &SubjectExportPageV1) -> Option<Value> {
         .iter()
         .map(export_produced_entry)
         .collect::<Option<Vec<_>>>()?;
-    Some(export_body(page, &mode, &produced))
+    Some(with_manifest_signature(
+        export_body(page, &mode, &produced),
+        page.signature.as_ref(),
+    ))
+}
+
+/// The `repro_manifest.signature` value of a page.
+const fn export_signature_state(signed: bool) -> &'static str {
+    if signed { "signed" } else { "unsigned" }
+}
+
+/// `body` with its `manifest_signature` member when the page is signed.
+fn with_manifest_signature(mut body: Value, signature: Option<&SubjectExportSignatureV1>) -> Value {
+    if let Some(signature) = signature {
+        body["manifest_signature"] = export_signature_json(signature);
+    }
+    body
+}
+
+/// `bytes` in lower-case hex.
+fn export_bytes_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect()
+}
+
+/// The `manifest_signature` object.
+fn export_signature_json(signature: &SubjectExportSignatureV1) -> Value {
+    json!({
+        "algorithm": "ed25519",
+        "owner": signature.identity.owner_id.as_str(),
+        "role": signature.identity.role.code(),
+        "epoch": signature.identity.epoch,
+        "public_key": export_bytes_hex(&signature.public_key),
+        "signature": export_bytes_hex(&signature.signature),
+    })
 }
 
 /// The `Export` body of `page` under its resolved bindings.
@@ -306,7 +344,7 @@ fn export_body(
         "repro_manifest": {
             "digest": export_digest_hex(page.manifest.digest),
             "byte_size": page.manifest.byte_size,
-            "signature": "unsigned",
+            "signature": export_signature_state(page.signature.is_some()),
             "replay_claim": crate::erasure::replay_claim_name(page.replay_claim),
         },
         "member_count": page.member_count,

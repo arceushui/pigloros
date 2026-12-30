@@ -633,3 +633,66 @@ async fn an_export_of_sealed_events_is_built_within_its_budget() {
     }
     gateway.shutdown().await.must();
 }
+
+/// An installed release that answers for a replayable export.
+#[cfg(target_os = "linux")]
+struct Replayable;
+
+#[cfg(target_os = "linux")]
+impl crate::decision_preview::InstalledProfilesV1 for Replayable {
+    fn installed_epf1(
+        &self,
+        _profile_id: &str,
+    ) -> Option<crate::decision_preview::InstalledEpf1V1> {
+        None
+    }
+
+    fn replay_release(&self) -> Option<pos_runtime::ExportReplayReleaseV1> {
+        Some(pos_runtime::ExportReplayReleaseV1 {
+            epf1: pos_conformance::draft_execution_profile_bytes_v1("replay-v1").must(),
+            tps1: b"trust-policy".to_vec(),
+            continuity: None,
+            evaluator_digest: [7; 32],
+        })
+    }
+}
+
+/// With an installed Replay profile and the export key, a new export has its
+/// `EXP1` member and every page is signed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_replayable_export_is_sealed_and_its_pages_are_signed() {
+    let directory = tempfile::tempdir().must();
+    let served = served_export(&directory, true).await;
+    owned_export_root(&served.gateway).await;
+    let actor = actor().must();
+    let signer = served
+        .gateway
+        .store
+        .run_on_host(move |host| {
+            host.assign_test_person_key(actor).must();
+            crate::export_signer::serve_export_signer(host, true, None).must()
+        })
+        .await
+        .must()
+        .flatten();
+    let gateway = served
+        .gateway
+        .with_installed_profiles_for_test(std::sync::Arc::new(Replayable))
+        .with_export_signer(signer);
+    let receipt = admitted_export(
+        gateway
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .await,
+    )
+    .must();
+    let page = admitted_export(
+        gateway
+            .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
+            .await,
+    )
+    .must();
+    assert_eq!(page.member_count, 3);
+    assert!(page.signature.is_some());
+    gateway.shutdown().await.must();
+}

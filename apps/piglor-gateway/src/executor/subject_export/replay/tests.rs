@@ -1,0 +1,452 @@
+//! Export seals, `EXP1` and the manifest signature on a bound in-memory host.
+
+use pos_conformance::draft_execution_profile_bytes_v1;
+use std::time::Duration;
+
+use pos_core::{subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1, Seq};
+use pos_runtime::{
+    decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
+    encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
+    export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
+    subject_export_claim_key_v1, ExportClaimTimelineV1, ExportClaimV2, ExportExpectedFormV1,
+    ExportManifestRowV1, ExportReplayRecordsV1, SubjectExportClassV1, SubjectExportMemberFactV1,
+    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+};
+
+use super::super::tests::{
+    admit_export, append_export_event, claim_of, export_admission_of, export_host, export_ok,
+    exports_events, fresh_export_commit, member_bytes_of, owned_root, raw_claim, read_export_page,
+    refusal_text, MustV1, EVENTS, PRINCIPAL,
+};
+use super::super::{is_export_results_root, sign_export_page, AdmittedExportV1, ExportAdmissionV1};
+use super::*;
+use crate::export_signer::serve_export_signer;
+
+const SEAL: [u8; 16] = [3; 16];
+
+fn release() -> ExportReplayReleaseV1 {
+    ExportReplayReleaseV1 {
+        epf1: draft_execution_profile_bytes_v1("replay-v1").must(),
+        tps1: b"trust-policy".to_vec(),
+        continuity: None,
+        evaluator_digest: [7; 32],
+    }
+}
+
+fn sealing(limits: ExportLimitsV1) -> ExportAdmissionV1 {
+    ExportAdmissionV1 {
+        release: Some(release()),
+        ..export_admission_of(limits)
+    }
+}
+
+/// A host whose `actor` has a person key, so that a seal can be written.
+fn keyed_host(actor: EntityId) -> ErasureExecutionHostV1 {
+    let mut host = export_host();
+    host.assign_test_person_key(actor).must();
+    host
+}
+
+fn admitted(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    limits: ExportLimitsV1,
+) -> AdmittedExportV1 {
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    export_ok(admit_export(host, &commit, &sealing(limits))).must()
+}
+
+/// The seal the stored claim of the one export names.
+fn named_seal(host: &mut ErasureExecutionHostV1) -> Option<[u8; 16]> {
+    let events = exports_events(host).must();
+    decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
+        .must()
+        .seal_id
+}
+
+fn records_of(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export: &AdmittedExportV1,
+    index: u64,
+) -> ExportReplayRecordsV1 {
+    let bytes = export_ok(member_bytes_of(host, actor, export.export_id, index)).must();
+    decode_export_replay_records_v1(&bytes).must()
+}
+
+fn fork_at_head(host: &mut ErasureExecutionHostV1, parent: TimelineId) -> TimelineId {
+    host.command_sender()
+        .must()
+        .fork_timeline(parent, Seq::from_u64(1), "f")
+        .must()
+        .id()
+}
+
+#[test]
+fn a_sealed_export_lists_a_record_for_each_timeline_and_signs_them() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let plain = owned_root(&mut host, actor, 1);
+    let hidden = owned_root(&mut host, actor, 1);
+    append_export_event(&mut host, hidden, EntityId::new(), "note", vec![9]);
+    let export = admitted(&mut host, actor, ExportLimitsV1::SERVED);
+    assert!(named_seal(&mut host).is_some());
+
+    let page = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+    assert_eq!((page.member_count, page.members.len()), (4, 4));
+    let last = page.members[3];
+    assert_eq!(
+        (last.index, last.class),
+        (3, SubjectExportClassV1::ReproManifest)
+    );
+
+    let records = records_of(&mut host, actor, &export, 3);
+    let bytes = export_ok(member_bytes_of(&mut host, actor, export.export_id, 3)).must();
+    assert_eq!(
+        last.content.map(|content| content.digest),
+        Some(export_member_digest_v1(&bytes))
+    );
+    assert_eq!(records.entries.len(), 2);
+    assert!(records.skipped.is_empty());
+    let forms: Vec<_> = records
+        .entries
+        .iter()
+        .map(|entry| (entry.timeline_id, entry.expected_form, entry.event_count))
+        .collect();
+    let mut expected = [
+        (plain, ExportExpectedFormV1::Plain, 1),
+        (hidden, ExportExpectedFormV1::Commitment, 2),
+    ];
+    expected.sort_by_key(|(timeline, ..)| *timeline);
+    assert_eq!(forms, expected);
+
+    let manifest_bytes = export_ok(member_bytes_of(&mut host, actor, export.export_id, 0)).must();
+    assert_eq!(
+        page.manifest.digest,
+        export_manifest_digest_v2(&manifest_bytes)
+    );
+    let manifest = decode_export_manifest_v2(&manifest_bytes).must();
+    let listed: Vec<_> = manifest
+        .members
+        .iter()
+        .map(|member| member.record_digest)
+        .collect();
+    let digests: Vec<_> = records
+        .entries
+        .iter()
+        .map(|entry| Some(export_record_digest_v1(&entry.manifest)))
+        .collect();
+    assert_eq!(listed, digests);
+    assert_eq!(
+        manifest.replay_records.map(|content| content.digest),
+        last.content.map(|content| content.digest)
+    );
+    // A data member of a sealed export is still built alone.
+    let first = export_ok(member_bytes_of(&mut host, actor, export.export_id, 1)).must();
+    assert_eq!(
+        page.members[1].content.map(|content| content.digest),
+        Some(export_member_digest_v1(&first))
+    );
+
+    let unsigned = export_ok(sign_export_page(&mut host, page.clone(), None)).must();
+    assert_eq!(unsigned.signature, None);
+    let signer = serve_export_signer(&mut host, true, None)
+        .must()
+        .ok_or("no export key")
+        .must();
+    let signed = export_ok(sign_export_page(&mut host, page.clone(), Some(&signer))).must();
+    let signature = signed.signature.ok_or("not signed").must();
+    assert_eq!(signature.identity, signer.identity());
+    let message = [
+        b"pigloros/role-signature/v1".as_slice(),
+        &14_u32.to_be_bytes(),
+        b"piglor-gateway",
+        &[11],
+        &1_u64.to_be_bytes(),
+        export_manifest_signature_payload_v1(page.manifest.digest).as_slice(),
+    ]
+    .concat();
+    ed25519_dalek::VerifyingKey::from_bytes(&signature.public_key)
+        .must()
+        .verify_strict(
+            &message,
+            &ed25519_dalek::Signature::from_bytes(&signature.signature),
+        )
+        .must();
+    // A store whose registry does not hold the key refuses to sign with it.
+    let refused = sign_export_page(&mut export_host(), page, Some(&signer));
+    assert_eq!(refusal_text(refused), "Internal");
+}
+
+#[test]
+fn an_actor_without_a_person_key_gets_an_export_without_a_seal() {
+    let actor = EntityId::new();
+    let mut host = export_host();
+    owned_root(&mut host, actor, 1);
+    let export = admitted(&mut host, actor, ExportLimitsV1::SERVED);
+    assert_eq!(named_seal(&mut host), None);
+    let page = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+    assert_eq!(page.member_count, 2);
+}
+
+#[test]
+fn an_export_without_a_readable_timeline_has_no_seal() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    admitted(&mut host, actor, ExportLimitsV1::SERVED);
+    assert_eq!(named_seal(&mut host), None);
+}
+
+/// Each limit leaves the Timeline past it without a record.
+#[test]
+fn a_timeline_past_a_replay_limit_is_named_as_skipped() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let export = admitted(
+        &mut host,
+        actor,
+        ExportLimitsV1 {
+            replay_time: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        },
+    );
+    let records = records_of(&mut host, actor, &export, 2);
+    assert!(records.entries.is_empty());
+    assert_eq!(
+        records.skipped,
+        [ExportSkippedTimelineV1 {
+            timeline_id: root,
+            reason: ExportSkipReasonV1::PastLimit,
+        }]
+    );
+}
+
+#[test]
+fn a_fork_past_the_inherited_read_limit_is_skipped_and_its_root_is_not() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let fork = fork_at_head(&mut host, root);
+    let export = admitted(
+        &mut host,
+        actor,
+        ExportLimitsV1 {
+            replay_read_bytes: 0,
+            ..ExportLimitsV1::SERVED
+        },
+    );
+    let records = records_of(&mut host, actor, &export, 3);
+    assert_eq!(records.entries.len(), 1);
+    assert_eq!(records.entries[0].timeline_id, root);
+    assert_eq!(records.skipped.len(), 1);
+    assert_eq!(records.skipped[0].timeline_id, fork);
+}
+
+#[test]
+fn a_fork_folds_its_inherited_events() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let fork = fork_at_head(&mut host, root);
+    let export = admitted(&mut host, actor, ExportLimitsV1::SERVED);
+    let records = records_of(&mut host, actor, &export, 3);
+    let counted = records
+        .entries
+        .iter()
+        .find(|entry| entry.timeline_id == fork)
+        .map(|entry| (entry.event_count, entry.expected_form));
+    assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
+}
+
+#[test]
+fn a_fork_of_an_unavailable_ancestor_has_no_result() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let fork = fork_at_head(&mut host, root);
+    let meta = host
+        .read_sender()
+        .must()
+        .fork_ancestry(fork)
+        .must()
+        .remove(0);
+    let read = ExportMemberReadBackV1 {
+        meta,
+        events: Vec::new(),
+    };
+    let scope = FoldScopeV1 {
+        actor,
+        reads: BTreeMap::new(),
+        unavailable: BTreeSet::from([root]),
+    };
+    let mut budget = ExportReadBudgetV1 {
+        deadline: Instant::now(),
+        remaining_read_bytes: 0,
+    };
+    let folded = export_ok(fold_timeline(&mut host, &scope, &read, &mut budget)).must();
+    assert_eq!(folded, Err(ExportSkipReasonV1::AncestorUnreadable));
+}
+
+/// An erased seal leaves `EXP1` without shared inputs or records.
+#[test]
+fn an_erased_seal_leaves_an_empty_member_and_another_manifest() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    owned_root(&mut host, actor, 1);
+    let export = admitted(&mut host, actor, ExportLimitsV1::SERVED);
+    let before = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+    let seal_id = named_seal(&mut host).ok_or("no seal").must();
+    let permit = ExportSealErasureHostV1::new().authorize_erasure(seal_id);
+    host.command_sender()
+        .must()
+        .with_export_seals(|port| port.erase_subject_content(Vec::new(), vec![permit]))
+        .must()
+        .must();
+
+    let records = records_of(&mut host, actor, &export, 2);
+    assert_eq!(records.shared, None);
+    assert!(records.entries.is_empty() && records.skipped.is_empty());
+    let after = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+    assert_eq!(after.member_count, before.member_count);
+    assert_ne!(after.manifest.digest, before.manifest.digest);
+}
+
+#[test]
+fn a_claim_that_names_an_absent_seal_fails_closed() {
+    let actor = EntityId::new();
+    let mut host = export_host();
+    let claim = claim_of(actor, Vec::new(), Vec::new());
+    let export_id = raw_claim_with_seal(&mut host, &claim);
+    let read = read_export_page(&mut host, actor, export_id, None);
+    assert_eq!(refusal_text(read), "Internal");
+}
+
+fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1) -> EventId {
+    // An unsealed claim first, which opens the `exports` Timeline.
+    raw_claim(host, claim, "open");
+    let sealed = ExportClaimV2 {
+        claim: claim.clone(),
+        seal_id: Some(SEAL),
+    };
+    let payload = encode_export_claim_v2(&sealed, &is_export_results_root).must();
+    let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
+        PRINCIPAL,
+        claim.actor_entity_id,
+        "sealed",
+    ));
+    append_export_event(
+        host,
+        subject_exports_timeline(),
+        entity,
+        SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+        payload,
+    )
+    .id
+}
+
+#[test]
+fn a_claim_of_too_many_members_takes_no_seal() {
+    let actor = EntityId::new();
+    let member = export_built_member(TimelineId::new());
+    let pinned = |count: usize| {
+        let timelines = (0..count)
+            .map(|_| ExportClaimTimelineV1 {
+                timeline_id: TimelineId::new(),
+                local_head: 0,
+                available_at_creation: true,
+            })
+            .collect();
+        claim_of(actor, timelines, Vec::new())
+    };
+    let built = [member];
+    assert!(export_can_seal(&pinned(1_022), &built));
+    assert!(!export_can_seal(&pinned(1_023), &built));
+    assert!(!export_can_seal(&pinned(1), &[]));
+}
+
+/// A readable `events` member of `timeline_id`.
+fn export_built_member(timeline_id: TimelineId) -> BuiltExportMemberV1 {
+    BuiltExportMemberV1 {
+        row: ExportManifestRowV1 {
+            source: ExportDataSourceV1::Timeline(timeline_id),
+            fact: SubjectExportMemberFactV1::TimelineReadable,
+            content: None,
+        },
+        bytes: None,
+        epoch: None,
+        read: Some(ExportMemberReadBackV1 {
+            meta: TimelineMeta::root_owned("t", EntityId::new()),
+            events: Vec::new(),
+        }),
+    }
+}
+
+#[test]
+fn a_history_that_is_not_read_skips_its_timeline_or_fails() {
+    let skip = |error| export_ok(export_history_skip(error)).must();
+    let frozen = ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen);
+    for error in [frozen, ExportReadErrorV1::Incomplete] {
+        assert_eq!(skip(error), ExportSkipReasonV1::AncestorUnreadable);
+    }
+    for error in [
+        ExportReadErrorV1::ReadBytesExceeded,
+        ExportReadErrorV1::DeadlineExceeded,
+    ] {
+        assert_eq!(skip(error), ExportSkipReasonV1::PastLimit);
+    }
+    let host = ExportReadErrorV1::Host(ErasureHostErrorV1::AdapterFailure);
+    assert!(refusal_text(export_history_skip(host)).starts_with("Store("));
+    let consent = ExportReadErrorV1::Consent(ConsentAuthorityErrorV1::Quarantined);
+    assert!(refusal_text(export_history_skip(consent)).starts_with("Store(ConsentAuthority"));
+}
+
+#[test]
+fn a_fold_without_a_result_skips_its_timeline_or_fails() {
+    use ExportTimelineResultErrorV1 as Error;
+    let skip = |error| export_ok(export_fold_skip(&error)).must();
+    assert_eq!(skip(Error::Stopped), ExportSkipReasonV1::PastLimit);
+    assert_eq!(
+        skip(Error::Unavailable),
+        ExportSkipReasonV1::AncestorUnreadable
+    );
+    let encoding = Error::Encoding(CoreError::CanonicalCborSerialization("x".to_owned()));
+    for error in [Error::NonCanonicalOrder, encoding] {
+        assert_eq!(refusal_text(export_fold_skip(&error)), "Internal");
+    }
+}
+
+#[test]
+fn a_seal_commit_refusal_leaves_no_seal_or_fails() {
+    use ExportSealErrorV1 as Error;
+    let outcome = |committed| export_seal_commit_outcome(committed, SEAL);
+    assert_eq!(export_ok(outcome(Ok(()))).must(), Some(SEAL));
+    for error in [
+        Error::SubjectFrozen,
+        Error::PersonKeyNotActive,
+        Error::SubjectSealLimit,
+    ] {
+        assert_eq!(export_ok(outcome(Err(error))).must(), None);
+    }
+    assert!(refusal_text(outcome(Err(Error::Unavailable))).starts_with("Store("));
+    for error in [Error::InvalidRecord, Error::SealExists] {
+        assert_eq!(refusal_text(outcome(Err(error))), "Internal");
+    }
+}
+
+#[test]
+fn a_loaded_seal_is_opened_erased_or_refused() {
+    use ExportSealErrorV1 as Error;
+    let seal = ExportSealV1::new([5; 32], release(), BTreeMap::new(), Vec::new(), Vec::new());
+    let bytes = encode_export_seal_v1(&seal).must();
+    let present = |bytes: Vec<u8>| Ok(Some(ExportSealStateV1::Present(bytes.into())));
+    let loaded = export_ok(export_loaded_seal(present(bytes))).must();
+    assert_eq!(loaded.map(|seal| seal.evaluator_digest), Some([7; 32]));
+    let erased = export_loaded_seal(Ok(Some(ExportSealStateV1::Erased)));
+    assert!(export_ok(erased).must().is_none());
+    let unavailable = export_loaded_seal(Err(Error::Unavailable));
+    assert!(refusal_text(unavailable).starts_with("Store("));
+    for loaded in [present(vec![0]), Ok(None), Err(Error::InvalidRecord)] {
+        assert_eq!(refusal_text(export_loaded_seal(loaded)), "Internal");
+    }
+}
