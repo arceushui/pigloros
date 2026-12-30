@@ -791,6 +791,7 @@ mod tests {
         answer, bind_mode, compose, entity, fixture_principal, keyed_gateway, provision_phase,
         settled, store_host, AnswerV2, ScratchStore, Slots,
     };
+    use crate::subject::keyed_fixture::KeyedGatewayV1;
     use crate::subject::payload::{CaptureV2, CompositionV2, ExchangeV2};
     use crate::subject::{grant_fixture::record_consent_grants, ACTOR_ENTITY_ID};
     use axum::routing::get;
@@ -879,12 +880,19 @@ mod tests {
 
     #[test]
     fn the_keyed_composition_records_an_erasure_identity() -> TestResult {
-        let keyed = keyed_gateway().ok_or("the keyed composition is unavailable")?;
-        keyed.runtime.block_on(keyed.workers.stop());
-        keyed.runtime.block_on(keyed.gateway.shutdown())?;
-        drop(keyed.gateway);
-        let mut store = SqliteStore::open(&keyed.store.path_text())?;
-        assert!(store.erasure_store_identity()?.is_some());
+        let KeyedGatewayV1 {
+            gateway,
+            store,
+            workers,
+            runtime,
+        } = keyed_gateway().ok_or("the keyed composition is unavailable")?;
+        runtime.block_on(workers.stop());
+        runtime.block_on(gateway.shutdown())?;
+        drop(gateway);
+        let identity = SqliteStore::open(&store.path_text())?.erasure_store_identity()?;
+        assert!(identity.is_some());
+        drop(store);
+        drop(runtime);
         Ok(())
     }
 
