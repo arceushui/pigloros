@@ -48,3 +48,15 @@ fn a_history_that_is_not_read_repeats_or_fails() {
         assert_eq!(history_failure(error), Err(ReplayStepV1::Retry));
     }
 }
+
+#[test]
+fn only_an_erasure_leaves_a_replay_without_a_history() {
+    let frozen = ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen);
+    for error in [frozen, ExportReadErrorV1::Incomplete] {
+        assert!(matches!(folded_history(Err(error)), Ok(None)));
+    }
+    assert!(matches!(
+        folded_history(Err(ExportReadErrorV1::DeadlineExceeded)),
+        Err(Err(ReplayStepV1::Retry))
+    ));
+}

@@ -441,6 +441,18 @@ fn execute(
     fold(host, run, export, inputs, preflight)
 }
 
+/// The history a Replay folds, `None` once an erasure reached what was read;
+/// any other failed read ends with its verdict.
+fn folded_history(
+    read: Result<ReplayHistoryV1, ExportReadErrorV1>,
+) -> Result<Option<ReplayHistoryV1>, Verdict> {
+    match read {
+        Ok(history) => Ok(Some(history)),
+        Err(error) if is_erased_history(error) => Ok(None),
+        Err(error) => Err(history_failure(error)),
+    }
+}
+
 /// Read the full history and replay it against the export's stored result.
 fn fold(
     host: &mut ErasureExecutionHostV1,
@@ -454,10 +466,9 @@ fn fold(
         deadline,
         remaining_read_bytes: run.limits.replay_read_bytes,
     };
-    let history = match export.history(host, inputs.timeline, &mut budget) {
-        Ok(history) => Some(history),
-        Err(error) if is_erased_history(error) => None,
-        Err(error) => return history_failure(error),
+    let history = match folded_history(export.history(host, inputs.timeline, &mut budget)) {
+        Ok(history) => history,
+        Err(verdict) => return verdict,
     };
     let Ok(evaluation) = member_evaluation(inputs.record.member_digest) else {
         return Ok(internal());
