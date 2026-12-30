@@ -794,10 +794,20 @@ json_secret_query='
     (($key | sub("_digest$"; "")) | sensitive);
   def empty_sensitive_value:
     . == null or (type == "string" and . == "");
+  # The evidence answer of a Decision Preview names, under "authorization", the consents each
+  # subject rests on: ids only. Anything else under that name is still a secret.
+  def consent_id:
+    type == "string" and test("^([0-7][0-9A-HJKMNP-TV-Z]{25}|[{]consent[}])$");
+  def consent_listing:
+    type == "array" and length > 0 and all(.[];
+      type == "object" and keys == ["consent_refs", "subject"] and
+      (.subject | type == "string" and test("^[a-z][a-z-]*$")) and
+      (.consent_refs | type == "array" and all(.[]; consent_id)));
   def contains_secret:
     if type == "object" then
       any(to_entries[];
-        ((.key | sensitive) and ((.value | empty_sensitive_value) | not)) or
+        ((.key | sensitive) and ((.value | empty_sensitive_value) | not) and
+          ((.key == "authorization" and (.value | consent_listing)) | not)) or
         (.key | sensitive_digest) or
         (.value | contains_secret))
     elif type == "array" then

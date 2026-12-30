@@ -212,6 +212,22 @@ case_opaque_provider_secret() {
   expect_rejection "${opaque_adapter_root}" "forbidden secret material found"
 }
 
+# Only a list of consent ids may stand under "authorization".
+case_authorization_that_is_no_consent_listing() {
+  local name value root input
+  while IFS='|' read -r name value; do
+    root="$(new_fixture_copy "authorization-${name}")"
+    input="${root}/inputs/gateway-client-conformance/positive.json"
+    replace_json "${input}" "(.. | objects | select(has(\"authorization\")) | .authorization) = ${value}"
+    refresh_checksums "${root}" "${input}"
+    expect_rejection "${root}" "forbidden secret material found"
+  done <<'VALUES'
+text|"Bearer abcdefghijklmnop"
+foreign-id|[{"consent_refs": ["abcdefghijklmnop"], "subject": "preview"}]
+extra-member|[{"consent_refs": [], "subject": "preview", "value": "abcdefghijklmnop"}]
+VALUES
+}
+
 case_adapter_config_and_legacy_provider() {
   local unknown_adapter_config_root legacy_provider_root missing_auxiliary_root
   unknown_adapter_config_root="$(new_fixture_copy unknown-adapter-config-field)"
@@ -611,6 +627,7 @@ for media_case in \
 done
 run_case unknown-and-nested-adapters case_unknown_and_nested_adapters
 run_case opaque-provider-secret case_opaque_provider_secret
+run_case authorization-secret case_authorization_that_is_no_consent_listing
 run_case adapter-config-and-legacy case_adapter_config_and_legacy_provider
 run_case auxiliary-rejections case_auxiliary_rejections
 run_case opaque-auxiliary case_opaque_auxiliary
