@@ -1,6 +1,7 @@
-//! The fixture execution profiles of a client test host: one EPF1 record for each
-//! row of one deployment scope, the trust state that admits them and the table that names them.
-//! None of them is a release record.
+//! The fixture execution profiles of a client test host.
+//!
+//! One EPF1 record for each row of one deployment scope, the trust state that admits them and the
+//! table that names them. None of them is a release record.
 
 use std::path::{Path, PathBuf};
 

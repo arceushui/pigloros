@@ -13,7 +13,6 @@ pub mod grant_fixture;
 #[path = "../../../crates/pos-local-erasure-loader/tests/support/signing.rs"]
 pub mod signing;
 
-/// The fixture execution profiles and trust state of a host that serves Forks.
 #[path = "web_client/profile_fixture.rs"]
 pub mod profile_fixture;
 
