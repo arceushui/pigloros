@@ -8,14 +8,16 @@
 //! the store or waits for anyone who does, and holds its own lock for one call
 //! at the longest.
 
+use std::rc::Rc;
+use std::sync::Arc;
 use std::{borrow::Borrow, fmt};
 
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
-    EntityId, EventId, Kind, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    SchemaVersion, Seq, TimelineId,
+    CoreError, EntityId, EventId, Kind, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, SchemaVersion, Seq, TimelineId,
 };
 
 /// Why the key service did not seal or open.
@@ -286,15 +288,17 @@ pub trait PersonSealSessionV1 {
         tick: &PersonTickRefV1,
     ) -> Result<Box<dyn PersonTickWriterV1 + '_>, PersonSealErrorV1>;
 
-    /// Begin to open the rows of one Tick's record under its stored salt.
+    /// Begin to open the rows of one Tick's record under its stored salt. The
+    /// reader keeps the session alive, so what it derives here once for all
+    /// rows of the record lives no longer than the session.
     ///
     /// # Errors
     /// Returns [`PersonSealErrorV1`].
     fn open_tick(
-        &self,
+        self: Rc<Self>,
         tick: &PersonTickRefV1,
         salt: &PersonRecordSaltV1,
-    ) -> Result<Box<dyn PersonTickReaderV1 + '_>, PersonSealErrorV1>;
+    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1>;
 }
 
 /// The rows of one Tick's record that are being written.
@@ -325,6 +329,20 @@ pub trait PersonTickReaderV1 {
         row: &PersonTickRowRefV1<'_>,
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, PersonSealErrorV1>;
+}
+
+/// How a host that serves people sets up its store.
+pub trait ServedPersonKeysPortV1 {
+    /// Set the service that holds person keys, none on a host without a key
+    /// file, before the store serves its first command. A served host makes
+    /// this call also without a service.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the store can't be set up for serving.
+    fn serve_person_keys(
+        &mut self,
+        service: Option<Arc<dyn PersonSealPortV1>>,
+    ) -> Result<(), CoreError>;
 }
 
 #[cfg(test)]

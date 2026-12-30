@@ -57,6 +57,13 @@ pub mod fae1_fixture;
 #[path = "../tests/support/classified_fork_fixture.rs"]
 pub mod classified_fork_fixture;
 
+// Test-only. The key service that stops in the middle of a command serves the
+// public geographic tests and the adapter unit tests.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "../tests/support/failing_keys.rs"]
+pub mod failing_keys;
+
 // Test-only. The shared Plugin trust registry fixtures under `tests/support` serve the public
 // vectors and the Memory adapter's fault-injection tests; the items are `pub` for the same
 // reason as the `FAE1` fixture above.
@@ -100,6 +107,10 @@ pub mod consent_seed;
 #[path = "../tests/support/composition_fallback_fixtures.rs"]
 pub mod composition_fallback_fixtures;
 
+// Public module reachability keeps the crate-only items of the edge blocks
+// compatible with both visibility lints.
+#[doc(hidden)]
+pub mod edge_blocks;
 // Public module reachability keeps the crate-only items of the two factual Tick modules
 // compatible with both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
 #[doc(hidden)]
@@ -136,12 +147,21 @@ pub mod owner_store_interlock;
 pub mod owner_store_mode_lock;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_store_pre_screen;
+// Public module reachability keeps a helper that no store command calls yet from being
+// dead code.
+#[doc(hidden)]
+pub mod person_seal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod person_seal_test_support;
 #[cfg(target_os = "linux")]
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
 pub mod protected_sqlite_namespace;
+// Public module reachability keeps the crate-only items of the stored-row pages compatible with
+// both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
+#[doc(hidden)]
+pub mod stored_rows;
+pub use stored_rows::StoredRowsPageV1;
 // Public module reachability keeps the crate-only items of the resident key
 // rules compatible with both visibility lints.
 #[doc(hidden)]

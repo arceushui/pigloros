@@ -141,6 +141,9 @@ pub struct CommittedForkManifestV1 {
 /// - `PublicationConflict`: a trusted read finds a missing join, extra row,
 ///   or failed check; recovery reports the same failure as
 ///   `CorruptOrConflicting`.
+/// - `Erased` and `Unavailable`: a person key of the Fork's history is gone or
+///   can't be used now; issuance, recovery and a trusted read report either as
+///   it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ForkManifestPublicationErrorV1 {
     /// The caller did not provide a nonzero publication operation ID.
@@ -203,6 +206,13 @@ pub enum ForkManifestPublicationErrorV1 {
     /// The adapter cannot determine whether its transaction committed.
     #[error("Fork-manifest publication storage outcome is indeterminate")]
     StorageIndeterminate,
+    /// A person key of the Fork's history is gone, so the Fork reads as
+    /// erased.
+    #[error("Fork-manifest history is erased")]
+    Erased,
+    /// A person key of the Fork's history can't be used now.
+    #[error("Fork-manifest history can't be read now")]
+    Unavailable,
 }
 
 impl From<KeyRegistryErrorV1> for ForkManifestPublicationErrorV1 {
@@ -288,13 +298,18 @@ pub(crate) type PublicationSuffixV1 = Vec<(
 )>;
 
 /// Classified failure of one authoritative source read: a storage failure
-/// stays indeterminate, every other failure is a conflict for its caller.
+/// stays indeterminate, a person key that is gone or can't be used reads as
+/// erased or unavailable, and every other failure is a conflict for its caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PublicationSourceErrorV1 {
     /// The adapter could not read the stored value.
     Storage,
     /// The stored value is absent, malformed, or unequal.
     Invalid,
+    /// A person key of the history is gone.
+    Erased,
+    /// A person key of the history can't be used now.
+    Unavailable,
 }
 
 impl PublicationSourceErrorV1 {
@@ -303,8 +318,18 @@ impl PublicationSourceErrorV1 {
         invalid: ForkManifestPublicationErrorV1,
     ) -> ForkManifestPublicationErrorV1 {
         match self {
-            Self::Storage => ForkManifestPublicationErrorV1::StorageIndeterminate,
             Self::Invalid => invalid,
+            Self::Storage | Self::Erased | Self::Unavailable => self.fixed_answer(),
+        }
+    }
+
+    /// The answer that is the same for every caller. `classify` answers an
+    /// invalid source itself.
+    const fn fixed_answer(self) -> ForkManifestPublicationErrorV1 {
+        match self {
+            Self::Erased => ForkManifestPublicationErrorV1::Erased,
+            Self::Unavailable => ForkManifestPublicationErrorV1::Unavailable,
+            Self::Storage | Self::Invalid => ForkManifestPublicationErrorV1::StorageIndeterminate,
         }
     }
 
@@ -328,6 +353,8 @@ impl From<CoreError> for PublicationSourceErrorV1 {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::Storage(_) | CoreError::StorageOutcomeUnknown(_) => Self::Storage,
+            CoreError::ErasureAccessFrozen => Self::Erased,
+            CoreError::ErasureContainmentUnavailable => Self::Unavailable,
             _ => Self::Invalid,
         }
     }
@@ -337,6 +364,8 @@ impl From<ForkEventAuthorityErrorV1> for PublicationSourceErrorV1 {
     fn from(error: ForkEventAuthorityErrorV1) -> Self {
         match error {
             ForkEventAuthorityErrorV1::StorageIndeterminate => Self::Storage,
+            ForkEventAuthorityErrorV1::Erased => Self::Erased,
+            ForkEventAuthorityErrorV1::Unavailable => Self::Unavailable,
             _ => Self::Invalid,
         }
     }
@@ -429,10 +458,13 @@ pub(crate) const fn require_absent_publication_graph(
 }
 
 /// A trusted-read failure during recovery is a corrupt or conflicting graph
-/// unless storage itself is indeterminate.
+/// unless storage itself is indeterminate or a person key is gone or can't be
+/// used.
 const fn recovery_error(error: ForkManifestPublicationErrorV1) -> ForkManifestPublicationErrorV1 {
     match error {
-        ForkManifestPublicationErrorV1::StorageIndeterminate => error,
+        ForkManifestPublicationErrorV1::StorageIndeterminate
+        | ForkManifestPublicationErrorV1::Erased
+        | ForkManifestPublicationErrorV1::Unavailable => error,
         _ => ForkManifestPublicationErrorV1::CorruptOrConflicting,
     }
 }
@@ -1367,6 +1399,25 @@ mod tests {
             SourceError::from(ForkEventAuthorityErrorV1::StorageIndeterminate),
             SourceError::Storage
         );
+        for (core, authority, source, publication) in [
+            (
+                CoreError::ErasureAccessFrozen,
+                ForkEventAuthorityErrorV1::Erased,
+                SourceError::Erased,
+                PublicationError::Erased,
+            ),
+            (
+                CoreError::ErasureContainmentUnavailable,
+                ForkEventAuthorityErrorV1::Unavailable,
+                SourceError::Unavailable,
+                PublicationError::Unavailable,
+            ),
+        ] {
+            assert_eq!(SourceError::from(core), source);
+            assert_eq!(SourceError::from(authority), source);
+            assert_eq!(source.into_publication_conflict(), publication);
+            assert_eq!(recovery_error(publication), publication);
+        }
         assert_eq!(
             SourceError::Storage.into_corrupt_authority(),
             PublicationError::StorageIndeterminate
@@ -1378,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_keeps_only_storage_indeterminate() {
+    fn recovery_keeps_storage_indeterminate() {
         assert_eq!(
             recovery_error(PublicationError::StorageIndeterminate),
             PublicationError::StorageIndeterminate

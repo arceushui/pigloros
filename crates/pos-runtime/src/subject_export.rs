@@ -804,22 +804,22 @@ pub fn subject_export_provenance_digest_v1(input: &ExportProvenanceInputV1<'_>) 
 
 /// The `EXQ1` bytes of a claim (ADR-142 P25).
 ///
-/// `results_root` derives an actor's counterfactual results root. The pinned
-/// Timeline equal to it is the `ensemble` member; every other one is an
-/// `events` member.
+/// `is_results_root` answers whether a Timeline is a counterfactual results
+/// root of an actor. The pinned root is the `ensemble` member; every other
+/// pinned Timeline is an `events` member.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Invalid`] when the claim includes no class, lists
 /// more than 64 or unordered epochs, unordered or duplicate Timelines or
-/// revisions, more than 1,023 data members, or a member of a class it does
-/// not include.
+/// revisions, more than 1,023 data members, more than one results root, or
+/// a member of a class it does not include.
 pub fn encode_export_claim_v1(
     claim: &ExportClaimV1,
-    results_root: &dyn Fn(EntityId) -> TimelineId,
+    is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let mut out = Vec::new();
     write_export_claim(&mut out, CLAIM_FIELDS, CLAIM_MAGIC, claim);
-    export_claim_is_valid(claim, results_root(claim.actor_entity_id))
+    export_claim_is_valid(claim, is_results_root)
         .then_some(out)
         .ok_or(SubjectExportErrorV1::Invalid)
 }
@@ -831,11 +831,11 @@ pub fn encode_export_claim_v1(
 /// does not decode to a valid claim with exactly these bytes.
 pub fn decode_export_claim_v1(
     payload: &[u8],
-    results_root: &dyn Fn(EntityId) -> TimelineId,
+    is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
 ) -> Result<ExportClaimV1, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(payload, MAX_EXPORT_CLAIM_BYTES_V1);
     let claim = read_export_claim(&mut reader, CLAIM_FIELDS);
-    let encoded = encode_export_claim_v1(&claim, results_root);
+    let encoded = encode_export_claim_v1(&claim, is_results_root);
     export_accepts(claim, payload, encoded)
 }
 
@@ -1198,13 +1198,10 @@ fn export_include_is_valid(include: ExportIncludeV1) -> bool {
     [include.events, include.revisions, include.ensemble].contains(&true)
 }
 
-/// Whether `include` requests the member a claim pins as `timeline`.
-fn export_timeline_is_included(
-    timeline: TimelineId,
-    include: ExportIncludeV1,
-    results_root: TimelineId,
-) -> bool {
-    if timeline == results_root {
+/// Whether `include` requests the member that a claim pins: the `ensemble`
+/// member for a results root, else an `events` member.
+const fn export_timeline_is_included(is_root: bool, include: ExportIncludeV1) -> bool {
+    if is_root {
         include.ensemble
     } else {
         include.events
@@ -1230,8 +1227,12 @@ fn export_ref_of(class_code: u64, source_key: &[u8]) -> [u8; 32] {
     export_domain_digest(MEMBER_REF_DOMAIN, &input)
 }
 
-fn export_claim_is_valid(claim: &ExportClaimV1, results_root: TimelineId) -> bool {
+fn export_claim_is_valid(
+    claim: &ExportClaimV1,
+    is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
+) -> bool {
     let include = claim.include;
+    let is_root = |timeline: &TimelineId| is_results_root(claim.actor_entity_id, *timeline);
     let timelines: Vec<TimelineId> = claim.timelines.iter().map(|t| t.timeline_id).collect();
     let revisions: Vec<GatewayRevisionKeyV1> = claim.revisions.iter().map(|r| r.key).collect();
     [
@@ -1243,7 +1244,12 @@ fn export_claim_is_valid(claim: &ExportClaimV1, results_root: TimelineId) -> boo
         timelines.len() + revisions.len() <= MAX_EXPORT_DATA_MEMBERS_V1,
         timelines
             .iter()
-            .all(|timeline| export_timeline_is_included(*timeline, include, results_root)),
+            .all(|timeline| export_timeline_is_included(is_root(timeline), include)),
+        timelines
+            .iter()
+            .filter(|timeline| is_root(timeline))
+            .count()
+            <= 1,
         include.revisions || revisions.is_empty(),
     ]
     .into_iter()

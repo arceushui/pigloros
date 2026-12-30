@@ -47,12 +47,56 @@ pub enum ForkEventAuthorityErrorV1 {
     /// §8); the append committed nothing.
     #[error("Fork Event append found the Gateway mode binding stale")]
     ModeBindingStale = 6,
+    /// A person key of the child's history is gone, so the history reads as
+    /// erased.
+    #[error("Fork Event history is erased")]
+    Erased = 7,
+    /// A person key of the child's history can't be used now.
+    #[error("Fork Event history can't be read now")]
+    Unavailable = 8,
 }
 
 impl ForkEventAuthorityErrorV1 {
     /// The number of authority errors, the length of a table indexed by the
     /// error's explicit, append-only discriminant: the last variant's plus one.
-    pub const COUNT: usize = Self::ModeBindingStale as usize + 1;
+    pub const COUNT: usize = Self::Unavailable as usize + 1;
+}
+
+/// The error of a suffix read of a child whose history the person keys don't
+/// allow. None for a failure of another kind, which the read reports itself.
+pub(crate) const fn history_key_error(
+    error: &pos_core::CoreError,
+) -> Option<ForkEventAuthorityErrorV1> {
+    match error {
+        pos_core::CoreError::ErasureAccessFrozen => Some(ForkEventAuthorityErrorV1::Erased),
+        pos_core::CoreError::ErasureContainmentUnavailable => {
+            Some(ForkEventAuthorityErrorV1::Unavailable)
+        }
+        _ => None,
+    }
+}
+
+/// Refuses a suffix read whose history the person keys don't allow. A failure
+/// of another kind is left to the read.
+pub(crate) fn refuse_unkeyed_history(
+    keys: Result<(), pos_core::CoreError>,
+) -> Result<(), ForkEventAuthorityErrorV1> {
+    keys.err()
+        .and_then(|error| history_key_error(&error))
+        .map_or(Ok(()), Err)
+}
+
+/// The authority error of stored history that did not open: the key failure,
+/// or corrupt authority for a failure of another kind.
+pub(crate) fn history_open_error(error: &pos_core::CoreError) -> ForkEventAuthorityErrorV1 {
+    history_key_error(error).unwrap_or(ForkEventAuthorityErrorV1::CorruptAuthority)
+}
+
+/// The authority error of a classified-append write step that uses a person
+/// key. Nothing is committed yet, so a key that is gone or can't be used keeps
+/// its own error; any other failure is that of a write step.
+pub(crate) fn keyed_write_error(error: &pos_core::CoreError) -> ForkEventAuthorityErrorV1 {
+    history_key_error(error).unwrap_or_else(|| error.into())
 }
 
 /// The authority error of a failed classified-append write step: a stale
@@ -122,6 +166,8 @@ const CLASSIFIED_AUTHORITY_ERRORS: [ClassifiedCounterfactualErrorV1;
     ClassifiedCounterfactualErrorV1::Provenance(ClassifiedProvenanceErrorV1::CorruptAuthority),
     ClassifiedCounterfactualErrorV1::Store(CounterfactualStoreErrorV1::StorageFailure),
     ClassifiedCounterfactualErrorV1::Store(CounterfactualStoreErrorV1::ModeBindingStale),
+    ClassifiedCounterfactualErrorV1::Store(CounterfactualStoreErrorV1::StorageFailure),
+    ClassifiedCounterfactualErrorV1::Store(CounterfactualStoreErrorV1::StorageFailure),
 ];
 
 const _: () = assert!(CLASSIFIED_AUTHORITY_ERRORS.len() == ForkEventAuthorityErrorV1::COUNT);
@@ -5181,7 +5227,7 @@ mod classified_counterfactual_tests {
             Authority::ClassifierRejected | Authority::Conflict | Authority::CorruptAuthority => {
                 Classified::Provenance(Provenance::CorruptAuthority)
             }
-            Authority::StorageIndeterminate => {
+            Authority::StorageIndeterminate | Authority::Erased | Authority::Unavailable => {
                 Classified::Store(CounterfactualStoreErrorV1::StorageFailure)
             }
             Authority::ModeBindingStale => {
@@ -5200,7 +5246,9 @@ mod classified_counterfactual_tests {
             Authority::Conflict => Some(Authority::CorruptAuthority),
             Authority::CorruptAuthority => Some(Authority::StorageIndeterminate),
             Authority::StorageIndeterminate => Some(Authority::ModeBindingStale),
-            Authority::ModeBindingStale => None,
+            Authority::ModeBindingStale => Some(Authority::Erased),
+            Authority::Erased => Some(Authority::Unavailable),
+            Authority::Unavailable => None,
         }
     }
 
@@ -5254,6 +5302,14 @@ mod classified_counterfactual_tests {
             (
                 Authority::ModeBindingStale,
                 Classified::Store(CounterfactualStoreErrorV1::ModeBindingStale),
+            ),
+            (
+                Authority::Erased,
+                Classified::Store(CounterfactualStoreErrorV1::StorageFailure),
+            ),
+            (
+                Authority::Unavailable,
+                Classified::Store(CounterfactualStoreErrorV1::StorageFailure),
             ),
         ];
         for (error, expected) in cases {

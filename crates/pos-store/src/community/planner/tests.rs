@@ -91,6 +91,10 @@ impl CommunityStoreDomainV1 for Fake<'_> {
         self.inner.event_history()
     }
 
+    fn stored_chain(&self, timeline: pos_core::TimelineId, through_seq: u64) -> Option<Vec<Hash>> {
+        self.inner.stored_chain(timeline, through_seq)
+    }
+
     fn control_identity_used(&self, timeline: pos_core::TimelineId, identity: [u8; 16]) -> bool {
         self.inner.control_identity_used(timeline, identity)
     }

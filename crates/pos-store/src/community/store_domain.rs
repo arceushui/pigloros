@@ -32,7 +32,7 @@ use pos_core::trusted_clock::{
 use pos_core::WallTime;
 use pos_core::{
     AuthorityPersistencePortV1, AuthorizationRequestV1, CapabilityGrantV1, Hash,
-    PersistedAuthorityV1, TimelineId,
+    PersistedAuthorityV1, Seq, TimelineId,
 };
 
 #[cfg(target_os = "linux")]
@@ -105,6 +105,11 @@ pub trait CommunityStoreDomainV1 {
     /// built with: the store-side re-check of an observation (ADR-129
     /// revision 9, R9.6). Reads keep the store's own erasure fences.
     fn event_history(&self) -> (&dyn EventStore, &dyn Hasher);
+
+    /// The chain hash at each sequence of `timeline`'s stitched prefix
+    /// `1..=through_seq`, folded over the stored bytes, or `None` when the
+    /// store cannot read it.
+    fn stored_chain(&self, timeline: TimelineId, through_seq: u64) -> Option<Vec<Hash>>;
 
     /// The domain's current community inventory generation (owner decision
     /// on #560, note 22722, G5): 0 at bootstrap, incremented once per
@@ -264,6 +269,12 @@ impl CommunityStoreDomainV1 for MemoryCommunityDomainV1 {
 
     fn event_history(&self) -> (&dyn EventStore, &dyn Hasher) {
         (&self.store, self.store.event_hasher())
+    }
+
+    fn stored_chain(&self, timeline: TimelineId, through_seq: u64) -> Option<Vec<Hash>> {
+        self.store
+            .stored_chain_hashes(timeline, Seq::from_u64(through_seq))
+            .ok()
     }
 
     fn inventory_generation(&self) -> u64 {

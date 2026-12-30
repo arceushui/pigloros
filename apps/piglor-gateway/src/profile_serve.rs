@@ -205,8 +205,11 @@ fn mode_and_principal(
     profile: GatewayModeProfileIdV1,
     composition: GatewayServeCompositionV1,
 ) -> Result<(GatewayModeBindingV1, GatewayAuthorization), ProfileServeErrorV1> {
-    ensure_reconciled(host)
-        .map_err(ProfileServeErrorV1::Startup)
+    // This composition holds no key file, and the host says so before it
+    // serves.
+    host.serve_person_keys(None)
+        .map_err(ProfileServeErrorV1::Host)
+        .and_then(|()| ensure_reconciled(host).map_err(ProfileServeErrorV1::Startup))
         .and_then(|()| bound_principal(host, profile, composition))
 }
 

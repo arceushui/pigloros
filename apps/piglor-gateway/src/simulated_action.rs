@@ -37,7 +37,8 @@ use crate::{
         decision_preview::PreviewQuotaV1,
         simulated_action::{
             commit_simulated_action, lookup_simulated_preview, retry_simulated_action,
-            SimulatedCommitErrorV1, SimulatedCommitV1, SimulatedLimitsV1, SimulatedRequestV1,
+            simulated_action_needs_key, SimulatedCommitErrorV1, SimulatedCommitV1,
+            SimulatedLimitsV1, SimulatedRequestV1,
         },
         ActionAttemptRequest, ActionCommandError, AuthorizedActionContext,
     },
@@ -516,7 +517,8 @@ impl Gateway {
     }
 
     /// Step 10: the commit command on the store worker, under the verdict of
-    /// the route's live row.
+    /// the route's live row. The actor gets a person key only for a commit
+    /// that writes, so a retry or a refusal needs none.
     async fn simulated_commit(
         &self,
         mut request: SimulatedRequestV1,
@@ -529,7 +531,27 @@ impl Gateway {
             registry,
             limits: self.simulated_limits(),
         };
-        let now = Instant::now();
+        Box::pin(self.commit_keyed_action(commit, Instant::now())).await
+    }
+
+    /// Give the actor a key if the commit writes, then commit.
+    async fn commit_keyed_action(
+        &self,
+        commit: SimulatedCommitV1,
+        now: Instant,
+    ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
+        let (writes, commit) = self
+            .simulated_command(move |host| {
+                Ok((simulated_action_needs_key(host, &commit, now), commit))
+            })
+            .await?;
+        if writes {
+            // The factual Timeline is the actor's own.
+            self.assign_person_key(commit.request.proposal.actor_entity_id)
+                .await
+                .map_err(SimulatedActionErrorV1::Gateway)
+                .map_err(SimulatedCommitErrorV1::Refused)?;
+        }
         let committing =
             self.simulated_command(move |host| commit_simulated_action(host, &commit, now));
         self.telemetry.commit(committing).await

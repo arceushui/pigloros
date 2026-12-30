@@ -920,7 +920,7 @@ fn the_compiled_policy_carries_the_owner_constants() -> TestResult {
 }
 
 const OWNER_CLASSIFICATION: &str = "\
-    0,0,0,artifact-store 0,0,0,client-cache-signal 0,0,0,timeline-payload \
+    0,0,0,artifact-store 0,0,0,client-cache-signal 0,0,0,host-record 0,0,0,timeline-payload \
     0,0,1,key-registry 0,0,2,local-replica 0,0,3,local-backup-inventory \
     0,1,0,artifact-store 0,1,0,client-cache-signal 0,1,1,key-registry \
     0,1,2,local-replica 0,1,3,local-backup-inventory \
@@ -939,7 +939,8 @@ const OWNER_CLASSIFICATION: &str = "\
     6,0,0,managed-report 6,0,1,key-registry 6,0,3,local-backup-inventory \
     6,1,0,managed-report 6,1,1,key-registry 6,1,3,local-backup-inventory";
 
-const ACK_CLASSES: [&str; 9] = [
+const ACK_CLASSES: [&str; 10] = [
+    "host-record",
     "artifact-store",
     "client-cache-signal",
     "export-recipient",
@@ -954,12 +955,12 @@ const ACK_CLASSES: [&str; 9] = [
 #[test]
 fn the_classification_is_exactly_the_owner_table() {
     let owner: Vec<&str> = OWNER_CLASSIFICATION.split_whitespace().collect();
-    assert_eq!(owner.len(), 49);
-    assert_eq!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1, 49);
+    assert_eq!(owner.len(), 50);
+    assert_eq!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1, 50);
     let rows = compiled_local_erasure_policy_v1().classification;
     assert_eq!(rows.len(), LOCAL_ERASURE_CLASSIFICATION_V1.len());
     // Every combination of the seven artifact classes, five data classes,
-    // four categories and nine acknowledgement classes is permitted
+    // four categories and ten acknowledgement classes is permitted
     // exactly when the owner table lists it.
     let mut permitted = 0;
     for artifact_class in 0..7_u64 {
@@ -980,7 +981,7 @@ fn the_classification_is_exactly_the_owner_table() {
             }
         }
     }
-    assert_eq!(permitted, 49);
+    assert_eq!(permitted, 50);
 }
 
 use pos_core::{
@@ -3071,6 +3072,27 @@ fn store_cells() -> TestResult<Vec<Cell>> {
     ])
 }
 
+/// The cells a private-subject-data request takes from the store itself: the
+/// store target's two and the Erasure Host records'.
+fn private_store_cells() -> TestResult<Vec<Cell>> {
+    let mut cells = store_cells()?;
+    cells.push(host_record_cell()?);
+    Ok(cells)
+}
+
+/// The one cell of the Erasure Host's own records.
+fn host_record_cell() -> TestResult<Cell> {
+    let mut input = b"ELHR1".to_vec();
+    input.extend_from_slice(&[0, 0x81, 0x58, 0x20]);
+    input.extend_from_slice(&STORE_IDENTITY);
+    let digest = ErasureReferenceV1::from_digest(*blake3::hash(&input).as_bytes());
+    Ok((
+        local_target(ErasureArtifactClassV1::TimelineReplay, digest, reference(0))?,
+        ErasureInventoryCategoryV1::Artifact,
+        "host-record",
+    ))
+}
+
 /// The ERO1 of every cell, owned by its ELOWN1 owner under the store
 /// identity and naming its target's command identity, in reference order.
 fn expected_obligations(
@@ -3194,7 +3216,7 @@ fn a_signed_private_freeze_commits_the_subject_closure() -> TestResult {
             .map(drop),
         Err(ErasureHostErrorV1::Conflict)
     );
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.push(payload_cell(descendant)?);
     cells.extend(subject_key_cells()?);
@@ -3261,7 +3283,7 @@ fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> 
         |_| Ok(()),
         refused_signatures,
     )?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     cells.push(revision_cell()?);
@@ -3287,7 +3309,7 @@ fn a_private_freeze_has_the_revision_target_when_the_actor_holds_only_a_seal() -
         |_| Ok(()),
         refused_signatures,
     )?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     cells.push(revision_cell()?);
@@ -3769,7 +3791,7 @@ fn the_closure_bound_is_exact_at_submit_and_freeze() -> TestResult {
     for adapter in ADAPTERS {
         let (mut fixture, roots) =
             Fixture::local(adapter, &GrantShape::standard(), 4_096, |store| {
-                owned_roots_on(store, actor(), 4_095)
+                owned_roots_on(store, actor(), 4_094)
             })?;
         let request = request_of(1)?;
         let eraz1 = authorization(1, fixture.head)?.reference()?;
@@ -4115,7 +4137,7 @@ fn ard1_store() -> TestResult<OwnedStore> {
 #[test]
 fn bound_ard1_rows_of_the_private_class_and_their_role_7_keys_are_targets() -> TestResult {
     let owned = ard1_store()?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     let ard1 = ard1_cells(
@@ -4233,17 +4255,17 @@ fn submission_with_keys(
 
 #[test]
 fn the_key_and_backup_bound_is_exact_at_submit() -> TestResult {
-    // No owned Timeline: the store target and one key target per role-0
-    // key, each with a Key and a Backup cell. 4,095 keys fill the 4,096
-    // targets; a 4,096th key is a 4,097th target, and 4,097 identities are
-    // also over the key list's own bound.
+    // No owned Timeline: the store target, the host record and one key target
+    // per role-0 key, each with a Key and a Backup cell. 4,094 keys fill the
+    // 4,096 targets; a 4,095th key is a 4,097th target, and 4,097 identities
+    // are also over the key list's own bound.
     let role_0 = KeyRoleV1::SubjectDataEncryption;
     for adapter in ADAPTERS {
         assert_eq!(
-            submission_with_keys(adapter, &[(role_0, 1..=4_095)])?,
+            submission_with_keys(adapter, &[(role_0, 1..=4_094)])?,
             Ok(ErasureLifecycleV1::Submitted)
         );
-        for last in [4_096, 4_097] {
+        for last in [4_095, 4_096, 4_097] {
             assert_eq!(
                 submission_with_keys(adapter, &[(role_0, 1..=last)])?,
                 Err(LocalErasureSubmitErrorV1::ScopeTooLarge)
@@ -4256,8 +4278,8 @@ fn the_key_and_backup_bound_is_exact_at_submit() -> TestResult {
 #[test]
 fn the_key_list_is_bounded_on_its_own() -> TestResult {
     // One role-0 key and 4,095 role-7 keys of the subject owner: 4,096
-    // identities, a closure of two targets. A 4,097th identity is over the
-    // list's bound, though the closure would still hold two targets.
+    // identities, a closure of three targets. A 4,097th identity is over the
+    // list's bound, though the closure would still hold three targets.
     let role_0 = (KeyRoleV1::SubjectDataEncryption, 1..=1);
     let role_7 = KeyRoleV1::CommunityArtifactEncryption;
     for adapter in ADAPTERS {
@@ -4306,7 +4328,7 @@ fn no_timeline_is_deletable_under_the_host_and_the_partition_survives() -> TestR
         ErasureLifecycleV1::AccessFrozen
     );
     assert_frozen(&mut host, &[owned.owned], owned.other)?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     assert_committed_freeze(
@@ -4341,7 +4363,7 @@ fn an_anchor_only_scope_freezes_and_recovers() -> TestResult {
         ErasureLifecycleV1::AccessFrozen
     );
     assert_frozen(&mut host, &[], other)?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.extend(subject_key_cells()?);
     assert_committed_freeze(&store, host, request, Vec::new(), &cells, &signed)
 }
@@ -4355,7 +4377,8 @@ use pos_core::{
 };
 
 /// Every acknowledgement class of the compiled ELP1, with its category code.
-const ALL_CLASSES: [(u64, &str); 9] = [
+const ALL_CLASSES: [(u64, &str); 10] = [
+    (0, "host-record"),
     (0, "artifact-store"),
     (0, "client-cache-signal"),
     (0, "export-recipient"),
@@ -4512,7 +4535,8 @@ impl Attempted {
     }
 
     /// Request 1 of `store`, whose actor owns `owned`, frozen under
-    /// `bundle` with the store, payload and subject-key cells and `extra`.
+    /// `bundle` with the store, host-record, payload and subject-key cells
+    /// and `extra`.
     fn frozen(
         store: LocalStore,
         owned: TimelineId,
@@ -4522,7 +4546,7 @@ impl Attempted {
         let case = Case::signed(&bundle, &bundle_root(), &[])?;
         Self::freeze(&store, &case)?;
         let request = request_of(1)?;
-        let mut cells = store_cells()?;
+        let mut cells = private_store_cells()?;
         cells.push(payload_cell(owned)?);
         cells.extend(subject_key_cells()?);
         cells.extend(extra);
@@ -5270,8 +5294,8 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
     // Attempt 0 is admitted and completes after the TPS1 expires.
     let expired = attempted.case_at(after_trust_expiry)?;
     attempted.acknowledged_under(&expired, &acknowledgements)?;
-    // Five executed obligations: the complete receipt issues at 2 + 5.
-    let body = attempted.receipt_body(&receipt_input(obligations, 7, reference(0xee)))?;
+    // Six executed obligations: the complete receipt issues at 2 + 6.
+    let body = attempted.receipt_body(&receipt_input(obligations, 8, reference(0xee)))?;
     let receipt_signed = LocalErasureSignaturePurposeV1::ReceiptBody;
     let signed = signature_record(receipt_signed, body, &erasure_signer(), 1)?;
     let forged = signature_record(receipt_signed, body, &other_root(), 1)?;
@@ -5292,7 +5316,7 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
     let mut sender = host.command_sender()?;
     assert_eq!(
         sender
-            .finalize_erasure_request(request, &receipt_input(obligations, 8, address))
+            .finalize_erasure_request(request, &receipt_input(obligations, 9, address))
             .map(drop),
         Err(ErasureHostErrorV1::Conflict)
     );
@@ -5301,13 +5325,13 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
             sender
                 .finalize_erasure_request(
                     request,
-                    &receipt_input(obligations, 7, signature_address(refused)?)
+                    &receipt_input(obligations, 8, signature_address(refused)?)
                 )
                 .map(drop),
             Err(ErasureHostErrorV1::AuthorizationDenied)
         );
     }
-    let signed_input = receipt_input(obligations, 7, address);
+    let signed_input = receipt_input(obligations, 8, address);
     let previewed = sender.preview_erasure_receipt(request, &signed_input)?;
     let receipt = sender.finalize_erasure_request(request, &signed_input)?;
     // The host previews exactly the receipt finalize commits, byte for byte,
@@ -5320,12 +5344,12 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
     );
     assert_eq!(
         sender
-            .preview_erasure_receipt(request, &receipt_input(obligations, 7, reference(0xee)))
+            .preview_erasure_receipt(request, &receipt_input(obligations, 8, reference(0xee)))
             .map(drop),
         Err(ErasureHostErrorV1::Conflict)
     );
     assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::Complete);
-    assert_eq!(receipt.issue_position(), 7);
+    assert_eq!(receipt.issue_position(), 8);
     assert_eq!(receipt.signature(), address);
     assert_eq!(receipt.trust(), attempted.bundle.reference()?);
     drop(host);
@@ -5533,7 +5557,7 @@ fn an_owner_the_pinned_bundle_does_not_name_acknowledges_nothing() -> TestResult
     // The bundle names no `local-backup-inventory` owner, so the attempt
     // commits but its dispatch is refused, and that owner's result is never
     // admitted.
-    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES[..8])?)?;
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES[..9])?)?;
     let request = attempted.request;
     let acknowledgements = attempted.owner_results(
         &[
@@ -6110,13 +6134,13 @@ fn recovery_refuses_receipt_evidence_admission_refuses() -> TestResult {
         let obligations = &attempted.obligations;
         let acknowledgements = attempted.owner_results(obligations, |_| None)?;
         attempted.acknowledged(&acknowledgements)?;
-        // Five executed obligations: the complete receipt issues at 2 + 5.
-        let input = receipt_input(obligations, 7, reference(0xee));
+        // Six executed obligations: the complete receipt issues at 2 + 6.
+        let input = receipt_input(obligations, 8, reference(0xee));
         let body = attempted.receipt_body(&input)?;
         let stale = attempted.receipt_body(&restated(input))?;
         assert_ne!(body, stale);
         let signature = attempted.refused_receipt_evidence(body, stale)?[index];
-        let refused = receipt_input(obligations, 7, signature);
+        let refused = receipt_input(obligations, 8, signature);
         assert_eq!(
             attempted
                 .host()?
@@ -6387,23 +6411,21 @@ fn outcomes(
     Ok(outcomes)
 }
 
-/// The outcomes of the store, payload and subject-key owners, with the
-/// local replica's `replica` outcome.
+/// The outcomes of the store, host-record, payload and subject-key owners,
+/// with the local replica's `replica` outcome.
 const fn expected_outcomes(
     replica: Option<ErasureErrorV1>,
-) -> [(&'static str, Option<ErasureErrorV1>); 5] {
+) -> [(&'static str, Option<ErasureErrorV1>); 6] {
     [
         ("client-cache-signal", None),
+        ("host-record", Some(ErasureErrorV1::ArtifactDeletionFailed)),
         ("key-registry", None),
         (
             "local-backup-inventory",
             Some(ErasureErrorV1::BackupInventoryIncomplete),
         ),
         ("local-replica", replica),
-        (
-            "timeline-payload",
-            Some(ErasureErrorV1::ArtifactDeletionFailed),
-        ),
+        ("timeline-payload", None),
     ]
 }
 
@@ -6535,13 +6557,26 @@ impl Attempted {
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
             }
-            _ => {
+            class => {
+                // A sealed payload is destroyed with its key; any other
+                // artifact keeps its authoritative content, redacted.
+                let (redaction, replay_claim_to) = if class == "timeline-payload" {
+                    (
+                        LocalErasureRedactionV1::Destroyed,
+                        ErasureReplayClaimV1::StructuralOnly,
+                    )
+                } else {
+                    (
+                        LocalErasureRedactionV1::Redacted,
+                        ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+                    )
+                };
                 let record = LocalErasureArtifactDispositionV1 {
                     request: self.request,
                     artifact_class: destruction.target.artifact_class,
                     artifact_digest: destruction.target.artifact_digest,
-                    redaction: LocalErasureRedactionV1::Redacted,
-                    replay_claim_to: ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+                    redaction,
+                    replay_claim_to,
                 };
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
@@ -6694,11 +6729,18 @@ fn the_gateway_revision_owner_erases_the_subjects_revisions_before_the_cache_sig
     for command in host.command_sender()?.dispatched_owner_commands(request)? {
         outbox.push(class_of(command.destruction.owner)?);
     }
+    // The payload and the host record share one rank, so the ids of this run
+    // decide which of the two comes first.
+    outbox
+        .get_mut(2..4)
+        .ok_or("a short outbox")?
+        .sort_unstable();
     assert_eq!(
         outbox,
         [
             "key-registry",
             "gateway-revision",
+            "host-record",
             "timeline-payload",
             "client-cache-signal",
             "local-backup-inventory",
@@ -7081,7 +7123,7 @@ fn a_memory_store_runs_every_owner_class_as_sqlite_does() -> TestResult {
     let mut host = memory_host(store, &case)?;
     assert_eq!(memory_prepared(&mut host, head)?, digest);
     let request = request_of(1)?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(memory_owned_timeline())?);
     cells.extend(subject_key_cells()?);
     let obligations = expected_obligations(request, &cells)?;
@@ -7976,7 +8018,7 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         let positive = positives.contains(&(row.target, row.transition.owner));
         let expected = match (class, positive) {
             ("key-registry", true) => ErasureReplayClaimV1::UnverifiableArtifactsMissing,
-            ("gateway-revision", true) => ErasureReplayClaimV1::StructuralOnly,
+            ("gateway-revision" | "timeline-payload", true) => ErasureReplayClaimV1::StructuralOnly,
             ("client-cache-signal" | "artifact-store" | "managed-report", true) => {
                 ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews
             }
@@ -7985,10 +8027,12 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         assert_eq!(row.transition.from, ErasureReplayClaimV1::Exact, "{class}");
         assert_eq!(row.transition.to, expected, "{class}");
         weakest = weakest.weakened_to(expected);
-        let disclosure = if matches!(
+        // A positive payload check leaves nothing to disclose.
+        let disclosed = matches!(
             class,
-            "local-backup-inventory" | "timeline-payload" | "gateway-revision"
-        ) {
+            "host-record" | "local-backup-inventory" | "gateway-revision"
+        ) || (class == "timeline-payload" && !positive);
+        let disclosure = if disclosed {
             pos_core::LocalErasureDisclosureV1 {
                 ack_class: class.to_owned(),
                 policy: LOCAL_ERASURE_POLICY_REFERENCE_V1,
@@ -8035,13 +8079,16 @@ fn a_driven_lifecycle_has_identical_bytes_across_close_and_reopen() -> TestResul
     assert_eq!(steps[1], LocalErasureStepV1::Frozen);
     assert!(matches!(steps[2], LocalErasureStepV1::Dispatched(_)));
     let mut classes = acknowledged_classes(&steps)?;
-    assert_eq!(classes.len(), 5);
+    assert_eq!(classes.len(), 6);
     assert_eq!(classes[0], "key-registry");
-    assert_eq!(classes[3..], ["local-backup-inventory", "local-replica"]);
-    classes[1..3].sort_unstable();
-    assert_eq!(classes[1..3], ["client-cache-signal", "timeline-payload"]);
-    assert_eq!(steps.len(), 9);
-    // `timeline-payload` and the backup are permanent negatives, so the
+    assert_eq!(classes[4..], ["local-backup-inventory", "local-replica"]);
+    classes[1..4].sort_unstable();
+    assert_eq!(
+        classes[1..4],
+        ["client-cache-signal", "host-record", "timeline-payload"]
+    );
+    assert_eq!(steps.len(), 10);
+    // The host records and the backup are permanent negatives, so the
     // request ends in a partial failure at its attempt's deadline, and is
     // never retried automatically.
     assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::PartialFailure);
@@ -8485,8 +8532,8 @@ fn the_signer_signs_only_the_committed_receipt_body() -> TestResult {
             matches!(step, LocalErasureStepV1::Acknowledged(result)
                 if result.command().destruction.category == ErasureInventoryCategoryV1::Replica)
         })?;
-        assert_eq!(steps.len(), 8);
-        let LocalErasureStepV1::Acknowledged(replica) = &steps[7] else {
+        assert_eq!(steps.len(), 9);
+        let LocalErasureStepV1::Acknowledged(replica) = &steps[8] else {
             return Err("no replica acknowledgement".into());
         };
         let receipt_of = |body| LocalErasureSigningRequestV1::ReceiptBody { request, body };
@@ -9788,20 +9835,22 @@ fn the_projection_follows_a_driven_request() -> TestResult {
         required,
         positive,
     };
-    // The key, the cache signal and the replica are positive; the Timeline
-    // payload and the backup are the permanent negatives.
+    // The key, the cache signal, the replica and the sealed Timeline payload
+    // are positive; the host records and the backup are the permanent
+    // negatives.
     assert_eq!(
         last.classes,
         [
             count("client-cache-signal", 1, 1),
+            count("host-record", 1, 0),
             count("key-registry", 1, 1),
             count("local-backup-inventory", 1, 0),
             count("local-replica", 1, 1),
-            count("timeline-payload", 1, 0),
+            count("timeline-payload", 1, 1),
         ]
     );
-    assert_eq!((last.required, last.positive), (5, 3));
-    assert_eq!(acknowledged, 5);
+    assert_eq!((last.required, last.positive), (6, 4));
+    assert_eq!(acknowledged, 6);
     Ok(())
 }
 

@@ -73,7 +73,15 @@ fn seed(path: &str) -> TestResult<Seeded> {
         .create_timeline_with_meta(TimelineMeta::root("unowned"))?
         .id();
     let mut import = |owner: Option<EntityId>| -> TestResult<TimelineId> {
-        let imported = import_timeline_with_id(&mut store, export_of(owner)?)?;
+        let export = export_of(owner)?;
+        // An owned Timeline is not copied between stores with its ids, so the
+        // store's own import takes it.
+        let imported = if owner.is_some() {
+            assert!(import_timeline_with_id(&mut store, export.clone()).is_err());
+            store.import_committed(export.timeline.meta, &export.events)?
+        } else {
+            import_timeline_with_id(&mut store, export)?
+        };
         assert_eq!(imported.meta.owner, owner);
         Ok(imported.id())
     };
@@ -516,7 +524,7 @@ async fn a_revoked_consent_still_admits_an_erasure_that_spares_the_host_timeline
     let observed = served.receipted(actor, &id).await?;
     assert_monotonic(&observed)?;
     let last = observed.last().ok_or("no projection")?;
-    assert_eq!(last["acknowledgements"]["required"], 3);
+    assert_eq!(last["acknowledgements"]["required"], 4);
     assert_eq!(payload_class(last)?["required"], 1);
     let after = served
         .send("GET", "/v1/session", actor, None, None)

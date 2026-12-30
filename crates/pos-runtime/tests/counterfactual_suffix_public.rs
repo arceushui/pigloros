@@ -629,6 +629,16 @@ impl<B: RecordingBackend> CounterfactualDependencyReadPortV1 for Faulty<B> {
             _ => self.inner.read_dependency_edges(request),
         }
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        match self.fault {
+            StoreFault::DependencyEdgesRead => Err(CounterfactualStoreErrorV1::StorageFailure),
+            _ => self.inner.count_dependency_edges(scope),
+        }
+    }
 }
 
 impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pos_core::counterfactual_dependency::encode_row_values_v1;
 use pos_core::counterfactual_store::test_fixtures::{
     frontier_frame, hash_field, id_field, invalidation_frame, invalidation_middle, uint,
 };
@@ -24,21 +25,51 @@ type StoreError = CounterfactualStoreErrorV1;
 type Outcome = CounterfactualInvalidationOutcomeV1;
 type TickOutcome = CounterfactualTickOutcomeV1;
 
-/// Every column of one `counterfactual_generations` row after its key.
-type StoredGenerationRow = (
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    i64,
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    i64,
-    i64,
-    i64,
-    Vec<u8>,
-);
+/// Every column of one unowned `counterfactual_generations` row between its
+/// key and its key columns.
+type StoredGenerationRow = (i64, i64, i64, i64, i64, Vec<u8>);
+
+/// The record of the generation row `command` commits on an unowned Fork,
+/// whose values are stored as they are, with `plan` and `observation` in the
+/// place of those digests.
+fn generation_record(
+    command: &CounterfactualInvalidationCommandV1,
+    plan: &[u8],
+    observation: &[u8],
+) -> Vec<u8> {
+    encode_row_values_v1(&[
+        command.frontier().digest().as_bytes(),
+        command.frontier().as_bytes(),
+        command.invalidation().digest().as_bytes(),
+        command.invalidation().as_bytes(),
+        plan,
+        hash(3).as_bytes(),
+        observation,
+    ])
+}
+
+/// The record of the generation row `command` commits on an unowned Fork.
+fn committed_record(command: &CounterfactualInvalidationCommandV1) -> Vec<u8> {
+    generation_record(command, hash(5).as_bytes(), hash(9).as_bytes())
+}
+
+/// Overwrite `column` of every row of `table` past its `trigger` and checks.
+fn overwrite(
+    path: &Path,
+    table: &str,
+    trigger: &str,
+    column: &str,
+    value: &rusqlite::types::Value,
+) {
+    let connection = ok(rusqlite::Connection::open(path));
+    ok(connection.execute_batch(&format!(
+        "PRAGMA ignore_check_constraints = ON; DROP TRIGGER {trigger};"
+    )));
+    ok(connection.execute(
+        &format!("UPDATE {table} SET {column} = ?1"),
+        rusqlite::params![value],
+    ));
+}
 
 /// One stale-basis case: how the expectation is altered and the conflict.
 type StaleCase<T> = (fn(&mut T), InvalidationConflictV1);
@@ -296,32 +327,15 @@ fn commit_persists_the_whole_generation_atomically() {
     let stored = ok(
         rusqlite::Connection::open(&fixture.path).and_then(|connection| {
             connection.query_row(
-                "SELECT frontier_digest, frontier_bytes, invalidation_digest, invalidation_bytes,
-                    first_tick, first_tick_head, plan_digest, dependency_graph_digest,
-                    trust_epoch, revocation_epoch, erasure_epoch, declared_observation_digest
+                "SELECT first_tick, first_tick_head,
+                    trust_epoch, revocation_epoch, erasure_epoch, sealed
              FROM counterfactual_generations WHERE fork_id = ?1 AND generation = 1",
                 rusqlite::params![fork.to_string()],
                 |row| <StoredGenerationRow>::try_from(row),
             )
         }),
     );
-    assert_eq!(
-        stored,
-        (
-            command.frontier().digest().as_bytes().to_vec(),
-            command.frontier().as_bytes().to_vec(),
-            command.invalidation().digest().as_bytes().to_vec(),
-            command.invalidation().as_bytes().to_vec(),
-            17,
-            4,
-            hash(5).as_bytes().to_vec(),
-            hash(3).as_bytes().to_vec(),
-            6,
-            7,
-            8,
-            hash(9).as_bytes().to_vec(),
-        )
-    );
+    assert_eq!(stored, (17, 4, 6, 7, 8, committed_record(&command)));
     for (kind, digest) in [(0, hash(10)), (0, hash(11)), (1, hash(12))] {
         assert_eq!(
             quarantined_at_generation_one(&fixture.path, fork, kind, digest),
@@ -569,9 +583,9 @@ fn the_database_never_decreases_a_generation_or_rewrites_recorded_state() {
         "DELETE FROM counterfactual_quarantine",
         "UPDATE counterfactual_quarantine SET artifact_digest = zeroblob(32)",
         "DELETE FROM counterfactual_generations",
-        "UPDATE counterfactual_generations SET frontier_bytes = X'00'",
+        "UPDATE counterfactual_generations SET sealed = X'00'",
         "DELETE FROM counterfactual_artifacts",
-        "UPDATE counterfactual_artifacts SET artifact_bytes = X'00'",
+        "UPDATE counterfactual_artifacts SET sealed = X'00'",
     ] {
         assert!(execute(&fixture.path, rollback).is_err(), "{rollback}");
     }
@@ -846,10 +860,23 @@ fn a_geographic_evidence_protected_fork_is_not_found() {
 
 #[test]
 fn corrupt_persisted_state_is_rejected_closed() {
+    // The plan and graph digests are the two values of the Fork's record, in
+    // clear on this unowned Fork.
+    let record = |plan: &[u8], graph: &[u8]| {
+        let bytes = encode_row_values_v1(&[plan, graph]);
+        let hex = bytes.iter().fold(String::new(), |mut hex, byte| {
+            std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}")).ok();
+            hex
+        });
+        format!("X'{hex}'")
+    };
+    let published = facts();
+    let short_plan = record(&[0], published.dependency_graph_digest.as_bytes());
+    let short_graph = record(published.plan_digest.as_bytes(), &[0]);
     for (column, value) in [
         ("generation", "-1"),
-        ("plan_digest", "X'00'"),
-        ("dependency_graph_digest", "X'00'"),
+        ("sealed", short_plan.as_str()),
+        ("sealed", short_graph.as_str()),
         ("trust_epoch", "-1"),
         ("revocation_epoch", "-1"),
         ("erasure_epoch", "-1"),
@@ -1025,18 +1052,18 @@ const SCHEMA_OBJECTS: [(&str, &str, &str); 38] = [
     ),
     (
         "TRIGGER",
-        "counterfactual_dependency_edges_retained",
-        "BEFORE DELETE ON counterfactual_dependency_edges BEGIN SELECT 1; END",
+        "counterfactual_dependency_edge_blocks_retained",
+        "BEFORE DELETE ON counterfactual_dependency_edge_blocks BEGIN SELECT 1; END",
     ),
     (
         "TRIGGER",
-        "counterfactual_dependency_edges_immutable",
-        "BEFORE UPDATE ON counterfactual_dependency_edges BEGIN SELECT 1; END",
+        "counterfactual_dependency_edge_blocks_immutable",
+        "BEFORE UPDATE ON counterfactual_dependency_edge_blocks BEGIN SELECT 1; END",
     ),
     (
         "TRIGGER",
-        "counterfactual_dependency_edges_not_replaced",
-        "BEFORE INSERT ON counterfactual_dependency_edges BEGIN SELECT 1; END",
+        "counterfactual_dependency_edge_blocks_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_edge_blocks BEGIN SELECT 1; END",
     ),
     (
         "TRIGGER",
@@ -1126,7 +1153,7 @@ fn the_schema_is_additive_idempotent_and_validated_on_every_open() {
          DROP TABLE counterfactual_purge_fence;
          DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",
@@ -1415,21 +1442,24 @@ fn a_repeated_frontier_is_recorded_at_each_generation() {
         Ok(Outcome::Committed(_))
     ));
     assert_eq!(written_rows(&fixture.path, fork), [4, 2, 3, 4]);
-    assert_eq!(
-        scalar(
-            &fixture.path,
-            "SELECT group_concat(generation) = '1,2' FROM (
-                 SELECT generation FROM counterfactual_artifacts
-                 WHERE fork_id = ?1 AND artifact_digest = (
-                     SELECT frontier_digest FROM counterfactual_generations
-                     WHERE fork_id = ?1 AND generation = 2
-                 )
-                 ORDER BY generation
-             )",
-            fork
-        ),
-        1
+    // An unowned Fork stores an artifact digest as it is.
+    let in_both: bool = ok(
+        rusqlite::Connection::open(&fixture.path).and_then(|connection| {
+            connection.query_row(
+                "SELECT group_concat(generation) = '1,2' FROM (
+                     SELECT generation FROM counterfactual_artifacts
+                     WHERE fork_id = ?1 AND artifact_digest = ?2
+                     ORDER BY generation
+                 )",
+                rusqlite::params![
+                    fork.to_string(),
+                    repeated.frontier().digest().as_bytes().as_slice()
+                ],
+                |row| row.get(0),
+            )
+        }),
     );
+    assert!(in_both);
     assert_eq!(
         store.read_generation_artifact(at(fork, 2), first.frontier_digest()),
         Ok(Some(repeated.frontier().as_bytes().to_vec()))
@@ -1445,17 +1475,16 @@ fn replacing_inserts_cannot_rewrite_recorded_state() {
     drop(store);
     for replace in [
         "INSERT OR REPLACE INTO counterfactual_forks
-         SELECT fork_id, 0, plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch
+         SELECT fork_id, 0, trust_epoch, revocation_epoch, erasure_epoch,
+                sealed, key_person, key_epoch
          FROM counterfactual_forks",
         "REPLACE INTO counterfactual_generations
-         SELECT fork_id, generation, frontier_digest, X'00', invalidation_digest,
-                invalidation_bytes, first_tick, first_tick_head, plan_digest,
-                dependency_graph_digest, trust_epoch, revocation_epoch, erasure_epoch,
-                declared_observation_digest
+         SELECT fork_id, generation, first_tick, first_tick_head, trust_epoch,
+                revocation_epoch, erasure_epoch, X'00', key_person, key_epoch
          FROM counterfactual_generations",
         "INSERT OR REPLACE INTO counterfactual_artifacts
-         SELECT fork_id, artifact_digest, generation, X'00' FROM counterfactual_artifacts",
+         SELECT fork_id, artifact_digest, generation, X'00', key_person, key_epoch
+         FROM counterfactual_artifacts",
         "REPLACE INTO counterfactual_quarantine SELECT * FROM counterfactual_quarantine",
     ] {
         assert!(execute(&fixture.path, replace).is_err(), "{replace}");
@@ -1476,13 +1505,13 @@ fn replacing_inserts_cannot_rewrite_recorded_state() {
     let stored = ok(
         rusqlite::Connection::open(&fixture.path).and_then(|connection| {
             connection.query_row(
-                "SELECT frontier_bytes FROM counterfactual_generations WHERE fork_id = ?1",
+                "SELECT sealed FROM counterfactual_generations WHERE fork_id = ?1",
                 rusqlite::params![fork.to_string()],
                 |row| row.get::<_, Vec<u8>>(0),
             )
         }),
     );
-    assert_eq!(stored, command.frontier().as_bytes().to_vec());
+    assert_eq!(stored, committed_record(&command));
 }
 
 #[test]
@@ -1501,7 +1530,7 @@ fn a_pre_schema_file_opens_read_only_without_counterfactual_state() {
          DROP TABLE counterfactual_purge_fence;
          DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",
@@ -1644,43 +1673,50 @@ fn committed_generation_receipts_are_recoverable_after_reopen() {
 
 #[test]
 fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
-    for (table, trigger, assignment) in [
-        (
-            "counterfactual_generations",
-            "counterfactual_generations_immutable",
-            "first_tick_head = -1",
-        ),
-        (
-            "counterfactual_generations",
-            "counterfactual_generations_immutable",
-            "plan_digest = X'00'",
-        ),
-        (
-            "counterfactual_generations",
-            "counterfactual_generations_immutable",
-            "declared_observation_digest = X'00'",
-        ),
-        (
-            "counterfactual_artifacts",
-            "counterfactual_artifacts_immutable",
-            "generation = -1",
-        ),
+    for case in [
+        "first_tick_head",
+        "plan_digest",
+        "declared_observation_digest",
+        "generation",
     ] {
         let fixture = fixture();
         let fork = fixture.fork;
         let mut store = open(&fixture.path);
         let receipt = commit_default(&mut store, fork);
         drop(store);
-        ok(execute(
-            &fixture.path,
-            &format!(
-                "PRAGMA ignore_check_constraints = ON;
-                 DROP TRIGGER {trigger};
-                 UPDATE {table} SET {assignment};"
+        let command = Spec::new(fork).command();
+        let negative = rusqlite::types::Value::Integer(-1);
+        let short_plan = generation_record(&command, &[0], hash(9).as_bytes());
+        let short_observation = generation_record(&command, hash(5).as_bytes(), &[0]);
+        let (table, trigger, column, value) = match case {
+            "first_tick_head" => (
+                "counterfactual_generations",
+                "counterfactual_generations_immutable",
+                "first_tick_head",
+                negative,
             ),
-        ));
+            "plan_digest" => (
+                "counterfactual_generations",
+                "counterfactual_generations_immutable",
+                "sealed",
+                short_plan.into(),
+            ),
+            "declared_observation_digest" => (
+                "counterfactual_generations",
+                "counterfactual_generations_immutable",
+                "sealed",
+                short_observation.into(),
+            ),
+            _ => (
+                "counterfactual_artifacts",
+                "counterfactual_artifacts_immutable",
+                "generation",
+                negative,
+            ),
+        };
+        overwrite(&fixture.path, table, trigger, column, &value);
         let reopened = open(&fixture.path);
-        let frontier = Spec::new(fork).command().frontier().as_bytes().to_vec();
+        let frontier = command.frontier().as_bytes().to_vec();
         let (receipt_read, artifact_read) = if table == "counterfactual_artifacts" {
             (Ok(Some(receipt)), Err(StoreError::CorruptState))
         } else {
@@ -1689,52 +1725,41 @@ fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
         assert_eq!(
             reopened.committed_generation_receipt(at(fork, 1)),
             receipt_read,
-            "{assignment}"
+            "{case}"
         );
         assert_eq!(
             reopened.read_generation_artifact(at(fork, 1), receipt.frontier_digest()),
             artifact_read,
-            "{assignment}"
+            "{case}"
         );
     }
 }
 
 #[test]
 fn a_generations_table_without_the_observation_digest_is_refused() {
+    // The observation digest is inside `sealed`, so a table without that
+    // column can't hold it.
     let fixture = fixture();
     let path_text = fixture.path.to_str().unwrap_or_default();
+    let stored: String = ok(
+        rusqlite::Connection::open(&fixture.path).and_then(|connection| {
+            connection.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'counterfactual_generations'",
+                [],
+                |row| row.get(0),
+            )
+        }),
+    );
+    let drifted = stored.replace("sealed BLOB NOT NULL, ", "");
+    assert_ne!(drifted, stored);
     ok(execute(
         &fixture.path,
-        "DROP TABLE counterfactual_generations;
-         CREATE TABLE counterfactual_generations (
-             fork_id TEXT NOT NULL,
-             generation INTEGER NOT NULL,
-             frontier_digest BLOB NOT NULL,
-             frontier_bytes BLOB NOT NULL,
-             invalidation_digest BLOB NOT NULL,
-             invalidation_bytes BLOB NOT NULL,
-             first_tick INTEGER NOT NULL,
-             first_tick_head INTEGER NOT NULL,
-             plan_digest BLOB NOT NULL,
-             dependency_graph_digest BLOB NOT NULL,
-             trust_epoch INTEGER NOT NULL,
-             revocation_epoch INTEGER NOT NULL,
-             erasure_epoch INTEGER NOT NULL,
-             PRIMARY KEY (fork_id, generation),
-             CHECK (generation >= 1),
-             CHECK (length(frontier_digest) = 32),
-             CHECK (length(invalidation_digest) = 32),
-             CHECK (first_tick >= 0),
-             CHECK (first_tick_head >= 1),
-             CHECK (length(plan_digest) = 32),
-             CHECK (length(dependency_graph_digest) = 32),
-             CHECK (trust_epoch >= 0),
-             CHECK (revocation_epoch >= 0),
-             CHECK (erasure_epoch >= 0)
-         );",
+        &format!("DROP TABLE counterfactual_generations; {drifted};"),
     ));
     let expected = pos_core::CoreError::Storage(
-        "SQLite counterfactual_generations table has an incompatible schema".to_owned(),
+        "SQLite counterfactual_generations table has an incompatible schema: columns or key \
+         constraints"
+            .to_owned(),
     )
     .to_string();
     assert_eq!(open_error(SqliteStore::open(path_text)), expected);
@@ -1742,35 +1767,29 @@ fn a_generations_table_without_the_observation_digest_is_refused() {
 }
 
 #[test]
-fn the_database_refuses_an_observation_digest_of_another_length() {
-    let fixture = fixture();
-    let fork = fixture.fork;
-    let mut store = open(&fixture.path);
-    commit_default(&mut store, fork);
-    drop(store);
-    let insert = |length: u8| {
-        execute(
+fn an_observation_digest_of_another_length_is_refused_on_read() {
+    for length in [31, 32, 33] {
+        let fixture = fixture();
+        let fork = fixture.fork;
+        let mut store = open(&fixture.path);
+        commit_default(&mut store, fork);
+        drop(store);
+        let command = Spec::new(fork).command();
+        let record = generation_record(&command, hash(5).as_bytes(), &vec![9; length]);
+        overwrite(
             &fixture.path,
-            &format!(
-                "INSERT INTO counterfactual_generations
-                 SELECT fork_id, 2, frontier_digest, frontier_bytes, invalidation_digest,
-                        invalidation_bytes, first_tick, first_tick_head, plan_digest,
-                        dependency_graph_digest, trust_epoch, revocation_epoch,
-                        erasure_epoch, zeroblob({length})
-                 FROM counterfactual_generations WHERE generation = 1"
-            ),
-        )
-        .err()
-        .map(|error| error.to_string())
-    };
-    for length in [31, 33] {
-        assert!(
-            insert(length).is_some_and(|error| error
-                .contains("CHECK constraint failed: length(declared_observation_digest) = 32")),
-            "{length}"
+            "counterfactual_generations",
+            "counterfactual_generations_immutable",
+            "sealed",
+            &record.into(),
         );
+        let read = open(&fixture.path).committed_generation_receipt(at(fork, 1));
+        if length == 32 {
+            assert!(read.is_ok_and(|receipt| receipt.is_some()));
+        } else {
+            assert_eq!(read, Err(StoreError::CorruptState), "{length}");
+        }
     }
-    assert_eq!(insert(32), None);
 }
 
 #[test]
@@ -1926,6 +1945,91 @@ fn a_recreated_fork_id_resumes_at_the_floor_and_never_decreases() {
         store.publish_counterfactual_facts(fork, facts()),
         Ok(at(fork, 2))
     );
+}
+
+/// A Fork of an owned Timeline with the default command committed, or of a
+/// Timeline of nobody.
+#[cfg(feature = "test-support")]
+fn committed_fixture(owner: Option<EntityId>) -> Fixture {
+    let directory = ok(tempdir());
+    let path = directory.path().join("counterfactual.db");
+    let mut store = open(&path);
+    let mut meta = TimelineMeta::root("factual");
+    meta.owner = owner;
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    ok(store.append(root, &[draft(1), draft(2)]));
+    let fork = ok(store.fork(root, Seq::from_u64(2), "counterfactual")).id();
+    ok(store.publish_counterfactual_facts(fork, facts()));
+    commit_default(&mut store, fork);
+    Fixture {
+        _directory: directory,
+        path,
+        root,
+        fork,
+    }
+}
+
+/// A row of an owned Fork that names another key, or none, is refused, also
+/// when it holds the clear record of an unowned Fork.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_row_of_an_owned_fork_that_does_not_name_its_key_is_refused() {
+    let digest = |fork| Spec::new(fork).command().frontier().digest();
+    for (table, trigger) in [
+        (
+            "counterfactual_forks",
+            "counterfactual_forks_generation_monotonic",
+        ),
+        (
+            "counterfactual_generations",
+            "counterfactual_generations_immutable",
+        ),
+        (
+            "counterfactual_artifacts",
+            "counterfactual_artifacts_immutable",
+        ),
+    ] {
+        let clear = committed_fixture(None);
+        let record: Vec<u8> = ok(rusqlite::Connection::open(&clear.path).and_then(|conn| {
+            let select = format!("SELECT sealed FROM {table} LIMIT 1");
+            conn.query_row(&select, [], |row| row.get(0))
+        }));
+        let other = EntityId::new().to_string();
+        for change in [
+            "sealed = ?1, key_person = NULL, key_epoch = NULL".to_owned(),
+            format!("key_person = '{other}'"),
+            "key_epoch = 2".to_owned(),
+        ] {
+            let owned = committed_fixture(Some(EntityId::new()));
+            let fork = owned.fork;
+            let conn = ok(rusqlite::Connection::open(&owned.path));
+            ok(conn.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; DROP TRIGGER {trigger};"
+            )));
+            let update = format!("UPDATE {table} SET {change}");
+            if change.contains("?1") {
+                ok(conn.execute(&update, [&record]));
+            } else {
+                ok(conn.execute(&update, []));
+            }
+            drop(conn);
+            let reopened = open(&owned.path);
+            let refused = match table {
+                "counterfactual_forks" => reopened.current_counterfactual_basis(fork).map(drop),
+                "counterfactual_generations" => {
+                    reopened.committed_generation_receipt(at(fork, 1)).map(drop)
+                }
+                _ => reopened
+                    .read_generation_artifact(at(fork, 1), digest(fork))
+                    .map(drop),
+            };
+            assert_eq!(
+                refused,
+                Err(StoreError::StorageFailure),
+                "{table}: {change}"
+            );
+        }
+    }
 }
 
 /// Direct deletes that no purge marker authorizes.
@@ -2194,5 +2298,38 @@ fn a_stale_or_unattached_handle_installs_no_tick() {
             Err(StoreError::ModeBindingStale)
         );
         assert_eq!(written_rows(&path, fork), committed);
+    }
+}
+
+/// A quarantine row of an owned Fork that names another key, or none, is
+/// refused by the read that looks its digest up.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_quarantine_row_that_does_not_name_its_key_is_refused() {
+    let other = EntityId::new().to_string();
+    for change in [
+        "key_person = NULL, key_epoch = NULL".to_owned(),
+        format!("key_person = '{other}'"),
+        "key_epoch = 2".to_owned(),
+    ] {
+        let owned = committed_fixture(Some(EntityId::new()));
+        let current = at(owned.fork, 1);
+        assert_eq!(
+            open(&owned.path).read_generation_artifact(current, hash(10)),
+            Ok(None)
+        );
+        ok(execute(
+            &owned.path,
+            &format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 DROP TRIGGER counterfactual_quarantine_immutable;
+                 UPDATE counterfactual_quarantine SET {change};"
+            ),
+        ));
+        assert_eq!(
+            open(&owned.path).read_generation_artifact(current, hash(10)),
+            Err(StoreError::StorageFailure),
+            "{change}"
+        );
     }
 }

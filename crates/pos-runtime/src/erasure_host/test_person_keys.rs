@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use super::ErasureExecutionHostV1;
 
 /// A key file that has a key for every key id, derived from the id.
-struct DerivedKeyFileV1;
+pub(super) struct DerivedKeyFileV1;
 
 fn derived(key_id: [u8; 16]) -> Result<ResidentKeyV1, ResidentPersonRowErrorV1> {
     ResidentKeyV1::new(key_id, *blake3::hash(&key_id).as_bytes())

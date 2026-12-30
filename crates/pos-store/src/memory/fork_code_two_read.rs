@@ -18,8 +18,9 @@ use pos_core::{
 use super::{fork_attribution_authority_import::ImportedAttributionV1, MemoryStore};
 use crate::{
     fork_event_authority::{
-        imported_admission_matches, imported_graph_matches, AuthorityValidatorV1,
-        ValidatedAdmissionV1, ValidatedGraphV1, ValidatedImportV1, ValidatedOriginV1,
+        imported_admission_matches, imported_graph_matches, refuse_unkeyed_history,
+        AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedGraphV1, ValidatedImportV1,
+        ValidatedOriginV1,
     },
     fork_manifest_publication::{
         charge_origin_copy, charge_publication_copy, publication_parent_head,
@@ -420,9 +421,11 @@ impl MemoryStore {
         validator: AuthorityValidatorV1,
         context: &mut NativeReadContextV1<'_, '_>,
     ) -> Result<PublicationSuffixV1, AuthorityError> {
-        context
-            .node(0)
-            .map_err(|_| AuthorityError::CorruptAuthority)?;
+        refuse_unkeyed_history(self.require_history_keys(child_timeline_id)).and_then(|()| {
+            context
+                .node(0)
+                .map_err(|_| AuthorityError::CorruptAuthority)
+        })?;
         let prefix = self
             .logical_prefix(child_timeline_id)
             .map_err(|_| AuthorityError::CorruptAuthority)?;
@@ -490,12 +493,13 @@ impl MemoryStore {
                 context
                     .bytes(event.payload.len())
                     .map_err(|_| AuthorityError::CorruptAuthority)?;
-                context
+                let opened = context
                     .bytes(event.event_type.as_str().len())
-                    .map_err(|_| AuthorityError::CorruptAuthority)?;
+                    .map_err(|_| AuthorityError::CorruptAuthority)
+                    .and_then(|()| self.opened_history_event(child_timeline_id, event))?;
                 let committed = Event {
                     seq: Seq::from_u64(logical_seq),
-                    ..event.clone()
+                    ..opened
                 };
                 let (origin, intervention) = self.validate_classified_records_with_context(
                     operation,

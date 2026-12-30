@@ -28,11 +28,13 @@ fn frozen_scope_timelines(host: &mut ErasureExecutionHostV1) -> TestResult<Vec<T
     Ok(scope.scope_timeline_ids().to_vec())
 }
 
-/// Create the identified root, owned by the actor.
-fn create_identified_root(host: &mut ErasureExecutionHostV1) -> TestResult<pos_core::Timeline> {
-    let mut sender = host.command_sender()?;
-    let root = sender.create_owned_root_with_id(identified_root(), "identified", actor())?;
-    Ok(root)
+/// Create the identified root, owned by `owner`.
+fn create_identified_root(
+    host: &mut ErasureExecutionHostV1,
+    owner: EntityId,
+) -> Result<pos_core::Timeline, ErasureHostErrorV1> {
+    host.command_sender()?
+        .create_owned_root_with_id(identified_root(), "identified", owner)
 }
 
 /// ADR-141 P6, on both adapters: a later erasure of the owner selects a
@@ -41,7 +43,7 @@ fn create_identified_root(host: &mut ErasureExecutionHostV1) -> TestResult<pos_c
 fn a_later_erasure_of_the_owner_selects_a_root_created_with_its_identity() -> TestResult {
     for adapter in ADAPTERS {
         let mut fixture = Fixture::plain(adapter)?;
-        create_identified_root(&mut fixture.host)?;
+        create_identified_root(&mut fixture.host, actor())?;
         freeze_actor_request(&mut fixture.host)?;
         let scope = frozen_scope_timelines(&mut fixture.host)?;
         assert!(scope.contains(&identified_root()));
@@ -54,16 +56,25 @@ fn a_later_erasure_of_the_owner_selects_a_root_created_with_its_identity() -> Te
     Ok(())
 }
 
-/// ADR-141 P6, on both adapters: under its owner's frozen request, a root
-/// created under its identity is positively checked and stays outside that
-/// request, readable.
+/// On both adapters: under its owner's frozen request, a root of
+/// that owner is refused, because a held subject gets no new owned Timeline.
+/// Another owner's root created under the identity is positively checked and
+/// stays outside that request, readable.
 #[test]
 fn a_root_created_with_its_identity_under_an_active_request_stays_outside_it() -> TestResult {
     for adapter in ADAPTERS {
         let mut fixture = Fixture::plain(adapter)?;
         freeze_actor_request(&mut fixture.host)?;
-        let created = create_identified_root(&mut fixture.host)?;
-        assert_eq!(created.meta.owner, Some(actor()));
+        assert_eq!(
+            create_identified_root(&mut fixture.host, actor()).map(drop),
+            Err(ErasureHostErrorV1::Conflict)
+        );
+        assert!(!fixture
+            .host
+            .command_sender()?
+            .records_timeline(identified_root())?);
+        let created = create_identified_root(&mut fixture.host, other_actor())?;
+        assert_eq!(created.meta.owner, Some(other_actor()));
         let scope = frozen_scope_timelines(&mut fixture.host)?;
         assert!(!scope.contains(&identified_root()));
         let mut reads = fixture.host.read_sender()?;

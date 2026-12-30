@@ -2,10 +2,10 @@
 //! revision 13, R13.1(1)-(2)).
 //!
 //! `targets(A)` is the ADR-136 closure size of a private-subject-data request
-//! of actor A: 1 store target, 1 `timeline-payload` per affected Timeline,
-//! A's role-0 subject keys, and 1 plus the role-7 key dependencies of each
-//! distinct `PrivateSubjectData` row bound to an affected Timeline. `rows(U)`
-//! is the number of catalogue rows of any class bound to U.
+//! of actor A: 1 store target, 1 `host-record`, 1 `timeline-payload` per
+//! affected Timeline, A's role-0 subject keys, and 1 plus the role-7 key
+//! dependencies of each distinct `PrivateSubjectData` row bound to an affected
+//! Timeline. `rows(U)` is the number of catalogue rows of any class bound to U.
 //!
 //! The row terms are incremental counters, updated wherever a binding is
 //! written, in the same store mutation: per Timeline its rows and the
@@ -214,7 +214,7 @@ impl MemoryStore {
                 targets * (timelines.intersection(affected).count() as u64).saturating_sub(1)
             })
             .sum();
-        1 + affected.len() as u64 + self.subject_keys(actor) + rows - repeated
+        2 + affected.len() as u64 + self.subject_keys(actor) + rows - repeated
     }
 
     /// A's role-0 subject keys of every epoch in the key registry.
@@ -296,6 +296,7 @@ mod oracle {
     #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
     enum Target {
         Store,
+        HostRecord,
         Payload(TimelineId),
         SubjectKey(KeyIdentityV1),
         Artifact(ErasureArtifactClassV1, Hash),
@@ -331,7 +332,7 @@ mod oracle {
             actor: EntityId,
         ) -> (u64, BTreeMap<TimelineId, u64>) {
             let affected = self.recounted_affected(actor);
-            let mut targets = BTreeSet::from([Target::Store]);
+            let mut targets = BTreeSet::from([Target::Store, Target::HostRecord]);
             targets.extend(affected.iter().copied().map(Target::Payload));
             let subject = pos_crypto::subject_key::subject_owner_id(actor)
                 .ok()

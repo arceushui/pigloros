@@ -21,9 +21,9 @@ fn timeline() -> TimelineId {
     TimelineId::from_ulid(Ulid::from_bytes([0x22; 16]))
 }
 
-fn session(salts: PersonSaltsV1) -> Result<PersonKeySessionV1, Box<dyn std::error::Error>> {
+fn session(salts: PersonSaltsV1) -> Result<Rc<PersonKeySessionV1>, Box<dyn std::error::Error>> {
     let key = ResidentKeyV1::new([0x44; 16], [0x45; 32])?;
-    Ok(PersonKeySessionV1::new(key, person(), 3, salts))
+    Ok(Rc::new(PersonKeySessionV1::new(key, person(), 3, salts)))
 }
 
 fn event(kind: &Kind) -> PersonEventHeaderV1<'_> {
@@ -128,7 +128,7 @@ fn a_session_hands_each_form_the_coordinates_it_was_given() -> TestResult {
     let mut expected = PersonTickSealerV1::with_row_salt(key, form)?;
     let mut writer = session.seal_tick(&tick())?;
     assert_eq!(writer.salt(), expected.salt());
-    let reader = session.open_tick(&tick(), &writer.salt())?;
+    let reader = Rc::clone(&session).open_tick(&tick(), &writer.salt())?;
     for (of, form) in [
         (PersonTickTableV1::Nodes, Table::Nodes),
         (PersonTickTableV1::Edges, Table::Edges),
@@ -178,7 +178,7 @@ fn a_session_refuses_what_a_form_refuses() -> TestResult {
     };
     assert_eq!(session.seal_tick(&nil).err(), refused);
     assert_eq!(
-        session
+        Rc::clone(&session)
             .open_tick(&nil, &PersonRecordSaltV1::from_stored_bytes([7; 32]))
             .err(),
         refused
@@ -187,7 +187,7 @@ fn a_session_refuses_what_a_form_refuses() -> TestResult {
     let row = tick_row(PersonTickTableV1::Nodes);
     let sealed = writer.seal(&row, b"row")?;
     assert_eq!(writer.seal(&row, b"again").err(), refused);
-    let reader = session.open_tick(&tick(), &writer.salt())?;
+    let reader = Rc::clone(&session).open_tick(&tick(), &writer.salt())?;
     let edge = tick_row(PersonTickTableV1::Edges);
     assert_eq!(reader.open(&edge, &sealed).err(), refused);
     Ok(())

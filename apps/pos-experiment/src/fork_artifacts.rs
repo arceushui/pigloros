@@ -109,8 +109,8 @@ use pos_core::{
     factual_classification_bundle_digest, CoreError, CounterfactualDependencyReadPortV1,
     CounterfactualFactsV1, CounterfactualGenerationReceiptV1, CounterfactualStoreErrorV1,
     CounterfactualStorePortV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
-    DependencyPageRequestV1, DependencyPageV1, FactualHeadV1, Hash, ReplayClaimEvaluationV1,
-    TimelineId,
+    DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, FactualHeadV1, Hash,
+    ReplayClaimEvaluationV1, TimelineId,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -718,6 +718,13 @@ impl CounterfactualDependencyReadPortV1 for PrefixReadsV1<'_> {
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.0.read_dependency_edges(request)
     }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.0.count_dependency_edges(scope)
+    }
 }
 
 /// The frontier `PrefixSeededFrontierSourceV1` derived before admission,
@@ -759,5 +766,24 @@ struct HostAuthorityV1;
 impl CounterfactualInterventionAuthorityV1 for HostAuthorityV1 {
     fn decide(&self, _: &InterventionV1) -> InterventionDecisionV1 {
         InterventionDecisionV1::Authorized
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prefix_reads_pass_the_edge_count_through() {
+        let store = MemoryStore::default();
+        let scope = pos_core::DependencyReadScopeV1::ParentPrefix {
+            timeline: TimelineId::new(),
+            through_tick: 1,
+        };
+        assert_eq!(
+            PrefixReadsV1(&store).count_dependency_edges(scope),
+            store.count_dependency_edges(scope)
+        );
     }
 }

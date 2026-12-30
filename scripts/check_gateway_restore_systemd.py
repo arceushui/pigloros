@@ -270,16 +270,6 @@ class Gateway:
     def erased(self, path: str) -> None:
         check(self.answer(403, "GET", path)["code"] == "deleted", f"{path} isn't erased")
 
-    def absent(self, path: str) -> None:
-        """The Events of a Timeline that the database doesn't have answer 503 or 404."""
-        found = self.call("GET", path)
-        print(f"a Timeline the restore removed: {found}", flush=True)
-        check(found is not None and found[0] in (404, 503), f"{path} is still there")
-        if found[0] == 503:
-            # Any other 503 would say nothing about the Timeline.
-            code = json.loads(found[1])["code"]
-            check(code == "temporarily-unavailable", f"{path} is {code}")
-
     def request_erasure(self, key: str) -> str:
         body = {"scope": "private-subject-data", "impact_acknowledged": True}
         return self.answer(202, "POST", "/v1/me/erasures", body, key)["operation_id"]
@@ -395,24 +385,29 @@ def set_up(gateway: Gateway, signer_tool: str, work: str) -> None:
             check('"ok":true' in run_block(block), "the runbook didn't reach the Gateway")
 
 
-def crash_leaves_a_whole_backup(gateway: Gateway, events: str) -> tuple[str, bytes]:
-    before = gateway.events(events)
+def crash_leaves_a_whole_backup(gateway: Gateway) -> str:
     root("systemctl", "kill", "--signal=KILL", UNIT)
     for _ in range(60):
         if shown(UNIT, "ActiveState") == "failed":
             break
         time.sleep(0.5)
     check(said("stat", "-c", "%s", f"{DATABASE}-wal") not in ("", "0"), "the crash left no WAL")
-    return back_up(), before
+    return back_up()
 
 
-def without_resident_keys(gateway: Gateway, events: str) -> None:
-    """A host without a key file: a restore undoes an erasure and nothing asks."""
-    backup, before = crash_leaves_a_whole_backup(gateway, events)
+def without_resident_keys(gateway: Gateway) -> None:
+    """A host without a key file takes no person's data, and a restore there undoes
+    an erasure without anything asking for it."""
+    refused = gateway.answer(500, "POST", "/v1/timelines", {"name": "refused"})
+    check(refused["code"] == "internal-safe-failure", f"refused as {refused['code']}")
+    kept = gateway.erase("before-the-backup")
+    status_beside_the_gateway(gateway, kept)
+    # The receipt is written after the erasure empties the log, so only a backup
+    # that holds the log gives it back.
+    receipt = gateway.answer(200, "GET", kept)
+    backup = crash_leaves_a_whole_backup(gateway)
     gateway.start()
-    later = gateway.timeline("after-the-backup")
-    gateway.erase("no-keys")
-    gateway.erased(events)
+    later = gateway.erase("no-keys")
     gateway.stop()
     # A start after the erasure: without a key file it records nothing outside.
     gateway.start()
@@ -421,9 +416,9 @@ def without_resident_keys(gateway: Gateway, events: str) -> None:
     check("there is no resident key file" in refused, "restored without a key file")
     restore_as_on_a_lost_host(backup)
     gateway.start()
-    check(gateway.events(events) == before, "the erased data didn't come back as it was")
+    check(gateway.answer(200, "GET", kept) == receipt, "the erasure didn't come back as it was")
+    gateway.answer(404, "GET", later)
     gateway.answer(200, "GET", "/v1/session")
-    gateway.absent(later)
     gateway.stop()
 
 
@@ -512,8 +507,9 @@ def roll_back(gateway: Gateway, saved: str, old: str) -> None:
     check(shown(UNIT, "UnitFileState") == "enabled", "the unit wasn't enabled again")
 
 
-def with_resident_keys(gateway: Gateway, events: str, binary: str) -> str:
-    """What a key file makes the Gateway ask for again; returns the last backup."""
+def with_resident_keys(gateway: Gateway, binary: str) -> tuple[str, str]:
+    """What a key file makes the Gateway ask for again; returns the kept
+    Events route and the last backup."""
     keys("switch-on", DATABASE)
     check(exists(KEY_FILE), "no key file")
     # The first start with the key file notes it in the database.
@@ -521,17 +517,21 @@ def with_resident_keys(gateway: Gateway, events: str, binary: str) -> str:
     gateway.stop()
     backup = back_up()
     gateway.start()
-    before = gateway.events(events)
 
     # No Gateway start since the erasure, and the actor has no person key.
-    gateway.erase("not-yet-recorded")
-    gateway.erased(events)
+    unrecorded = gateway.erase("not-yet-recorded")
     gateway.stop()
     restore(gateway, backup, record=False)
     gateway.start()
-    check(gateway.events(events) == before, "the erased data didn't come back as it was")
+    gateway.answer(404, "GET", unrecorded)
     gateway.answer(200, "GET", "/v1/session")
     check(to_repeat() == "0", "an unrecorded erasure was asked for")
+
+    events = gateway.timeline("kept")
+    status_beside_the_gateway(gateway, events)
+    gateway.stop()
+    backup = back_up()
+    gateway.start()
 
     if gateway.mode == "local":
         # The rollback's own restart writes the erasure into the key file.
@@ -567,7 +567,7 @@ def with_resident_keys(gateway: Gateway, events: str, binary: str) -> str:
         time.sleep(1)
     check(to_repeat() == "0", "status still counts a repeated erasure")
     gateway.stop()
-    return backup
+    return events, backup
 
 
 def interrupted_restore(gateway: Gateway, events: str, backup: str) -> None:
@@ -678,10 +678,8 @@ def run_mode(mode: str, gateway_binary: str, signer_tool: str) -> None:
         set_up(gateway, signer_tool, work)
     if mode == "air-gapped":
         closure_moves_with_the_program(gateway, gateway_binary)
-    events = gateway.timeline("kept")
-    status_beside_the_gateway(gateway, events)
-    without_resident_keys(gateway, events)
-    backup = with_resident_keys(gateway, events, gateway_binary)
+    without_resident_keys(gateway)
+    events, backup = with_resident_keys(gateway, gateway_binary)
     interrupted_restore(gateway, events, backup)
 
 

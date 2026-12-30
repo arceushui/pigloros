@@ -2,6 +2,7 @@
 //! the forms of [`crate::person_event`].
 
 use std::fmt;
+use std::rc::Rc;
 
 use pos_core::{
     EntityId, PersonColumnV1, PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1,
@@ -241,12 +242,17 @@ impl PersonSealSessionV1 for PersonKeySessionV1 {
     }
 
     fn open_tick(
-        &self,
+        self: Rc<Self>,
         tick: &PersonTickRefV1,
         salt: &PersonRecordSaltV1,
-    ) -> Result<Box<dyn PersonTickReaderV1 + '_>, PersonSealErrorV1> {
+    ) -> Result<Box<dyn PersonTickReaderV1>, PersonSealErrorV1> {
         PersonTickOpenerV1::new(self.key(), tick_of(tick), salt)
-            .map(|opener| Box::new(TickReaderV1(opener)) as Box<dyn PersonTickReaderV1>)
+            .map(|opener| {
+                Box::new(TickReaderV1 {
+                    opener,
+                    _session: self,
+                }) as Box<dyn PersonTickReaderV1>
+            })
             .map_err(refusal)
     }
 }
@@ -274,7 +280,11 @@ impl PersonTickWriterV1 for TickWriterV1 {
     }
 }
 
-struct TickReaderV1(PersonTickOpenerV1);
+/// The opener of one record, with the session it was derived from.
+struct TickReaderV1 {
+    opener: PersonTickOpenerV1,
+    _session: Rc<PersonKeySessionV1>,
+}
 
 impl PersonTickReaderV1 for TickReaderV1 {
     fn open(
@@ -282,7 +292,7 @@ impl PersonTickReaderV1 for TickReaderV1 {
         row: &PersonTickRowRefV1<'_>,
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, PersonSealErrorV1> {
-        self.0
+        self.opener
             .open_row(
                 table(row.table),
                 &row_key(row.row_key),

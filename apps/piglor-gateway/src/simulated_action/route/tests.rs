@@ -604,6 +604,25 @@ async fn reads_stay_served_while_the_latch_is_held() {
     drop(served);
 }
 
+/// While no key can be given to the actor, an exact retry still gets its
+/// retained answer and only an attempt that would write is refused.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn without_a_person_key_only_a_writing_action_is_a_503() {
+    let directory = directory();
+    let (served, preview_id) = seam_served(&directory).await;
+    let first = act(&served.app, preview_id, "a-1", &body_of(1, 1, 0)).await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    let keys = ok(crate::resident_service::refuse_person_keys(&served.gateway));
+    let retried = act(&served.app, preview_id, "a-1", &body_of(1, 1, 0)).await;
+    assert_eq!(retried.status, StatusCode::OK);
+    let fresh = act(&served.app, preview_id, "a-2", &body_of(2, 1, 1)).await;
+    assert_problem(&fresh, 503, "temporarily-unavailable", "no person key");
+    assert_eq!(fresh.body["retryable"], true);
+    stop_served(&served).await;
+    drop((served, keys));
+}
+
 /// A router over `gateway` whose store executor gives every command no time.
 fn without_time(gateway: &Gateway) -> Router {
     let mut late = gateway.clone();

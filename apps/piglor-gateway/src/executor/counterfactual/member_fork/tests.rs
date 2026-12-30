@@ -590,7 +590,7 @@ fn a_resumed_member_still_has_its_pre_fork_check() {
 fn a_failed_frontier_or_receipt_read_that_may_pass_writes_nothing() {
     for statements in [
         "DROP TRIGGER counterfactual_artifacts_immutable;
-         UPDATE counterfactual_artifacts SET artifact_bytes = 7",
+         UPDATE counterfactual_artifacts SET sealed = 7",
         "DROP TRIGGER counterfactual_generations_immutable;
          UPDATE counterfactual_generations SET first_tick = 'x'",
     ] {

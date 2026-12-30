@@ -4,6 +4,7 @@ use super::{
     fork_replay_event::{EventRowLengthsV1, EventRowReaderV1, EVENT_FIELDS, REPLAY_EVENTS_PROBE},
     SqliteStore,
 };
+use crate::person_seal::SEALED_PAYLOAD_ROOM;
 use crate::{
     fork_replay::{
         complete_event_range, corrupt, history_head, history_segment, read_visible_history,
@@ -42,6 +43,7 @@ impl SqliteStore {
         let mut carrier = Vec::new();
         let mut events = ReplayEventStagingV1::new(&mut carrier);
         let mut total_bytes = 0_usize;
+        let mut opened_bytes = 0_usize;
         for (index, (node, _)) in history.iter().enumerate() {
             let (prefix, length) = history_segment(&history, index, &mut context)?;
             if length == 0 {
@@ -58,9 +60,18 @@ impl SqliteStore {
                 let key = timeline.to_string();
                 let mut next = first - prefix;
                 let end = last - prefix;
+                // Only an unowned or host Timeline is clear. A note that can't
+                // be read is reported when the rows are opened.
+                let sealed = !matches!(Self::person_key_at_on(&self.conn, *timeline), Ok(None));
+                let before = events.len();
                 while next <= end {
-                    let (lengths, next_total) =
-                        self.probe_replay_event(&key, (next, end), bounds, total_bytes, context)?;
+                    let (lengths, next_total) = self.probe_replay_event(
+                        &key,
+                        (next, end, sealed),
+                        bounds,
+                        total_bytes,
+                        context,
+                    )?;
                     self.read_replay_event(
                         &key,
                         &lengths,
@@ -73,7 +84,30 @@ impl SqliteStore {
                     // advancing once beyond that endpoint still fits in u64.
                     next += 1;
                 }
-                Ok(())
+                // The probes took stored bytes. Open them, and count the opened
+                // bytes against the same bounds.
+                if !sealed {
+                    return Ok(());
+                }
+                context.step(|context| {
+                    let opened = events.after_mut(before);
+                    Self::open_events_in_place_on(
+                        &self.conn,
+                        &self.sealer(),
+                        self.hasher.as_ref(),
+                        (*timeline, prefix),
+                        opened,
+                    )
+                    .map_err(|error| crate::fork_replay::open_error(&error))?;
+                    let within = opened.iter().all(|event| {
+                        let size = event.payload.len();
+                        opened_bytes = opened_bytes
+                            .saturating_add(size.saturating_add(event.event_type.as_str().len()));
+                        size <= bounds.max_payload_bytes()
+                            && opened_bytes <= bounds.max_total_bytes()
+                    });
+                    context.require(within)
+                })
             })?;
         }
         // Every selected coordinate must pass the exact-next probe and exact
@@ -86,7 +120,7 @@ impl SqliteStore {
     fn probe_replay_event(
         &self,
         key: &str,
-        (next, end): (u64, u64),
+        (next, end, sealed): (u64, u64, bool),
         bounds: EventReadBounds,
         total_bytes: usize,
         context: &mut LineageReadContextV1<'_, '_>,
@@ -106,8 +140,13 @@ impl SqliteStore {
                 if lengths.seq <= 0 || u64::try_from(lengths.seq).ok() != Some(next) {
                     return corrupt();
                 }
-                let payload = lengths.columns[4];
                 let kind = lengths.columns[3];
+                // The least that the opened payload of a sealed row can be.
+                let payload = if sealed {
+                    lengths.columns[4].saturating_sub(SEALED_PAYLOAD_ROOM.saturating_add(kind))
+                } else {
+                    lengths.columns[4]
+                };
                 let next_total = payload
                     .checked_add(kind)
                     .and_then(|bytes| total_bytes.checked_add(bytes));
@@ -292,7 +331,7 @@ mod tests {
             let observed = redact_projected_sequence(&mut store.conn)?;
             let failed = store.probe_replay_event(
                 &key,
-                (1, 1),
+                (1, 1, false),
                 bounds,
                 0,
                 &mut LineageReadContextV1::for_events(&mut budget, bounds)?,
@@ -306,7 +345,7 @@ mod tests {
             budget.check_time()?;
             let (lengths, total) = store.probe_replay_event(
                 &key,
-                (1, 1),
+                (1, 1, false),
                 bounds,
                 0,
                 &mut LineageReadContextV1::for_events(&mut budget, bounds)?,

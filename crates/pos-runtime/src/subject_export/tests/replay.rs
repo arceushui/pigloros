@@ -38,11 +38,11 @@ fn sealed_claim() -> ExportClaimV2 {
 }
 
 fn encode_sealed(claim: &ExportClaimV2) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    encode_export_claim_v2(claim, &results_root)
+    encode_export_claim_v2(claim, &is_results_root)
 }
 
 fn decode_sealed(bytes: &[u8]) -> Result<ExportClaimV2, SubjectExportErrorV1> {
-    decode_export_claim_v2(bytes, &results_root)
+    decode_export_claim_v2(bytes, &is_results_root)
 }
 
 const fn continuity() -> ExportTrustContinuityV1 {

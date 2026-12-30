@@ -199,6 +199,8 @@ struct Double {
     pendings: Vec<CounterfactualPendingCommitV1>,
     suffixes: VecDeque<Result<SuffixOutcomeV1, GuardFailureV1>>,
     verifies: VecDeque<Result<(), GuardFailureV1>>,
+    /// Checks of the recorded graph that answer unfinished first.
+    unfinished_verifies: u32,
     rebuilds: VecDeque<Result<(), ResumeStepRefusalV1>>,
     receipts: VecDeque<Result<(), ResumeStepRefusalV1>>,
     chain: Option<Chain>,
@@ -231,6 +233,7 @@ impl Double {
             pendings: Vec::new(),
             suffixes: queue([Ok(SuffixOutcomeV1::Completed(sealed(Some(9))))]),
             verifies: queue([Ok(())]),
+            unfinished_verifies: 0,
             rebuilds: queue([Ok(())]),
             receipts: queue([Ok(())]),
             chain: None,
@@ -329,11 +332,16 @@ impl MemberPortsV1 for Double {
         self.next_suffix()
     }
 
-    async fn verify_recorded_graph(&mut self) -> Result<(), GuardFailureV1> {
+    async fn verify_recorded_graph(&mut self) -> Result<RecordedGraphCheckV1, GuardFailureV1> {
         self.log("verify");
+        if self.unfinished_verifies > 0 {
+            self.unfinished_verifies -= 1;
+            return Ok(RecordedGraphCheckV1::Unfinished);
+        }
         self.verifies
             .pop_front()
             .unwrap_or(Err(GuardFailureV1::StalePin))
+            .map(|()| RecordedGraphCheckV1::Verified)
     }
 }
 
@@ -418,6 +426,16 @@ async fn a_run_without_failure_completes_in_the_guarded_order() {
             "verify"
         ]
     );
+}
+
+#[tokio::test]
+async fn an_unfinished_graph_check_is_called_again_without_a_pause() {
+    let mut double = Double::happy();
+    double.unfinished_verifies = 2;
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, ended(complete()));
+    assert!(pauses.is_empty());
+    assert_eq!(count(&double, "verify"), 3);
 }
 
 #[tokio::test]
