@@ -22,7 +22,7 @@ use std::{
 };
 
 use piglor_gateway::{
-    counterfactual_service::rebuild_counterfactual_state,
+    counterfactual_service::{rebuild_counterfactual_state, RebuiltCounterfactualV1},
     local_erasure_composition::{
         LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1,
         LocalErasureStartV1,
@@ -42,6 +42,7 @@ use piglor_gateway::{
     },
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     test_composition::{local_gateway_with_test_profiles, verified_closure_for_test},
+    Gateway,
 };
 use pos_conformance::DeploymentScopeV1;
 use pos_core::WallTime;
@@ -793,6 +794,15 @@ fn serve_with_person_keys(
     listen_with_profiles(host, &binding, profiles, started)
 }
 
+/// Start the Local erasure driver of `started` and the Fork worker of `rebuilt`.
+///
+/// The driver gives the Gateway its resident keys, and both run as long as the runtime.
+fn start_workers(gateway: &Gateway, rebuilt: RebuiltCounterfactualV1, started: LocalErasureStartV1) {
+    let driver = LocalErasureDriverTaskV1::spawn(gateway, started);
+    drop(rebuilt.spawn(&driver));
+    drop(driver);
+}
+
 /// Serve `host` on a new loopback port over `profiles`, with the Local erasure driver of
 /// `started` and the Fork worker.
 fn listen_with_profiles(
@@ -819,14 +829,13 @@ fn listen_with_profiles(
         let installed = (profiles.table.as_slice(), profiles.trust_state.as_path());
         local_gateway_with_test_profiles(host, binding, installed)?
     };
-    let rebuilt = runtime.block_on(rebuild_counterfactual_state(&gateway, &started, binding))?;
     let app = {
         let _context = runtime.enter();
-        // The driver gives the Gateway its resident keys, and both run as long as the runtime.
-        let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
-        drop(rebuilt.spawn(&driver));
-        drop(rebuilt);
-        drop(driver);
+        start_workers(
+            &gateway,
+            runtime.block_on(rebuild_counterfactual_state(&gateway, &started, binding))?,
+            started,
+        );
         gateway_app(address, gateway, Arc::clone(&seen))
     };
     runtime.spawn(async move { axum::serve(listener, app).await });
