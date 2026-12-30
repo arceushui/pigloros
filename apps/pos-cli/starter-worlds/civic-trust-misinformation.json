@@ -1,0 +1,157 @@
+{
+  "header": {
+    "schema_version": 1,
+    "template_id": "civic-trust-misinformation",
+    "source_kind": "starter-template",
+    "template_digest": "453320a565beb880a59367b98b93cb478d80a1fd09d7e7af4be4eb1ca31bd5c3"
+  },
+  "body": {
+    "required_plugins": [
+      "gateway-world-actions",
+      "society-area-a",
+      "society-area-b",
+      "society-area-c"
+    ],
+    "preference_template": {
+      "schema_version": 1,
+      "weights": [
+        {
+          "dimension": "civic_trust",
+          "weight_micro": 920000
+        },
+        {
+          "dimension": "transparency",
+          "weight_micro": 780000
+        },
+        {
+          "dimension": "community_cohesion",
+          "weight_micro": 620000
+        },
+        {
+          "dimension": "rumor_amplification",
+          "weight_micro": -850000
+        }
+      ]
+    },
+    "option_spec_templates": [
+      {
+        "schema_version": 1,
+        "options": [
+          {
+            "key": "open-audit-brief",
+            "label": "Publish verifiable open audit brief",
+            "tags": [
+              "civic_trust",
+              "transparency"
+            ],
+            "lean_hint_micro": 250000,
+            "coordinates": {
+              "x_micro": 1400000,
+              "z_micro": 100000
+            }
+          },
+          {
+            "key": "neighborhood-forum",
+            "label": "Host facilitated neighborhood forums",
+            "tags": [
+              "civic_trust",
+              "community_cohesion",
+              "transparency"
+            ],
+            "lean_hint_micro": 150000,
+            "coordinates": {
+              "x_micro": 600000,
+              "z_micro": 900000
+            }
+          },
+          {
+            "key": "silent-wait",
+            "label": "Wait for rumors to fade organically",
+            "tags": [
+              "rumor_amplification"
+            ],
+            "coordinates": {
+              "x_micro": -1200000,
+              "z_micro": -900000
+            }
+          }
+        ]
+      }
+    ],
+    "scenario_room_template": {
+      "descriptor": {
+        "schema_version": 1,
+        "tick_duration_ms": 150,
+        "max_ticks": 360,
+        "scheduler_seed": "3333333333333333333333333333333333333333333333333333333333333333",
+        "scheduler_policy": 0,
+        "intervention_policy": 1,
+        "plugins": [
+          {
+            "plugin_id": "gateway-world-actions",
+            "version": "$ADMITTED_PLUGIN_VERSION:gateway-world-actions"
+          },
+          {
+            "plugin_id": "society-area-a",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-a"
+          },
+          {
+            "plugin_id": "society-area-b",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-b"
+          },
+          {
+            "plugin_id": "society-area-c",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-c"
+          }
+        ],
+        "rules": [
+          {
+            "rule_id": "gateway-world-actions.nudge.scale",
+            "value_micro": 200000
+          },
+          {
+            "rule_id": "society-area-a.trust.verification_gain",
+            "value_micro": 550000
+          },
+          {
+            "rule_id": "society-area-b.opinion.rumor_decay",
+            "value_micro": -300000
+          },
+          {
+            "rule_id": "society-area-c.economy.civic_participation",
+            "value_micro": 250000
+          }
+        ],
+        "participants": [
+          {
+            "entity_id": "$ACTOR_ENTITY_ID",
+            "kind": "persona"
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DC1V1C0003",
+            "kind": "society"
+          }
+        ],
+        "initial_conditions": [
+          {
+            "entity_id": "01JC0STARTERW0R1DC1V1C0003",
+            "dimension": "trust",
+            "value_micro": 420000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DC1V1C0003",
+            "dimension": "opinion",
+            "value_micro": 380000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DC1V1C0003",
+            "dimension": "economy",
+            "value_micro": 610000
+          }
+        ],
+        "governance_ref": "$GOVERNANCE_REF",
+        "privacy_export_ref": "$CONSENT_REF"
+      }
+    }
+  }
+}
