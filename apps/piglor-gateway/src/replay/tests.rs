@@ -94,7 +94,7 @@ struct Lab {
     _deployment: Deployment,
 }
 
-/// The Memory store and a SQLite store in `directory`.
+/// The Memory store and a `SQLite` store in `directory`.
 fn stores(directory: &tempfile::TempDir) -> [StoreConfig; 2] {
     let path = store_path(directory).must();
     [StoreConfig::Memory, StoreConfig::Sqlite { path }]

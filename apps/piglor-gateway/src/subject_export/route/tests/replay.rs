@@ -40,11 +40,11 @@ async fn scene(directory: &tempfile::TempDir) -> Scene {
 }
 
 /// The scene of `mode`, whose exports the host's export key signs when
-/// `signed`.
+/// `with_key`.
 async fn scene_in(
     directory: &tempfile::TempDir,
     mode: GatewayModeProfileIdV1,
-    signed: bool,
+    with_key: bool,
 ) -> Scene {
     let grants: Vec<_> = EXPORT_GRANTS.into_iter().chain(REPLAY_GRANTS).collect();
     let store: (GatewayHostStoreV1, fn(&str)) = (GatewayHostStoreV1::Standard, |_| ());
@@ -67,7 +67,7 @@ async fn scene_in(
         .must()
         .ok_or("the host ran the setup")
         .must();
-    served.gateway = served.gateway.with_export_signer(signer.filter(|_| signed));
+    served.gateway = served.gateway.with_export_signer(signer.filter(|_| with_key));
     served.app = router_of(&served.gateway);
     Scene { served, timeline }
 }
@@ -146,8 +146,7 @@ async fn record_plugins(app: &Router, export_id: &str) -> Vec<Vec<String>> {
 async fn verified_exact_in(mode: GatewayModeProfileIdV1, scope: DeploymentScopeV1) {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(scope).must();
-    let scene = scene_in(&directory, mode, true).await;
-    let scene = installed_in(scene, &deployment, scope);
+    let scene = installed_in(scene_in(&directory, mode, true).await, &deployment, scope);
     note(&scene, actor().must()).await;
     let export = exported(&scene.served.app, "e-1").await;
     assert_eq!(
@@ -227,8 +226,8 @@ async fn an_unsigned_export_is_an_invalid_manifest_and_runs_nothing() {
     ] {
         let directory = tempfile::tempdir().must();
         let deployment = Deployment::provisioned(LOCAL).must();
-        let scene = scene_in(&directory, GatewayModeProfileIdV1::Local, signed).await;
-        let scene = installed(scene, &deployment);
+        let local = GatewayModeProfileIdV1::Local;
+        let scene = installed(scene_in(&directory, local, signed).await, &deployment);
         note(&scene, actor().must()).await;
         let export = exported(&scene.served.app, "e-1").await;
         let done = replayed_without_fold_time(&scene, &export).await;
