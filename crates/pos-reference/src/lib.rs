@@ -61,6 +61,7 @@ pub mod selector;
 #[doc(hidden)]
 pub mod selector_protocol;
 pub mod signed_bundle;
+pub mod subject_export;
 
 // Unit tests reuse the public integration corpus. Keeping this test-only module
 // reachable at the crate boundary preserves the integration helper's ordinary
