@@ -214,7 +214,7 @@ mod sqlite {
         let file = FileStoreV1::new(3)?;
         for table in [
             "counterfactual_dependency_nodes",
-            "counterfactual_dependency_edges",
+            "counterfactual_dependency_edge_blocks",
         ] {
             file.other.execute_batch(&format!(
                 "DROP TABLE IF EXISTS {table};
