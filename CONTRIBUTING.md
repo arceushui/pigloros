@@ -205,8 +205,8 @@ pull request that changes a path in the lane's list in
 `qemu_closure`), read from the trusted base revision. Each list includes the
 lane's workflow, `ci.yml` and `rust-scope.yml`. A matching path runs the lane
 even if the change does not affect Rust. All three run when change detection
-fails, the base revision has no list, the changed files cannot be listed or
-reach 3000, or any file is renamed.
+fails, the base revision has no list, or the pull request changes 3000 files or
+more. A rename matches by its old and its new path.
 
 `ci-gate` requires success from a lane in scope and accepts a skip only from a
 lane out of scope. A failed guest run therefore stops the merge. A pull request
@@ -220,7 +220,7 @@ The plugin conformance and non-interference lanes also run daily and on
 request. The closure lane runs only from `ci.yml`. The separate
 `qemu-kernel-cache` workflow publishes the signed kernel on a push to `main`
 that changes the kernel's inputs, after the closure lane's policy checks. It is
-the only part with write permission, which no pull request run gets.
+the only QEMU workflow with `contents: write`, which no pull request run gets.
 
 ### Pushes to `main` that the merge queue already tested
 
@@ -263,8 +263,10 @@ cargo-crap baseline only for a commit that has none.
 CI is deliberately staged. A draft pull request gets the quick checks without
 the expensive lanes. On a ready one, preflight gates all Cargo-heavy work and
 the core set gates the normal checks; CodeQL, mutation and the ASan build start
-beside the core jobs to shorten the run. The normal checks, the mutation
-shards and the ASan shards each have their own limit on concurrent runners.
+beside the core jobs to shorten the run. The QEMU guest lanes are the exception:
+they start right after the scope job, before the preflight checks. The normal
+checks, the mutation shards and the ASan shards each have their own limit on
+concurrent runners.
 
 ```mermaid
 flowchart TD

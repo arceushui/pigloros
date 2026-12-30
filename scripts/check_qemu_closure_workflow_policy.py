@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Allowlist the #444 QEMU closure evidence workflows and pin their producers.
+"""Allowlist the QEMU closure evidence workflows and pin their producers.
 
 Both workflow graphs, the evidence lane and the main-only kernel publisher, must
 equal the reviewed ones exactly: triggers, permissions, environment, secrets,

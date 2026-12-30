@@ -678,22 +678,12 @@ QEMU_SCOPE_STEP = {
             )
         },
         "CHANGED_FILES": "${{ github.event.pull_request.changed_files }}",
-        "PULL_NUMBER": "${{ github.event.pull_request.number }}",
-        "GH_TOKEN": "${{ github.token }}",
     },
     "run": (
         'may_skip=false\n'
         'if [[ "${PLUGIN_CONFORMANCE}" = false || "${NON_INTERFERENCE}" = false || "${CLOSURE}" = false ]]; then\n'
         '  if [[ ! "${CHANGED_FILES}" =~ ^[0-9]+$ ]] || (( 10#${CHANGED_FILES} >= 3000 )); then\n'
         "    echo '::warning::The changed-file list may be truncated; running every QEMU guest lane.'\n"
-        '  elif [[ ! "${PULL_NUMBER}" =~ ^[0-9]+$ ]]; then\n'
-        "    echo '::warning::The pull request number is unavailable; running every QEMU guest lane.'\n"
-        '  elif ! renamed="$(gh api --method GET --paginate -f per_page=100 \\\n'
-        '    "repos/${GITHUB_REPOSITORY}/pulls/${PULL_NUMBER}/files" \\\n'
-        '    --jq \'.[] | select(.status == "renamed") | .filename\')"; then\n'
-        "    echo '::warning::Renamed files could not be listed; running every QEMU guest lane.'\n"
-        '  elif [[ -n "${renamed}" ]]; then\n'
-        "    echo 'A renamed file may move a lane input; running every QEMU guest lane.'\n"
         '  else\n'
         '    may_skip=true\n'
         '  fi\n'
@@ -4951,35 +4941,20 @@ class QemuGuestLaneTests(unittest.TestCase):
                     self.assertEqual(job.get("permissions", read_only), read_only, job_id)
 
     def resolve_scopes(self, *, plugin: str = "false", non_interference: str = "false",
-                       closure: str = "false", changed: str = "12", number: str = "848",
-                       gh_status: int = 0, gh_output: str = "") -> tuple[dict, int]:
-        """Run the workflow's resolving step with a fake gh; return outputs and gh calls."""
+                       closure: str = "false", changed: str = "12") -> dict:
+        """Run the workflow's resolving step and return its outputs."""
         (step,) = [step for step in self.jobs["ci_change_scope"]["steps"]
                    if step.get("id") == "qemu_scope"]
         with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory)
-            (root / "gh").write_text(
-                "#!/usr/bin/env bash\n"
-                'echo call >> "${GH_CALLS}"\n'
-                'printf \'%s\' "${GH_FAKE_OUTPUT}"\n'
-                'exit "${GH_FAKE_STATUS}"\n',
-                encoding="utf-8",
-            )
-            (root / "gh").chmod(0o755)
-            output, calls = root / "output", root / "calls"
+            output = pathlib.Path(directory) / "output"
             subprocess.run(
                 ["bash", "-e", "-c", step["run"]], check=True, capture_output=True,
-                env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
-                         PLUGIN_CONFORMANCE=plugin, NON_INTERFERENCE=non_interference,
-                         CLOSURE=closure, CHANGED_FILES=changed, PULL_NUMBER=number,
-                         GITHUB_REPOSITORY="owner/repository", GITHUB_OUTPUT=str(output),
-                         GH_CALLS=str(calls), GH_FAKE_STATUS=str(gh_status),
-                         GH_FAKE_OUTPUT=gh_output),
+                env=dict(os.environ, PLUGIN_CONFORMANCE=plugin,
+                         NON_INTERFERENCE=non_interference, CLOSURE=closure,
+                         CHANGED_FILES=changed, GITHUB_OUTPUT=str(output)),
             )
-            values = dict(
+            return dict(
                 line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-            made = len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0
-            return values, made
 
     def test_only_an_explicit_false_skips_a_lane(self) -> None:
         keys = list(QEMU_LANES.values())
@@ -4987,31 +4962,30 @@ class QemuGuestLaneTests(unittest.TestCase):
         for value in ("true", "", "False", "0", "unknown"):
             for index, argument in enumerate(arguments):
                 with self.subTest(value=value, lane=argument):
-                    values, calls = self.resolve_scopes(**{argument: value})
-                    self.assertEqual(values, {
+                    self.assertEqual(self.resolve_scopes(**{argument: value}), {
                         key: "true" if position == index else "false"
                         for position, key in enumerate(keys)})
-                    self.assertEqual(calls, 1)
-        values, calls = self.resolve_scopes(plugin="", non_interference="", closure="true")
+        values = self.resolve_scopes(plugin="", non_interference="", closure="true")
         self.assertEqual(values, dict.fromkeys(keys, "true"))
-        self.assertEqual(calls, 0)
 
-    def test_an_uncertain_file_list_runs_every_lane(self) -> None:
+    def test_a_possibly_truncated_file_list_runs_every_lane(self) -> None:
         everything = dict.fromkeys(QEMU_LANES.values(), "true")
-        for label, overrides in (
-            ("api limit", {"changed": "3000"}),
-            ("zero-padded api limit", {"changed": "03000"}),
-            ("unknown count", {"changed": ""}),
-            ("malformed count", {"changed": "12; true"}),
-            ("unknown pull request", {"number": ""}),
-            ("api failure", {"gh_status": 1}),
-            ("renamed file", {"gh_output": "docs/moved.md\n"}),
-        ):
-            with self.subTest(label=label):
-                values, _ = self.resolve_scopes(**overrides)
-                self.assertEqual(values, everything)
-        values, _ = self.resolve_scopes(changed="2999")
-        self.assertEqual(values, dict.fromkeys(QEMU_LANES.values(), "false"))
+        for changed in ("3000", "03000", "", "12; true"):
+            with self.subTest(changed=changed):
+                self.assertEqual(self.resolve_scopes(changed=changed), everything)
+        self.assertEqual(self.resolve_scopes(changed="2999"),
+                         dict.fromkeys(QEMU_LANES.values(), "false"))
+
+    def test_every_lane_list_matches_both_names_of_a_rename(self) -> None:
+        # paths-filter reports a renamed file as its old name deleted and its new
+        # name added. Only a plain pattern, with no change type, matches both, so
+        # the lanes need no rename rule of their own.
+        with FILTER_PATH.open(encoding="utf-8") as stream:
+            filters = yaml.load(stream, Loader=UniqueKeys)
+        for lane, key in QEMU_LANES.items():
+            with self.subTest(lane=lane):
+                self.assertEqual(
+                    [entry for entry in filters[key] if not isinstance(entry, str)], [])
 
     def test_every_lane_is_in_scope_for_its_workflow_and_its_gates(self) -> None:
         for lane, key in QEMU_LANES.items():

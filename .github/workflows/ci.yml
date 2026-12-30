@@ -88,7 +88,8 @@ env:
 # ── Quality gates ────────────────────────────────────────────────────────────
 #
 # Fail fast in bounded stages. Pull-request diff and policy checks run before
-# any Cargo-heavy work. The core jobs then run together; the complete core set
+# any Cargo-heavy work, except in the QEMU guest lanes, which start right after
+# the scope job. The core jobs then run together; the complete core set
 # releases at most six heavy standard jobs. The lightweight cargo-crap
 # analysis starts as soon as hosted coverage (and the native lane, when in
 # scope) succeeds, so main publishes its trusted baseline without waiting for
@@ -254,7 +255,8 @@ jobs:
           fi
       # One resolver for the three QEMU guest lanes, as careful as the owner
       # lanes: only an explicit 'false' from successful detection skips a lane,
-      # and a possibly truncated or renamed file list skips none.
+      # and a possibly truncated file list skips none. A rename needs no rule of
+      # its own: the filter reports the old name deleted and the new one added.
       - name: Resolve the QEMU guest lane scopes
         id: qemu_scope
         env:
@@ -262,21 +264,11 @@ jobs:
           NON_INTERFERENCE: ${{ github.event_name == 'pull_request' && steps.scope.outcome == 'success' && steps.scope.outputs.non_interference_qemu || '' }}
           CLOSURE: ${{ github.event_name == 'pull_request' && steps.scope.outcome == 'success' && steps.scope.outputs.qemu_closure || '' }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          PULL_NUMBER: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           may_skip=false
           if [[ "${PLUGIN_CONFORMANCE}" = false || "${NON_INTERFERENCE}" = false || "${CLOSURE}" = false ]]; then
             if [[ ! "${CHANGED_FILES}" =~ ^[0-9]+$ ]] || (( 10#${CHANGED_FILES} >= 3000 )); then
               echo '::warning::The changed-file list may be truncated; running every QEMU guest lane.'
-            elif [[ ! "${PULL_NUMBER}" =~ ^[0-9]+$ ]]; then
-              echo '::warning::The pull request number is unavailable; running every QEMU guest lane.'
-            elif ! renamed="$(gh api --method GET --paginate -f per_page=100 \
-              "repos/${GITHUB_REPOSITORY}/pulls/${PULL_NUMBER}/files" \
-              --jq '.[] | select(.status == "renamed") | .filename')"; then
-              echo '::warning::Renamed files could not be listed; running every QEMU guest lane.'
-            elif [[ -n "${renamed}" ]]; then
-              echo 'A renamed file may move a lane input; running every QEMU guest lane.'
             else
               may_skip=true
             fi
@@ -1095,10 +1087,11 @@ jobs:
     permissions:
       contents: read
 
-  # The QEMU guest lanes start beside the preflight stage, and ci-gate needs
-  # them, so a failed guest run stops a merge. Only a pull request runs them
-  # here; each lane keeps its own triggers for the other events. A draft runs
-  # their policy jobs, and each called workflow leaves the evidence out itself.
+  # The QEMU guest lanes start right after the scope job, before the preflight
+  # checks, and ci-gate needs them, so a failed guest run stops a merge. Only a
+  # pull request runs them here; each lane keeps its own triggers for the other
+  # events. A draft runs their policy jobs, and each called workflow leaves the
+  # evidence out itself.
   plugin-conformance-qemu:
     name: plugin-conformance-qemu
     needs: [ci_change_scope]
