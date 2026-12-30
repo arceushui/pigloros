@@ -1723,6 +1723,11 @@ fn an_answer_description_the_checker_cannot_apply_is_refused() {
         contract["components"]["schemas"]["loop"] = looped;
         refused(&contract);
     }
+    // The same through a second schema.
+    let mut contract = synthetic(&json!({"$ref": "urn:loop"}));
+    contract["components"]["schemas"]["loop"] = json!({"$id": "urn:loop", "$ref": "urn:back"});
+    contract["components"]["schemas"]["back"] = json!({"$id": "urn:back", "$ref": "urn:loop"});
+    refused(&contract);
     let responses = |response: Value| {
         let mut contract = synthetic(&json!(true));
         contract["paths"]["/x"]["post"]["responses"] = json!({"200": response});
