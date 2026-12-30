@@ -1,0 +1,158 @@
+{
+  "header": {
+    "schema_version": 1,
+    "template_id": "community-rule-change",
+    "source_kind": "starter-template",
+    "template_digest": "92b75fa39793683ecee987dc2dc76063ef52592fe7ac10222c183cc60ab08366"
+  },
+  "body": {
+    "required_plugins": [
+      "gateway-world-actions",
+      "society-area-a",
+      "society-area-b",
+      "society-area-c"
+    ],
+    "preference_template": {
+      "schema_version": 1,
+      "weights": [
+        {
+          "dimension": "fairness",
+          "weight_micro": 880000
+        },
+        {
+          "dimension": "participation",
+          "weight_micro": 720000
+        },
+        {
+          "dimension": "predictability",
+          "weight_micro": 540000
+        },
+        {
+          "dimension": "compliance_friction",
+          "weight_micro": -500000
+        }
+      ]
+    },
+    "option_spec_templates": [
+      {
+        "schema_version": 1,
+        "options": [
+          {
+            "key": "cooperative-quota",
+            "label": "Shared cooperative access quota",
+            "tags": [
+              "fairness",
+              "participation"
+            ],
+            "lean_hint_micro": 180000,
+            "coordinates": {
+              "x_micro": 800000,
+              "z_micro": 600000
+            }
+          },
+          {
+            "key": "rotating-stewardship",
+            "label": "Rotating member stewardship schedule",
+            "tags": [
+              "fairness",
+              "participation",
+              "predictability"
+            ],
+            "lean_hint_micro": 120000,
+            "coordinates": {
+              "x_micro": 1000000,
+              "z_micro": -400000
+            }
+          },
+          {
+            "key": "tiered-access-fee",
+            "label": "Tiered peak-hour access fee",
+            "tags": [
+              "predictability",
+              "compliance_friction"
+            ],
+            "coordinates": {
+              "x_micro": -400000,
+              "z_micro": 800000
+            }
+          }
+        ]
+      }
+    ],
+    "scenario_room_template": {
+      "descriptor": {
+        "schema_version": 1,
+        "tick_duration_ms": 250,
+        "max_ticks": 300,
+        "scheduler_seed": "4444444444444444444444444444444444444444444444444444444444444444",
+        "scheduler_policy": 0,
+        "intervention_policy": 1,
+        "plugins": [
+          {
+            "plugin_id": "gateway-world-actions",
+            "version": "$ADMITTED_PLUGIN_VERSION:gateway-world-actions"
+          },
+          {
+            "plugin_id": "society-area-a",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-a"
+          },
+          {
+            "plugin_id": "society-area-b",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-b"
+          },
+          {
+            "plugin_id": "society-area-c",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-c"
+          }
+        ],
+        "rules": [
+          {
+            "rule_id": "gateway-world-actions.nudge.scale",
+            "value_micro": 250000
+          },
+          {
+            "rule_id": "society-area-a.trust.stewardship_norm",
+            "value_micro": 450000
+          },
+          {
+            "rule_id": "society-area-b.opinion.rule_legitimacy",
+            "value_micro": 400000
+          },
+          {
+            "rule_id": "society-area-c.economy.commons_yield",
+            "value_micro": 500000
+          }
+        ],
+        "participants": [
+          {
+            "entity_id": "$ACTOR_ENTITY_ID",
+            "kind": "persona"
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DC0MM00004",
+            "kind": "society"
+          }
+        ],
+        "initial_conditions": [
+          {
+            "entity_id": "01JC0STARTERW0R1DC0MM00004",
+            "dimension": "trust",
+            "value_micro": 680000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DC0MM00004",
+            "dimension": "opinion",
+            "value_micro": 640000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DC0MM00004",
+            "dimension": "economy",
+            "value_micro": 710000
+          }
+        ],
+        "governance_ref": "$GOVERNANCE_REF",
+        "privacy_export_ref": "$CONSENT_REF"
+      }
+    }
+  }
+}

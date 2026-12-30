@@ -1,0 +1,157 @@
+{
+  "header": {
+    "schema_version": 1,
+    "template_id": "town-resource-price-shock",
+    "source_kind": "starter-template",
+    "template_digest": "3297b5685ac1f6e19e5c5f7f8e5e7fc3d5ac26c78bb3aea16e1d968572afd91a"
+  },
+  "body": {
+    "required_plugins": [
+      "gateway-world-actions",
+      "society-area-a",
+      "society-area-b",
+      "society-area-c"
+    ],
+    "preference_template": {
+      "schema_version": 1,
+      "weights": [
+        {
+          "dimension": "household_stability",
+          "weight_micro": 900000
+        },
+        {
+          "dimension": "local_supply",
+          "weight_micro": 600000
+        },
+        {
+          "dimension": "fiscal_balance",
+          "weight_micro": 450000
+        },
+        {
+          "dimension": "price_volatility",
+          "weight_micro": -800000
+        }
+      ]
+    },
+    "option_spec_templates": [
+      {
+        "schema_version": 1,
+        "options": [
+          {
+            "key": "strategic-reserve",
+            "label": "Release municipal energy reserve",
+            "tags": [
+              "household_stability",
+              "local_supply"
+            ],
+            "lean_hint_micro": 150000,
+            "coordinates": {
+              "x_micro": 900000,
+              "z_micro": -300000
+            }
+          },
+          {
+            "key": "targeted-rebate",
+            "label": "Targeted low-income utility rebate",
+            "tags": [
+              "household_stability",
+              "fiscal_balance"
+            ],
+            "lean_hint_micro": 100000,
+            "coordinates": {
+              "x_micro": 200000,
+              "z_micro": 700000
+            }
+          },
+          {
+            "key": "market-pass-through",
+            "label": "Allow full market price pass-through",
+            "tags": [
+              "fiscal_balance",
+              "price_volatility"
+            ],
+            "coordinates": {
+              "x_micro": -1100000,
+              "z_micro": -500000
+            }
+          }
+        ]
+      }
+    ],
+    "scenario_room_template": {
+      "descriptor": {
+        "schema_version": 1,
+        "tick_duration_ms": 200,
+        "max_ticks": 480,
+        "scheduler_seed": "2222222222222222222222222222222222222222222222222222222222222222",
+        "scheduler_policy": 0,
+        "intervention_policy": 1,
+        "plugins": [
+          {
+            "plugin_id": "gateway-world-actions",
+            "version": "$ADMITTED_PLUGIN_VERSION:gateway-world-actions"
+          },
+          {
+            "plugin_id": "society-area-a",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-a"
+          },
+          {
+            "plugin_id": "society-area-b",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-b"
+          },
+          {
+            "plugin_id": "society-area-c",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-c"
+          }
+        ],
+        "rules": [
+          {
+            "rule_id": "gateway-world-actions.nudge.scale",
+            "value_micro": 300000
+          },
+          {
+            "rule_id": "society-area-a.trust.relief_credibility",
+            "value_micro": 350000
+          },
+          {
+            "rule_id": "society-area-b.opinion.scarcity_salience",
+            "value_micro": -450000
+          },
+          {
+            "rule_id": "society-area-c.economy.price_shock",
+            "value_micro": -600000
+          }
+        ],
+        "participants": [
+          {
+            "entity_id": "$ACTOR_ENTITY_ID",
+            "kind": "persona"
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DRES000002",
+            "kind": "society"
+          }
+        ],
+        "initial_conditions": [
+          {
+            "entity_id": "01JC0STARTERW0R1DRES000002",
+            "dimension": "trust",
+            "value_micro": 550000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DRES000002",
+            "dimension": "opinion",
+            "value_micro": 460000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DRES000002",
+            "dimension": "economy",
+            "value_micro": 390000
+          }
+        ],
+        "governance_ref": "$GOVERNANCE_REF",
+        "privacy_export_ref": "$CONSENT_REF"
+      }
+    }
+  }
+}
