@@ -164,7 +164,8 @@ The grantable operations are `consent.revoke`, `session.read`, `timeline.create`
 `export.read`,
 `export.member.read`, `erasure.request`, `erasure.read`, `fork.create`, `fork.read`,
 `ensemble.create`, `ensemble.read`, `ensemble.result.read`, `replay.create` and `replay.read`
-(no route serves the two Replay operations yet, so a grant of either authorizes nothing), plus
+(the two Replay operations are served on Linux, and a fresh `createReplay` needs an installed
+[`replay-v1` profile](#installed-execution-profiles), else `409 incompatible-profile`), plus
 the Principal network capability `gateway.network.v1`, which authorizes no operation in v1
 and only makes the Session report `network: capability-granted` in Local mode.
 
@@ -1304,7 +1305,8 @@ A release build can compile the six EPF1 release rows into the binary. Set
 `release-table.json`, six EPF1 files, six dossiers and a copy of the failure-policy document.
 Without the variable the table is empty. With it, the build checks the input and stops at the
 first broken rule. `serve` [installs](#installed-execution-profiles) the `replay-v1` and
-`deterministic-*` rows of its scope; no route serves a resource under them yet.
+`deterministic-*` rows of its scope. Replays are admitted only under an installed `replay-v1`
+row, and Forks and ensembles under an installed `deterministic-*` row.
 
 The manifest refuses unknown fields. All hexadecimal values are lower case.
 
