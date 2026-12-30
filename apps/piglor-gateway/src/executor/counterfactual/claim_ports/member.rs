@@ -278,6 +278,11 @@ fn open_live(
     })
 }
 
+/// The most calls of the final graph check one member makes in a test, so a
+/// check that never finishes fails the test instead of looping.
+#[cfg(test)]
+const MAX_TEST_CHECK_CALLS: usize = 4_096;
+
 /// Keep the receipt of an admission for the suffix steps.
 fn keep(
     slot: &mut Option<CounterfactualGenerationReceiptV1>,
@@ -302,6 +307,9 @@ pub struct GatewayMemberPortsV1<'a> {
     graph: Arc<Mutex<RecordedGraphProgressV1>>,
     /// Set when an erasure waits for the member's opened data.
     stop: Arc<AtomicBool>,
+    /// The calls of the final graph check so far.
+    #[cfg(test)]
+    checks: usize,
 }
 
 impl<'a> GatewayMemberPortsV1<'a> {
@@ -332,6 +340,8 @@ impl<'a> GatewayMemberPortsV1<'a> {
             live: Arc::default(),
             graph: Arc::default(),
             stop: Arc::default(),
+            #[cfg(test)]
+            checks: 0,
         }
     }
 
@@ -339,6 +349,17 @@ impl<'a> GatewayMemberPortsV1<'a> {
     #[cfg(test)]
     pub(crate) fn read_graph_in(&self, rows: usize) {
         locked(&self.graph).step_rows = rows;
+    }
+
+    /// Count one call of the final graph check.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    const fn count_check(&mut self) {
+        self.checks += 1;
+        assert!(
+            self.checks <= MAX_TEST_CHECK_CALLS,
+            "the final graph check did not finish"
+        );
     }
 
     /// The inputs a Fork is opened with, read on a blocking thread.
@@ -680,6 +701,8 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
     }
 
     async fn verify_recorded_graph(&mut self) -> Result<RecordedGraphCheckV1, GuardFailureV1> {
+        #[cfg(test)]
+        self.count_check();
         let graph = Arc::clone(&self.graph);
         self.step(move |host, steps, _, _, _| {
             steps.verify_recorded_graph(host, &mut locked(&graph))
