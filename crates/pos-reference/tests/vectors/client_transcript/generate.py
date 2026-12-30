@@ -12,6 +12,7 @@ import pathlib
 import cbor2
 
 HERE = pathlib.Path(__file__).parent
+EXAMPLES = HERE.parents[4] / "contracts/gateway/v1/examples"
 
 ACTOR = "01JC0GATEWAYF1XTVREACT0R00"
 EXPORT = "01JC0GATEWAYW90EXP0RT00001"
@@ -29,9 +30,9 @@ def text(value):
     return value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
 
 
-def answer(status, body):
+def answer(status, body, *headers):
     body = text(body).encode()
-    headers = [JSON_TYPE, ["Content-Length", str(len(body))]]
+    headers = [JSON_TYPE, *headers, ["Content-Length", str(len(body))]]
     return {"status": status, "headers": headers, "body": body.hex()}
 
 
@@ -68,15 +69,21 @@ def write(name, value):
 
 
 # What the recording proxy's own test records, byte for byte.
-receipt = {"request_id": EXPORT}
+def example(name):
+    body = json.loads((EXAMPLES / f"{name}.json").read_text())["response"]["body"]
+    return json.dumps(body, separators=(",", ":"), sort_keys=True)
+
+
+NO_STORE = ["Cache-Control", "no-store"]
+admission = answer(202, example("export-admitted"), NO_STORE)
 write(
     "recorded.json",
     transcript(
         "stand-in",
         [
-            exchange("GET", "/v1/session", answer(200, {})),
+            exchange("GET", "/health", answer(200, example("health-ready"), NO_STORE)),
             exchange("POST", "/v1/me/exports", None, EXPORT_REQUEST, "export-1", True),
-            exchange("POST", "/v1/me/exports", answer(202, receipt), EXPORT_REQUEST, "export-1"),
+            exchange("POST", "/v1/me/exports", admission, EXPORT_REQUEST, "export-1"),
         ],
     ),
 )
@@ -110,6 +117,7 @@ exports = f"/v1/me/exports/{EXPORT}"
 events = f"/v1/timelines/{TIMELINE}/events"
 admitted = {"request_id": EXPORT, "operation_url": exports}
 revoked = {"code": "revoked", "retryable": False}
+busy = {"code": "temporarily-unavailable", "retryable": True}
 signal = {"entity_id": ENTITY, "dimension": "trust", "value": 0.5}
 page = {"events": [first], "next_from_seq": 2, "next_cursor": CURSOR}
 rest = {"events": [second], "next_from_seq": None, "next_cursor": None}
@@ -130,6 +138,8 @@ write(
             exchange("GET", f"{events}?cursor={CURSOR}", answer(200, rest)),
             exchange("POST", "/v1/me/exports", None, EXPORT_REQUEST, "export-1", True),
             exchange("POST", "/v1/me/exports", answer(202, admitted), EXPORT_REQUEST, "export-1"),
+            exchange("GET", exports, answer(503, busy)),
+            exchange("GET", exports, None),
             exchange("GET", exports, answer(200, {"state": "admitted"})),
             exchange("GET", exports, answer(200, {"state": "exported", "replay_claim": "exact"})),
             exchange(

@@ -263,6 +263,55 @@
    ],
    "body": "",
    "answer": {
+    "status": 503,
+    "headers": [
+     [
+      "Content-Type",
+      "application/json"
+     ],
+     [
+      "Content-Length",
+      "51"
+     ]
+    ],
+    "body": "7b22636f6465223a2274656d706f726172696c792d756e617661696c61626c65222c22726574727961626c65223a747275657d"
+   },
+   "dropped": false
+  },
+  {
+   "n": 9,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": null,
+   "dropped": false
+  },
+  {
+   "n": 10,
+   "method": "GET",
+   "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+   "headers": [
+    [
+     "Host",
+     "localhost"
+    ],
+    [
+     "x-piglor-actor-entity",
+     "01JC0GATEWAYF1XTVREACT0R00"
+    ]
+   ],
+   "body": "",
+   "answer": {
     "status": 200,
     "headers": [
      [
@@ -279,7 +328,7 @@
    "dropped": false
   },
   {
-   "n": 9,
+   "n": 11,
    "method": "GET",
    "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
    "headers": [
@@ -310,7 +359,7 @@
    "dropped": false
   },
   {
-   "n": 10,
+   "n": 12,
    "method": "POST",
    "target": "/v1/me/consent-revocations",
    "headers": [
@@ -353,7 +402,7 @@
    "dropped": false
   },
   {
-   "n": 11,
+   "n": 13,
    "method": "POST",
    "target": "/v1/me/exports",
    "headers": [
@@ -396,7 +445,7 @@
    "dropped": false
   },
   {
-   "n": 12,
+   "n": 14,
    "method": "GET",
    "target": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
    "headers": [
@@ -427,7 +476,7 @@
    "dropped": false
   },
   {
-   "n": 13,
+   "n": 15,
    "method": "POST",
    "target": "/v1/me/erasures",
    "headers": [

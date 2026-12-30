@@ -357,6 +357,10 @@ fn hex(bytes: &[u8]) -> String {
 const RECORDED: &str =
     include_str!("../../../../crates/pos-reference/tests/vectors/client_transcript/recorded.json");
 
+/// The golden example whose answer the stand-in gives to an export request.
+const ADMITTED: &str =
+    include_str!("../../../../contracts/gateway/v1/examples/export-admitted.json");
+
 /// Send `request` as it is, and give everything that came back.
 fn call(address: SocketAddr, request: &[u8]) -> TestResult<String> {
     let mut stream = TcpStream::connect(address)?;
@@ -369,19 +373,20 @@ fn call(address: SocketAddr, request: &[u8]) -> TestResult<String> {
 #[test]
 fn the_transcript_proxy_records_exchanges_and_drops_one_answer() -> TestResult {
     let stub = Stub::start()?;
-    stub.on("GET /v1/session", [Reply::Answer(200, json!({}))]);
-    let receipt = json!({"request_id": "01JC0GATEWAYW90EXP0RT00001"});
+    stub.on("GET /health", [Reply::Answer(200, json!({"ok": true}))]);
+    let admitted: Value = serde_json::from_str(ADMITTED)?;
+    let receipt = admitted["response"]["body"].clone();
     stub.on("POST /v1/me/exports", [Reply::Answer(202, receipt)]);
     let proxy = Proxy::start(stub.address, Peer::StandIn)?;
 
     let session = format!(
-        "GET /v1/session HTTP/1.1\r\nHost: localhost\r\nx-piglor-actor-entity: {ACTOR}\r\n\
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nx-piglor-actor-entity: {ACTOR}\r\n\
          Connection: keep-alive, x-hop\r\nX-Hop: 1\r\n\r\n"
     );
     assert_eq!(
         call(proxy.address, session.as_bytes())?,
-        "HTTP/1.1 200 Answer\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\
-         connection: close\r\n\r\n{}"
+        "HTTP/1.1 200 Answer\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\
+         Content-Length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}"
     );
     let body = r#"{"schema_version":1,"include":["events"],"external_copy_acknowledged":true}"#;
     let export = format!(

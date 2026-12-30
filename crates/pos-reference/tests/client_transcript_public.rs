@@ -31,6 +31,8 @@ const OVER_LIMIT: &str = "transcript-over-limit";
 const INVALID: &str = "invalid-request";
 const NOT_SERVED: &str = "operation-not-served";
 const RESENT: &str = "unsettled-request-resent";
+const FAILED_READ: &str = "failed-read";
+const INVALID_ANSWER: &str = "invalid-answer";
 
 fn rules_value() -> Value {
     json!({
@@ -255,8 +257,8 @@ fn every_error_code_is_stable() {
             "unsupported-version-resent",
         ),
         (TranscriptRuleV1::UnknownCursor, "unknown-cursor"),
-        (TranscriptRuleV1::UnexpectedRefusal, "unexpected-refusal"),
-        (TranscriptRuleV1::InvalidAnswer, "invalid-answer"),
+        (TranscriptRuleV1::FailedRead, FAILED_READ),
+        (TranscriptRuleV1::InvalidAnswer, INVALID_ANSWER),
         (TranscriptRuleV1::ConflictingEvent, "conflicting-event"),
     ];
     for (rule, code) in failed {
@@ -567,11 +569,8 @@ fn an_unsettled_request_is_sent_again_only_with_its_key() -> TestResult {
     ] {
         assert_passes(vec![timeline("mine", reply), timeline("mine", created())])?;
     }
-    assert_eq!(
-        verdict(vec![get("/health", lost()), health()])?,
-        (RESENT, 2)
-    );
-    Ok(())
+    // A read is never unsettled.
+    assert_passes(vec![get("/health", lost()), health()])
 }
 
 #[test]
@@ -586,6 +585,13 @@ fn an_unsupported_version_request_is_not_sent_again() -> TestResult {
     let other = r#"{"schema_version":1,"include":["revisions"],"external_copy_acknowledged":true}"#;
     let changed = exchange("POST", "/v1/me/exports", Some("k2"), other, receipt());
     assert_passes(vec![refused(), changed])?;
+
+    // The rule binds reads too.
+    let old = get("/health", problem(503, "unsupported-version", false));
+    assert_eq!(
+        verdict(vec![old, health()])?,
+        ("unsupported-version-resent", 2)
+    );
     Ok(())
 }
 
@@ -593,13 +599,14 @@ fn an_unsupported_version_request_is_not_sent_again() -> TestResult {
 fn a_page_cursor_comes_from_an_earlier_answer() -> TestResult {
     let cursor = session_cursor("1");
     let first = |reply_status: u16| {
+        // The cursor of an answer that is not successful is never taken.
         let body = json!({"events": [], "next_cursor": cursor});
         events("", answer(reply_status, &body))
     };
     let next = || events(&format!("?cursor={cursor}"), page(&[]));
     assert_passes(vec![first(200), next()])?;
     assert_eq!(verdict(vec![next()])?, ("unknown-cursor", 1));
-    assert_eq!(verdict(vec![first(300), next()])?, ("unknown-cursor", 2));
+    assert_eq!(verdict(vec![first(503), next()])?, ("unknown-cursor", 2));
     let other = session_cursor("2");
     let wrong = events(&format!("?cursor={other}"), page(&[]));
     assert_eq!(verdict(vec![first(200), wrong])?, ("unknown-cursor", 2));
@@ -622,11 +629,12 @@ fn a_page_cursor_comes_from_an_earlier_answer() -> TestResult {
 fn a_refused_read_must_be_one_the_case_expects() -> TestResult {
     let target = format!("/v1/me/exports/{EXPORT}");
     let refused = |status, code: &str| get(&target, problem(status, code, false));
-    assert_eq!(
-        verdict(vec![refused(400, "revoked")])?,
-        ("unexpected-refusal", 1)
-    );
-    assert_passes(vec![get(&target, answer(399, &json!({})))])?;
+    for status in [199, 300, 400] {
+        assert_eq!(
+            verdict(vec![refused(status, "revoked")])?,
+            (FAILED_READ, 1)
+        );
+    }
 
     let mut expecting = rules_value();
     expecting["refused_reads"] = json!([
@@ -652,13 +660,232 @@ fn a_refused_read_must_be_one_the_case_expects() -> TestResult {
         get("/health", problem(403, "revoked", false)),
     ] {
         let result = check_with(&expecting, vec![one])?;
-        assert_eq!(verdict_of(&result), ("unexpected-refusal", 1));
+        assert_eq!(verdict_of(&result), (FAILED_READ, 1));
     }
     // A missing expected refusal changes the outcome.
     assert_ne!(
         outcome_bytes(&expecting, vec![refused(403, "revoked")])?,
         outcome_bytes(&expecting, vec![])?
     );
+    Ok(())
+}
+
+#[test]
+fn a_transient_read_that_later_succeeds_is_not_counted() -> TestResult {
+    let target = format!("/v1/me/exports/{EXPORT}");
+    let done = || get(&target, answer(200, &json!({"state": "exported"})));
+    let once = outcome_bytes(&rules_value(), vec![done()])?;
+    for reply in [
+        lost(),
+        problem(500, "internal-safe-failure", false),
+        problem(503, "temporarily-unavailable", false),
+        problem(504, "temporarily-unavailable", false),
+        problem(429, "resource-limit-exceeded", true),
+    ] {
+        let failed = || get(&target, reply.clone());
+        let polled = vec![failed(), failed(), done()];
+        assert_eq!(outcome_bytes(&rules_value(), polled)?, once);
+        // Without a later success the read fails where it was first made.
+        assert_eq!(
+            verdict(vec![health(), failed(), failed()])?,
+            (FAILED_READ, 2)
+        );
+        assert_eq!(verdict(vec![done(), failed()])?, (FAILED_READ, 2));
+        // Only the same request makes it good.
+        let other = get("/health", answer(200, &json!({})));
+        assert_eq!(verdict(vec![failed(), other])?, (FAILED_READ, 1));
+    }
+
+    let mut expecting = rules_value();
+    expecting["refused_reads"] = json!([
+        {"operation": "getExport", "status": 503, "code": "temporarily-unavailable"},
+    ]);
+    let busy = || get(&target, problem(503, "temporarily-unavailable", false));
+    assert_eq!(
+        outcome(&expecting, vec![busy()])?["refused_reads"],
+        json!([{"operation": "getExport", "status": 503, "code": "temporarily-unavailable"}])
+    );
+    assert_eq!(
+        outcome(&expecting, vec![busy(), done()])?["refused_reads"],
+        json!([])
+    );
+    // An expected refusal does not cover a lost answer.
+    let result = check_with(&expecting, vec![get(&target, lost())])?;
+    assert_eq!(verdict_of(&result), (FAILED_READ, 1));
+    Ok(())
+}
+
+/// An answer of a stand-in with these headers.
+fn replied(status: u16, headers: &Value, body: &[u8]) -> Value {
+    json!({"status": status, "headers": headers, "body": hex(body)})
+}
+
+fn headers_of(media: &str) -> Value {
+    json!([["Content-Type", media], ["Cache-Control", "no-store"]])
+}
+
+/// An answer as the Gateway gives it.
+fn given(status: u16, body: &Value) -> Value {
+    let media = if status < 400 {
+        "application/json"
+    } else {
+        "application/problem+json"
+    };
+    replied(status, &headers_of(media), body.to_string().as_bytes())
+}
+
+fn full_problem(status: u16, code: &str) -> Value {
+    json!({
+        "type": format!("urn:pigloros:gateway:v1:problem:{code}"),
+        "title": "Refused",
+        "status": status,
+        "detail": "",
+        "instance": "/v1/me/exports",
+        "code": code,
+        "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+        "retryable": false,
+    })
+}
+
+/// The answer body of a golden example of the contract.
+fn example_body(name: &str) -> TestResult<Value> {
+    let examples = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/gateway/v1/examples"
+    );
+    let text = fs::read_to_string(format!("{examples}/{name}.json"))?;
+    let example: Value = serde_json::from_str(&text)?;
+    Ok(example["response"]["body"].clone())
+}
+
+/// A quota refusal that names when to try again.
+fn retry_after(seconds: &str) -> Value {
+    let mut reply = given(429, &full_problem(429, "resource-limit-exceeded"));
+    reply["headers"] = json!([
+        ["Content-Type", "Application/Problem+JSON; charset=utf-8"],
+        ["Cache-Control", "no-store"],
+        ["Retry-After", seconds]
+    ]);
+    reply
+}
+
+fn stand_in_verdict(one: Value) -> TestResult<(&'static str, u64)> {
+    let mut rules_of_case = rules_value();
+    rules_of_case["peer"] = json!("stand-in");
+    let mut whole = transcript_value(vec![one]);
+    whole["peer"] = json!("stand-in");
+    let bytes = whole.to_string().into_bytes();
+    let result = check_bytes(&contract()?, &rules_of_case, &bytes)?;
+    Ok(verdict_of(&result))
+}
+
+#[test]
+fn a_stand_in_gives_the_answers_the_contract_allows() -> TestResult {
+    let export_target = format!("/v1/me/exports/{EXPORT}");
+    let signals = format!("/v1/timelines/{TIMELINE}/signals");
+    let signal = json!({"entity_id": OTHER, "dimension": "trust", "value": 0.5}).to_string();
+    let consent = r#"{"consent_ref":"01JC0GATEWAYW90C0NSENT0001"}"#;
+    let ok = |body| -> TestResult<Value> { Ok(given(200, &example_body(body)?)) };
+    let revoked = given(201, &example_body("consent-revocation-recorded")?);
+    let appended = given(201, &example_body("signal-appended")?);
+    let admitted = given(202, &example_body("export-admitted")?);
+    let member = replied(200, &headers_of("application/cbor"), b"\xff");
+    let unlisted = given(502, &full_problem(502, "temporarily-unavailable"));
+    let accepted = [
+        get("/health", ok("health-ready")?),
+        get("/v1/session", ok("session-local")?),
+        get(&export_target, ok("export-exported")?),
+        get(&format!("{export_target}/members/1"), member),
+        exchange(
+            "POST",
+            "/v1/me/consent-revocations",
+            Some("k"),
+            consent,
+            revoked,
+        ),
+        exchange("POST", &signals, None, &signal, appended),
+        export("k", admitted),
+        export("k", given(403, &full_problem(403, "revoked"))),
+        export("k", retry_after("1")),
+        // An undeclared problem status falls to the `default` answer.
+        export("k", unlisted),
+        export("k", lost()),
+    ];
+    for one in accepted {
+        let target = one["target"].clone();
+        assert_eq!(stand_in_verdict(one)?, ("pass", 0), "{target}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stand_in_answer_outside_the_contract_fails() -> TestResult {
+    let health = |reply| get("/health", reply);
+    let right = json!({"ok": true});
+    let bare = |headers: Value| replied(200, &headers, right.to_string().as_bytes());
+    let mut session = example_body("session-local")?;
+    session["extra"] = json!(1);
+    let mut problem_part = full_problem(403, "revoked");
+    problem_part
+        .as_object_mut()
+        .ok_or("a problem")?
+        .remove("retryable");
+    let refused = [
+        health(given(200, &json!({"ok": false}))),
+        health(given(201, &right)),
+        health(bare(json!([["Content-Type", "application/json"]]))),
+        health(bare(json!([["Cache-Control", "no-store"]]))),
+        health(bare(json!([
+            ["Content-Type", "application/json"],
+            ["Cache-Control", "public"]
+        ]))),
+        health(bare(headers_of("text/plain"))),
+        health(replied(200, &headers_of("application/json"), b"{")),
+        get("/v1/session", given(200, &session)),
+        export("k", given(403, &problem_part)),
+        export("k", retry_after("0")),
+    ];
+    for one in refused {
+        let reply = one["answer"].clone();
+        assert_eq!(stand_in_verdict(one)?, (INVALID_ANSWER, 1), "{reply}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_over_a_limit_of_the_contract_is_invalid() -> TestResult {
+    let most = 1_048_576;
+    for (length, expected) in [(most, "pass"), (most + 1, INVALID)] {
+        let body = format!("{EXPORT_BODY}{}", " ".repeat(length - EXPORT_BODY.len()));
+        let one = exchange("POST", "/v1/me/exports", Some("k"), &body, receipt());
+        assert_eq!(verdict(vec![one])?.0, expected, "{length}");
+    }
+
+    let mut action = synthetic(&json!(true));
+    action["x-pigloros-limits"] = json!({
+        "request_body_bytes": {"value": 20},
+        "event_payload_bytes": {"value": 3},
+    });
+    let long = r#"{"payload":"abc"}"#;
+    assert!(accepts_under(&action, long)?);
+    action["paths"]["/x"]["post"]["operationId"] = json!("submitAction");
+    for (body, expected) in [
+        (r#"{"payload":"ab"}"#, true),
+        (long, false),
+        (r#"{"other":"abcdefgh"}"#, true),
+        (r#"{"other":"abcdefghi"}"#, false),
+    ] {
+        assert_eq!(accepts_under(&action, body)?, expected, "{body}");
+    }
+
+    let label = "urn:pigloros:gateway:v1:schema:label";
+    let mut labelled = synthetic(&json!({"$ref": label}));
+    labelled["components"]["schemas"]["label"] = json!({"$id": label});
+    assert!(accepts_under(&labelled, "\"ééé\"")?);
+    labelled["x-pigloros-limits"] = json!({"label_bytes": {"value": 4}});
+    for (body, expected) in [("\"éé\"", true), ("\"ééé\"", false), ("12345", true)] {
+        assert_eq!(accepts_under(&labelled, body)?, expected, "{body}");
+    }
     Ok(())
 }
 
@@ -670,10 +897,6 @@ fn an_answer_that_should_hold_events_must_hold_them() -> TestResult {
         verdict(vec![events("", answer(299, &json!({})))])?,
         ("invalid-answer", 1)
     );
-    // Only a successful answer holds Events.
-    for status in [199, 300] {
-        assert_passes(vec![events("", answer(status, &json!({})))])?;
-    }
     for member in ["id", "seq", "event_type", "payload_hex"] {
         let mut part = whole.clone();
         part.as_object_mut().ok_or("an Event")?.remove(member);
@@ -688,6 +911,11 @@ fn an_answer_that_should_hold_events_must_hold_them() -> TestResult {
     let unreadable = json!({"status": 201, "headers": [], "body": "7b"});
     let appended = exchange("POST", &target, None, &signal, unreadable);
     assert_eq!(verdict(vec![appended])?, ("invalid-answer", 1));
+    // Only a successful answer holds Events.
+    for status in [199, 300] {
+        let reply = answer(status, &json!({}));
+        assert_passes(vec![exchange("POST", &target, None, &signal, reply)])?;
+    }
     Ok(())
 }
 
@@ -848,7 +1076,6 @@ fn a_claim_is_the_last_state_of_each_resource() -> TestResult {
             state(&export_target, json!({"state": "admitted"})),
             state(&format!("{export_target}?"), json!({"state": "exported"})),
             state(&fork_target, json!({"other": "member"})),
-            get(&export_target, lost()),
         ],
     )?;
     assert_eq!(
@@ -917,9 +1144,13 @@ fn synthetic(schema: &Value) -> Value {
 
 /// Whether `body` is valid under `schema`.
 fn accepts(schema: &Value, body: &str) -> TestResult<bool> {
-    let loaded = GatewayContractV1::parse(synthetic(schema).to_string().as_bytes())
-        .map_err(|error| format!("{schema}: {}", error.code()))?;
-    let one = exchange("POST", "/x", None, body, answer(200, &json!({})));
+    accepts_under(&synthetic(schema), body)
+}
+
+fn accepts_under(description: &Value, body: &str) -> TestResult<bool> {
+    let loaded = GatewayContractV1::parse(description.to_string().as_bytes())
+        .map_err(|error| format!("{description}: {}", error.code()))?;
+    let one = exchange("POST", "/x", None, body, answer(400, &json!({})));
     let bytes = transcript_value(vec![one]).to_string().into_bytes();
     let result = check_bytes(&loaded, &rules_value(), &bytes)?;
     match verdict_of(&result).0 {
@@ -1022,6 +1253,84 @@ fn each_schema_keyword_is_applied() -> TestResult {
 }
 
 #[test]
+fn each_keyword_that_only_answers_use_is_applied() -> TestResult {
+    let cases: [(Value, &[&str], &[&str]); 13] = [
+        (
+            json!({"anyOf": [{"const": 1}, {"minimum": 1}]}),
+            &["1", "2"],
+            &["0"],
+        ),
+        (
+            json!({"oneOf": [{"const": 1}, {"minimum": 1}]}),
+            &["2"],
+            &["0", "1"],
+        ),
+        (
+            json!({"if": {"type": "integer"}, "then": {"minimum": 2},
+                "else": {"type": "string"}}),
+            &["2", "\"a\""],
+            &["1", "true"],
+        ),
+        (
+            json!({"if": {"const": 1}, "contentMediaType": "application/cbor"}),
+            &["1", "2"],
+            &[],
+        ),
+        (json!({"contains": {"const": 1}}), &["[2,1]", "3"], &["[2]"]),
+        (
+            json!({"contains": {"const": 1}, "minContains": 2}),
+            &["[1,1]"],
+            &["[1]"],
+        ),
+        (
+            json!({"propertyNames": {"pattern": "^[a-z][a-z_]{0,31}$"}}),
+            &["{\"a_b\":1}", "1"],
+            &["{\"A\":1}"],
+        ),
+        (
+            json!({"minProperties": 1, "maxProperties": 2}),
+            &["{\"a\":1}", "{\"a\":1,\"b\":1}"],
+            &["{}", "{\"a\":1,\"b\":1,\"c\":1}"],
+        ),
+        (
+            json!({"properties": {"a": true}, "unevaluatedProperties": false}),
+            &["{\"a\":1}", "1"],
+            &["{\"b\":1}"],
+        ),
+        (
+            json!({"allOf": [{"$ref": "urn:tree"}], "unevaluatedProperties": false}),
+            &["{\"next\":{}}"],
+            &["{\"x\":1}"],
+        ),
+        (
+            json!({"oneOf": [{"required": ["a"], "properties": {"a": true}},
+                {"required": ["b"], "properties": {"b": true}}],
+                "unevaluatedProperties": false}),
+            &["{\"a\":1}", "{\"b\":1}"],
+            &["{\"a\":1,\"c\":1}", "{\"a\":1,\"b\":1}"],
+        ),
+        (
+            json!({"if": {"required": ["a"], "properties": {"a": true}},
+                "then": {"properties": {"b": true}},
+                "else": {"properties": {"c": true}},
+                "unevaluatedProperties": false}),
+            &["{\"a\":1,\"b\":1}", "{\"c\":1}"],
+            &["{\"a\":1,\"c\":1}", "{\"b\":1}"],
+        ),
+        (
+            json!({"anyOf": [{"additionalProperties": true}],
+                "unevaluatedProperties": false}),
+            &["{\"z\":1}"],
+            &[],
+        ),
+    ];
+    for (schema, valid, invalid) in cases {
+        assert_schema(&schema, valid, invalid)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
     let digest = "0a".repeat(32);
     let cursor = |digest: &str, id: &str, sequence: &str| format!("v1.{digest}.{id}.{sequence}");
@@ -1113,6 +1422,11 @@ fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
             vec!["0".repeat(63), "0".repeat(65), "A".repeat(64)],
         ),
     ];
+    assert_patterns(&cases)
+}
+
+/// Each pattern admits its valid texts, refuses the others and leaves a number alone.
+fn assert_patterns(cases: &[(&str, Vec<String>, Vec<String>)]) -> TestResult {
     for (pattern, valid, invalid) in cases {
         let schema = json!({"pattern": pattern});
         assert!(accepts(&schema, "1")?);
@@ -1127,15 +1441,104 @@ fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
 }
 
 #[test]
+fn each_pattern_of_an_answer_matches_as_written() -> TestResult {
+    let digest = "0a".repeat(32);
+    let cases: [(&str, Vec<String>, Vec<String>); 6] = [
+        (
+            r"^(?!0{32})[0-9a-f]{32}$",
+            vec![digest[..32].into()],
+            vec!["0".repeat(32), "a".repeat(31), "g".repeat(32)],
+        ),
+        (
+            r"^([0-9a-f]{2})*$",
+            vec![String::new(), "0af9".into()],
+            vec!["0".into(), "0g".into()],
+        ),
+        (
+            r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$",
+            vec!["0.10.123456789".into()],
+            vec![
+                "01.0.0".into(),
+                "1.0".into(),
+                "1.0.1234567890".into(),
+                "1.0.x".into(),
+            ],
+        ),
+        (
+            r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+            vec!["a0-1".into()],
+            vec!["0a".into(), "a-".into(), "a--b".into(), "aA".into()],
+        ),
+        (
+            r"^[a-z][a-z0-9-]*$",
+            vec!["a--".into()],
+            vec!["-a".into(), "a_".into()],
+        ),
+        (
+            r"^[a-z][a-z0-9-]{0,47}$",
+            vec!["a".repeat(48)],
+            vec!["a".repeat(49), "0".into()],
+        ),
+    ];
+    assert_patterns(&cases)
+}
+
+#[test]
+fn each_short_pattern_of_an_answer_matches_as_written() -> TestResult {
+    let cases: [(&str, Vec<String>, Vec<String>); 6] = [
+        (
+            r"^[a-z][a-z_]{0,31}$",
+            vec!["a_".repeat(16)],
+            vec!["a".repeat(33), "_a".into(), "a0".into()],
+        ),
+        (
+            r"^gateway-mode-[a-z0-9]+(-[a-z0-9]+)*-v[1-9][0-9]*$",
+            vec![
+                "gateway-mode-local-v1".into(),
+                "gateway-mode-0-a-v12".into(),
+            ],
+            vec![
+                "local-v1".into(),
+                "gateway-mode-local".into(),
+                "gateway-mode--v1".into(),
+                "gateway-mode-a-v0".into(),
+            ],
+        ),
+        (
+            r"^urn:pigloros:gateway:v1:schema:[a-z0-9-]+$",
+            vec!["urn:pigloros:gateway:v1:schema:a-1".into()],
+            vec![
+                "urn:pigloros:gateway:v1:schema:".into(),
+                "urn:pigloros:gateway:v1:schema:A".into(),
+                "a".into(),
+            ],
+        ),
+        (
+            r"^urn:pigloros:gateway:v1:problem:[a-z-]+$",
+            vec!["urn:pigloros:gateway:v1:problem:a-b".into()],
+            vec![
+                "urn:pigloros:gateway:v1:problem:".into(),
+                "urn:pigloros:gateway:v1:problem:1".into(),
+                "a".into(),
+            ],
+        ),
+        (r"^/", vec!["/".into()], vec!["a/".into()]),
+        (r"^/v1/", vec!["/v1/x".into()], vec!["/v2/".into()]),
+    ];
+    assert_patterns(&cases)
+}
+
+fn refused(contract: &Value) {
+    let bytes = contract.to_string();
+    assert_eq!(
+        GatewayContractV1::parse(bytes.as_bytes()).map(|_| ()),
+        Err(TranscriptSetupErrorV1::Contract),
+        "{bytes}"
+    );
+}
+
+#[test]
 fn a_contract_the_checker_cannot_apply_is_refused() -> TestResult {
-    let refused = |contract: &Value| {
-        let bytes = contract.to_string();
-        assert_eq!(
-            GatewayContractV1::parse(bytes.as_bytes()).map(|_| ()),
-            Err(TranscriptSetupErrorV1::Contract),
-            "{bytes}"
-        );
-    };
     for schema in [
         json!(1),
         json!({"format": "uuid"}),
@@ -1144,10 +1547,11 @@ fn a_contract_the_checker_cannot_apply_is_refused() -> TestResult {
         json!({"$ref": 1}),
         json!({"$ref": "urn:absent"}),
         json!({"properties": 1}),
-        json!({"properties": {"a": {"oneOf": []}}}),
-        json!({"items": {"oneOf": []}}),
+        json!({"properties": {"a": {"format": "x"}}}),
+        json!({"items": {"format": "x"}}),
         json!({"allOf": 1}),
-        json!({"prefixItems": [{"oneOf": []}]}),
+        json!({"anyOf": [{"format": "x"}]}),
+        json!({"prefixItems": [{"format": "x"}]}),
     ] {
         refused(&synthetic(&schema));
     }
@@ -1174,7 +1578,7 @@ fn a_contract_the_checker_cannot_apply_is_refused() -> TestResult {
         parameters(json!({"name": "a", "schema": true}))?,
         parameters(json!({"in": "query", "schema": true}))?,
         parameters(json!({"in": "query", "name": "a"}))?,
-        parameters(json!({"in": "query", "name": "a", "schema": {"oneOf": []}}))?,
+        parameters(json!({"in": "query", "name": "a", "schema": {"format": "x"}}))?,
     ] {
         refused(&contract);
     }
@@ -1187,11 +1591,39 @@ fn a_contract_the_checker_cannot_apply_is_refused() -> TestResult {
     assert!(GatewayContractV1::parse(b"{").is_err());
 
     // A Draft operation is not judged, so its schemas are not read.
-    let mut draft = synthetic(&json!({"oneOf": []}));
+    let mut draft = synthetic(&json!({"format": "x"}));
+    draft["paths"]["/x"]["post"]["responses"] = json!({"200": {}});
     draft["paths"]["/x"]["post"]["x-pigloros-status"] = json!("draft");
     let loaded = GatewayContractV1::parse(draft.to_string().as_bytes());
     assert!(loaded.is_ok());
     Ok(())
+}
+
+#[test]
+fn an_answer_description_the_checker_cannot_apply_is_refused() {
+    let responses = |response: Value| {
+        let mut contract = synthetic(&json!(true));
+        contract["paths"]["/x"]["post"]["responses"] = json!({"200": response});
+        contract
+    };
+    let content = |schema: Value, headers: Value| {
+        let content = json!({"application/json": {"schema": schema}});
+        responses(json!({"content": content, "headers": headers}))
+    };
+    for contract in [
+        responses(json!({"$ref": 1})),
+        responses(json!({"$ref": "#/absent"})),
+        responses(json!({})),
+        responses(json!({"content": 1})),
+        responses(json!({"content": {}})),
+        responses(json!({"content": {"application/json": {}}})),
+        content(json!({"format": "x"}), json!({})),
+        content(json!(true), json!({"h": {"$ref": "#/absent"}})),
+        content(json!(true), json!({"h": {}})),
+        content(json!(true), json!({"h": {"schema": {"format": "x"}}})),
+    ] {
+        refused(&contract);
+    }
 }
 
 #[test]

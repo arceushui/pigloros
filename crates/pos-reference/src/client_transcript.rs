@@ -38,8 +38,33 @@
 //! request only where the operation declares it. Page cursors come from the `next_cursor`
 //! and `knowledge_next_cursor` members of successful answers. Events are read from
 //! successful `listEvents`, `submitAction` and `appendSignal` answers, and claim states
-//! from the `state` of a `GET` answer below status 400. A `GET` answered 400 or above is a
-//! refused read.
+//! from the `state` of a successful `GET` answer.
+//!
+//! An answer is transient when it has status 500, 503 or 504 or is marked `retryable`; no
+//! answer counts the same. Only a request other than a `GET` stays unsettled after one. A
+//! `GET` that fails transiently is left out once the same request (method, target, actor and
+//! body) succeeds later. Every other `GET` without a successful answer is a failed read: it
+//! is recorded as a refused read when the fixture expects its operation, status and code,
+//! and fails otherwise, at once when the answer is not transient and else at the end.
+//!
+//! # Stand-in answers
+//!
+//! Each recorded answer of a stand-in must be one its operation declares: the status (or
+//! the `default` problem answer for 400 and above), the media type, the declared headers
+//! and a JSON body that passes the schema. A `CBOR` body is not decoded. Answers of a real
+//! Gateway are not checked.
+//!
+//! # Request limits
+//!
+//! Of the runtime limits in `x-pigloros-limits`, those a request shows by itself are
+//! applied: `request_body_bytes`, `label_bytes` (as UTF-8 bytes of a `Label`) and, for the
+//! `payload` of `submitAction`, `event_payload_bytes`. The limits that the contract states
+//! as schema keywords apply with the schemas. The others depend on what the Gateway stores,
+//! on its own encodings or on time, and are not checked: `proposed_action_payload_bytes`,
+//! `room_descriptor_bytes`, `counterfactual_request_content_bytes`, `fork_depth`,
+//! `projection_fold_bytes`, `export_read_bytes`, `export_bytes`, `evidence_declared_inputs`,
+//! `action_idempotency_window`, the erasure limits and every count and rate per principal,
+//! Timeline or store.
 //!
 //! # Canonical outcome
 //!
@@ -92,6 +117,7 @@ const TRANSCRIPT_FORMAT: &str = "pigloros.client-transcript.v1";
 const RULES_FORMAT: &str = "pigloros.client-fixture-rules.v1";
 const OUTCOME_FORMAT: &str = "pigloros.client-outcome.v1";
 const BODY_SCHEMA: &str = "/requestBody/content/application~1json/schema";
+const LABEL_SCHEMA: &str = "urn:pigloros:gateway:v1:schema:label";
 
 /// Who the recorder talked to.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -131,9 +157,10 @@ pub enum TranscriptRuleV1 {
     UnsupportedVersionResent,
     /// A page cursor that no earlier answer gave.
     UnknownCursor,
-    /// A read is refused that the case does not expect.
-    UnexpectedRefusal,
-    /// An answer that should hold Events does not.
+    /// A read fails that the case does not expect.
+    FailedRead,
+    /// An answer that should hold Events does not, or a stand-in gives one that the contract
+    /// does not allow.
     InvalidAnswer,
     /// Two reads of one Event differ.
     ConflictingEvent,
@@ -169,7 +196,7 @@ impl TranscriptRejectionV1 {
                 TranscriptRuleV1::UnsettledResent => "unsettled-request-resent",
                 TranscriptRuleV1::UnsupportedVersionResent => "unsupported-version-resent",
                 TranscriptRuleV1::UnknownCursor => "unknown-cursor",
-                TranscriptRuleV1::UnexpectedRefusal => "unexpected-refusal",
+                TranscriptRuleV1::FailedRead => "failed-read",
                 TranscriptRuleV1::InvalidAnswer => "invalid-answer",
                 TranscriptRuleV1::ConflictingEvent => "conflicting-event",
             },
@@ -238,7 +265,7 @@ impl ClientFixtureRulesV1 {
     }
 }
 
-/// The pinned Gateway contract, as far as requests are judged against it.
+/// The pinned Gateway contract, as far as transcripts are judged against it.
 #[derive(Debug)]
 pub struct GatewayContractV1 {
     document: Value,
@@ -255,7 +282,16 @@ struct Operation {
     served: bool,
     parameters: Vec<Parameter>,
     body: Option<RequestBody>,
+    responses: Vec<Response>,
     basic: bool,
+}
+
+#[derive(Debug)]
+struct Response {
+    status: String,
+    media: String,
+    schema: Value,
+    headers: Vec<Parameter>,
 }
 
 #[derive(Debug)]
@@ -277,7 +313,7 @@ impl GatewayContractV1 {
     ///
     /// # Errors
     /// Returns [`TranscriptSetupErrorV1::Contract`] when the description is unreadable, or a
-    /// request schema of a served operation uses a keyword or pattern the checker lacks.
+    /// schema of a served operation uses a keyword or pattern the checker lacks.
     pub fn parse(bytes: &[u8]) -> Result<Self, TranscriptSetupErrorV1> {
         Self::read(bytes).ok_or(TranscriptSetupErrorV1::Contract)
     }
@@ -333,28 +369,71 @@ impl GatewayContractV1 {
             }),
             None => None,
         };
+        let served = operation.get("x-pigloros-status") == Some(&json!("served"));
+        let responses = operation
+            .get("responses")
+            .and_then(Value::as_object)
+            .filter(|_| served)
+            .into_iter()
+            .flatten()
+            .map(|(status, response)| self.read_response(status, response))
+            .collect::<Option<_>>()?;
         Some(Operation {
             method: method.to_ascii_uppercase(),
             segments: path.split('/').map(str::to_owned).collect(),
             id: operation.get("operationId")?.as_str()?.to_owned(),
-            served: operation.get("x-pigloros-status") == Some(&json!("served")),
+            served,
             parameters,
             body,
+            responses,
             basic: operation.pointer("/security/0/ownTracksBasic").is_some(),
         })
     }
 
     fn read_parameter(&self, parameter: &Value) -> Option<Parameter> {
-        let parameter = match parameter.get("$ref") {
-            Some(reference) => self.resolve(reference.as_str()?)?,
-            None => parameter,
-        };
+        let parameter = self.referenced(parameter)?;
         Some(Parameter {
             location: parameter.get("in")?.as_str()?.to_owned(),
             name: parameter.get("name")?.as_str()?.to_owned(),
             required: parameter.get("required") == Some(&Value::Bool(true)),
             schema: parameter.get("schema")?.clone(),
         })
+    }
+
+    fn read_response(&self, status: &str, response: &Value) -> Option<Response> {
+        let response = self.referenced(response)?;
+        let (media, content) = response.get("content")?.as_object()?.iter().next()?;
+        let headers = response
+            .get("headers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, header)| self.read_header(name, header))
+            .collect::<Option<_>>()?;
+        Some(Response {
+            status: status.to_owned(),
+            media: media.clone(),
+            schema: content.get("schema")?.clone(),
+            headers,
+        })
+    }
+
+    fn read_header(&self, name: &str, header: &Value) -> Option<Parameter> {
+        let header = self.referenced(header)?;
+        Some(Parameter {
+            location: "header".to_owned(),
+            name: name.to_owned(),
+            required: header.get("required") == Some(&Value::Bool(true)),
+            schema: header.get("schema")?.clone(),
+        })
+    }
+
+    /// What `value` refers to, or `value` itself.
+    fn referenced<'a>(&'a self, value: &'a Value) -> Option<&'a Value> {
+        match value.get("$ref") {
+            Some(reference) => self.resolve(reference.as_str()?),
+            None => Some(value),
+        }
     }
 
     fn resolve(&self, reference: &str) -> Option<&Value> {
@@ -371,10 +450,8 @@ impl GatewayContractV1 {
             .filter(|operation| operation.served)
             .all(|operation| {
                 operation
-                    .parameters
-                    .iter()
-                    .map(|parameter| &parameter.schema)
-                    .chain(operation.body.iter().map(|body| &body.schema))
+                    .schemas()
+                    .into_iter()
                     .all(|schema| self.supported(schema, &mut seen))
             })
     }
@@ -401,12 +478,14 @@ impl GatewayContractV1 {
             "properties" => rule.as_object().is_some_and(|members| {
                 members.values().all(|schema| self.supported(schema, seen))
             }),
-            "items" | "additionalProperties" | "not" => self.supported(rule, seen),
-            "allOf" | "prefixItems" => rule.as_array().is_some_and(|schemas| {
-                schemas.iter().all(|schema| self.supported(schema, seen))
+            "items" | "additionalProperties" | "not" | "if" | "then" | "else" | "contains"
+            | "propertyNames" | "unevaluatedProperties" => self.supported(rule, seen),
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => rule.as_array().is_some_and(|all| {
+                all.iter().all(|schema| self.supported(schema, seen))
             }),
             "type" | "const" | "enum" | "minimum" | "maximum" | "minLength" | "maxLength"
-            | "minItems" | "maxItems" | "uniqueItems" | "required" | "default" | "$id"
+            | "minItems" | "maxItems" | "minContains" | "minProperties" | "maxProperties"
+            | "uniqueItems" | "required" | "default" | "contentMediaType" | "$id"
             | "description" => true,
             _ => false,
         }
@@ -419,7 +498,22 @@ impl GatewayContractV1 {
 
     fn reference_holds(&self, reference: &Value, value: &Value) -> bool {
         let target = reference.as_str().and_then(|name| self.resolve(name));
-        target.is_some_and(|schema| self.valid(schema, value))
+        target.is_some_and(|schema| self.valid(schema, value)) && self.label_fits(reference, value)
+    }
+
+    fn label_fits(&self, reference: &Value, value: &Value) -> bool {
+        reference != LABEL_SCHEMA
+            || value
+                .as_str()
+                .is_none_or(|text| self.within_limit("label_bytes", text.len()))
+    }
+
+    /// Whether `bytes` is within the named limit, when the contract states one.
+    fn within_limit(&self, name: &str, bytes: usize) -> bool {
+        let limits = self.document.get("x-pigloros-limits");
+        let stated = limits.and_then(|limits| limits.get(name));
+        let most = stated.and_then(|limit| limit.get("value")?.as_u64());
+        most.is_none_or(|most| bytes as u64 <= most)
     }
 
     fn valid(&self, schema: &Value, value: &Value) -> bool {
@@ -436,14 +530,77 @@ impl GatewayContractV1 {
             "$ref" => self.reference_holds(rule, value),
             "not" => !self.valid(rule, value),
             "allOf" => list(rule).iter().all(|each| self.valid(each, value)),
-            "properties" | "additionalProperties" | "required" => value
+            "anyOf" => self.matching(rule, value) > 0,
+            "oneOf" => self.matching(rule, value) == 1,
+            "if" => self.branch_holds(schema, rule, value),
+            "properties" | "additionalProperties" | "required" | "propertyNames"
+            | "minProperties" | "maxProperties" => value
                 .as_object()
                 .is_none_or(|members| self.object_holds(schema, keyword, rule, members)),
-            "items" | "prefixItems" | "minItems" | "maxItems" | "uniqueItems" => value
+            "unevaluatedProperties" => self.unevaluated_hold(schema, rule, value),
+            "items" | "prefixItems" | "minItems" | "maxItems" | "uniqueItems" | "contains" => value
                 .as_array()
                 .is_none_or(|elements| self.array_holds(schema, keyword, rule, elements)),
             _ => scalar_holds(keyword, rule, value),
         }
+    }
+
+    fn matching(&self, schemas: &Value, value: &Value) -> usize {
+        let all = list(schemas).iter();
+        all.filter(|schema| self.valid(schema, value)).count()
+    }
+
+    fn branch_holds(&self, schema: &Value, condition: &Value, value: &Value) -> bool {
+        let taken = if self.valid(condition, value) {
+            "then"
+        } else {
+            "else"
+        };
+        let branch = schema.get(taken);
+        branch.is_none_or(|branch| self.valid(branch, value))
+    }
+
+    /// Whether each member that no other keyword of `schema` evaluates passes `rule`.
+    fn unevaluated_hold(&self, schema: &Value, rule: &Value, value: &Value) -> bool {
+        value.as_object().is_none_or(|members| {
+            members.iter().all(|(name, member)| {
+                self.evaluates(schema, value, name) || self.valid(rule, member)
+            })
+        })
+    }
+
+    fn evaluates(&self, schema: &Value, value: &Value, name: &str) -> bool {
+        let named = schema.get("properties").and_then(|named| named.get(name));
+        named.is_some()
+            || schema.get("additionalProperties").is_some()
+            || self
+                .applied(schema, value)
+                .into_iter()
+                .any(|each| self.evaluates(each, value, name))
+    }
+
+    /// The subschemas of `schema` that apply to `value` and hold for it.
+    fn applied<'a>(&'a self, schema: &'a Value, value: &Value) -> Vec<&'a Value> {
+        let referenced = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| self.resolve(reference));
+        let all = schema.get("allOf").map(list).unwrap_or_default();
+        let some = ["anyOf", "oneOf"]
+            .into_iter()
+            .filter_map(|keyword| schema.get(keyword))
+            .flat_map(list)
+            .filter(|branch| self.valid(branch, value));
+        let mut applied: Vec<&Value> = referenced.into_iter().chain(all).chain(some).collect();
+        if let Some(condition) = schema.get("if") {
+            if self.valid(condition, value) {
+                applied.push(condition);
+                applied.extend(schema.get("then"));
+            } else {
+                applied.extend(schema.get("else"));
+            }
+        }
+        applied
     }
 
     fn object_holds(
@@ -463,6 +620,11 @@ impl GatewayContractV1 {
                 rule.get(name)
                     .is_none_or(|schema| self.valid(schema, member))
             }),
+            "propertyNames" => members
+                .keys()
+                .all(|name| self.valid(rule, &Value::from(name.as_str()))),
+            "minProperties" => bounded(members.len(), rule, Ordering::Greater),
+            "maxProperties" => bounded(members.len(), rule, Ordering::Less),
             _ => members.iter().all(|(name, member)| {
                 schema
                     .get("properties")
@@ -477,6 +639,11 @@ impl GatewayContractV1 {
         match keyword {
             "minItems" => bounded(elements.len(), rule, Ordering::Greater),
             "maxItems" => bounded(elements.len(), rule, Ordering::Less),
+            "contains" => {
+                let least = schema.get("minContains").and_then(Value::as_u64);
+                let found = elements.iter().filter(|each| self.valid(rule, each));
+                found.count() as u64 >= least.unwrap_or(1)
+            }
             "uniqueItems" => {
                 rule != &Value::Bool(true)
                     || elements
@@ -561,9 +728,13 @@ impl GatewayContractV1 {
         let values: Vec<&str> = match parameter.location.as_str() {
             "path" => values_of(bound, &parameter.name),
             "query" => values_of(query, &parameter.name),
-            _ => request.headers_named(&parameter.name).collect(),
+            _ => headers_named(&request.headers, &parameter.name).collect(),
         };
-        match values.as_slice() {
+        self.carries(parameter, &values)
+    }
+
+    fn carries(&self, parameter: &Parameter, values: &[&str]) -> bool {
+        match values {
             [] => !parameter.required,
             [value] => self.parameter_valid(&parameter.schema, value),
             _ => false,
@@ -599,7 +770,56 @@ impl GatewayContractV1 {
                     && body.is_some_and(|body| self.valid(&expected.schema, body))
             }
         };
-        authorized && fits
+        let sized = self.within_limit("request_body_bytes", request.body.len());
+        authorized && fits && sized && self.payload_fits(operation, body)
+    }
+
+    /// Whether the Event payload an Action request names is within its limit.
+    fn payload_fits(&self, operation: &Operation, body: Option<&Value>) -> bool {
+        let payload = body
+            .and_then(|body| body.get("payload"))
+            .filter(|_| operation.id == "submitAction");
+        let bytes = payload.map_or(0, |payload| canonical_bytes(payload).len());
+        self.within_limit("event_payload_bytes", bytes)
+    }
+
+    /// A stand-in's answer must be one that its operation declares.
+    fn check_answer(
+        &self,
+        peer: TranscriptPeerV1,
+        operation: &Operation,
+        answer: Option<&RecordedAnswer>,
+    ) -> Result<(), TranscriptRuleV1> {
+        let checked = answer.filter(|_| peer == TranscriptPeerV1::StandIn);
+        let valid = checked.is_none_or(|answer| self.answer_valid(operation, answer));
+        valid.then_some(()).ok_or(TranscriptRuleV1::InvalidAnswer)
+    }
+
+    fn answer_valid(&self, operation: &Operation, answer: &RecordedAnswer) -> bool {
+        let code = answer.status.to_string();
+        let error = answer.status >= 400;
+        let problem = operation.declared("default").filter(|_| error);
+        let response = operation.declared(&code).or(problem);
+        response.is_some_and(|response| self.response_holds(response, answer))
+    }
+
+    fn response_holds(&self, response: &Response, answer: &RecordedAnswer) -> bool {
+        let mut media = headers_named(&answer.headers, "content-type");
+        let media = media.next().unwrap_or_default();
+        let media = media.split(';').next().unwrap_or_default().trim();
+        let headers = response.headers.iter().all(|header| {
+            let values: Vec<&str> = headers_named(&answer.headers, &header.name).collect();
+            self.carries(header, &values)
+        });
+        media.eq_ignore_ascii_case(&response.media)
+            && headers
+            && self.content_valid(response, &answer.body)
+    }
+
+    fn content_valid(&self, response: &Response, body: &[u8]) -> bool {
+        response.media == "application/cbor"
+            || serde_json::from_slice::<Value>(body)
+                .is_ok_and(|body| self.valid(&response.schema, &body))
     }
 }
 
@@ -618,6 +838,25 @@ impl Operation {
     fn declares(&self, location: &str, name: &str) -> bool {
         let mut parameters = self.parameters.iter();
         parameters.any(|each| each.location == location && each.name == name)
+    }
+
+    fn declared(&self, status: &str) -> Option<&Response> {
+        let mut responses = self.responses.iter();
+        responses.find(|each| each.status == status)
+    }
+
+    /// Every schema that a request or an answer of this operation is judged by.
+    fn schemas(&self) -> Vec<&Value> {
+        let answers = self.responses.iter().flat_map(|response| {
+            let headers = response.headers.iter().map(|header| &header.schema);
+            headers.chain([&response.schema])
+        });
+        self.parameters
+            .iter()
+            .map(|parameter| &parameter.schema)
+            .chain(self.body.iter().map(|body| &body.schema))
+            .chain(answers)
+            .collect()
     }
 
     /// The path parameters, when `segments` has the shape of this operation's path.
@@ -728,6 +967,18 @@ fn pattern(source: &str) -> Option<Matcher> {
         r"^[a-z][a-z0-9]*(-[a-z0-9]+)*-v[1-9][0-9]*$" => versioned_slug,
         r"^[0-9]+\.[0-9]+\.[0-9]+$" => semantic_version,
         r"^[0-9a-f]{64}$" => digest_hex,
+        r"^(?!0{32})[0-9a-f]{32}$" => nonzero_hex,
+        r"^([0-9a-f]{2})*$" => even_hex,
+        r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$" => plain_version,
+        r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$" => slug,
+        r"^[a-z][a-z0-9-]*$" => |text| starts_lower(text, b"-"),
+        r"^[a-z][a-z0-9-]{0,47}$" => |text| text.len() <= 48 && starts_lower(text, b"-"),
+        r"^[a-z][a-z_]{0,31}$" => short_word,
+        r"^gateway-mode-[a-z0-9]+(-[a-z0-9]+)*-v[1-9][0-9]*$" => mode_name,
+        r"^urn:pigloros:gateway:v1:schema:[a-z0-9-]+$" => schema_urn,
+        r"^urn:pigloros:gateway:v1:problem:[a-z-]+$" => problem_urn,
+        r"^/" => |text| text.starts_with('/'),
+        r"^/v1/" => |text| text.starts_with("/v1/"),
         _ => return None,
     };
     Some(matcher)
@@ -788,6 +1039,59 @@ fn versioned_slug(text: &str) -> bool {
 
 fn semantic_version(text: &str) -> bool {
     text.split('.').count() == 3 && text.split('.').all(number)
+}
+
+/// A version whose parts have at most nine digits and no leading zero.
+fn plain_version(text: &str) -> bool {
+    let plain = |part: &str| part == "0" || (part.len() <= 9 && positive_number(part));
+    text.split('.').count() == 3 && text.split('.').all(plain)
+}
+
+fn all_hex(text: &str) -> bool {
+    text.bytes().all(|byte| hex_digit(byte).is_some())
+}
+
+fn nonzero_hex(text: &str) -> bool {
+    text.len() == 32 && all_hex(text) && text.bytes().any(|byte| byte != b'0')
+}
+
+fn even_hex(text: &str) -> bool {
+    text.len().is_multiple_of(2) && all_hex(text)
+}
+
+fn slug(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_lowercase()) && text.split('-').all(slug_word)
+}
+
+fn short_word(text: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte == b'_';
+    text.len() <= 32
+        && text.starts_with(|first: char| first.is_ascii_lowercase())
+        && text.bytes().all(allowed)
+}
+
+fn mode_name(text: &str) -> bool {
+    let name = text.strip_prefix("gateway-mode-");
+    name.and_then(|name| name.rsplit_once("-v"))
+        .is_some_and(|(name, version)| {
+            positive_number(version) && name.split('-').all(slug_word)
+        })
+}
+
+/// Whether there is a text, not empty, of allowed bytes only.
+fn made_of(text: Option<&str>, allowed: fn(u8) -> bool) -> bool {
+    let text = text.unwrap_or_default();
+    !text.is_empty() && text.bytes().all(allowed)
+}
+
+fn schema_urn(text: &str) -> bool {
+    let name = text.strip_prefix("urn:pigloros:gateway:v1:schema:");
+    made_of(name, |byte| lower_or_digit(byte) || byte == b'-')
+}
+
+fn problem_urn(text: &str) -> bool {
+    let name = text.strip_prefix("urn:pigloros:gateway:v1:problem:");
+    made_of(name, |byte| byte.is_ascii_lowercase() || byte == b'-')
 }
 
 /// The value of a lower-case hex digit.
@@ -875,20 +1179,30 @@ struct Recorded {
     target: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    answer: Option<(u16, Vec<u8>)>,
+    answer: Option<RecordedAnswer>,
+}
+
+struct RecordedAnswer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 impl Recorded {
-    fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
-        self.headers
-            .iter()
-            .filter(move |(each, _)| each.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
     fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        self.headers_named(name).next()
+        headers_named(&self.headers, name).next()
     }
+}
+
+/// The values of every header called `name`.
+fn headers_named<'a>(
+    headers: &'a [(String, String)],
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(move |(each, _)| each.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 const fn unavailable(reason: TranscriptUnavailableV1) -> TranscriptRejectionV1 {
@@ -919,7 +1233,11 @@ fn decode_exchange(exchange: Exchange) -> Result<Recorded, TranscriptRejectionV1
     let answer = match exchange.answer {
         Some(answer) => {
             within(headers_within(&answer.headers))?;
-            Some((answer.status, body_bytes(&answer.body)?))
+            Some(RecordedAnswer {
+                status: answer.status,
+                body: body_bytes(&answer.body)?,
+                headers: answer.headers,
+            })
         }
         None => None,
     };
@@ -1001,7 +1319,24 @@ struct Run {
     items: Vec<Item>,
     events: BTreeMap<String, Event>,
     claims: BTreeMap<String, (String, String, Option<String>)>,
-    refused: BTreeSet<(String, u16, Option<String>)>,
+    refused: BTreeSet<Refusal>,
+    waiting: Vec<WaitingRead>,
+}
+
+/// Operation, status and problem code of a refused read.
+type Refusal = (String, u16, Option<String>);
+
+/// A transiently failed read that no later one has made good yet.
+struct WaitingRead {
+    request: Identity,
+    exchange: u64,
+    /// `None` when no answer came.
+    refusal: Option<Refusal>,
+}
+
+fn refusal(judged: &Judged<'_>, answered: &Answered) -> Refusal {
+    let code = answered.code().map(str::to_owned);
+    (judged.operation.id.clone(), answered.status, code)
 }
 
 /// What an answer says about its request.
@@ -1047,15 +1382,13 @@ impl Run {
             comparable(request, judged),
         );
         self.check_sending(request, judged, &identity)?;
-        let answered = request.answer.as_ref().map(|(status, body)| Answered {
-            status: *status,
-            body: serde_json::from_slice(body).ok(),
+        let answered = request.answer.as_ref().map(|answer| Answered {
+            status: answer.status,
+            body: serde_json::from_slice(&answer.body).ok(),
         });
         self.remember(judged, &identity, answered.as_ref());
         if request.method == "GET" {
-            if let Some(answered) = &answered {
-                self.read(rules, request, judged, answered)?;
-            }
+            self.read(rules, request, judged, &identity, answered.as_ref())?;
         } else {
             self.change(rules, request, judged, &identity, answered.as_ref());
         }
@@ -1100,7 +1433,7 @@ impl Run {
     }
 
     fn remember(&mut self, judged: &Judged<'_>, identity: &Identity, answered: Option<&Answered>) {
-        if answered.is_some_and(Answered::settles) {
+        if identity.0 == "GET" || answered.is_some_and(Answered::settles) {
             self.unsettled.remove(identity);
         } else {
             self.unsettled
@@ -1117,30 +1450,63 @@ impl Run {
         rules: &ClientFixtureRulesV1,
         request: &Recorded,
         judged: &Judged<'_>,
-        answered: &Answered,
+        identity: &Identity,
+        answered: Option<&Answered>,
     ) -> Result<(), TranscriptRuleV1> {
-        let operation = judged.operation.id.as_str();
-        if answered.status >= 400 {
-            let code = answered.code();
-            if !rules.expects(operation, answered.status, code) {
-                return Err(TranscriptRuleV1::UnexpectedRefusal);
+        match answered {
+            Some(answered) if answered.succeeded() => {
+                self.waiting.retain(|read| read.request != *identity);
+                self.claim(request, judged, answered);
+                Ok(())
             }
-            let refused = (
-                operation.to_owned(),
-                answered.status,
-                code.map(str::to_owned),
-            );
-            self.refused.insert(refused);
-            return Ok(());
+            Some(answered) if answered.settles() => self.refuse(rules, refusal(judged, answered)),
+            _ => {
+                self.waiting.push(WaitingRead {
+                    request: identity.clone(),
+                    exchange: request.n,
+                    refusal: answered.map(|answered| refusal(judged, answered)),
+                });
+                Ok(())
+            }
         }
+    }
+
+    /// Keep a refused read that the case expects.
+    fn refuse(
+        &mut self,
+        rules: &ClientFixtureRulesV1,
+        refusal: Refusal,
+    ) -> Result<(), TranscriptRuleV1> {
+        let (operation, status, code) = &refusal;
+        if !rules.expects(operation, *status, code.as_deref()) {
+            return Err(TranscriptRuleV1::FailedRead);
+        }
+        self.refused.insert(refusal);
+        Ok(())
+    }
+
+    /// Judge the reads that nothing made good.
+    fn finish(&mut self, rules: &ClientFixtureRulesV1) -> Result<(), TranscriptRejectionV1> {
+        for read in std::mem::take(&mut self.waiting) {
+            let expected = read.refusal.ok_or(TranscriptRuleV1::FailedRead);
+            expected
+                .and_then(|refusal| self.refuse(rules, refusal))
+                .map_err(|rule| TranscriptRejectionV1::Fail {
+                    rule,
+                    exchange: read.exchange,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn claim(&mut self, request: &Recorded, judged: &Judged<'_>, answered: &Answered) {
         let body = answered.body.as_ref();
         if let Some(state) = member_text(body, "state") {
             let path = split_target(&request.target).0.to_owned();
             let replay_claim = member_text(body, "replay_claim");
-            let claim = (operation.to_owned(), state, replay_claim);
+            let claim = (judged.operation.id.clone(), state, replay_claim);
             self.claims.insert(path, claim);
         }
-        Ok(())
     }
 
     fn change(
@@ -1183,7 +1549,7 @@ impl Run {
                 item.answer = request
                     .answer
                     .iter()
-                    .flat_map(|(_, body)| body.clone())
+                    .flat_map(|answer| answer.body.clone())
                     .collect();
             }
         }
@@ -1461,11 +1827,16 @@ pub fn check_client_transcript_v1(
     for request in &exchanges {
         contract
             .judge(request)
-            .and_then(|judged| run.apply(rules, request, &judged))
+            .and_then(|judged| {
+                let answer = request.answer.as_ref();
+                contract.check_answer(peer, judged.operation, answer)?;
+                run.apply(rules, request, &judged)
+            })
             .map_err(|rule| TranscriptRejectionV1::Fail {
                 rule,
                 exchange: request.n,
             })?;
     }
+    run.finish(rules)?;
     Ok(run.outcome(rules))
 }
