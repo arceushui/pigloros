@@ -3564,12 +3564,12 @@ fn a_corrupt_stored_tick_is_not_a_last_committed_tick() {
 fn a_moved_edge_block_of_an_owned_timeline_reads_back_as_corrupt_state() {
     let consumer = coord(FIRST_TICK, "a", 201);
     let sources: Vec<Hash> = (1..=512).map(indexed_hash).collect();
-    let edges = sources
+    let consumed = sources
         .iter()
         .map(|source| edge(&consumer, &coord_at(0, "s", 0, *source)))
         .collect();
     let node = provisional(consumer, sources);
-    let record = record_of(FIRST_TICK, vec![node], edges);
+    let record = record_of(FIRST_TICK, vec![node], consumed);
 
     let directory = ok(tempdir());
     let path = directory.path().join("owned.db");
