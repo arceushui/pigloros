@@ -1051,7 +1051,9 @@ already built; CI does so for every run of the reference evaluator release job. 
 file, and `closure/`: the public contract, the conformance fixtures without the test trust keys, the
 counterfactual failure policy, the list of built-in Plugins, the reference evaluator package with
 its source archive, licences, notices, an SBOM of those files and `manifest.json`. Beside it are
-`<folder>.tar.gz` and `<folder>.tar.gz.sha256`.
+`<folder>.tar.gz` and `<folder>.tar.gz.sha256`. `scripts/package_guides.py` puts the
+[setup](../../docs/guides/setup-guide.md) and [use](../../docs/guides/user-guide.md) guides beside
+them in an archive with its own digest, outside the closure.
 
 To check a bundle before installing it:
 
