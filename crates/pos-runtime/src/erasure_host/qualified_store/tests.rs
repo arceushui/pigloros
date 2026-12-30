@@ -2,6 +2,7 @@
 //! The host over the qualified owner-store view: commands, the consent
 //! seams, refusals before an operation began, and the managed close.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use std::time::Duration;
 
 use pos_core::{
     AppendDedupScope, CanonicalBytes, CoreError, EntityId, EventDraft, Hash, KeyIdentityV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, TimelineEventEnvelopeV1, TimelineId,
+    KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, ResidentKeyStorePortV1,
+    TimelineEventEnvelopeV1, TimelineId, TimelineMeta, WallTime,
 };
 use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ErasureHostErrorV1,
@@ -500,6 +502,30 @@ fn an_owner_store_view_takes_no_person_key_service() -> TestResult {
     // A permit of another gate reads no names.
     let permit = pos_core::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
     assert!(PersonDataStoreV1::timeline_ids_with_name_prefix(&view, &permit, "kind/").is_err());
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn an_owner_store_view_answers_what_a_person_has() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let gate = Arc::new(pos_core::ErasureContainmentGateV1::new_test_open());
+    view.bind_erasure_gate(Arc::clone(&gate))?;
+    let person = EntityId::new();
+    let meta = TimelineMeta::root_owned("owned", person);
+    let owned = view.create_timeline_with_meta(meta)?.id();
+    let digest = Hash::from_bytes([1; 32]);
+    view.assign_resident_person_key([1; 16], person, digest, WallTime::from_micros(0))?;
+    assert_eq!(
+        PersonDataStoreV1::person_key_epochs(&view)?,
+        BTreeMap::from([(person, 1)])
+    );
+    let permit = gate.host_timeline_read_permit();
+    assert_eq!(
+        PersonDataStoreV1::recorded_timeline_owner(&view, &permit, owned)?,
+        Some(person)
+    );
     view.close().map_err(|_| "close")?;
     Ok(())
 }

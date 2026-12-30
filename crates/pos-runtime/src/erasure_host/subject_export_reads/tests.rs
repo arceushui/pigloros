@@ -4,12 +4,15 @@
 //! fixtures below; a chain hash is read straight from the owned store, never
 //! through the read under test.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use pos_core::{
     CanonicalBytes, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, Seq, Timeline, TimelineId, TimelineMeta,
+    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, PersonSealPortV1, Seq, Timeline,
+    TimelineId, TimelineMeta,
 };
+use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
 use pos_store::StoreConfig;
 
 use super::{check_export_deadline_at, CHUNK_BOUNDS, CHUNK_SPAN};
@@ -469,6 +472,42 @@ fn a_stale_sender_lists_no_names_and_no_key_epochs() {
         stale.person_key_epochs(),
         Err(ErasureHostErrorV1::StaleGeneration)
     );
+}
+
+/// The keyed digest that the test key service's first key of `person` makes.
+fn first_key_mac(person: EntityId, digest: &[u8; 32]) -> (u64, [u8; 32]) {
+    let service = TestPersonKeyServiceV1;
+    let key = ok(service.person_key(person, Some(1), None));
+    (1, ok(ok(service.lend(&key)).room_request_mac(digest)))
+}
+
+#[test]
+fn the_host_answers_what_a_person_has_over_either_store() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut host = ok(ErasureExecutionHostV1::open_verified_empty(
+            config,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        ));
+        let person = EntityId::new();
+        let owned = subject_owned_root(&mut host, person).id;
+        let unowned = ok(ok(host.command_sender()).create_timeline("clear root"))
+            .meta
+            .id;
+        ok(host.assign_test_person_key(person));
+        let digest = [7; 32];
+        assert_eq!(
+            host.room_request_mac(person, None, &digest),
+            Ok(first_key_mac(person, &digest))
+        );
+        let mut sender = ok(host.read_sender());
+        assert_eq!(
+            ok(sender.person_key_epochs()),
+            BTreeMap::from([(person, 1)])
+        );
+        assert_eq!(ok(sender.timeline_ids_with_name_prefix("scope ")), [owned]);
+        assert_eq!(sender.recorded_timeline_owner(owned), Ok(Some(person)));
+        assert_eq!(sender.recorded_timeline_owner(unowned), Ok(None));
+    }
 }
 
 fn history(
