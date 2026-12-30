@@ -1,7 +1,7 @@
 #![cfg(windows)]
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -3027,6 +3027,32 @@ fn run_posted_writing(
 }
 
 impl Fixture {
+    /// Returns the receipt time while a READY reply awaits its fault point. A
+    /// failed read counts as not ready: the driver has closed the buffers, and
+    /// its own result carries the cause.
+    fn ready_receipt(&self, driver: &CeremonyDriver) -> Option<Instant> {
+        driver.first_receipt_at().filter(|_| {
+            self.reached.is_none()
+                && self.surface.reply_load_state() == Ok(ControlState::Ready as u32)
+        })
+    }
+
+    /// Steps the driver without letting it consume a READY reply before the
+    /// fixture has reached its fault point.
+    fn step_before_ready(&mut self, driver: &mut CeremonyDriver) -> Step {
+        let shared = RefCell::new(&mut self.surface);
+        let mut surface = SharedSurfacePort {
+            inner: &shared,
+            hold_ready: Cell::new(self.reached.is_none()),
+        };
+        driver.step(&mut pos_owner_bridge::ceremony::driver::StepEnv {
+            surface: &mut surface,
+            clock: &SystemClock,
+            loopback: &mut self.loopback,
+            store: &mut self.store,
+        })
+    }
+
     fn drive_posted_ready(
         &mut self,
         driver: &mut CeremonyDriver,
@@ -3034,23 +3060,10 @@ impl Fixture {
         inject: bool,
     ) -> DriveResult {
         loop {
-            // Inspect after pumping and before the next driver step: that step
-            // may otherwise consume READY immediately in the same call.
-            if let (None, Some(receipt)) = (self.reached, driver.first_receipt_at()) {
-                let state = pass(
-                    self.surface
-                        .reply_load_state()
-                        .map_err(|_| "ready reply read failed"),
-                );
-                if state == ControlState::Ready as u32 {
-                    self.at_posted_ready(driver, target, inject, receipt);
-                }
+            if let Some(receipt) = self.ready_receipt(driver) {
+                self.at_posted_ready(driver, target, inject, receipt);
             }
-            let step = driver.step(&mut readiness::env(
-                &mut self.surface,
-                &mut self.loopback,
-                &mut self.store,
-            ));
+            let step = self.step_before_ready(driver);
             match step {
                 Step::Finished(result) => return Ok(result),
                 Step::Done => return Err("ready driver ended without result".into()),
@@ -3472,17 +3485,7 @@ impl Fixture {
         inject: bool,
     ) -> DriveResult {
         loop {
-            let receipt = driver.first_receipt_at().filter(|_| self.reached.is_none());
-            let ready = if receipt.is_some() {
-                pass(
-                    self.surface
-                        .reply_load_state()
-                        .map_err(|_| "consuming reply read failed"),
-                ) == ControlState::Ready as u32
-            } else {
-                false
-            };
-            let step = if let (Some(receipt), true) = (receipt, ready) {
+            let step = if let Some(receipt) = self.ready_receipt(driver) {
                 let state = pass(
                     self.surface
                         .posted_ready_fault_state(driver.posts())
@@ -3492,11 +3495,7 @@ impl Fixture {
                 assert!(Instant::now() < deadline, "consuming fault point expired");
                 self.consuming_step(driver, target, inject, state, deadline)
             } else {
-                driver.step(&mut readiness::env(
-                    &mut self.surface,
-                    &mut self.loopback,
-                    &mut self.store,
-                ))
+                self.step_before_ready(driver)
             };
             match step {
                 Step::Finished(result) => return Ok(result),
@@ -3709,6 +3708,11 @@ fn run_consuming(
     let state = fixture.reached;
     let observations = crate::Native::take_native_zero_observations();
     let native_zeroed = nonzero_reply_zeroing_observed(&observations);
+    pass(writeln!(
+        std::io::stderr(),
+        "NATIVE_CONSUMING_FINAL case={number} target={target:?} inject={inject} reached={state:?} error={:?}",
+        result.as_ref().err()
+    ));
     fixture.retire(driver, result, None);
     pass(check_final_process_failures(inject.then_some(target)));
     assert!(failure.is_none(), "{failure:?}");
@@ -3736,10 +3740,12 @@ fn run_consuming(
     .validate()
 }
 
-// Both ports borrow the same real Surface; the driver's open call has returned
-// before it calls the record store, so their RefCell borrows never overlap.
+// Lends the real Surface to one driver step. A record store may share the
+// borrow: the driver's open call has returned before it calls the store, so
+// their RefCell borrows never overlap.
 struct SharedSurfacePort<'a, 's> {
     inner: &'a RefCell<&'s mut Surface>,
+    hold_ready: Cell<bool>,
 }
 
 impl OwnerWebSurface for SharedSurfacePort<'_, '_> {
@@ -3768,14 +3774,23 @@ impl OwnerWebSurface for SharedSurfacePort<'_, '_> {
         self.inner.borrow_mut().post(guard)
     }
     fn reply_load_state(&self) -> Result<u32, pos_owner_bridge::SurfaceError> {
-        self.inner.borrow().reply_load_state()
+        let state = self.inner.borrow().reply_load_state()?;
+        // A driver step that reads READY also consumes the reply. Reporting the
+        // preceding phase leaves READY in place for the fixture to observe.
+        if self.hold_ready.get() && state == ControlState::Ready as u32 {
+            return Ok(ControlState::Writing as u32);
+        }
+        Ok(state)
     }
     fn reply_compare_exchange(
         &self,
         current: u32,
         new: u32,
     ) -> Result<bool, pos_owner_bridge::SurfaceError> {
-        self.inner.borrow().reply_compare_exchange(current, new)
+        let won = self.inner.borrow().reply_compare_exchange(current, new)?;
+        // The driver re-reads after a lost exchange and must see the real state.
+        self.hold_ready.set(self.hold_ready.get() && won);
+        Ok(won)
     }
     fn reply_copy(
         &self,
@@ -4049,7 +4064,10 @@ impl Fixture {
     ) -> Step {
         let (attempt, handle, failure, reached, written, presence) = {
             let shared = RefCell::new(&mut self.surface);
-            let mut surface = SharedSurfacePort { inner: &shared };
+            let mut surface = SharedSurfacePort {
+                inner: &shared,
+                hold_ready: Cell::new(false),
+            };
             let mut store = BeforeRecordStore {
                 inner: &mut self.store,
                 surface: &shared,
