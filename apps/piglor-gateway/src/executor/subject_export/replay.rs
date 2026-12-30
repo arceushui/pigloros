@@ -273,10 +273,13 @@ fn new_seal(release: ExportReplayReleaseV1, folded: FoldedExportV1) -> ExportSea
     )
 }
 
-/// `seal` with only its first `kept` results; the others are past the limit.
-fn keep_export_results(seal: &ExportSealV1, kept: usize) -> ExportSealV1 {
+/// `seal` with only the `kept` results; the others are past the limit.
+fn keep_export_results(seal: &ExportSealV1, kept: &BTreeSet<TimelineId>) -> ExportSealV1 {
     let mut seal = seal.clone();
-    let cut = seal.results.split_off(kept);
+    let (results, cut): (Vec<_>, Vec<_>) = std::mem::take(&mut seal.results)
+        .into_iter()
+        .partition(|result| kept.contains(&result.timeline_id));
+    seal.results = results;
     seal.skipped
         .extend(cut.iter().map(|result| ExportSkippedTimelineV1 {
             timeline_id: result.timeline_id,
@@ -286,37 +289,65 @@ fn keep_export_results(seal: &ExportSealV1, kept: usize) -> ExportSealV1 {
     seal
 }
 
-/// Whether the `EXP1` member of `seal` beside `members` is at most `limit`
-/// bytes.
-fn export_records_fit(seal: &ExportSealV1, members: &[ExportReplayMemberV1], limit: usize) -> bool {
+/// The bytes of the `EXP1` member of `seal` beside `members`, and the number
+/// of Timelines it names as skipped; `None` when it cannot be encoded.
+fn export_records_size(
+    seal: &ExportSealV1,
+    members: &[ExportReplayMemberV1],
+) -> Option<(usize, usize)> {
     // The export ID takes the same bytes whatever it is.
     export_replay_records_v1(EventId::from_ulid(Ulid::nil()), Some(seal), members)
-        .and_then(|records| encode_export_replay_records_v1(&records))
-        .is_ok_and(|bytes| bytes.len() <= limit)
+        .and_then(|records| {
+            encode_export_replay_records_v1(&records)
+                .map(|bytes| (bytes.len(), records.skipped.len()))
+        })
+        .ok()
 }
 
-/// `seal` with as many results, ascending by Timeline, as its `EXP1` member
-/// holds in `limit` bytes, or `None` when not even the skipped ones fit.
+/// The bytes of the head of an `EXP1` list of `items`.
+const fn export_list_head(items: usize) -> usize {
+    match items {
+        0..=23 => 1,
+        24..=255 => 2,
+        _ => 3,
+    }
+}
+
+/// `seal` with each result, ascending by Timeline, that its `EXP1` member
+/// still holds in `limit` bytes, or `None` when not even the skipped ones fit.
 fn fit_export_seal(
     seal: ExportSealV1,
     members: &[ExportReplayMemberV1],
     limit: usize,
 ) -> Option<ExportSealV1> {
-    if export_records_fit(&seal, members, limit) {
+    let whole = export_records_size(&seal, members);
+    if whole.is_some_and(|(bytes, _)| bytes <= limit) {
         return Some(seal);
     }
-    let fits = |kept: usize| export_records_fit(&keep_export_results(&seal, kept), members, limit);
-    // The most results that fit are between `low`, which fits, and `high`.
-    let (mut low, mut high) = (0, seal.results.len());
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if fits(middle) {
-            low = middle;
-        } else {
-            high = middle - 1;
+    let mut kept = BTreeSet::new();
+    let (base, named) = export_records_size(&keep_export_results(&seal, &kept), members)
+        .filter(|(bytes, _)| *bytes <= limit)?;
+    // What each result adds on its own, without the two list heads, so that
+    // no result needs the whole member to be encoded again.
+    let priced = seal.results.iter().filter_map(|result| {
+        let alone = BTreeSet::from([result.timeline_id]);
+        let size = export_records_size(&keep_export_results(&seal, &alone), members);
+        size.map(|(bytes, rest)| {
+            let cost = bytes + export_list_head(named) - export_list_head(rest) - base;
+            (result.timeline_id, cost)
+        })
+    });
+    let mut added = 0;
+    for (timeline_id, cost) in priced {
+        let entries = kept.len() + 1;
+        let heads = export_list_head(entries) + export_list_head(named.saturating_sub(entries));
+        let size = base + added + cost + heads - export_list_head(0) - export_list_head(named);
+        if size <= limit {
+            added += cost;
+            kept.insert(timeline_id);
         }
     }
-    fits(low).then(|| keep_export_results(&seal, low))
+    Some(keep_export_results(&seal, &kept))
 }
 
 /// Store `seal` under a fresh ID.

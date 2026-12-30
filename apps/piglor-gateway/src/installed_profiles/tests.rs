@@ -906,6 +906,26 @@ fn only_a_refusal_by_the_policy_makes_the_replay_profile_absent() -> TestResult 
     Ok(())
 }
 
+/// A policy that admits the tuple right after one that refused the installed
+/// row gives no answer: the next request finds the row admitted.
+#[test]
+fn a_tuple_admitted_right_after_a_refusal_gives_no_answer() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let port = deployment.installed()?;
+    let current = stored_tps1(&deployment)?;
+    let registry = port.registry.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = SystemTime::now();
+    assert!(port
+        .replay_trust_without_row(&registry, true, now)
+        .is_none());
+    assert!(matches!(
+        port.replay_trust_without_row(&registry, false, now),
+        Some(ReplayTrustV1::NotInstalled(Some(tps1))) if tps1 == current
+    ));
+    drop(registry);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;

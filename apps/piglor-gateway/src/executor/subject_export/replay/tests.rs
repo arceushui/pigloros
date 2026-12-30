@@ -505,3 +505,101 @@ fn records_past_the_member_limit_are_skipped_at_creation() {
     );
     assert_eq!(under("k-4", 0), (4, None));
 }
+
+/// A seal of `count` root results, every second one hidden and so longer, and
+/// their members.
+fn seal_of(count: u64) -> (ExportSealV1, Vec<ExportReplayMemberV1>) {
+    let results: Vec<_> = (0..count)
+        .map(|index| ExportSealResultV1 {
+            timeline_id: TimelineId::from_ulid(Ulid::from(u128::from(index) + 1)),
+            event_count: 1,
+            hidden: index % 2 == 1,
+            result_digest: [1; 32],
+            history_digest: [2; 32],
+        })
+        .collect();
+    let members = results
+        .iter()
+        .map(|result| ExportReplayMemberV1 {
+            timeline_id: result.timeline_id,
+            member_digest: [4; 32],
+            fork_seq: None,
+        })
+        .collect();
+    let seal = ExportSealV1::new([5; 32], release(), BTreeMap::new(), results, Vec::new());
+    (seal, members)
+}
+
+fn kept_of(seal: Option<ExportSealV1>) -> Option<Vec<TimelineId>> {
+    seal.map(|seal| {
+        seal.results
+            .iter()
+            .map(|result| result.timeline_id)
+            .collect()
+    })
+}
+
+fn size_of(seal: &ExportSealV1, members: &[ExportReplayMemberV1]) -> usize {
+    export_records_size(seal, members)
+        .map_or(0, |(bytes, _)| bytes)
+}
+
+#[test]
+fn a_record_that_does_not_fit_is_skipped_and_a_later_smaller_one_is_kept() {
+    let (seal, members) = seal_of(3);
+    let ids: Vec<_> = seal.results.iter().map(|r| r.timeline_id).collect();
+    let plain = BTreeSet::from([ids[0], ids[2]]);
+    let limit = size_of(&keep_export_results(&seal, &plain), &members);
+    let fitted = fit_export_seal(seal.clone(), &members, limit);
+    let skipped = fitted.as_ref().map(|fitted| {
+        fitted
+            .skipped
+            .iter()
+            .map(|skipped| skipped.timeline_id)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(skipped, Some(vec![ids[1]]));
+    assert_eq!(kept_of(fitted), Some(vec![ids[0], ids[2]]));
+    // One byte less leaves no room for the third record.
+    assert_eq!(
+        kept_of(fit_export_seal(seal, &members, limit - 1)),
+        Some(vec![ids[0]])
+    );
+}
+
+/// The fit matches one that encodes every attempt, also where the two list
+/// heads grow or shrink.
+#[test]
+fn the_fit_is_exact_where_the_list_heads_change_size() {
+    let (seal, members) = seal_of(48);
+    for first in [1, 23, 24, 25, 47] {
+        let prefix: BTreeSet<_> = seal.results[..first]
+            .iter()
+            .map(|r| r.timeline_id)
+            .collect();
+        let size = size_of(&keep_export_results(&seal, &prefix), &members);
+        for limit in [size - 1, size] {
+            let mut expected = BTreeSet::new();
+            for result in &seal.results {
+                let mut tried = expected.clone();
+                tried.insert(result.timeline_id);
+                if size_of(&keep_export_results(&seal, &tried), &members) <= limit {
+                    expected = tried;
+                }
+            }
+            assert_eq!(
+                kept_of(fit_export_seal(seal.clone(), &members, limit)),
+                Some(expected.into_iter().collect())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_list_head_grows_at_the_cbor_boundaries() {
+    let heads: Vec<_> = [0, 23, 24, 255, 256]
+        .into_iter()
+        .map(export_list_head)
+        .collect();
+    assert_eq!(heads, [1, 1, 2, 2, 3]);
+}

@@ -4585,7 +4585,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, or the actor's key cannot be used now.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, the actor's key cannot be used now, or the trust state that says whether the Replay profile is installed cannot be read or is not currently valid.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"

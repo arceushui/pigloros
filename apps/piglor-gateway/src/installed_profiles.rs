@@ -323,20 +323,20 @@ fn replay_answer(
 /// answers; `None` when the trust state gives no answer.
 ///
 /// A policy that already revoked the release's Replay tuple `claim` at startup
-/// kept it from being installed, so it is checked here all the same. A policy
-/// that now admits a `deferred` tuple gives no answer: nothing installs it
-/// before a restart.
+/// kept it from being installed, so it is checked here all the same. With
+/// `retry_if_admitted`, a policy that admits the tuple gives no answer instead
+/// of saying it is not installed.
 fn uninstalled_replay_trust(
     registry: &DeploymentTrustPolicyRegistryV1,
     claim: Option<&ClaimV1>,
-    deferred: bool,
+    retry_if_admitted: bool,
     now: SystemTime,
 ) -> Option<ReplayTrustV1> {
     let requests: Vec<_> = claim.into_iter().map(ClaimV1::request).collect();
     registry.verify_current_epf1s(&requests, now).ok().and_then(
         |(current, verdicts)| match verdicts.first() {
             Some(Err(TrustPolicyRegistryErrorV1::Revoked)) => Some(ReplayTrustV1::Revoked),
-            Some(Ok(_)) if deferred => None,
+            Some(Ok(_)) if retry_if_admitted => None,
             _ => Some(ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))),
         },
     )
@@ -475,11 +475,25 @@ impl DeploymentProfilesV1 {
             None
             | Some(Err(
                 Refusal::UnsupportedRoot | Refusal::UnsupportedVersion | Refusal::InvalidEpf1,
-            )) => {
-                uninstalled_replay_trust(&registry, self.replay.as_ref(), self.replay_deferred, now)
-            }
+            )) => self.replay_trust_without_row(&registry, row.is_some(), now),
             Some(Err(_)) => None,
         }
+    }
+
+    /// What the trust policy says of the Replay tuple once no installed row
+    /// answers.
+    ///
+    /// An admitted answer is a retry when nothing installs the tuple before a
+    /// restart, and when the installed row was `refused` by the read before
+    /// this one: a successor was installed between the two.
+    fn replay_trust_without_row(
+        &self,
+        registry: &DeploymentTrustPolicyRegistryV1,
+        refused: bool,
+        now: SystemTime,
+    ) -> Option<ReplayTrustV1> {
+        let retry = self.replay_deferred || refused;
+        uninstalled_replay_trust(registry, self.replay.as_ref(), retry, now)
     }
 
     /// The answer of the installed Replay row, when it is admitted at `now`.
