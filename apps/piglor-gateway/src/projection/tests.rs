@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use pos_core::{decision_previews_timeline, CoreError, EventDraft, Kind};
+use pos_core::{decision_previews_timeline, CanonicalBytes, CoreError, EventDraft, Kind};
 use pos_plugin_world::{WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 use pos_store::StoreConfig;
 
@@ -1010,4 +1010,61 @@ async fn a_zero_time_budget_folds_an_empty_prefix_to_nothing() {
     })
     .await;
     assert!(folded.is_ok());
+}
+
+/// A read folds a long sealed history within its served budget. With
+/// `PIGLOROS_MEASURE_LARGEST` set, the history is the largest the limits name,
+/// 20,000 Events of about 16 MiB, and the time is printed.
+#[tokio::test]
+async fn a_long_sealed_history_is_folded_within_the_served_budget() {
+    let measured = std::env::var_os("PIGLOROS_MEASURE_LARGEST").is_some();
+    let events: u64 = if measured { 20_000 } else { 200 };
+    let directory = must(tempfile::tempdir());
+    let served = seeing(&directory).await;
+    let timeline = TimelineId::new();
+    let body = EntityId::new();
+    let note = EventDraft::new(
+        body,
+        Kind::new("note.kept"),
+        CanonicalBytes::from_vec(vec![7; 820]),
+    );
+    let drafts: Vec<EventDraft> = (1..=events)
+        .map(|tick| {
+            if tick % 100 == 0 {
+                observation(body, tick)
+            } else {
+                note.clone()
+            }
+        })
+        .collect();
+    let mut batches = drafts.chunks(1_000).map(<[EventDraft]>::to_vec);
+    root_holding(
+        &served.gateway,
+        timeline,
+        batches.next().unwrap_or_default(),
+    )
+    .await;
+    for batch in batches {
+        must(
+            on_host(&served.gateway, move |host| {
+                host.command_sender()
+                    .and_then(|mut commands| commands.append(timeline, &batch))
+                    .map(drop)
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .await,
+        );
+    }
+    let started = std::time::Instant::now();
+    let read = read_page(&served.gateway, request_at(timeline, None)).await;
+    let took = started.elapsed();
+    {
+        use std::io::Write as _;
+        must(writeln!(
+            std::io::stderr().lock(),
+            "projection of {events} Events: {took:?}"
+        ));
+    }
+    assert_eq!(must(read).at_seq, Seq::from_u64(events));
+    must(served.gateway.shutdown().await);
 }

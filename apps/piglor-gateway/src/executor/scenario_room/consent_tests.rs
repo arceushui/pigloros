@@ -48,6 +48,7 @@ fn room_events_are_read_inside_the_snapshot() -> TestResult {
 
 fn root_count_text(host: &mut ErasureExecutionHostV1) -> String {
     let admission = RoomAdmissionV1 {
+        actor: None,
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: None,
         max_events: 16,

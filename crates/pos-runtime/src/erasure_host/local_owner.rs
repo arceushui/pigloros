@@ -1002,7 +1002,7 @@ fn destroyed_key(
                     .ok_or(ErasureHostErrorV1::AdapterFailure)
                     .and_then(|row| match row {
                         Some(_) => scope_timelines(store, command.request).and_then(|timelines| {
-                            let held = opened.holds_any(&timelines);
+                            let held = opened.ask_to_stop(&timelines);
                             person_key_phases(store, (key_file, held), command, identity)
                         }),
                         None => key_phases(store, command, identity, registry).map(Some),

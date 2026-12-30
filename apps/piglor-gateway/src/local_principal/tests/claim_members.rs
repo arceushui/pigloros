@@ -57,7 +57,7 @@ use crate::executor::counterfactual::{
     member_fork::tests::{fork_host, poison},
     member_run::{
         run_member, AdmittedV1, BackoffV1, ForkRefusalV1, GuardFailureV1, MemberOutcomeV1,
-        MemberPortsV1, ResumeStepRefusalV1, SuffixOutcomeV1,
+        MemberPortsV1, RecordedGraphCheckV1, ResumeStepRefusalV1, SuffixOutcomeV1,
     },
     member_steps::{snapshot::DryRunSnapshotV1, MemberHostInputsV1},
     plan_rebuild::{
@@ -602,7 +602,13 @@ async fn sealed(lab: &Lab, index: u8) -> CounterfactualResultV1 {
     if let SuffixOutcomeV1::Paused { .. } = outcome {
         outcome = must(member.suffix_step().await);
     }
-    must(member.verify_recorded_graph().await);
+    // One row a call, so the check takes many commands.
+    member.read_graph_in(1);
+    let mut calls = 1;
+    while must(member.verify_recorded_graph().await) == RecordedGraphCheckV1::Unfinished {
+        calls += 1;
+    }
+    assert!(calls > 1);
     drop(member);
     let result = match outcome {
         SuffixOutcomeV1::Completed(result) => Some(result),
@@ -684,6 +690,27 @@ async fn a_room_with_an_unrelated_agent_runs_its_member_to_completion() -> TestR
     ])
     .await?;
     assert_marked_complete(lab.ports(Script::default()), lab.claim.claim_event_id).await;
+    lab.close().await
+}
+
+/// A restart in the middle of the final check loses what the check had read.
+/// It starts again and passes, and a request is answered between two of its
+/// commands.
+#[tokio::test]
+async fn a_final_check_restarted_midway_passes_again() -> TestResult {
+    let lab = lab().await?;
+    {
+        let mut first = lab.member(Script::default());
+        admit(&mut first).await;
+        while let SuffixOutcomeV1::Paused { .. } = must(first.suffix_step().await) {}
+        first.read_graph_in(1);
+        let unfinished = Ok(RecordedGraphCheckV1::Unfinished);
+        assert_eq!(first.verify_recorded_graph().await, unfinished);
+        assert!(lab.gateway.store.root_count(64).await.is_ok());
+        assert_eq!(first.verify_recorded_graph().await, unfinished);
+        drop(first);
+    }
+    resume(&lab).await;
     lab.close().await
 }
 
@@ -916,7 +943,7 @@ async fn an_erased_content_record_ends_a_step_as_a_deleted_input() -> TestResult
         let mut member = lab.member(Script::default());
         must(member.fork_step().await);
         assert!(!member.host_poisoned().await);
-        let root = actor_results_root(lab.claim.record.actor_entity_id);
+        let root = actor_results_root(lab.claim.record.actor_entity_id, 1);
         lab.freeze(root).await?;
         let deleted = StepFailureV1::Terminal(FailureAnswerV1::Code {
             code: FailureCodeV1::InputDeleted,

@@ -47,7 +47,7 @@ fn record(actor: &str, members: u8) -> ClaimRecordV1 {
         },
         member_count: members,
         request_content_ref: EventRefV1 {
-            timeline_id: ulid(ACTOR),
+            timeline_id: actor_results_root(ulid(actor), 1).inner(),
             event_id: ulid(ACTOR),
         },
         mode_profile_digest: [4; 32],
@@ -72,14 +72,13 @@ fn lookup_in(
 #[test]
 fn actor_root_is_the_first_sixteen_bytes_of_the_derived_key() {
     let actor = ulid(ACTOR);
-    let key = blake3::derive_key(
-        "pigloros gateway counterfactual results v1",
-        &actor.to_bytes(),
-    );
+    let mut material = actor.to_bytes().to_vec();
+    material.extend_from_slice(&1_u64.to_be_bytes());
+    let key = blake3::derive_key("pigloros gateway counterfactual results v1", &material);
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&key[..16]);
     assert_eq!(
-        actor_results_root(actor),
+        actor_results_root(actor, 1),
         TimelineId::from_ulid(Ulid::from_bytes(bytes))
     );
 }
@@ -87,20 +86,20 @@ fn actor_root_is_the_first_sixteen_bytes_of_the_derived_key() {
 #[test]
 fn the_set_lists_every_results_root_and_fork_timeline() {
     let mut set = CounterfactualTimelinesV1::default();
-    set.insert_actor(ulid(ACTOR));
+    set.insert_root(actor_results_root(ulid(ACTOR), 1));
     let fork = TimelineId::from_ulid(ulid(OTHER_ACTOR));
     set.insert_member(ulid(ACTOR), 0, fork);
     assert_eq!(
         set.timelines().collect::<Vec<_>>(),
-        [actor_results_root(ulid(ACTOR)), fork]
+        [actor_results_root(ulid(ACTOR), 1), fork]
     );
 }
 
 #[test]
 fn actor_roots_differ_per_actor() {
     assert_ne!(
-        actor_results_root(ulid(ACTOR)),
-        actor_results_root(ulid(OTHER_ACTOR))
+        actor_results_root(ulid(ACTOR), 1),
+        actor_results_root(ulid(OTHER_ACTOR), 1)
     );
 }
 
@@ -134,7 +133,7 @@ fn rebuild_looks_up_every_member_of_a_readable_claim() {
     assert_eq!(set.member(ulid(CLAIM), 1), None);
     assert_eq!(set.member(ulid(CLAIM), 2), Some(timeline(OTHER_CHILD)));
     assert_eq!(set.member(ulid(OTHER_CLAIM), 0), None);
-    assert!(set.contains(actor_results_root(ulid(ACTOR))));
+    assert!(set.contains(actor_results_root(ulid(ACTOR), 1)));
 }
 
 #[test]
@@ -150,7 +149,7 @@ fn rebuild_looks_up_sixteen_members_of_a_corrupt_claim() {
     assert_eq!(calls.first(), Some(&operation(CLAIM, 0)));
     assert_eq!(calls.last(), Some(&operation(CLAIM, 15)));
     assert_eq!(set.member(ulid(CLAIM), 15), Some(timeline(CHILD)));
-    assert!(!set.contains(actor_results_root(ulid(ACTOR))));
+    assert!(!set.contains(actor_results_root(ulid(ACTOR), 1)));
 }
 
 #[test]
@@ -163,8 +162,8 @@ fn rebuild_reads_the_claims_of_several_actors() {
     let set = CounterfactualTimelinesV1::rebuild(claims, lookup_in(Vec::new(), &mut calls))
         .unwrap_or_default();
     assert_eq!(calls.len(), 4);
-    assert!(set.contains(actor_results_root(ulid(ACTOR))));
-    assert!(set.contains(actor_results_root(ulid(OTHER_ACTOR))));
+    assert!(set.contains(actor_results_root(ulid(ACTOR), 1)));
+    assert!(set.contains(actor_results_root(ulid(OTHER_ACTOR), 1)));
 }
 
 #[test]
@@ -191,17 +190,17 @@ fn a_child_and_an_actor_root_are_members_but_other_timelines_are_not() {
     let mut set = CounterfactualTimelinesV1::default();
     assert!(!set.contains(timeline(CHILD)));
     set.insert_member(ulid(CLAIM), 0, timeline(CHILD));
-    set.insert_actor(ulid(ACTOR));
+    set.insert_root(actor_results_root(ulid(ACTOR), 1));
     assert!(set.contains(timeline(CHILD)));
-    assert!(set.contains(actor_results_root(ulid(ACTOR))));
+    assert!(set.contains(actor_results_root(ulid(ACTOR), 1)));
     assert!(!set.contains(timeline(OTHER_CHILD)));
-    assert!(!set.contains(actor_results_root(ulid(OTHER_ACTOR))));
+    assert!(!set.contains(actor_results_root(ulid(OTHER_ACTOR), 1)));
 }
 
 #[test]
 fn the_derived_actor_root_is_a_member_without_an_insert() {
     let set = CounterfactualTimelinesV1::default();
-    let root = actor_results_root(ulid(ACTOR));
+    let root = actor_results_root(ulid(ACTOR), 1);
     assert!(set.contains_for_actor(root, ulid(ACTOR)));
     assert!(!set.contains_for_actor(root, ulid(OTHER_ACTOR)));
     assert!(!set.contains(root));
@@ -213,4 +212,17 @@ fn the_set_answers_for_an_actor_with_a_recorded_child() {
     set.insert_member(ulid(CLAIM), 1, timeline(CHILD));
     assert!(set.contains_for_actor(timeline(CHILD), ulid(OTHER_ACTOR)));
     assert!(!set.contains_for_actor(timeline(OTHER_CHILD), ulid(OTHER_ACTOR)));
+}
+
+#[test]
+fn rebuild_records_the_root_that_a_claim_names() {
+    let mut claim_record = record(ACTOR, 1);
+    let later = actor_results_root(ulid(ACTOR), 2);
+    claim_record.request_content_ref.timeline_id = later.inner();
+    let claim = RebuildClaimV1::readable(ulid(CLAIM), &claim_record);
+    let mut calls = Vec::new();
+    let set = CounterfactualTimelinesV1::rebuild([claim], lookup_in(Vec::new(), &mut calls))
+        .unwrap_or_default();
+    assert_eq!(set.timelines().collect::<Vec<_>>(), [later]);
+    assert!(set.contains_for_actor(later, ulid(ACTOR)));
 }

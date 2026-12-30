@@ -26,6 +26,7 @@ use crate::{
         test_revoked_authority_for, GatewayAuthorizationRequest, LocalAuthenticationAdapter,
     },
     executor, gateway_empty_action_registry, gateway_with_erasure_host_and_authorization,
+    operation::AdmittedActorV1,
     AdmittedAction, Gateway, GatewayAuthorityDenial, GatewayAuthorization, GatewayError,
     GatewayLimits, HumanActionRequest, EVENT_BUS_CAPACITY, EVENT_TYPE_ACTION,
 };
@@ -87,7 +88,8 @@ async fn fixture_with(
     body: EntityId,
 ) -> TestResult<Fixture> {
     let gateway = gateway_with_erasure_host_and_authorization(host, [body], authorization.clone())?;
-    let timeline = gateway.create_timeline("human-action", None).await?.id();
+    let owner = Some(AdmittedActorV1::admitted_in_test(actor));
+    let timeline = gateway.create_timeline("human-action", owner).await?.id();
     Ok(Fixture {
         gateway,
         authorization,

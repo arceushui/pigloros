@@ -36,7 +36,7 @@ use pos_core::{
 };
 use pos_runtime::{
     ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
-    HumanActionReceiptV1, LocationRefusalV1, PluginRegistry,
+    HumanActionReceiptV1, LocationRefusalV1, PersonDataSupportV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -124,8 +124,9 @@ pub mod subject_export;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod lifecycle_coverage_tests {
     use super::{
-        host_error_to_core, worker_loop, worker_loop_with_runtime, Command, CommandClass,
-        CommandEnvelope, CommandLifecycle, ExecutorStore, GatewayExecutorStore, LifecycleState,
+        host_error_to_core, owned_creation_error, worker_loop, worker_loop_with_runtime, Command,
+        CommandClass, CommandEnvelope, CommandLifecycle, ExecutorStore, GatewayExecutorStore,
+        LifecycleState,
     };
     use pos_core::{CoreError, ErasureHostErrorV1};
     use pos_runtime::ErasureExecutionHostV1;
@@ -274,6 +275,18 @@ mod lifecycle_coverage_tests {
         }
         assert_eq!(walked, ErasureHostErrorV1::COUNT);
         assert_eq!(last as usize, ErasureHostErrorV1::COUNT - 1);
+    }
+
+    #[test]
+    fn only_a_held_owner_makes_a_refused_creation_temporary() {
+        assert_eq!(
+            std::mem::discriminant(&owned_creation_error(ErasureHostErrorV1::Conflict)),
+            std::mem::discriminant(&CoreError::ErasureContainmentUnavailable),
+        );
+        assert_eq!(
+            std::mem::discriminant(&owned_creation_error(ErasureHostErrorV1::AdapterFailure)),
+            std::mem::discriminant(&CoreError::Storage(String::new())),
+        );
     }
 
     #[test]
@@ -807,6 +820,16 @@ impl ExecutorStore {
 }
 
 impl ExecutorStore {
+    /// What this store does with a person's data. The test-only stores are
+    /// in memory.
+    fn person_data_support(&mut self) -> PersonDataSupportV1 {
+        match self {
+            Self::Host(host, _) => host.person_data_support(),
+            #[cfg(test)]
+            Self::Generic(_) | Self::Gateway(_) => PersonDataSupportV1::InMemory,
+        }
+    }
+
     #[cfg(test)]
     fn bind_test_erasure_gate(&mut self) {
         match self {
@@ -1264,6 +1287,8 @@ struct ExecutorControl {
     /// The host Timelines of the owned store, read before the worker took
     /// the host.
     host_timelines: HostTimelinesV1,
+    /// What the owned store does with a person's data, read at the same time.
+    person_data: PersonDataSupportV1,
 }
 
 pub(crate) struct CommandEnvelope {
@@ -1483,6 +1508,8 @@ impl StoreExecutor {
     ) -> Self {
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
         let (join_completion, _join_receiver) = watch::channel(None);
+        let mut store = store;
+        let person_data = store.person_data_support();
         let control = Arc::new(ExecutorControl {
             tx,
             global_budget: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
@@ -1498,6 +1525,7 @@ impl StoreExecutor {
             command_deadline,
             shutdown_deadline,
             host_timelines,
+            person_data,
         });
         let worker_state = Arc::clone(&control.state);
         let worker_shutdown = Arc::clone(&control.shutdown);
@@ -1545,6 +1573,7 @@ impl StoreExecutor {
                 command_deadline,
                 shutdown_deadline,
                 host_timelines: HostTimelinesV1::new(None),
+                person_data: PersonDataSupportV1::InMemory,
             }),
         }
     }
@@ -1571,6 +1600,7 @@ impl StoreExecutor {
                 command_deadline: deadline,
                 shutdown_deadline: control.shutdown_deadline,
                 host_timelines: control.host_timelines,
+                person_data: control.person_data,
             }),
         }
     }
@@ -1973,6 +2003,10 @@ impl StoreExecutor {
     /// took ownership of the host.
     pub(crate) fn host_timelines(&self) -> HostTimelinesV1 {
         self.control.host_timelines
+    }
+
+    pub(crate) fn person_data_support(&self) -> PersonDataSupportV1 {
+        self.control.person_data
     }
     /// Count the client root Timelines, leaving out the host Timelines.
     pub(crate) async fn root_count(&self, maximum: usize) -> Result<usize, StoreExecutorError> {
@@ -2974,6 +3008,34 @@ impl StoreExecutor {
             operation: Box::new(operation),
             reply,
         })))
+    }
+
+    /// Whether the store records `timeline` without an owner; `false` for one
+    /// it does not record, which a write refuses by itself.
+    ///
+    /// Only the recorded owner is read, no content, so no consent or erasure
+    /// state of the Timeline is in the way of the write's own refusal.
+    ///
+    /// # Errors
+    /// The refusal of the read. A Timeline whose owner can't be read must not
+    /// be written to.
+    pub(crate) async fn records_no_owner(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<bool, StoreExecutorError> {
+        let read = self
+            .run_on_host(move |host| {
+                host.read_sender().and_then(|mut reads| {
+                    if reads.recorded_timeline_owner(timeline)?.is_some() {
+                        return Ok(false);
+                    }
+                    let recorded = reads.timeline_ids_with_name_prefix("");
+                    recorded.map(|timelines| timelines.contains(&timeline))
+                })
+            })
+            .await?;
+        read.unwrap_or(Err(ErasureHostErrorV1::RecoveryUnavailable))
+            .map_err(|error| StoreExecutorError::Store(host_error_to_core(error)))
     }
 }
 

@@ -621,8 +621,8 @@ fn open_factual(
         })
 }
 
-/// The factual Timelines the store records for the previews of
-/// `principal_id`; an erased one stays recorded and still counts (P36).
+/// The factual Timelines of the previews of `principal_id` that still hold a
+/// place: one the store records and that can still be read.
 fn factual_timelines_of(
     host: &mut ErasureExecutionHostV1,
     events: &[Event],
@@ -637,7 +637,7 @@ fn factual_timelines_of(
 }
 
 /// Whether the claim Event `claim` is a preview of `principal_id` whose
-/// factual Timeline the store records.
+/// factual Timeline holds a place.
 fn holds_factual(
     host: &mut ErasureExecutionHostV1,
     claim: &Event,
@@ -648,9 +648,29 @@ fn holds_factual(
     if stored.principal_id != principal_id {
         return Ok(false);
     }
+    let factual = factual_timeline_id(claim.id);
     host.command_sender()
-        .and_then(|mut commands| commands.records_timeline(factual_timeline_id(claim.id)))
+        .and_then(|mut commands| commands.records_timeline(factual))
         .map_err(commit_host_error)
+        .and_then(|recorded| {
+            if recorded {
+                still_open(host, factual)
+            } else {
+                Ok(false)
+            }
+        })
+}
+
+/// Whether the recorded Timeline `factual` can still be read. One that an
+/// erasure has frozen, or whose owner's key is not active, holds no place any
+/// more. A read that fails for another reason is no answer, so it refuses the
+/// attempt and never frees a place.
+fn still_open(host: &mut ErasureExecutionHostV1, factual: TimelineId) -> CommitResult<bool> {
+    let read = host.read_fenced(|reads| reads.timeline(factual));
+    if is_frozen(&read) {
+        return Ok(false);
+    }
+    read.map(|_| true).map_err(commit_read_error)
 }
 
 /// The root ceiling of P8: the client roots, host Timelines left out, must

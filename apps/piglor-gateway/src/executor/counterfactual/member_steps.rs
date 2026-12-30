@@ -22,6 +22,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualHostPreflightV1, CounterfactualPendingCommitV1,
 };
 use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
+use pos_runtime::counterfactual::suffix::CounterfactualSuffixKeptV1;
 use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
@@ -35,7 +36,7 @@ use super::{
     records::worker_identities,
     run::{
         resolve_pending, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, MemberExecutionV1,
-        StepFailureV1, SuffixProgressV1,
+        RecordedGraphProgressV1, StepFailureV1, SuffixProgressV1,
     },
     worker::{lending_failure, revocation_unmoved, stale_pin},
 };
@@ -346,7 +347,8 @@ impl MemberStepsV1<'_> {
         }
     }
 
-    /// Commit at most `tick_budget` more Ticks of the admitted generation.
+    /// Commit at most `tick_budget` more Ticks of the admitted generation,
+    /// going on from `kept`.
     ///
     /// # Errors
     /// The refusal of the value read, the lending or the suffix step.
@@ -356,18 +358,20 @@ impl MemberStepsV1<'_> {
         registry: &mut PluginRegistry,
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         let values = self.values(host)?;
         let targets = DeclaredTargetsV1::default();
         lend(host, self.forked.timeline_id, |ports| {
             self.with_execution(UNREAD_EPOCH, &targets, &values, |execution| {
-                execution.suffix_step(ports, registry, receipt, tick_budget, &values)
+                execution.suffix_step(ports, registry, receipt, tick_budget, &values, kept)
             })
             .and_then(suffix_outcome)
         })
     }
 
-    /// Check the recorded dependency graph of the sealed generation.
+    /// Check the next part of the recorded dependency graph of the sealed
+    /// generation. Returns whether the check is finished.
     ///
     /// # Errors
     /// The refusal of the lending or of
@@ -375,12 +379,13 @@ impl MemberStepsV1<'_> {
     pub fn verify_recorded_graph(
         &self,
         host: &mut ErasureExecutionHostV1,
-    ) -> Result<(), GuardFailureV1> {
+        progress: &mut RecordedGraphProgressV1,
+    ) -> Result<bool, GuardFailureV1> {
         let targets = DeclaredTargetsV1::default();
         let unread = GatewayInterventionValuesV1::default();
         lend(host, self.forked.timeline_id, |ports| {
             self.with_execution(UNREAD_EPOCH, &targets, &unread, |execution| {
-                execution.verify_recorded_graph(&*ports)
+                execution.verify_recorded_graph(&*ports, progress)
             })
         })
     }

@@ -1,6 +1,6 @@
 //! The in-memory set of counterfactual Timelines and its startup rebuild.
 //!
-//! The set holds every actor's results root and every counterfactual Fork
+//! The set holds the actors' results roots and every counterfactual Fork
 //! Timeline, with the map from a claim member to its Fork Timeline. The
 //! rebuild looks up the stored Fork admission receipt of every member of every
 //! claim, so a child stays in the set after an erasure and a restart.
@@ -17,17 +17,19 @@ pub use crate::host_timelines::actor_results_root;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RebuildClaimV1 {
     claim_event_id: Ulid,
-    actor: Option<Ulid>,
+    root: Option<TimelineId>,
     members: u8,
 }
 
 impl RebuildClaimV1 {
-    /// A claim that decoded: its actor root and every member count.
+    /// A claim that decoded: the results root it names and every member count.
     #[must_use]
     pub const fn readable(claim_event_id: Ulid, record: &ClaimRecordV1) -> Self {
         Self {
             claim_event_id,
-            actor: Some(record.actor_entity_id),
+            root: Some(TimelineId::from_ulid(
+                record.request_content_ref.timeline_id,
+            )),
             members: record.member_count,
         }
     }
@@ -37,7 +39,7 @@ impl RebuildClaimV1 {
     pub const fn corrupt(claim_event_id: Ulid) -> Self {
         Self {
             claim_event_id,
-            actor: None,
+            root: None,
             members: MAX_MEMBERS,
         }
     }
@@ -73,8 +75,8 @@ impl CounterfactualTimelinesV1 {
         claim: RebuildClaimV1,
         lookup: &mut impl FnMut(ErasureReferenceV1) -> Result<Option<TimelineId>, E>,
     ) -> Result<(), E> {
-        if let Some(actor) = claim.actor {
-            self.insert_actor(actor);
+        if let Some(root) = claim.root {
+            self.insert_root(root);
         }
         for member in 0..claim.members {
             let operation =
@@ -91,9 +93,9 @@ impl CounterfactualTimelinesV1 {
         self.actor_roots.iter().chain(&self.children).copied()
     }
 
-    /// Add the results root of `actor`.
-    pub fn insert_actor(&mut self, actor: Ulid) {
-        self.actor_roots.insert(actor_results_root(actor));
+    /// Add a results root.
+    pub fn insert_root(&mut self, root: TimelineId) {
+        self.actor_roots.insert(root);
     }
 
     /// Add the Fork Timeline of one claim member.
@@ -123,10 +125,12 @@ impl CounterfactualTimelinesV1 {
         self.actor_roots.contains(&timeline) || self.children.contains(&timeline)
     }
 
-    /// Whether `timeline` is in the set or is the derived root of `actor`.
+    /// Whether `timeline` is in the set or is the root of `actor`'s first key
+    /// epoch, which is hidden before anything records it. A later root is
+    /// recorded by the startup rebuild and by the commit that creates it.
     #[must_use]
     pub fn contains_for_actor(&self, timeline: TimelineId, actor: Ulid) -> bool {
-        timeline == actor_results_root(actor) || self.contains(timeline)
+        timeline == actor_results_root(actor, 1) || self.contains(timeline)
     }
 }
 

@@ -8,12 +8,15 @@ use pos_core::store::{
 use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
     CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    ErasureContainmentGateV1, EventDraft, EventId, EventStore, Kind, PersonKeyColumnV1,
-    PersonKeyRefV1, PersonTickTableV1, ResidentKeyStorePortV1, ResidentPersonDestructionV1,
-    SchemaVersion, ServedPersonKeysPortV1, TimelineMeta, WallTime,
+    ErasureContainmentGateV1, EventDraft, EventId, EventStore, HostTimelineReadPermitV1, Kind,
+    PersonKeyColumnV1, PersonKeyRefV1, PersonTickTableV1, ResidentKeyAssignmentV1,
+    ResidentKeyStorePortV1, ResidentPersonDestructionV1, SchemaVersion, ServedPersonKeysPortV1,
+    TimelineMeta, WallTime,
 };
 #[cfg(feature = "sqlite")]
 use pos_core::{ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1};
+
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::fae1_fixture::{pin_policy, request_for, Port, Shape, Spec, World, PARENT_CUT};
@@ -844,4 +847,123 @@ fn a_memory_publication_read_names_the_key_state() -> TestResult {
 #[test]
 fn a_sqlite_publication_read_names_the_key_state() -> TestResult {
     a_publication_read_names_the_key_state(SqliteStore::open_in_memory()?)
+}
+
+/// Each person's highest epoch, destroyed keys included, and no other key.
+fn epochs_of_two_persons<S: ResidentKeyStorePortV1>(
+    store: &mut S,
+    read: impl Fn(&S) -> Result<BTreeMap<EntityId, u64>, CoreError>,
+) -> TestResult {
+    assert!(read(store)?.is_empty());
+    let (person, other) = (EntityId::new(), EntityId::new());
+    two_epochs(store, person)?;
+    let unread = WallTime::from_micros(0);
+    store.assign_resident_person_key([3; 16], other, Hash::from_bytes([3; 32]), unread)?;
+    let room = ResidentKeyAssignmentV1::RoomSpeech {
+        room: EntityId::new(),
+    };
+    store.assign_resident_key([4; 16], room, false, unread)?;
+    assert_eq!(read(store)?, BTreeMap::from([(person, 2), (other, 1)]));
+    Ok(())
+}
+
+#[test]
+fn the_memory_store_lists_each_persons_current_epoch() -> TestResult {
+    epochs_of_two_persons(&mut MemoryStore::new(), MemoryStore::person_key_epochs)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_store_lists_each_persons_current_epoch() -> TestResult {
+    epochs_of_two_persons(
+        &mut SqliteStore::open_in_memory()?,
+        SqliteStore::person_key_epochs,
+    )
+}
+
+/// The recorded owner of an owned Timeline is its owner, also once it is
+/// frozen, and an unowned Timeline has none.
+fn reads_the_recorded_owner<S: SealingStoreV1>(
+    store: &mut S,
+    read: impl Fn(&S, &HostTimelineReadPermitV1, TimelineId) -> Result<Option<EntityId>, CoreError>,
+) -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let person = EntityId::new();
+    let (owned, _) = owned_root(store, person)?;
+    let unowned = store.create_timeline("clear")?.id();
+    let permit = gate.host_timeline_read_permit();
+    assert_eq!(read(store, &permit, owned)?, Some(person));
+    assert_eq!(read(store, &permit, unowned)?, None);
+    gate.freeze_timeline_for_test(owned);
+    assert_eq!(read(store, &permit, owned)?, Some(person));
+    Ok(())
+}
+
+#[test]
+fn the_memory_store_reads_the_recorded_owner() -> TestResult {
+    reads_the_recorded_owner(
+        &mut MemoryStore::new(),
+        MemoryStore::recorded_timeline_owner,
+    )
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_store_reads_the_recorded_owner() -> TestResult {
+    reads_the_recorded_owner(
+        &mut SqliteStore::open_in_memory()?,
+        SqliteStore::recorded_timeline_owner,
+    )
+}
+
+/// The keyed digest and epoch that the test service's key of `person` and
+/// `epoch` answers for `digest`.
+fn test_key_mac(
+    person: EntityId,
+    epoch: u64,
+    digest: &[u8; 32],
+) -> Result<(u64, [u8; 32]), PersonSealErrorV1> {
+    let service = TestPersonKeyServiceV1;
+    let key = service.person_key(person, Some(epoch), None)?;
+    let keyed = service.lend(&key)?.room_request_mac(digest)?;
+    Ok((epoch, keyed))
+}
+
+/// A room request is keyed under the person's key of the asked epoch, or of
+/// their highest one, and only while that key is active.
+fn macs_a_room_request<S: ResidentKeyStorePortV1>(
+    store: &mut S,
+    mac: impl Fn(&S, EntityId, Option<u64>, &[u8; 32]) -> Result<(u64, [u8; 32]), CoreError>,
+) -> TestResult {
+    let (person, other) = (EntityId::new(), EntityId::new());
+    let plain = [6; 32];
+    let first = mac(store, person, None, &plain)?;
+    assert_eq!(first, test_key_mac(person, 1, &plain)?);
+    assert_eq!(mac(store, person, Some(1), &plain)?, first);
+    assert_ne!(mac(store, other, None, &plain)?.1, first.1);
+    assert_ne!(mac(store, person, None, &[7; 32])?.1, first.1);
+    two_epochs(store, person)?;
+    let second = mac(store, person, None, &plain)?;
+    assert_eq!(second, test_key_mac(person, 2, &plain)?);
+    assert_ne!(second.1, first.1);
+    assert!(matches!(
+        mac(store, person, Some(1), &plain),
+        Err(CoreError::ErasureAccessFrozen)
+    ));
+    Ok(())
+}
+
+#[test]
+fn the_memory_store_keys_a_room_request() -> TestResult {
+    macs_a_room_request(&mut MemoryStore::new(), MemoryStore::room_request_mac)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_store_keys_a_room_request() -> TestResult {
+    macs_a_room_request(
+        &mut SqliteStore::open_in_memory()?,
+        SqliteStore::room_request_mac,
+    )
 }

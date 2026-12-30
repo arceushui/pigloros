@@ -8,7 +8,7 @@ use pos_runtime::PreviewRequestV1;
 use super::*;
 use crate::counterfactual_service::tests::{markers_of, results_of, settles, until_marked};
 use crate::counterfactual_service::{rebuild_counterfactual_state, CounterfactualWorkerTaskV1};
-use crate::decision_preview::tests::{permit, seed, send, Served};
+use crate::decision_preview::tests::{on_host, permit, seed, send, Served};
 use crate::executor::counterfactual::claim_ports::store::tests::{copy_claim_for, stored_claim_of};
 use crate::executor::counterfactual::claim_ports::store::GatewayClaimStoreV1;
 use crate::executor::counterfactual::claim_ports::{GatewayClaimRunV1, StoredClaimV1};
@@ -17,9 +17,10 @@ use crate::executor::counterfactual::claim_run::{
     ClaimRunPortsV1 as _, ClaimStorePortsV1 as _, HeldMemberV1,
 };
 use crate::executor::counterfactual::commit::sources::tests::must;
-use crate::executor::counterfactual::member_run::MemberPortsV1 as _;
+use crate::executor::counterfactual::member_run::{GuardFailureV1, MemberPortsV1 as _};
 use crate::executor::counterfactual::records::{MemberStateV1, TerminalMarkerV1};
-use crate::executor::decision_preview::tests::{actor as persona, SOCIETY};
+use crate::executor::counterfactual::run::{FailureAnswerV1, StepFailureV1};
+use crate::executor::decision_preview::tests::{actor as persona, room_of_maker, SOCIETY};
 use crate::installed_profiles::tests::{Deployment, Row, LOCAL, VERIFIED_CLOSURE};
 use crate::launch_composition::tests::{move_of, provision_body, BODY};
 use crate::local_erasure_composition::tests::{erasure_world_provisioned, principal};
@@ -105,8 +106,10 @@ fn release_gateway(
     Ok(gateway.with_composed_for_test())
 }
 
-/// The preview of the persona's one simulated action.
-async fn previewed(gateway: &Gateway) -> TestResult<EventId> {
+/// The preview of one simulated action of the persona, over a room that
+/// `maker` made when one is given. `run` sets its keys apart from those of the
+/// persona's other previews.
+async fn previewed(gateway: &Gateway, maker: Option<EntityId>, run: &str) -> TestResult<EventId> {
     let app = router(state_of(gateway));
     let (_, session) = send(&app, "GET", "/v1/session", None, None).await?;
     let consent = session["consents"][0]["consent_ref"]
@@ -117,22 +120,27 @@ async fn previewed(gateway: &Gateway) -> TestResult<EventId> {
         app,
         consent: EntityId::from_ulid(Ulid::from_string(consent)?),
     };
-    let request = PreviewRequestV1 {
+    let mut request = PreviewRequestV1 {
         profile_id: Row::DeterministicLocal.profile_id().to_owned(),
         ..seed(&served).await?
     };
+    if let Some(maker) = maker {
+        let consent = served.consent;
+        request.scenario_room =
+            on_host(gateway, move |host| room_of_maker(host, maker, consent)).await?;
+    }
     drop(served);
     let preview_id = {
         let permit = permit(gateway).await?;
         gateway
-            .create_decision_preview(permit, "preview", request)
+            .create_decision_preview(permit, &format!("preview{run}"), request)
             .await
             .map_err(|error| format!("{error:?}"))?
             .preview_id
     };
     let action = SimulatedActionRequestV1 {
         preview_id,
-        idempotency_key: "action".to_owned(),
+        idempotency_key: format!("action{run}"),
         proposal: move_of(persona()?, BODY, 1)?,
         observed_seq: 0,
     };
@@ -145,8 +153,13 @@ async fn previewed(gateway: &Gateway) -> TestResult<EventId> {
 
 /// The claim the public route admits over that preview: a Fork, or an
 /// ensemble of an ordinary and an adversarial Fork.
-async fn admit(gateway: &Gateway, ensemble: bool) -> TestResult<Ulid> {
-    let preview_id = previewed(gateway).await?;
+async fn admit(
+    gateway: &Gateway,
+    ensemble: bool,
+    maker: Option<EntityId>,
+    run: &str,
+) -> TestResult<Ulid> {
+    let preview_id = previewed(gateway, maker, run).await?;
     let set = |value_micro: i64| {
         json!([{
             "ordinal": 0,
@@ -177,7 +190,8 @@ async fn admit(gateway: &Gateway, ensemble: bool) -> TestResult<Ulid> {
     };
     let app = router(state_of(gateway));
     let uri = format!("/v1/decision-previews/{preview_id}/{route}");
-    let (status, answer) = send(&app, "POST", &uri, Some("claim"), Some(&body)).await?;
+    let key = format!("claim{run}");
+    let (status, answer) = send(&app, "POST", &uri, Some(&key), Some(&body)).await?;
     drop(app);
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     let claim = answer["request_id"].as_str().ok_or("no request_id")?;
@@ -283,6 +297,15 @@ struct Released {
 
 impl Released {
     async fn admitted(ensemble: bool, stranger: Option<EntityId>) -> TestResult<Self> {
+        Self::admitted_in(ensemble, stranger, None).await
+    }
+
+    /// [`Self::admitted`], over a room that `maker` made when one is given.
+    async fn admitted_in(
+        ensemble: bool,
+        stranger: Option<EntityId>,
+        maker: Option<EntityId>,
+    ) -> TestResult<Self> {
         let host = provisioned()?;
         let deployment = Deployment::provisioned_with(LOCAL, "full-suffix-from-cut")?;
         pos_runtime::install_test_host_execution_profile_v1(
@@ -299,7 +322,10 @@ impl Released {
         };
         let admitted = {
             let serving = unadmitted.serve_keyed().await?;
-            let claim = admit(&serving.gateway, ensemble).await?;
+            if let Some(maker) = maker {
+                serving.person_key(maker).await?;
+            }
+            let claim = admit(&serving.gateway, ensemble, maker, "").await?;
             let copy = match stranger {
                 Some(actor) => {
                     serving.person_key(actor).await?;
@@ -527,18 +553,85 @@ async fn an_erasure_between_two_members_leaves_no_further_fork_event() -> TestRe
         let before = [released.fork_events(first)?, released.fork_events(child)?];
 
         let receipt = erase(&serving.app).await?;
-        frozen(&serving.app, &receipt).await?;
+        // The key step waits for the second member, which is told to stop and
+        // runs no further step.
+        let told = second.stop_flag();
+        eventually!("the run was not told to stop", told.load(Ordering::SeqCst));
+        let stopped = StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased);
+        let refused = second.publish(&declared, epoch).await;
+        assert_eq!(refused, Err(GuardFailureV1::Step(stopped)));
+        // Past the flag, the frozen Fork is refused all the same.
+        told.store(false, Ordering::SeqCst);
         let published = second.publish(&declared, epoch).await;
         assert!(published.is_err());
         let admitted = second.admit(&declared, epoch).await;
         assert!(admitted.is_err());
         assert!(released.fork_events(first)? <= before[0]);
         assert!(released.fork_events(child)? <= before[1]);
+        // With the data dropped, the erasure finishes without a restart.
         drop(second);
+        frozen(&serving.app, &receipt).await?;
         serving.stop().await.map(|()| (child, before[1]))
     };
     let (child, before) = forks?;
     released.ends_input_deleted(child, before).await?;
+    Ok(())
+}
+
+/// The claim's room was made by another entity than the persona, which acts.
+/// Erasing the maker stops the persona's running Fork.
+#[tokio::test]
+async fn erasing_the_room_maker_ends_the_running_fork_of_another_entity() -> TestResult {
+    let maker = actor()?;
+    let released = Released::admitted_in(false, None, Some(maker)).await?;
+    let claim = released.claim;
+    let ran = {
+        let serving = released.serve_keyed().await?;
+        serving.person_key(maker).await?;
+        let mut claim_ports = ports(&serving.gateway, claim).await?;
+        let mut member = claim_ports.member_ports(0);
+        drop(claim_ports);
+        let child = Some(must(member.fork_step().await));
+        let read = must(member.guarded_read(false).await);
+        let declared = must(member.declare(&read.snapshot).await);
+        let epoch = read.revocation_epoch;
+        drop(read);
+        let before = released.fork_events(child)?;
+        assert!(!member.input_erased().await);
+
+        let receipt = serving.erase("private-subject-data").await?;
+        let told = member.stop_flag();
+        eventually!("the run was not told to stop", told.load(Ordering::SeqCst));
+        let stopped = StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased);
+        let refused = member.publish(&declared, epoch).await;
+        assert_eq!(refused, Err(GuardFailureV1::Step(stopped)));
+        assert!(member.input_erased().await);
+        assert!(released.fork_events(child)? <= before);
+        drop(member);
+        serving.receipted(&receipt).await?;
+        serving.stop().await.map(|()| (child, before))
+    };
+    let (child, before) = ran?;
+    // The claim's actor isn't erased: the claim settles, and its member is
+    // recorded as failed for the deleted input.
+    let settled = {
+        let (serving, worker) = released.serve_working().await?;
+        assert_eq!(until_marked(&serving.gateway, 1).await.len(), 1);
+        let held = stored(&serving.gateway, claim).await?;
+        let results = results_of(&serving.gateway, &held).await;
+        let ended: Vec<(MemberStateV1, Option<&str>)> = results
+            .iter()
+            .map(|result| {
+                let code = result.failure.as_ref().map(|failure| failure.code.as_str());
+                (result.state, code)
+            })
+            .collect();
+        assert_eq!(ended, [(MemberStateV1::Failed, Some("input-deleted"))]);
+        assert!(released.fork_events(child)? <= before);
+        worker.stop().await;
+        serving.stop().await
+    };
+    settled?;
     Ok(())
 }
 
@@ -585,4 +678,79 @@ async fn a_fork_made_between_an_erasure_request_and_its_freeze_is_frozen_too() -
     covered?;
     released.ends_input_deleted(fork, 0).await?;
     Ok(())
+}
+
+/// Require the answer of an erased resource to a read of `uri`.
+async fn reads_deleted(app: &Router, uri: &str, status: StatusCode) -> TestResult {
+    let (answered, answer) = send(app, "GET", uri, None, None).await?;
+    assert_eq!(answered, status, "{uri}: {answer}");
+    assert_eq!(answer["code"], "deleted", "{uri}: {answer}");
+    Ok(())
+}
+
+/// How the persona's data stops being readable on the host.
+#[derive(Clone, Copy)]
+enum Gone {
+    Erased,
+    KeyFileLost,
+}
+
+/// The persona's claim is admitted and then their data is gone. The worker ends
+/// that claim, its Timeline reads as erased, and a new Fork and a new ensemble
+/// run to their end.
+async fn works_anew_after(gone: Gone) -> TestResult {
+    let released = Released::admitted(false, None).await?;
+    let old = released.claim;
+    let asked = {
+        let serving = released.serve()?;
+        let claim = stored(&serving.gateway, old).await?;
+        let parent = claim.record.parent_cut.timeline_id;
+        if matches!(gone, Gone::Erased) {
+            let receipt = erase(&serving.app).await?;
+            frozen(&serving.app, &receipt).await?;
+        }
+        serving.stop().await.map(|()| parent)
+    };
+    let parent = TimelineId::from_ulid(asked?);
+    if matches!(gone, Gone::KeyFileLost) {
+        fs::remove_file(released.host.key_file_path())?;
+        let database = &released.host.world.fixture.path;
+        released
+            .host
+            .command(&["start-again-without-old-file", database])?;
+    }
+    let worked = {
+        let (serving, worker) = released.serve_working().await?;
+        serving.person_key(persona()?).await?;
+        assert_eq!(until_marked(&serving.gateway, 1).await.len(), 1);
+        assert_eq!(markers_of(&serving.gateway).await, [input_deleted(old)]);
+        let events = format!("/v1/timelines/{parent}/events");
+        reads_deleted(&serving.app, &events, StatusCode::FORBIDDEN).await?;
+        let claim = format!("/v1/forks/{old}");
+        reads_deleted(&serving.app, &claim, StatusCode::GONE).await?;
+
+        let fork = admit(&serving.gateway, false, None, "-fork").await?;
+        let ensemble = admit(&serving.gateway, true, None, "-ensemble").await?;
+        assert_eq!(until_marked(&serving.gateway, 3).await.len(), 3);
+        for (claim, members) in [(fork, 1), (ensemble, 2)] {
+            let held = stored(&serving.gateway, claim).await?;
+            let results = results_of(&serving.gateway, &held).await;
+            let states: Vec<MemberStateV1> = results.iter().map(|result| result.state).collect();
+            assert_eq!(states, vec![MemberStateV1::Complete; members]);
+        }
+        worker.stop().await;
+        serving.stop().await
+    };
+    worked?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_fork_and_ensemble_run_after_an_erasure() -> TestResult {
+    Box::pin(works_anew_after(Gone::Erased)).await
+}
+
+#[tokio::test]
+async fn a_new_fork_and_ensemble_run_after_a_lost_key_file() -> TestResult {
+    Box::pin(works_anew_after(Gone::KeyFileLost)).await
 }

@@ -81,7 +81,7 @@ fn content(plan_digest: [u8; 32]) -> ForkContentV1 {
 /// Write the claim's content Event, with `plan_digest`, to its actor root and
 /// answer its reference.
 fn write_content(sources: &mut Sources, plan_digest: [u8; 32]) -> EventRefV1 {
-    let root = actor_results_root(Ulid::from(ACTOR));
+    let root = actor_results_root(Ulid::from(ACTOR), 1);
     let draft = EventDraft::new(
         EntityId::from_ulid(Ulid::from(ENTITY)),
         Kind::new(CONTENT_EVENT_TYPE),
@@ -573,6 +573,7 @@ fn every_room_failure_has_its_answer() {
         ),
         (RoomSourcesErrorV1::NotFound, Ok(HeldMemberV1::Lost)),
         (RoomSourcesErrorV1::Unreadable, Ok(HeldMemberV1::Lost)),
+        (RoomSourcesErrorV1::Erased, Err(WriteRefusalV1::Erased)),
         (
             RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined),
             Err(WriteRefusalV1::Refused),

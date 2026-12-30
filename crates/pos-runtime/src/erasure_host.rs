@@ -12,7 +12,7 @@ pub use consent_revocation::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
 };
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
-pub use person_data::OpenedDataHoldV1;
+pub use person_data::{OpenedDataHoldV1, PersonDataSupportV1};
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 pub use qualified_store::ErasureHostCloseErrorV1;
 #[cfg(target_os = "linux")]
@@ -33,6 +33,7 @@ mod world_replay_read;
 #[cfg(target_os = "linux")]
 pub use local_projection::{LocalErasureClassCountV1, LocalErasureProjectionV1};
 
+use std::sync::atomic::AtomicBool;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use crate::authorization_cache::{AuthorizationCacheKeyV1, AuthorizationCacheV1};
@@ -3039,14 +3040,44 @@ impl ErasureExecutionHostV1 {
             .ok_or(ErasureHostErrorV1::AdapterFailure)
     }
 
+    /// The keyed digest that stands for the plain digest of a room request
+    /// under `person`'s key of `epoch`, or of their highest epoch without one,
+    /// with that key's epoch.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::AccessFrozen`] for a key that is not active, else
+    /// the payload-free error of a key that cannot be used.
+    pub fn room_request_mac(
+        &mut self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), ErasureHostErrorV1> {
+        self.store
+            .host_store()
+            .room_request_mac(person, epoch, digest)
+            .map_store_error()
+    }
+
+    /// What the host's store does with what a person wrote.
+    #[must_use]
+    pub fn person_data_support(&mut self) -> PersonDataSupportV1 {
+        self.store.host_store().person_data_support()
+    }
+
     /// Say that a run now holds opened data of `timeline` in memory, until
     /// the returned value is dropped.
     ///
     /// An erasure that takes the Timeline meanwhile records its person key as
-    /// pending and leaves the key in its key file.
+    /// pending, leaves the key in its key file and sets `stop`, so that the
+    /// run drops the data.
     #[must_use]
-    pub fn hold_opened_data(&self, timeline: TimelineId) -> OpenedDataHoldV1 {
-        self.opened_data.hold(timeline)
+    pub fn hold_opened_data(
+        &self,
+        timeline: TimelineId,
+        stop: Arc<AtomicBool>,
+    ) -> OpenedDataHoldV1 {
+        self.opened_data.hold(timeline, stop)
     }
 
     /// Bind the independently owned consent authority before Gateway commands
@@ -8494,6 +8525,10 @@ mod tests {
     }
 
     impl person_data::PersonDataStoreV1 for FaultStoreV1 {
+        fn person_data_support(&self) -> PersonDataSupportV1 {
+            person_data::PersonDataStoreV1::person_data_support(&self.inner)
+        }
+
         fn hand_person_keys(
             &mut self,
             service: Option<Arc<dyn pos_core::PersonSealPortV1>>,
@@ -8520,6 +8555,41 @@ mod tests {
                 max_rows,
                 max_bytes,
             )
+        }
+
+        fn person_key_epochs(
+            &self,
+        ) -> Result<std::collections::BTreeMap<EntityId, u64>, CoreError> {
+            person_data::PersonDataStoreV1::person_key_epochs(&self.inner)
+        }
+
+        fn timeline_ids_with_name_prefix(
+            &self,
+            permit: &pos_core::HostTimelineReadPermitV1,
+            prefix: &str,
+        ) -> Result<Vec<TimelineId>, CoreError> {
+            person_data::PersonDataStoreV1::timeline_ids_with_name_prefix(
+                &self.inner,
+                permit,
+                prefix,
+            )
+        }
+
+        fn recorded_timeline_owner(
+            &self,
+            permit: &pos_core::HostTimelineReadPermitV1,
+            timeline: TimelineId,
+        ) -> Result<Option<EntityId>, CoreError> {
+            person_data::PersonDataStoreV1::recorded_timeline_owner(&self.inner, permit, timeline)
+        }
+
+        fn room_request_mac(
+            &self,
+            person: EntityId,
+            epoch: Option<u64>,
+            digest: &[u8; 32],
+        ) -> Result<(u64, [u8; 32]), CoreError> {
+            person_data::PersonDataStoreV1::room_request_mac(&self.inner, person, epoch, digest)
         }
     }
 
@@ -11670,6 +11740,27 @@ mod tests {
         fault_store_with_control(fault).0
     }
 
+    #[test]
+    fn fault_store_delegates_the_person_data_reads() -> Result<(), Box<dyn std::error::Error>> {
+        use person_data::PersonDataStoreV1;
+
+        let mut store = fault_store(FaultModeV1::Passthrough);
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        store.bind_erasure_gate(Arc::clone(&gate))?;
+        assert!(PersonDataStoreV1::person_key_epochs(&store)?.is_empty());
+        let permit = gate.host_timeline_read_permit();
+        let named = PersonDataStoreV1::timeline_ids_with_name_prefix(&store, &permit, "kind/")?;
+        assert!(named.is_empty());
+        let unknown = TimelineId::new();
+        let owner = PersonDataStoreV1::recorded_timeline_owner(&store, &permit, unknown)?;
+        assert_eq!(owner, None);
+        let person = EntityId::new();
+        let first = PersonDataStoreV1::room_request_mac(&store, person, None, &[7; 32])?;
+        let again = PersonDataStoreV1::room_request_mac(&store, person, Some(first.0), &[7; 32])?;
+        assert_eq!(first, again);
+        Ok(())
+    }
+
     /// A Local preparation that refuses everything, except that with a
     /// `subject` it names that subject for every actor and holds it.
     #[cfg(target_os = "linux")]
@@ -12050,10 +12141,12 @@ mod tests {
         let store = fault_store(FaultModeV1::Passthrough);
         let host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         let timeline = TimelineId::new();
-        let hold = host.hold_opened_data(timeline);
-        assert!(host.opened_data.holds_any(&[timeline]));
+        let stop = Arc::<AtomicBool>::default();
+        let hold = host.hold_opened_data(timeline, Arc::clone(&stop));
+        assert!(host.opened_data.ask_to_stop(&[timeline]));
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         drop(hold);
-        assert!(!host.opened_data.holds_any(&[timeline]));
+        assert!(!host.opened_data.ask_to_stop(&[timeline]));
         Ok(())
     }
 

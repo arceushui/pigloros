@@ -53,7 +53,10 @@
 //! limited to a Tick budget: it recovers, commits at most that many Ticks,
 //! and pauses with the exact resume point instead of sealing a `CFR1`; the
 //! `CFR1` is sealed only at the horizon or at the first failed Tick, and
-//! equals the unbounded call's result.
+//! equals the unbounded call's result. A step that pauses leaves what it
+//! recovered in a [`CounterfactualSuffixKeptV1`], and the next step goes on
+//! from it instead of recovering again while the receipt, the Fork head and
+//! the epochs are the ones it was built for.
 //!
 //! The dependency record is not part of the chained state: the checkpoints
 //! and `CFR1` depend only on the committed Events. A rejected declaration is
@@ -607,15 +610,18 @@ impl ConcludedV1<'_> {
         finish(&self.context, self.progress, self.failure)
     }
 
-    /// Pause before the horizon, or else seal.
-    fn step(self) -> Result<CounterfactualSuffixStepV1, CounterfactualSuffixErrorV1> {
+    /// Pause before the horizon, keeping the state in `kept`, or else seal.
+    fn step(
+        self,
+        kept: &mut CounterfactualSuffixKeptV1,
+    ) -> Result<CounterfactualSuffixStepV1, CounterfactualSuffixErrorV1> {
         if self.failure.is_none() && self.progress.tick < self.context.plan.horizon_tick {
-            return Ok(CounterfactualSuffixStepV1::Paused(
-                CounterfactualSuffixResumeV1 {
-                    committed_through_tick: self.progress.tick,
-                    committed_head: self.progress.head,
-                },
-            ));
+            let resume = CounterfactualSuffixResumeV1 {
+                committed_through_tick: self.progress.tick,
+                committed_head: self.progress.head,
+            };
+            kept.0 = Some((self.context.receipt, self.progress));
+            return Ok(CounterfactualSuffixStepV1::Paused(resume));
         }
         self.seal().map(CounterfactualSuffixStepV1::Sealed)
     }
@@ -635,6 +641,29 @@ struct SuffixContextV1<'a> {
 impl SuffixContextV1<'_> {
     const fn fork(&self) -> TimelineId {
         self.receipt.generation().fork
+    }
+}
+
+/// What a bounded step rebuilt, kept for the next step of the same
+/// generation.
+///
+/// It holds opened Events, so it lives no longer than the run of the Fork.
+/// The default keeps nothing, and the step rebuilds from the store.
+#[derive(Default)]
+pub struct CounterfactualSuffixKeptV1(Option<(CounterfactualGenerationReceiptV1, ProgressV1)>);
+
+impl CounterfactualSuffixKeptV1 {
+    /// The kept state, if it was built for `receipt` and `basis` still has
+    /// its Fork head and epochs. Nothing is kept afterwards.
+    fn take(
+        &mut self,
+        receipt: &CounterfactualGenerationReceiptV1,
+        basis: &CounterfactualBasisV1,
+    ) -> Option<ProgressV1> {
+        self.0.take().and_then(|(built_for, progress)| {
+            let current = receipt.tick_basis(Seq::from_u64(progress.head));
+            (built_for == *receipt && current == *basis).then_some(progress)
+        })
     }
 }
 
@@ -765,15 +794,16 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, u64::MAX, (stager, values), resolver)
+        let mut kept = CounterfactualSuffixKeptV1::default();
+        self.recompute_dispatch(request, u64::MAX, (stager, values), resolver, &mut kept)
             .and_then(ConcludedV1::seal)
     }
 
     /// [`Self::recompute_suffix`] limited to `tick_budget` Ticks committed by
     /// this call.
     ///
-    /// The call recovers the committed suffix, commits at most `tick_budget`
-    /// of the remaining Ticks, and returns
+    /// The call recovers the committed suffix, or takes it from `kept`,
+    /// commits at most `tick_budget` of the remaining Ticks, and returns
     /// [`CounterfactualSuffixStepV1::Paused`] with the exact resume point when
     /// the horizon is not yet reached and no Tick failed. Calling again with
     /// the same request resumes from the committed Events, so a sequence of
@@ -783,8 +813,12 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     /// generation commits nothing and seals. On a sealed result the `CFR1`
     /// carries `committed_through_tick` and the failure.
     ///
-    /// Every step re-reads the committed suffix, so the total work over
-    /// `k`-Tick steps is quadratic in the suffix length.
+    /// A pause leaves the committed suffix in `kept`. A step goes on from it
+    /// only for the receipt, the Fork head and the epochs it was built for,
+    /// and recovers from the store otherwise, so a step with an empty `kept`
+    /// ends the same way. Without it every step re-reads the committed
+    /// suffix, and the total work over `k`-Tick steps is quadratic in the
+    /// suffix length. A call that fails keeps nothing.
     ///
     /// # Errors
     /// The errors of [`Self::recompute_suffix`].
@@ -795,14 +829,15 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         stager: &mut impl CounterfactualDeclaringTickStagerV1,
         values: &dyn CounterfactualInterventionValueReadPortV1,
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<CounterfactualSuffixStepV1, CounterfactualSuffixErrorV1>
     where
         S: ClassifiedCounterfactualStorePortV1
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, tick_budget.get(), (stager, values), resolver)
-            .and_then(ConcludedV1::step)
+        self.recompute_dispatch(request, tick_budget.get(), (stager, values), resolver, kept)
+            .and_then(|concluded| concluded.step(kept))
     }
 
     /// Select the seam the Fork's declared append authority appends through,
@@ -816,6 +851,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             &'a dyn CounterfactualInterventionValueReadPortV1,
         ),
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
         S: ClassifiedCounterfactualStorePortV1
@@ -833,22 +869,25 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
                 tick_budget,
                 (&mut RecordingSeamV1(stager), values),
                 declared,
+                kept,
             ),
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => {
                 let mut seam = ClassifiedSeamV1::new(stager, resolver, request.plan);
-                self.recompute_suffix_through(request, tick_budget, (&mut seam, values), declared)
+                let seamed = (&mut seam, values);
+                self.recompute_suffix_through(request, tick_budget, seamed, declared, kept)
             }
         }
     }
 
-    /// The one suffix body: recover, then stage and append at most
-    /// `tick_budget` of the remaining Ticks through `seam`.
+    /// The one suffix body: recover or take what `kept` holds, then stage and
+    /// append at most `tick_budget` of the remaining Ticks through `seam`.
     fn recompute_suffix_through<'a, M: TickSeamV1<S>>(
         &mut self,
         request: &CounterfactualSuffixRequestV1<'a>,
         tick_budget: u64,
         (seam, values): (&mut M, &'a dyn CounterfactualInterventionValueReadPortV1),
         declared: StagerDeclarationV1,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
         S: CounterfactualDependencyReadPortV1,
@@ -865,11 +904,12 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             evaluator_identity_digest: request.evaluator_identity_digest,
         };
         let head = basis.fork_logical_head;
-        let mut progress = self.recover(
-            &context,
-            invalidation.commit_seq,
-            head.as_u64(),
-            declared.window,
+        let mut progress = kept.take(&request.receipt, &basis).map_or_else(
+            || {
+                let window = declared.window;
+                self.recover(&context, invalidation.commit_seq, head.as_u64(), window)
+            },
+            Ok,
         )?;
         if progress.tick > plan.horizon_tick {
             return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);

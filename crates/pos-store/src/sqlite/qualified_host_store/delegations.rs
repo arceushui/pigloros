@@ -421,6 +421,40 @@ impl QualifiedHostStoreV1 {
     ) -> Result<crate::StoredRowsPageV1, CoreError> {
         self.call(|store| store.stored_rows_page(timeline, after, max_rows, max_bytes))
     }
+
+    /// [`SqliteStore::person_key_epochs`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn person_key_epochs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<pos_core::EntityId, u64>, CoreError> {
+        self.call(|store| store.person_key_epochs())
+    }
+
+    /// [`SqliteStore::recorded_timeline_owner`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn recorded_timeline_owner(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<pos_core::EntityId>, CoreError> {
+        self.call(|store| store.recorded_timeline_owner(permit, timeline))
+    }
+
+    /// [`SqliteStore::timeline_ids_with_name_prefix`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.call(|store| store.timeline_ids_with_name_prefix(permit, prefix))
+    }
 }
 
 impl pos_core::ConsentGrantAppendPortV1 for QualifiedHostStoreV1 {

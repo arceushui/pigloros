@@ -279,12 +279,23 @@ const fn content_refusal(error: InterventionValuesErrorV1) -> PlanRebuildErrorV1
     }
 }
 
+/// The answer for a room that a plan can't read.
+const fn absent_room_answer(room: RoomSourcesErrorV1) -> FailureAnswerV1 {
+    if matches!(room, RoomSourcesErrorV1::Erased) {
+        INPUT_DELETED
+    } else {
+        INTERNAL
+    }
+}
+
 /// A room lost for good ends the member; every other failure keeps its cause.
 const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
     match error {
         CommitSourcesErrorV1::Room(
-            RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable,
-        ) => PlanRebuildErrorV1::Answer(INTERNAL),
+            room @ (RoomSourcesErrorV1::NotFound
+            | RoomSourcesErrorV1::Unreadable
+            | RoomSourcesErrorV1::Erased),
+        ) => PlanRebuildErrorV1::Answer(absent_room_answer(room)),
         CommitSourcesErrorV1::Room(RoomSourcesErrorV1::Host(error))
         | CommitSourcesErrorV1::Parent(
             ConsentSnapshotReadErrorV1::Host(error) | ConsentSnapshotReadErrorV1::Read(error),
@@ -412,11 +423,22 @@ const fn authority_answer(error: ConsentAuthorityErrorV1) -> ResumeRefusalV1 {
     }
 }
 
+/// How a resume ends for a room that it can't read.
+const fn absent_room_end(room: RoomSourcesErrorV1) -> ResumeRefusalV1 {
+    if matches!(room, RoomSourcesErrorV1::Erased) {
+        ResumeRefusalV1::Claim(ClaimEndV1::InputDeleted)
+    } else {
+        CORRUPT
+    }
+}
+
 /// A lost room ends the claim; only the Fork, parent and content reads say
 /// that an input is erased.
 const fn room_resume(error: RoomSourcesErrorV1) -> ResumeRefusalV1 {
     match error {
-        RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => CORRUPT,
+        room @ (RoomSourcesErrorV1::NotFound
+        | RoomSourcesErrorV1::Unreadable
+        | RoomSourcesErrorV1::Erased) => absent_room_end(room),
         RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => ResumeRefusalV1::Unread,
         RoomSourcesErrorV1::Host(error) => read_answer(refusal_of(error)),
         RoomSourcesErrorV1::Authority(error) => authority_answer(error),

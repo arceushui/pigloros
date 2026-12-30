@@ -22,7 +22,7 @@ use pos_core::{
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
     ResidentKeyStorePortV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
     ResidentPersonErasurePortV1, ResidentRepeatNoteV1, ResidentStartActionsV1,
-    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, TimelineMeta, WallTime,
     ERASURE_MAX_INVENTORY_REQUESTS,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
@@ -1154,6 +1154,29 @@ fn the_view_takes_the_key_service_and_shows_stored_rows() -> TestResult {
     pos_core::ServedPersonKeysPortV1::serve_person_keys(&mut view, None)?;
     let page = view.stored_rows_page(pos_core::TimelineId::new(), None, 1, 1)?;
     assert_eq!((page.next, page.keys.len()), (None, 0));
+    assert!(view.person_key_epochs()?.is_empty());
+    // A permit of another gate reads no names.
+    let permit = pos_core::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
+    assert!(view
+        .timeline_ids_with_name_prefix(&permit, "kind/")
+        .is_err());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_view_reads_the_owner_recorded_for_a_timeline() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let gate = Arc::new(pos_core::ErasureContainmentGateV1::new_test_open());
+    view.bind_erasure_gate(Arc::clone(&gate))?;
+    let person = EntityId::new();
+    let meta = TimelineMeta::root_owned("owned", person);
+    let owned = view.create_timeline_with_meta(meta)?.id();
+    let unowned = view.create_timeline("unowned")?.id();
+    let permit = gate.host_timeline_read_permit();
+    assert_eq!(view.recorded_timeline_owner(&permit, owned)?, Some(person));
+    assert_eq!(view.recorded_timeline_owner(&permit, unowned)?, None);
     view.close()?;
     Ok(())
 }

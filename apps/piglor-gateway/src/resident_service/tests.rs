@@ -3101,6 +3101,8 @@ async fn a_pending_key_of_an_unheld_subject_answers_a_write_with_503() -> TestRe
     Ok(())
 }
 
+mod roots;
+
 /// The counterfactual worker behind the repeat gate.
 mod release;
 mod worker;

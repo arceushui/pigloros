@@ -488,7 +488,8 @@ struct AnswerV1 {
     bound: Option<BoundV1>,
     pins: PinsV1,
     profile: ProfileCheckV1,
-    room: ScenarioRoomDescriptorV1,
+    /// The bound room, none for a room whose content is gone.
+    room: Option<ScenarioRoomDescriptorV1>,
     /// The Plugin registry installed now.
     registry: Arc<PluginRegistry>,
 }
@@ -548,10 +549,10 @@ impl Gateway {
         let covered = self.covers_forks(&permit, ensemble.as_ref());
         // Nothing is fenced from here until the checks are made again.
         drop(permit);
-        let room = self.bound_room(&view).await?;
+        let room = self.bound_room(&view, ensemble.is_some()).await?;
         let (profile, read) = match &ensemble {
             Some(ensemble) => {
-                let society = society_of(&room);
+                let society = room.as_ref().and_then(society_of);
                 let part = self.forks_part(ensemble, covered, request, society, &settings);
                 Box::pin(part).await?
             }
@@ -815,20 +816,26 @@ impl Gateway {
         .await
     }
 
-    /// The room revision the preview is bound to.
+    /// The room revision the preview is bound to. A room whose content is
+    /// gone is none for a read of the preview alone, and ends a read with an
+    /// ensemble as deleted.
     async fn bound_room(
         &self,
         preview: &DecisionPreviewV1,
-    ) -> Result<ScenarioRoomDescriptorV1, EvidenceErrorV1> {
+        with_ensemble: bool,
+    ) -> Result<Option<ScenarioRoomDescriptorV1>, EvidenceErrorV1> {
         let room = preview.claim.request.scenario_room.clone();
         self.evidence_command(move |host| {
-            bound_revision::<RoomStoreErrorV1>(
+            let read = bound_revision::<RoomStoreErrorV1>(
                 host,
                 EntityId::from_ulid(room.id),
                 room.revision.get(),
                 room.digest,
-            )
-            .map_err(|error| room_error(error).into())
+            );
+            match read {
+                Err(RoomStoreErrorV1::Deleted) if !with_ensemble => Ok(None),
+                read => read.map(Some).map_err(|error| room_error(error).into()),
+            }
         })
         .await
     }
@@ -1029,8 +1036,10 @@ fn repeated_json(answer: &AnswerV1) -> Value {
     let (mode_profile, execution_profile) = profiles_json(preview, resource, installed);
     let ensemble_id = answer.bound.map(|bound| bound.ensemble_id);
     let plugins = answer
-        .registry
-        .scenario_room_plugin_evidence_v1(&answer.room);
+        .room
+        .as_ref()
+        .map(|room| answer.registry.scenario_room_plugin_evidence_v1(room))
+        .unwrap_or_default();
     resource_json(&FixedV1 {
         preview_id: preview.preview_id.to_string(),
         generation: preview.state.generation(),

@@ -46,6 +46,7 @@ use crate::{
         rebuild::{ClassifiedClaimV1, HostClaimV1, HostClassificationV1},
         timelines::CounterfactualTimelinesV1,
     },
+    host_timelines::ResultsRootsV1,
     local_erasure_composition::{LocalErasureDriverTaskV1, LocalErasureStartV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
     telemetry::{TaskStateV1, TaskV1, TelemetryV1},
@@ -54,8 +55,10 @@ use crate::{
 
 mod release;
 
-/// The most Ticks one suffix step commits, kept well inside the shutdown deadline.
-const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(15);
+/// The most Ticks one suffix step commits. It holds the store worker for the
+/// whole step, so near the end of the largest Fork it stays well under half a
+/// second, and well inside the shutdown deadline.
+pub(crate) const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(3);
 
 /// The longest wait between two repeats.
 const LONGEST_REPEAT_DELAY: Duration = Duration::from_mins(5);
@@ -261,7 +264,7 @@ pub enum CounterfactualStartErrorV1 {
     /// The host requests Timeline did not read.
     #[error("the counterfactual requests Timeline did not read: {0:?}")]
     Requests(RequestsErrorV1),
-    /// A Fork admission receipt lookup failed.
+    /// A Fork admission receipt lookup or the key rows failed to read.
     #[error("a Fork admission receipt did not read: {0:?}")]
     Lookup(ErasureHostErrorV1),
     /// A read of an open claim was refused at the closed-composition end.
@@ -314,10 +317,11 @@ fn restore_claims(
         host.command_sender()
             .and_then(|mut commands| commands.fork_admission_child(operation))
     })
+    .and_then(|timelines| ResultsRootsV1::of_host(host).map(|roots| (timelines, roots)))
     .map_err(CounterfactualStartErrorV1::Lookup)
-    .map(|mut timelines| {
-        for actor in actors {
-            timelines.insert_actor(actor.inner());
+    .map(|(mut timelines, roots)| {
+        for root in actors.iter().flat_map(|actor| roots.every(*actor)) {
+            timelines.insert_root(root);
         }
         restore_quota(
             host,

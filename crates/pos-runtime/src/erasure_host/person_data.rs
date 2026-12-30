@@ -4,11 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pos_core::{
-    CoreError, EntityId, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PersonSealPortV1,
-    ServedPersonKeysPortV1, TimelineId,
+    CoreError, EntityId, HostTimelineReadPermitV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    PersonSealPortV1, ServedPersonKeysPortV1, TimelineId,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_store::sqlite::qualified_host_store::QualifiedHostStoreV1;
@@ -16,8 +19,34 @@ use pos_store::sqlite::qualified_host_store::QualifiedHostStoreV1;
 use pos_store::StoredRowsPageV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
+/// What a host store does with what a person wrote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersonDataSupportV1 {
+    /// The store writes nothing to disk.
+    InMemory,
+    /// The store writes to disk, sealed under the person's own key.
+    Sealed,
+    /// The store writes to disk and was handed no key service, so it takes no
+    /// person's data.
+    Refused,
+}
+
+impl PersonDataSupportV1 {
+    /// The support of a database whose store has a key service when `served`.
+    const fn of_database(served: bool) -> Self {
+        if served {
+            Self::Sealed
+        } else {
+            Self::Refused
+        }
+    }
+}
+
 /// A host store that holds what people sealed under their own keys.
 pub(super) trait PersonDataStoreV1 {
+    /// What the store does with a person's data.
+    fn person_data_support(&self) -> PersonDataSupportV1;
+
     /// Hand the store the service that holds person keys, none on a host
     /// without a key file.
     fn hand_person_keys(
@@ -36,9 +65,39 @@ pub(super) trait PersonDataStoreV1 {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError>;
+
+    /// The highest data key epoch of every person that has a key row.
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError>;
+
+    /// The Timelines whose name starts with `prefix`, frozen ones included.
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError>;
+
+    /// The owner recorded for `timeline`, also for a frozen one.
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError>;
+
+    /// The keyed digest that stands for a room request's plain digest, and the
+    /// epoch of the key it is made with.
+    fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError>;
 }
 
 impl PersonDataStoreV1 for SqliteStore {
+    fn person_data_support(&self) -> PersonDataSupportV1 {
+        PersonDataSupportV1::of_database(self.person_keys().is_some())
+    }
+
     fn hand_person_keys(
         &mut self,
         service: Option<Arc<dyn PersonSealPortV1>>,
@@ -55,10 +114,43 @@ impl PersonDataStoreV1 for SqliteStore {
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError> {
         self.stored_rows_page(timeline, after, max_rows, max_bytes)
+    }
+
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        self.person_key_epochs()
+    }
+
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.timeline_ids_with_name_prefix(permit, prefix)
+    }
+
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        self.room_request_mac(person, epoch, digest)
     }
 }
 
 impl PersonDataStoreV1 for MemoryStore {
+    fn person_data_support(&self) -> PersonDataSupportV1 {
+        PersonDataSupportV1::InMemory
+    }
+
     fn hand_person_keys(
         &mut self,
         service: Option<Arc<dyn PersonSealPortV1>>,
@@ -75,12 +167,45 @@ impl PersonDataStoreV1 for MemoryStore {
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError> {
         self.stored_rows_page(timeline, after, max_rows, max_bytes)
+    }
+
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        self.person_key_epochs()
+    }
+
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.timeline_ids_with_name_prefix(permit, prefix)
+    }
+
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn room_request_mac(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        self.room_request_mac(person, epoch, digest)
     }
 }
 
 /// The view of an installed owner store takes no key service.
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 impl PersonDataStoreV1 for QualifiedHostStoreV1 {
+    fn person_data_support(&self) -> PersonDataSupportV1 {
+        PersonDataSupportV1::Refused
+    }
+
     fn hand_person_keys(
         &mut self,
         service: Option<Arc<dyn PersonSealPortV1>>,
@@ -101,6 +226,37 @@ impl PersonDataStoreV1 for QualifiedHostStoreV1 {
         max_bytes: usize,
     ) -> Result<StoredRowsPageV1, CoreError> {
         self.stored_rows_page(timeline, after, max_rows, max_bytes)
+    }
+
+    fn person_key_epochs(&self) -> Result<BTreeMap<EntityId, u64>, CoreError> {
+        self.person_key_epochs()
+    }
+
+    fn timeline_ids_with_name_prefix(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        prefix: &str,
+    ) -> Result<Vec<TimelineId>, CoreError> {
+        self.timeline_ids_with_name_prefix(permit, prefix)
+    }
+
+    fn recorded_timeline_owner(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<EntityId>, CoreError> {
+        self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn room_request_mac(
+        &self,
+        _person: EntityId,
+        _epoch: Option<u64>,
+        _digest: &[u8; 32],
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        Err(CoreError::Storage(
+            "the owner store view takes no person key service".to_owned(),
+        ))
     }
 }
 
@@ -157,8 +313,8 @@ pub(super) fn person_keys_destroyed(
         })
 }
 
-/// How many runs hold opened data of each Timeline.
-type HeldTimelinesV1 = BTreeMap<TimelineId, usize>;
+/// The stop flags of the runs that hold opened data of each Timeline.
+type HeldTimelinesV1 = BTreeMap<TimelineId, Vec<Arc<AtomicBool>>>;
 
 /// The Timelines whose opened data a run holds in memory.
 #[derive(Clone, Default)]
@@ -169,27 +325,40 @@ impl OpenedDataHoldsV1 {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Count one more run that holds opened data of `timeline`.
-    pub(super) fn hold(&self, timeline: TimelineId) -> OpenedDataHoldV1 {
-        *self.held().entry(timeline).or_default() += 1;
+    /// Count one more run that holds opened data of `timeline` and stops
+    /// when `stop` is set.
+    pub(super) fn hold(&self, timeline: TimelineId, stop: Arc<AtomicBool>) -> OpenedDataHoldV1 {
+        self.held()
+            .entry(timeline)
+            .or_default()
+            .push(Arc::clone(&stop));
         OpenedDataHoldV1 {
             holds: self.clone(),
             timeline,
+            stop,
         }
     }
 
-    /// Whether a run holds opened data of one of `timelines`.
+    /// Tell every run that holds opened data of one of `timelines` to stop.
+    /// Returns whether there is such a run.
     #[cfg(target_os = "linux")]
-    pub(super) fn holds_any(&self, timelines: &[TimelineId]) -> bool {
+    pub(super) fn ask_to_stop(&self, timelines: &[TimelineId]) -> bool {
         let held = self.held();
-        timelines.iter().any(|timeline| held.contains_key(timeline))
+        let runs = timelines.iter().filter_map(|timeline| held.get(timeline));
+        runs.flatten()
+            .map(|stop| stop.store(true, Ordering::SeqCst))
+            .count()
+            > 0
     }
 
-    fn release(&self, timeline: TimelineId) {
+    fn release(&self, timeline: TimelineId, stop: &Arc<AtomicBool>) {
         let mut held = self.held();
-        let runs = held.remove(&timeline).unwrap_or_default();
-        if runs > 1 {
-            held.insert(timeline, runs - 1);
+        let mut runs = held.remove(&timeline).unwrap_or_default();
+        let position = runs.iter().position(|run| Arc::ptr_eq(run, stop));
+        let released = position.map(|position| runs.swap_remove(position));
+        drop(released);
+        if !runs.is_empty() {
+            held.insert(timeline, runs);
         }
     }
 }
@@ -197,10 +366,12 @@ impl OpenedDataHoldsV1 {
 /// What a run keeps while it has opened data of one Timeline in memory.
 ///
 /// While it lives, an erasure that takes the Timeline records its person key
-/// as pending and leaves the key in its key file. Dropping it releases that.
+/// as pending, leaves the key in its key file and sets the run's stop flag.
+/// Dropping it releases that.
 pub struct OpenedDataHoldV1 {
     holds: OpenedDataHoldsV1,
     timeline: TimelineId,
+    stop: Arc<AtomicBool>,
 }
 
 /// The debug form shows no Timeline.
@@ -214,7 +385,7 @@ impl fmt::Debug for OpenedDataHoldV1 {
 
 impl Drop for OpenedDataHoldV1 {
     fn drop(&mut self) {
-        self.holds.release(self.timeline);
+        self.holds.release(self.timeline, &self.stop);
     }
 }
 
@@ -291,16 +462,19 @@ mod tests {
         let timeline = TimelineId::new();
         let others = [TimelineId::new()];
         let both = [others[0], timeline];
-        assert!(!holds.holds_any(&both));
-        let first = holds.hold(timeline);
-        let second = holds.hold(timeline);
-        assert!(holds.holds_any(&both));
-        assert!(!holds.holds_any(&others));
+        assert!(!holds.ask_to_stop(&both));
+        let stops = [Arc::<AtomicBool>::default(), Arc::default()];
+        let first = holds.hold(timeline, Arc::clone(&stops[0]));
+        let second = holds.hold(timeline, Arc::clone(&stops[1]));
+        assert!(!holds.ask_to_stop(&others));
+        assert!(!stops[0].load(Ordering::SeqCst));
+        assert!(holds.ask_to_stop(&both));
+        assert!(stops.iter().all(|stop| stop.load(Ordering::SeqCst)));
         drop(first);
-        assert!(holds.holds_any(&both));
+        assert!(holds.ask_to_stop(&both));
         assert_eq!(format!("{second:?}"), "OpenedDataHoldV1 { .. }");
         drop(second);
-        assert!(!holds.holds_any(&both));
+        assert!(!holds.ask_to_stop(&both));
     }
 
     #[cfg(target_os = "linux")]
@@ -350,6 +524,17 @@ mod tests {
         store.append(owned, std::slice::from_ref(&draft))?;
         store.hand_person_keys(None)?;
         assert!(store.append(owned, &[draft]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_takes_person_data_only_with_a_key_service() -> Result<(), CoreError> {
+        let memory = MemoryStore::new();
+        assert_eq!(memory.person_data_support(), PersonDataSupportV1::InMemory);
+        let mut database = SqliteStore::open_in_memory()?;
+        assert_eq!(database.person_data_support(), PersonDataSupportV1::Sealed);
+        database.hand_person_keys(None)?;
+        assert_eq!(database.person_data_support(), PersonDataSupportV1::Refused);
         Ok(())
     }
 

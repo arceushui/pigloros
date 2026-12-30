@@ -16,10 +16,14 @@ use std::{
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
 use pos_core::{
-    ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventId,
-    EventStore, GeoLocationAdmissionFenceV1, Kind, OwnTracksEnrollmentRequestV1,
-    OwnTracksEnrollmentStore, PersonEventHeaderV1, PrincipalRefV1, SchemaVersion, Seq, SeqRange,
-    TimelineId, TimelineMeta,
+    local_principal_consent_timeline, CanonicalBytes, ConsentGrantPolicyV1, EntityId,
+    ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventDraft, EventId, EventStore,
+    GeoLocationAdmissionFenceV1, Kind, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
+    PersonEventHeaderV1, PrincipalRefV1, SchemaVersion, Seq, SeqRange, TimelineId, TimelineMeta,
+    EVENT_TYPE_CONSENT_GRANTED_V1,
+};
+use pos_crypto::consent_grant::{
+    consent_purpose_plaintext, ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -98,6 +102,200 @@ const REFUSALS: [&str; 6] = [
     "route=/v1/bridges/owntracks status=503 code=temporarily-unavailable",
     "route=/v1/timelines/{timeline_id}/signals status=503 code=temporarily-unavailable",
 ];
+
+/// What the routes send as a person's content, besides the location.
+const CONTENT: [&str; 14] = [
+    "canary-timeline-name",
+    "canary-signal-subject",
+    "canary_preference_dimension",
+    "canary-option-label",
+    "canary-option-tag",
+    "canary_room_dimension",
+    "canary_derived_dimension",
+    "canary_reused_key_dimension",
+    "canary_stale_dimension",
+    "canary-world-timeline",
+    "canary-action-kind",
+    "canary-rationale",
+    "canary-fork-label",
+    "canary-member-label",
+];
+
+/// The purpose of the consents these Gateways are provisioned with, as it is
+/// encrypted into each grant. A route takes no purpose, and the words a
+/// consent may govern with stand in clear in the authority grants, so the
+/// seeded consents carry their own word.
+fn purpose() -> TestResult<Vec<u8>> {
+    Ok(consent_purpose_plaintext("demo")?)
+}
+
+/// The two coordinates of the reported location's cell, as they are stored.
+fn cell_values() -> TestResult<[[u8; 8]; 2]> {
+    let [latitude, longitude] = LOCATION;
+    let cell = |degrees: &str| -> TestResult<[u8; 8]> {
+        Ok(((degrees.parse::<f64>()? / 0.1).round() * 0.1).to_be_bytes())
+    };
+    Ok([cell(latitude)?, cell(longitude)?])
+}
+
+/// Every content value as bytes, the location among them as it is stored and
+/// as its cell alone.
+fn content() -> TestResult<Vec<Vec<u8>>> {
+    let mut values: Vec<Vec<u8>> = CONTENT.map(|value| value.as_bytes().to_vec()).to_vec();
+    // The cells come first: each is a part of the stored location.
+    values.extend(cell_values()?.map(|cell| cell.to_vec()));
+    values.push(location_cell()?);
+    values.push(purpose()?);
+    Ok(values)
+}
+
+/// The database at `path` with its logs.
+fn database_files(path: &str) -> TestResult<Vec<u8>> {
+    let mut files = fs::read(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        files.extend(fs::read(format!("{path}{suffix}")).unwrap_or_default());
+    }
+    Ok(files)
+}
+
+/// Whether `files` holds `value` in clear, hex or Base64.
+fn holds(files: &[u8], value: &[u8]) -> bool {
+    let found = |files: &[u8], form: &[u8]| files.windows(form.len()).any(|at| at == form);
+    let hex = value.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").ok();
+        hex
+    });
+    found(files, value)
+        || found(&files.to_ascii_lowercase(), hex.as_bytes())
+        || found(files, base64(value).as_bytes())
+}
+
+/// The tables that hold nothing of a person, by the start of their name.
+const UNUSED_TABLES: [&str; 12] = [
+    "adapter_recording_",
+    "artifact_registration",
+    "fork_publication_",
+    "geographic_cell_admission_",
+    "imported_fork_",
+    "local_cut_",
+    "recipient_",
+    "subject_data_append_receipts",
+    "subject_key_deletion_receipts",
+    "subject_key_staging",
+    "world_dependency_branches",
+    "world_key_evidence",
+];
+
+/// Check that no unused table of the database at `path` has a row.
+fn assert_unused_tables_empty(path: &str) -> TestResult {
+    let connection = rusqlite::Connection::open(path)?;
+    let tables = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables {
+        if UNUSED_TABLES.iter().any(|start| table.starts_with(start)) {
+            let rows: i64 =
+                connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(rows, 0, "{table}");
+        }
+    }
+    Ok(())
+}
+
+/// The plain digests of every payload that the database at `path` stores
+/// sealed, which somebody who guesses a payload can compute.
+fn guesses(path: &str) -> TestResult<Vec<[u8; 32]>> {
+    let connection = rusqlite::Connection::open(path)?;
+    let stored = connection
+        .prepare("SELECT payload FROM events")?
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let mut guesses = Vec::new();
+    for timeline in store.list_timelines()? {
+        for event in store.read(timeline.id(), SeqRange::all())? {
+            let payload = event.payload.as_slice();
+            if !stored.contains(payload) {
+                guesses.push(*blake3::hash(payload).as_bytes());
+            }
+        }
+    }
+    Ok(guesses)
+}
+
+/// Check that the database at `path` holds no content value and no plain
+/// digest of one, in any form, and that no unused table has a row.
+fn assert_sealed(path: &str) -> TestResult {
+    let files = database_files(path)?;
+    for value in content()? {
+        let clear = String::from_utf8_lossy(&value);
+        assert!(!holds(&files, &value), "{clear} is stored in {path}");
+        let digest = blake3::hash(&value);
+        assert!(
+            !holds(&files, digest.as_bytes()),
+            "a digest of {clear} is stored in {path}"
+        );
+    }
+    for digest in guesses(path)? {
+        assert!(
+            !holds(&files, &digest),
+            "a payload digest is stored in {path}"
+        );
+    }
+    assert_unused_tables_empty(path)
+}
+
+/// Check that the consent grants of the database at `path` hold their purpose
+/// under a person key.
+fn assert_purpose_under_a_person_key(path: &str) -> TestResult {
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let consents = store.read(local_principal_consent_timeline(), SeqRange::all())?;
+    let grants: Vec<_> = consents
+        .into_iter()
+        .filter(|event| event.event_type.as_str() == EVENT_TYPE_CONSENT_GRANTED_V1)
+        .collect();
+    assert!(!grants.is_empty());
+    for grant in grants {
+        let grant = ConsentGrantPayloadV1::from_bytes(grant.payload.as_slice())?;
+        assert!(matches!(
+            grant.encrypted_purpose(),
+            ConsentPurposeCiphertextV1::Person(_)
+        ));
+    }
+    Ok(())
+}
+
+/// The check finds each content value where nothing seals it: on a Timeline
+/// that nobody owns.
+#[test]
+fn the_database_check_finds_a_value_that_is_stored_in_clear() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let mut store = SqliteStore::open(&path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let timeline = store.create_timeline("unowned")?;
+    for value in content()? {
+        assert!(!holds(&database_files(&path)?, &value));
+        let draft = EventDraft::new(
+            EntityId::new(),
+            Kind::new("canary.event"),
+            CanonicalBytes::from_vec(value.clone()),
+        );
+        store.append(timeline.id(), &[draft])?;
+        assert!(holds(&database_files(&path)?, &value));
+    }
+    for cell in cell_values()? {
+        assert!(holds(&location_cell()?, &cell));
+    }
+    assert!(holds(b"63616E617279", b"canary"));
+    assert!(holds(base64(b"canary").as_bytes(), b"canary"));
+    Ok(())
+}
 
 /// The unpadded standard Base64 of `bytes`.
 fn base64(bytes: &[u8]) -> String {
@@ -589,9 +787,12 @@ async fn world_canaries(telemetry: &TelemetryV1) -> TestResult<String> {
     action["payload"]["action_kind"] = json!("canary-action-kind");
     let (status, _) = post(&app, &actions, "canary-refused-key", &action).await?;
     assert!(status.is_client_error());
-    assert_named(&path, "canary-world-timeline")?;
+    // The answer carries the client's name; the store keeps a fixed one.
+    assert_eq!(member(&created, "name")?, "canary-world-timeline");
+    assert_named(&path, "client")?;
     drop(app);
     drop(gateway);
+    assert_sealed(&path)?;
     Ok(timeline)
 }
 
@@ -684,6 +885,8 @@ async fn preview_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     drop((app, plain));
     drop(seamed);
     drop(served);
+    assert_sealed(&store_path(&directory)?)?;
+    assert_purpose_under_a_person_key(&store_path(&directory)?)?;
     Ok(ids)
 }
 
@@ -904,6 +1107,7 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     .await?;
     drop(app);
     drop(gateway);
+    assert_sealed(&path)?;
     Ok(vec![timeline.to_string(), entity.to_string()])
 }
 
@@ -1013,7 +1217,8 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     identifiers.push(room_canaries(served, &consent).await?);
     identifiers.extend(subject_canaries(served, &consent).await?);
     refused_canaries(&app).await?;
-    assert_named(&world.fixture.path, "canary-timeline-name")?;
+    // The store keeps a fixed name for a client's Timeline.
+    assert_named(&world.fixture.path, "client")?;
     identifiers.push(world_canaries(&telemetry).await?);
     identifiers.extend(preview_canaries(&telemetry).await?);
     identifiers.extend(owntracks_canaries(&telemetry).await?);
@@ -1047,8 +1252,13 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     let written = fs::read_to_string(&file)?;
     assert_outputs([&log.text(), &ready], &identifiers, &telemetry);
     assert_outputs([&log.text(), &written], &identifiers, &telemetry);
+    for output in [&log.text(), &ready, &written] {
+        assert_absent(output, &purpose()?);
+    }
     drop(app);
     drop(gateway);
+    assert_sealed(&world.fixture.path)?;
+    assert_purpose_under_a_person_key(&world.fixture.path)?;
     drop(world);
     Ok(())
 }

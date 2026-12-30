@@ -147,6 +147,15 @@ fn an_owned_timeline_needs_the_store_identity_and_the_key_rows() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn damaged_key_rows_name_no_current_epoch() -> TestResult {
+    let store = open()?;
+    store.conn.execute_batch(
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (0, x'01', x'00')",
+    )?;
+    stored(store.person_key_epochs())
+}
+
 /// Stop the database at its first progress check in `read`, then at its second,
 /// and so on. A read that was stopped fails or answers in full.
 fn stopped_at_every_step(

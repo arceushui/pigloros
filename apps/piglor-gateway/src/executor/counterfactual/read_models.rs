@@ -36,7 +36,7 @@ use super::{
         ConditionV1, CounterfactualKindV1, FailureV1, MemberResultV1, MemberStateV1, ParentCutV1,
         RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
     },
-    timelines::{actor_results_root, CounterfactualTimelinesV1},
+    timelines::CounterfactualTimelinesV1,
     worker::ensemble_state,
 };
 use crate::{
@@ -405,6 +405,22 @@ fn check_timelines(
     Ok(missing)
 }
 
+/// The content on the root that the claim names, none when the store has no
+/// such Timeline or no content there.
+fn claim_content(
+    host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
+    record: &ClaimRecordV1,
+) -> Result<Option<StoredContentV1>, CounterfactualReadErrorV1> {
+    let root = TimelineId::from_ulid(record.request_content_ref.timeline_id);
+    records(host, root).and_then(|recorded| {
+        match recorded.then(|| stored_content(host, entity, record)) {
+            None | Some(Err(CommitErrorV1::Internal)) => Ok(None),
+            Some(content) => Ok(content.map(Some)?),
+        }
+    })
+}
+
 fn locate(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
@@ -418,15 +434,7 @@ fn locate(
     if matches!(&marker, Ok(Some(marker)) if says_erased(marker)) {
         return Err(CounterfactualReadErrorV1::Deleted);
     }
-    let content = if records(host, actor_results_root(record.actor_entity_id))? {
-        match stored_content(host, event.entity, &record) {
-            Ok(content) => Some(content),
-            Err(CommitErrorV1::Internal) => None,
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        None
-    };
+    let content = claim_content(host, event.entity, &record)?;
     Ok(LocatedV1 {
         claim_digest: *blake3::hash(event.payload.as_slice()).as_bytes(),
         entity: event.entity,
@@ -536,7 +544,7 @@ fn member_results(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
 ) -> Result<BTreeMap<u8, MemberResultV1>, CounterfactualReadErrorV1> {
-    let root = actor_results_root(claim.record.actor_entity_id);
+    let root = TimelineId::from_ulid(claim.record.request_content_ref.timeline_id);
     let events = read_actor_root(host, root).map_err(CommitErrorV1::from)?;
     let results = claim_results(&events, claim).ok_or(CounterfactualReadErrorV1::Corrupt)?;
     let mut members = BTreeMap::new();
@@ -902,8 +910,8 @@ fn read_resource(
     })
 }
 
-/// A room that no longer reads as the claim names it is lost. Its read says
-/// nothing about an erasure.
+/// A room whose content is gone is deleted; one that no longer reads as the
+/// claim names it is lost.
 pub(crate) fn room_error(error: RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
     match error {
         RoomStoreErrorV1::Store(CoreError::ConsentAuthority(error)) => {
@@ -912,7 +920,15 @@ pub(crate) fn room_error(error: RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
         RoomStoreErrorV1::Store(error) => {
             CounterfactualReadErrorV1::Host(ErasureHostErrorV1::from(&error))
         }
-        _ => CounterfactualReadErrorV1::Corrupt,
+        other => unnamed_room(&other),
+    }
+}
+
+const fn unnamed_room(error: &RoomStoreErrorV1) -> CounterfactualReadErrorV1 {
+    if matches!(error, RoomStoreErrorV1::Deleted) {
+        CounterfactualReadErrorV1::Deleted
+    } else {
+        CounterfactualReadErrorV1::Corrupt
     }
 }
 

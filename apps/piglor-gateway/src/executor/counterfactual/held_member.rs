@@ -143,12 +143,20 @@ pub(super) fn check_erasure(
 const fn room_answer(error: RoomSourcesErrorV1) -> Result<HeldMemberV1, WriteRefusalV1> {
     match error {
         RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => Ok(HeldMemberV1::Lost),
+        error => Err(room_refusal(error)),
+    }
+}
+
+/// The refusal for a room read that doesn't say the member is lost.
+const fn room_refusal(error: RoomSourcesErrorV1) -> WriteRefusalV1 {
+    match error {
+        RoomSourcesErrorV1::Erased => WriteRefusalV1::Erased,
         // Only the Fork and parent checks say that an input is erased.
         RoomSourcesErrorV1::Authority(_)
-        | RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => {
-            Err(WriteRefusalV1::Refused)
-        }
-        RoomSourcesErrorV1::Host(error) => Err(refusal_of(error)),
+        | RoomSourcesErrorV1::NotFound
+        | RoomSourcesErrorV1::Unreadable
+        | RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => WriteRefusalV1::Refused,
+        RoomSourcesErrorV1::Host(error) => refusal_of(error),
     }
 }
 

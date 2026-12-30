@@ -237,6 +237,13 @@ impl OperationSpecV1 for ReadOptionSpecOperation {
 pub struct AdmittedActorV1(EntityId);
 
 impl AdmittedActorV1 {
+    /// An actor as a decision would have admitted it, for tests that create
+    /// an owned Timeline without a request.
+    #[cfg(test)]
+    pub(crate) const fn admitted_in_test(actor: EntityId) -> Self {
+        Self(actor)
+    }
+
     /// The admitted actor's entity.
     #[must_use]
     pub const fn entity_id(self) -> EntityId {

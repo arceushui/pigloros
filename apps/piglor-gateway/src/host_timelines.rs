@@ -19,23 +19,72 @@
 //! `provision-local-erasure` writes it, whose unit conflicts with `serve`,
 //! so the set cannot change while the Gateway serves.
 
-use pos_core::{fixed_host_timelines, ErasureHostErrorV1, TimelineId};
+use std::collections::BTreeMap;
+
+use pos_core::{fixed_host_timelines, EntityId, ErasureHostErrorV1, TimelineId};
 use pos_runtime::ErasureExecutionHostV1;
 use ulid::Ulid;
 
 const ACTOR_ROOT_CONTEXT: &str = "pigloros gateway counterfactual results v1";
 
-/// The `counterfactual-results` root Timeline of one actor.
+/// The `counterfactual-results` root Timeline of one actor under one key epoch.
 ///
 /// It is no host Timeline: the actor owns it. Its identity is derived here,
 /// outside the counterfactual executor, because every build leaves it out of
-/// an export's `events` members.
+/// an export's `events` members. Each epoch of the actor's key has its own
+/// root, since an erasure or a lost key closes the older one for good.
 #[must_use]
-pub fn actor_results_root(actor: Ulid) -> TimelineId {
-    let key = blake3::derive_key(ACTOR_ROOT_CONTEXT, &actor.to_bytes());
+pub fn actor_results_root(actor: Ulid, epoch: u64) -> TimelineId {
+    let mut material = [0; 24];
+    material[..16].copy_from_slice(&actor.to_bytes());
+    material[16..].copy_from_slice(&epoch.to_be_bytes());
+    let key = blake3::derive_key(ACTOR_ROOT_CONTEXT, &material);
     let mut id = [0; 16];
     id.copy_from_slice(&key[..16]);
     TimelineId::from_ulid(Ulid::from_bytes(id))
+}
+
+/// The results roots of every actor, as the key epochs of one store command
+/// give them.
+///
+/// An actor has one root for each epoch from 1 to the current one, which is
+/// the highest epoch of their key rows, or 1 before their first key.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ResultsRootsV1 {
+    epochs: BTreeMap<EntityId, u64>,
+}
+
+impl ResultsRootsV1 {
+    /// The roots as the store that `host` owns has them now.
+    ///
+    /// # Errors
+    /// Returns the payload-free host error of unreadable key rows.
+    pub(crate) fn of_host(host: &mut ErasureExecutionHostV1) -> Result<Self, ErasureHostErrorV1> {
+        host.read_sender()
+            .and_then(|mut reads| reads.person_key_epochs())
+            .map(|epochs| Self { epochs })
+    }
+
+    /// The current key epoch of `actor`.
+    pub(crate) fn current_epoch(&self, actor: EntityId) -> u64 {
+        self.epochs.get(&actor).copied().unwrap_or(1)
+    }
+
+    /// The root that new results of `actor` are written to.
+    pub(crate) fn current(&self, actor: EntityId) -> TimelineId {
+        actor_results_root(actor.inner(), self.current_epoch(actor))
+    }
+
+    /// Every root of `actor`, the oldest epoch first.
+    pub(crate) fn every(&self, actor: EntityId) -> impl Iterator<Item = TimelineId> + use<> {
+        (1..=self.current_epoch(actor)).map(move |epoch| actor_results_root(actor.inner(), epoch))
+    }
+
+    /// Whether `timeline` is a results root of `actor`, of any epoch up to
+    /// the current one.
+    pub(crate) fn is_results_root(&self, actor: EntityId, timeline: TimelineId) -> bool {
+        self.every(actor).any(|root| root == timeline)
+    }
 }
 
 /// The host Timelines of one store.
@@ -80,8 +129,10 @@ impl HostTimelinesV1 {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::HostTimelinesV1;
-    use pos_core::TimelineId;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{actor_results_root, HostTimelinesV1, ResultsRootsV1};
+    use pos_core::{EntityId, TimelineId};
 
     /// Every listed root is a host Timeline and nothing else is, with and
     /// without an Erasure Host Timeline.
@@ -98,5 +149,35 @@ mod tests {
             assert!(!host_timelines.contains(TimelineId::new()));
         }
         assert!(!HostTimelinesV1::new(None).contains(erasure_host));
+    }
+
+    /// An actor has one root for each epoch from 1 to the current one, each
+    /// its own, and no other Timeline or actor shares it.
+    #[test]
+    fn every_epoch_up_to_the_current_one_has_its_own_root() {
+        let (actor, other) = (EntityId::new(), EntityId::new());
+        let roots = ResultsRootsV1 {
+            epochs: BTreeMap::from([(actor, 3)]),
+        };
+        let expected = [1, 2, 3].map(|epoch| actor_results_root(actor.inner(), epoch));
+        assert_eq!(expected.into_iter().collect::<BTreeSet<_>>().len(), 3);
+        assert_eq!(roots.current_epoch(actor), 3);
+        assert_eq!(roots.current(actor), expected[2]);
+        assert_eq!(roots.every(actor).collect::<Vec<_>>(), expected);
+        assert!(expected
+            .iter()
+            .all(|root| roots.is_results_root(actor, *root)));
+        assert!(!roots.is_results_root(actor, actor_results_root(actor.inner(), 4)));
+        assert!(!roots.is_results_root(actor, TimelineId::new()));
+        assert!(!roots.is_results_root(other, expected[0]));
+    }
+
+    /// Before the first key an actor has the root of epoch 1 alone.
+    #[test]
+    fn an_actor_without_a_key_has_the_first_epoch_root() {
+        let actor = EntityId::new();
+        let roots = ResultsRootsV1::default();
+        assert_eq!(roots.current(actor), actor_results_root(actor.inner(), 1));
+        assert_eq!(roots.every(actor).count(), 1);
     }
 }

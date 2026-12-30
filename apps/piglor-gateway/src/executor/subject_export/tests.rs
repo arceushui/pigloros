@@ -31,6 +31,7 @@ use serde::Serialize;
 use ulid::Ulid;
 
 use super::*;
+use crate::host_timelines::actor_results_root;
 use crate::{
     executor::counterfactual::records::{
         ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1, ForkProvenanceV1,
@@ -885,7 +886,12 @@ fn a_timeline_frozen_after_the_cut_is_built_as_a_frozen_member() {
     host.freeze_timeline_for_test(root);
     let limits = ExportLimitsV1::SERVED;
     let mut budget = export_budget(&limits, Instant::now());
-    let member = build_timeline_member(&mut host, actor, &meta, 1, &mut budget, &limits).must();
+    let roots = ResultsRootsV1::default();
+    let subject = ExportSubjectV1 {
+        actor,
+        roots: &roots,
+    };
+    let member = build_timeline_member(&mut host, subject, &meta, 1, &mut budget, &limits).must();
     assert_eq!(member.row.fact, SubjectExportMemberFactV1::TimelineFrozen);
     assert!(member.bytes.is_none());
 }
@@ -4089,4 +4095,72 @@ fn geographic_evidence_hides_a_sqlite_ensemble_member() {
     .must();
     let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
     check_hidden_results_root(host, actor);
+}
+
+/// Rooms are owned Timelines that an export leaves out by their name, a frozen
+/// one included.
+#[test]
+fn an_export_leaves_rooms_out() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let owned_as = |host: &mut ErasureExecutionHostV1, name: &str| {
+        host.command_sender()
+            .must()
+            .create_owned_timeline(name, actor)
+            .must()
+            .id()
+    };
+    owned_as(&mut host, "scenario-room/open");
+    let frozen = owned_as(&mut host, "scenario-room/frozen");
+    host.freeze_timeline_for_test(frozen);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let admitted = admitted_export(&mut host, actor, "k-1", EVENTS, &admission);
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(root, 1, true)]
+    );
+}
+
+/// An export made under an earlier key epoch still reads, degraded, and a
+/// later one pins the current results root and lists no other one.
+fn check_export_across_key_epochs(include: ExportIncludeV1) {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    host.assign_test_person_key(actor).must();
+    let old = recorded_results_root(&mut host, actor);
+    seed_records(&mut host, old);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let before = admitted_export(&mut host, actor, "k-1", include, &admission);
+    host.freeze_timeline_for_test(old);
+    host.destroy_test_person_key(actor).must();
+    host.renew_test_person_key(actor).must();
+    let current = actor_results_root(actor.inner(), 2);
+    host.command_sender()
+        .must()
+        .create_owned_root_with_id(current, "counterfactual-results", actor)
+        .must();
+    seed_records(&mut host, current);
+    let after = admitted_export(&mut host, actor, "k-2", include, &admission);
+    assert_eq!(
+        after.claim.timelines,
+        [pinned_export_timeline(current, 3, true)]
+    );
+    let page = export_ok(read_export_page(&mut host, actor, before.export_id, None)).must();
+    assert_eq!(page.lifecycle, SubjectExportLifecycleV1::Degraded);
+    assert!(page.members.iter().any(|member| member.content.is_none()));
+    assert_eq!(
+        refusal_text(member_bytes_of(&mut host, actor, before.export_id, 1)),
+        "MemberDeleted"
+    );
+}
+
+#[test]
+fn an_ensemble_export_reads_after_a_new_key_epoch() {
+    check_export_across_key_epochs(ENSEMBLE_ONLY);
+}
+
+#[test]
+fn a_whole_export_reads_after_a_new_key_epoch() {
+    check_export_across_key_epochs(EVERY_CLASS);
 }
