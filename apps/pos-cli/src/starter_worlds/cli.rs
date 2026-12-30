@@ -134,11 +134,8 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn take_value<'a>(args: &'a [String], index: &mut usize) -> Result<&'a str, Box<dyn Error>> {
-    *index += 1;
-    args.get(*index)
-        .map(String::as_str)
-        .ok_or_else(|| USAGE.into())
+fn take_value<'a>(iter: &mut std::slice::Iter<'a, String>) -> Result<&'a str, Box<dyn Error>> {
+    iter.next().map(String::as_str).ok_or_else(|| USAGE.into())
 }
 
 struct BindCliArgs<'a> {
@@ -155,21 +152,20 @@ fn parse_bind_args(args: &[String]) -> Result<BindCliArgs<'_>, Box<dyn Error>> {
     let mut session_path: Option<&str> = None;
     let mut context_path: Option<&str> = None;
     let mut options = BindOptions::default();
-    let mut index = 0;
-    while index < rest.len() {
-        match rest[index].as_str() {
-            "--session" => session_path = Some(take_value(rest, &mut index)?),
-            "--context" => context_path = Some(take_value(rest, &mut index)?),
-            "--actor" => options.actor_entity_id = Some(take_value(rest, &mut index)?.to_owned()),
-            "--consent" => options.consent_ref = Some(take_value(rest, &mut index)?.to_owned()),
+    let mut iter = rest.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--session" => session_path = Some(take_value(&mut iter)?),
+            "--context" => context_path = Some(take_value(&mut iter)?),
+            "--actor" => options.actor_entity_id = Some(take_value(&mut iter)?.to_owned()),
+            "--consent" => options.consent_ref = Some(take_value(&mut iter)?.to_owned()),
             "--world-body" => {
-                options.world_body_id = Some(take_value(rest, &mut index)?.to_owned());
+                options.world_body_id = Some(take_value(&mut iter)?.to_owned());
             }
             "--require-export-consent" => options.require_export_permitted = true,
             "--strict-single-consent" => options.strict_single_consent = true,
             _ => return Err(USAGE.into()),
         }
-        index += 1;
     }
     let (Some(session_file), Some(context_file)) = (session_path, context_path) else {
         return Err(USAGE.into());
