@@ -79,6 +79,7 @@ fn drive_to_quarantine(
     fixture: &mut Fixture,
     driver: &mut CeremonyDriver,
     refused: &mut bool,
+    wait: fn(&mut Fixture, &CeremonyDriver),
 ) -> Result<Verified, BridgeError> {
     loop {
         let step = {
@@ -88,7 +89,7 @@ fn drive_to_quarantine(
             };
             let mut env = StepEnv {
                 surface: &mut surface,
-                clock: &SystemClock,
+                clock: &fixture.clock,
                 loopback: &mut fixture.loopback,
                 store: &mut fixture.store,
             };
@@ -101,7 +102,10 @@ fn drive_to_quarantine(
                     UnavailableCode::InterfaceUnavailable,
                 ))
             }
-            Step::Pending => readiness::pump_retaining(&fixture.surface),
+            Step::Pending => {
+                readiness::pump_retaining(&fixture.surface);
+                wait(fixture, driver);
+            }
         }
     }
 }
@@ -242,22 +246,31 @@ fn run_case(
     inject: bool,
 ) -> crate::ProcessExitState {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(
+    let mut fixture = Fixture::new_stepped(
         runtime,
         root,
         number,
         FixtureProfile::SuccessfulGetReleaseDelay,
     );
     let _zero = ZeroWitness::arm();
-    let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), Instant::now());
+    let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.now());
     let mut refused = false;
-    let result = drive_to_quarantine(&mut fixture, &mut driver, &mut refused);
+    let result = drive_to_quarantine(
+        &mut fixture,
+        &mut driver,
+        &mut refused,
+        Fixture::advance_case,
+    );
     assert_eq!(
         result,
         Err(BridgeError::Quarantine(
             QuarantineCode::ControllerCloseFailed,
         )),
         "modeled close refusal did not quarantine"
+    );
+    assert!(
+        fixture.release_expired,
+        "the held page answered the release request"
     );
     let wiped = driver.request_clear()
         && driver.prf().iter().all(|byte| *byte == 0)
@@ -340,6 +353,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+    use std::time::Duration;
 
     // Delegates to the same real fixture store shared with Surface. Only the
     // explicitly selected list call is refused; this is a model of port error.
@@ -379,9 +393,13 @@ mod tests {
         fail_at: &AtomicUsize,
     ) {
         let ceremony = CeremonyId::from_bytes([240; 16]);
-        let mut driver = readiness::new_driver(ceremony, Instant::now());
+        let mut driver = readiness::new_driver(ceremony, fixture.now());
         let mut refused = false;
-        let result = drive_to_quarantine(fixture, &mut driver, &mut refused);
+        // The modeled page never loads, so each wait is one step of its
+        // readiness window.
+        let result = drive_to_quarantine(fixture, &mut driver, &mut refused, |fixture, _| {
+            fixture.clock.advance(Duration::from_millis(100));
+        });
         assert_eq!(
             result,
             Err(BridgeError::Quarantine(
@@ -604,7 +622,12 @@ mod tests {
         let calls = model.calls.borrow().clone();
         let mut refused = false;
         assert_eq!(
-            drive_to_quarantine(&mut fixture, &mut driver, &mut refused),
+            drive_to_quarantine(
+                &mut fixture,
+                &mut driver,
+                &mut refused,
+                Fixture::advance_case,
+            ),
             Err(BridgeError::Unavailable(
                 UnavailableCode::InterfaceUnavailable
             ))

@@ -58,7 +58,10 @@ pub(super) fn fixture(
     surface.set_deadline(deadline);
     Ok((
         Fixture {
-            stepped: FakeClock::start(),
+            clock: FakeClock::start(),
+            reply_seen: 0,
+            ceiling: None,
+            release_expired: false,
             number: MODEL_CASE,
             profile: FixtureProfile::Pending,
             surface,

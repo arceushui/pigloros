@@ -355,6 +355,21 @@ function ownerProtocol(credentials, nativePort) {
     var actual = new Uint8Array(value), expected = new Uint8Array(bytes(hex));
     return actual.length === expected.length && actual.every(function (byte, index) { return byte === expected[index]; });
   }
+  var delivered = null;
+  function holdingPort() {
+    var port = window.chrome && window.chrome.webview;
+    if (!port) { return null; }
+    return {
+      releaseBuffer: function (buffer) { port.releaseBuffer(buffer); },
+      addEventListener: function (name, listener) {
+        port.addEventListener(name, function (event) {
+          var buffer = event.getBuffer();
+          if (event.additionalData.role === "reply") { delivered = buffer; }
+          listener({ additionalData: event.additionalData, getBuffer: function () { return buffer; } });
+        });
+      }
+    };
+  }
   function unsupported() { return Promise.reject(new DOMException("Sealed Get fixture", "NotSupportedError")); }
   function get(options) {
     var key = options.publicKey;
@@ -371,9 +386,12 @@ function ownerProtocol(credentials, nativePort) {
           signature: bytes("304502210096b465c7a45219bb105c5798ff3ae1a2a801d148329125f6cdecfa9248e5850302202f80a52796426884aeb5f10d587b66b258bee4d95e0217f15e8ed34d1c790ea6"),
           userHandle: bytes("0404040404040404040404040404040404040404040404040404040404040404")
         }, getClientExtensionResults: function () {
+          var reply = delivered;
           queueMicrotask(function () {
-            var until = performance.now() + 2500;
-            while (performance.now() < until) { /* declared release delay */ }
+            var payload = new Int32Array(reply, 64, 1);
+            var hung = performance.now() + 300000;
+            while (Atomics.load(payload, 0) !== 0 && performance.now() < hung) { /* declared release delay */ }
+            window.chrome.webview.releaseBuffer(reply);
           });
           return { prf: { results: { first: bytes("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf") } } };
         } });
@@ -383,7 +401,7 @@ function ownerProtocol(credentials, nativePort) {
     });
   }
   ownerProtocol({ create: unsupported, get: get },
-    function () { return window.chrome && window.chrome.webview; });
+    holdingPort);
 })();
 
 </script>

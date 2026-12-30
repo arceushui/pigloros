@@ -129,15 +129,42 @@ def successful_get_bootstrap(pause: str = "none") -> str:
     auth = digest(b"localhost") + b"\x05\x00\x00\x00\x01"
     r, s = ecdsa_signature_values(auth + digest(client))
     signature = ecdsa_der_signature(r, min(s, N - s))
-    # One adversarial variant holds the next task after READY for release expiry;
-    # the other holds this getter after the core's real WRITING CAS, before bytes
-    # are encoded. Neither changes core bytes, host clocks, or normal G3 delivery.
+    # One adversarial variant holds the page after READY until the host wipes the
+    # reply, so the release window expires on a live page however slow the host
+    # is. It then drops the reply buffer, so it never rewrites the header. The
+    # time bound only ends a hung case. The other variant holds this getter after
+    # the core's real WRITING CAS, before bytes are encoded. Neither changes core
+    # bytes, host clocks, or normal G3 delivery.
+    prelude = ""
+    native = "function () { return window.chrome && window.chrome.webview; }"
+    if pause == "release":
+        prelude = (
+            "  var delivered = null;\n"
+            "  function holdingPort() {\n"
+            "    var port = window.chrome && window.chrome.webview;\n"
+            "    if (!port) { return null; }\n"
+            "    return {\n"
+            "      releaseBuffer: function (buffer) { port.releaseBuffer(buffer); },\n"
+            "      addEventListener: function (name, listener) {\n"
+            "        port.addEventListener(name, function (event) {\n"
+            "          var buffer = event.getBuffer();\n"
+            "          if (event.additionalData.role === \"reply\") { delivered = buffer; }\n"
+            "          listener({ additionalData: event.additionalData, getBuffer: function () { return buffer; } });\n"
+            "        });\n"
+            "      }\n"
+            "    };\n"
+            "  }\n"
+        )
+        native = "holdingPort"
     stalls = {
         "none": "",
         "release": (
+            "          var reply = delivered;\n"
             "          queueMicrotask(function () {\n"
-            "            var until = performance.now() + 2500;\n"
-            "            while (performance.now() < until) { /* declared release delay */ }\n"
+            "            var payload = new Int32Array(reply, 64, 1);\n"
+            "            var hung = performance.now() + 300000;\n"
+            "            while (Atomics.load(payload, 0) !== 0 && performance.now() < hung) { /* declared release delay */ }\n"
+            "            window.chrome.webview.releaseBuffer(reply);\n"
             "          });\n"
         ),
         "writing": (
@@ -154,7 +181,8 @@ def successful_get_bootstrap(pause: str = "none") -> str:
         "    var actual = new Uint8Array(value), expected = new Uint8Array(bytes(hex));\n"
         "    return actual.length === expected.length && actual.every(function (byte, index) { return byte === expected[index]; });\n"
         "  }\n"
-        "  function unsupported() { return Promise.reject(new DOMException(\"Sealed Get fixture\", \"NotSupportedError\")); }\n"
+        + prelude
+        + "  function unsupported() { return Promise.reject(new DOMException(\"Sealed Get fixture\", \"NotSupportedError\")); }\n"
         "  function get(options) {\n"
         "    var key = options.publicKey;\n"
         f"    if (key.rpId !== \"localhost\" || !equal(key.challenge, \"{challenge.hex()}\") ||\n"
@@ -179,7 +207,7 @@ def successful_get_bootstrap(pause: str = "none") -> str:
         "    });\n"
         "  }\n"
         "  ownerProtocol({ create: unsupported, get: get },\n"
-        "    function () { return window.chrome && window.chrome.webview; });\n"
+        f"    {native});\n"
         "})();\n"
     )
 

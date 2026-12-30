@@ -59,8 +59,8 @@
       "response_sha256": "2d6ec8f2525fb96f018a6db3c8e196d2e0de6074b2920213c97877570eb08333"
     },
     "successful_get_release_delay": {
-      "html_sha256": "1d09cd8be58999eaec6b3d602873c0ec52c01db407a82faac424cde1a48076e1",
-      "response_sha256": "813eb44809e9a5b14b78a4e9c3295a717aa0b7e82b22681b04a1753eb4c9a70d"
+      "html_sha256": "0f53a843004fe73e87a7a0585d1a9d711fef8c72eefad5e679570e7df34b57cd",
+      "response_sha256": "c3d699d408b115cae1823bfabebfddfea67b071a4a898580443c5fd0f4dc3a1a"
     },
     "successful_get_writing_delay": {
       "html_sha256": "835d8dcc1fb948e541e4c05bed41ef528adbf6dbc9c48ef09e5f07a5a8f35b65",

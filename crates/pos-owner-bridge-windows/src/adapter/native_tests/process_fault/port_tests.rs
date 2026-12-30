@@ -238,10 +238,7 @@ fn consuming_port_preserves_successful_cas_when_fault_authority_has_expired() ->
     let _port = crate::Native::fixed_port_fixture();
     let root = FixtureRoot::new()?;
     let (mut fixture, model) = fixture(&root)?;
-    let receipt = Instant::now()
-        .checked_sub(pos_owner_bridge::ceremony::timing::INTERACTION)
-        .ok_or("modeled receipt precedes monotonic clock origin")?;
-    let deadline = super::interaction_deadline(fixture.deadline, receipt);
+    let deadline = Instant::now();
     {
         let mut port = ConsumingPort {
             inner: RefCell::new(&mut fixture.surface),
@@ -262,7 +259,6 @@ fn consuming_port_preserves_successful_cas_when_fault_authority_has_expired() ->
             reached: RefCell::new(false),
         };
         post_ready_reply(&mut port, &model)?;
-        assert!(Instant::now() >= deadline);
         assert_eq!(
             port.reply_compare_exchange(ControlState::Ready as u32, ControlState::Consuming as u32),
             Ok(true)

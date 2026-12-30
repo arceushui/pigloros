@@ -39,8 +39,9 @@ pub enum FixtureProfile {
     /// Fixed public test-key assertion for the native Get plan, resolved after 100 ms.
     /// Exercises successful protocol completion; no real authenticator is used.
     SuccessfulGet,
-    /// The same assertion, with a declared 2.5 s page stall after `READY`.
-    /// Exercises release expiry and host zeroization of a nonzero reply.
+    /// The same assertion, with the page held after `READY` until the host wipes
+    /// the reply. Exercises release expiry and host zeroization of a nonzero
+    /// reply.
     SuccessfulGetReleaseDelay,
     /// Hold the getter for 1.5 s after the core enters `WRITING`, before encoding.
     /// Adversarial fault scheduling; never part of normal G3 delivery.
