@@ -106,7 +106,10 @@ fn release_of(deployment: &Deployment) -> ReplayReleaseV1 {
     let profiles = profiles.ok_or("nothing was composed").must();
     ReplayReleaseV1 {
         release: profiles.replay_release().ok_or("no Replay profile").must(),
-        operator_key: profiles.replay_operator_key().ok_or("no operator key").must(),
+        operator_key: profiles
+            .replay_operator_key()
+            .ok_or("no operator key")
+            .must(),
     }
 }
 
@@ -120,7 +123,9 @@ impl Lab {
         drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
         let actor = EntityId::new();
         host.assign_test_person_key(actor).must();
-        let signer = serve_export_signer(&mut host, true, None).must().map(Arc::new);
+        let signer = serve_export_signer(&mut host, true, None)
+            .must()
+            .map(Arc::new);
         let deployment = Deployment::provisioned(LOCAL).must();
         Self {
             host,
@@ -346,12 +351,11 @@ fn an_export_that_changed_is_input_changed_on_both_stores() {
         let mut lab = Lab::new(config);
         let id = lab.admitted();
         let events = exports_events(&mut lab.host).must();
-        let seal_id =
-            decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
-                .must()
-                .seal_id
-                .ok_or("no seal")
-                .must();
+        let seal_id = decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
+            .must()
+            .seal_id
+            .ok_or("no seal")
+            .must();
         let permit = ExportSealErasureHostV1::new().authorize_erasure(seal_id);
         lab.host
             .command_sender()
