@@ -27,6 +27,7 @@ mod counterfactual_dependency_record_parity_public;
 mod counterfactual_frontier_artifacts_public;
 mod counterfactual_intervention_public;
 mod counterfactual_plan_public;
+mod counterfactual_replicate_artifacts_public;
 mod counterfactual_result_public;
 mod counterfactual_store_port_parity_public;
 mod execution_profile_public;
