@@ -758,6 +758,9 @@ fn the_history_digest_is_never_disclosed() {
         principal_id: PRINCIPAL,
         actor: lab.actor,
     };
+    let seal = rebuild_replay_export(&mut lab.host, query, &ExportLimitsV1::SERVED, Instant::now())
+        .must()
+        .seal(&mut lab.host)
         .must()
         .ok_or("no seal")
         .must();
