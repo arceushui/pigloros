@@ -3564,12 +3564,12 @@ fn a_corrupt_stored_tick_is_not_a_last_committed_tick() {
 fn a_moved_edge_block_of_an_owned_timeline_reads_back_as_corrupt_state() {
     let consumer = coord(FIRST_TICK, "a", 201);
     let sources: Vec<Hash> = (1..=512).map(indexed_hash).collect();
-    let consumed = sources
+    let edge_rows = sources
         .iter()
         .map(|source| edge(&consumer, &coord_at(0, "s", 0, *source)))
         .collect();
     let node = provisional(consumer, sources);
-    let record = record_of(FIRST_TICK, vec![node], consumed);
+    let record = record_of(FIRST_TICK, vec![node], edge_rows);
 
     let directory = ok(tempdir());
     let path = directory.path().join("owned.db");
@@ -3583,10 +3583,10 @@ fn a_moved_edge_block_of_an_owned_timeline_reads_back_as_corrupt_state() {
     commit_recorded(&mut store, fork, &record);
     assert_eq!(recorded_rows(&path, fork), [1, 1, 2]);
     let scope = fork_scope(fork, 1);
-    let stored = ok(collect_rows(scope, 256, |page| {
+    let read_back = ok(collect_rows(scope, 256, |page| {
         store.read_dependency_edges(page)
     }));
-    assert_eq!(stored, record.edges());
+    assert_eq!(read_back, record.edges());
     drop(store);
 
     assert_ok(execute(
