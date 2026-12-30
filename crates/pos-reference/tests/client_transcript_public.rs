@@ -371,6 +371,7 @@ fn each_limit_admits_its_value_and_refuses_one_more() -> TestResult {
         assert_eq!(verdict(vec![get(&target, page(&[]))])?.0, expected);
     }
 
+    assert_eq!(MAX_BODY_BYTES, 8_388_608);
     for (bytes, expected) in [(MAX_BODY_BYTES, "pass"), (MAX_BODY_BYTES + 1, OVER_LIMIT)] {
         let mut one = health();
         one["answer"]["body"] = json!("20".repeat(bytes));
@@ -1838,5 +1839,36 @@ fn the_command_names_its_verdict_by_its_exit_code() -> TestResult {
         run(&[&contract_file, &rules_file, &passing, folder])?,
         (Some(3), "error output-unwritable\n".to_owned())
     );
+    Ok(())
+}
+
+#[test]
+fn the_command_reads_each_input_of_exactly_its_largest_size() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = |name: &str, bytes: &[u8], length: usize| -> TestResult<_> {
+        let path = directory.path().join(name);
+        let mut padded = bytes.to_vec();
+        padded.resize(length.max(bytes.len()), b' ');
+        fs::write(&path, padded)?;
+        Ok(path)
+    };
+    let contract = file("contract.json", CONTRACT, 0)?;
+    let rules = file("rules.json", RULES, 0)?;
+    let transcript = file("transcript.json", TRANSCRIPT, 0)?;
+    let largest_contract = file("largest-contract.json", CONTRACT, 8_388_608)?;
+    let largest_rules = file("largest-rules.json", RULES, 1_048_576)?;
+    let largest_transcript = file("largest.json", TRANSCRIPT, MAX_TRANSCRIPT_BYTES)?;
+    let written = directory.path().join("outcome");
+    for inputs in [
+        [&largest_contract, &rules, &transcript],
+        [&contract, &largest_rules, &transcript],
+        [&contract, &rules, &largest_transcript],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pos-reference-transcript"))
+            .args(inputs)
+            .arg(&written)
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{inputs:?}");
+    }
     Ok(())
 }
