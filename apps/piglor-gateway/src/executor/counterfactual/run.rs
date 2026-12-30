@@ -13,6 +13,10 @@
 //! new dry run. Each engine outcome maps to one [`StepFailureV1`]: `Retry`
 //! always repeats the same step, `Restart` starts a new attempt from the
 //! guarded read, and a pending commit known not to have landed restarts.
+//!
+//! The recorded-graph check reads at most a bounded number of rows in one
+//! call, so it takes one call for each part of a large graph and keeps what it
+//! read in a [`RecordedGraphProgressV1`].
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -24,7 +28,7 @@ use pos_conformance::counterfactual::result::{
 };
 use pos_conformance::UnknownEdgePolicyV1;
 use pos_core::{
-    ConsentCapabilityToken, ConsentError, ConsentGate, CoreError,
+    ConsentCapabilityToken, ConsentError, ConsentGate, CoreError, CounterfactualBasisV1,
     CounterfactualDependencyReadPortV1, CounterfactualFactsV1, CounterfactualGenerationReceiptV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, DependencyEdgeRecordV1,
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
@@ -47,12 +51,13 @@ use pos_runtime::counterfactual::host_ports::{
 };
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::suffix::{
-    CounterfactualSuffixErrorV1, CounterfactualSuffixFailureV1, CounterfactualSuffixRequestV1,
-    CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1, CounterfactualSuffixStepV1,
+    CounterfactualSuffixErrorV1, CounterfactualSuffixFailureV1, CounterfactualSuffixKeptV1,
+    CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
+    CounterfactualSuffixStepV1,
 };
 use pos_runtime::{CounterfactualInterventionValueReadPortV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
-use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
+use pos_time::counterfactual::frontier_source::{RecordedFrontierSourceV1, RecordedGraphScanV1};
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
 
@@ -66,6 +71,51 @@ pub(super) const PREFIX_READ_BOUNDS: EventReadBounds = EventReadBounds::new_with
     PREFIX_EVENTS,
     PREFIX_TOTAL_BYTES,
 );
+
+/// The most rows one command of the recorded-graph check reads: a larger page
+/// holds the store worker too long for the largest Fork.
+const GRAPH_CHECK_ROWS: usize = 1_024;
+
+/// The recorded-graph check of a sealed generation between two of its calls.
+pub struct RecordedGraphProgressV1 {
+    /// The most rows that one call reads.
+    pub(super) step_rows: usize,
+    /// The basis of the first call and the graph read since, while the check
+    /// isn't finished.
+    open: Option<(CounterfactualBasisV1, RecordedGraphScanV1)>,
+}
+
+impl RecordedGraphProgressV1 {
+    /// Keep the scan of a check that hasn't finished.
+    fn keep_unfinished(
+        &mut self,
+        checked: Result<bool, StepFailureV1>,
+        basis: CounterfactualBasisV1,
+        scan: RecordedGraphScanV1,
+    ) {
+        if checked != Ok(true) {
+            self.open = Some((basis, scan));
+        }
+    }
+}
+
+/// Whether the recorded digest is the published one, which it must be.
+fn published_digest(recorded: [u8; 32], published: Hash) -> Result<bool, StepFailureV1> {
+    if Hash::from_bytes(recorded) == published {
+        Ok(true)
+    } else {
+        Err(StepFailureV1::Terminal(INCOMPLETE))
+    }
+}
+
+impl Default for RecordedGraphProgressV1 {
+    fn default() -> Self {
+        Self {
+            step_rows: GRAPH_CHECK_ROWS,
+            open: None,
+        }
+    }
+}
 
 /// The registry consent gate of one Fork run.
 ///
@@ -841,39 +891,100 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// digest the Fork's persisted basis published, once the suffix has sealed
     /// a `Completed` result.
     ///
+    /// One call reads a part of the graph. Returns whether the whole graph was
+    /// checked; until then the next call goes on from `progress`, also after a
+    /// failed call.
+    ///
     /// # Errors
     /// Returns the step failure of a store error of the basis read or the
     /// recorded read, and `counterfactual-incomplete` for any other error of
-    /// the recorded read or when the recorded digest differs from the
-    /// published one.
+    /// the recorded read, when the recorded digest differs from the published
+    /// one, or when the basis changed since the first call.
     pub fn verify_recorded_graph<
         P: CounterfactualStorePortV1 + CounterfactualDependencyReadPortV1 + ?Sized,
     >(
         &self,
         ports: &P,
+        progress: &mut RecordedGraphProgressV1,
+    ) -> Result<bool, StepFailureV1> {
+        let (basis, mut scan) = self.open_check(ports, progress)?;
+        let checked = self.checked_part(ports, &basis, &mut scan);
+        progress.keep_unfinished(checked, basis, scan);
+        checked
+    }
+
+    /// The basis and graph of the check that `progress` holds, else those of a
+    /// new one.
+    fn open_check<P: CounterfactualStorePortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        progress: &mut RecordedGraphProgressV1,
+    ) -> Result<(CounterfactualBasisV1, RecordedGraphScanV1), StepFailureV1> {
+        match progress.open.take() {
+            Some(open) => Ok(open),
+            None => Ok((
+                self.current_basis(ports)?,
+                RecordedGraphScanV1::new(progress.step_rows),
+            )),
+        }
+    }
+
+    /// Read the next part of the graph and, once it is whole, compare the
+    /// basis with the one of the first part.
+    fn checked_part<P: CounterfactualStorePortV1 + CounterfactualDependencyReadPortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        basis: &CounterfactualBasisV1,
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<bool, StepFailureV1> {
+        let published = basis.facts.dependency_graph_digest;
+        self.verify_digest(ports, published, scan).and_then(|done| {
+            if done {
+                self.unchanged_basis(ports, basis)?;
+            }
+            Ok(done)
+        })
+    }
+
+    fn current_basis<P: CounterfactualStorePortV1 + ?Sized>(
+        &self,
+        ports: &P,
+    ) -> Result<CounterfactualBasisV1, StepFailureV1> {
+        Ok(CounterfactualStorePortV1::current_counterfactual_basis(
+            ports,
+            self.request.fork,
+        )?)
+    }
+
+    /// The Fork's head, generation and published digest are still those of
+    /// `first`.
+    fn unchanged_basis<P: CounterfactualStorePortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        first: &CounterfactualBasisV1,
     ) -> Result<(), StepFailureV1> {
-        let basis =
-            CounterfactualStorePortV1::current_counterfactual_basis(ports, self.request.fork)?;
-        self.verify_digest(ports, basis.facts.dependency_graph_digest)
+        let last = self.current_basis(ports)?;
+        let same = last.fork_logical_head == first.fork_logical_head
+            && last.generation == first.generation
+            && last.facts.dependency_graph_digest == first.facts.dependency_graph_digest;
+        same.then_some(())
+            .ok_or(StepFailureV1::Terminal(INCOMPLETE))
     }
 
     fn verify_digest<P: CounterfactualDependencyReadPortV1 + ?Sized>(
         &self,
         ports: &P,
         published: Hash,
-    ) -> Result<(), StepFailureV1> {
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<bool, StepFailureV1> {
         let recorded = RecordedFrontierSourceV1::new(
             ReadView(ports),
             first_generation(self.request.fork),
             self.bounds,
         )
-        .recorded_graph_digest(self.request.plan)
+        .scan_recorded_graph(self.request.plan, scan)
         .map_err(|error| recorded_read_failure(&error))?;
-        if Hash::from_bytes(recorded) == published {
-            Ok(())
-        } else {
-            Err(StepFailureV1::Terminal(INCOMPLETE))
-        }
+        recorded.map_or(Ok(false), |digest| published_digest(digest, published))
     }
 
     /// Commit at most `tick_budget` more Ticks of an admitted generation.
@@ -881,6 +992,10 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// A sealed result that records a failed Tick is returned as
     /// [`SuffixProgressV1::Failed`], with that Tick's step failure and the
     /// sealed result.
+    ///
+    /// The step goes on from what `kept` holds, when it was built for this
+    /// receipt, Fork head and epochs, and leaves there what the next step
+    /// needs.
     ///
     /// `registry` must already be restored over the parent prefix with
     /// `restore_driver_state`; otherwise a pass with a subscribing Driver is
@@ -896,6 +1011,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
         values: &dyn CounterfactualInterventionValueReadPortV1,
+        kept: &mut CounterfactualSuffixKeptV1,
     ) -> Result<SuffixProgressV1, StepFailureV1> {
         let plan = self.request.plan;
         let mut stager = registry_stager(&*ports, registry, plan, self.request.fork)?;
@@ -912,6 +1028,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
             &mut stager,
             values,
             &mut GenericForksOnlyV1,
+            kept,
         )?;
         suffix_progress(step)
     }

@@ -55,6 +55,52 @@ impl PersonColumnV1 {
     }
 }
 
+/// What encrypts the values of one column under one person key. Making it
+/// derives the column's key, so one serves every value that a command seals.
+pub struct PersonColumnSealerV1 {
+    /// Boxed, so that moving the sealer copies no key that zeroizing misses.
+    derived: Box<ContentKey>,
+    nonce: [u8; 12],
+    associated_data: Vec<u8>,
+}
+
+impl PersonColumnSealerV1 {
+    /// The sealer of `column` under `key`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::InvalidField`] for a nil person (3) or
+    /// epoch zero (5), and [`PersonRecordErrorV1::EncryptionFailed`].
+    pub fn new(key: PersonKeyV1<'_>, column: PersonColumnV1) -> Result<Self, PersonRecordErrorV1> {
+        key.check()?;
+        let associated_data = column_fields(key, column);
+        let nonce = column_nonce(&associated_data);
+        column_key(key, column, &associated_data).map(|derived| Self {
+            derived: Box::new(derived),
+            nonce,
+            associated_data,
+        })
+    }
+
+    /// Encrypts one value. Equal values give equal bytes.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::EncryptionFailed`].
+    pub fn seal(
+        &self,
+        value: &[u8; PERSON_COLUMN_BYTES],
+    ) -> Result<[u8; SEALED_PERSON_COLUMN_BYTES], PersonRecordErrorV1> {
+        let mut sealed = [0; SEALED_PERSON_COLUMN_BYTES];
+        sealed[..PERSON_COLUMN_BYTES].copy_from_slice(value);
+        let body = &mut sealed[..PERSON_COLUMN_BYTES];
+        aes_gcm_siv_seal(&self.derived.0, &self.nonce, &self.associated_data, body)
+            .ok_or(PersonRecordErrorV1::EncryptionFailed)
+            .map(|tag| {
+                sealed[PERSON_COLUMN_BYTES..].copy_from_slice(&tag);
+                sealed
+            })
+    }
+}
+
 /// Encrypts one column value. Equal values of one person, epoch and column give
 /// equal bytes.
 ///
@@ -66,21 +112,7 @@ pub fn seal_person_column(
     column: PersonColumnV1,
     value: &[u8; PERSON_COLUMN_BYTES],
 ) -> Result<[u8; SEALED_PERSON_COLUMN_BYTES], PersonRecordErrorV1> {
-    key.check()?;
-    let mut sealed = [0; SEALED_PERSON_COLUMN_BYTES];
-    sealed[..PERSON_COLUMN_BYTES].copy_from_slice(value);
-    let associated_data = column_fields(key, column);
-    column_key(key, column, &associated_data)
-        .and_then(|derived| {
-            let nonce = column_nonce(&associated_data);
-            let body = &mut sealed[..PERSON_COLUMN_BYTES];
-            aes_gcm_siv_seal(&derived.0, &nonce, &associated_data, body)
-                .ok_or(PersonRecordErrorV1::EncryptionFailed)
-        })
-        .map(|tag| {
-            sealed[PERSON_COLUMN_BYTES..].copy_from_slice(&tag);
-            sealed
-        })
+    PersonColumnSealerV1::new(key, column).and_then(|sealer| sealer.seal(value))
 }
 
 /// Opens one stored column value.

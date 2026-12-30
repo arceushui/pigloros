@@ -79,9 +79,9 @@ pub enum RoomParticipantsV1 {
 /// and every other failure may pass.
 const fn room_unread(error: RoomSourcesErrorV1) -> Result<RoomParticipantsV1, WriteRefusalV1> {
     match error {
-        RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => {
-            Ok(RoomParticipantsV1::Unavailable)
-        }
+        RoomSourcesErrorV1::NotFound
+        | RoomSourcesErrorV1::Unreadable
+        | RoomSourcesErrorV1::Erased => Ok(RoomParticipantsV1::Unavailable),
         RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale) => {
             Err(WriteRefusalV1::Stale)
         }

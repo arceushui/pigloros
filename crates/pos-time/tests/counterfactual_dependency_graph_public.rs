@@ -768,6 +768,26 @@ fn rejects_unknown_edges_under_every_policy() -> TestResult {
     Ok(())
 }
 
+/// The unknown edge reported is first by its whole consumer, not by its place.
+#[test]
+fn reports_the_unknown_edge_that_is_first_by_coordinate() -> TestResult {
+    let mut fixture = graph()?;
+    let listed_first = node(20, 9, "ui", [0x99; 32], DependencyClassV1::PresentationOnly);
+    let mut reported = listed_first.clone();
+    reported.node.schema_id -= 1;
+    let edges = [
+        edge(&listed_first, &fixture.nodes[FIXED]),
+        edge(&reported, &fixture.nodes[EXOGENOUS]),
+    ];
+    let expected = boxed_edge(&edges[1]);
+    fixture.edges.extend(edges);
+    assert_eq!(
+        validate(fixture).map(drop),
+        Err(GraphError::UnknownDependencyEdge(expected))
+    );
+    Ok(())
+}
+
 #[test]
 fn enforces_edge_class_rules() -> TestResult {
     let mut mismatched = graph()?;

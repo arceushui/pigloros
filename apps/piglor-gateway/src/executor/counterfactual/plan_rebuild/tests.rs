@@ -378,7 +378,7 @@ impl Fixture {
             Kind::new(CONTENT_EVENT_TYPE),
             CanonicalBytes::from_vec(must(content.to_payload())),
         );
-        let root = actor_results_root(Ulid::from(ACTOR));
+        let root = actor_results_root(Ulid::from(ACTOR), 1);
         let mut commands = must(self.sources.host.command_sender());
         let appended = must(commands.append(root, &[draft]));
         let event = must(appended.first().ok_or("no content Event"));
@@ -622,6 +622,7 @@ fn each_refused_read_of_a_committed_member_has_its_answer() {
     let rooms = [
         (RoomSourcesErrorV1::NotFound, CORRUPT),
         (RoomSourcesErrorV1::Unreadable, CORRUPT),
+        (RoomSourcesErrorV1::Erased, deleted),
         (
             RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
             ResumeRefusalV1::Unread,
@@ -930,7 +931,7 @@ fn a_missing_or_foreign_content_record_is_internal() {
 #[test]
 fn an_erased_actor_root_deletes_the_input() {
     let mut fixture = Fixture::fork();
-    let root = actor_results_root(Ulid::from(ACTOR));
+    let root = actor_results_root(Ulid::from(ACTOR), 1);
     fixture.sources.host.freeze_timeline_for_test(root);
     assert_eq!(
         fixture.refused(0, &[]),
@@ -986,6 +987,10 @@ fn every_room_and_parent_failure_has_its_answer() {
     let cases = [
         (room(RoomSourcesErrorV1::NotFound), internal),
         (room(RoomSourcesErrorV1::Unreadable), internal),
+        (
+            room(RoomSourcesErrorV1::Erased),
+            PlanRebuildErrorV1::Answer(INPUT_DELETED),
+        ),
         (
             room(RoomSourcesErrorV1::Host(frozen)),
             PlanRebuildErrorV1::Host(frozen),

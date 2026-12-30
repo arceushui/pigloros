@@ -767,6 +767,20 @@ pub(crate) fn subject_scope_row_with_flags(
     })
 }
 
+/// The ids of the `timelines` whose name starts with `prefix`.
+pub(crate) fn timeline_ids_named_from<'a>(
+    timelines: impl Iterator<Item = &'a pos_core::Timeline>,
+    prefix: &str,
+) -> Vec<TimelineId> {
+    timelines
+        .filter(|timeline| {
+            let name = timeline.meta.name.as_deref();
+            name.is_some_and(|name| name.starts_with(prefix))
+        })
+        .map(pos_core::Timeline::id)
+        .collect()
+}
+
 /// Accept a host Timeline read permit only from the gate a store is bound to.
 pub(crate) fn ensure_host_timeline_read_permit(
     gate: Option<&std::sync::Arc<pos_core::ErasureContainmentGateV1>>,

@@ -32,6 +32,7 @@ fn host(bound: bool) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error
 
 fn admission() -> Result<RoomAdmissionV1, ulid::DecodeError> {
     Ok(RoomAdmissionV1 {
+        actor: None,
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: Some(entity(GOVERNANCE)?),
         max_events: 16,
@@ -241,6 +242,27 @@ fn a_room_is_created_retried_derived_and_read() -> TestResult {
 }
 
 #[test]
+fn a_repeat_under_a_makers_lost_key_is_deleted_for_the_maker_only() -> TestResult {
+    let mut host = host(true)?;
+    let maker = entity(PERSONA)?;
+    let made_by = |actor| {
+        admission().map(|admission| RoomAdmissionV1 {
+            actor: Some(actor),
+            ..admission
+        })
+    };
+    let own = made_by(maker)?;
+    ok(create(&mut host, 1, 1, 5, &own)?)?;
+    host.assign_test_person_key(maker)
+        .and_then(|()| host.destroy_test_person_key(maker))
+        .map_err(|error| format!("{error:?}"))?;
+    let other = made_by(EntityId::new())?;
+    assert_eq!(refusal(create(&mut host, 1, 1, 5, &other)?), "NotFound");
+    assert_eq!(refusal(create(&mut host, 1, 1, 5, &own)?), "Deleted");
+    Ok(())
+}
+
+#[test]
 fn a_claim_finishes_its_interrupted_room() -> TestResult {
     let mut host = host(true)?;
     let admission = admission()?;
@@ -257,6 +279,7 @@ fn a_claim_finishes_its_interrupted_room() -> TestResult {
     let timeline = ok(create_root(
         &mut host,
         &room_timeline_name(room),
+        admission.actor,
         &admission,
     ))?;
     let finished = ok(create(&mut host, 2, 2, 2, &admission)?)?;
@@ -398,7 +421,7 @@ fn every_ceiling_refuses_before_the_claim() -> TestResult {
         ClaimPlace::Requests,
         |_| Ok(()),
     ))?;
-    drop(ok(create_root(&mut host, "other", &two))?);
+    drop(ok(create_root(&mut host, "other", None, &two))?);
     // The claim already exists, so its retry runs no headroom check and
     // meets the ceiling when it creates the room's Timeline.
     assert_eq!(

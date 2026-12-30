@@ -361,7 +361,7 @@ async fn the_session_actors_root_is_hidden_without_a_claim() {
     assert!(!actors.is_empty());
     gateway.authorization = Some(Arc::new(authorization));
     for actor in actors {
-        assert!(gateway.hidden_from_clients(actor_results_root(actor.inner())));
+        assert!(gateway.hidden_from_clients(actor_results_root(actor.inner(), 1)));
     }
     assert!(!gateway.hidden_from_clients(TimelineId::new()));
     drop(gateway);
@@ -380,8 +380,30 @@ async fn the_rebuild_records_the_root_of_every_granted_actor() {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(root)
     };
-    let mut roots = actors.iter().map(|actor| actor_results_root(actor.inner()));
+    let mut roots = actors
+        .iter()
+        .map(|actor| actor_results_root(actor.inner(), 1));
     assert!(roots.all(holds));
+    must(gateway.shutdown().await);
+    drop(gateway);
+}
+
+#[tokio::test]
+async fn the_rebuild_records_the_root_of_every_key_epoch() {
+    let authorization = pinned_consented();
+    let actors = authorization.granted_actors();
+    let actor = must(actors.first().copied().ok_or("no granted actor"));
+    let mut host = open_host(StoreConfig::Memory);
+    must(host.assign_test_person_key(actor));
+    must(host.destroy_test_person_key(actor));
+    must(host.renew_test_person_key(actor));
+    let mut gateway = harness(host);
+    gateway.authorization = Some(Arc::new(authorization));
+    drop(must(rebuild(&gateway).await));
+    for epoch in [1, 2] {
+        let root = actor_results_root(actor.inner(), epoch);
+        assert!(gateway.hidden_from_clients(root), "{epoch}");
+    }
     must(gateway.shutdown().await);
     drop(gateway);
 }

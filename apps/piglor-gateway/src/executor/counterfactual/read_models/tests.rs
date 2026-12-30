@@ -9,7 +9,10 @@ use super::*;
 use crate::executor::counterfactual::{
     claim_records::{ClaimRefV1, RESULT_EVENT_TYPE},
     commit::{
-        sources::tests::{must, parent, Sources},
+        sources::{
+            tests::{must, parent, Sources},
+            RoomSourcesErrorV1,
+        },
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
     held_member::tests::{
@@ -28,6 +31,7 @@ use crate::executor::counterfactual::{
     },
     worker::ClaimEndV1,
 };
+use crate::host_timelines::actor_results_root;
 
 const ACTOR: u128 = 0x52;
 const PRINCIPAL: u128 = 3;
@@ -46,7 +50,7 @@ fn entity() -> EntityId {
 }
 
 fn root() -> TimelineId {
-    actor_results_root(Ulid::from(ACTOR))
+    actor_results_root(Ulid::from(ACTOR), 1)
 }
 
 fn cut() -> ParentCutV1 {
@@ -1395,7 +1399,7 @@ fn a_claim_without_an_actor_root_is_corrupt() {
     let fixture = Fixture::edited(StoreConfig::Memory, &content, |record| {
         let actor = Ulid::from(0x99_u128);
         record.actor_entity_id = actor;
-        record.request_content_ref.timeline_id = actor_results_root(actor).inner();
+        record.request_content_ref.timeline_id = actor_results_root(actor, 1).inner();
     });
     assert_corrupt(fixture);
 }
@@ -1456,14 +1460,14 @@ fn a_lost_room_is_corrupt_for_a_fork_and_not_read_for_an_ensemble() {
     assert_eq!(read, Ok(LifecycleV1::Admitted));
 }
 
-/// The host's Timeline listing leaves a frozen room out, so it reads as a lost
-/// one and says nothing about an erasure.
+/// An erasure of its maker freezes a room, so its claim reads as deleted.
 #[test]
-fn a_frozen_room_is_lost_and_no_erasure() {
-    let fixture = Fixture::fork();
+fn a_frozen_room_reads_as_deleted() {
+    let mut fixture = Fixture::fork();
     let room = fixture.sources.room_timeline;
     fixture.sources.host.freeze_timeline_for_test(room);
-    assert_corrupt(fixture);
+    let read = fixture.read_fork().err();
+    assert_eq!(read, Some(CounterfactualReadErrorV1::Deleted));
 }
 
 #[test]
@@ -1610,6 +1614,14 @@ fn a_room_read_keeps_the_cause_that_may_pass() {
     assert_eq!(
         room_error(RoomStoreErrorV1::NotFound),
         CounterfactualReadErrorV1::Corrupt
+    );
+    assert_eq!(
+        room_error(RoomStoreErrorV1::Deleted),
+        CounterfactualReadErrorV1::Deleted
+    );
+    assert_eq!(
+        RoomSourcesErrorV1::from(RoomStoreErrorV1::Deleted),
+        RoomSourcesErrorV1::Erased
     );
 }
 

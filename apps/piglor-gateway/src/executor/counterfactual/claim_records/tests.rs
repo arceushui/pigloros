@@ -15,6 +15,7 @@ use crate::executor::counterfactual::{
         InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
     },
 };
+use crate::host_timelines::actor_results_root;
 
 const ROOMY: u64 = 10_000;
 const ACTOR: u128 = 0x52;
@@ -40,7 +41,7 @@ fn entity() -> EntityId {
 }
 
 fn root() -> TimelineId {
-    actor_results_root(Ulid::from(ACTOR))
+    actor_results_root(Ulid::from(ACTOR), 1)
 }
 
 fn content() -> ForkContentV1 {

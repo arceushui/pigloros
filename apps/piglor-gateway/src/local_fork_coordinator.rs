@@ -2064,7 +2064,7 @@ mod tests {
             .counterfactual
             .write()
             .map_err(|_| io::Error::other("counterfactual set poisoned"))?;
-        set.insert_actor(actor);
+        set.insert_root(actor_results_root(actor, 1));
         set.insert_member(ulid::Ulid::from_bytes([8; 16]), 0, member);
         drop(set);
         Ok(())
@@ -2090,7 +2090,7 @@ mod tests {
         assert_eq!(response_code(&fixture.submit(bind_request(110), 110)?), 0);
         let actor = ulid::Ulid::from_bytes([7; 16]);
         let member = TimelineId::new();
-        let parents = [actor_results_root(actor), member];
+        let parents = [actor_results_root(actor, 1), member];
         create_fork_parents(&mut fixture, parents)?;
         record_counterfactual_parents(&fixture, actor, member)?;
         assert_fork_parents_absent(&mut fixture, parents)

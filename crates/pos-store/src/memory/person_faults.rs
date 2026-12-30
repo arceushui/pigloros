@@ -45,6 +45,7 @@ fn a_damaged_key_row_refuses_what_needs_the_key() -> TestResult {
         store.append(root, &[note()]).map(drop),
         store.read(root, SeqRange::all()).map(drop),
         store.list_timelines().map(drop),
+        store.person_key_epochs().map(drop),
     ] {
         assert!(matches!(refused, Err(CoreError::Storage(_))), "{refused:?}");
     }

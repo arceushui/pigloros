@@ -519,7 +519,7 @@ fn fork_cases(report: &mut Report, person: &Person) -> Outcome<Rows> {
     );
     for (name, limit) in [
         ("3 Preview evidence of the largest Fork", 1_250),
-        ("6 One 16-Tick step near the end of that Fork", 500),
+        ("6 One 4-Tick step near the end of that Fork", 500),
     ] {
         report.case(
             name,

@@ -550,7 +550,9 @@ async fn create_scenario() -> Result<MultiRateScenario, Box<dyn std::error::Erro
     .test_ok()?;
     let timeline = {
         let mut sender = host.command_sender().test_ok()?;
-        let timeline = sender.create_timeline("multi-rate-e2e").test_ok()?;
+        let timeline = sender
+            .create_owned_timeline("multi-rate-e2e", human_entity)
+            .test_ok()?;
         let first = draft_signal(
             society_entity,
             &SocietySignal {

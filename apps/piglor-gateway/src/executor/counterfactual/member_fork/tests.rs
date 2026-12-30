@@ -318,6 +318,14 @@ fn an_erased_fork_or_parent_is_an_erased_input() {
 }
 
 #[test]
+fn an_erased_room_is_an_erased_input() {
+    let mut fixture = fork_claim();
+    let room = fixture.sources.room_timeline;
+    fixture.sources.host.freeze_timeline_for_test(room);
+    assert!(erased(&mut fixture, None));
+}
+
+#[test]
 fn an_erased_parent_is_an_erased_input() {
     let mut fixture = fork_claim();
     fixture.sources.host.freeze_timeline_for_test(parent());
@@ -546,7 +554,7 @@ fn a_resumed_member_without_its_content_ends() {
     assert_eq!(missing.resume(), Err(UNEXPLAINED));
 
     let mut erased = Resumable::changed(|_| {});
-    let root = actor_results_root(Ulid::from(0x52_u128));
+    let root = actor_results_root(Ulid::from(0x52_u128), 1);
     erased.fixture.sources.host.freeze_timeline_for_test(root);
     assert_eq!(erased.resume(), Err(DELETED));
 }

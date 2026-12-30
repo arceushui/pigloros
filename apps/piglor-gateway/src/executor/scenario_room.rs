@@ -28,14 +28,15 @@ use pos_core::{
     EventId, Kind, Seq, Timeline, TimelineId,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
-    ScenarioRoomErrorV1, ScenarioRoomInputV1, MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    ErasureExecutionHostV1, ErasureReadSenderV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1,
+    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
+    MAX_ROOM_DESCRIPTOR_BYTES_V1,
 };
 use tokio::sync::oneshot;
 
 use crate::{mode_profile::GatewayModeProfileIdV1, scenario_room::revision_provenance_digest_v1};
 
-use super::consent_read::{core_error, FencedReadErrorV1};
+use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
 use super::{
     await_command_result, host_error_to_core, sender_timelines, CommandLifecycle, ExecutorState,
     ExecutorStore, StoreExecutor, StoreExecutorError, WorkerCommandV1,
@@ -88,6 +89,9 @@ pub(crate) struct RoomAdmissionV1 {
     pub(crate) max_events: u64,
     /// The root-Timeline ceiling of the host.
     pub(crate) max_timelines: usize,
+    /// The entity the decision admitted, who makes a new room and owns its
+    /// Timeline; `None` on a composition that protects nothing.
+    pub(crate) actor: Option<EntityId>,
     /// The host Timelines, which the root-Timeline ceiling leaves out.
     pub(crate) host_timelines: crate::host_timelines::HostTimelinesV1,
 }
@@ -116,6 +120,9 @@ pub(crate) enum RoomOutcomeV1 {
 }
 
 /// The closed refusals of a room operation.
+///
+/// `Deleted` is a room whose content is gone: an erasure froze it, or the key
+/// of its maker is not active. A room request answers it only to the maker.
 #[derive(Debug)]
 pub(crate) enum RoomStoreErrorV1 {
     /// The descriptor seam refused the input.
@@ -124,6 +131,8 @@ pub(crate) enum RoomStoreErrorV1 {
     GovernanceUnknown,
     /// No such room, revision or parent revision.
     NotFound,
+    /// The content of the room is gone.
+    Deleted,
     /// The parent is not the head and the proposal is not its revision.
     StaleParent,
     /// The `Idempotency-Key` was used for a different request.
@@ -218,8 +227,50 @@ pub(super) fn run_room_operation(
         } => require_mode(host)
             .and_then(|()| derive_room(host, &claim, room_id, parent_revision, *input, admission)),
         RoomOperationV1::Read { room_id, revision } => room_revisions(host, room_id)
-            .and_then(|(timeline, revisions)| existing_at(host, timeline, &revisions, revision)),
+            .and_then(|(timeline, revisions)| existing_at(host, timeline, &revisions, revision))
+            .map_err(|error| erased_answer(host, room_id, admission.actor, error)),
     }
+}
+
+/// What a room request is told of `error`: a room whose content is gone is
+/// deleted for its maker, and for anybody else no room.
+fn erased_answer(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+    actor: Option<EntityId>,
+    error: RoomStoreErrorV1,
+) -> RoomStoreErrorV1 {
+    if !matches!(error, RoomStoreErrorV1::Deleted) {
+        return error;
+    }
+    match room_maker(host, room_id) {
+        Ok(maker) if maker.is_some() && maker == actor => RoomStoreErrorV1::Deleted,
+        Ok(_) => RoomStoreErrorV1::NotFound,
+        Err(error) => error,
+    }
+}
+
+/// The Timeline of `room_id`, also one that an erasure has frozen.
+pub(super) fn recorded_room(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+) -> Result<Option<TimelineId>, FencedReadErrorV1> {
+    let name = room_timeline_name(room_id);
+    host.read_fenced(|reads| reads.timeline_ids_with_name_prefix(&name))
+        .map(|timelines| timelines.first().copied())
+}
+
+/// The entity that owns the Timeline of `room_id`: its maker.
+fn room_maker(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+) -> RoomResult<Option<EntityId>> {
+    let maker = recorded_room(host, room_id).and_then(|timeline| {
+        timeline.map_or(Ok(None), |timeline| {
+            host.read_fenced(|reads| reads.recorded_timeline_owner(timeline))
+        })
+    });
+    maker.map_err(RoomStoreErrorV1::from)
 }
 
 /// The store must be bound to a known GMP1 profile before anything commits,
@@ -287,27 +338,83 @@ fn create_room(
         })
         .and_then(|causation| {
             let room_id = EntityId::from_ulid(causation.inner());
-            find_root(host, &room_timeline_name(room_id)).and_then(|existing| match existing {
-                // The claim's room exists: an exact retry, or a retry of an
-                // attempt the host interrupted after creating its Timeline.
-                Some(timeline) => read_revision_events(host, timeline.id()).and_then(|events| {
-                    if events.is_empty() {
-                        admit_room(room_id, input, admission).and_then(|descriptor| {
-                            append_revision(host, timeline.id(), &descriptor, causation, admission)
-                        })
-                    } else {
-                        existing_at(host, timeline.id(), &events, 1)
-                    }
-                }),
-                None => admit_room(room_id, input, admission).and_then(|descriptor| {
-                    create_root(host, &room_timeline_name(room_id), admission).and_then(
-                        |timeline| {
-                            append_revision(host, timeline.id(), &descriptor, causation, admission)
-                        },
-                    )
-                }),
-            })
+            claimed_room(host, room_id, input, causation, admission)
+                .map_err(|error| erased_answer(host, room_id, admission.actor, error))
         })
+}
+
+/// Revision 1 of the room of the claim `causation`, admitted and appended
+/// unless it is already there.
+fn claimed_room(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+    input: ScenarioRoomInputV1,
+    causation: EventId,
+    admission: &RoomAdmissionV1,
+) -> RoomResult<RoomOutcomeV1> {
+    let name = room_timeline_name(room_id);
+    find_root(host, &name).and_then(|existing| match existing {
+        // The claim's room exists: an exact retry, or a retry of an attempt
+        // the host interrupted after creating its Timeline.
+        Some(timeline) => {
+            read_room_events::<RoomStoreErrorV1>(host, timeline.id()).and_then(|events| {
+                if events.is_empty() {
+                    admit_room(room_id, input, admission).and_then(|descriptor| {
+                        append_revision(host, timeline.id(), &descriptor, causation, admission)
+                    })
+                } else {
+                    existing_at(host, timeline.id(), &events, 1)
+                }
+            })
+        }
+        None => absent_room::<RoomStoreErrorV1>(host, room_id)
+            .and_then(|()| admit_room(room_id, input, admission))
+            .and_then(|descriptor| {
+                create_root(host, &name, admission.actor, admission).and_then(|timeline| {
+                    append_revision(host, timeline.id(), &descriptor, causation, admission)
+                })
+            }),
+    })
+}
+
+/// Refuse as deleted a room that has a Timeline nobody is shown: an erasure
+/// froze it.
+fn absent_room<E>(host: &mut ErasureExecutionHostV1, room_id: EntityId) -> Result<(), E>
+where
+    E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
+{
+    recorded_room(host, room_id)
+        .map_err(E::from)
+        .and_then(|timeline| timeline.map_or(Ok(()), |_| Err(E::from(RoomStoreErrorV1::Deleted))))
+}
+
+/// The revision Events of a room's Timeline; a room whose content no key
+/// opens any more is deleted.
+fn read_room_events<E>(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+) -> Result<Vec<Event>, E>
+where
+    E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
+{
+    let read = read_events::<FencedReadErrorV1>(
+        host,
+        timeline,
+        ROOM_REVISION_EVENT_TYPE,
+        MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    );
+    if is_frozen(&read) {
+        return Err(E::from(RoomStoreErrorV1::Deleted));
+    }
+    read.map_err(E::from)
+}
+
+/// The Timelines of every room, those that an erasure has frozen included: what
+/// an export leaves out by name.
+pub(crate) fn room_timelines(
+    reads: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<TimelineId>, ErasureHostErrorV1> {
+    reads.timeline_ids_with_name_prefix(ROOM_TIMELINE_PREFIX)
 }
 
 fn room_timeline_name(room_id: EntityId) -> String {
@@ -322,7 +429,8 @@ fn derive_room(
     input: ScenarioRoomInputV1,
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
-    let (timeline, revisions) = room_revisions::<RoomStoreErrorV1>(host, room_id)?;
+    let (timeline, revisions) = room_revisions::<RoomStoreErrorV1>(host, room_id)
+        .map_err(|error| erased_answer(host, room_id, admission.actor, error))?;
     let candidate = revision_at(&revisions, parent_revision)
         .ok_or(RoomStoreErrorV1::NotFound)
         .and_then(descriptor_of)
@@ -430,11 +538,6 @@ fn claim_request(
     let mut entity = [0; 16];
     entity.copy_from_slice(&claim.key[..16]);
     let entity = EntityId::from_ulid(ulid::Ulid::from_bytes(entity));
-    let draft = EventDraft::new(
-        entity,
-        Kind::new(ROOM_REQUEST_EVENT_TYPE),
-        CanonicalBytes::from_vec(claim.request_digest.to_vec()),
-    );
     let located = match place {
         ClaimPlace::Requests => find_root(host, ROOM_REQUESTS_TIMELINE)
             .map(|requests| requests.map(|timeline| timeline.id())),
@@ -451,31 +554,35 @@ fn claim_request(
                 event.event_type.as_str() == ROOM_REQUEST_EVENT_TYPE && event.entity == entity
             });
             match claimed {
-                Some(claimed) if claimed.payload.as_slice() == claim.request_digest => {
-                    Ok(claimed.id)
-                }
-                Some(_) => Err(RoomStoreErrorV1::IdempotencyConflict),
+                Some(claimed) => same_request(host, claimed, claim, admission, place),
                 None => require_event_headroom(events.len() + place.events() - 1, admission)
                     .and_then(|()| headroom(host))
                     .and_then(|()| {
                         timeline.map_or_else(
                             || {
-                                create_root(host, ROOM_REQUESTS_TIMELINE, admission)
+                                create_root(host, ROOM_REQUESTS_TIMELINE, None, admission)
                                     .map(|requests| requests.id())
                             },
                             Ok,
                         )
                     })
                     .and_then(|timeline| {
-                        host.command_sender()
-                            .and_then(|mut sender| {
-                                sender.append_bounded(
-                                    timeline,
-                                    std::slice::from_ref(&draft),
-                                    admission.max_events,
-                                )
-                            })
-                            .map_err(RoomStoreErrorV1::from)
+                        claim_payload(host, claim, admission.actor, place).and_then(|payload| {
+                            let draft = EventDraft::new(
+                                entity,
+                                Kind::new(ROOM_REQUEST_EVENT_TYPE),
+                                CanonicalBytes::from_vec(payload),
+                            );
+                            host.command_sender()
+                                .and_then(|mut sender| {
+                                    sender.append_bounded(
+                                        timeline,
+                                        std::slice::from_ref(&draft),
+                                        admission.max_events,
+                                    )
+                                })
+                                .map_err(RoomStoreErrorV1::from)
+                        })
                     })
                     .and_then(|appended| {
                         appended
@@ -485,6 +592,83 @@ fn claim_request(
                     }),
             }
         })
+}
+
+/// The payload of a new claim.
+///
+/// The request Timeline is not sealed and the plain digest of a request can be
+/// guessed, so a creation's claim holds its maker's key epoch and the digest
+/// keyed by that key. A derive's claim is on the room's own, sealed Timeline.
+fn claim_payload(
+    host: &mut ErasureExecutionHostV1,
+    claim: &RoomClaimV1,
+    actor: Option<EntityId>,
+    place: ClaimPlace,
+) -> RoomResult<Vec<u8>> {
+    match (place, actor) {
+        (ClaimPlace::Requests, Some(maker)) => {
+            keyed_digest(host, maker, None, &claim.request_digest)
+        }
+        _ => Ok(claim.request_digest.to_vec()),
+    }
+}
+
+/// The key epoch of `maker`, as 8 big-endian bytes, and `digest` keyed by the
+/// key of `epoch`, or of their highest epoch without one.
+fn keyed_digest(
+    host: &mut ErasureExecutionHostV1,
+    maker: EntityId,
+    epoch: Option<u64>,
+    digest: &[u8; 32],
+) -> RoomResult<Vec<u8>> {
+    host.room_request_mac(maker, epoch, digest)
+        .map(|(epoch, keyed)| [epoch.to_be_bytes().as_slice(), &keyed].concat())
+        .map_err(RoomStoreErrorV1::from)
+}
+
+/// The `EventId` of `claimed` when it was made for this request.
+///
+/// A creation's claim is compared under the maker's key of the epoch it
+/// notes: the maker is who owns the claim's room, or the actor while there is
+/// none yet. With that key gone nothing is compared.
+fn same_request(
+    host: &mut ErasureExecutionHostV1,
+    claimed: &Event,
+    claim: &RoomClaimV1,
+    admission: &RoomAdmissionV1,
+    place: ClaimPlace,
+) -> RoomResult<EventId> {
+    let stored = claimed.payload.as_slice();
+    let expected = match (place, admission.actor) {
+        (ClaimPlace::Requests, Some(actor)) => {
+            let room_id = EntityId::from_ulid(claimed.id.inner());
+            let epoch = stored.first_chunk().copied().unwrap_or_default();
+            room_maker(host, room_id).and_then(|maker| {
+                let maker = maker.unwrap_or(actor);
+                keyed_digest(
+                    host,
+                    maker,
+                    Some(u64::from_be_bytes(epoch)),
+                    &claim.request_digest,
+                )
+                .map_err(|error| match error {
+                    RoomStoreErrorV1::Store(CoreError::ErasureAccessFrozen) if maker == actor => {
+                        RoomStoreErrorV1::Deleted
+                    }
+                    RoomStoreErrorV1::Store(CoreError::ErasureAccessFrozen) => {
+                        RoomStoreErrorV1::NotFound
+                    }
+                    other => other,
+                })
+            })
+        }
+        _ => Ok(claim.request_digest.to_vec()),
+    };
+    expected.and_then(|expected| {
+        (stored == expected.as_slice())
+            .then_some(claimed.id)
+            .ok_or(RoomStoreErrorV1::IdempotencyConflict)
+    })
 }
 
 /// An append identity the worker already used: impossible while the worker
@@ -554,22 +738,16 @@ where
     E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
 {
     find_root(host, &room_timeline_name(room_id))
-        .and_then(|timeline| timeline.ok_or_else(|| E::from(RoomStoreErrorV1::NotFound)))
         .and_then(|timeline| {
-            read_revision_events(host, timeline.id()).map(|events| (timeline.id(), events))
+            timeline.map_or_else(
+                || {
+                    absent_room::<E>(host, room_id)
+                        .and_then(|()| Err(E::from(RoomStoreErrorV1::NotFound)))
+                },
+                |timeline| Ok(timeline.id()),
+            )
         })
-}
-
-fn read_revision_events<E: From<FencedReadErrorV1>>(
-    host: &mut ErasureExecutionHostV1,
-    timeline: TimelineId,
-) -> Result<Vec<Event>, E> {
-    read_events(
-        host,
-        timeline,
-        ROOM_REVISION_EVENT_TYPE,
-        MAX_ROOM_DESCRIPTOR_BYTES_V1,
-    )
+        .and_then(|timeline| read_room_events(host, timeline).map(|events| (timeline, events)))
 }
 
 /// Every Event of `event_type` on `timeline`, in Timeline Order.
@@ -735,15 +913,21 @@ fn root_count(host: &mut ErasureExecutionHostV1, admission: &RoomAdmissionV1) ->
     .map_err(RoomStoreErrorV1::from)
 }
 
+/// A new root Timeline under the host's ceiling, a room's one owned by its
+/// maker and the request Timeline by nobody.
 fn create_root(
     host: &mut ErasureExecutionHostV1,
     name: &str,
+    owner: Option<EntityId>,
     admission: &RoomAdmissionV1,
 ) -> RoomResult<Timeline> {
     root_count(host, admission).and_then(|roots| {
         if roots < admission.max_timelines {
             host.command_sender()
-                .and_then(|mut sender| sender.create_timeline(name))
+                .and_then(|mut sender| match owner {
+                    Some(owner) => sender.create_owned_timeline(name, owner),
+                    None => sender.create_timeline(name),
+                })
                 .map_err(RoomStoreErrorV1::from)
         } else {
             Err(RoomStoreErrorV1::TimelineCeiling)

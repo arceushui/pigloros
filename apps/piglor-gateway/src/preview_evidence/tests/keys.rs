@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use pos_core::{
-    GatewayRevisionKindV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
+    EntityId, GatewayRevisionKindV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, TimelineId,
 };
 use serde_json::{json, Value};
+use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use super::lab::{lab, list, on_host, refusal_on, refused, LabV1, PlanV1, TestResult};
@@ -178,6 +179,42 @@ async fn a_revision_whose_person_key_cannot_be_read_is_unavailable() -> TestResu
         let answer = refusal_on(&lab.app, &uri).await?;
         assert_eq!(answer, unavailable, "{uri}");
     }
+    drop(lab);
+    Ok(())
+}
+
+/// A room that an erasure froze: the preview reads as degraded and answers
+/// alone without Plugins, and the read with the ensemble is deleted.
+#[tokio::test]
+async fn an_erased_room_withholds_its_plugins_and_ends_the_ensemble_read() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let name = format!(
+        "scenario-room/{}",
+        EntityId::from_ulid(lab.request.scenario_room.id)
+    );
+    let room = rusqlite::Connection::open(lab.path()?)?.query_row(
+        "SELECT id FROM timelines WHERE name = ?1",
+        [name],
+        |row| row.get::<_, String>(0),
+    )?;
+    let room = TimelineId::from_ulid(Ulid::from_string(&room)?);
+    assert_ne!(lab.read(&lab.alone()).await?["plugins"], json!([]));
+    on_host(&lab.gateway, move |host| {
+        host.freeze_timeline_for_test(room);
+        Ok(())
+    })
+    .await?;
+    let alone = lab.read(&lab.alone()).await?;
+    assert_eq!(alone["plugins"], json!([]));
+    assert_eq!(
+        alone["availability"]["withheld"],
+        json!([{"member": "/reactions", "reason": "deleted"}])
+    );
+    let deleted = refused(StatusCode::GONE, "deleted", false);
+    assert_eq!(refusal_on(&lab.app, &lab.uri()).await?, deleted);
+    // With no installed EPF1 no later check reads the room.
+    let unprofiled = lab.changed(|gateway| gateway.decision_previews.installed = None);
+    assert_eq!(refusal_on(&unprofiled, &lab.uri()).await?, deleted);
     drop(lab);
     Ok(())
 }

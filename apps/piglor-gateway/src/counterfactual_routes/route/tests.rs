@@ -563,7 +563,7 @@ async fn released_routes_answer(
     })
     .await?;
     assert_eq!(claims, 0);
-    let root = actor_results_root(actor()?.inner());
+    let root = actor_results_root(actor()?.inner(), 1);
     let recorded = on_host(&gateway, move |host| {
         host.command_sender()
             .and_then(|mut commands| commands.records_timeline(root))
