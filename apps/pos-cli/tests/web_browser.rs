@@ -13,6 +13,10 @@ pub mod grant_fixture;
 #[path = "../../../crates/pos-local-erasure-loader/tests/support/signing.rs"]
 pub mod signing;
 
+/// The fixture execution profiles and trust state of a host that serves Forks.
+#[path = "web_client/profile_fixture.rs"]
+pub mod profile_fixture;
+
 #[path = "web_client/answers.rs"]
 pub mod answers;
 #[path = "web_client/cdp.rs"]
@@ -396,7 +400,13 @@ impl SetupFiles {
         pos(&["web", "setup-files"], client, "--out", out)?;
         let setup = out.join("local-principal.toml");
         pos(&["web", "check"], client, "--setup", &setup)?;
+        Self::read(directory)
+    }
 
+    /// The host set up in `directory`, whose store goes there too.
+    fn read(directory: tempfile::TempDir) -> TestResult<Self> {
+        let out = directory.path();
+        let setup = out.join("local-principal.toml");
         let person = fs::read_to_string(out.join("person-id.txt"))?
             .trim()
             .to_owned();

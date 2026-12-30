@@ -124,6 +124,8 @@ pub mod store_installation;
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
 pub mod telemetry;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod test_composition;
 #[cfg(target_os = "linux")]
 pub mod trust_policy_operator;
 pub mod world_bodies;

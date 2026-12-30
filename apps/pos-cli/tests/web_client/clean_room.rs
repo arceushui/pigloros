@@ -212,7 +212,7 @@ impl Cli {
         self.directory.path().join(name)
     }
 
-    fn file(&self, name: &str, body: &Value) -> TestResult<String> {
+    pub(super) fn file(&self, name: &str, body: &Value) -> TestResult<String> {
         let path = self.inputs.path().join(name);
         fs::write(&path, serde_json::to_vec(body)?)?;
         Ok(path.to_str().ok_or("a UTF-8 path")?.to_owned())
