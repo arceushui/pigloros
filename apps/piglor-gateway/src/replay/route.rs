@@ -255,3 +255,19 @@ pub(crate) async fn read_replay_route(
             Json(replay_json(&view)).into_response()
         })
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_of_the_record_is_a_conflict() {
+        for error in [
+            ReplayErrorV1::OtherRelease,
+            ReplayErrorV1::ClaimInsufficient,
+        ] {
+            assert_eq!(replay_problem(error).status(), StatusCode::CONFLICT);
+        }
+    }
+}

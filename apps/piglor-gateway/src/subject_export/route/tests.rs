@@ -206,14 +206,21 @@ async fn served_with(
 async fn served_over(
     directory: &tempfile::TempDir,
     provision: &LocalPrincipalProvisionV1,
+    store: (GatewayHostStoreV1, fn(&str)),
+) -> ServedRoutes {
+    let mode = GatewayModeProfileIdV1::Local;
+    served_bound(directory, provision, store, mode).await
+}
+
+/// [`served_over`] on the composition of `mode`.
+async fn served_bound(
+    directory: &tempfile::TempDir,
+    provision: &LocalPrincipalProvisionV1,
     (kind, prepare): (GatewayHostStoreV1, fn(&str)),
+    mode: GatewayModeProfileIdV1,
 ) -> ServedRoutes {
     let path = store_path(directory).must();
-    bind_test_store(
-        &mut SqliteStore::open(&path).must(),
-        GatewayModeProfileIdV1::Local,
-    )
-    .must();
+    bind_test_store(&mut SqliteStore::open(&path).must(), mode).must();
     let host = |kind| {
         open_recovered_erasure_host(
             StoreConfig::Sqlite { path: path.clone() },
@@ -226,7 +233,7 @@ async fn served_over(
     seed_gateway_grants(&path, provision).must();
     provision_on_host(&mut standard().must(), provision).must();
     prepare(&path);
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let binding = test_binding(mode, []);
     let host = test_attach_host(host(kind).must(), &binding);
     let gateway =
         local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();

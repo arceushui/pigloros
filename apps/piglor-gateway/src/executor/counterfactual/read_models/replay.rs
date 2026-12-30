@@ -193,3 +193,40 @@ pub(crate) fn read_replay(
         state,
     })
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_refusal_keeps_its_cause() {
+        for (refusal, host) in [
+            (WriteRefusalV1::Stale, ErasureHostErrorV1::ModeBindingStale),
+            (
+                WriteRefusalV1::Refused,
+                ErasureHostErrorV1::RecoveryUnavailable,
+            ),
+        ] {
+            assert_eq!(
+                read_error(ReplayInputErrorV1::Read(refusal)),
+                CounterfactualReadErrorV1::Host(host)
+            );
+        }
+    }
+
+    #[test]
+    fn an_undecodable_verification_result_is_damage() {
+        let record = ReplayResultRecordV1 {
+            claim_event_id: ulid::Ulid::nil(),
+            outcome: ReplayOutcomeV1::Complete {
+                vrr1: vec![0],
+                dvr1: None,
+            },
+        };
+        assert_eq!(
+            ended_state(&record, "exact"),
+            Err(CounterfactualReadErrorV1::Corrupt)
+        );
+    }
+}

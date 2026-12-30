@@ -1,17 +1,25 @@
 //! `createReplay` and `getReplay` over an export of the served Gateway, and
 //! the worker's handler of the claim.
 
+use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
 use pos_core::{counterfactual_requests_timeline, CanonicalBytes, EventDraft, Kind};
+use pos_runtime::{decode_export_replay_records_v1, ExportEnsembleRowV1};
 use ulid::Ulid;
 
 use super::*;
 use crate::{
-    executor::counterfactual::{
-        claim_run::{ClaimOutcomeV1, ReplayHandlerV1},
-        host::REQUEST_EVENT_TYPE,
+    executor::{
+        counterfactual::{
+            claim_records::RESULT_EVENT_TYPE,
+            claim_run::{ClaimOutcomeV1, ReplayHandlerV1},
+            commit::CONTENT_EVENT_TYPE,
+            host::REQUEST_EVENT_TYPE,
+            records::replay::{ReplayContentV1, ReplayResultRecordV1},
+        },
+        subject_export::tests::append_export_event,
     },
     export_signer::serve_export_signer,
-    installed_profiles::tests::{Deployment, Row, LOCAL},
+    installed_profiles::tests::{Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE},
     replay::worker::GatewayReplayHandlerV1,
 };
 
@@ -28,8 +36,20 @@ struct Scene {
 }
 
 async fn scene(directory: &tempfile::TempDir) -> Scene {
+    scene_in(directory, GatewayModeProfileIdV1::Local, true).await
+}
+
+/// The scene of `mode`, whose exports the host's export key signs when
+/// `signed`.
+async fn scene_in(
+    directory: &tempfile::TempDir,
+    mode: GatewayModeProfileIdV1,
+    signed: bool,
+) -> Scene {
     let grants: Vec<_> = EXPORT_GRANTS.into_iter().chain(REPLAY_GRANTS).collect();
-    let mut served = served_with(directory, &["export"], true, &grants).await;
+    let store: (GatewayHostStoreV1, fn(&str)) = (GatewayHostStoreV1::Standard, |_| ());
+    let principal = provision(&["export"], true, &grants);
+    let mut served = served_bound(directory, &principal, store, mode).await;
     let actor = actor().must();
     let (signer, timeline) = served
         .gateway
@@ -47,24 +67,218 @@ async fn scene(directory: &tempfile::TempDir) -> Scene {
         .must()
         .ok_or("the host ran the setup")
         .must();
-    served.gateway = served.gateway.with_export_signer(signer);
+    served.gateway = served
+        .gateway
+        .with_export_signer(signer.filter(|_| signed));
+    served.app = router_of(&served.gateway);
     Scene { served, timeline }
 }
 
+fn router_of(gateway: &Gateway) -> Router {
+    router(AppState {
+        gateway: gateway.clone(),
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    })
+}
+
 /// The scene with the deployment's release table installed.
-fn installed(mut scene: Scene, deployment: &Deployment) -> Scene {
+fn installed(scene: Scene, deployment: &Deployment) -> Scene {
+    installed_in(scene, deployment, LOCAL)
+}
+
+/// [`installed`] with the profiles of `scope`.
+fn installed_in(mut scene: Scene, deployment: &Deployment, scope: DeploymentScopeV1) -> Scene {
     scene.served.gateway = scene.served.gateway.with_table_profiles(
         &deployment.tuples(&Row::ALL),
         &deployment.path(),
-        LOCAL,
-        None,
+        scope,
+        Some(VERIFIED_CLOSURE),
     );
-    scene.served.app = router(AppState {
-        gateway: scene.served.gateway.clone(),
-        ledger_view: LedgerView::default(),
-        ledger_write: LedgerWriteMode::Disabled,
-    });
+    scene.served.app = router_of(&scene.served.gateway);
     scene
+}
+
+/// Append one `note` of `entity` to the scene's Timeline.
+async fn note(scene: &Scene, entity: EntityId) {
+    let timeline = TimelineId::from_ulid(Ulid::from_string(&scene.timeline).must());
+    scene
+        .served
+        .gateway
+        .store
+        .run_on_host(move |host| {
+            append_export_event(host, timeline, entity, "note", vec![9]);
+        })
+        .await
+        .must()
+        .ok_or("the host appended the note")
+        .must();
+}
+
+/// Admit the Replay `body` names, run it and read it.
+async fn replayed(scene: &Scene, key: &str, body: &Value) -> Value {
+    let admitted = replay(&scene.served.app, key, body).await;
+    assert_eq!(admitted.status, StatusCode::ACCEPTED, "{}", admitted.json());
+    let id = export_id_of(&admitted);
+    let outcome = handle(&scene.served.gateway, &id).await;
+    assert_eq!(outcome, ClaimOutcomeV1::Marked);
+    read(&scene.served.app, &id).await.json()
+}
+
+/// The Plugins each Replay record of the export names.
+async fn record_plugins(app: &Router, export_id: &str) -> Vec<Vec<String>> {
+    let page = get(app, &format!("{EXPORTS}/{export_id}")).await.json();
+    let last = page["member_count"].as_u64().unwrap_or_default() - 1;
+    let member = get(app, &format!("{EXPORTS}/{export_id}/members/{last}")).await;
+    decode_export_replay_records_v1(&member.body)
+        .must()
+        .entries
+        .iter()
+        .map(|entry| {
+            let bytes = CanonicalBytes::from_vec(entry.manifest.clone());
+            let manifest: ReproManifestV1 = pos_crypto::canonical::decode(&bytes).must();
+            manifest.plugin_versions.into_keys().collect()
+        })
+        .collect()
+}
+
+/// An export of the launch composition of `mode` names the World Plugin, and
+/// its Replay is `verified-exact`.
+async fn verified_exact_in(mode: GatewayModeProfileIdV1, scope: DeploymentScopeV1) {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(scope).must();
+    let scene = scene_in(&directory, mode, true).await;
+    let scene = installed_in(scene, &deployment, scope);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    assert_eq!(
+        record_plugins(&scene.served.app, &export.0).await,
+        [vec!["world".to_owned()]]
+    );
+    let done = replayed(&scene, "r-1", &replay_of(&export, &scene.timeline)).await;
+    assert_eq!(done["verification_outcome"], json!("verified-exact"));
+    assert_eq!(done["replay_claim"], json!("exact"));
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+#[tokio::test]
+async fn an_export_replays_verified_exact_in_local_mode() {
+    Box::pin(verified_exact_in(GatewayModeProfileIdV1::Local, LOCAL)).await;
+}
+
+#[tokio::test]
+async fn an_export_replays_verified_exact_in_air_gapped_mode() {
+    let mode = GatewayModeProfileIdV1::AirGapped;
+    Box::pin(verified_exact_in(mode, AIR_GAPPED)).await;
+}
+
+/// An Event the export withholds leaves a redacted claim, which an `exact`
+/// request refuses.
+#[tokio::test]
+async fn a_hidden_event_refuses_an_exact_replay_and_allows_a_redacted_one() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    note(&scene, EntityId::new()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    assert_eq!(
+        answer(&replay(&scene.served.app, "r-1", &body).await),
+        (StatusCode::CONFLICT, json!("replay-claim-insufficient"))
+    );
+    let redacted = "exact-authoritative-with-redacted-views";
+    let body = with(body, "minimum_replay_claim", redacted);
+    let done = replayed(&scene, "r-2", &body).await;
+    assert_eq!(done["verification_outcome"], json!("verified-exact"));
+    assert_eq!(done["replay_claim"], json!(redacted));
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// Run a Replay under a Replay time of zero, which stops any fold.
+async fn replayed_without_fold_time(scene: &Scene, export: &(String, String)) -> Value {
+    let body = replay_of(export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    let limited = scene
+        .served
+        .gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            replay_time: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        });
+    assert_eq!(handle(&limited, &id).await, ClaimOutcomeV1::Marked);
+    drop(limited);
+    read(&scene.served.app, &id).await.json()
+}
+
+/// An unsigned export is `invalid-manifest` without any fold, where a signed
+/// one runs out of time in it.
+#[tokio::test]
+async fn an_unsigned_export_is_an_invalid_manifest_and_runs_nothing() {
+    for (signed, state, outcome, failure) in [
+        (false, "complete", json!("invalid-manifest"), Value::Null),
+        (
+            true,
+            "failed",
+            Value::Null,
+            json!({"code": "temporarily-unavailable", "retryable": true}),
+        ),
+    ] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let scene = scene_in(&directory, GatewayModeProfileIdV1::Local, signed).await;
+        let scene = installed(scene, &deployment);
+        note(&scene, actor().must()).await;
+        let export = exported(&scene.served.app, "e-1").await;
+        let done = replayed_without_fold_time(&scene, &export).await;
+        assert_eq!(
+            (
+                &done["state"],
+                &done["verification_outcome"],
+                &done["failure"],
+            ),
+            (&json!(state), &outcome, &failure)
+        );
+        assert_eq!(done["divergence_report_digest"], Value::Null);
+        finish(&scene.served).await;
+        drop(scene);
+    }
+}
+
+/// An `ensemble` export discloses the Replay's `RRC1` and `RRS1` as stored.
+#[tokio::test]
+async fn an_ensemble_export_discloses_the_replay_records() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let app = &scene.served.app;
+    let export = exported(app, "e-1").await;
+    replayed(&scene, "r-1", &replay_of(&export, &scene.timeline)).await;
+    let created = create(app, "e-2", &request_of(&json!(["ensemble"]))).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED);
+    let id = export_id_of(&created);
+    let member = get(app, &format!("{EXPORTS}/{id}/members/1")).await;
+    assert_eq!(member.status, StatusCode::OK);
+    let decoded = decode_export_ensemble_member_v1(&member.body, actor().must()).must();
+    let records: Vec<_> = decoded
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            ExportEnsembleRowV1::Disclosed(event) => Some(event),
+            ExportEnsembleRowV1::Withheld(_) => None,
+        })
+        .collect();
+    let types: Vec<_> = records
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    assert_eq!(types, [CONTENT_EVENT_TYPE, RESULT_EVENT_TYPE]);
+    assert!(ReplayContentV1::from_payload(&records[0].record).is_ok());
+    assert!(ReplayResultRecordV1::from_payload(&records[1].record).is_ok());
+    finish(&scene.served).await;
+    drop(scene);
 }
 
 /// Export the `events` class and answer its ID and manifest digest.

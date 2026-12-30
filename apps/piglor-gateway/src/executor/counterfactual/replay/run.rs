@@ -478,3 +478,7 @@ fn exported_timeline(history: &ReplayHistoryV1) -> TimelineExport {
         parent_fork_hash: None,
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

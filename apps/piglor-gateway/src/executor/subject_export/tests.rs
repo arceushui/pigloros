@@ -120,7 +120,7 @@ pub(super) fn export_host() -> ErasureExecutionHostV1 {
     host
 }
 
-pub(super) fn export_admission_of(limits: ExportLimitsV1) -> ExportAdmissionV1 {
+pub(crate) fn export_admission_of(limits: ExportLimitsV1) -> ExportAdmissionV1 {
     ExportAdmissionV1 {
         limits,
         quota: Arc::default(),
@@ -199,7 +199,7 @@ pub(super) fn admit_export(
 }
 
 /// The first page of `export_id` as `actor` reads it.
-pub(super) fn read_export_page(
+pub(crate) fn read_export_page(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     export_id: EventId,
