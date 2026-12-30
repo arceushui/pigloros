@@ -8,7 +8,7 @@ workload list, the setup script, the unit, the drop-ins and the binary.
 | Rows | Workload list | VM |
 | --- | --- | --- |
 | 1, 2 (live) | `live.json` | Local, Air-Gapped |
-| 3, 4 (Replay) | none yet: the Replay route is not served | Local, Air-Gapped |
+| 3, 4 (Replay) | `replay.json` | Local, Air-Gapped |
 | 5, 6 (deterministic) | `deterministic.json` | Local, Air-Gapped |
 
 For an Air-Gapped row the tool sends every request from inside the service's network namespace.
@@ -29,8 +29,8 @@ the workloads need on top of those steps:
 7. `setup-store.sh save <directory>` copies the store, without the trust state store. It copies
    to `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
 
-**The workloads need recorded consent.** Every list starts by reading a granted consent from the
-Session, and rooms, exports and Forks depend on it. Step 5 needs a `provision-local-principal`
+**The workloads need recorded consent.** Rooms, exports, Replays and Forks depend on it;
+`live.json` and `deterministic.json` start by reading it from the Session. Step 5 needs a `provision-local-principal`
 that records the consent grants in the ordinary store, and step 4 needs the `resident-keys
 switch-on` command. Until the binary has both, no list passes its first step.
 
@@ -74,12 +74,18 @@ store may differ. For rows 5 and 6 it holds `claimed_largest_timeline_events`, t
 Timeline is above the `event_count` ceiling fails.
 
 Judging prints the rows it judged, the rows that are missing and the judged binary's digest. A
-missing row is not judged: rows 3 and 4 stay missing until they have a list.
+missing row is not judged.
 
 ## What the lists count
 
-- Both lists start with `GET /v1/session`, for the `consent_ref` the room needs. It is one of the
-  listed requests: it counts in `output_bytes` and, for rows 1 and 2, in `execution_steps`.
+- `live.json` and `deterministic.json` start with `GET /v1/session`, for the `consent_ref` the
+  room needs. It is one of the listed requests: it counts in `output_bytes` and, for rows 1 and 2,
+  in `execution_steps`.
+- `replay.json` appends four Events to one Timeline, exports the actor's Events and replays that
+  Timeline. Its `execution_steps` is the Event count of the Timeline's entry in the export's `EXP1`
+  member, and a run fails if that is not the claimed `timeline_events`. The export must be signed,
+  so the export signing key of Provision step 6 must be registered, and the rows need an installed
+  `replay-v1` profile.
 - For the `event_count` ceiling of rows 5 and 6, the largest Timeline claimed is read
   conservatively: the longest Timeline of the stopped store, inherited Events and the host's own
   Timelines included.
@@ -98,8 +104,9 @@ A step has `id`, `method`, `path`, `headers`, `body` and the expected `status`, 
 | `until` | poll this request until the value at `pointer` is one of `terminal` |
 | `for_each_index` | send once per index below the named variable, as `${index}` |
 | `ticks` | `fork` or `ensemble`: count the Ticks of the complete members; an ensemble has the claimed `ensemble_forks` |
-| `replayed_timeline` | this is a finished Replay of the named Timeline |
+| `replayed_timeline` | this is a finished Replay of the named Timeline, which has the claimed `timeline_events` |
 
 `${name}` is replaced by a variable; a string that is only a placeholder keeps the value's type.
 For rows 3 and 4, the Events folded come from the `EXP1` member among the `for_each_index`
-responses. `replayed_timeline` selects the member's entry of each finished Replay.
+responses. `replayed_timeline` selects the member's entry of each finished Replay, and the run
+fails unless the Replay is `complete` and `verified-exact`.
