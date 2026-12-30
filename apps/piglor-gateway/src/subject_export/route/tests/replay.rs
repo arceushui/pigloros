@@ -504,10 +504,9 @@ async fn a_replay_the_export_cannot_serve_is_refused() {
     assert_eq!(busy.headers.get(header::RETRY_AFTER), None);
     drop(slot);
     let principal = Ulid::from_bytes(PRINCIPAL);
-    let in_flight: Vec<_> =
-        std::iter::from_fn(|| gateway.counterfactual.take_slot(principal).ok())
-            .take(8)
-            .collect();
+    let in_flight: Vec<_> = std::iter::from_fn(|| gateway.counterfactual.take_slot(principal).ok())
+        .take(8)
+        .collect();
     assert_eq!(
         answer(&replay(app, "r-full", &body).await),
         (

@@ -164,10 +164,8 @@ fn admissible_record(
         return Err(CounterfactualErrorV1::NotFound.into());
     }
     let timeline = TimelineId::from_ulid(request.timeline_id);
-    let (record, seal): (ReplayExportRecordV1, _) = export
-        .seal(host)
-        .map_err(source_failure)
-        .and_then(|seal| {
+    let (record, seal): (ReplayExportRecordV1, _) =
+        export.seal(host).map_err(source_failure).and_then(|seal| {
             export
                 .record(timeline)
                 .zip(seal)
@@ -400,12 +398,11 @@ impl Gateway {
             .await;
         // The actor's results root is their own Timeline.
         let consent_ref = match claimed {
-            Ok(consent_ref) => {
-                self.assign_person_key(acting.actor)
-                    .await
-                    .map(|_| consent_ref)
-                    .or(Err(CounterfactualErrorV1::Unavailable.into()))
-            }
+            Ok(consent_ref) => self
+                .assign_person_key(acting.actor)
+                .await
+                .map(|_| consent_ref)
+                .or(Err(CounterfactualErrorV1::Unavailable.into())),
             Err(error) => Err(error),
         }?;
         let admit = AdmitReplayV1 {

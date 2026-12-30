@@ -39,14 +39,17 @@ use crate::{
             },
             replay::{
                 append_replay_result, replay_content, replay_records,
-                run::{give_up_replay, replay_failed, run_replay, verify, ReplayRunV1, ReplayStepV1},
+                run::{
+                    give_up_replay, replay_failed, run_replay, verify, ReplayRunV1, ReplayStepV1,
+                },
                 StoredReplayV1,
             },
             timelines::CounterfactualTimelinesV1,
             worker::ClaimEndV1,
         },
         subject_export::{
-            commit_subject_export, is_erased_history, is_export_results_root, rebuild_replay_export,
+            commit_subject_export, is_erased_history, is_export_results_root,
+            rebuild_replay_export,
             tests::{
                 append_export_event, export_admission_of, exports_events, fresh_export_commit,
                 member_bytes_of, owned_root, read_export_page, MustV1, EVENTS, PRINCIPAL,
@@ -1010,9 +1013,7 @@ fn another_content_event_of_the_claim_is_not_its_content() {
         let mut other = named.clone();
         other.id = EventId::new();
         other.payload = CanonicalBytes::from_vec(vec![0]);
-        assert!(
-            replay_content(&[other, named], run.replay.entity, claim).is_some()
-        );
+        assert!(replay_content(&[other, named], run.replay.entity, claim).is_some());
     }
 }
 
@@ -1134,10 +1135,7 @@ fn the_admitting_command_refuses_a_reused_key_and_an_unknown_export() {
     let mut unknown = request;
     unknown.export_id = Ulid::new();
     let refusal = lab.admit_as(b"r-2", unknown, release);
-    assert!(
-        format!("{refusal:?}").contains("NotFound"),
-        "{refusal:?}"
-    );
+    assert!(format!("{refusal:?}").contains("NotFound"), "{refusal:?}");
 }
 
 #[test]
