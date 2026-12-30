@@ -540,8 +540,7 @@ fn kept_of(seal: Option<ExportSealV1>) -> Option<Vec<TimelineId>> {
 }
 
 fn size_of(seal: &ExportSealV1, members: &[ExportReplayMemberV1]) -> usize {
-    export_records_size(seal, members)
-        .map_or(0, |(bytes, _)| bytes)
+    export_records_size(seal, members).map_or(0, |(bytes, _)| bytes)
 }
 
 #[test]
