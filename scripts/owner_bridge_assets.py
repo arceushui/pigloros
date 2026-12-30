@@ -131,11 +131,12 @@ def successful_get_bootstrap(pause: str = "none") -> str:
     signature = ecdsa_der_signature(r, min(s, N - s))
     # Two adversarial variants hold the page until the host acts, however slow it
     # is; their time bound only ends a hung case. One holds it after READY until
-    # the host wipes the reply, so the release window expires on a live page, and
-    # then drops the reply buffer, so it never rewrites the header. The other
-    # holds this getter after the core's real WRITING CAS, before bytes are
-    # encoded, until the host moves the state on. Neither changes core bytes, host
-    # clocks, or normal G3 delivery.
+    # the host wipes the reply, so the release window expires on a live page. Once
+    # it reads the release request inside that hold it marks the header's flags
+    # word, so the host can tell a held page from a slow one, and then drops the
+    # reply buffer, so it never answers. The other holds this getter after the
+    # core's real WRITING CAS, before bytes are encoded, until the host moves the
+    # state on. Neither changes core bytes, host clocks, or normal G3 delivery.
     prelude = ""
     native = "function () { return window.chrome && window.chrome.webview; }"
     if pause != "none":
@@ -162,9 +163,12 @@ def successful_get_bootstrap(pause: str = "none") -> str:
         "release": (
             "          var reply = delivered;\n"
             "          queueMicrotask(function () {\n"
+            "            var words = new Int32Array(reply, 0, 16);\n"
             "            var payload = new Int32Array(reply, 64, 1);\n"
             "            var hung = performance.now() + 300000;\n"
-            "            while (Atomics.load(payload, 0) !== 0 && performance.now() < hung) { /* declared release delay */ }\n"
+            "            while (Atomics.load(payload, 0) !== 0 && performance.now() < hung) {\n"
+            "              if (Atomics.load(words, 10) === 4) { Atomics.store(words, 11, 1); } /* declared release delay */\n"
+            "            }\n"
             "            window.chrome.webview.releaseBuffer(reply);\n"
             "          });\n"
         ),

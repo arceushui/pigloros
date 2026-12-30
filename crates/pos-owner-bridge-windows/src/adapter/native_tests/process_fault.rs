@@ -12,13 +12,16 @@ use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step};
 use pos_owner_bridge::ceremony::plan::Verified;
-use pos_owner_bridge::ceremony::timing::{FAST_POLL, READINESS, RELEASE_WINDOW};
+use pos_owner_bridge::ceremony::timing::{
+    poll_interval, FAST_POLL, READINESS, RELEASE_WINDOW, SLOW_POLL,
+};
 use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::listener::FixtureProfile;
 use pos_owner_bridge::{
-    BridgeError, CleanupStore, MonotonicClock, OwnerWebSurface, SurfaceSpec, SystemClock,
+    BridgeError, CleanupStore, MonotonicClock, OwnerWebSurface, ReplyImage, SurfaceSpec,
+    SystemClock,
 };
-use pos_owner_bridge_codec::{CeremonyId, ControlState};
+use pos_owner_bridge_codec::{CeremonyId, CeremonyKind, ControlState};
 
 use super::{pass, pass_unwind, readiness, retirement, FixtureRoot, TestResult};
 use crate::adapter::surface::ExitBoundary;
@@ -726,10 +729,14 @@ struct Fixture {
     clock: FakeClock,
     /// The reply state at the last wait.
     reply_seen: u32,
+    /// The reply state the driver itself last read.
+    driver_read: Option<u32>,
     /// How far past the driver's start a case moves its clock once the driver
     /// has the receipt, to show that what follows runs on its own window.
     ceiling: Option<Duration>,
-    /// The case ended the release window of a page that had not answered.
+    /// Driver steps that began past the ceiling and left the ceremony pending.
+    pending_past_ceiling: u32,
+    /// The case ended the release window of a page that reported holding it.
     release_expired: bool,
     number: u8,
     profile: FixtureProfile,
@@ -786,7 +793,9 @@ impl Fixture {
         Self {
             clock,
             reply_seen: 0,
+            driver_read: None,
             ceiling: None,
+            pending_past_ceiling: 0,
             release_expired: false,
             number,
             profile: FixtureProfile::Pending,
@@ -847,13 +856,20 @@ impl Fixture {
             Ok(Err(error)) => error,
             Err(_) => "process fault fixture panicked".into(),
         };
-        let result = readiness::cancel_driver(
+        (self.cancel(driver), Some(failure))
+    }
+
+    /// Cancels on the case's clock, which keeps pace with system time while the
+    /// cancelled driver waits, so its release and exit windows still end.
+    fn cancel(&mut self, driver: &mut CeremonyDriver) -> CeremonyResult {
+        readiness::cancel_on(
             driver,
             &mut self.surface,
             &mut self.loopback,
             &mut self.store,
-        );
-        (result, Some(failure))
+            &self.clock,
+            readiness::keep_pace(&self.clock),
+        )
     }
 
     fn new(runtime_path: &Path, root: &Path, number: u8, profile: FixtureProfile) -> Self {
@@ -897,22 +913,36 @@ impl Fixture {
     }
 
     /// Steps the driver, optionally without letting it consume a READY reply.
+    /// A ceiling case first moves its clock, so this step runs past the ceiling.
     fn step_holding(&mut self, driver: &mut CeremonyDriver, hold_ready: bool) -> Step {
-        let step = {
+        self.pass_ceiling(driver);
+        let past = self
+            .ceiling
+            .is_some_and(|limit| self.clock.now() > driver.t0() + limit);
+        let (step, read) = {
             let shared = RefCell::new(&mut self.surface);
             let mut surface = SharedSurfacePort {
                 inner: &shared,
                 hold_ready: Cell::new(hold_ready),
+                read: Cell::new(None),
             };
-            driver.step(&mut pos_owner_bridge::ceremony::driver::StepEnv {
+            let step = driver.step(&mut pos_owner_bridge::ceremony::driver::StepEnv {
                 surface: &mut surface,
                 clock: &self.clock,
                 loopback: &mut self.loopback,
                 store: &mut self.store,
-            })
+            });
+            (step, surface.read.get())
         };
-        self.pass_ceiling(driver);
+        self.driver_read = read.or(self.driver_read);
+        self.pending_past_ceiling += u32::from(past && step_pending(&step));
         step
+    }
+
+    /// Whether a ceiling case has seen its driver stay pending past the ceiling.
+    /// A case without a ceiling has nothing to outlive.
+    const fn ceiling_outlived(&self) -> bool {
+        self.ceiling.is_none() || self.pending_past_ceiling > 0
     }
 
     fn pass_ceiling(&self, driver: &CeremonyDriver) {
@@ -933,10 +963,13 @@ impl Fixture {
     }
 
     /// Moves the clock only as far as the driver needs. A changed reply state
-    /// needs one poll to be read. A receipt or release window is ended only when
-    /// the page can send nothing to end it: before a post, with delivery
-    /// withheld, with the page held until the wipe, or after an injected fault.
-    /// Every other wait ends on its own event, with the window held open.
+    /// makes the next poll due. A receipt or release window is ended only when
+    /// no real event can end it first: the release of a ceremony that posted
+    /// nothing, delivery withheld, a page holding the release until the wipe,
+    /// or a process the case holds a handle to (an injected fault or the exit
+    /// control capture). A load wait is never cut short, because the listener
+    /// records the served document only after it has sent it. Every other wait
+    /// ends on its own event, with the window held open.
     fn advance_case(&mut self, driver: &CeremonyDriver) {
         let awaited = if self.trace.borrow().is_empty() {
             "the case's cutpoint"
@@ -950,15 +983,18 @@ impl Fixture {
         // The read fails while no buffers are mapped.
         let reply = self.surface.reply_load_state().unwrap_or_default();
         if reply != std::mem::replace(&mut self.reply_seen, reply) {
-            self.clock.advance(FAST_POLL);
+            self.advance_poll(driver);
         }
+        let releasing = reply == ControlState::ReleaseRequested as u32;
         // This page answers a release request only once its reply is wiped.
-        let held = self.profile == FixtureProfile::SuccessfulGetReleaseDelay
-            && reply == ControlState::ReleaseRequested as u32;
-        let silent = held
-            || driver.posts() == 0
-            || self.profile == FixtureProfile::WithheldDelivery
-            || self.handle.is_some();
+        let held = releasing
+            && self.profile == FixtureProfile::SuccessfulGetReleaseDelay
+            && self.page_holds_release();
+        let silent = if driver.posts() == 0 {
+            releasing
+        } else {
+            held || self.profile == FixtureProfile::WithheldDelivery || self.handle.is_some()
+        };
         let now = self.clock.now();
         let wait = driver
             .next_wake()
@@ -969,9 +1005,23 @@ impl Fixture {
         }
     }
 
-    /// Makes the driver's next reply poll due.
-    fn advance_poll(&self) {
-        self.clock.advance(FAST_POLL);
+    /// Whether the release-delay page has marked the reply header's flags word,
+    /// which it does only after it reads the release request inside its hold.
+    fn page_holds_release(&self) -> bool {
+        let mut reply = ReplyImage::zeroed();
+        reply.select(CeremonyKind::Get);
+        self.surface.reply_copy(&mut reply).is_ok()
+            && reply.as_bytes().get(44..48) == Some(1_u32.to_le_bytes().as_slice())
+    }
+
+    /// Makes the driver's next reply poll due, on the interval that applies
+    /// once the clock has moved.
+    fn advance_poll(&self, driver: &CeremonyDriver) {
+        let since = driver
+            .first_receipt_at()
+            .map(|first| self.clock.now().saturating_duration_since(first));
+        self.clock
+            .advance(poll_interval(since.map(|since| since + SLOW_POLL)));
     }
 
     fn with_clock(
@@ -1005,7 +1055,9 @@ impl Fixture {
         Self {
             clock,
             reply_seen: 0,
+            driver_read: None,
             ceiling: None,
+            pending_past_ceiling: 0,
             release_expired: false,
             number,
             profile,
@@ -1033,7 +1085,8 @@ impl Fixture {
         loop {
             let step = self.case_step(driver);
             let received = driver.first_receipt_at().is_some();
-            if self.reached.is_none() && step_pending(&step) && received {
+            if self.reached.is_none() && step_pending(&step) && received && self.ceiling_outlived()
+            {
                 self.at_fault_point(driver, target, inject);
             }
             match step {
@@ -1210,6 +1263,7 @@ impl Fixture {
             &mut self.store,
             driver,
             result,
+            &self.clock,
             |surface, driver, loopback| progress.update("retirement", surface, driver, loopback),
         );
         let _logged = writeln!(
@@ -1382,6 +1436,7 @@ fn native_interaction_cutpoints_outlive_fixture_readiness_ceiling() -> TestResul
         let (result, failure) = fixture.resolve_attempt(&mut driver, attempt);
         let observed = driver.first_receipt_at().is_some()
             && fixture.now() > driver.t0() + READINESS
+            && fixture.ceiling_outlived()
             && (profile != FixtureProfile::SuccessfulGetReleaseDelay || fixture.release_expired)
             && fixture.reached.is_some()
             && fixture.evidence_complete;
@@ -1683,7 +1738,11 @@ impl Fixture {
     ) -> Result<Result<Verified, BridgeError>, Box<dyn std::error::Error>> {
         loop {
             let step = self.case_step(driver);
-            if self.reached.is_none() && step_pending(&step) && has_synthetic_success_prf(driver) {
+            if self.reached.is_none()
+                && step_pending(&step)
+                && has_synthetic_success_prf(driver)
+                && self.ceiling_outlived()
+            {
                 self.at_success_releasing(driver, target, inject);
             }
             match step {
@@ -2953,9 +3012,8 @@ impl Fixture {
         target: ProcessFaultTarget,
         inject: bool,
     ) -> DriveResult {
-        let mut writing_seen = None;
+        let mut writing_seen = false;
         loop {
-            let step_started = self.now();
             let step = self.case_step(driver);
             let received = driver.first_receipt_at().is_some();
             if self.reached.is_none() && step_pending(&step) && received {
@@ -2965,20 +3023,16 @@ impl Fixture {
                         .map_err(|_| "writing reply read failed"),
                 );
                 if state == ControlState::Writing as u32 {
-                    let now = self.now();
-                    let first = *writing_seen.get_or_insert(now);
-                    // Let the real driver poll again after the observed WRITING,
-                    // so the state has been accepted before the fixed fault.
-                    if step_started.saturating_duration_since(first)
-                        >= pos_owner_bridge::ceremony::timing::FAST_POLL
-                    {
+                    writing_seen = true;
+                    // The driver itself must have read WRITING before the fault.
+                    if self.driver_read == Some(state) && self.ceiling_outlived() {
                         self.at_posted_writing(driver, target, inject);
                     } else {
-                        self.advance_poll();
+                        self.advance_poll(driver);
                     }
                 } else {
                     assert!(
-                        writing_seen.is_none(),
+                        !writing_seen,
                         "writing phase advanced before its fault point"
                     );
                 }
@@ -3097,7 +3151,7 @@ impl Fixture {
         inject: bool,
     ) -> DriveResult {
         loop {
-            if self.ready_awaits_fault(driver) {
+            if self.ready_awaits_fault(driver) && self.ceiling_outlived() {
                 self.at_posted_ready(driver, target, inject);
             }
             let step = self.step_before_ready(driver);
@@ -3504,14 +3558,14 @@ impl Fixture {
         inject: bool,
     ) -> DriveResult {
         loop {
-            let step = if self.ready_awaits_fault(driver) {
+            let step = if self.ready_awaits_fault(driver) && self.ceiling_outlived() {
                 let state = pass(
                     self.surface
                         .posted_ready_fault_state(driver.posts())
                         .map_err(|()| "pre-consuming state unavailable"),
                 );
                 // The held READY is read again only when a poll is due.
-                self.advance_poll();
+                self.advance_poll(driver);
                 self.consuming_step(driver, target, inject, state)
             } else {
                 self.step_before_ready(driver)
@@ -3766,6 +3820,8 @@ fn run_consuming(
 struct SharedSurfacePort<'a, 's> {
     inner: &'a RefCell<&'s mut Surface>,
     hold_ready: Cell<bool>,
+    /// The reply state this port last reported.
+    read: Cell<Option<u32>>,
 }
 
 impl OwnerWebSurface for SharedSurfacePort<'_, '_> {
@@ -3797,10 +3853,13 @@ impl OwnerWebSurface for SharedSurfacePort<'_, '_> {
         let state = self.inner.borrow().reply_load_state()?;
         // A driver step that reads READY also consumes the reply. Reporting the
         // preceding phase leaves READY in place for the fixture to observe.
-        if self.hold_ready.get() && state == ControlState::Ready as u32 {
-            return Ok(ControlState::Writing as u32);
-        }
-        Ok(state)
+        let reported = if self.hold_ready.get() && state == ControlState::Ready as u32 {
+            ControlState::Writing as u32
+        } else {
+            state
+        };
+        self.read.set(Some(reported));
+        Ok(reported)
     }
     fn reply_compare_exchange(
         &self,
@@ -4087,6 +4146,7 @@ impl Fixture {
             let mut surface = SharedSurfacePort {
                 inner: &shared,
                 hold_ready: Cell::new(false),
+                read: Cell::new(None),
             };
             let mut store = BeforeRecordStore {
                 inner: &mut self.store,
@@ -4757,11 +4817,16 @@ fn modeled_pre_environment_verdict_refuses_missing_evidence_after_retirement() {
 }
 
 impl Fixture {
-    fn finished_driver_is_done(&mut self, driver: &mut CeremonyDriver) -> bool {
+    fn finished_driver_is_done(
+        &mut self,
+        driver: &mut CeremonyDriver,
+        clock: &dyn pos_owner_bridge::MonotonicClock,
+    ) -> bool {
         readiness::step_done(&driver.step(&mut readiness::env(
             &mut self.surface,
             &mut self.loopback,
             &mut self.store,
+            clock,
         )))
     }
 
@@ -4775,6 +4840,7 @@ impl Fixture {
             &mut self.surface,
             &mut self.loopback,
             &mut self.store,
+            &SystemClock,
         ));
         let driver_pending = step_pending(&initial);
         let initial_completion = self.surface.pre_environment_completion();
@@ -4796,6 +4862,7 @@ impl Fixture {
                 &mut self.surface,
                 &mut self.loopback,
                 &mut self.store,
+                &SystemClock,
             ));
             let result = pass(
                 finished_result(step)
@@ -4850,7 +4917,7 @@ fn run_pre_environment(runtime: &Path, number: u8, case: EnvironmentCase) {
         )
     }))
     .unwrap_or(false);
-    let no_resurrection = fixture.finished_driver_is_done(&mut driver);
+    let no_resurrection = fixture.finished_driver_is_done(&mut driver, &SystemClock);
     // Retirement consumes the actual retained SDK result; it may already be delivered.
     retirement::retire(
         &mut fixture.surface,
@@ -4858,6 +4925,7 @@ fn run_pre_environment(runtime: &Path, number: u8, case: EnvironmentCase) {
         &mut fixture.store,
         driver,
         result,
+        &SystemClock,
         unobserved,
     );
     let order = crate::Native::callback_order();
@@ -5376,12 +5444,7 @@ impl Fixture {
         );
         let result = match initial {
             Step::Finished(result) => result,
-            Step::Pending | Step::Done => readiness::cancel_driver(
-                driver,
-                &mut self.surface,
-                &mut self.loopback,
-                &mut self.store,
-            ),
+            Step::Pending | Step::Done => self.cancel(driver),
         };
         Ok::<_, Box<dyn std::error::Error>>((result, driver_pending, active_blocked, observation))
     }
@@ -5413,13 +5476,15 @@ fn run_environment_obstruction(
         )
     }))
     .unwrap_or(false);
-    let no_resurrection = fixture.finished_driver_is_done(&mut driver);
+    let clock = fixture.clock.clone();
+    let no_resurrection = fixture.finished_driver_is_done(&mut driver, &clock);
     retirement::retire(
         &mut fixture.surface,
         &mut fixture.loopback,
         &mut fixture.store,
         driver,
         result,
+        &fixture.clock,
         unobserved,
     );
     let order = crate::Native::creation_order();
@@ -5832,13 +5897,7 @@ impl Fixture {
                         && admission_blocked(&mut self.surface, &competing_spec())
                         && self.surface.lost_controller_parent_retention(&ceremony)
                             == Some(Abandoned);
-                    let result = readiness::cancel_driver(
-                        driver,
-                        &mut self.surface,
-                        &mut self.loopback,
-                        &mut self.store,
-                    );
-                    return Ok((result, false));
+                    return Ok((self.cancel(driver), false));
                 }
                 loop {
                     if let Some(success) = self.surface.pending_opening_completion() {
@@ -5851,13 +5910,7 @@ impl Fixture {
                             )),
                             "actual controller result owner was not retained"
                         );
-                        let result = readiness::cancel_driver(
-                            driver,
-                            &mut self.surface,
-                            &mut self.loopback,
-                            &mut self.store,
-                        );
-                        return Ok((result, success));
+                        return Ok((self.cancel(driver), success));
                     }
                     assert!(
                         Instant::now() < self.deadline,
@@ -5907,13 +5960,15 @@ fn run_controller_input_case(runtime: &Path, root: &Path, number: u8, lose_paren
     } else {
         None
     };
-    let no_resurrection = fixture.finished_driver_is_done(&mut driver);
+    let clock = fixture.clock.clone();
+    let no_resurrection = fixture.finished_driver_is_done(&mut driver, &clock);
     retirement::retire(
         &mut fixture.surface,
         &mut fixture.loopback,
         &mut fixture.store,
         driver,
         result,
+        &fixture.clock,
         unobserved,
     );
     let order = crate::Native::creation_order();
@@ -6000,12 +6055,7 @@ impl Fixture {
             && self.surface.controller_creation_retention(ceremony) == Some(Active)
             && crate::Native::callback_order()
                 == [crate::NativeCallbackMoment::EnvironmentCompletion(true)];
-        let result = readiness::cancel_driver(
-            driver,
-            &mut self.surface,
-            &mut self.loopback,
-            &mut self.store,
-        );
+        let result = self.cancel(driver);
         self.surface.abandon_opening();
         let mut abandoned_blocked = self.surface.controller_creation_retention(ceremony)
             == Some(Abandoned)
@@ -6013,7 +6063,8 @@ impl Fixture {
             && self.surface.controller_creation_retention(ceremony) == Some(Abandoned)
             && crate::Native::callback_order()
                 == [crate::NativeCallbackMoment::EnvironmentCompletion(true)];
-        let no_resurrection = self.finished_driver_is_done(driver);
+        let clock = self.clock.clone();
+        let no_resurrection = self.finished_driver_is_done(driver, &clock);
         loop {
             let completion = self.surface.pending_opening_completion();
             assert_ne!(
@@ -6031,7 +6082,7 @@ impl Fixture {
             pass(readiness::pump(&self.surface));
         }
         let browser = self.surface.abandoned_completed_browser(ceremony).ok();
-        let no_resurrection = no_resurrection && self.finished_driver_is_done(driver);
+        let no_resurrection = no_resurrection && self.finished_driver_is_done(driver, &clock);
         abandoned_blocked &= browser.is_some()
             && self.surface.recordless_fault_owners_retained()
             && admission_blocked(&mut self.surface, &competing_spec())
@@ -6088,6 +6139,7 @@ fn native_outstanding_controller_callback_survives_abandonment() {
         &mut fixture.store,
         driver,
         result,
+        &fixture.clock,
         unobserved,
     );
     let actual_exit = fixture.surface.recordless_fault_event().ok().flatten();

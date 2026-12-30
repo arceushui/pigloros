@@ -40,8 +40,8 @@ pub enum FixtureProfile {
     /// Exercises successful protocol completion; no real authenticator is used.
     SuccessfulGet,
     /// The same assertion, with the page held after `READY` until the host wipes
-    /// the reply. Exercises release expiry and host zeroization of a nonzero
-    /// reply.
+    /// the reply. The held page marks the reply header once it reads the release
+    /// request. Exercises release expiry and host zeroization of a nonzero reply.
     SuccessfulGetReleaseDelay,
     /// Hold the getter after the core enters `WRITING`, before encoding, until
     /// the host moves the state on.

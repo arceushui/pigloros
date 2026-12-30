@@ -7,7 +7,6 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::task::Poll;
-use std::time::Instant;
 
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step, StepEnv};
 use pos_owner_bridge::ceremony::plan::Verified;
@@ -119,6 +118,7 @@ fn keeper_poll(
             &mut fixture.surface,
             &mut fixture.loopback,
             &mut fixture.store,
+            &fixture.clock,
         ))
     })
 }
@@ -611,14 +611,10 @@ mod tests {
         let _port = crate::Native::fixed_port_fixture();
         let root = pass(super::super::FixtureRoot::new());
         let (mut fixture, model) = pass(super::super::model_tests::fixture(&root));
-        let mut driver = readiness::new_driver(CeremonyId::from_bytes([240; 16]), Instant::now());
-        let result = readiness::cancel_driver(
-            &mut driver,
-            &mut fixture.surface,
-            &mut fixture.loopback,
-            &mut fixture.store,
-        );
-        assert!(fixture.finished_driver_is_done(&mut driver));
+        let mut driver = readiness::new_driver(CeremonyId::from_bytes([240; 16]), fixture.now());
+        let result = fixture.cancel(&mut driver);
+        let clock = fixture.clock.clone();
+        assert!(fixture.finished_driver_is_done(&mut driver, &clock));
         let calls = model.calls.borrow().clone();
         let mut refused = false;
         assert_eq!(
@@ -681,7 +677,7 @@ mod tests {
         }
         assert!(fixture.surface.idle());
         drop(sink);
-        let driver = readiness::new_driver(CeremonyId::from_bytes([240; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([240; 16]), fixture.now());
         fixture.retire(
             driver,
             Err(BridgeError::Unavailable(

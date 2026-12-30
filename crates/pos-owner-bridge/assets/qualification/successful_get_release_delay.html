@@ -388,9 +388,12 @@ function ownerProtocol(credentials, nativePort) {
         }, getClientExtensionResults: function () {
           var reply = delivered;
           queueMicrotask(function () {
+            var words = new Int32Array(reply, 0, 16);
             var payload = new Int32Array(reply, 64, 1);
             var hung = performance.now() + 300000;
-            while (Atomics.load(payload, 0) !== 0 && performance.now() < hung) { /* declared release delay */ }
+            while (Atomics.load(payload, 0) !== 0 && performance.now() < hung) {
+              if (Atomics.load(words, 10) === 4) { Atomics.store(words, 11, 1); } /* declared release delay */
+            }
             window.chrome.webview.releaseBuffer(reply);
           });
           return { prf: { results: { first: bytes("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf") } } };

@@ -292,6 +292,7 @@ fn shared_surface_port_preserves_modeled_calls_and_results() -> TestResult {
         let mut port = SharedSurfacePort {
             inner: &surface,
             hold_ready: Cell::new(false),
+            read: Cell::new(None),
         };
         exercise_port(&mut port, &model)?;
     }
@@ -311,9 +312,11 @@ fn shared_surface_port_holds_ready_back_until_an_exchange_is_lost() -> TestResul
         let mut port = SharedSurfacePort {
             inner: &surface,
             hold_ready: Cell::new(true),
+            read: Cell::new(None),
         };
         post_ready_reply(&mut port, &model)?;
         assert_eq!(port.reply_load_state(), Ok(ControlState::Writing as u32));
+        assert_eq!(port.read.get(), Some(ControlState::Writing as u32));
         assert_eq!(
             port.reply_compare_exchange(
                 ControlState::Writing as u32,

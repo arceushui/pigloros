@@ -144,11 +144,11 @@ pub(super) const SUCCESSFUL_GET: Response = Response {
 
 pub(super) const SUCCESSFUL_GET_RELEASE_DELAY: Response = Response {
     body: include_bytes!("../../assets/qualification/successful_get_release_delay.html"),
-    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 16332\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-vlvsQj/Ynp7FvNzMPBZ0y2jd8sSXfhNufCoAAI5GV8I='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
+    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 16480\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-eVXMMTWnuWEXxLyfBNBu4ywQTJkiz0oHfoRzKrR5Zxs='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
     digest: [
-        0xc3, 0xd6, 0x99, 0xd4, 0x08, 0xb1, 0x15, 0xca, 0xe1, 0x82, 0x3b, 0xfa, 0xbe, 0xbf, 0xdd,
-        0xfe, 0xa6, 0x7b, 0x07, 0x1a, 0x4a, 0x89, 0x85, 0x80, 0x44, 0x3c, 0x5f, 0xd0, 0xf4, 0xdc,
-        0x3a, 0x1a,
+        0xb7, 0xf1, 0xc4, 0x33, 0x60, 0xa3, 0x67, 0x70, 0x73, 0x6b, 0xb9, 0x09, 0x16, 0xa0, 0x15,
+        0xd4, 0xfb, 0x01, 0xed, 0x79, 0x8b, 0xc2, 0x3a, 0x73, 0xc0, 0x3c, 0x4a, 0xfd, 0x13, 0xcd,
+        0x6f, 0x03,
     ],
 };
 

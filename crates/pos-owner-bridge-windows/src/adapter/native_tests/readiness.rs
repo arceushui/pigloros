@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step, StepEnv};
 use pos_owner_bridge::ceremony::plan::{CeremonyPlan, StoredGet, Verified};
+use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::fake::signer::FIXTURE_COSE_KEY;
-use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, SystemClock};
+use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, MonotonicClock, SystemClock};
 use pos_owner_bridge_codec::{
     CeremonyId, CeremonyKind, CoseEs256PublicKey, OwnerUserHandle, PrfInput, WebAuthnChallenge,
 };
@@ -234,7 +235,7 @@ fn run_ceremony(
             loop {
                 trace.update("active", surface, &driver, loopback);
                 let step_started = timing.band(receipt.is_some()).enter_step();
-                let step = driver.step(&mut env(surface, loopback, store));
+                let step = driver.step(&mut env(surface, loopback, store, &SystemClock));
                 timing.band(receipt.is_some()).return_step(step_started);
                 if receipt.is_none() {
                     if let Some(observed) = driver.first_receipt_at() {
@@ -286,6 +287,7 @@ fn run_ceremony(
         store,
         driver,
         result,
+        &SystemClock,
         |surface, driver, loopback| trace.update("quarantine", surface, driver, loopback),
     );
     surface.report_readiness_timing();
@@ -347,10 +349,11 @@ pub(super) fn env<'a>(
     surface: &'a mut Surface,
     loopback: &'a mut SharedLoopback,
     store: &'a mut WindowsCleanupStore,
+    clock: &'a dyn MonotonicClock,
 ) -> StepEnv<'a> {
     StepEnv {
         surface,
-        clock: &SystemClock,
+        clock,
         loopback,
         store,
     }
@@ -360,19 +363,49 @@ pub(super) const fn step_done(step: &Step) -> bool {
     matches!(step, Step::Done)
 }
 
+/// Cancels a driver that runs on system time.
 pub(super) fn cancel_driver(
     driver: &mut CeremonyDriver,
     surface: &mut Surface,
     loopback: &mut SharedLoopback,
     store: &mut WindowsCleanupStore,
 ) -> Result<Verified, BridgeError> {
+    cancel_on(driver, surface, loopback, store, &SystemClock, system_waits)
+}
+
+/// Cancels a driver on its own clock. `waited` runs after each pump, so a
+/// clock that does not move by itself can let the driver's windows end.
+pub(super) fn cancel_on(
+    driver: &mut CeremonyDriver,
+    surface: &mut Surface,
+    loopback: &mut SharedLoopback,
+    store: &mut WindowsCleanupStore,
+    clock: &dyn MonotonicClock,
+    mut waited: impl FnMut(),
+) -> Result<Verified, BridgeError> {
     surface.controller_lost();
     loop {
-        match driver.step(&mut env(surface, loopback, store)) {
+        match driver.step(&mut env(surface, loopback, store, clock)) {
             Step::Finished(result) => return result,
             Step::Done => return Err(BridgeError::Lifecycle(LifecycleCode::ControllerLost)),
-            Step::Pending => pump_retaining(surface),
+            Step::Pending => {
+                pump_retaining(surface);
+                waited();
+            }
         }
+    }
+}
+
+/// System time moves while a cancelled driver waits, so nothing has to.
+const fn system_waits() {}
+
+/// Moves a stepped clock by the system time that passes between waits.
+pub(super) fn keep_pace(clock: &FakeClock) -> impl FnMut() + '_ {
+    let mut last = Instant::now();
+    move || {
+        let now = Instant::now();
+        clock.advance(now.saturating_duration_since(last));
+        last = now;
     }
 }
 
@@ -416,10 +449,13 @@ mod tests {
 
     use pos_owner_bridge::fake::clock::FakeClock;
     use pos_owner_bridge::listener::FixtureProfile;
-    use pos_owner_bridge::{CleanupStore, SystemClock};
+    use pos_owner_bridge::{CleanupStore, MonotonicClock, SystemClock};
     use pos_owner_bridge_codec::CeremonyId;
 
-    use super::{run_ceremony, Foreground, SharedLoopback, Surface, WindowsCleanupStore};
+    use super::{
+        keep_pace, run_ceremony, system_waits, Foreground, SharedLoopback, Surface,
+        WindowsCleanupStore,
+    };
     use crate::adapter::native_tests::FixtureRoot;
     use crate::adapter::surface::tests::native::{Creation, Factory};
     use crate::adapter::surface::tests::Runtime;
@@ -450,6 +486,18 @@ mod tests {
         fn session(&self) -> crate::NativeResult<Box<dyn crate::NativeOperations>> {
             self.native.session()
         }
+    }
+
+    #[test]
+    fn a_stepped_cancel_clock_keeps_pace_with_system_time() {
+        let clock = FakeClock::start();
+        let started = clock.now();
+        let pause = std::time::Duration::from_millis(5);
+        let mut waited = keep_pace(&clock);
+        std::thread::sleep(pause);
+        waited();
+        system_waits();
+        assert!(clock.now() >= started + pause);
     }
 
     #[test]
