@@ -1,72 +1,7 @@
 name: plugin-conformance-qemu
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - .github/workflows/plugin-conformance-qemu.yml
-      - deploy/nixos/flake.nix
-      - deploy/nixos/flake.lock
-      - deploy/nixos/qemu-accelerator.nix
-      - deploy/nixos/modules/mountfsd-activation.nix
-      - deploy/nixos/rust-programs.nix
-      - deploy/nixos/dev-trust/**
-      - deploy/nixos/plugin-conformance/**
-      - deploy/sysctl.d/**
-      - Cargo.lock
-      - Cargo.toml
-      - apps/piglor-gateway/src/authorization.rs
-      - apps/piglor-gateway/src/executor.rs
-      - apps/piglor-gateway/src/http.rs
-      - apps/piglor-gateway/src/ledger_config.rs
-      - apps/piglor-gateway/src/lib.rs
-      - apps/piglor-gateway/src/main.rs
-      - apps/piglor-gateway/src/owntracks.rs
-      - apps/piglor-gateway/src/owntracks_http.rs
-      - apps/pos-experiment/src/lib.rs
-      - apps/pos-experiment/src/moat_proof.rs
-      - apps/pos-plugin-conformance-adapter/**
-      - apps/pos-plugin-worker/**
-      - apps/pos-root-selector/**
-      - apps/pos-sandboxd/**
-      - crates/pos-conformance/**
-      - crates/pos-core/**
-      - crates/pos-crypto/**
-      - crates/pos-plugin-content/**
-      - crates/pos-plugin-host/**
-      - crates/pos-plugin-publisher/**
-      - crates/pos-plugin-release/**
-      - crates/pos-plugin-supervisor/**
-      - crates/pos-reference/**
-      - crates/pos-runtime/**
-      - crates/pos-state/**
-      - crates/pos-store/**
-      - fixtures/conformance/**
-      - plugins/agent/src/lib.rs
-      - plugins/agent/src/protocol.rs
-      - plugins/agent/src/provider.rs
-      - plugins/agent/src/provider_driver.rs
-      - plugins/agent/src/reducer.rs
-      - plugins/agent/src/replay.rs
-      - plugins/community/wit/pigloros-plugin.wit
-      - plugins/entities/rule-agent/src/lib.rs
-      - plugins/entities/rule-agent/src/reducer.rs
-      - plugins/observations/synthetic/src/lib.rs
-      - plugins/observations/synthetic/src/reducer.rs
-      - plugins/society/src/area.rs
-      - plugins/society/src/lib.rs
-      - plugins/society/src/reducer.rs
-      - plugins/world/src/lib.rs
-      - plugins/world/src/reducer.rs
-      - scripts/qemu-plugin-conformance.sh
-      - scripts/check_plugin_conformance_qemu.py
-      - scripts/test_check_plugin_conformance_qemu.py
-      - scripts/test_build_plugin_ddi.py
-      - scripts/install-pinned-nix.sh
-      - scripts/qemu-kernel-cache.sh
-      - scripts/qemu_qmp_query_kvm.py
-      - scripts/qemu_accelerator.py
-      - scripts/test_qemu_accelerator.py
+  workflow_call:
   schedule:
     - cron: 53 1 * * *
   workflow_dispatch:
@@ -99,7 +34,7 @@ jobs:
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
-    # A draft pull request runs only the policy job above.
+    # A draft pull request leaves this job out.
     if: >-
       ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
       !startsWith(github.head_ref, 'trunk-merge/')) }}
@@ -181,3 +116,24 @@ jobs:
           path: ${{ runner.temp }}/plugin-conformance-qemu/
           if-no-files-found: ignore
           retention-days: 7
+
+  # ci.yml sees this workflow succeed when the evidence job is skipped, so this
+  # job fails a run that had to produce evidence and did not.
+  verdict:
+    name: evidence verdict
+    needs: [policy, evidence]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the evidence unless the pull request is a draft
+        env:
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+          QUICK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') }}
+        run: |
+          expected=success
+          if [[ "${QUICK}" == true ]]; then expected=skipped; fi
+          if [[ "${EVIDENCE_RESULT}" != "${expected}" ]]; then
+            echo "::error::evidence is ${EVIDENCE_RESULT}, expected ${expected}"
+            exit 1
+          fi
