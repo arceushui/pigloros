@@ -1628,7 +1628,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
     relative = "src/adapter/native_tests/process_fault.rs"
     item = scans.get(relative)
     code = item[0].code if item else ""
-    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "6e5005951ce39cb22f5aa5fe7992015ef791174c9fafab9ff29950f81fa5b43e":
+    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "ebb5d4ce012d53ab2e52cf5fe1a8f644b95c0473dd207dbaea5b276c479fb676":
         found.append(f"{SHIM}/{relative}: process fault fixture differs from reviewed sealed caller")
 
 
@@ -1891,10 +1891,10 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 
 
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '73db5414e814aa2046c54377d6e942d4b58303ca84575600661d3f0688891098',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'cea18f36468874268bd376532a525fbf2a1bdb8a631ae20351b42fc60ef1d0ac',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': 'd4190093c191e0f419f1c26e731c4efeabd9a6cfe7f1f094ebc273985ec4242f',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '817846763fdfcafff0b779934ec732e1b445b2d1f10ef9dd42d5ff911898a4ea',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': '1fc463501f4590c17e1e6f50bea051cabe5cdfa3e90e1585c6d70275718b78a5',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': 'b0f6c1918fee4b1498e75485e797b0415ec715b8cebf15036e7f9c7769af8e22',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/pending_creation.rs': 'a1f7b119dbb611e802f89316a1f69cf271504d7c8c722839446160f19a976f74',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/exit_boundary_tests.rs': 'e8fe541efe44f7eda4565a6086fbdcf1900889af1299abc3bed72e9112b5ba92',
     'crates/pos-owner-bridge-windows/src/adapter/host.rs': '66613c69c3f2dd4d2a0a5b940127ce0f229c3da39153726ff617aff0a6fdfa88',
