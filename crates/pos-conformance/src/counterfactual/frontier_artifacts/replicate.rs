@@ -246,8 +246,12 @@ fn replicate_frontier_fields(record: &RecomputationFrontierV2) -> Vec<Value> {
 fn decode_replicate_frontier(
     value: &Value,
 ) -> Result<RecomputationFrontierV2, FrontierArtifactErrorV1> {
-    let mut fields =
-        FieldReader::with_header(value, FRONTIER_FIELDS_V2, RECOMPUTATION_FRONTIER_MAGIC_V2, 1);
+    let mut fields = FieldReader::with_header(
+        value,
+        FRONTIER_FIELDS_V2,
+        RECOMPUTATION_FRONTIER_MAGIC_V2,
+        1,
+    );
     let mut frontier = read_frontier_body(&mut fields);
     let replicate_input_digest = fields.read_optional_bytes();
     frontier.frontier_digest = fields.read_bytes();
@@ -314,7 +318,7 @@ mod tests {
         ];
         let within = |replicate, counts: [usize; 4]| {
             replicate_frontier_counts_within_bounds(
-                replicate, counts[0], counts[1], counts[2], counts[3]
+                replicate, counts[0], counts[1], counts[2], counts[3],
             )
         };
         for replicate in [false, true] {
