@@ -1,6 +1,7 @@
 // What more than one view needs.
 
 import { h, replace } from "../dom.js";
+import { requests } from "../gateway.js";
 import { badge, problemNode, stateLine } from "../states.js";
 import { verdict } from "../requests.js";
 import { MARKS } from "../things.js";
@@ -50,6 +51,37 @@ export function contextFailure(ctx) {
       h("button", { type: "button", onclick: ctx.reloadContext }, "Read the host's settings again"),
     )
   );
+}
+
+const MOST_PAGES = 20;
+
+// Every Event of `timeline` from `start` on, or the answer that stopped the read.
+export async function allEvents(ctx, timeline, start = 0) {
+  const events = [];
+  let from = start;
+  for (let page = 0; page < MOST_PAGES && from !== null; page += 1) {
+    const answer = await ctx.read(requests.events(timeline, from));
+    if (!answer.ok || answer.data === null) {
+      return { answer };
+    }
+    events.push(...answer.data.events);
+    from = answer.data.next_from_seq;
+  }
+  return { events, partial: from !== null };
+}
+
+// Every Event of `timeline`, or null when `place` says why not all of them could be read.
+export async function wholeTimeline(ctx, timeline, place) {
+  const read = await allEvents(ctx, timeline);
+  if (read.answer) {
+    replace(place, problemNode(read.answer));
+    return null;
+  }
+  if (read.partial) {
+    replace(place, h("p", { class: "problem", role: "alert" }, "The Timeline is too long to read."));
+    return null;
+  }
+  return read.events;
 }
 
 // Tells a late answer from the latest one. Each call starts a turn and returns whether it is
