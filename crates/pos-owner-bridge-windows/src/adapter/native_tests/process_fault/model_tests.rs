@@ -97,10 +97,10 @@ fn modeled_fixture_clock_stops_while_held_and_only_up_to_its_limit() {
     let resumed = clock.now();
     assert!(resumed >= stopped);
     assert!(resumed.saturating_duration_since(started) <= started.elapsed().saturating_sub(slept));
-    clock.hold(Duration::ZERO);
-    let released = clock.now();
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(clock.now() > released);
+    // A hold that runs out gives none of its time back.
+    clock.hold(Duration::from_millis(20));
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(clock.now() >= resumed + Duration::from_millis(40));
 }
 
 #[test]
