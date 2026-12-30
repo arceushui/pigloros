@@ -210,10 +210,11 @@ async fn an_erased_room_withholds_its_plugins_and_ends_the_ensemble_read() -> Te
         alone["availability"]["withheld"],
         json!([{"member": "/reactions", "reason": "deleted"}])
     );
-    assert_eq!(
-        refusal_on(&lab.app, &lab.uri()).await?,
-        refused(StatusCode::GONE, "deleted", false)
-    );
+    let deleted = refused(StatusCode::GONE, "deleted", false);
+    assert_eq!(refusal_on(&lab.app, &lab.uri()).await?, deleted);
+    // With no installed EPF1 no later check reads the room.
+    let unprofiled = lab.changed(|gateway| gateway.decision_previews.installed = None);
+    assert_eq!(refusal_on(&unprofiled, &lab.uri()).await?, deleted);
     drop(lab);
     Ok(())
 }

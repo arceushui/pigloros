@@ -242,6 +242,27 @@ fn a_room_is_created_retried_derived_and_read() -> TestResult {
 }
 
 #[test]
+fn a_repeat_under_a_makers_lost_key_is_deleted_for_the_maker_only() -> TestResult {
+    let mut host = host(true)?;
+    let maker = entity(PERSONA)?;
+    let made_by = |actor| {
+        admission().map(|admission| RoomAdmissionV1 {
+            actor: Some(actor),
+            ..admission
+        })
+    };
+    let own = made_by(maker)?;
+    ok(create(&mut host, 1, 1, 5, &own)?)?;
+    host.assign_test_person_key(maker)
+        .and_then(|()| host.destroy_test_person_key(maker))
+        .map_err(|error| format!("{error:?}"))?;
+    let other = made_by(EntityId::new())?;
+    assert_eq!(refusal(create(&mut host, 1, 1, 5, &other)?), "NotFound");
+    assert_eq!(refusal(create(&mut host, 1, 1, 5, &own)?), "Deleted");
+    Ok(())
+}
+
+#[test]
 fn a_claim_finishes_its_interrupted_room() -> TestResult {
     let mut host = host(true)?;
     let admission = admission()?;

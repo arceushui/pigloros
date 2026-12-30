@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use pos_conformance::counterfactual::result::{
     CounterfactualResultV1, CounterfactualTerminalStateV1,
@@ -116,6 +118,10 @@ impl MemberPortsV1 for MemberDouble {
 
     fn fork_child(&self) -> Option<Ulid> {
         None
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
     }
 
     async fn host_poisoned(&mut self) -> bool {
