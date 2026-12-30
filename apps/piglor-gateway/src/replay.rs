@@ -226,11 +226,11 @@ fn admit_replay(
     }
     let export = rebuild_replay_export(host, admit.query, &admit.export_limits, Instant::now())
         .map_err(source_failure)?;
-    let binding = admissible_record(host, &export, admit)
-        .and_then(|replay_claim| replay_binding(host, admit, replay_claim))?;
+    let replay_claim = admissible_record(host, &export, admit)?;
     if let Some(stop) = admit.stop {
         return Ok(AdmittedV1::Stopped(stop));
     }
+    let binding = replay_binding(host, admit, replay_claim)?;
     commit_replay(host, ledger, &admit.limits, &admit.commit, binding)
         .map(AdmittedV1::Fresh)
         .map_err(|error| CounterfactualErrorV1::from(error).into())
