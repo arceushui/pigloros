@@ -366,9 +366,8 @@ fn an_export_without_a_usable_signature_fails() -> TestResult {
     let saved = Saved::load()?;
     let directory = saved.write()?;
     let file = directory.path().join("signature.json");
-    let check = || -> TestResult<_> {
-        Ok(verify_saved_subject_export(directory.path(), &trusted()?))
-    };
+    let check =
+        || -> TestResult<_> { Ok(verify_saved_subject_export(directory.path(), &trusted()?)) };
 
     let mut padded = fs::read(&file)?;
     padded.resize(4 * 1024, b' ');
@@ -684,9 +683,11 @@ fn a_listed_record_must_recompute() -> TestResult {
         let bytes = encode(&record)?;
         let listed = digest(b"PiglorOS.ReproManifest.v1\0", &bytes);
         fields[2] = Value::Bytes(bytes);
-        saved
-            .relist(RECORDS_MEMBER, encode(&records)?)?
-            .edit_row(0, 9, Value::Bytes(listed.to_vec()))?;
+        saved.relist(RECORDS_MEMBER, encode(&records)?)?.edit_row(
+            0,
+            9,
+            Value::Bytes(listed.to_vec()),
+        )?;
         assert_eq!(saved.check()?, Err(Failure::ReplayRecords), "{field}");
     }
 

@@ -495,14 +495,21 @@ impl GatewayContractV1 {
                 known || self.reference_supported(reference, seen)
             }),
             "pattern" => rule.as_str().and_then(pattern).is_some(),
-            "properties" => rule.as_object().is_some_and(|members| {
-                members.values().all(|schema| self.supported(schema, seen))
-            }),
-            "items" | "additionalProperties" | "not" | "if" | "then" | "else" | "contains"
-            | "propertyNames" | "unevaluatedProperties" => self.supported(rule, seen),
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" => rule.as_array().is_some_and(|all| {
-                all.iter().all(|schema| self.supported(schema, seen))
-            }),
+            "properties" => rule
+                .as_object()
+                .is_some_and(|members| members.values().all(|schema| self.supported(schema, seen))),
+            "items"
+            | "additionalProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames"
+            | "unevaluatedProperties" => self.supported(rule, seen),
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => rule
+                .as_array()
+                .is_some_and(|all| all.iter().all(|schema| self.supported(schema, seen))),
             "type" | "const" | "enum" | "minimum" | "maximum" | "minLength" | "maxLength"
             | "minItems" | "maxItems" | "minContains" | "minProperties" | "maxProperties"
             | "uniqueItems" | "required" | "default" | "contentMediaType" | "$id"
@@ -584,8 +591,12 @@ impl GatewayContractV1 {
             "anyOf" => self.matching(rule, value) > 0,
             "oneOf" => self.matching(rule, value) == 1,
             "if" => self.branch_holds(schema, rule, value),
-            "properties" | "additionalProperties" | "required" | "propertyNames"
-            | "minProperties" | "maxProperties" => value
+            "properties"
+            | "additionalProperties"
+            | "required"
+            | "propertyNames"
+            | "minProperties"
+            | "maxProperties" => value
                 .as_object()
                 .is_none_or(|members| self.object_holds(schema, keyword, rule, members)),
             "unevaluatedProperties" => self.unevaluated_hold(schema, rule, value),
@@ -663,9 +674,9 @@ impl GatewayContractV1 {
     ) -> bool {
         match keyword {
             "required" => rule.as_array().is_some_and(|names| {
-                names.iter().all(|name| {
-                    name.as_str().is_some_and(|name| members.contains_key(name))
-                })
+                names
+                    .iter()
+                    .all(|name| name.as_str().is_some_and(|name| members.contains_key(name)))
             }),
             "properties" => members.iter().all(|(name, member)| {
                 rule.get(name)
