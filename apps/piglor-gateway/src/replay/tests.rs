@@ -964,3 +964,25 @@ fn a_waiting_replay_holds_its_running_slot_after_a_restart_on_both_stores() {
         );
     }
 }
+
+/// A retry counts a stored claim the ledger missed.
+#[test]
+fn a_retried_replay_counts_the_claim_the_ledger_missed_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (run, request) = lab.admitted_fork();
+        lab.quota = Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1 {
+            running: 1,
+            ..QuotaLimitsV1::SERVED
+        }));
+        let release = lab.release.release.clone();
+        let retried = lab.admit(request.clone(), release.clone()).must();
+        assert_eq!(retried, run.replay.claim_event_id);
+        let refusal = lab.admit_as(b"r-2", request, release);
+        assert!(
+            format!("{refusal:?}").contains("Quota(Running)"),
+            "{refusal:?}"
+        );
+    }
+}
