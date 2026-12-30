@@ -9,10 +9,11 @@
 //! # ADR gap decisions
 //!
 //! - **Storage layout.** Provisional rows live in the Fork's counterfactual
-//!   state, in the one set of the generation that has a record: the rows keyed
-//!   by their own page cursor (the canonical node and `IDP1` edge order, so a
-//!   read is a keyset range scan and never depends on insertion order), the
-//!   artifact digests of the nodes, the largest persisted record Tick, and the
+//!   state, in the one set of the generation that has a record: the node rows
+//!   keyed by their own page cursor (the canonical node order), the edge rows
+//!   by their consumer and their position in their record (the `IDP1` edge
+//!   order), so a read is a keyset range scan and never depends on insertion
+//!   order, the sealed artifact digests of the nodes, the largest persisted record Tick, and the
 //!   stored row counts. The state holds that single set as a generation and
 //!   its rows, and a dependency write of the current generation replaces a set
 //!   of any other generation, so the rows of a quarantined generation, which
@@ -20,8 +21,8 @@
 //!   the current generation persists its first Tick, which bounds the first
 //!   record of the set.
 //! - **Atomicity is structural.** Every fallible step (the record checks, the
-//!   basis recheck, staging, and the receipt) runs before anything is
-//!   installed, and the rows are added by an infallible step that runs only
+//!   basis recheck, staging, the receipt, and the sealing of the rows) runs
+//!   before anything is installed, and the rows are added by an infallible step that runs only
 //!   after the Tick's Events and the generation were installed. A conflict, an
 //!   error, or an injected failure therefore leaves the Events, the
 //!   generation, and the dependency rows unchanged. The same holds for
@@ -83,13 +84,18 @@
 //!   counterfactual state (the generation floor stays), so a re-created
 //!   generic Fork starts with no rows. An admitted (ADR-099) Fork is never
 //!   deleted (ADR-099 revision 13), so its sets are never purged.
-//! - **Corrupt rows.** A stored row that fails page re-validation reads back
-//!   as `CorruptState`; a request cursor of the other row kind is the
-//!   caller's `BindingMismatch`.
+//! - **Sealed rows.** The rows are stored as `SQLite` stores them: node rows
+//!   and edge blocks sealed under their Tick's record, digests in their sealed
+//!   form, and fold heads as records, under the key of the set's Timeline. A
+//!   read opens only the rows it returns and the blocks that hold them.
+//! - **Corrupt rows.** A stored row that doesn't open or fails page
+//!   re-validation reads back as `CorruptState`; a request cursor of the other
+//!   row kind is the caller's `BindingMismatch`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1};
 #[cfg(any(test, feature = "test-support"))]
 use pos_core::counterfactual_store::test_fixtures::SeededFactualTickV1;
 use pos_core::factual_dependency::BoundFactualNodeV1;
@@ -98,26 +104,45 @@ use pos_core::{
     CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
     CounterfactualInvalidationCommandV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualStoreErrorV1, CounterfactualTickOutcomeV1, DependencyEdgeRecordV1,
-    DependencyNodeRecordV1, DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1,
-    DependencyPagedRowV1, DependencyReadScopeV1, ErasureProtectedOperationV1, Event, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, ForkGenerationV1, Hash, PipelineAdmissionBasisV1,
-    PipelineDraftBatchV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
+    DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
+    DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1, DependencyReadScopeV1,
+    ErasureProtectedOperationV1, Event, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1,
+    FactualHeadV1, FactualOwnerIdV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash,
+    PersonColumnV1, PersonKeyColumnV1, PersonRecordRefV1, PersonTickRowRefV1, PersonTickTableV1,
+    PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
 };
 
+use super::sealed::{
+    stored_digest, then_staged, timeline_key, MemoryReadV1, OpenTickV1, SealedTickV1,
+    SealedValuesV1, Staged,
+};
 use super::{fenced_result, stage_tick, CounterfactualForkStateV1, ForkEntriesV1, StagedTickV1};
+use crate::edge_blocks::{
+    edge_blocks, edge_spans, gather_edges, node_edges, EdgeBlockNameV1, EdgeSpanV1, LastBlockV1,
+};
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
     TickPrefixV1, FOLD_READ_LIMIT,
 };
 use crate::memory::{ForkChain, MemoryStore};
+use crate::person_seal::PersonStoreKeyV1;
 
 type StoreError = CounterfactualStoreErrorV1;
-/// Rows are keyed by their own page cursor: the canonical coordinate order of
-/// nodes and the `IDP1` edge-list order of edges.
+/// Node rows are keyed by their own page cursor: the canonical coordinate
+/// order.
 type RowKey = DependencyPageCursorV1;
-/// Picks the node rows or the edge rows of a set.
-type Select<T> = fn(&DependencyRowsV1) -> &BTreeMap<RowKey, T>;
+/// Opens the nodes or the edges of one segment of a page: after the cursor,
+/// within the Tick bound, at most so many.
+type WindowFnV1<T> =
+    fn(&MemoryReadV1<'_>, &Segment<'_>, Option<&RowKey>, u64, usize) -> Staged<Vec<T>>;
+
+/// The generation that a committed prefix's rows are sealed under, as
+/// `SQLite` keys it.
+const PREFIX_GENERATION: i64 = -1;
+
+/// The tables of the sealed rows, as `SQLite` names them.
+const FOLD_HEADS_TABLE_NAME: &str = "counterfactual_dependency_fold_heads";
 
 const READ: ErasureProtectedOperationV1 = ErasureProtectedOperationV1::Read;
 const APPEND: ErasureProtectedOperationV1 = ErasureProtectedOperationV1::Append;
@@ -134,44 +159,65 @@ struct CommitRange {
     first_seq: u64,
 }
 
-/// The Tick that recorded an Event-backed node and the node's artifact digest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The Tick that recorded an Event-backed node and the node's sealed artifact
+/// digest.
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct EventBinding {
     tick: u64,
-    digest: Hash,
+    digest: Vec<u8>,
 }
 
-/// The nodes and edges of one recorded set, with the factual indexes of a
-/// Timeline's committed prefix.
+/// One node row as stored, keyed by its position key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SealedNodeV1 {
+    schema_id: u32,
+    /// The sealed artifact digest.
+    digest: Vec<u8>,
+    class: RecordedDependencyClassV1,
+    origin: RecordedNodeOriginV1,
+    /// The sealed input and provenance digests.
+    sealed: Vec<u8>,
+    record_tick: u64,
+    place: u64,
+    /// Where the node's edges are in its record.
+    edges: EdgeSpanV1,
+}
+
+/// The nodes and edges of one recorded set, sealed, with the factual indexes
+/// of a Timeline's committed prefix.
 ///
-/// Fork sets carry empty factual indexes by design: only a Timeline's
-/// committed prefix set is filled through `install_factual_tick`.
+/// Fork sets carry empty commit ranges, Event bindings and fold heads by
+/// design: only a Timeline's committed prefix set is filled through
+/// `install_factual_tick`.
 ///
 /// When slice 8 unifies the set counts, `ForkDependencySetV1.counts` goes away.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(in crate::memory) struct DependencyRowsV1 {
-    nodes: BTreeMap<RowKey, DependencyNodeRecordV1>,
-    edges: BTreeMap<RowKey, DependencyEdgeRecordV1>,
+    /// What opens the rows of each record, by record Tick.
+    records: BTreeMap<u64, SealedTickV1>,
+    nodes: BTreeMap<RowKey, SealedNodeV1>,
+    /// The sealed edge blocks, by record Tick and block number.
+    blocks: BTreeMap<(u64, u64), Vec<u8>>,
     /// Commit ranges of the committed factual Ticks, by last `seq`.
     commit_ranges: BTreeMap<u64, CommitRange>,
     // Invariant: `event_nodes`, `bound_seqs` and `digest_rows` are kept in sync
-    // by `install_factual_tick` and `index_node`.
+    // by `absorb`.
     /// Event-backed node bindings, by committed `seq`.
     event_nodes: BTreeMap<u64, EventBinding>,
-    /// Row keys of the nodes, by artifact digest. Artifact digests are unique
-    /// within a Timeline's set, so a digest names at most one node.
-    digest_rows: BTreeMap<Hash, RowKey>,
-    /// The `seq` each Event-backed node is bound to, by artifact digest.
-    bound_seqs: BTreeMap<Hash, u64>,
+    /// Row keys of the nodes, by sealed artifact digest. Artifact digests are
+    /// unique within a Timeline's set, so a digest names at most one node.
+    digest_rows: BTreeMap<Vec<u8>, RowKey>,
+    /// The `seq` each Event-backed node is bound to, by sealed artifact digest.
+    bound_seqs: BTreeMap<Vec<u8>, u64>,
     /// Row keys of the step nodes (output ordinal zero), by owner and Tick.
     owners: BTreeMap<FactualOwnerIdV1, BTreeMap<u64, RowKey>>,
-    /// Stored row counts of the set. Only the prefix set fills them; they are
+    /// Stored row counts of the set. Only the prefix set's are read; they are
     /// the set's own, not the ancestry's.
     counts: RecordedSetCountsV1,
     /// Fold-head rows of the scheduled Ticks (ADR-064 R4.4), by Tick: the
-    /// scanned-through `seq` and the head artifact digest. The pipeline
+    /// scanned-through `seq` and the sealed head artifact digest. The pipeline
     /// commit writes one per scheduled Tick; seeding writes none.
-    fold_heads: BTreeMap<u64, (Seq, Hash)>,
+    fold_heads: BTreeMap<u64, (Seq, SealedValuesV1)>,
 }
 
 /// The head of a Timeline without a recorded Tick.
@@ -182,6 +228,8 @@ const NO_HEAD: FactualHeadV1 = FactualHeadV1 {
 
 /// One segment of a Timeline's fork ancestry, as far as it is visible.
 struct VisibleSetV1<'a> {
+    /// The Timeline that owns the segment's set.
+    owner: TimelineId,
     /// The segment's own committed prefix set.
     rows: &'a DependencyRowsV1,
     /// Last `seq` a Tick of the set may end on to be visible.
@@ -192,9 +240,181 @@ struct VisibleSetV1<'a> {
     bound: u64,
 }
 
-/// Each row with the cursor that keys it.
-fn keyed<T: DependencyPagedRowV1 + Clone>(rows: &[T]) -> Vec<(RowKey, T)> {
-    rows.iter().map(|r| (r.cursor(), r.clone())).collect()
+/// The declared input digests of a node as one value of 32-byte digests.
+fn input_bytes(node: &DependencyNodeRecordV1) -> Vec<u8> {
+    node.input_digests()
+        .iter()
+        .flat_map(|digest| *digest.as_bytes())
+        .collect()
+}
+
+/// The row key of a node of the set.
+fn node_row_key<'a>(
+    timeline: &'a str,
+    generation: i64,
+    tick: u64,
+    scheduler_position: u32,
+    owner_id: &'a str,
+    output_ordinal: u32,
+) -> [PersonKeyColumnV1<'a>; 6] {
+    [
+        PersonKeyColumnV1::Text(timeline),
+        PersonKeyColumnV1::Integer(generation),
+        PersonKeyColumnV1::Integer(i64::try_from(tick).unwrap_or(i64::MAX)),
+        PersonKeyColumnV1::Integer(i64::from(scheduler_position)),
+        PersonKeyColumnV1::Text(owner_id),
+        PersonKeyColumnV1::Integer(i64::from(output_ordinal)),
+    ]
+}
+
+/// Run `use_row` on the record reference of the fold head of one Tick.
+fn with_fold_head_row<T>(
+    timeline: TimelineId,
+    tick: u64,
+    use_row: impl FnOnce(&PersonRecordRefV1<'_>) -> T,
+) -> T {
+    let id = timeline.to_string();
+    let row_key = [
+        PersonKeyColumnV1::Text(&id),
+        PersonKeyColumnV1::Integer(i64::try_from(tick).unwrap_or(i64::MAX)),
+    ];
+    use_row(&PersonRecordRefV1 {
+        timeline,
+        table: FOLD_HEADS_TABLE_NAME,
+        row_key: &row_key,
+    })
+}
+
+/// Seal the fold-head row of a scheduled Tick: its scanned-through `seq` and
+/// head artifact digest.
+fn sealed_fold_head(
+    key: &PersonStoreKeyV1,
+    timeline: TimelineId,
+    tick: u64,
+    (scanned, head): (Seq, Hash),
+) -> Result<(Seq, SealedValuesV1), CoreError> {
+    with_fold_head_row(timeline, tick, |row| {
+        SealedValuesV1::seal(key, row, &[head.as_bytes()])
+    })
+    .map(|sealed| (scanned, sealed))
+}
+
+/// The sealed rows of one record of a set that `owner` owns, ready to add to
+/// the set without a further fallible step.
+fn sealed_record(
+    key: &PersonStoreKeyV1,
+    owner: TimelineId,
+    generation: i64,
+    record: &TickDependencyRecordV1,
+) -> Result<DependencyRowsV1, CoreError> {
+    let mut sealed_tick = SealedTickV1 {
+        owner,
+        generation,
+        at: key.at(),
+        salt: None,
+    };
+    let reference = sealed_tick.reference(record.tick());
+    key.seal_tick(&reference).and_then(|mut sealer| {
+        sealed_tick.salt = sealer.salt();
+        let timeline = owner.to_string();
+        let column = PersonColumnV1::Node(owner);
+        let mut rows = DependencyRowsV1::new();
+        rows.counts = counted(rows.counts, record);
+        rows.records.insert(record.tick(), sealed_tick);
+        let placed = record.nodes().iter().zip(edge_spans(record));
+        let nodes = (0_u64..)
+            .zip(placed)
+            .try_for_each(|(place, (node, edges))| {
+                let coordinate = node.coordinate();
+                let row_key = node_row_key(
+                    &timeline,
+                    generation,
+                    coordinate.tick(),
+                    coordinate.scheduler_position(),
+                    coordinate.owner_id(),
+                    coordinate.output_ordinal(),
+                );
+                let row = PersonTickRowRefV1 {
+                    table: PersonTickTableV1::Nodes,
+                    row_key: &row_key,
+                    position: place,
+                };
+                let inputs = input_bytes(node);
+                let provenance = node.provenance_digest();
+                let values = encode_row_values_v1(&[&inputs, provenance.as_bytes()]);
+                key.seal_column(column, coordinate.artifact_digest().as_bytes())
+                    .and_then(|digest| {
+                        sealer.seal(&row, &values).map(|sealed| {
+                            let stored = SealedNodeV1 {
+                                schema_id: coordinate.schema_id(),
+                                digest,
+                                class: node.class(),
+                                origin: node.origin(),
+                                sealed,
+                                record_tick: record.tick(),
+                                place,
+                                edges,
+                            };
+                            rows.index_node(node, &stored.digest);
+                            rows.nodes.insert(node.cursor(), stored);
+                        })
+                    })
+            });
+        let record_tick = i64::try_from(record.tick()).unwrap_or(i64::MAX);
+        let blocks = edge_blocks(record).try_for_each(|(block, edges)| {
+            let name = EdgeBlockNameV1 {
+                timeline: &timeline,
+                generation,
+                record_tick,
+                block,
+            };
+            name.with_row(|row| sealer.seal(row, &edges)).map(|sealed| {
+                rows.blocks.insert((record.tick(), block), sealed);
+            })
+        });
+        nodes.and(blocks).map(|()| rows)
+    })
+}
+
+/// The sealed rows of one committed factual Tick of `timeline`'s prefix set:
+/// its record, commit range, Event bindings, and fold head, if any.
+fn sealed_factual_tick(
+    key: &PersonStoreKeyV1,
+    timeline: TimelineId,
+    record: &TickDependencyRecordV1,
+    (first_seq, last_seq): (Seq, Seq),
+    event_nodes: &[(Seq, Hash)],
+    fold_head: Option<(Seq, Hash)>,
+) -> Result<DependencyRowsV1, CoreError> {
+    let tick = record.tick();
+    let column = PersonColumnV1::Node(timeline);
+    let bindings = event_nodes
+        .iter()
+        .map(|(seq, digest)| {
+            key.seal_column(column, digest.as_bytes())
+                .map(|sealed| (seq.as_u64(), sealed))
+        })
+        .collect::<Result<Vec<_>, CoreError>>();
+    let fold = fold_head
+        .map(|head| sealed_fold_head(key, timeline, tick, head))
+        .transpose();
+    sealed_record(key, timeline, PREFIX_GENERATION, record).and_then(|mut rows| {
+        let range = CommitRange {
+            tick,
+            first_seq: first_seq.as_u64(),
+        };
+        rows.commit_ranges.insert(last_seq.as_u64(), range);
+        bindings.and_then(|bindings| {
+            for (seq, digest) in bindings {
+                rows.bound_seqs.insert(digest.clone(), seq);
+                rows.event_nodes.insert(seq, EventBinding { tick, digest });
+            }
+            fold.map(|fold| {
+                rows.fold_heads.extend(fold.map(|head| (tick, head)));
+                rows
+            })
+        })
+    })
 }
 
 impl DependencyRowsV1 {
@@ -202,8 +422,9 @@ impl DependencyRowsV1 {
     // hand because `Default::default` is not const.
     const fn new() -> Self {
         Self {
+            records: BTreeMap::new(),
             nodes: BTreeMap::new(),
-            edges: BTreeMap::new(),
+            blocks: BTreeMap::new(),
             commit_ranges: BTreeMap::new(),
             event_nodes: BTreeMap::new(),
             digest_rows: BTreeMap::new(),
@@ -218,20 +439,104 @@ impl DependencyRowsV1 {
         }
     }
 
-    /// Add the rows of one record. Infallible.
-    fn extend(&mut self, record: &TickDependencyRecordV1) {
-        self.nodes.extend(keyed(record.nodes()));
-        self.edges.extend(keyed(record.edges()));
+    /// Index a node by its sealed artifact digest and, when its output ordinal
+    /// is zero, by owner.
+    ///
+    /// Every ordinal-zero node is indexed, host-owned nodes included; the
+    /// step nodes are not filtered on `scheduler_position >= 1`.
+    fn index_node(&mut self, row: &DependencyNodeRecordV1, digest: &[u8]) {
+        let coordinate = row.coordinate();
+        self.digest_rows.insert(digest.to_vec(), row.cursor());
+        if coordinate.output_ordinal() == 0 {
+            let owner = FactualOwnerIdV1::new(coordinate.owner_id().to_owned());
+            let ticks = self.owners.entry(owner).or_default();
+            ticks.insert(coordinate.tick(), row.cursor());
+        }
+    }
+
+    /// Add sealed rows to the set. Infallible.
+    ///
+    /// A reused artifact digest is unchecked here: it panics in debug builds,
+    /// and the later rows silently take the index. The pipeline commit and
+    /// every later record refuse one before they install.
+    fn absorb(&mut self, added: Self) {
+        for (digest, key) in added.digest_rows {
+            let previous = self.digest_rows.insert(digest, key);
+            debug_assert!(previous.is_none(), "artifact digest reused within a set");
+        }
+        for (owner, ticks) in added.owners {
+            self.owners.entry(owner).or_default().extend(ticks);
+        }
+        self.records.extend(added.records);
+        self.nodes.extend(added.nodes);
+        self.blocks.extend(added.blocks);
+        self.commit_ranges.extend(added.commit_ranges);
+        self.event_nodes.extend(added.event_nodes);
+        self.bound_seqs.extend(added.bound_seqs);
+        self.fold_heads.extend(added.fold_heads);
+        self.counts = summed(self.counts, added.counts);
+    }
+
+    /// What opens the rows of the record of `record_tick`; rows without their
+    /// record are corrupt.
+    fn opener(&self, read: &MemoryReadV1<'_>, record_tick: u64) -> Staged<OpenerV1<'_>> {
+        self.records
+            .get(&record_tick)
+            .map_or(Ok(Err(StoreError::CorruptState)), |sealed| {
+                read.tick(sealed, record_tick)
+                    .map(|tick| Ok(OpenerV1 { sealed, tick }))
+            })
+    }
+
+    /// Open the node row at `key`.
+    fn open_node(
+        &self,
+        read: &MemoryReadV1<'_>,
+        key: &RowKey,
+        row: &SealedNodeV1,
+    ) -> Staged<DependencyNodeRecordV1> {
+        then_staged(self.opener(read, row.record_tick), |opener| {
+            Ok(opener.node(key, row))
+        })
+    }
+
+    /// The edges after the cursor `after` of the node at `key`.
+    fn open_node_edges(
+        &self,
+        read: &MemoryReadV1<'_>,
+        key: &RowKey,
+        row: &SealedNodeV1,
+        after: Option<&DependencyPageCursorV1>,
+        last: &mut LastBlockV1,
+    ) -> Staged<Vec<DependencyEdgeRecordV1>> {
+        then_staged(self.opener(read, row.record_tick), |opener| {
+            then_staged(Ok(opener.coordinate(key, row)), |consumer| {
+                let record_tick = i64::try_from(row.record_tick).unwrap_or(i64::MAX);
+                node_edges(&consumer, row.edges, after, |number| {
+                    last.get(record_tick, number, || {
+                        let sealed = self.blocks.get(&(row.record_tick, number));
+                        Ok(opener.block(record_tick, number, sealed.map(Vec::as_slice)))
+                    })
+                })
+            })
+        })
     }
 
     /// The set as seen through the Ticks that end at or before `limit`.
-    fn visible_through(&self, limit: u64) -> VisibleSetV1<'_> {
+    fn visible_through(&self, owner: TimelineId, limit: u64) -> VisibleSetV1<'_> {
         let head = self.head_through(limit);
         VisibleSetV1 {
+            owner,
             rows: self,
             limit,
             bound: head.map_or(0, |found| found.tick),
         }
+    }
+
+    /// The edges of the consumers through `tick`; it opens none.
+    fn edge_count_through(&self, tick: u64) -> u64 {
+        let within = self.nodes.iter().filter(|(key, _)| key.tick() <= tick);
+        within.fold(0, |sum, (_, row)| sum.saturating_add(row.edges.count))
     }
 
     /// The highest Tick that ends at or before `limit`.
@@ -252,18 +557,124 @@ impl DependencyRowsV1 {
             .map(|(_, range)| range.tick)
     }
 
-    /// The recorded node with the artifact digest.
-    fn node_with(&self, digest: &Hash) -> Option<DependencyNodeRecordV1> {
-        let key = self.digest_rows.get(digest);
-        key.and_then(|held| self.nodes.get(held)).cloned()
+    /// Whether the set already holds the position key or the sealed artifact
+    /// digest of a node of the sealed rows.
+    fn records_any(&self, added: &Self) -> bool {
+        let digests = added
+            .digest_rows
+            .keys()
+            .map(|digest| self.digest_rows.contains_key(digest));
+        let positions = added.nodes.keys().map(|key| self.nodes.contains_key(key));
+        digests.chain(positions).any(|recorded| recorded)
     }
 
-    /// Whether the set already holds the position key or the artifact digest
-    /// of a node of the record.
-    fn records_any(&self, record: &TickDependencyRecordV1) -> bool {
-        record.nodes().iter().any(|row| {
-            let digest = row.coordinate().artifact_digest();
-            self.digest_rows.contains_key(&digest) || self.nodes.contains_key(&row.cursor())
+    /// The recorded node at a row key, opened.
+    fn node_at(
+        &self,
+        read: &MemoryReadV1<'_>,
+        key: Option<&RowKey>,
+    ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
+        key.and_then(|key| self.nodes.get_key_value(key))
+            .map(|(key, row)| settle_factual(self.open_node(read, key, row)))
+            .transpose()
+    }
+}
+
+/// The rows of one record, ready to open.
+struct OpenerV1<'a> {
+    sealed: &'a SealedTickV1,
+    tick: std::rc::Rc<OpenTickV1>,
+}
+
+impl OpenerV1<'_> {
+    /// The `N` values of one row of the record.
+    fn values<const N: usize>(
+        &self,
+        table: PersonTickTableV1,
+        row_key: &[PersonKeyColumnV1<'_>],
+        position: u64,
+        sealed: &[u8],
+    ) -> Result<[Vec<u8>; N], StoreError> {
+        let row = PersonTickRowRefV1 {
+            table,
+            row_key,
+            position,
+        };
+        self.tick
+            .rows
+            .open(&row, sealed)
+            .ok()
+            .and_then(|values| decode_row_values_v1(&values))
+            .ok_or(StoreError::CorruptState)
+    }
+
+    /// The coordinate of the node at `key`, with its opened artifact digest.
+    fn coordinate(
+        &self,
+        key: &RowKey,
+        row: &SealedNodeV1,
+    ) -> Result<DependencyNodeCoordinateV1, StoreError> {
+        self.tick
+            .key
+            .open_column(PersonColumnV1::Node(self.sealed.owner), &row.digest)
+            .or(Err(StoreError::CorruptState))
+            .and_then(|digest| {
+                DependencyNodeCoordinateV1::try_new(
+                    key.tick(),
+                    key.scheduler_position(),
+                    key.owner_id().to_owned(),
+                    key.output_ordinal(),
+                    row.schema_id,
+                    digest,
+                )
+                .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
+            })
+    }
+
+    /// The edges of one block of the record, from its sealed form, if stored.
+    fn block(
+        &self,
+        record_tick: i64,
+        number: u64,
+        sealed: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let timeline = self.sealed.owner.to_string();
+        let name = EdgeBlockNameV1 {
+            timeline: &timeline,
+            generation: self.sealed.generation,
+            record_tick,
+            block: number,
+        };
+        name.open(&self.tick.rows, sealed)
+    }
+
+    fn node(&self, key: &RowKey, row: &SealedNodeV1) -> Result<DependencyNodeRecordV1, StoreError> {
+        let timeline = self.sealed.owner.to_string();
+        let row_key = node_row_key(
+            &timeline,
+            self.sealed.generation,
+            key.tick(),
+            key.scheduler_position(),
+            key.owner_id(),
+            key.output_ordinal(),
+        );
+        let coordinate = self.coordinate(key, row);
+        let values = self.values::<2>(PersonTickTableV1::Nodes, &row_key, row.place, &row.sealed);
+        coordinate.and_then(|coordinate| {
+            values.and_then(|[inputs, provenance]| {
+                let inputs = inputs
+                    .chunks(32)
+                    .map(|chunk| stored_digest(chunk.to_vec()))
+                    .collect::<Result<Vec<_>, _>>();
+                stored_digest(provenance).and_then(|provenance| {
+                    inputs.and_then(|inputs| {
+                        DependencyNodeRecordV1::try_new(
+                            coordinate, row.class, row.origin, inputs, provenance,
+                        )
+                        .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
+                    })
+                })
+            })
         })
     }
 }
@@ -286,61 +697,97 @@ impl VisibleSetV1<'_> {
     }
 
     /// The node bound to the committed `seq`, if its Tick is visible.
-    fn event_node(&self, seq: u64) -> Option<DependencyNodeRecordV1> {
+    fn event_node(
+        &self,
+        read: &MemoryReadV1<'_>,
+        seq: u64,
+    ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         let binding = self.rows.event_nodes.get(&seq);
         let seen = binding.filter(|held| held.tick <= self.bound);
-        seen.and_then(|held| self.rows.node_with(&held.digest))
+        let key = seen.and_then(|held| self.rows.digest_rows.get(&held.digest));
+        self.rows.node_at(read, key)
     }
 
     /// The node with the artifact digest and its bound `seq`, if visible.
-    fn digest_node(&self, digest: &Hash) -> Option<BoundFactualNodeV1> {
-        let key = self.rows.digest_rows.get(digest);
-        let seen = key.filter(|held| held.tick() <= self.bound);
-        let node = seen.and_then(|held| self.rows.nodes.get(held));
-        node.map(|found| {
-            let bound = self.rows.bound_seqs.get(digest);
-            (found.clone(), bound.copied().map(Seq::from_u64))
-        })
+    fn digest_node(
+        &self,
+        read: &MemoryReadV1<'_>,
+        digest: &Hash,
+    ) -> Result<Option<BoundFactualNodeV1>, CoreError> {
+        let column = PersonColumnV1::Node(self.owner);
+        timeline_key(read.store, self.owner)
+            .and_then(|key| key.seal_column(column, digest.as_bytes()))
+            .and_then(|stored| {
+                let key = self.rows.digest_rows.get(&stored);
+                let seen = key.filter(|held| held.tick() <= self.bound);
+                let bound = self
+                    .rows
+                    .bound_seqs
+                    .get(&stored)
+                    .copied()
+                    .map(Seq::from_u64);
+                let node = self.rows.node_at(read, seen);
+                node.map(|node| node.map(|found| (found, bound)))
+            })
     }
 
     /// The latest visible step node of the owner.
-    fn step_node(&self, owner: &FactualOwnerIdV1) -> Option<DependencyNodeRecordV1> {
+    fn step_node(
+        &self,
+        read: &MemoryReadV1<'_>,
+        owner: &FactualOwnerIdV1,
+    ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         let ticks = self.rows.owners.get(owner);
         let latest = ticks.and_then(|held| held.range(..=self.bound).next_back());
+        self.rows.node_at(read, latest.map(|(_, key)| key))
+    }
+
+    /// The latest visible fold-head row: its scanned-through `seq` and opened
+    /// head digest.
+    fn fold_head(&self, read: &MemoryReadV1<'_>) -> Result<Option<(Seq, Hash)>, CoreError> {
+        let latest = self.rows.fold_heads.range(..=self.bound).next_back();
         latest
-            .and_then(|(_, key)| self.rows.nodes.get(key))
-            .cloned()
+            .map(|(tick, (scanned, sealed))| {
+                let opened =
+                    with_fold_head_row(self.owner, *tick, |row| sealed.open::<1>(read.store, row));
+                let head = then_staged(opened, |[digest]| Ok(stored_digest(digest)));
+                settle_factual(head).map(|head| (*scanned, head))
+            })
+            .transpose()
     }
 }
 
-/// The latest fold-head row of a visible set: its scanned-through `seq` and
-/// head digest. A free function, so it is general over both lifetimes of the
-/// set and can be passed to `first_visible` as it is.
-fn visible_fold_head(set: &VisibleSetV1<'_>) -> Option<(Seq, Hash)> {
-    let mut heads = set.rows.fold_heads.range(..=set.bound);
-    heads.next_back().map(|(_, row)| *row)
+/// Settle a factual read: a closed rejection becomes a storage fault.
+fn settle_factual<T>(staged: Staged<T>) -> Result<T, CoreError> {
+    staged.and_then(|inner| {
+        inner.map_err(|error| CoreError::Storage(format!("factual prefix read failed: {error:?}")))
+    })
 }
 
 /// The fold cursor of the visible sets: the latest visible fold-head row and
 /// the node its head digest names.
-fn fold_cursor_over(sets: &[VisibleSetV1<'_>]) -> Result<Option<FactualFoldCursorV1>, CoreError> {
-    let row = first_visible(sets, visible_fold_head);
+fn fold_cursor_over(
+    read: &MemoryReadV1<'_>,
+    sets: &[VisibleSetV1<'_>],
+) -> Result<Option<FactualFoldCursorV1>, CoreError> {
+    let row = first_visible(sets, |set| set.fold_head(read));
     let lookup = |digest: &Hash| {
-        let found = first_visible(sets, |set| set.digest_node(digest));
-        Ok(found.map(|bound| bound.0))
+        let found = first_visible(sets, |set| set.digest_node(read, digest));
+        found.map(|bound| bound.map(|bound| bound.0))
     };
-    fold_cursor_of(row, lookup)
+    row.and_then(|row| fold_cursor_of(row, lookup))
 }
 
 /// The fold window of the newest Events of a range, with their nodes
 /// resolved through the visible sets.
 fn fold_window_over(
+    read: &MemoryReadV1<'_>,
     newest: Vec<FoldEntryV1>,
     sets: &[VisibleSetV1<'_>],
 ) -> Result<FactualFoldWindowV1, CoreError> {
     fold_window_of(newest, |seqs| {
-        let node = |seq: &Seq| first_visible(sets, |set| set.event_node(seq.as_u64()));
-        Ok(seqs.iter().map(node).collect())
+        let node = |seq: &Seq| first_visible(sets, |set| set.event_node(read, seq.as_u64()));
+        seqs.iter().map(node).collect()
     })
 }
 
@@ -352,19 +799,28 @@ fn fold_entry(prefix: u64, event: &Event) -> FoldEntryV1 {
 }
 
 /// The result `pick` finds in the visible sets, searching from the
-/// Timeline's own set up through its ancestors.
+/// Timeline's own set up through its ancestors; no set above the first hit is
+/// asked.
 fn first_visible<T>(
     sets: &[VisibleSetV1<'_>],
-    pick: impl Fn(&VisibleSetV1<'_>) -> Option<T>,
-) -> Option<T> {
-    sets.iter().rev().find_map(pick)
+    pick: impl Fn(&VisibleSetV1<'_>) -> Result<Option<T>, CoreError>,
+) -> Result<Option<T>, CoreError> {
+    sets.iter().rev().try_fold(None, |found, set| {
+        found.map_or_else(|| pick(set), |done| Ok(Some(done)))
+    })
+}
+
+/// The highest visible Tick that ends at or before `at`, searching from the
+/// Timeline's own set up through its ancestors.
+fn visible_head(sets: &[VisibleSetV1<'_>], at: u64) -> Option<FactualHeadV1> {
+    sets.iter().rev().find_map(|set| set.head_through(at))
 }
 
 /// Where a Fork at `at` cuts the visible Ticks.
 fn factual_cut(sets: &[VisibleSetV1<'_>], at: u64) -> FactualCutV1 {
-    let ended = first_visible(sets, |set| set.head_through(at));
+    let ended = visible_head(sets, at);
     let cut_tick = ended.map_or(0, |found| found.tick);
-    // `first_visible` searches newest first for the head, while this search
+    // `visible_head` searches newest first for the head, while this search
     // runs oldest first: at most one set holds the Tick that `at` splits, so
     // the order does not change the result.
     let split = sets.iter().find_map(|set| set.split_by(at));
@@ -375,30 +831,94 @@ fn factual_cut(sets: &[VisibleSetV1<'_>], at: u64) -> FactualCutV1 {
     split.map_or(FactualCutV1::Boundary { cut_tick }, mid)
 }
 
-/// One segment of a paged read: the rows of one set and the highest Tick the
-/// segment may serve.
-struct Segment<'a, T> {
-    rows: &'a BTreeMap<RowKey, T>,
+/// One segment of a paged read: the rows of one set, the Timeline that owns
+/// it, and the highest Tick the segment may serve.
+struct Segment<'a> {
+    rows: &'a DependencyRowsV1,
     bound: u64,
 }
 
-/// The rows of one kind of the visible segments, in ancestry order, each
-/// with the highest Tick it may serve.
-fn segments_of<'a, T>(sets: &[VisibleSetV1<'a>], select: Select<T>) -> Vec<Segment<'a, T>> {
+/// The visible segments of a paged read, in ancestry order.
+fn segments_of<'a>(sets: &[VisibleSetV1<'a>]) -> Vec<Segment<'a>> {
     sets.iter()
         .map(|set| Segment {
-            rows: select(set.rows),
+            rows: set.rows,
             bound: set.bound,
         })
         .collect()
+}
+
+/// Open the rows in order; a fault comes before a rejection.
+fn opened<R, T>(rows: impl Iterator<Item = R>, open: impl Fn(R) -> Staged<T>) -> Staged<Vec<T>> {
+    rows.map(open)
+        .collect::<Result<Vec<_>, CoreError>>()
+        .map(|items| items.into_iter().collect())
+}
+
+/// One segment's node rows after the cursor, through `through` and the
+/// segment's own Tick bound, at most `room`.
+fn node_window(
+    read: &MemoryReadV1<'_>,
+    segment: &Segment<'_>,
+    after: Option<&RowKey>,
+    through: u64,
+    room: usize,
+) -> Staged<Vec<DependencyNodeRecordV1>> {
+    let ceiling = through.min(segment.bound);
+    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let later = segment
+        .rows
+        .nodes
+        .range::<RowKey, _>((start, Bound::Unbounded));
+    let within = later.take_while(|(cursor, _)| cursor.tick() <= ceiling);
+    opened(within.take(room), |(key, row)| {
+        segment.rows.open_node(read, key, row)
+    })
+}
+
+/// [`node_window`] for edges: those after the cursor of the nodes from the
+/// cursor's node on, out of the blocks that hold them.
+fn edge_window(
+    read: &MemoryReadV1<'_>,
+    segment: &Segment<'_>,
+    after: Option<&RowKey>,
+    through: u64,
+    room: usize,
+) -> Staged<Vec<DependencyEdgeRecordV1>> {
+    let ceiling = through.min(segment.bound);
+    let start = after
+        .and_then(node_key)
+        .map_or(Bound::Unbounded, Bound::Included);
+    let later = segment
+        .rows
+        .nodes
+        .range::<RowKey, _>((start, Bound::Unbounded));
+    let within = later.take_while(|(key, _)| key.tick() <= ceiling);
+    let edged = within.filter(|(_, row)| row.edges.count != 0);
+    let mut last = LastBlockV1::default();
+    gather_edges(edged, room, |(key, row)| {
+        segment
+            .rows
+            .open_node_edges(read, key, row, after, &mut last)
+    })
+}
+
+/// The key of the node that an edge cursor names.
+fn node_key(cursor: &DependencyPageCursorV1) -> Option<RowKey> {
+    DependencyPageCursorV1::try_new(
+        cursor.tick(),
+        cursor.scheduler_position(),
+        cursor.owner_id().to_owned(),
+        cursor.output_ordinal(),
+        None,
+    )
+    .ok()
 }
 
 /// The provisional rows of one Fork generation.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ForkDependencySetV1 {
     rows: DependencyRowsV1,
-    /// Artifact digests of the recorded nodes.
-    digests: BTreeSet<Hash>,
     /// Largest Tick of a persisted record, kept apart from the node Ticks.
     last_record_tick: Option<u64>,
     /// Stored row counts of the set.
@@ -409,7 +929,6 @@ impl ForkDependencySetV1 {
     const fn new() -> Self {
         Self {
             rows: DependencyRowsV1::new(),
-            digests: BTreeSet::new(),
             last_record_tick: None,
             counts: RecordedSetCountsV1 {
                 nodes: 0,
@@ -419,16 +938,18 @@ impl ForkDependencySetV1 {
         }
     }
 
-    /// Check a later record against the set and the generation's first Tick.
+    /// Check a later record, with its sealed rows, against the set and the
+    /// generation's first Tick.
     fn admit(
         &self,
         first_tick: Option<u64>,
         record: &TickDependencyRecordV1,
+        sealed: &DependencyRowsV1,
     ) -> Result<(), StoreError> {
         record
             .ensure_provisional()
             .and_then(|()| self.ensure_tick_order(first_tick, record.tick()))
-            .and_then(|()| self.ensure_unrecorded(record))
+            .and_then(|()| self.ensure_unrecorded(sealed))
             .and_then(|()| self.ensure_capacity(record))
     }
 
@@ -442,15 +963,11 @@ impl ForkDependencySetV1 {
     }
 
     /// No node may reuse a recorded position key or artifact digest.
-    fn ensure_unrecorded(&self, record: &TickDependencyRecordV1) -> Result<(), StoreError> {
-        let repeats = record.nodes().iter().any(|row| self.records(row));
-        require_that(!repeats, StoreError::DuplicateIdentity)
-    }
-
-    /// Whether the set holds the node's position key or artifact digest.
-    fn records(&self, row: &DependencyNodeRecordV1) -> bool {
-        self.digests.contains(&row.coordinate().artifact_digest())
-            || self.rows.nodes.contains_key(&row.cursor())
+    fn ensure_unrecorded(&self, sealed: &DependencyRowsV1) -> Result<(), StoreError> {
+        require_that(
+            !self.rows.records_any(sealed),
+            StoreError::DuplicateIdentity,
+        )
     }
 
     /// The record must fit the set's bounds on top of the stored counts.
@@ -461,11 +978,8 @@ impl ForkDependencySetV1 {
     }
 
     /// Add an admitted record. Infallible.
-    fn insert(&mut self, record: &TickDependencyRecordV1) {
-        self.rows.extend(record);
-        for row in record.nodes() {
-            self.digests.insert(row.coordinate().artifact_digest());
-        }
+    fn insert(&mut self, record: &TickDependencyRecordV1, sealed: DependencyRowsV1) {
+        self.rows.absorb(sealed);
         self.counts = counted(self.counts, record);
         self.last_record_tick = Some(record.tick());
     }
@@ -473,10 +987,20 @@ impl ForkDependencySetV1 {
 
 /// The stored counts grown by one record.
 fn counted(counts: RecordedSetCountsV1, record: &TickDependencyRecordV1) -> RecordedSetCountsV1 {
+    let added = RecordedSetCountsV1 {
+        nodes: record.nodes().len(),
+        edges: record.edges().len(),
+        inputs: record.declared_input_count(),
+    };
+    summed(counts, added)
+}
+
+/// The sum of two stored counts.
+const fn summed(counts: RecordedSetCountsV1, added: RecordedSetCountsV1) -> RecordedSetCountsV1 {
     RecordedSetCountsV1 {
-        nodes: counts.nodes.saturating_add(record.nodes().len()),
-        edges: counts.edges.saturating_add(record.edges().len()),
-        inputs: counts.inputs.saturating_add(record.declared_input_count()),
+        nodes: counts.nodes.saturating_add(added.nodes),
+        edges: counts.edges.saturating_add(added.edges),
+        inputs: counts.inputs.saturating_add(added.inputs),
     }
 }
 
@@ -503,23 +1027,27 @@ impl CounterfactualForkStateV1 {
         })
     }
 
-    /// Check a record against the set of the current generation, whose
-    /// receipt persists its first Tick.
-    fn admit_dependencies(&self, record: &TickDependencyRecordV1) -> Result<(), StoreError> {
+    /// Check a record, with its sealed rows, against the set of the current
+    /// generation, whose receipt persists its first Tick.
+    fn admit_dependencies(
+        &self,
+        record: &TickDependencyRecordV1,
+        sealed: &DependencyRowsV1,
+    ) -> Result<(), StoreError> {
         let receipt = self.receipts.get(&self.generation);
         let first_tick = receipt.map(|persisted| persisted.first_tick);
         let set = self.current_set().unwrap_or(&NO_SET);
-        set.admit(first_tick, record)
+        set.admit(first_tick, record, sealed)
     }
 
     /// Record under the current generation, replacing any other generation's
     /// set.
-    fn record_dependencies(&mut self, record: &TickDependencyRecordV1) {
+    fn record_dependencies(&mut self, record: &TickDependencyRecordV1, sealed: DependencyRowsV1) {
         let generation = self.generation;
         let kept = self.dependencies.take();
         let held = kept.filter(|(other, _)| *other == generation);
         let mut set = held.map_or_else(ForkDependencySetV1::new, |(_, set)| set);
-        set.insert(record);
+        set.insert(record, sealed);
         self.dependencies = Some((generation, set));
     }
 
@@ -527,17 +1055,26 @@ impl CounterfactualForkStateV1 {
     /// generation is a mixed generation.
     fn page_of_current<T: DependencyPagedRowV1 + Clone>(
         &self,
+        read: &MemoryReadV1<'_>,
         request: &DependencyPageRequestV1,
-        select: Select<T>,
-    ) -> Result<DependencyPageV1<T>, StoreError> {
-        let current = request.scope().ensure_current(self.generation);
-        current.and_then(|()| {
+        window: WindowFnV1<T>,
+    ) -> Staged<DependencyPageV1<T>> {
+        then_staged(Ok(request.scope().ensure_current(self.generation)), |()| {
             let rows = self.current_set().map_or(&NO_ROWS, |held| &held.rows);
             let segment = Segment {
-                rows: select(rows),
+                rows,
                 bound: u64::MAX,
             };
-            page_after(&[segment], request)
+            page_after(read, &[segment], request, window)
+        })
+    }
+
+    /// The edges of the current generation, which `scope` must name.
+    fn edge_count_of_current(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        let current = scope.ensure_current(self.generation);
+        current.map(|()| {
+            let rows = self.current_set().map_or(&NO_ROWS, |held| &held.rows);
+            rows.edge_count_through(u64::MAX)
         })
     }
 }
@@ -561,36 +1098,41 @@ fn require_that(holds: bool, error: StoreError) -> Result<(), StoreError> {
 /// in a later segment therefore sorts after every row of the earlier segments,
 /// so the keyset range never admits an earlier row again.
 fn page_after<T: DependencyPagedRowV1 + Clone>(
-    segments: &[Segment<'_, T>],
+    read: &MemoryReadV1<'_>,
+    segments: &[Segment<'_>],
     request: &DependencyPageRequestV1,
-) -> Result<DependencyPageV1<T>, StoreError> {
+    window: WindowFnV1<T>,
+) -> Staged<DependencyPageV1<T>> {
     let through = request.scope().through_tick().unwrap_or(u64::MAX);
-    let after = request.after().cloned();
-    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
     let limit = request.limit().saturating_add(1);
-    let window = window_of(segments, through, &start, limit);
-    DependencyPageV1::from_ordered(request, &window)
-        .map_err(StoreError::from)
-        .and_then(|page| revalidated(request, &page))
+    let rows = window_of(read, segments, through, request.after(), limit, window);
+    then_staged(rows, |rows| {
+        Ok(DependencyPageV1::from_ordered(request, &rows)
+            .map_err(StoreError::from)
+            .and_then(|page| revalidated(request, &page)))
+    })
 }
 
-/// The first `limit` rows of the segments, in order, after the cursor `start`
+/// The first `limit` rows of the segments, in order, after the cursor `after`
 /// and within the Tick bound `through` and each segment's own Tick bound.
-fn window_of<T: Clone>(
-    segments: &[Segment<'_, T>],
+fn window_of<T>(
+    read: &MemoryReadV1<'_>,
+    segments: &[Segment<'_>],
     through: u64,
-    start: &Bound<RowKey>,
+    after: Option<&RowKey>,
     limit: usize,
-) -> Vec<T> {
-    let mut window: Vec<T> = Vec::new();
-    for segment in segments {
-        let ceiling = through.min(segment.bound);
-        let later = segment.rows.range((start.clone(), Bound::Unbounded));
-        let within = later.take_while(|(cursor, _)| cursor.tick() <= ceiling);
-        let room = limit.saturating_sub(window.len());
-        window.extend(within.take(room).map(|(_, row)| row.clone()));
-    }
-    window
+    window: WindowFnV1<T>,
+) -> Staged<Vec<T>> {
+    let start: Staged<Vec<T>> = Ok(Ok(Vec::new()));
+    segments.iter().fold(start, |held, segment| {
+        then_staged(held, |mut found| {
+            let room = limit.saturating_sub(found.len());
+            then_staged(window(read, segment, after, through, room), |more| {
+                found.extend(more);
+                Ok(Ok(found))
+            })
+        })
+    })
 }
 
 /// Re-validate a page of stored rows; a failure is corrupt state, not a
@@ -618,41 +1160,74 @@ impl MemoryStore {
         admitted.map_err(E::from)
     }
 
-    /// Check a later record against the Fork's stored set, once the Fork
-    /// resolves.
+    /// Seal a later record and check it against the Fork's stored set, once
+    /// the Fork resolves.
     fn admit_later_record(
         &self,
         fork: TimelineId,
+        generation: u64,
         record: &TickDependencyRecordV1,
-    ) -> Result<(), StoreError> {
+    ) -> Result<DependencyRowsV1, StoreError> {
         let state = self.counterfactual_fork(fork);
-        state.and_then(|persisted| persisted.admit_dependencies(record))
+        state.and_then(|persisted| {
+            self.sealed_fork_record(fork, generation, record)
+                .and_then(|sealed| {
+                    persisted
+                        .admit_dependencies(record, &sealed)
+                        .map(|()| sealed)
+                })
+        })
     }
 
-    /// Add a record to the Fork's current generation. Infallible.
-    fn install_dependencies(&mut self, fork: TimelineId, record: &TickDependencyRecordV1) {
-        let install = |state: &mut CounterfactualForkStateV1| state.record_dependencies(record);
+    /// The sealed rows of a record of a Fork generation.
+    fn sealed_fork_record(
+        &self,
+        fork: TimelineId,
+        generation: u64,
+        record: &TickDependencyRecordV1,
+    ) -> Result<DependencyRowsV1, StoreError> {
+        let generation = i64::try_from(generation).unwrap_or(i64::MAX);
+        timeline_key(self, fork)
+            .and_then(|key| sealed_record(&key, fork, generation, record))
+            .map_err(|error| pos_core::CounterfactualStoreErrorV1::from(&error))
+    }
+
+    /// Add sealed rows to the Fork's current generation. Infallible.
+    fn install_dependencies(
+        &mut self,
+        fork: TimelineId,
+        record: &TickDependencyRecordV1,
+        sealed: DependencyRowsV1,
+    ) {
         let forks = &mut self.counterfactual_forks;
         // Infallible by design: the checks before the commit proved the Fork
         // exists, so a missing Fork is deliberately ignored, not an error.
-        forks.get_mut(&fork).into_iter().for_each(install);
+        let found = forks.get_mut(&fork).into_iter().zip([sealed]);
+        found.for_each(|(state, sealed)| state.record_dependencies(record, sealed));
     }
 
-    /// Admit the first record, commit the invalidation with the caller's
-    /// staging `step`, and record the rows under the new generation only if it
-    /// committed.
+    /// Admit and seal the first record, commit the invalidation with the
+    /// caller's staging `step`, and record the rows under the new generation
+    /// only if it committed.
     pub(super) fn commit_recorded<E: From<StoreError>>(
         &mut self,
         command: &CounterfactualInvalidationCommandV1,
         record: &TickDependencyRecordV1,
         step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
     ) -> Result<CounterfactualInvalidationOutcomeV1, E> {
-        let admitted = self.admit_first_record(command, record);
-        let committed = admitted.and_then(|()| self.commit_visible_counterfactual(command, step));
-        if let Ok(CounterfactualInvalidationOutcomeV1::Committed(_)) = &committed {
-            self.install_dependencies(command.fork(), record);
-        }
-        committed
+        let fork = command.fork();
+        let generation = command.new_generation().generation;
+        let sealed = self.admit_first_record(command, record).and_then(|()| {
+            self.sealed_fork_record(fork, generation, record)
+                .map_err(E::from)
+        });
+        sealed.and_then(|sealed| {
+            let committed = self.commit_visible_counterfactual(command, step);
+            if let Ok(CounterfactualInvalidationOutcomeV1::Committed(_)) = &committed {
+                self.install_dependencies(fork, record, sealed);
+            }
+            committed
+        })
     }
 
     /// Recheck the basis, admit the record, append the Tick with the caller's
@@ -686,10 +1261,12 @@ impl MemoryStore {
         record: &TickDependencyRecordV1,
         step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
     ) -> Result<CounterfactualTickOutcomeV1, E> {
-        let admitted = self.admit_later_record(fork, record).map_err(E::from);
-        admitted.and_then(|()| {
+        let admitted = self
+            .admit_later_record(fork, expected.generation, record)
+            .map_err(E::from);
+        admitted.and_then(|sealed| {
             let appended = self.append_visible_counterfactual_tick(fork, expected, drafts, step);
-            appended.inspect(|_| self.install_dependencies(fork, record))
+            appended.inspect(|_| self.install_dependencies(fork, record, sealed))
         })
     }
 
@@ -704,9 +1281,10 @@ impl MemoryStore {
         self.fork_chain(timeline).map(|chain| {
             let ancestors = chain.timelines.iter().zip(chain.fork_seqs.iter());
             let mut sets: Vec<VisibleSetV1<'_>> = ancestors
-                .map(|(id, fork)| self.prefix_rows(*id).visible_through(fork.as_u64()))
+                .map(|(id, fork)| self.prefix_rows(*id).visible_through(*id, fork.as_u64()))
                 .collect();
             sets.push(VisibleSetV1 {
+                owner: timeline,
                 rows: self.prefix_rows(timeline),
                 limit: u64::MAX,
                 bound: u64::MAX,
@@ -759,11 +1337,11 @@ impl MemoryStore {
     fn read_factual<T>(
         &self,
         timeline: TimelineId,
-        read: impl Fn(&[VisibleSetV1<'_>]) -> T,
+        read: impl Fn(&MemoryReadV1<'_>, &[VisibleSetV1<'_>]) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         self.read_fenced(timeline, |store| {
             let sets = store.visible_sets(timeline);
-            sets.map(|found| read(found.as_slice()))
+            sets.and_then(|found| read(&MemoryReadV1::new(store), found.as_slice()))
         })
     }
 
@@ -772,10 +1350,15 @@ impl MemoryStore {
         &self,
         at: ForkGenerationV1,
         request: &DependencyPageRequestV1,
-        select: Select<T>,
-    ) -> Result<DependencyPageV1<T>, StoreError> {
-        let state = self.counterfactual_fork(at.fork);
-        state.and_then(|persisted| persisted.page_of_current(request, select))
+        window: WindowFnV1<T>,
+    ) -> Staged<DependencyPageV1<T>> {
+        self.counterfactual_fork(at.fork).map_or_else(
+            |rejected| Ok(Err(rejected)),
+            |persisted| {
+                let read = MemoryReadV1::new(self);
+                persisted.page_of_current(&read, request, window)
+            },
+        )
     }
 
     /// One page of a Timeline's committed prefix rows, stitched over its
@@ -786,11 +1369,11 @@ impl MemoryStore {
         &self,
         timeline: TimelineId,
         request: &DependencyPageRequestV1,
-        select: Select<T>,
+        window: WindowFnV1<T>,
     ) -> Result<DependencyPageV1<T>, StoreError> {
-        let read = self.read_factual(timeline, |sets| {
-            let segments = segments_of(sets, select);
-            page_after(&segments, request)
+        let read = self.read_factual(timeline, |read, sets| {
+            let segments = segments_of(sets);
+            page_after(read, &segments, request, window)
         });
         fenced_result(read)
     }
@@ -799,24 +1382,23 @@ impl MemoryStore {
         &self,
         at: ForkGenerationV1,
         request: &DependencyPageRequestV1,
-        select: Select<T>,
+        window: WindowFnV1<T>,
     ) -> Result<DependencyPageV1<T>, StoreError> {
-        let read = self.with_erasure_read_fence(at.fork, READ, |store| {
-            Ok(store.fork_page(at, request, select))
-        });
+        let read = self
+            .with_erasure_read_fence(at.fork, READ, |store| store.fork_page(at, request, window));
         fenced_result(read)
     }
 
     fn read_dependency_page<T: DependencyPagedRowV1 + Clone>(
         &self,
         request: &DependencyPageRequestV1,
-        select: Select<T>,
+        window: WindowFnV1<T>,
     ) -> Result<DependencyPageV1<T>, StoreError> {
         match request.scope() {
             DependencyReadScopeV1::ParentPrefix { timeline, .. } => {
-                self.read_prefix_page(timeline, request, select)
+                self.read_prefix_page(timeline, request, window)
             }
-            DependencyReadScopeV1::ForkGeneration(at) => self.read_fork_page(at, request, select),
+            DependencyReadScopeV1::ForkGeneration(at) => self.read_fork_page(at, request, window),
         }
     }
 }
@@ -857,14 +1439,41 @@ impl CounterfactualDependencyReadPortV1 for MemoryStore {
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1> {
-        self.read_dependency_page(request, |rows| &rows.nodes)
+        self.read_dependency_page(request, node_window)
     }
 
     fn read_dependency_edges(
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
-        self.read_dependency_page(request, |rows| &rows.edges)
+        self.read_dependency_page(request, edge_window)
+    }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        match scope {
+            DependencyReadScopeV1::ParentPrefix {
+                timeline,
+                through_tick,
+            } => {
+                let counted = self.read_factual(timeline, |_, sets| {
+                    Ok(sets
+                        .iter()
+                        .map(|set| set.rows.edge_count_through(set.bound.min(through_tick)))
+                        .sum())
+                });
+                fenced_result(counted.map(Ok))
+            }
+            DependencyReadScopeV1::ForkGeneration(at) => {
+                fenced_result(self.with_erasure_read_fence(at.fork, READ, |store| {
+                    Ok(store
+                        .counterfactual_fork(at.fork)
+                        .and_then(|state| state.edge_count_of_current(scope)))
+                }))
+            }
+        }
     }
 }
 
@@ -873,14 +1482,13 @@ impl FactualPrefixReadPortV1 for MemoryStore {
         &self,
         timeline: TimelineId,
     ) -> Result<FactualHeadV1, CoreError> {
-        self.read_factual(timeline, |sets| {
-            let found = first_visible(sets, |set| set.head_through(u64::MAX));
-            found.unwrap_or(NO_HEAD)
+        self.read_factual(timeline, |_, sets| {
+            Ok(visible_head(sets, u64::MAX).unwrap_or(NO_HEAD))
         })
     }
 
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError> {
-        self.read_factual(timeline, |sets| factual_cut(sets, seq.as_u64()))
+        self.read_factual(timeline, |_, sets| Ok(factual_cut(sets, seq.as_u64())))
     }
 
     fn nodes_for_committed_events(
@@ -888,9 +1496,9 @@ impl FactualPrefixReadPortV1 for MemoryStore {
         timeline: TimelineId,
         seqs: &[Seq],
     ) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError> {
-        self.read_factual(timeline, |sets| {
-            let found = |seq: &Seq| first_visible(sets, |set| set.event_node(seq.as_u64()));
-            seqs.iter().map(found).collect::<Vec<_>>()
+        self.read_factual(timeline, |read, sets| {
+            let found = |seq: &Seq| first_visible(sets, |set| set.event_node(read, seq.as_u64()));
+            seqs.iter().map(found).collect()
         })
     }
 
@@ -899,9 +1507,9 @@ impl FactualPrefixReadPortV1 for MemoryStore {
         timeline: TimelineId,
         digests: &[Hash],
     ) -> Result<Vec<Option<BoundFactualNodeV1>>, CoreError> {
-        self.read_factual(timeline, |sets| {
-            let found = |digest: &Hash| first_visible(sets, |set| set.digest_node(digest));
-            digests.iter().map(found).collect::<Vec<_>>()
+        self.read_factual(timeline, |read, sets| {
+            let found = |digest: &Hash| first_visible(sets, |set| set.digest_node(read, digest));
+            digests.iter().map(found).collect()
         })
     }
 
@@ -910,8 +1518,8 @@ impl FactualPrefixReadPortV1 for MemoryStore {
         timeline: TimelineId,
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
-        self.read_factual(timeline, |sets| {
-            first_visible(sets, |set| set.step_node(owner))
+        self.read_factual(timeline, |read, sets| {
+            first_visible(sets, |set| set.step_node(read, owner))
         })
     }
 
@@ -924,10 +1532,7 @@ impl FactualPrefixReadPortV1 for MemoryStore {
     }
 
     fn fold_cursor(&self, timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
-        self.read_fenced(timeline, |store| {
-            let sets = store.visible_sets(timeline);
-            sets.and_then(|found| fold_cursor_over(&found))
-        })
+        self.read_factual(timeline, fold_cursor_over)
     }
 
     fn fold_window(
@@ -940,14 +1545,15 @@ impl FactualPrefixReadPortV1 for MemoryStore {
             let chain = store.fork_chain(timeline);
             let sets = store.visible_sets(timeline);
             let newest = chain.map(|held| store.newest_fold_events(&held, (after, through)));
-            newest.and_then(|read| sets.and_then(|found| fold_window_over(read, &found)))
+            let read = MemoryReadV1::new(store);
+            newest.and_then(|events| sets.and_then(|found| fold_window_over(&read, events, &found)))
         })
     }
 }
 
 /// The Timeline's visible committed prefix, as the Tick checks read it.
 struct MemoryPrefixV1<'a> {
-    store: &'a MemoryStore,
+    read: MemoryReadV1<'a>,
     timeline: TimelineId,
     /// The Timeline's visible sets, ancestors first and its own last.
     sets: Vec<VisibleSetV1<'a>>,
@@ -955,12 +1561,14 @@ struct MemoryPrefixV1<'a> {
 
 impl TickPrefixV1 for MemoryPrefixV1<'_> {
     fn last_tick(&self) -> Result<u64, CoreError> {
-        let head = first_visible(&self.sets, |set| set.head_through(u64::MAX));
+        let head = visible_head(&self.sets, u64::MAX);
         Ok(head.map_or(0, |found| found.tick))
     }
 
     fn events_in(&self, range: SeqRange) -> Result<Vec<Event>, CoreError> {
-        self.store.collect_events_in_range(self.timeline, range)
+        self.read
+            .store
+            .collect_events_in_range(self.timeline, range)
     }
 
     fn any_bound(&self, seqs: &[Seq]) -> Result<bool, CoreError> {
@@ -969,30 +1577,36 @@ impl TickPrefixV1 for MemoryPrefixV1<'_> {
     }
 
     fn records_any(&self, record: &TickDependencyRecordV1) -> Result<bool, CoreError> {
-        Ok(self.store.prefix_rows(self.timeline).records_any(record))
+        let store = self.read.store;
+        timeline_key(store, self.timeline)
+            .and_then(|key| sealed_record(&key, self.timeline, PREFIX_GENERATION, record))
+            .map(|sealed| store.prefix_rows(self.timeline).records_any(&sealed))
     }
 
     fn counts(&self) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.store.prefix_rows(self.timeline).counts)
+        Ok(self.read.store.prefix_rows(self.timeline).counts)
     }
 
     fn sources_below(&self, digests: &[Hash], tick: u64) -> Result<bool, CoreError> {
         let below = |digest: &Hash| {
-            first_visible(&self.sets, |set| set.digest_node(digest))
-                .is_some_and(|(found, _)| found.coordinate().tick() < tick)
+            first_visible(&self.sets, |set| set.digest_node(&self.read, digest)).map(|found| {
+                found.is_some_and(|(node, _)| (..tick).contains(&node.coordinate().tick()))
+            })
         };
-        Ok(digests.iter().all(below))
+        digests
+            .iter()
+            .try_fold(true, |all, digest| below(digest).map(|held| all && held))
     }
 
     fn fold_cursor(&self) -> Result<Option<FactualFoldCursorV1>, CoreError> {
-        fold_cursor_over(&self.sets)
+        fold_cursor_over(&self.read, &self.sets)
     }
 
     fn fold_window(&self, after: Seq, through: Seq) -> Result<FactualFoldWindowV1, CoreError> {
-        let chain = self.store.fork_chain(self.timeline);
+        let chain = self.read.store.fork_chain(self.timeline);
         chain.and_then(|held| {
-            let newest = self.store.newest_fold_events(&held, (after, through));
-            fold_window_over(newest, &self.sets)
+            let newest = self.read.store.newest_fold_events(&held, (after, through));
+            fold_window_over(&self.read, newest, &self.sets)
         })
     }
 }
@@ -1010,7 +1624,7 @@ impl MemoryStore {
     ) -> Result<PlannedTickV1, CoreError> {
         self.visible_sets(timeline).and_then(|sets| {
             let prefix = MemoryPrefixV1 {
-                store: self,
+                read: MemoryReadV1::new(self),
                 timeline,
                 sets,
             };
@@ -1018,22 +1632,30 @@ impl MemoryStore {
         })
     }
 
-    /// Install a checked Tick: its rows, commit range and Event bindings, and
-    /// the fold-head row of a scheduled Tick (ADR-064 R4.3). Infallible.
-    pub(in crate::memory) fn install_planned_factual_tick(
-        &mut self,
+    /// Seal the rows of a checked Tick: its rows, commit range and Event
+    /// bindings, and the fold-head row of a scheduled Tick.
+    /// Nothing is written.
+    pub(in crate::memory) fn seal_planned_factual_tick(
+        &self,
         timeline: TimelineId,
         record: &TickDependencyRecordV1,
         planned: &FactualInstallV1,
+    ) -> Result<DependencyRowsV1, CoreError> {
+        let range = (planned.first_seq, planned.last_seq);
+        timeline_key(self, timeline).and_then(|key| {
+            let bindings = &planned.event_nodes;
+            sealed_factual_tick(&key, timeline, record, range, bindings, planned.fold_head)
+        })
+    }
+
+    /// Install the sealed rows of a checked Tick. Infallible.
+    pub(in crate::memory) fn install_planned_factual_tick(
+        &mut self,
+        timeline: TimelineId,
+        sealed: DependencyRowsV1,
     ) {
         let rows = self.dependency_prefixes.entry(timeline).or_default();
-        rows.install_factual_tick(
-            record,
-            planned.first_seq,
-            planned.last_seq,
-            &planned.event_nodes,
-        );
-        rows.install_fold_head(record.tick(), planned.fold_head);
+        rows.absorb(sealed);
     }
 }
 
@@ -1051,7 +1673,7 @@ impl MemoryStore {
     }
 
     /// The rows of the Timeline's own committed prefix set: fold heads, nodes,
-    /// edges, commit ranges, then Event bindings. `sizes()` counts maps, not
+    /// edge blocks, commit ranges, then Event bindings. `sizes()` counts maps, not
     /// the rows inside `dependency_prefixes`.
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(in crate::memory) fn dependency_row_counts(&self, timeline: TimelineId) -> [usize; 5] {
@@ -1059,81 +1681,10 @@ impl MemoryStore {
         [
             rows.fold_heads.len(),
             rows.nodes.len(),
-            rows.edges.len(),
+            rows.blocks.len(),
             rows.commit_ranges.len(),
             rows.event_nodes.len(),
         ]
-    }
-}
-
-impl DependencyRowsV1 {
-    /// Install one committed factual Tick: its rows, commit range, Event
-    /// bindings, indexes, and counts. Infallible.
-    ///
-    /// Tick numbers must increase from an ancestor to its descendants:
-    /// `page_after` stitches the segments in ancestry order and relies on a
-    /// later segment's rows sorting after every earlier row. The pipeline
-    /// commit enforces it (`tick == last + 1`); the test seam does not check
-    /// it.
-    ///
-    /// A reused artifact digest is likewise unchecked here: `index_node` panics
-    /// in debug builds, and `bound_seqs` silently overwrites the earlier seq.
-    /// The pipeline commit refuses both before it installs.
-    ///
-    /// The one install path of a Timeline's committed prefix set: the pipeline
-    /// commit calls it with the Events, and the `test-support` seeding function
-    /// calls it for seeded Ticks.
-    pub(in crate::memory) fn install_factual_tick(
-        &mut self,
-        record: &TickDependencyRecordV1,
-        first_seq: Seq,
-        last_seq: Seq,
-        event_nodes: &[(Seq, Hash)],
-    ) {
-        let tick = record.tick();
-        self.extend(record);
-        for row in record.nodes() {
-            self.index_node(row);
-        }
-        let range = CommitRange {
-            tick,
-            first_seq: first_seq.as_u64(),
-        };
-        self.commit_ranges.insert(last_seq.as_u64(), range);
-        for (seq, digest) in event_nodes {
-            let binding = EventBinding {
-                tick,
-                digest: *digest,
-            };
-            self.event_nodes.insert(seq.as_u64(), binding);
-            self.bound_seqs.insert(*digest, seq.as_u64());
-        }
-        self.counts = counted(self.counts, record);
-    }
-
-    /// Install the fold-head row of a scheduled Tick, if it has one (ADR-064
-    /// R4.3). Infallible.
-    fn install_fold_head(&mut self, tick: u64, row: Option<(Seq, Hash)>) {
-        if let Some(found) = row {
-            self.fold_heads.insert(tick, found);
-        }
-    }
-
-    /// Index a node by artifact digest and, when its output ordinal is zero,
-    /// by owner.
-    ///
-    /// Every ordinal-zero node is indexed, host-owned nodes included; the
-    /// step nodes are not filtered on `scheduler_position >= 1`.
-    fn index_node(&mut self, row: &DependencyNodeRecordV1) {
-        let coordinate = row.coordinate();
-        let digest = coordinate.artifact_digest();
-        let previous = self.digest_rows.insert(digest, row.cursor());
-        debug_assert!(previous.is_none(), "artifact digest reused within a set");
-        if coordinate.output_ordinal() == 0 {
-            let owner = FactualOwnerIdV1::new(coordinate.owner_id().to_owned());
-            let ticks = self.owners.entry(owner).or_default();
-            ticks.insert(coordinate.tick(), row.cursor());
-        }
     }
 }
 
@@ -1146,19 +1697,35 @@ impl MemoryStore {
     /// artifact digest panics in debug builds and is undefined in release; the
     /// pipeline commit refuses it as a real error.
     ///
+    /// Tick numbers must increase from an ancestor to its descendants:
+    /// `page_after` stitches the segments in ancestry order and relies on a
+    /// later segment's rows sorting after every earlier row. The pipeline
+    /// commit enforces it (`tick == last + 1`).
+    ///
     /// # Errors
-    /// Returns `TimelineNotFound` for an unknown Timeline.
+    /// Returns `TimelineNotFound` for an unknown Timeline, or the key's error
+    /// when a row cannot be sealed.
     #[doc(hidden)]
     pub fn seed_factual_prefix(
         &mut self,
         timeline: TimelineId,
         ticks: &[SeededFactualTickV1],
     ) -> Result<(), CoreError> {
-        self.timeline(timeline)?;
-        let rows = self.dependency_prefixes.entry(timeline).or_default();
-        for seeded in ticks {
-            let (first, last) = (seeded.first_seq, seeded.last_seq);
-            rows.install_factual_tick(&seeded.record, first, last, &seeded.event_nodes);
+        let sealed = self
+            .timeline(timeline)
+            .and_then(|_| timeline_key(self, timeline))
+            .and_then(|key| {
+                ticks
+                    .iter()
+                    .map(|seeded| {
+                        let range = (seeded.first_seq, seeded.last_seq);
+                        let bindings = &seeded.event_nodes;
+                        sealed_factual_tick(&key, timeline, &seeded.record, range, bindings, None)
+                    })
+                    .collect::<Result<Vec<_>, CoreError>>()
+            })?;
+        for rows in sealed {
+            self.install_planned_factual_tick(timeline, rows);
         }
         Ok(())
     }
@@ -1302,10 +1869,11 @@ mod tests {
         parent: TimelineId,
         records: &[TickDependencyRecordV1],
     ) {
-        let rows = store.dependency_prefixes.entry(parent).or_default();
+        let key = ok(timeline_key(store, parent));
         for record in records {
             let seq = Seq::from_u64(record.tick().saturating_add(PREFIX_SEQ_OFFSET));
-            rows.install_factual_tick(record, seq, seq, &[]);
+            let sealed = sealed_factual_tick(&key, parent, record, (seq, seq), &[], None);
+            store.install_planned_factual_tick(parent, ok(sealed));
         }
     }
 
@@ -1436,18 +2004,20 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn c7_a_write_keeps_only_the_current_generations_set() {
         let (mut store, fork) = recorded_store();
+        let second = lone_node(5);
+        let sealed = ok(store.sealed_fork_record(fork, 2, &second));
         let state = ok(store.counterfactual_forks.get_mut(&fork).ok_or("no state"));
         let first = state.dependencies.as_ref().map(|(held, _)| *held);
         assert_eq!(first, Some(1));
         state.generation = 2;
-        let second = lone_node(5);
 
-        state.record_dependencies(&second);
+        state.record_dependencies(&second, sealed);
 
+        let page = ok(read_nodes(&store, fork_scope(fork, 2), 100));
+        assert_eq!(page.items(), second.nodes());
+        let state = ok(store.counterfactual_forks.get(&fork).ok_or("no state"));
         let (generation, set) = ok(state.dependencies.as_ref().ok_or("no set"));
         assert_eq!(*generation, 2);
-        let nodes: Vec<NodeRow> = set.rows.nodes.values().cloned().collect();
-        assert_eq!(nodes, second.nodes().to_vec());
         assert_eq!(set.counts.nodes, 1);
         assert_eq!(set.last_record_tick, Some(5));
     }
@@ -1572,10 +2142,9 @@ mod tests {
         let (mut store, fork) = recorded_store();
         let root = parent_of(&store, fork);
         let committed = node_row(coord(30, "q", 31), COMMITTED, Vec::new());
-        dependency_set(&mut store, fork)
-            .rows
-            .nodes
-            .insert(committed.cursor(), committed);
+        let foreign = committed_record(30, vec![committed], Vec::new());
+        let sealed = ok(store.sealed_fork_record(fork, 1, &foreign));
+        dependency_set(&mut store, fork).rows.absorb(sealed);
         let provisional = node_row(coord(8, "w", 32), PROVISIONAL, Vec::new());
         let corrupt = record_of(8, vec![provisional], Vec::new());
         seed_prefix(&mut store, root, &[corrupt]);
@@ -1588,6 +2157,137 @@ mod tests {
             read_nodes(&store, prefix_scope(root, 9), 5).map(drop),
             Err(StoreError::CorruptState)
         );
+    }
+
+    /// A committed prefix of two edged consumers: Tick 1 with two inputs from
+    /// the sources 90 and 92, Tick 2 with none.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn edged_prefix() -> (MemoryStore, TimelineId, NodeRow) {
+        let (mut store, fork) = recorded_store();
+        let root = parent_of(&store, fork);
+        let consumer = coord(1, "n", 1);
+        let inputs = vec![Hash::from_bytes([90; 32]), Hash::from_bytes([92; 32])];
+        let edges = vec![
+            edge_row(&consumer, &coord(0, "w", 90)),
+            edge_row(&consumer, &coord(0, "x", 92)),
+        ];
+        let row = node_row(consumer, COMMITTED, inputs);
+        let lone = node_row(coord(2, "n", 2), COMMITTED, Vec::new());
+        let first = committed_record(1, vec![row.clone()], edges);
+        let second = committed_record(2, vec![lone], Vec::new());
+        seed_prefix(&mut store, root, &[first, second]);
+        (store, root, row)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn prefix_of(store: &mut MemoryStore, root: TimelineId) -> &mut DependencyRowsV1 {
+        ok(store.dependency_prefixes.get_mut(&root).ok_or("no prefix"))
+    }
+
+    /// The sources of the edges after the position of `consumer` and `source`.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn sources_after(
+        store: &MemoryStore,
+        root: TimelineId,
+        consumer: &NodeRow,
+        source: u8,
+    ) -> Vec<Hash> {
+        let cursor = edge_row(consumer.coordinate(), &coord(0, "w", source)).cursor();
+        let request = DependencyPageRequestV1::try_new(prefix_scope(root, 9), Some(cursor), 10);
+        let page = ok(store.read_dependency_edges(&ok(request)));
+        let sources = page
+            .items()
+            .iter()
+            .map(DependencyEdgeRecordV1::source_digest);
+        sources.collect()
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn edge_pages_resume_by_record_position() {
+        let (store, root, consumer) = edged_prefix();
+        let held = |byte: u8| Hash::from_bytes([byte; 32]);
+
+        // A recorded source digest resumes after its own row.
+        assert_eq!(sources_after(&store, root, &consumer, 90), vec![held(92)]);
+        assert_eq!(
+            sources_after(&store, root, &consumer, 92),
+            Vec::<Hash>::new()
+        );
+        // An unrecorded one resumes after the last smaller source.
+        assert_eq!(sources_after(&store, root, &consumer, 91), vec![held(92)]);
+        assert_eq!(
+            sources_after(&store, root, &consumer, 80),
+            vec![held(90), held(92)]
+        );
+        let all = ok(read_edges(&store, prefix_scope(root, 9), 10));
+        assert_eq!(all.items().len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn an_edge_page_opens_no_block_of_a_node_before_its_cursor() {
+        let (mut store, fork) = recorded_store();
+        let root = parent_of(&store, fork);
+        let consumers = [coord(1, "n", 1), coord(2, "n", 2)];
+        let [first, second] = consumers.map(|consumer| {
+            let source = Hash::from_bytes([90; 32]);
+            let edges = vec![edge_row(&consumer, &coord(0, "w", 90))];
+            let row = node_row(consumer, COMMITTED, vec![source]);
+            (row, edges)
+        });
+        let cursor_at = second.0.clone();
+        let records = [(1, first), (2, second)]
+            .map(|(tick, (row, edges))| committed_record(tick, vec![row], edges));
+        seed_prefix(&mut store, root, &records);
+        let blocks = prefix_of(&mut store, root).blocks.iter_mut();
+        blocks
+            .filter(|((tick, _), _)| *tick == 1)
+            .for_each(|(_, sealed)| sealed.clear());
+
+        assert_eq!(
+            sources_after(&store, root, &cursor_at, 80),
+            vec![Hash::from_bytes([90; 32])]
+        );
+        assert_eq!(
+            read_edges(&store, prefix_scope(root, 9), 10).map(drop),
+            Err(StoreError::CorruptState)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_row_that_does_not_open_is_corrupt_state() {
+        let corrupted: [fn(&mut DependencyRowsV1); 5] = [
+            |rows| rows.records.clear(),
+            |rows| rows.nodes.values_mut().for_each(|row| row.sealed.clear()),
+            |rows| rows.nodes.values_mut().for_each(|row| row.digest.clear()),
+            |rows| rows.blocks.values_mut().for_each(Vec::clear),
+            |rows| rows.blocks.clear(),
+        ];
+        for (index, corrupt) in corrupted.into_iter().enumerate() {
+            let (mut store, root, consumer) = edged_prefix();
+            corrupt(prefix_of(&mut store, root));
+            let scope = prefix_scope(root, 9);
+            let nodes = read_nodes(&store, scope, 10).map(drop);
+            let edges = read_edges(&store, scope, 10).map(drop);
+            let fault = Err(StoreError::CorruptState);
+            // An edge page opens the artifact digest of each consumer, not its
+            // node's sealed values.
+            let expected = [
+                (fault, fault),
+                (fault, Ok(())),
+                (fault, fault),
+                (Ok(()), fault),
+                (Ok(()), fault),
+            ];
+            assert_eq!((nodes, edges), expected[index], "case {index}");
+            // A cursor between the sources opens the node's edges to resume.
+            let cursor = edge_row(consumer.coordinate(), &coord(0, "w", 91)).cursor();
+            let request = ok(DependencyPageRequestV1::try_new(scope, Some(cursor), 10));
+            let resumed = store.read_dependency_edges(&request).map(drop);
+            assert_eq!(resumed, edges, "case {index}");
+        }
     }
 
     #[test]
@@ -1905,8 +2605,10 @@ mod tests {
         tick: u64,
         row: (u64, Hash),
     ) {
+        let key = ok(timeline_key(store, timeline));
+        let sealed = sealed_fold_head(&key, timeline, tick, (Seq::from_u64(row.0), row.1));
         let rows = store.dependency_prefixes.entry(timeline).or_default();
-        rows.fold_heads.insert(tick, (Seq::from_u64(row.0), row.1));
+        rows.fold_heads.insert(tick, ok(sealed));
     }
 
     /// A root with six Events, Ticks 1 to 3 owning `seq` 2, 3, and 5 and fold

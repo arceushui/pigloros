@@ -18,7 +18,7 @@
 //! Four additive tables (`counterfactual_forks`, `counterfactual_generations`,
 //! `counterfactual_quarantine`, `counterfactual_artifacts`), six dependency
 //! record tables (`counterfactual_dependency_records`,
-//! `counterfactual_dependency_nodes`, `counterfactual_dependency_edges`,
+//! `counterfactual_dependency_nodes`, `counterfactual_dependency_edge_blocks`,
 //! `counterfactual_dependency_commit_ranges`,
 //! `counterfactual_dependency_event_nodes`,
 //! `counterfactual_dependency_fold_heads`, see the `dependency` module), two
@@ -213,7 +213,8 @@ use pos_core::{
     CounterfactualGenerationRecordV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     CounterfactualTickOutcomeV1, ErasureProtectedOperationV1, ForkGenerationV1, Hash,
-    PipelineDraftBatchV1, Seq, StoredCounterfactualArtifactV1, TimelineId,
+    PersonColumnV1, PersonKeyColumnV1, PersonRecordRefV1, PipelineDraftBatchV1, Seq,
+    StoredCounterfactualArtifactV1, TimelineId,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -221,10 +222,13 @@ use super::{
     begin_immediate_scope, finish_immediate_scope, normalize_schema_sql, seq_as_i64,
     sqlite_schema_ddl, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
+use crate::person_seal::{PersonSealerV1, PersonStoreKeyV1};
 use crate::COUNTERFACTUAL_SEAL;
+use sealed_row::{key_columns, open_values, seal_values, stored_row_key, KeyColumnsV1};
 
 mod classified;
 mod dependency;
+pub(super) mod sealed_row;
 
 type StoreError = CounterfactualStoreErrorV1;
 
@@ -256,18 +260,6 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 primary_key: false,
             },
             SqliteSchemaColumn {
-                name: "plan_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "dependency_graph_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
                 name: "trust_epoch",
                 kind: "INTEGER",
                 not_null: true,
@@ -285,11 +277,17 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            SqliteSchemaColumn {
+                name: "sealed",
+                kind: "BLOB",
+                not_null: true,
+                primary_key: false,
+            },
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (generation >= 0)",
-            "CHECK (length(plan_digest) = 32)",
-            "CHECK (length(dependency_graph_digest) = 32)",
             "CHECK (trust_epoch >= 0)",
             "CHECK (revocation_epoch >= 0)",
             "CHECK (erasure_epoch >= 0)",
@@ -312,30 +310,6 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 primary_key: true,
             },
             SqliteSchemaColumn {
-                name: "frontier_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "frontier_bytes",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "invalidation_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "invalidation_bytes",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
                 name: "first_tick",
                 kind: "INTEGER",
                 not_null: true,
@@ -344,18 +318,6 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             SqliteSchemaColumn {
                 name: "first_tick_head",
                 kind: "INTEGER",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "plan_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "dependency_graph_digest",
-                kind: "BLOB",
                 not_null: true,
                 primary_key: false,
             },
@@ -378,24 +340,21 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 primary_key: false,
             },
             SqliteSchemaColumn {
-                name: "declared_observation_digest",
+                name: "sealed",
                 kind: "BLOB",
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (generation >= 1)",
-            "CHECK (length(frontier_digest) = 32)",
-            "CHECK (length(invalidation_digest) = 32)",
             "CHECK (first_tick >= 0)",
             "CHECK (first_tick_head >= 1)",
-            "CHECK (length(plan_digest) = 32)",
-            "CHECK (length(dependency_graph_digest) = 32)",
             "CHECK (trust_epoch >= 0)",
             "CHECK (revocation_epoch >= 0)",
             "CHECK (erasure_epoch >= 0)",
-            "CHECK (length(declared_observation_digest) = 32)",
         ],
     },
     SqliteSchemaTable {
@@ -426,11 +385,13 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: true,
             },
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (generation >= 1)",
             "CHECK (kind IN (0, 1))",
-            "CHECK (length(artifact_digest) = 32)",
+            "CHECK (length(artifact_digest) IN (32, 48))",
         ],
     },
     SqliteSchemaTable {
@@ -456,14 +417,16 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 primary_key: true,
             },
             SqliteSchemaColumn {
-                name: "artifact_bytes",
+                name: "sealed",
                 kind: "BLOB",
                 not_null: true,
                 primary_key: false,
             },
+            optional_column!("key_person", "TEXT"),
+            optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
-            "CHECK (length(artifact_digest) = 32)",
+            "CHECK (length(artifact_digest) IN (32, 48))",
             "CHECK (generation >= 1)",
         ],
     },
@@ -499,7 +462,7 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
     },
     dependency::RECORDS_TABLE,
     dependency::NODES_TABLE,
-    dependency::EDGES_TABLE,
+    dependency::EDGE_BLOCKS_TABLE,
     dependency::COMMIT_RANGES_TABLE,
     dependency::EVENT_NODES_TABLE,
     dependency::FOLD_HEADS_TABLE,
@@ -658,9 +621,9 @@ const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
     dependency::NODES_IMMUTABLE,
     dependency::NODES_DIGEST_NOT_REPLACED,
     dependency::NODES_KEY_NOT_REPLACED,
-    dependency::EDGES_RETAINED,
-    dependency::EDGES_IMMUTABLE,
-    dependency::EDGES_NOT_REPLACED,
+    dependency::EDGE_BLOCKS_RETAINED,
+    dependency::EDGE_BLOCKS_IMMUTABLE,
+    dependency::EDGE_BLOCKS_NOT_REPLACED,
     dependency::RANGES_RETAINED,
     dependency::RANGES_IMMUTABLE,
     dependency::RANGES_NOT_REPLACED,
@@ -684,7 +647,7 @@ const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
 /// parent Timeline's for its committed prefix.
 const PURGE_COUNTERFACTUAL_STATEMENTS: [&str; 13] = [
     "INSERT INTO counterfactual_purge_fence (fork_id) VALUES (?1)",
-    "DELETE FROM counterfactual_dependency_edges WHERE timeline_id = ?1",
+    "DELETE FROM counterfactual_dependency_edge_blocks WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_nodes WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_records WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_event_nodes WHERE timeline_id = ?1",
@@ -737,17 +700,28 @@ impl ForkStateV1 {
     }
 }
 
-/// Raw `counterfactual_forks` columns before range validation.
-type ForkStateRowV1 = (i64, Vec<u8>, Vec<u8>, i64, i64, i64);
+/// Raw `counterfactual_forks` columns: the generation and the trust,
+/// revocation, and erasure epochs, then the sealed record and its key columns.
+type ForkStateRowV1 = (i64, i64, i64, i64, Vec<u8>, Option<String>, Option<i64>);
 
 /// Raw current generation, quarantined-through generation, and the latest
 /// writing generation and bytes of one artifact lookup.
 type StoredArtifactRowV1 = (i64, Option<i64>, Option<i64>, Option<Vec<u8>>);
 
-/// Raw receipt columns of one `counterfactual_generations` row: frontier
-/// digest, invalidation digest, first Tick, first Tick head, plan digest,
-/// dependency-graph digest, the trust, revocation, and erasure epochs, and the
-/// declared-observation digest.
+/// [`StoredArtifactRowV1`] as stored: the bytes are still a sealed record with
+/// its key columns.
+type SealedArtifactRowV1 = (
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// Receipt columns of one generation: frontier digest, invalidation digest,
+/// first Tick, first Tick head, plan digest, dependency-graph digest, the
+/// trust, revocation, and erasure epochs, and the declared-observation digest.
 type GenerationRecordRowV1 = (
     Vec<u8>,
     Vec<u8>,
@@ -761,8 +735,31 @@ type GenerationRecordRowV1 = (
     Vec<u8>,
 );
 
-fn decode_fork_state(row: ForkStateRowV1) -> Result<ForkStateV1, StoreError> {
-    let (generation, plan_digest, dependency_graph_digest, trust, revocation, erasure) = row;
+/// Raw `counterfactual_generations` columns: the first Tick and its head, the
+/// trust, revocation, and erasure epochs, then the sealed record and its key
+/// columns.
+type SealedGenerationRowV1 = (
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Vec<u8>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// The tables of this module whose rows are sealed as one record.
+const FORKS_TABLE_NAME: &str = "counterfactual_forks";
+const GENERATIONS_TABLE_NAME: &str = "counterfactual_generations";
+const ARTIFACTS_TABLE_NAME: &str = "counterfactual_artifacts";
+
+fn decode_fork_state(
+    numbers: [i64; 4],
+    plan_digest: Vec<u8>,
+    dependency_graph_digest: Vec<u8>,
+) -> Result<ForkStateV1, StoreError> {
+    let [generation, trust, revocation, erasure] = numbers;
     Ok(ForkStateV1 {
         generation: stored_u64(generation)?,
         facts: CounterfactualFactsV1 {
@@ -886,81 +883,216 @@ fn lift<T, E: From<StoreError>>(staged: Staged<T>) -> Staged<T, E> {
     staged.map(|accepted| accepted.map_err(E::from))
 }
 
-fn read_fork_state(conn: &Connection, fork: TimelineId) -> Staged<ForkStateV1> {
+fn read_fork_state(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    fork: TimelineId,
+) -> Staged<ForkStateV1> {
     conn.query_row(
-        "SELECT generation, plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch
+        "SELECT generation, trust_epoch, revocation_epoch, erasure_epoch,
+                sealed, key_person, key_epoch
          FROM counterfactual_forks WHERE fork_id = ?1",
         params![fork.to_string()],
         |row| <ForkStateRowV1>::try_from(row),
     )
     .optional()
     .map_err(SqliteStore::into_storage_error)
-    .map(|row| {
-        row.ok_or(StoreError::ForkNotFound)
-            .and_then(decode_fork_state)
+    .and_then(|row| {
+        row.map_or(Ok(Err(StoreError::ForkNotFound)), |row| {
+            open_fork_state(conn, sealer, fork, row)
+        })
     })
 }
 
-/// Read the generation and one artifact's state in a single statement: the
-/// current generation, the generation the digest is quarantined through (the
-/// highest quarantining generation minus one), and the latest writing
-/// generation with its bytes.
+fn open_fork_state(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    fork: TimelineId,
+    row: ForkStateRowV1,
+) -> Staged<ForkStateV1> {
+    let (generation, trust, revocation, erasure, stored, person, epoch) = row;
+    let id = fork.to_string();
+    let row_key = [PersonKeyColumnV1::Text(&id)];
+    let record = PersonRecordRefV1 {
+        timeline: fork,
+        table: FORKS_TABLE_NAME,
+        row_key: &row_key,
+    };
+    stored_row_key(sealer, conn, fork, &(person, epoch)).map(|key| {
+        open_values::<2>(&key, &record, &stored).and_then(|[plan, graph]| {
+            let numbers = [generation, trust, revocation, erasure];
+            decode_fork_state(numbers, plan, graph)
+        })
+    })
+}
+
 fn read_artifact_state(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     fork: TimelineId,
     artifact_digest: Hash,
 ) -> Staged<(u64, StoredCounterfactualArtifactV1)> {
-    conn.query_row(
-        "SELECT forks.generation,
-                (
-                    SELECT MAX(quarantine.generation) - 1
-                    FROM counterfactual_quarantine AS quarantine
-                    WHERE quarantine.fork_id = forks.fork_id
-                      AND quarantine.artifact_digest = ?2
-                ),
-                latest.generation,
-                latest.artifact_bytes
-         FROM counterfactual_forks AS forks
-         LEFT JOIN (
-             SELECT generation, artifact_bytes FROM counterfactual_artifacts
-             WHERE fork_id = ?1 AND artifact_digest = ?2
-             ORDER BY generation DESC LIMIT 1
-         ) AS latest ON 1
-         WHERE forks.fork_id = ?1",
-        params![fork.to_string(), artifact_digest.as_bytes().as_slice()],
-        |row| <StoredArtifactRowV1>::try_from(row),
+    sealer
+        .sqlite_timeline_key(conn, fork)
+        .and_then(|key| key.seal_column(PersonColumnV1::Artifact(fork), artifact_digest.as_bytes()))
+        .and_then(|digest| require_quarantine_keys(conn, sealer, fork, &digest).map(|()| digest))
+        .and_then(|digest| {
+            conn.query_row(
+                "SELECT forks.generation,
+                        (
+                            SELECT MAX(quarantine.generation) - 1
+                            FROM counterfactual_quarantine AS quarantine
+                            WHERE quarantine.fork_id = forks.fork_id
+                              AND quarantine.artifact_digest = ?2
+                        ),
+                        latest.generation,
+                        latest.sealed, latest.key_person, latest.key_epoch
+                 FROM counterfactual_forks AS forks
+                 LEFT JOIN (
+                     SELECT generation, sealed, key_person, key_epoch
+                     FROM counterfactual_artifacts
+                     WHERE fork_id = ?1 AND artifact_digest = ?2
+                     ORDER BY generation DESC LIMIT 1
+                 ) AS latest ON 1
+                 WHERE forks.fork_id = ?1",
+                params![fork.to_string(), digest],
+                |row| <SealedArtifactRowV1>::try_from(row),
+            )
+            .optional()
+            .map_err(SqliteStore::into_storage_error)
+            .and_then(|row| {
+                row.map_or(Ok(Err(StoreError::ForkNotFound)), |row| {
+                    open_artifact_state(conn, sealer, fork, &digest, row)
+                })
+            })
+        })
+}
+
+/// Every quarantine row of the artifact whose stored digest is `digest` names
+/// the Fork's key.
+fn require_quarantine_keys(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    fork: TimelineId,
+    digest: &[u8],
+) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "SELECT DISTINCT key_person, key_epoch FROM counterfactual_quarantine
+         WHERE fork_id = ?1 AND artifact_digest = ?2",
     )
-    .optional()
+    .and_then(|mut statement| {
+        statement
+            .query_map(params![fork.to_string(), digest], |row| {
+                <KeyColumnsV1>::try_from(row)
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+    })
     .map_err(SqliteStore::into_storage_error)
-    .map(|row| {
-        row.ok_or(StoreError::ForkNotFound)
-            .and_then(decode_artifact_state)
+    .and_then(|named| {
+        named
+            .iter()
+            .try_for_each(|columns| stored_row_key(sealer, conn, fork, columns).map(drop))
     })
 }
 
-/// Read the persisted receipt record of generation `at`; `None` when no
-/// invalidation committed it. A generation above `i64::MAX` cannot be stored,
-/// so it cannot have committed.
+/// Open the latest bytes of the artifact whose stored digest is `digest`.
+fn open_artifact_state(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    fork: TimelineId,
+    digest: &[u8],
+    row: SealedArtifactRowV1,
+) -> Staged<(u64, StoredCounterfactualArtifactV1)> {
+    let (generation, quarantined_through, written, stored, person, epoch) = row;
+    let id = fork.to_string();
+    let bytes: Staged<Option<Vec<u8>>> =
+        written
+            .zip(stored)
+            .map_or(Ok(Ok(None)), |(written, stored)| {
+                let row_key = [
+                    PersonKeyColumnV1::Text(&id),
+                    PersonKeyColumnV1::Blob(digest),
+                    PersonKeyColumnV1::Integer(written),
+                ];
+                let record = PersonRecordRefV1 {
+                    timeline: fork,
+                    table: ARTIFACTS_TABLE_NAME,
+                    row_key: &row_key,
+                };
+                stored_row_key(sealer, conn, fork, &(person, epoch))
+                    .map(|key| open_values::<1>(&key, &record, &stored).map(|[bytes]| Some(bytes)))
+            });
+    then_staged(bytes, |bytes| {
+        Ok(decode_artifact_state((
+            generation,
+            quarantined_through,
+            written,
+            bytes,
+        )))
+    })
+}
+
 fn read_generation_record(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     at: ForkGenerationV1,
 ) -> Staged<Option<CounterfactualGenerationRecordV1>> {
     let Ok(generation) = i64::try_from(at.generation) else {
         return Ok(Ok(None));
     };
     conn.query_row(
-        "SELECT frontier_digest, invalidation_digest, first_tick, first_tick_head,
-                plan_digest, dependency_graph_digest,
+        "SELECT first_tick, first_tick_head,
                 trust_epoch, revocation_epoch, erasure_epoch,
-                declared_observation_digest
+                sealed, key_person, key_epoch
          FROM counterfactual_generations WHERE fork_id = ?1 AND generation = ?2",
         params![at.fork.to_string(), generation],
-        |row| <GenerationRecordRowV1>::try_from(row),
+        |row| <SealedGenerationRowV1>::try_from(row),
     )
     .optional()
     .map_err(SqliteStore::into_storage_error)
-    .map(|row| row.map(|row| decode_generation_record(at, row)).transpose())
+    .and_then(|row| {
+        row.map_or(Ok(Ok(None)), |row| {
+            open_generation_record(conn, sealer, at, generation, row)
+        })
+    })
+}
+
+fn open_generation_record(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    at: ForkGenerationV1,
+    generation: i64,
+    row: SealedGenerationRowV1,
+) -> Staged<Option<CounterfactualGenerationRecordV1>> {
+    let (first_tick, head, trust, revocation, erasure, stored, person, epoch) = row;
+    let id = at.fork.to_string();
+    let row_key = [
+        PersonKeyColumnV1::Text(&id),
+        PersonKeyColumnV1::Integer(generation),
+    ];
+    let record = PersonRecordRefV1 {
+        timeline: at.fork,
+        table: GENERATIONS_TABLE_NAME,
+        row_key: &row_key,
+    };
+    stored_row_key(sealer, conn, at.fork, &(person, epoch)).map(|key| {
+        open_values::<7>(&key, &record, &stored).and_then(|values| {
+            let [frontier, _, invalidation, _, plan, graph, observation] = values;
+            let columns = (
+                frontier,
+                invalidation,
+                first_tick,
+                head,
+                plan,
+                graph,
+                trust,
+                revocation,
+                erasure,
+                observation,
+            );
+            decode_generation_record(at, columns).map(Some)
+        })
+    })
 }
 
 /// The highest record Tick of one generation, else its first Tick.
@@ -1019,6 +1151,7 @@ pub(super) fn purge_counterfactual_state(conn: &Connection, fork: &str) -> Resul
 /// can refuse every conflicting insert.
 fn write_fork_facts(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     fork: TimelineId,
     facts: &CounterfactualFactsV1,
     epochs: [i64; 3],
@@ -1026,32 +1159,43 @@ fn write_fork_facts(
 ) -> Result<(), CoreError> {
     let sql = if published {
         "UPDATE counterfactual_forks SET
-             plan_digest = ?2, dependency_graph_digest = ?3,
-             trust_epoch = ?4, revocation_epoch = ?5, erasure_epoch = ?6
+             trust_epoch = ?2, revocation_epoch = ?3, erasure_epoch = ?4,
+             sealed = ?5, key_person = ?6, key_epoch = ?7
          WHERE fork_id = ?1"
     } else {
         "INSERT INTO counterfactual_forks
-         (fork_id, generation, plan_digest, dependency_graph_digest,
-          trust_epoch, revocation_epoch, erasure_epoch)
+         (fork_id, generation, trust_epoch, revocation_epoch, erasure_epoch,
+          sealed, key_person, key_epoch)
          SELECT ?1, COALESCE(
                     (SELECT generation_floor FROM counterfactual_fork_tombstones
                      WHERE fork_id = ?1),
                     0
-                ), ?2, ?3, ?4, ?5, ?6"
+                ), ?2, ?3, ?4, ?5, ?6, ?7"
     };
-    conn.execute(
-        sql,
-        params![
-            fork.to_string(),
-            facts.plan_digest.as_bytes().as_slice(),
-            facts.dependency_graph_digest.as_bytes().as_slice(),
-            epochs[0],
-            epochs[1],
-            epochs[2],
-        ],
-    )
-    .map(|_| ())
-    .map_err(SqliteStore::into_storage_error)
+    let id = fork.to_string();
+    let row_key = [PersonKeyColumnV1::Text(&id)];
+    let record = PersonRecordRefV1 {
+        timeline: fork,
+        table: FORKS_TABLE_NAME,
+        row_key: &row_key,
+    };
+    let values: [&[u8]; 2] = [
+        facts.plan_digest.as_bytes(),
+        facts.dependency_graph_digest.as_bytes(),
+    ];
+    sealer
+        .sqlite_timeline_key(conn, fork)
+        .and_then(|key| {
+            seal_values(&key, &record, &values).map(|sealed| (sealed, key_columns(&key)))
+        })
+        .and_then(|(sealed, (person, epoch))| {
+            conn.execute(
+                sql,
+                params![id, epochs[0], epochs[1], epochs[2], sealed, person, epoch],
+            )
+            .map(|_| ())
+            .map_err(SqliteStore::into_storage_error)
+        })
 }
 
 /// Record the receipt and the exact `RCF1`/`SIV1` bytes, make the bytes
@@ -1059,97 +1203,164 @@ fn write_fork_facts(
 /// generation.
 ///
 /// The receipt's facts are the command's expected facts, which the recheck
-/// found equal to the persisted Fork row, so the row's facts are copied.
+/// found equal to the persisted Fork row; the row's epochs are copied, and its
+/// digests are sealed again for the new row.
 fn insert_generation(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     command: &CounterfactualInvalidationCommandV1,
     generation: i64,
     first_tick: i64,
     first_tick_head: Seq,
 ) -> Result<(), CoreError> {
-    let fork = command.fork().to_string();
-    conn.execute(
-        "INSERT INTO counterfactual_generations
-         (fork_id, generation, frontier_digest, frontier_bytes,
-          invalidation_digest, invalidation_bytes, first_tick, first_tick_head,
-          plan_digest, dependency_graph_digest,
-          trust_epoch, revocation_epoch, erasure_epoch,
-          declared_observation_digest)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch, ?9
-         FROM counterfactual_forks WHERE fork_id = ?1",
-        params![
-            fork,
-            generation,
-            command.frontier().digest().as_bytes().as_slice(),
-            command.frontier().as_bytes(),
-            command.invalidation().digest().as_bytes().as_slice(),
-            command.invalidation().as_bytes(),
-            first_tick,
-            seq_as_i64(first_tick_head),
-            command.declared_observation_digest().as_bytes().as_slice(),
-        ],
-    )
-    .and_then(|_| {
-        conn.prepare_cached(
-            "INSERT INTO counterfactual_artifacts
-             (fork_id, artifact_digest, generation, artifact_bytes)
-             VALUES (?1, ?2, ?3, ?4)",
-        )
-        .and_then(|mut statement| {
-            statement
-                .execute(params![
-                    fork,
-                    command.frontier().digest().as_bytes().as_slice(),
-                    generation,
-                    command.frontier().as_bytes(),
-                ])
-                .and_then(|_| {
-                    statement.execute(params![
-                        fork,
-                        command.invalidation().digest().as_bytes().as_slice(),
-                        generation,
-                        command.invalidation().as_bytes(),
-                    ])
-                })
+    let fork = command.fork();
+    sealer
+        .sqlite_timeline_key(conn, fork)
+        .and_then(|key| {
+            let head = seq_as_i64(first_tick_head);
+            insert_generation_row(conn, &key, command, generation, first_tick, head)
+                .and_then(|()| insert_generation_artifacts(conn, &key, command, generation))
         })
-    })
-    .and_then(|_| {
+        .and_then(|()| {
+            conn.execute(
+                "UPDATE counterfactual_forks SET generation = ?2 WHERE fork_id = ?1",
+                params![fork.to_string(), generation],
+            )
+            .map(|_| ())
+            .map_err(SqliteStore::into_storage_error)
+        })
+}
+
+fn insert_generation_row(
+    conn: &Connection,
+    key: &PersonStoreKeyV1,
+    command: &CounterfactualInvalidationCommandV1,
+    generation: i64,
+    first_tick: i64,
+    first_tick_head: i64,
+) -> Result<(), CoreError> {
+    let fork = command.fork();
+    let id = fork.to_string();
+    let facts = command.expected_basis().facts;
+    let row_key = [
+        PersonKeyColumnV1::Text(&id),
+        PersonKeyColumnV1::Integer(generation),
+    ];
+    let record = PersonRecordRefV1 {
+        timeline: fork,
+        table: GENERATIONS_TABLE_NAME,
+        row_key: &row_key,
+    };
+    let frontier_digest = command.frontier().digest();
+    let invalidation_digest = command.invalidation().digest();
+    let observation = command.declared_observation_digest();
+    let values: [&[u8]; 7] = [
+        frontier_digest.as_bytes(),
+        command.frontier().as_bytes(),
+        invalidation_digest.as_bytes(),
+        command.invalidation().as_bytes(),
+        facts.plan_digest.as_bytes(),
+        facts.dependency_graph_digest.as_bytes(),
+        observation.as_bytes(),
+    ];
+    let (person, epoch) = key_columns(key);
+    seal_values(key, &record, &values).and_then(|sealed| {
         conn.execute(
-            "UPDATE counterfactual_forks SET generation = ?2 WHERE fork_id = ?1",
-            params![fork, generation],
+            "INSERT INTO counterfactual_generations
+             (fork_id, generation, first_tick, first_tick_head,
+              trust_epoch, revocation_epoch, erasure_epoch,
+              sealed, key_person, key_epoch)
+             SELECT ?1, ?2, ?3, ?4,
+                    trust_epoch, revocation_epoch, erasure_epoch, ?5, ?6, ?7
+             FROM counterfactual_forks WHERE fork_id = ?1",
+            params![
+                id,
+                generation,
+                first_tick,
+                first_tick_head,
+                sealed,
+                person,
+                epoch
+            ],
         )
+        .map(|_| ())
+        .map_err(SqliteStore::into_storage_error)
     })
-    .map(|_| ())
-    .map_err(SqliteStore::into_storage_error)
+}
+
+/// Make the frontier and invalidation bytes readable by their digests.
+fn insert_generation_artifacts(
+    conn: &Connection,
+    key: &PersonStoreKeyV1,
+    command: &CounterfactualInvalidationCommandV1,
+    generation: i64,
+) -> Result<(), CoreError> {
+    let fork = command.fork();
+    let id = fork.to_string();
+    let (person, epoch): KeyColumnsV1 = key_columns(key);
+    [
+        (command.frontier().digest(), command.frontier().as_bytes()),
+        (
+            command.invalidation().digest(),
+            command.invalidation().as_bytes(),
+        ),
+    ]
+    .iter()
+    .try_for_each(|(digest, bytes)| {
+        key.seal_column(PersonColumnV1::Artifact(fork), digest.as_bytes())
+            .and_then(|stored| {
+                let row_key = [
+                    PersonKeyColumnV1::Text(&id),
+                    PersonKeyColumnV1::Blob(&stored),
+                    PersonKeyColumnV1::Integer(generation),
+                ];
+                let record = PersonRecordRefV1 {
+                    timeline: fork,
+                    table: ARTIFACTS_TABLE_NAME,
+                    row_key: &row_key,
+                };
+                seal_values(key, &record, &[bytes]).and_then(|sealed| {
+                    conn.execute(
+                        "INSERT INTO counterfactual_artifacts
+                         (fork_id, artifact_digest, generation, sealed,
+                          key_person, key_epoch)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![id, stored, generation, sealed, person, epoch],
+                    )
+                    .map(|_| ())
+                    .map_err(SqliteStore::into_storage_error)
+                })
+            })
+    })
 }
 
 fn insert_quarantine(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     fork: TimelineId,
     generation: i64,
     kind: i64,
     digests: &[Hash],
 ) -> Result<(), CoreError> {
-    let fork = fork.to_string();
-    conn.prepare_cached(
-        "INSERT INTO counterfactual_quarantine (fork_id, generation, kind, artifact_digest)
-         VALUES (?1, ?2, ?3, ?4)",
-    )
-    .and_then(|mut statement| {
+    let id = fork.to_string();
+    sealer.sqlite_timeline_key(conn, fork).and_then(|key| {
+        let (person, epoch) = key_columns(&key);
         digests.iter().try_for_each(|digest| {
-            statement
-                .execute(params![
-                    fork,
-                    generation,
-                    kind,
-                    digest.as_bytes().as_slice()
-                ])
-                .map(|_| ())
+            key.seal_column(PersonColumnV1::Artifact(fork), digest.as_bytes())
+                .and_then(|stored| {
+                    conn.prepare_cached(
+                        "INSERT INTO counterfactual_quarantine
+                         (fork_id, generation, kind, artifact_digest, key_person, key_epoch)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .and_then(|mut statement| {
+                        statement.execute(params![id, generation, kind, stored, person, epoch])
+                    })
+                    .map(|_| ())
+                    .map_err(SqliteStore::into_storage_error)
+                })
         })
     })
-    .map_err(SqliteStore::into_storage_error)
 }
 
 impl SqliteStore {
@@ -1365,7 +1576,7 @@ impl SqliteStore {
     /// generation, and published facts.
     fn persisted_counterfactual_basis(&self, fork: TimelineId) -> Staged<CounterfactualBasisV1> {
         then_staged(self.visible_counterfactual_fork(fork), |()| {
-            then_staged(read_fork_state(&self.conn, fork), |state| {
+            then_staged(read_fork_state(&self.conn, &self.sealer(), fork), |state| {
                 Self::logical_head_unchecked_on(&self.conn, fork).map(|head| Ok(state.basis(head)))
             })
         })
@@ -1393,6 +1604,7 @@ impl SqliteStore {
                         &self.conn,
                         self.hasher.as_ref(),
                         self.mode_binding_epoch,
+                        &self.sealer(),
                         fork,
                         draft.clone(),
                     )
@@ -1419,8 +1631,10 @@ impl SqliteStore {
             lift(Ok(command.committed_receipt(&COUNTERFACTUAL_SEAL, head)))
         });
         then_staged(staged, |receipt| {
+            let sealer = self.sealer();
             insert_generation(
                 &self.conn,
+                &sealer,
                 command,
                 generation,
                 first_tick,
@@ -1429,6 +1643,7 @@ impl SqliteStore {
             .and_then(|()| {
                 insert_quarantine(
                     &self.conn,
+                    &sealer,
                     fork,
                     generation,
                     INVALID_ARTIFACT_KIND,
@@ -1438,6 +1653,7 @@ impl SqliteStore {
             .and_then(|()| {
                 insert_quarantine(
                     &self.conn,
+                    &sealer,
                     fork,
                     generation,
                     EVICTION_KIND,
@@ -1477,7 +1693,8 @@ impl CounterfactualStorePortV1 for SqliteStore {
                 then_staged(
                     publication_state(&store.conn, fork),
                     |(published, generation)| {
-                        write_fork_facts(&store.conn, fork, &facts, epochs, published)
+                        let sealer = store.sealer();
+                        write_fork_facts(&store.conn, &sealer, fork, &facts, epochs, published)
                             .map(|()| Ok(ForkGenerationV1 { fork, generation }))
                     },
                 )
@@ -1518,7 +1735,7 @@ impl CounterfactualStorePortV1 for SqliteStore {
             self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
                 store.in_counterfactual_read(|store| {
                     then_staged(store.visible_counterfactual_fork(fork), |()| {
-                        read_fork_state(&store.conn, fork)
+                        read_fork_state(&store.conn, &store.sealer(), fork)
                     })
                 })
             }),
@@ -1549,8 +1766,9 @@ impl CounterfactualStorePortV1 for SqliteStore {
             self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
                 store.in_counterfactual_read(|store| {
                     then_staged(store.visible_counterfactual_fork(fork), |()| {
-                        then_staged(read_fork_state(&store.conn, fork), |_| {
-                            read_generation_record(&store.conn, at)
+                        let sealer = store.sealer();
+                        then_staged(read_fork_state(&store.conn, &sealer, fork), |_| {
+                            read_generation_record(&store.conn, &sealer, at)
                         })
                     })
                 })
@@ -1571,7 +1789,8 @@ impl CounterfactualStorePortV1 for SqliteStore {
             self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
                 store.in_counterfactual_read(|store| {
                     then_staged(store.visible_counterfactual_fork(fork), |()| {
-                        then_staged(read_fork_state(&store.conn, fork), |state| {
+                        let state = read_fork_state(&store.conn, &store.sealer(), fork);
+                        then_staged(state, |state| {
                             if state.generation == at.generation {
                                 read_last_tick(&store.conn, at)
                             } else {
@@ -1594,7 +1813,8 @@ impl CounterfactualStorePortV1 for SqliteStore {
             self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
                 store.in_counterfactual_read(|store| {
                     then_staged(store.visible_counterfactual_fork(fork), |()| {
-                        read_artifact_state(&store.conn, fork, artifact_digest)
+                        let sealer = store.sealer();
+                        read_artifact_state(&store.conn, &sealer, fork, artifact_digest)
                     })
                 })
             }),

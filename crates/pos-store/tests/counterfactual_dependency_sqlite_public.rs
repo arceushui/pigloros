@@ -10,9 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1};
 use pos_core::counterfactual_store::test_fixtures::{
     assert_ok, class_row as row, collect_rows, coord, coord_at, edge_row as edge, err, facts,
-    fork_scope, frontier_frame, hash, hash_field, id_field, invalidation_frame,
+    fork_scope, frontier_frame, hash, hash_field, id_field, indexed_hash, invalidation_frame,
     invalidation_middle, ok, prefix_scope, provisional_row as provisional, record_of, request,
     uint, SeededFactualTickV1,
 };
@@ -63,12 +64,13 @@ const ROOT: RecordedDependencyClassV1 = RecordedDependencyClassV1::InterventionA
 const FIRST_TICK: u64 = 17;
 /// Every column of a node row, in table order.
 const NODE_COLUMNS: &str = "timeline_id, generation, tick, scheduler_position, owner_id,
-    output_ordinal, schema_id, artifact_digest, class, origin, input_digests, provenance_digest";
+    output_ordinal, schema_id, artifact_digest, class, origin, sealed, record_tick, record_position,
+    first_edge, edge_count";
 /// Faults that fail one insert of a record.
 const RECORD_FAULTS: [&str; 3] = [
     "BEFORE INSERT ON counterfactual_dependency_records",
     "BEFORE INSERT ON counterfactual_dependency_nodes",
-    "BEFORE INSERT ON counterfactual_dependency_edges",
+    "BEFORE INSERT ON counterfactual_dependency_edge_blocks",
 ];
 
 fn hex(bytes: &[u8]) -> String {
@@ -261,12 +263,12 @@ fn written_rows(path: &Path, fork: TimelineId) -> [i64; 4] {
     .map(|sql| scalar(path, sql, fork))
 }
 
-/// Dependency rows of one Timeline: Tick records, nodes, then edges.
+/// Dependency rows of one Timeline: Tick records, nodes, then edge blocks.
 fn recorded_rows(path: &Path, timeline: TimelineId) -> RecordedCounts {
     [
         "SELECT count(*) FROM counterfactual_dependency_records WHERE timeline_id = ?1",
         "SELECT count(*) FROM counterfactual_dependency_nodes WHERE timeline_id = ?1",
-        "SELECT count(*) FROM counterfactual_dependency_edges WHERE timeline_id = ?1",
+        "SELECT count(*) FROM counterfactual_dependency_edge_blocks WHERE timeline_id = ?1",
     ]
     .map(|sql| scalar(path, sql, timeline))
 }
@@ -918,7 +920,8 @@ fn node_copy(verb: &str, tick: &str, digest: &str) -> String {
     format!(
         "{verb} INTO counterfactual_dependency_nodes ({NODE_COLUMNS})
          SELECT timeline_id, generation, {tick}, scheduler_position, owner_id, output_ordinal,
-                schema_id, {digest}, class, origin, input_digests, provenance_digest
+                schema_id, {digest}, class, origin, sealed, record_tick, record_position,
+                first_edge, edge_count
          FROM counterfactual_dependency_nodes LIMIT 1"
     )
 }
@@ -931,8 +934,8 @@ fn c4_the_database_refuses_repeated_keys_and_replacements() {
     let same_digest = node_copy("INSERT", "tick + 100", "artifact_digest");
     let replacing = node_copy("INSERT OR REPLACE", "tick", "randomblob(32)");
     let replace_digest = node_copy("INSERT OR REPLACE", "tick + 100", "artifact_digest");
-    let same_edge = "INSERT INTO counterfactual_dependency_edges
-                     SELECT * FROM counterfactual_dependency_edges";
+    let same_block = "INSERT INTO counterfactual_dependency_edge_blocks
+                      SELECT * FROM counterfactual_dependency_edge_blocks";
     let same_record = "INSERT INTO counterfactual_dependency_records
                        SELECT * FROM counterfactual_dependency_records";
     let refused_inserts = [
@@ -940,7 +943,7 @@ fn c4_the_database_refuses_repeated_keys_and_replacements() {
         same_digest.as_str(),
         replacing.as_str(),
         replace_digest.as_str(),
-        same_edge,
+        same_block,
         same_record,
     ];
     for sql in refused_inserts {
@@ -950,7 +953,7 @@ fn c4_the_database_refuses_repeated_keys_and_replacements() {
     for (guard, sql) in [
         ("nodes_key_not_replaced", same_position.as_str()),
         ("nodes_digest_not_replaced", same_digest.as_str()),
-        ("edges_not_replaced", same_edge),
+        ("edge_blocks_not_replaced", same_block),
         ("records_monotonic", same_record),
     ] {
         let drop_guard = format!("DROP TRIGGER IF EXISTS counterfactual_dependency_{guard};");
@@ -996,7 +999,7 @@ fn c5_a_record_tick_must_exceed_every_recorded_tick() {
     // The database refuses a record Tick that is not above the set's own.
     for tick in [25, 3] {
         let raw = format!(
-            "INSERT INTO counterfactual_dependency_records VALUES ('{fork}', 1, {tick}, 0, 0, 0);"
+            "INSERT INTO counterfactual_dependency_records VALUES ('{fork}', 1, {tick}, 0, 0, 0, NULL, NULL, NULL);"
         );
         assert!(execute(&fixture.path, &raw).is_err(), "{tick}");
     }
@@ -1085,10 +1088,19 @@ fn c6_roots_ride_later_records_and_rows_are_served_by_position_key() {
     let mut store = open(&fixture.path);
     let source = coord(3, "s", 60);
     let early_root = row(coord(16, "r", 51), ROOT, PROVISIONAL, vec![hash(60)]);
+    // A root node has no edges, so no record holds one.
+    let rooted_edge = TickDependencyRecordV1::try_new(
+        20,
+        PROVISIONAL,
+        vec![early_root.clone()],
+        vec![edge(&coord(16, "r", 51), &source)],
+    );
+    assert_eq!(rooted_edge.err(), Some(DepError::BindingMismatch));
+    let consumer = coord(20, "e", 52);
     let second = record_of(
         20,
-        vec![early_root, provisional(coord(20, "e", 52), Vec::new())],
-        vec![edge(&coord(16, "r", 51), &source)],
+        vec![early_root, provisional(consumer.clone(), vec![hash(60)])],
+        vec![edge(&consumer, &source)],
     );
     assert!(append_record(&mut store, fork, &second).is_ok());
     let earlier_root = row(coord(9, "q", 53), ROOT, PROVISIONAL, Vec::new());
@@ -1106,7 +1118,7 @@ fn c6_roots_ride_later_records_and_rows_are_served_by_position_key() {
         .iter()
         .map(|entry| entry.consumer().owner_id().to_owned())
         .collect();
-    assert_eq!(edge_owners, ["r", "b"]);
+    assert_eq!(edge_owners, ["b", "e"]);
     drop(store);
     let reopened = open(&fixture.path);
     assert_eq!(ok(nodes(&reopened, fork_scope(fork, 1), 4)), listed);
@@ -1263,7 +1275,7 @@ fn c8_parent_prefix_reads_only_committed_rows_through_the_tick() {
 }
 
 /// One corrupted column of the sample node `a` and one of the sample edge.
-const NODE_CORRUPTIONS: [&str; 14] = [
+const NODE_CORRUPTIONS: [&str; 11] = [
     "origin = 0",
     "origin = 7",
     "class = 9",
@@ -1274,23 +1286,47 @@ const NODE_CORRUPTIONS: [&str; 14] = [
     "owner_id = ''",
     "schema_id = 0",
     "artifact_digest = X'00'",
-    "provenance_digest = zeroblob(32)",
-    "provenance_digest = X'00'",
-    "input_digests = X'00'",
-    "input_digests = zeroblob(32)",
+    "sealed = X'00'",
 ];
 
-const EDGE_CORRUPTIONS: [&str; 9] = [
-    "edge_bytes = X'00'",
+/// Corrupt one column of the sample edge's block: its sealed edges and the
+/// names that find it.
+const BLOCK_CORRUPTIONS: [&str; 3] = ["sealed = X'00'", "record_tick = 9", "block = 1"];
+
+/// Corrupt one column of the sample edge's consumer node `b`, which an edge
+/// page reads to find and check the edge.
+const CONSUMER_CORRUPTIONS: [&str; 12] = [
     "tick = -1",
     "owner_id = ''",
     "scheduler_position = 4294967296",
-    "consumer_schema_id = 0",
-    "consumer_schema_id = 8",
-    "consumer_digest = X'00'",
-    "consumer_digest = zeroblob(32)",
-    "source_digest = zeroblob(32)",
+    "schema_id = 0",
+    "schema_id = 8",
+    "artifact_digest = X'00'",
+    "artifact_digest = zeroblob(32)",
+    "record_tick = 9",
+    "first_edge = 1",
+    "first_edge = -1",
+    "edge_count = 2",
+    "edge_count = -1",
 ];
+
+/// Corrupt values of a node's record: its input digests, then its provenance
+/// digest.
+const NODE_VALUE_CORRUPTIONS: [(usize, &[u8]); 4] =
+    [(1, &[0; 32]), (1, &[0]), (0, &[0]), (0, &[0; 32])];
+
+/// Replace one of the two values of the record that `filter` selects in
+/// `table`. The fixture's Timelines are unowned, so the record is in clear.
+fn corrupt_value(path: &Path, table: &str, column: usize, value: &[u8], filter: &str) {
+    let sql = format!("SELECT sealed FROM counterfactual_dependency_{table} {filter} LIMIT 1");
+    let stored: Vec<u8> = ok(rusqlite::Connection::open(path)
+        .and_then(|connection| connection.query_row(&sql, [], |row| row.get(0))));
+    let mut values = ok(decode_row_values_v1::<2>(&stored).ok_or("not a row record"));
+    values[column] = value.to_vec();
+    let record = encode_row_values_v1(&[&values[0], &values[1]]);
+    let assignment = format!("sealed = X'{}'", hex(&record));
+    corrupt(path, table, &assignment, filter);
+}
 
 /// Corrupt `assignment` of `table` through raw SQL, with the table's update
 /// guard dropped and its checks ignored, as the schema-drift tests do.
@@ -1320,15 +1356,63 @@ fn c8_corrupted_stored_rows_read_back_as_corrupt_state() {
         // The edges are intact, so only the node page fails.
         assert_eq!(ok(edges(&store, fork_scope(fork, 1), 5)).len(), 1);
     }
-    for assignment in EDGE_CORRUPTIONS {
+    for (column, value) in NODE_VALUE_CORRUPTIONS {
         let fixture = recorded_fixture();
         let fork = fixture.fork;
-        corrupt(&fixture.path, "edges", assignment, "");
+        corrupt_value(
+            &fixture.path,
+            "nodes",
+            column,
+            value,
+            "WHERE owner_id = 'a'",
+        );
+        let store = open(&fixture.path);
+        assert_eq!(
+            err(nodes(&store, fork_scope(fork, 1), 5)),
+            StoreError::CorruptState,
+            "{column} {value:?}"
+        );
+        assert_eq!(ok(edges(&store, fork_scope(fork, 1), 5)).len(), 1);
+    }
+    for assignment in BLOCK_CORRUPTIONS {
+        let fixture = recorded_fixture();
+        let fork = fixture.fork;
+        corrupt(&fixture.path, "edge_blocks", assignment, "");
         let store = open(&fixture.path);
         assert_eq!(
             err(edges(&store, fork_scope(fork, 1), 5)),
             StoreError::CorruptState,
             "{assignment}"
+        );
+        assert_eq!(ok(nodes(&store, fork_scope(fork, 1), 5)).len(), 2);
+    }
+    for assignment in CONSUMER_CORRUPTIONS {
+        let fixture = recorded_fixture();
+        let fork = fixture.fork;
+        corrupt(&fixture.path, "nodes", assignment, "WHERE owner_id = 'b'");
+        let store = open(&fixture.path);
+        assert_eq!(
+            err(edges(&store, fork_scope(fork, 1), 5)),
+            StoreError::CorruptState,
+            "{assignment}"
+        );
+    }
+    // A block that isn't a list of edges, one that lists too few, and one whose
+    // edge is not one.
+    for block in [
+        vec![0],
+        encode_row_values_v1(&[]),
+        encode_row_values_v1(&[&[0]]),
+    ] {
+        let fixture = recorded_fixture();
+        let fork = fixture.fork;
+        let assignment = format!("sealed = X'{}'", hex(&block));
+        corrupt(&fixture.path, "edge_blocks", &assignment, "");
+        let store = open(&fixture.path);
+        assert_eq!(
+            err(edges(&store, fork_scope(fork, 1), 5)),
+            StoreError::CorruptState,
+            "{block:?}"
         );
         assert_eq!(ok(nodes(&store, fork_scope(fork, 1), 5)).len(), 2);
     }
@@ -1338,17 +1422,16 @@ fn c8_corrupted_stored_rows_read_back_as_corrupt_state() {
 fn c8_stored_input_digests_must_be_one_ascending_run_of_digests() {
     // Node `b` declares digest 1; two digests in descending order are not
     // canonical, and a trailing partial digest is not a digest at all.
-    let descending = format!("X'{}{}'", hash_hex(2), hash_hex(1));
-    let partial = format!("X'{}00'", hash_hex(1));
+    let descending = [*hash(2).as_bytes(), *hash(1).as_bytes()].concat();
+    let partial = [hash(1).as_bytes().as_slice(), &[0]].concat();
     for digests in [descending, partial] {
         let fixture = recorded_fixture();
-        let assignment = format!("input_digests = {digests}");
-        corrupt(&fixture.path, "nodes", &assignment, "WHERE owner_id = 'b'");
+        corrupt_value(&fixture.path, "nodes", 0, &digests, "WHERE owner_id = 'b'");
         let store = open(&fixture.path);
         assert_eq!(
             err(nodes(&store, fork_scope(fixture.fork, 1), 5)),
             StoreError::CorruptState,
-            "{digests}"
+            "{digests:?}"
         );
     }
 }
@@ -1369,10 +1452,12 @@ fn c8_rows_outside_the_requested_scope_read_back_as_corrupt_state() {
 
 /// The number of nodes and of edges a scope serves, or the first error.
 fn counts(store: &SqliteStore, scope: DependencyReadScopeV1) -> [Result<usize, StoreError>; 2] {
-    [
-        nodes(store, scope, 2).map(|listed| listed.len()),
-        edges(store, scope, 2).map(|listed| listed.len()),
-    ]
+    let listed = edges(store, scope, 2).map(|listed| listed.len());
+    let summed = store
+        .count_dependency_edges(scope)
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+    assert_eq!(summed, listed, "{scope:?}");
+    [nodes(store, scope, 2).map(|listed| listed.len()), listed]
 }
 
 const NOT_FOUND: [Result<usize, StoreError>; 2] =
@@ -1640,9 +1725,15 @@ fn insert_prefix_run(path: &Path, root: TimelineId, count: u64) {
             "WITH RECURSIVE sequence(value) AS (
                  SELECT 1 UNION ALL SELECT value + 1 FROM sequence WHERE value < {count}
              )
+             INSERT INTO counterfactual_dependency_records
+                 (timeline_id, generation, record_tick, node_count, edge_count, input_count)
+             SELECT '{root}', -1, value, 1, 0, 0 FROM sequence;
+             WITH RECURSIVE sequence(value) AS (
+                 SELECT 1 UNION ALL SELECT value + 1 FROM sequence WHERE value < {count}
+             )
              INSERT INTO counterfactual_dependency_nodes ({NODE_COLUMNS})
-             SELECT '{root}', -1, value, 0, 'o', 0, 7, randomblob(32), 2, 0, X'',
-                    X'{provenance}'
+             SELECT '{root}', -1, value, 0, 'o', 0, 7, randomblob(32), 2, 0,
+                    X'82405820{provenance}', value, 0, 0, 0
              FROM sequence;",
             provenance = hash_hex(99)
         ),
@@ -1741,6 +1832,32 @@ fn c10_cursors_continue_after_their_key_and_wrong_ones_are_refused() {
         err(store.read_dependency_nodes(&request(scope, Some(beyond), 5))),
         StoreError::BindingMismatch
     );
+}
+
+#[test]
+fn c10_a_cursor_naming_no_edge_of_its_node_resumes_after_the_smaller_sources() {
+    let fixture = fixture();
+    let mut store = open(&fixture.path);
+    let consumer = coord(FIRST_TICK, "a", 1);
+    let nodes = vec![provisional(consumer.clone(), vec![hash(50), hash(60)])];
+    let held = vec![
+        edge(&consumer, &coord(10, "w", 50)),
+        edge(&consumer, &coord(10, "x", 60)),
+    ];
+    let two = record_of(FIRST_TICK, nodes, held);
+    commit_recorded(&mut store, fixture.fork, &two);
+    let between = ok(DependencyPageCursorV1::try_new(
+        FIRST_TICK,
+        0,
+        "a".to_owned(),
+        0,
+        Some(hash(55)),
+    ));
+
+    let page = request(fork_scope(fixture.fork, 1), Some(between), 5);
+    let read = ok(store.read_dependency_edges(&page));
+
+    assert_eq!(read.items(), &two.edges()[1..]);
 }
 
 #[test]
@@ -1851,7 +1968,7 @@ fn c12_deleting_a_parent_timeline_purges_its_prefix_rows() {
 
 /// Direct deletes and updates that no purge marker authorizes.
 const DEPENDENCY_DELETES: [&str; 3] = [
-    "DELETE FROM counterfactual_dependency_edges",
+    "DELETE FROM counterfactual_dependency_edge_blocks",
     "DELETE FROM counterfactual_dependency_nodes",
     "DELETE FROM counterfactual_dependency_records",
 ];
@@ -1859,7 +1976,7 @@ const DEPENDENCY_UPDATES: [&str; 4] = [
     "UPDATE counterfactual_dependency_records SET node_count = 0",
     "UPDATE counterfactual_dependency_nodes SET schema_id = 8",
     "UPDATE counterfactual_dependency_nodes SET timeline_id = 'moved'",
-    "UPDATE counterfactual_dependency_edges SET consumer_schema_id = 8",
+    "UPDATE counterfactual_dependency_edge_blocks SET block = 8",
 ];
 
 #[test]
@@ -1896,7 +2013,7 @@ fn c12_only_a_marked_purge_passes_the_dependency_guards() {
 
     let scoped = format!(
         "BEGIN; {mark}
-         DELETE FROM counterfactual_dependency_edges WHERE timeline_id = '{fork}';
+         DELETE FROM counterfactual_dependency_edge_blocks WHERE timeline_id = '{fork}';
          DELETE FROM counterfactual_dependency_nodes WHERE timeline_id = '{fork}';
          DELETE FROM counterfactual_dependency_records WHERE timeline_id = '{fork}';
          DELETE FROM counterfactual_purge_fence;
@@ -1910,7 +2027,7 @@ fn c12_only_a_marked_purge_passes_the_dependency_guards() {
 
 /// Faults that fail one dependency statement of the delete transaction.
 const DEPENDENCY_DELETE_FAULTS: [&str; 3] = [
-    "BEFORE DELETE ON counterfactual_dependency_edges",
+    "BEFORE DELETE ON counterfactual_dependency_edge_blocks",
     "BEFORE DELETE ON counterfactual_dependency_nodes",
     "BEFORE DELETE ON counterfactual_dependency_records",
 ];
@@ -2111,11 +2228,11 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
         ),
         ("nodes", "CHECK (class BETWEEN 0 AND 4), "),
         ("nodes", "CHECK ((generation = -1) = (origin = 0)), "),
-        ("edges", "CHECK (length(edge_bytes) <= 16384), "),
+        ("edge_blocks", "CHECK (record_tick >= 0), "),
         ("records", "CHECK (node_count >= 0), "),
         ("commit_ranges", "CHECK (last_seq >= first_seq), "),
         ("event_nodes", "UNIQUE (timeline_id, artifact_digest), "),
-        ("fold_heads", "CHECK (length(head_artifact_digest) = 32), "),
+        ("fold_heads", "CHECK (scanned_through >= 0), "),
     ] {
         let fixture = fixture();
         let name = format!("counterfactual_dependency_{table}");
@@ -2135,7 +2252,7 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
     let tables = [
         "records",
         "nodes",
-        "edges",
+        "edge_blocks",
         "commit_ranges",
         "event_nodes",
         "fold_heads",
@@ -2161,7 +2278,7 @@ fn c14_a_file_without_the_dependency_tables_fails_closed_read_only() {
         &fixture.path,
         "DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",
@@ -2194,7 +2311,7 @@ fn c14_a_pre_schema_file_reads_dependencies_as_not_found() {
          DROP TABLE counterfactual_purge_fence;
          DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",
@@ -2700,12 +2817,15 @@ fn f11_deleting_a_timeline_purges_its_commit_ranges_and_bindings() {
     assert_eq!(factual_rows(&lineage.path, root), [0, 0]);
 }
 
+/// The event-node table with the columns that the raw statements give values.
+const BINDINGS: &str =
+    "counterfactual_dependency_event_nodes (timeline_id, seq, tick, artifact_digest)";
+
 /// A replacing insert of a new `seq` that binds a digest the Timeline already
 /// binds: only the digest guard refuses it.
 fn digest_replace_statement(root: TimelineId) -> String {
     let bound = hex(seeded_digest(ROOT_LANE, 1, 1).as_bytes());
-    let bindings = "counterfactual_dependency_event_nodes";
-    format!("INSERT OR REPLACE INTO {bindings} VALUES ('{root}', 99, 1, X'{bound}')")
+    format!("INSERT OR REPLACE INTO {BINDINGS} VALUES ('{root}', 99, 1, X'{bound}')")
 }
 
 /// Statements the guards of the two factual tables refuse outside a purge.
@@ -2720,13 +2840,13 @@ fn refused_statements(root: TimelineId) -> Vec<String> {
         format!("UPDATE {bindings} SET tick = 2"),
         // A replacing insert of a held key or digest.
         format!("INSERT OR REPLACE INTO {ranges} VALUES ('{root}', 1, 2, 4)"),
-        format!("INSERT OR REPLACE INTO {bindings} VALUES ('{root}', 2, 1, X'{other}')"),
+        format!("INSERT OR REPLACE INTO {BINDINGS} VALUES ('{root}', 2, 1, X'{other}')"),
         digest_replace_statement(root),
         // Rows that break a check.
         format!("INSERT INTO {ranges} VALUES ('{root}', 9, 5, 4)"),
         format!("INSERT INTO {ranges} VALUES ('{root}', 0, 5, 6)"),
-        format!("INSERT INTO {bindings} VALUES ('{root}', 0, 1, X'{other}')"),
-        format!("INSERT INTO {bindings} VALUES ('{root}', 99, 1, X'00')"),
+        format!("INSERT INTO {BINDINGS} VALUES ('{root}', 0, 1, X'{other}')"),
+        format!("INSERT INTO {BINDINGS} VALUES ('{root}', 99, 1, X'00')"),
     ]
 }
 
@@ -3013,6 +3133,9 @@ fn f8_paging_resumes_after_a_cursor_inside_an_ancestor_segment() {
 
 const FOLD_HEADS: &str = "counterfactual_dependency_fold_heads";
 
+/// The columns of a fold-head row that the raw statements give values.
+const FOLD_HEAD_COLUMNS: &str = "(timeline_id, tick, scanned_through, sealed)";
+
 /// Fold-head rows of one Timeline.
 fn fold_heads(path: &Path, timeline: TimelineId) -> i64 {
     let sql = format!("SELECT count(*) FROM {FOLD_HEADS} WHERE timeline_id = ?1");
@@ -3022,7 +3145,7 @@ fn fold_heads(path: &Path, timeline: TimelineId) -> i64 {
 /// The `VALUES` tuple of one fold-head row.
 fn fold_head(timeline: TimelineId, tick: u64, scanned: u64, digest: Hash) -> String {
     let head = hex(digest.as_bytes());
-    format!("('{timeline}', {tick}, {scanned}, X'{head}')")
+    format!("('{timeline}', {tick}, {scanned}, X'815820{head}')")
 }
 
 /// Run `sql` on the lineage's file while no store holds it, then reopen it.
@@ -3040,7 +3163,7 @@ fn insert_fold_heads(lineage: &mut Lineage, rows: &[String]) {
     let values = rows.join(", ");
     rewritten(
         lineage,
-        &format!("INSERT INTO {FOLD_HEADS} VALUES {values};"),
+        &format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES {values};"),
     );
 }
 
@@ -3108,6 +3231,15 @@ fn f14_a_fold_head_that_names_no_visible_node_is_a_storage_fault() {
     insert_fold_heads(&mut lineage, &rows);
     for timeline in [deep, root] {
         let refused = err(lineage.store.fold_cursor(timeline));
+        assert!(matches!(refused, CoreError::Storage(_)), "{refused:?}");
+    }
+    // The head digest is inside the sealed record, so its length is checked
+    // on read: a stored value that is no record of one digest is refused.
+    for record in ["X'00'", "X'814100'"] {
+        let mut lineage = folded_lineage();
+        let root = lineage.root;
+        insert_fold_heads(&mut lineage, &[format!("('{root}', 4, 9, {record})")]);
+        let refused = err(lineage.store.fold_cursor(root));
         assert!(matches!(refused, CoreError::Storage(_)), "{refused:?}");
     }
 }
@@ -3283,11 +3415,10 @@ fn refused_fold_statements(root: TimelineId) -> Vec<String> {
         format!("DELETE FROM {FOLD_HEADS}"),
         format!("UPDATE {FOLD_HEADS} SET scanned_through = 99"),
         // A replacing insert of a held key.
-        format!("INSERT OR REPLACE INTO {FOLD_HEADS} VALUES ('{root}', 1, 4, X'{zero}')"),
+        format!("INSERT OR REPLACE INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 1, 4, X'{zero}')"),
         // Rows that break a check.
-        format!("INSERT INTO {FOLD_HEADS} VALUES ('{root}', 0, 4, X'{zero}')"),
-        format!("INSERT INTO {FOLD_HEADS} VALUES ('{root}', 9, -1, X'{zero}')"),
-        format!("INSERT INTO {FOLD_HEADS} VALUES ('{root}', 9, 4, X'00')"),
+        format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 0, 4, X'{zero}')"),
+        format!("INSERT INTO {FOLD_HEADS} {FOLD_HEAD_COLUMNS} VALUES ('{root}', 9, -1, X'{zero}')"),
     ]
 }
 
@@ -3423,4 +3554,122 @@ fn a_corrupt_stored_tick_is_not_a_last_committed_tick() {
         store.last_committed_tick(generation_at(fork, 1)),
         Err(StoreError::CorruptState)
     );
+}
+
+/// A block of an owned Timeline's edges is sealed under the columns that name
+/// it, so a block that takes another's place does not open. Both blocks hold
+/// edges of one consumer, and the first page holds edges of one block, so no
+/// check of the opened edges would refuse it.
+#[test]
+fn a_moved_edge_block_of_an_owned_timeline_reads_back_as_corrupt_state() {
+    let consumer = coord(FIRST_TICK, "a", 201);
+    let sources: Vec<Hash> = (1..=512).map(indexed_hash).collect();
+    let edge_rows = sources
+        .iter()
+        .map(|source| edge(&consumer, &coord_at(0, "s", 0, *source)))
+        .collect();
+    let node = provisional(consumer, sources);
+    let record = record_of(FIRST_TICK, vec![node], edge_rows);
+
+    let directory = ok(tempdir());
+    let path = directory.path().join("owned.db");
+    let mut store = open(&path);
+    let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    let events: Vec<EventDraft> = (0..4).map(|value| draft(value, "factual")).collect();
+    assert_ok(store.append(root, &events));
+    let fork = ok(store.fork(root, Seq::from_u64(2), "counterfactual")).id();
+    assert_ok(store.publish_counterfactual_facts(fork, facts()));
+    commit_recorded(&mut store, fork, &record);
+    assert_eq!(recorded_rows(&path, fork), [1, 1, 2]);
+    let scope = fork_scope(fork, 1);
+    let read_back = ok(collect_rows(scope, 256, |page| {
+        store.read_dependency_edges(page)
+    }));
+    assert_eq!(read_back, record.edges());
+    drop(store);
+
+    assert_ok(execute(
+        &path,
+        "DROP TRIGGER counterfactual_dependency_edge_blocks_immutable;
+         UPDATE counterfactual_dependency_edge_blocks SET block = 2 WHERE block = 0;
+         UPDATE counterfactual_dependency_edge_blocks SET block = 0 WHERE block = 1;
+         UPDATE counterfactual_dependency_edge_blocks SET block = 1 WHERE block = 2;",
+    ));
+    let store = open(&path);
+    assert_eq!(err(edges(&store, scope, 8)), StoreError::CorruptState);
+    assert_eq!(ok(nodes(&store, scope, 8)).len(), 1);
+}
+
+/// An Event binding of an owned Timeline that names another key, or none, is
+/// refused by both reads that join it.
+#[test]
+fn a_binding_that_does_not_name_its_timelines_key_is_refused() {
+    let other = EntityId::new().to_string();
+    for change in [
+        "key_person = NULL, key_epoch = NULL".to_owned(),
+        format!("key_person = '{other}'"),
+        "key_epoch = 2".to_owned(),
+    ] {
+        let directory = ok(tempdir());
+        let path = directory.path().join("owned.db");
+        let mut store = open(&path);
+        let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+        let root = ok(store.create_timeline_with_meta(meta)).id();
+        let events: Vec<EventDraft> = (0..4).map(|value| draft(value, "factual")).collect();
+        assert_ok(store.append(root, &events));
+        let ticks = [seeded_tick(ROOT_LANE, 1, OWNER_A, 2, 4)];
+        assert_ok(store.seed_factual_prefix(root, &ticks));
+        let seqs = seq_list(&[2]);
+        let digests = [seeded_digest(ROOT_LANE, 1, 1)];
+        assert_eq!(ok(store.nodes_for_committed_events(root, &seqs)).len(), 1);
+        assert_eq!(ok(store.nodes_by_digest(root, &digests)).len(), 1);
+        drop(store);
+
+        corrupt(&path, "event_nodes", &change, "WHERE seq = 2");
+        let store = open(&path);
+        let by_seq = store.nodes_for_committed_events(root, &seqs).map(drop);
+        let by_digest = store.nodes_by_digest(root, &digests).map(drop);
+        for refused in [by_seq, by_digest] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CoreError::Storage(message))
+                        if message == "a stored row does not name its Timeline's key"
+                ),
+                "{change}: {refused:?}"
+            );
+        }
+    }
+}
+
+/// A committed prefix's Tick is sealed as generation 0, and a Fork's Tick
+/// under the number of its generation.
+#[test]
+fn the_ticks_of_an_owned_timeline_are_sealed_under_their_generation() {
+    use crate::failing_keys::{FailingKeysV1, KeyedStoreV1};
+
+    let keys = Arc::new(FailingKeysV1::new(
+        usize::MAX,
+        pos_core::PersonSealErrorV1::Unavailable,
+    ));
+    let directory = ok(tempdir());
+    let mut store = open(&directory.path().join("owned.db"));
+    store.set_keys(keys.clone());
+    let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    let events: Vec<EventDraft> = (0..4).map(|value| draft(value, "factual")).collect();
+    assert_ok(store.append(root, &events));
+    assert_ok(store.seed_factual_prefix(root, &[seeded_tick(ROOT_LANE, 1, OWNER_A, 2, 4)]));
+    let fork = ok(store.fork(root, Seq::from_u64(2), "counterfactual")).id();
+    assert_ok(store.publish_counterfactual_facts(fork, facts()));
+    commit_recorded(&mut store, fork, &sample_record());
+
+    let ticks: Vec<_> = keys
+        .sealings()
+        .into_iter()
+        .filter(|(table, _)| table == "tick")
+        .map(|(_, key)| key)
+        .collect();
+    assert_eq!(ticks, [vec![0], vec![1]]);
 }

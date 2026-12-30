@@ -204,6 +204,7 @@ fn granted() -> Result<(SqliteStore, Ending), Box<dyn std::error::Error>> {
         &store.conn,
         store.hasher.as_ref(),
         store.mode_binding_epoch,
+        &store.sealer(),
         timeline,
         grant,
     )?;

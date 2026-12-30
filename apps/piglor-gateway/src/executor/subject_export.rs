@@ -251,6 +251,11 @@ pub(crate) fn export_results_root(actor: EntityId) -> TimelineId {
     actor_results_root(actor.inner())
 }
 
+/// Whether `timeline` is a results root of `actor`.
+pub(crate) fn is_export_results_root(actor: EntityId, timeline: TimelineId) -> bool {
+    timeline == export_results_root(actor)
+}
+
 /// A committed export: its ID and its claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedExportV1 {
@@ -562,7 +567,7 @@ fn is_export_claim(event: &Event) -> bool {
 /// The `EXQ1` of a claim Event; one that does not decode to its own bytes
 /// is the internal-failure arm.
 fn export_claim_of(event: &Event) -> ExportResult<ExportClaimV1> {
-    decode_export_claim_v1(event.payload.as_slice(), &export_results_root)
+    decode_export_claim_v1(event.payload.as_slice(), &is_export_results_root)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
 }
@@ -1514,7 +1519,7 @@ fn append_export_claim(
     commit: &ExportCommitV1,
     claim: &ExportClaimV1,
 ) -> ExportResult<Event> {
-    encode_export_claim_v1(claim, &export_results_root)
+    encode_export_claim_v1(claim, &is_export_results_root)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
         .and_then(|payload| open_subject_exports_timeline(host, recorded).map(|()| payload))

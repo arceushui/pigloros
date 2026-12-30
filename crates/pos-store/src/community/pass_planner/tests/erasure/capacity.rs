@@ -328,12 +328,12 @@ impl CommunityPassReadPortV1 for World {
 #[test]
 fn one_timeline_runs_the_r13_3_passes_before_its_refusal() -> TestResult {
     // I142, first column: no new Event, the first pass minting the empty
-    // cut; 164 passes at n = 1 and the floor's 64 at n = 3. At n = 1 the
-    // next pass's State and F_p no longer fit (14); at n = 3 they do and
-    // only its recording does not, which R13.1(3) refuses with 19.
+    // cut; 163 passes at n = 1 and the floor's 64 at n = 3. The next pass's
+    // State and F_p still fit and only its recording does not, which
+    // the planner refuses with 19.
     let empty = minted_sources(0)?;
     for (members, expected) in [
-        (1, (164, Error::CapacityExhausted)),
+        (1, (163, Error::RecordingUnavailable)),
         (3, (64, Error::RecordingUnavailable)),
     ] {
         assert_eq!(World::new(members, false)?.passes(&empty)?, expected);
@@ -357,11 +357,11 @@ fn a_lockstep_fork_shares_the_budget_with_its_parent() -> TestResult {
 
 #[test]
 fn a_first_pass_observes_at_most_the_r13_3_event_history() -> TestResult {
-    // With no Fork and no earlier pass, 1,940 Events fit at n = 1 and
-    // 1,900 at n = 3. One Event more is refused at 5g: its State and F_p
+    // With no Fork and no earlier pass, 1,939 Events fit at n = 1 and
+    // 1,899 at n = 3. One Event more is refused at 5g: its State and F_p
     // still fit, so R13.1(3) gives 19 until the State itself overflows,
-    // which gives 14 (at 1,944 and 1,908 Events).
-    for (members, fitting, state) in [(1, 1940, 1943), (3, 1900, 1907)] {
+    // which gives 14 (at 1,943 and 1,907 Events).
+    for (members, fitting, state) in [(1, 1939, 1942), (3, 1899, 1906)] {
         let world = World::new(members, false)?;
         let observe = |events| -> Fallible<Option<Error>> {
             Ok(world

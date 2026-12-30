@@ -1736,6 +1736,17 @@ mod tests {
     }
 
     #[test]
+    fn the_content_of_a_staged_draft_has_no_wall_time() {
+        let staged = EventDraft {
+            wall_time: Some(WallTime::from_micros(1)),
+            ..committed_draft(event_of(3))
+        };
+        let content = content_draft(&staged);
+        assert_eq!(content.wall_time, None);
+        assert_eq!(content.payload, staged.payload);
+    }
+
+    #[test]
     fn a_page_too_large_is_halved_until_it_fits() {
         assert_eq!(paged(2, 3, 10), (Ok(2), vec![(3, 10), (3, 6), (3, 4)]));
     }

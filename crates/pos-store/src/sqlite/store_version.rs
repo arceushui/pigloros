@@ -183,7 +183,7 @@ mod tests {
     /// The table layout of `STORE_VERSION`, see `the_table_layout_is_pinned_to_its_version`.
     #[cfg(target_os = "linux")]
     const STORE_LAYOUT_DIGEST: &str =
-        "4a842d8903c5d31661bc4ceb14a44257c7e08b43e54428d1bc324c778c795e81";
+        "86b94ddf2efcfb175ed97ad20633c90bda3fb730f275f96077120eeb4445b52c";
 
     fn text(path: &Path) -> TestResult<&str> {
         Ok(path.to_str().ok_or("non-UTF-8 path")?)

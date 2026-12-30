@@ -381,6 +381,7 @@ delegate! {
     pos_core::CounterfactualDependencyReadPortV1 => {
         shared read_dependency_nodes(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1>;
         shared read_dependency_edges(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1>;
+        shared count_dependency_edges(scope: pos_core::DependencyReadScopeV1) -> Result<u64, CounterfactualStoreErrorV1>;
     }
     pos_core::FactualPrefixReadPortV1 => {
         shared last_committed_factual_tick(timeline: TimelineId) -> Result<FactualHeadV1, CoreError>;
@@ -400,6 +401,25 @@ delegate! {
     pos_core::CounterfactualDependencyRecordingPortV1 => {
         exclusive commit_counterfactual_invalidation_with_dependencies(command: &CounterfactualInvalidationCommandV1, record: &TickDependencyRecordV1) -> Result<CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1>;
         exclusive append_counterfactual_tick_with_dependencies(fork: TimelineId, expected: &CounterfactualBasisV1, drafts: &PipelineDraftBatchV1, record: &TickDependencyRecordV1) -> Result<CounterfactualTickOutcomeV1, CounterfactualStoreErrorV1>;
+    }
+    pos_core::ServedPersonKeysPortV1 => {
+        exclusive serve_person_keys(service: Option<Arc<dyn pos_core::PersonSealPortV1>>) -> Result<(), CoreError>;
+    }
+}
+
+impl QualifiedHostStoreV1 {
+    /// [`SqliteStore::stored_rows_page`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn stored_rows_page(
+        &self,
+        timeline: TimelineId,
+        after: Option<&[u8]>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<crate::StoredRowsPageV1, CoreError> {
+        self.call(|store| store.stored_rows_page(timeline, after, max_rows, max_bytes))
     }
 }
 

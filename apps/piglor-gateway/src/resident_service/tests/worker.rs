@@ -54,18 +54,27 @@ impl Host {
         Self::hosting(erasure_world_provisioned(&provision, local)?)
     }
 
-    /// A host whose database holds one open claim of each of `actors`.
-    fn with_claims(actors: &[Ulid]) -> TestResult<(Self, Vec<StoredClaimV1>)> {
+    /// A host whose database holds one open claim of each of `actors`, each
+    /// written by the served host under its actor's person key, as a claim the
+    /// Gateway admits is.
+    async fn with_claims(actors: &[Ulid]) -> TestResult<(Self, Vec<StoredClaimV1>)> {
         let host = Self::consented()?;
-        let claims = {
-            let closed = ErasureCoordinatorCompositionV1::closed();
-            let mut opened = host.world.host(&closed)?;
-            actors
-                .iter()
-                .map(|actor| seed_claim_of(&mut opened, *actor))
-                .collect()
-        };
         host.command(&["switch-on", &host.world.fixture.path])?;
+        let seeded = {
+            let serving = host.serve()?;
+            let mut claims = Vec::new();
+            for &actor in actors {
+                serving.person_key(EntityId::from_ulid(actor)).await?;
+                let claim = serving
+                    .gateway
+                    .store
+                    .run_on_host(move |host| seed_claim_of(host, actor))
+                    .await;
+                claims.push(claim.ok().flatten().ok_or("the claim was not seeded")?);
+            }
+            serving.stop().await.map(|()| claims)
+        };
+        let claims = seeded?;
         Ok((host, claims))
     }
 
@@ -136,7 +145,7 @@ async fn serve_held(host: &Host, claims: &[StoredClaimV1]) -> TestResult {
 #[tokio::test]
 async fn an_older_database_holds_every_claim_until_the_erasure_is_repeated() -> TestResult {
     let actors = [actor()?.inner(), other_actor()?.inner()];
-    let (host, claims) = Host::with_claims(&actors)?;
+    let (host, claims) = Host::with_claims(&actors).await?;
     host.put_back_before_an_erasure().await?;
     serve_held(&host, &claims).await?;
     // A second restart while the gate is closed.
@@ -178,7 +187,7 @@ async fn an_older_database_holds_every_claim_until_the_erasure_is_repeated() -> 
 #[tokio::test]
 async fn a_claim_of_a_person_nobody_here_can_ask_for_ends_without_a_fork() -> TestResult {
     let person = EntityId::from_ulid(Ulid::from_bytes([0x5e; 16]));
-    let (host, claims) = Host::with_claims(&[person.inner()])?;
+    let (host, claims) = Host::with_claims(&[person.inner()]).await?;
     host.put_back_nobody_can_ask(person).await?;
 
     let stopped = {
@@ -229,7 +238,7 @@ async fn only_the_end_of_the_last_repeat_wakes_the_counterfactual_worker() -> Te
 /// repeat, the open claim is left alone while both listeners serve.
 #[tokio::test]
 async fn the_managed_serve_leaves_the_claims_while_an_erasure_has_to_be_repeated() -> TestResult {
-    let (host, claims) = Host::with_claims(&[actor()?.inner()])?;
+    let (host, claims) = Host::with_claims(&[actor()?.inner()]).await?;
     provision_current_peer_for_test(&host.world.fixture.path)?;
     host.put_back_before_an_erasure().await?;
     let (credentials, socket) = host.fork_credentials()?;

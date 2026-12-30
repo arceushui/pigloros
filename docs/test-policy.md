@@ -61,8 +61,9 @@ package, with all its targets, in exactly one part. The workflow sets
 nightly-only harness arguments work.
 
 `mutation-plan` lists the diff's mutants without building, with the shards' own
-selection arguments, cuts each package's mutants into equal slices and spreads
-them over at most twenty-four shards, counting each run's build and baseline as six
+selection arguments, cuts each package's mutants into equal slices, each taking
+every nth mutant (round-robin) so that a file whose mutants are all slow to test
+is spread over them, and spreads the slices over at most twenty-four shards, counting each run's build and baseline as six
 mutants. It cuts the largest slice further while that lightens the heaviest
 shard, but never a slice of ten mutants or fewer. It plans none only when cargo-mutants reports that
 the diff selects no mutant; any other unexpected output fails the job. Each

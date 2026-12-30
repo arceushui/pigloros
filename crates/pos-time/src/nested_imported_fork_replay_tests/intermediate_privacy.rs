@@ -19,17 +19,22 @@ fn populate_intermediate_privacy<S>(
 where
     S: Port + OwnTracksEnrollmentStore + GeoLocationAdmissionStore,
 {
-    world.seed_destination(store)?;
+    seed_owned_destination(store, world)?;
     for arm in 0..2 {
         let parent = world.child_at(arm)?;
-        pos_store::import_timeline_verified_v1(store, parent.export.clone(), &world.anchors)?;
+        store.import_committed(parent.export.timeline.meta.clone(), &parent.export.events)?;
         assert_eq!(store.protected_logical_head(parent.id)?, Seq::from_u64(8));
     }
     let mut required = Vec::new();
     for index in 2..4 {
         let child = world.child_at(index)?;
         assert_eq!(child.parent_cut, 8);
-        let built = world.build(&import_spec(index, destroyed)?)?;
+        // A store seals an owned parent under a chain of its own, so the
+        // import names the chain of this destination.
+        let built = world.build(&Spec {
+            parent_hash: Some(store.chain_hash_at(child.parent, Seq::from_u64(child.parent_cut))?),
+            ..import_spec(index, destroyed)?
+        })?;
         pin_policy(store, &built.policy)?;
         store.import_verified(&ForkAttributionAuthorityImportRequestV1 {
             envelope_bytes: &built.bytes,
@@ -158,20 +163,16 @@ fn run_intermediate_privacy_on_host(
 fn intermediate_privacy_sqlite(
     path: &str,
     world: &World,
-    verifier: &Arc<NestedVerifier>,
+    memory: &[ForkReplayRequirementV1],
     destroyed: bool,
     hidden_arm: usize,
     also_run_read_only: bool,
 ) -> Fallible<()> {
     let mut store = SqliteStore::open(path)?;
     let actual = populate_intermediate_privacy(&mut store, world, destroyed, hidden_arm)?;
-    let expected: Vec<_> = verifier
-        .sources
-        .iter()
-        .filter_map(|sources| sources[0].required_attribution())
-        .collect();
-    assert_eq!(actual, expected);
+    assert_eq!(coordinates(&actual), coordinates(memory));
     drop(store);
+    let verifier = intermediate_privacy_verifier(world, &actual)?;
     let composition =
         ErasureCoordinatorCompositionV1::closed().with_world_replay_verifier(verifier.clone());
     let host = ErasureExecutionHostV1::open_with_authority(
@@ -181,14 +182,14 @@ fn intermediate_privacy_sqlite(
         &composition,
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
-    run_intermediate_privacy_on_host(host, world, verifier, hidden_arm)?;
+    run_intermediate_privacy_on_host(host, world, &verifier, hidden_arm)?;
     if also_run_read_only {
         let host = ErasureExecutionHostV1::open_read_only_with_authority(
             path,
             &composition,
             ErasureRecoveryLimitsV1::compiled_maximum(),
         )?;
-        run_intermediate_privacy_on_host(host, world, verifier, hidden_arm)?;
+        run_intermediate_privacy_on_host(host, world, &verifier, hidden_arm)?;
     }
     Ok(())
 }
@@ -214,14 +215,14 @@ pub(super) fn run_cases() -> Fallible<()> {
                 TimelineId::new(),
             );
             let keeper = SqliteStore::open(&uri)?;
-            intermediate_privacy_sqlite(&uri, &world, &verifier, destroyed, hidden_arm, false)?;
+            intermediate_privacy_sqlite(&uri, &world, &required, destroyed, hidden_arm, false)?;
             drop(keeper);
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("intermediate-privacy.sqlite");
             intermediate_privacy_sqlite(
                 path.to_str().ok_or("utf-8 path")?,
                 &world,
-                &verifier,
+                &required,
                 destroyed,
                 hidden_arm,
                 true,

@@ -40,8 +40,9 @@ use pos_conformance::{
     TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
-    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest, fork_ancestry,
-    AppendDedupKey, AppendDedupScope, AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1,
+    counterfactual_dependency::encode_row_values_v1, factual_artifact_digest,
+    factual_event_schema_id, factual_output_content_digest, fork_ancestry, AppendDedupKey,
+    AppendDedupScope, AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1,
     CanonicalBytes, CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
     CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
@@ -176,6 +177,13 @@ impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 f
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
         self.0.read_dependency_edges(request)
+    }
+
+    fn count_dependency_edges(
+        &self,
+        scope: DependencyReadScopeV1,
+    ) -> Result<u64, CounterfactualStoreErrorV1> {
+        self.0.count_dependency_edges(scope)
     }
 }
 
@@ -1352,8 +1360,10 @@ fn insert_node(
         row.digest.as_bytes().as_slice(),
         i64::from(template.class().code()),
         i64::from(template.origin().code()),
-        inputs,
-        template.provenance_digest().as_bytes().as_slice(),
+        // The Fork has no owner, so its record holds these values as they are.
+        encode_row_values_v1(&[&inputs, template.provenance_digest().as_bytes()]),
+        i64::try_from(row.tick)?,
+        i64::try_from((row.position - 1) * 2)? + i64::from(row.ordinal),
     ])?;
     Ok(())
 }
@@ -1489,10 +1499,22 @@ fn extend_to_the_worst_case(
         let mut insert = transaction.prepare(
             "INSERT INTO counterfactual_dependency_nodes
              (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
-              schema_id, artifact_digest, class, origin, input_digests, provenance_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              schema_id, artifact_digest, class, origin, sealed, record_tick, record_position,
+              first_edge, edge_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0)",
+        )?;
+        // A node row opens by its Tick's record row, which counts nothing against
+        // the capacity these Ticks are written past.
+        let mut record = transaction.prepare(
+            "INSERT INTO counterfactual_dependency_records
+             (timeline_id, generation, record_tick, node_count, edge_count, input_count)
+             VALUES (?1, 1, ?2, 0, 0, 0)",
         )?;
         for (tick, drafts) in (2..=WORST_TICKS).zip(drafts.chunks_exact(4)) {
+            record.execute(rusqlite::params![
+                fork_id().to_string(),
+                i64::try_from(tick)?
+            ])?;
             // C first, so B's outputs are still those of earlier Ticks, and
             // likewise B before A.
             for index in [2, 1, 0] {

@@ -19,11 +19,12 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     local_erasure_id_v1, local_erasure_request_v1, EntityId, ErasureInventoryPersistencePortV1,
     ErasureLifecycleV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    ErasureScopeV1, LocalErasureAdmissionV1, LocalErasureBundleV1,
+    ErasureScopeV1, Hash, LocalErasureAdmissionV1, LocalErasureBundleV1,
     ERASURE_RETAINED_OBJECT_MAX_BYTES_V1,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, LocalErasureSubmitErrorV1, LOCAL_ERASURE_POLICY_REFERENCE_V1,
+    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, LocalErasureSubmitErrorV1,
+    LOCAL_ERASURE_POLICY_REFERENCE_V1,
 };
 use pos_store::sqlite::SqliteStore;
 use pos_store::StoreConfig;
@@ -809,6 +810,60 @@ async fn a_closed_gateway_serves_no_erasure() -> TestResult {
     Ok(())
 }
 
+/// From the freeze of an erasure until the person key is destroyed, creating a
+/// Timeline for that person is temporarily unavailable. Another person's is
+/// not. The host has no key file, so the key is never destroyed here.
+#[tokio::test]
+async fn a_held_actor_cannot_create_a_timeline_until_the_key_is_gone() -> TestResult {
+    let mode = ServeMode::Local;
+    let world = mode.world(&SERVED)?;
+    let (actor, other) = (actor()?, other_actor()?);
+    let mut host = world.host(&ErasureCoordinatorCompositionV1::closed())?;
+    host.command_sender()?
+        .assign_resident_person_key([9; 16], actor, Hash::from_bytes([2; 32]))?;
+    drop(host);
+    let (served, driver) = Served::over(world, mode, compiled())?;
+    created_timeline(&served, actor, "before").await?;
+    assert_eq!(
+        served
+            .request(actor, "erasure-1", "private-subject-data")
+            .await?
+            .status,
+        StatusCode::ACCEPTED
+    );
+    let id = erasure_id(actor, "erasure-1")?.to_string();
+    let deadline = tokio::time::Instant::now() + DRIVE_DEADLINE;
+    loop {
+        let body = served.first_projection(actor, &id).await?;
+        if !matches!(body["state"].as_str(), Some("submitted" | "authorized")) {
+            assert!(!has_receipt(&body), "{body}");
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!("the erasure never froze: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let body = json!({ "name": "held" });
+    let refused = served
+        .send("POST", "/v1/timelines", actor, None, Some(body.clone()))
+        .await?;
+    assert_eq!(
+        refused.problem()?,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily-unavailable".to_owned(),
+            true
+        )
+    );
+    let created = served
+        .send("POST", "/v1/timelines", other, None, Some(body))
+        .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    served.stop(driver).await?;
+    Ok(())
+}
+
 /// The id of a Timeline `actor` creates on `served` under `name`.
 async fn created_timeline(served: &Served, actor: EntityId, name: &str) -> TestResult<String> {
     let answer = served
@@ -825,11 +880,12 @@ async fn created_timeline(served: &Served, actor: EntityId, name: &str) -> TestR
 }
 
 /// The acknowledgements of a partial failure whose closure is the store
-/// target's cache signal and replica and one Timeline payload: three are
-/// required, the cache signal is positive and the payload is not.
-fn assert_cache_signal_alone_positive(last: &Value) -> TestResult {
+/// target's cache signal and replica, the host record and one empty Timeline's
+/// payload: four are required, and the cache signal and the payload are
+/// positive.
+fn assert_cache_signal_and_payload_positive(last: &Value) -> TestResult {
     let acknowledgements = &last["acknowledgements"];
-    assert_eq!(acknowledgements["required"], 3);
+    assert_eq!(acknowledgements["required"], 4);
     let classes = acknowledgements["classes"]
         .as_array()
         .ok_or("no classes")?
@@ -842,9 +898,10 @@ fn assert_cache_signal_alone_positive(last: &Value) -> TestResult {
         })
         .collect::<Vec<_>>();
     assert_eq!(classes[0], ("client-cache-signal".to_owned(), 1));
-    assert_eq!(classes[1].0, "local-replica");
-    assert_eq!(classes[2], ("timeline-payload".to_owned(), 0));
-    assert_eq!(classes.len(), 3);
+    assert_eq!(classes[1], ("host-record".to_owned(), 0));
+    assert_eq!(classes[2].0, "local-replica");
+    assert_eq!(classes[3], ("timeline-payload".to_owned(), 1));
+    assert_eq!(classes.len(), 4);
     Ok(())
 }
 
@@ -912,16 +969,14 @@ async fn each_admission_wakes_the_driver_and_a_partial_failure_admits_the_next(
             deleted
         );
         // The actor has no role-0 key, so its closure is the store target's
-        // cache signal and replica and its one Timeline's payload, which
-        // no Local owner can destroy: the erasure ends in a partial
-        // failure, and the positive cache signal redacts the views.
+        // cache signal and replica, the host record and its one Timeline's
+        // payload. That Timeline holds no Event, so nothing of it is left and
+        // only the structure stays. The host record is kept, so the erasure
+        // ends in a partial failure.
         let last = observed.last().ok_or("no projection")?;
         assert_eq!(last["state"], "partial-failure");
-        assert_eq!(
-            last["replay_claim"],
-            "exact-authoritative-with-redacted-views"
-        );
-        assert_cache_signal_alone_positive(last)?;
+        assert_eq!(last["replay_claim"], "structural-only");
+        assert_cache_signal_and_payload_positive(last)?;
     }
     let readable = served
         .send("GET", &events(&others), other, None, None)
@@ -936,10 +991,7 @@ async fn each_admission_wakes_the_driver_and_a_partial_failure_admits_the_next(
         let id = erasure_id(actor, key)?.to_string();
         let body = served.first_projection(actor, &id).await?;
         assert!(redaction_of(&body) >= Some(redacted), "{key}: {body}");
-        assert_eq!(
-            body["replay_claim"],
-            "exact-authoritative-with-redacted-views"
-        );
+        assert_eq!(body["replay_claim"], "structural-only");
     }
     assert_eq!(
         served
@@ -1328,9 +1380,12 @@ async fn closed_admissions_refuse_new_erasures_and_finish_admitted_ones() -> Tes
     let id = erasure_id(actor, "erasure-1")?.to_string();
     served.first_projection(actor, &id).await?;
     let observed = served.receipted(actor, &id).await?;
-    // The actor owns no Timeline, so every target of its closure is one a
-    // Local owner destroys and the request completes.
-    assert_eq!(observed.last().ok_or("no projection")?["state"], "complete");
+    // The actor owns no Timeline, so the host record is the one target of
+    // its closure that stays.
+    assert_eq!(
+        observed.last().ok_or("no projection")?["state"],
+        "partial-failure"
+    );
     // The subject is released, and the record still refuses.
     let refused = served
         .request(actor, "erasure-2", "consented-shared-data")

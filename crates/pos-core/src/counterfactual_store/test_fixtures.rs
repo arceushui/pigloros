@@ -396,6 +396,25 @@ pub fn edge_row(
     ))
 }
 
+/// A provisional record at `tick` of three consumers with 200 edges each, so
+/// its edges fill more than two blocks of 256.
+#[must_use]
+pub fn wide_record(tick: u64) -> TickDependencyRecordV1 {
+    let consumers = [("a", 201), ("b", 202), ("c", 203)].map(|(owner, id)| coord(tick, owner, id));
+    let inputs: Vec<Hash> = (1..=200).map(hash).collect();
+    let nodes = consumers.iter().map(|consumer| {
+        node_row(
+            consumer.clone(),
+            RecordedNodeOriginV1::Provisional,
+            inputs.clone(),
+        )
+    });
+    let edges = consumers.iter().flat_map(|consumer| {
+        (1..=200).map(move |source| edge_row(consumer, &coord(0, "s", source)))
+    });
+    record_of(tick, nodes.collect(), edges.collect())
+}
+
 /// The provisional record of `nodes` and `edges` at `tick`.
 #[must_use]
 pub fn record_of(

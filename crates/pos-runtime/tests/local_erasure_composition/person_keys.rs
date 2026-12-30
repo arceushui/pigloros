@@ -718,14 +718,26 @@ fn a_refused_key_erases_the_rest_and_what_waits_for_it_follows() -> TestResult {
             let receipt = finalized(driver().drive(&mut fixture.host, request)?)?;
             // What waited was redacted, not given up on.
             let mut redacted = 0;
+            let mut payloads = Vec::new();
             for acknowledgement in receipt.acknowledgements() {
-                if class_of(acknowledgement.owner)? == "artifact-store"
+                let class = class_of(acknowledgement.owner)?;
+                if class == "artifact-store"
                     && acknowledgement.outcome == ErasureAcknowledgementOutcomeV1::Acknowledged
                 {
                     redacted += 1;
+                } else if class == "timeline-payload" {
+                    payloads.push(acknowledgement.outcome);
                 }
             }
-            assert_eq!(redacted, artifacts, "{adapter:?}");
+            // The Timeline payload waited too. On SQLite the recording's rows
+            // are also in a table that a served host never writes, which
+            // counts as content in clear.
+            let payload = match adapter {
+                Adapter::Memory => ErasureAcknowledgementOutcomeV1::Acknowledged,
+                Adapter::Sqlite => ErasureAcknowledgementOutcomeV1::Negative,
+            };
+            assert_eq!(payloads, [payload], "{adapter:?}");
+            assert_eq!(redacted + payloads.len(), artifacts, "{adapter:?}");
         }
     }
     Ok(())
@@ -967,5 +979,136 @@ fn a_host_without_a_submission_authority_cannot_tell_a_running_erasure() -> Test
         host.command_sender()?.erasure_is_running(),
         Err(ErasureHostErrorV1::AuthorizationDenied)
     );
+    Ok(())
+}
+
+/// The driver content with the actor's person key.
+fn person_keyed(store: &mut dyn SeedStore) -> TestResult {
+    driver_timelines(&mut *store)?;
+    let read = store.resident_highest_time()?;
+    store.assign_resident_person_key(PERSON_KEY, actor(), MATERIAL, read)?;
+    Ok(())
+}
+
+/// Once every row of the actor's Timeline is sealed and their key is
+/// destroyed, its payload is erased, and the receipt is signed over that. A
+/// Timeline with more bytes than one store command reads takes more than one.
+#[test]
+fn sealed_payload_is_erased_once_the_person_key_is_destroyed() -> TestResult {
+    const LARGEST: usize = 262_144;
+    let request = request_of(1)?;
+    for adapter in ADAPTERS {
+        // One store command reads at most 8 MiB of stored rows.
+        for (events, unfinished) in [(2, 0), (40, 1)] {
+            let (mut fixture, ()) = Fixture::open(
+                adapter,
+                &GrantShape::standard(),
+                (driver_case()?, 4_096),
+                person_keyed,
+            )?;
+            let draft = pos_core::EventDraft::new(
+                actor(),
+                pos_core::Kind::new("subject.note.v1"),
+                CanonicalBytes::from_vec(vec![7; LARGEST]),
+            );
+            for _ in 0..events {
+                fixture.host.command_sender()?.append_bounded(
+                    memory_owned_timeline(),
+                    std::slice::from_ref(&draft),
+                    events,
+                )?;
+            }
+            fixture.host.bind_resident_key_file(key_file(|_| Ok(())));
+            submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+            let driver = driver();
+            let mut paused = 0;
+            let receipt = loop {
+                match driver.step(&mut fixture.host, request)? {
+                    LocalErasureStepV1::Finalized(receipt) => break *receipt,
+                    LocalErasureStepV1::Unfinished => paused += 1,
+                    LocalErasureStepV1::Idle => return Err("no receipt".into()),
+                    _ => {}
+                }
+            };
+            assert_eq!(paused, unfinished, "{adapter:?}");
+            let mut payload = Vec::new();
+            for acknowledgement in receipt.acknowledgements() {
+                if class_of(acknowledgement.owner)? == "timeline-payload" {
+                    payload.push(acknowledgement.outcome);
+                }
+            }
+            assert_eq!(
+                payload,
+                [ErasureAcknowledgementOutcomeV1::Acknowledged],
+                "{adapter:?}"
+            );
+            assert_evaluated_rows(&receipt)?;
+        }
+    }
+    Ok(())
+}
+
+/// A `timeline-payload` effect saying that the content is destroyed is signed
+/// only while every person key of the subject is destroyed.
+#[test]
+fn the_signer_signs_a_destroyed_payload_only_without_a_live_person_key() -> TestResult {
+    let request = request_of(1)?;
+    let signer = signer_of(erasure_signer(), 1);
+    for (keyed, expected) in [
+        (false, Ok(())),
+        (true, Err(ErasureHostErrorV1::AuthorizationDenied)),
+    ] {
+        let store = LocalStore::new(&GrantShape::standard())?;
+        if keyed {
+            driver_content(&mut store.sqlite()?)?;
+        } else {
+            driver_timelines(&mut store.sqlite()?)?;
+        }
+        let mut host = store.host(&driver_case()?, 4_096)?;
+        submitted(&mut host, 1, ErasureScopeV1::PrivateSubjectData)?;
+        driven_steps(&mut host, |step| {
+            matches!(step, LocalErasureStepV1::Dispatched(_))
+        })?;
+        let destruction = host
+            .command_sender()?
+            .dispatched_owner_commands(request)?
+            .into_iter()
+            .map(|command| command.destruction)
+            .find(|destruction| {
+                class_of(destruction.owner).is_ok_and(|class| class == "timeline-payload")
+            })
+            .ok_or("no timeline-payload command")?;
+        let record = LocalErasureArtifactDispositionV1 {
+            request,
+            artifact_class: destruction.target.artifact_class,
+            artifact_digest: destruction.target.artifact_digest,
+            redaction: LocalErasureRedactionV1::Destroyed,
+            replay_claim_to: ErasureReplayClaimV1::StructuralOnly,
+        };
+        let prepared = PreparedLocalOwnerEffectV1::new(
+            LocalOwnerEffectV1::ArtifactDisposition(record.to_canonical_cbor()?),
+            LocalOwnerResultBindingV1 {
+                request,
+                attempt: destruction.provenance,
+                obligation: destruction.obligation,
+                command: destruction.command,
+                owner_ref: destruction.owner,
+                error: None,
+            },
+        )?;
+        let effect = prepared.effect_object().ok_or("no effect record")?;
+        store.retain(&[
+            effect.canonical_cbor().to_vec(),
+            prepared.owner_result().canonical_cbor().to_vec(),
+        ])?;
+        let owner_result = prepared.owner_result().reference();
+        let answer = signer
+            .sign(
+                &mut host,
+                LocalErasureSigningRequestV1::OwnerResult { owner_result },
+            )
+            .map(drop);
+        assert_eq!(answer, expected, "{keyed}");
+    }
     Ok(())
 }

@@ -1303,7 +1303,8 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         | GatewayError::ConsentRevocationAlreadyRecorded
         | GatewayError::ConsentRevocationNotInEffect
         | GatewayError::ActionAdmissionUnavailable
-        | GatewayError::AuthorizationEvidenceUnavailable => UNAVAILABLE,
+        | GatewayError::AuthorizationEvidenceUnavailable
+        | GatewayError::PersonKeyUnavailable => UNAVAILABLE,
         GatewayError::Consent(_) => (Code::ConsentInvalid, StatusCode::FORBIDDEN, false),
         GatewayError::EventReadTimeExceeded { .. } => (
             Code::TemporarilyUnavailable,

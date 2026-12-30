@@ -20,11 +20,11 @@ use std::collections::BTreeMap;
 use pos_conformance::counterfactual::InterventionV1;
 use pos_core::{
     ensure_factual_set_headroom, CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
-    DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
-    DependencyReadScopeV1, FactualDependencyErrorV1, FactualOwnerIdV1, FactualPriorNodeV1,
-    ForkGenerationV1, Hash, ProvisionalInputV1, ProvisionalRootV1, RecordedDependencyClassV1,
-    RecordedSetCountsV1, Seq, TickDependencyRecordV1, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
+    DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1, DependencyReadScopeV1,
+    FactualDependencyErrorV1, FactualOwnerIdV1, FactualPriorNodeV1, ForkGenerationV1, Hash,
+    ProvisionalInputV1, ProvisionalRootV1, RecordedDependencyClassV1, RecordedSetCountsV1, Seq,
+    TickDependencyRecordV1, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 
 /// Owner ID of the node an Intervention records.
@@ -188,17 +188,11 @@ impl ProvisionalCarryV1 {
                 Ok(())
             },
         )?;
-        let mut edges = 0_usize;
-        drain(
-            scope,
-            |request| port.read_dependency_edges(request),
-            |_: &DependencyEdgeRecordV1| {
-                edges = edges.saturating_add(1);
-                Ok(())
-            },
-        )?;
-        carry.counts.edges = edges;
-        Ok(carry)
+        // The store counts the edges from its records, so no edge is opened.
+        port.count_dependency_edges(scope).map(|edges| {
+            carry.counts.edges = usize::try_from(edges).unwrap_or(usize::MAX);
+            carry
+        })
     }
 
     /// Count `node`, and index it when a Driver recorded it; an output node
@@ -269,8 +263,8 @@ pub(super) fn next_page<T: DependencyPagedRowV1>(
 mod tests {
     use pos_core::output_policy::OutputAuthorityV1;
     use pos_core::{
-        assemble_provisional_tick, CanonicalBytes, EntityId, EventDraft, Kind,
-        ProvisionalDriverStepV1, ProvisionalOutputV1, ProvisionalRootAuthorizationV1,
+        assemble_provisional_tick, CanonicalBytes, DependencyEdgeRecordV1, EntityId, EventDraft,
+        Kind, ProvisionalDriverStepV1, ProvisionalOutputV1, ProvisionalRootAuthorizationV1,
         ProvisionalTickContextV1, ProvisionalTickShapeV1, RecordedNodeOriginV1, TimelineId,
         MAX_RECORDED_DEPENDENCY_EDGES_V1, MAX_RECORDED_DEPENDENCY_NODES_V1,
         MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
@@ -438,11 +432,19 @@ mod tests {
             Ok(DependencyPageV1::from_ordered(request, &self.nodes)?)
         }
 
+        /// A rebuild opens no edge, so a read of one fails it.
         fn read_dependency_edges(
             &self,
-            request: &DependencyPageRequestV1,
+            _: &DependencyPageRequestV1,
         ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
-            Ok(DependencyPageV1::from_ordered(request, &self.edges)?)
+            Err(CounterfactualStoreErrorV1::StorageFailure)
+        }
+
+        fn count_dependency_edges(
+            &self,
+            _: DependencyReadScopeV1,
+        ) -> Result<u64, CounterfactualStoreErrorV1> {
+            Ok(u64::try_from(self.edges.len()).unwrap_or(u64::MAX))
         }
     }
 

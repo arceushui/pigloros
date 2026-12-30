@@ -122,7 +122,7 @@ fn run_gates(
                         .map(SubjectDataAppendOutcomeV1::Committed)
                     },
                     |event_id| {
-                        receipt_event(&store.conn, request.timeline, event_id)
+                        receipt_event(store, request.timeline, event_id)
                             .and_then(|event| require_stored_grantee(event, gate.grantee))
                             .map(SubjectDataAppendOutcomeV1::Duplicate)
                     },

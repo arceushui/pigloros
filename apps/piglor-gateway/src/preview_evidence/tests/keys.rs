@@ -48,38 +48,15 @@ async fn both(lab: &LabV1) -> TestResult<[Value; 2]> {
     Ok([alone, forks])
 }
 
-/// `answers` without their cursors, which also pin what the store has redacted.
-fn without_cursors(answers: [Value; 2]) -> [Value; 2] {
-    answers.map(|mut answer| {
-        answer["next_cursor"] = Value::Null;
-        answer["knowledge_next_cursor"] = Value::Null;
-        answer
-    })
+/// `answer` without its cursors, which also pin what the store has redacted.
+fn without_cursors(mut answer: Value) -> Value {
+    answer["next_cursor"] = Value::Null;
+    answer["knowledge_next_cursor"] = Value::Null;
+    answer
 }
 
-#[tokio::test]
-async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> TestResult {
-    let lab = lab(PlanV1::default()).await?;
-    let person = actor()?;
-    for answer in both(&lab).await? {
-        assert_eq!(answer["claims"]["replay_claim"], "exact");
-        assert_eq!(answer["availability"]["withheld"], json!([]));
-    }
-
-    on_host(&lab.gateway, move |host| {
-        host.pend_test_person_key(person)
-            .map_err(|error| format!("{error:?}"))
-    })
-    .await?;
-    let pending = both(&lab).await?;
-
-    on_host(&lab.gateway, move |host| {
-        host.destroy_test_person_key(person)
-            .map_err(|error| format!("{error:?}"))
-    })
-    .await?;
-    let destroyed = both(&lab).await?;
-
+/// Erase the lab's two input revisions.
+async fn erase_inputs(lab: &LabV1) -> TestResult {
     let inputs = [
         (
             GatewayRevisionKindV1::Preference,
@@ -95,14 +72,28 @@ async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> T
             erase(host, *kind, reference).map_err(|error| error.to_string())
         })
     })
-    .await?;
-    let erased = both(&lab).await?;
+    .await
+}
 
-    // Neither answer says which state the key is in, or that no input was erased.
-    let erased = without_cursors(erased);
-    assert_eq!(without_cursors(pending.clone()), erased);
-    assert_eq!(without_cursors(destroyed), erased);
-    let [alone, forks] = pending;
+/// The preview's evidence alone, which still answers, and the refusal of the
+/// evidence with its ensemble, whose Forks' Events are sealed under the key.
+async fn after_the_key(lab: &LabV1) -> TestResult<(Value, (StatusCode, Value, Value))> {
+    let alone = lab.read(&lab.alone()).await?;
+    let forks = refusal_on(&lab.app, &lab.uri()).await?;
+    Ok((without_cursors(alone), forks))
+}
+
+/// Erased revisions withhold the reactions of the preview alone, while the
+/// Forks' own records are whole, so they are still listed.
+#[tokio::test]
+async fn erased_revisions_withhold_the_preview_and_leave_its_forks_listed() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    for answer in both(&lab).await? {
+        assert_eq!(answer["claims"]["replay_claim"], "exact");
+        assert_eq!(answer["availability"]["withheld"], json!([]));
+    }
+    erase_inputs(&lab).await?;
+    let [alone, forks] = both(&lab).await?;
     for answer in [&alone, &forks] {
         assert_eq!(
             answer["claims"]["replay_claim"],
@@ -113,10 +104,59 @@ async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> T
         alone["availability"]["withheld"],
         json!([{"member": "/reactions", "reason": "deleted"}])
     );
-    // The Forks' own records are whole, so they are still listed.
     assert_eq!(forks["availability"]["withheld"], json!([]));
     assert_eq!(list(&forks["reactions"]).len(), 60);
     drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> TestResult {
+    let keyed = lab(PlanV1::default()).await?;
+    let person = actor()?;
+    for answer in both(&keyed).await? {
+        assert_eq!(answer["claims"]["replay_claim"], "exact");
+        assert_eq!(answer["availability"]["withheld"], json!([]));
+    }
+
+    on_host(&keyed.gateway, move |host| {
+        host.pend_test_person_key(person)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let pending = after_the_key(&keyed).await?;
+
+    on_host(&keyed.gateway, move |host| {
+        host.destroy_test_person_key(person)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let destroyed = after_the_key(&keyed).await?;
+
+    erase_inputs(&keyed).await?;
+    let erased = after_the_key(&keyed).await?;
+
+    // Neither answer says which state the key is in, or that no input was erased.
+    assert_eq!(pending, erased);
+    assert_eq!(destroyed, erased);
+    let (alone, forks) = pending;
+    assert_eq!(
+        alone["claims"]["replay_claim"],
+        "unverifiable-artifacts-missing"
+    );
+    assert_eq!(
+        alone["availability"]["withheld"],
+        json!([{"member": "/reactions", "reason": "deleted"}])
+    );
+    assert_eq!(forks, refused(StatusCode::GONE, "deleted", false));
+    // The preview alone says what it says of erased inputs under an active key.
+    let active = lab(PlanV1::default()).await?;
+    erase_inputs(&active).await?;
+    let under_active = active.read(&active.alone()).await?;
+    for member in ["claims", "availability", "reactions"] {
+        assert_eq!(alone[member], under_active[member], "{member}");
+    }
+    drop((keyed, active));
     Ok(())
 }
 

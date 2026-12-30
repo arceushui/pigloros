@@ -26,8 +26,7 @@ use crate::ErasureAuthorityReadViewV1;
 /// from the committed record before the receipt is previewed or admitted.
 const CORE_FILLED: ErasureReferenceV1 = ErasureReferenceV1::from_digest([0; 32]);
 
-/// The retained disclosure of a row that discloses nothing (ADR-136 §7:
-/// only backup and timeline-payload rows carry `CA(ELD1)`).
+/// The retained disclosure of a row that discloses nothing.
 const NO_DISCLOSURE: ErasureReferenceV1 = ErasureReferenceV1::from_digest([0; 32]);
 
 /// Whether the effective acknowledgement inventory of `progress` holds a
@@ -70,17 +69,18 @@ fn has_transient_negative(
 }
 
 /// The transition rule each acknowledgement class of the compiled ELP1
-/// registers for its target before erasure, and whether its rows carry
-/// `CA(ELD1)` as their retained disclosure (ADR-136 §5 and §7), or `None`
-/// for a class the compiled ELP1 does not name.
+/// registers for its target before erasure, and whether its row carries
+/// `CA(ELD1)` as its retained disclosure, `positive` when the row has a
+/// positive acknowledgement; `None` for a class the compiled ELP1 does not
+/// name.
 ///
 /// A destroyed key removes the evidence it encrypted; a redacted artifact
 /// or a committed cache generation redacts its views; a purged local replica
 /// and the classes that are always negative preserve the exact claim. An
 /// erased revision keeps its tombstone, so its row retains the structure.
-/// Only the backup, timeline-payload and gateway-revision rows disclose
-/// their retained class.
-fn class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
+/// The backup, host-record, gateway-revision and negative timeline-payload
+/// rows disclose their retained class.
+fn class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRuleV1, bool)> {
     match ack_class {
         "key-registry" => Some((ArtifactTransitionRuleV1::Remove, false)),
         "artifact-store" | "managed-report" | "client-cache-signal" => {
@@ -89,11 +89,22 @@ fn class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
         "export-recipient" | "local-replica" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, false))
         }
-        "timeline-payload" | "local-backup-inventory" => {
+        "host-record" | "local-backup-inventory" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         }
-        other => revision_class_rule(other),
+        other => revision_class_rule(other).or_else(|| payload_class_rule(other, positive)),
     }
+}
+
+/// The rule of the `timeline-payload` class, `None` for any other class. With
+/// a positive acknowledgement the content is gone and the structure stays, with
+/// nothing to disclose.
+fn payload_class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRuleV1, bool)> {
+    (ack_class == "timeline-payload").then_some(if positive {
+        (ArtifactTransitionRuleV1::RetainStructure, false)
+    } else {
+        (ArtifactTransitionRuleV1::PreserveExact, true)
+    })
 }
 
 /// The rule of the `gateway-revision` class, `None` for any other class.
@@ -203,9 +214,9 @@ impl LocalErasureAuthorityV1 {
     /// (`class_rule`), applied when the obligation has a positive
     /// acknowledgement and retained otherwise, from `Exact`. A row carries
     /// its command as reason, its acknowledgement evidence and its own
-    /// address as provenance, and, for a backup or timeline-payload row
-    /// only, `CA(ELD1)` of its class as its retained disclosure. Core fills
-    /// every other field from the committed record.
+    /// address as provenance, and, when its class discloses it
+    /// (`class_rule`), `CA(ELD1)` of its class as its retained disclosure.
+    /// Core fills every other field from the committed record.
     ///
     /// # Errors
     /// `PolicyConflict` without an active attempt, `ScopeInvalid` for an
@@ -263,7 +274,8 @@ impl LocalErasureAuthorityV1 {
             .iter()
             .find(|acknowledgement| acknowledgement.obligation() == obligation.reference());
         let target = obligation.target();
-        let state = if positively_acknowledged(progress, obligation.reference()) {
+        let positive = positively_acknowledged(progress, obligation.reference());
+        let state = if positive {
             ArtifactStateV1::TransitionApplied
         } else {
             ArtifactStateV1::Retained
@@ -272,7 +284,7 @@ impl LocalErasureAuthorityV1 {
             .owners
             .iter()
             .find(|row| row.owner_ref == obligation.owner())
-            .and_then(|row| class_rule(&row.ack_class).map(|rule| (row, rule)))
+            .and_then(|row| class_rule(&row.ack_class, positive).map(|rule| (row, rule)))
             .ok_or(ErasureErrorV1::ScopeInvalid)
             .and_then(|(row, (transition_rule, discloses))| {
                 ReplayClaimEvaluatorV1::evaluate(
@@ -390,19 +402,29 @@ mod tests {
     #[test]
     fn every_classified_acknowledgement_class_has_a_rule() {
         for (_, _, _, ack_class) in LOCAL_ERASURE_CLASSIFICATION_V1 {
-            assert!(class_rule(ack_class).is_some(), "{ack_class}");
+            assert!(class_rule(ack_class, false).is_some(), "{ack_class}");
         }
         assert_eq!(
-            class_rule("key-registry"),
+            class_rule("key-registry", true),
             Some((ArtifactTransitionRuleV1::Remove, false))
         );
+        for always_negative in ["host-record", "local-backup-inventory"] {
+            assert_eq!(
+                class_rule(always_negative, false),
+                Some((ArtifactTransitionRuleV1::PreserveExact, true))
+            );
+        }
         assert_eq!(
-            class_rule("local-backup-inventory"),
+            class_rule("timeline-payload", false),
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         );
-        assert_eq!(class_rule("unclassified"), None);
         assert_eq!(
-            class_rule("gateway-revision"),
+            class_rule("timeline-payload", true),
+            Some((ArtifactTransitionRuleV1::RetainStructure, false))
+        );
+        assert_eq!(class_rule("unclassified", false), None);
+        assert_eq!(
+            class_rule("gateway-revision", true),
             Some((ArtifactTransitionRuleV1::RetainStructure, true))
         );
         assert_eq!(revision_class_rule("other"), None);

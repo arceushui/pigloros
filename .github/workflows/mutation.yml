@@ -288,6 +288,7 @@ jobs:
                 --in-diff "${{ runner.temp }}/changes.diff" \
                 --no-shuffle \
                 --shard "${slice}/${slices}" \
+                --sharding round-robin \
                 --output "$report" \
                 --baseline run \
                 --jobs 1 \

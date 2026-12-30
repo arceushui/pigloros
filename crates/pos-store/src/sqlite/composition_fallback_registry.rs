@@ -19,7 +19,7 @@
 //! reads the target Timeline on the same connection inside the transaction.
 
 use pos_core::store::SeqRange;
-use pos_core::{ErasureProtectedOperationV1, Event, EventDraft, Hash, Seq, TimelineId};
+use pos_core::{ErasureProtectedOperationV1, Event, EventDraft, Hash, Hasher, Seq, TimelineId};
 use rusqlite::Connection;
 
 use super::composition_fallback_registry_rows::{self as rows, storage_error};
@@ -36,6 +36,7 @@ use crate::composition_fallback_registry::{
     FallbackDeclareRequestV1, FallbackEventIdentityV1, FallbackLedgerRowV1,
     FallbackProvisionOutcomeV1, FallbackRegistryRowV1,
 };
+use crate::person_seal::PersonSealerV1;
 
 #[cfg(test)]
 use super::registry_durability::seam;
@@ -54,6 +55,8 @@ impl DurabilityErrorV1 for Error {
 /// The logic's view of the open transaction; private, so no caller reads Events through it.
 struct SqliteFallbackViewV1<'a> {
     connection: &'a Connection,
+    sealer: PersonSealerV1,
+    hasher: &'a dyn Hasher,
 }
 
 impl FallbackReadsV1 for SqliteFallbackViewV1<'_> {
@@ -78,7 +81,8 @@ impl FallbackReadsV1 for SqliteFallbackViewV1<'_> {
     }
 
     fn timeline_events(&self, timeline: TimelineId) -> FallbackResult<Vec<Event>> {
-        SqliteStore::read_unchecked_on(self.connection, timeline, SeqRange::all())
+        let range = SeqRange::all();
+        SqliteStore::read_opened_on(self.connection, &self.sealer, self.hasher, timeline, range)
             .or(Err(Error::TimelineUnavailable))
     }
 
@@ -184,7 +188,13 @@ impl SqliteStore {
         self.fallback_event_transaction(timeline, &|store: &Self| {
             let connection = &store.conn;
             schema::require_present(connection)
-                .and_then(|()| plan(&SqliteFallbackViewV1 { connection }))
+                .and_then(|()| {
+                    plan(&SqliteFallbackViewV1 {
+                        connection,
+                        sealer: store.sealer(),
+                        hasher: store.hasher.as_ref(),
+                    })
+                })
                 .and_then(|planned| store.write_fallback_plan(scope, timeline, planned))
         })
     }

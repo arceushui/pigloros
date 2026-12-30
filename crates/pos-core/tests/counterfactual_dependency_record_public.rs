@@ -1418,6 +1418,11 @@ impl CounterfactualDependencyReadPortV1 for FakeStore {
     ) -> Result<EdgePage, StoreError> {
         self.page(request, &self.fork_edges, &self.parent_edges)
     }
+
+    fn count_dependency_edges(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        collect_edges(self, scope, MAX_DEPENDENCY_PAGE_ROWS_V1)
+            .map(|edges| u64::try_from(edges.len()).unwrap_or(u64::MAX))
+    }
 }
 
 fn collect_nodes(

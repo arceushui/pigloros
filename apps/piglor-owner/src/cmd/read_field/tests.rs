@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pos_core::{
     CanonicalBytes, Event, EventDraft, EventStore, Hash, KeyIdentityV1, KeyRegistryStateV1,
-    KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventEnvelopeV1,
+    KeyRoleV1, Kind, OwnerIdV1, PersonEventHeaderV1, SeqRange, Timeline, TimelineEventEnvelopeV1,
     TimelineEventVerificationV1,
 };
 use pos_crypto::key_roles::{
@@ -12,6 +13,8 @@ use pos_crypto::key_roles::{
 use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_store::person_seal::{PersonKeyAtV1, PersonSealerV1};
+use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
 use pos_store::sqlite::owner_key_destruction_support::record_key_destruction;
 use pos_store::sqlite::SqliteStore;
 
@@ -389,12 +392,13 @@ fn value_event(store: &SqliteStore, subject: EntityId) -> TestResult<Event> {
         .ok_or_else(|| "no value".into())
 }
 
-/// The one stored value and the registry that verifies it.
-fn stored_value(fixture: &Installed) -> TestResult<(Event, KeyRegistryStateV1)> {
+/// The one stored value, its Timeline and the registry that verifies it.
+fn stored_value(fixture: &Installed) -> TestResult<(TimelineId, Event, KeyRegistryStateV1)> {
     let (store, _copy) = copied_store(fixture)?;
+    let timeline = owned_timeline(&store, fixture.subject)?;
     let event = value_event(&store, fixture.subject)?;
     let registry = store.load_key_registry()?.ok_or("registry")?;
-    Ok((event, registry))
+    Ok((timeline, event, registry))
 }
 
 /// Put `payload` in the Event, sign it as `signing` and check it verifies.
@@ -418,13 +422,39 @@ fn sign_again(
     Ok(())
 }
 
-fn overwrite_value(fixture: &Installed, event: &Event) -> TestResult {
+/// Write `event` over the stored value, sealed under the subject's person key as
+/// the store seals it.
+fn overwrite_value(fixture: &Installed, timeline: TimelineId, event: &Event) -> TestResult {
     let signature = event.signature.ok_or("signature")?;
-    rusqlite::Connection::open(fixture.store_path())?.execute(
-        "UPDATE events SET payload = ?1, payload_hash = ?2, signature = ?3 WHERE event_type = ?4",
+    let connection = rusqlite::Connection::open(fixture.store_path())?;
+    let epoch: i64 = connection.query_row(
+        "SELECT key_epoch FROM events WHERE event_type = ?1",
+        [SUBJECT_DATA_EVENT_TYPE],
+        |row| row.get(0),
+    )?;
+    let at = PersonKeyAtV1 {
+        person: fixture.subject,
+        epoch: u64::try_from(epoch)?,
+    };
+    let key = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)))
+        .sqlite_row_key(&connection, Some(at))?;
+    let header = PersonEventHeaderV1 {
+        timeline,
+        seq: event.seq,
+        event: event.id,
+        entity: event.entity,
+        event_type: &event.event_type,
+        schema_version: event.schema_version,
+    };
+    let payload = key.seal_event(&header, event.payload.as_slice())?;
+    let sealed = key.seal_event_hash(timeline, event.seq, event.payload_hash)?;
+    connection.execute(
+        "UPDATE events SET payload = ?1, payload_hash = ?2, sealed = ?3, signature = ?4
+         WHERE event_type = ?5",
         rusqlite::params![
-            event.payload.as_slice(),
-            event.payload_hash.as_bytes().as_slice(),
+            payload,
+            blake3::hash(&payload).as_bytes().as_slice(),
+            sealed,
             signature.as_bytes().as_slice(),
             SUBJECT_DATA_EVENT_TYPE
         ],
@@ -436,10 +466,10 @@ fn overwrite_value(fixture: &Installed, event: &Event) -> TestResult {
 /// that the Event still verifies.
 fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
     let signing = owner_signing(fixture)?;
-    let (mut event, mut registry) = stored_value(fixture)?;
+    let (timeline, mut event, mut registry) = stored_value(fixture)?;
     let payload = with_header_epoch(event.payload.as_slice(), from, to)?;
     sign_again(&mut event, &mut registry, &signing, payload)?;
-    overwrite_value(fixture, &event)
+    overwrite_value(fixture, timeline, &event)
 }
 
 #[test]

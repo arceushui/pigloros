@@ -2444,6 +2444,92 @@ fn a_fork_binds_only_the_events_of_the_ticks_below_its_cut() {
     }
 }
 
+/// A folded declaration that is wrong in one way only, so nothing but the
+/// store's visible prefix can refuse it.
+#[test]
+fn the_visible_prefix_alone_refuses_a_folded_declaration() {
+    let clock = TestClock::at(1_000);
+    for (name, mut store) in stores(&clock) {
+        let fixture = prepare(store.as_mut());
+        let timeline = fixture.timeline;
+        let first = attempt(&fixture, 1, 0);
+        committed(ok(admit(store.as_mut(), &first)));
+        // An Event appended outside the Tick path has no node yet.
+        ok(store.append(timeline, &drafts(&[b"raw"])));
+        let events = ok(store.read(timeline, SeqRange::all()));
+        let second = scheduled_after(&first, 2, 4);
+        let invalid = PipelineOutcomeV1::InvalidDependencyDeclaration;
+
+        let ghost = ok(DependencyNodeCoordinateV1::try_new(
+            1,
+            1,
+            "plugin:ghost".to_owned(),
+            0,
+            7,
+            hash(0xee),
+        ));
+        let nowhere = FactualInputV1::Prior(FactualPriorNodeV1::new(
+            ghost,
+            RecordedDependencyClassV1::EndogenousRecomputed,
+        ));
+        let mut shape = scheduled_shape_of(&second.drafts, hash(61), Vec::new(), vec![nowhere]);
+        if let FactualTickShapeV1::Scheduled(tick) = &mut shape {
+            let source = fold_source(store.as_ref(), timeline, second.observed_through);
+            tick.fold = Some(Box::new(source));
+        }
+        let unresolved = declared(&second, hash(1), &shape);
+        let case = "edge source that resolves nowhere";
+        assert_refused(name, case, store.as_mut(), &second, unresolved, &invalid);
+
+        // Event 2 is bound by Tick 1, below the cut of this Fork.
+        let boundary = ok(store.fork(timeline, Seq::from_u64(3), "boundary")).id();
+        ok(store.set_pipeline_admission_fence(boundary, fixture.fence));
+        let inherited = ok(store.read(boundary, SeqRange::all()));
+        let later = Attempt {
+            timeline: boundary,
+            ..scheduled_after(&first, 3, 3)
+        };
+        let rebound = vec![ingress_event(&inherited[1])];
+        let again = folded_declaration(store.as_ref(), &later, rebound);
+        let case = "bound below the cut";
+        assert_refused(name, case, store.as_mut(), &later, again, &invalid);
+
+        // The declaration without the fault commits.
+        let ingress = vec![ingress_event(&events[3])];
+        let valid = folded_declaration(store.as_ref(), &second, ingress);
+        commit_declared(store.as_mut(), &second, valid);
+        assert_eq!(head_of(store.as_ref(), timeline), head(2, 7), "{name}");
+
+        // A host node with no input has a sound shape in any Tick.
+        let recorded = recorded_nodes(store.as_ref(), timeline);
+        let ingress = recorded
+            .iter()
+            .find(|node| node.coordinate().owner_id() == "host.ingress");
+        let ingress = ingress
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("no ingress node")))
+            .clone();
+        let third = scheduled_after(&second, 3, 7);
+        let valid = folded_declaration(store.as_ref(), &third, Vec::new());
+        let repeated = with_node(&valid, ingress);
+        // The node of the earlier Tick sorts first, which moves the fold nodes
+        // up by one, so the refusal is left to the recorded prefix alone.
+        let mut fold = valid.fold().clone();
+        let named = fold.checkpoints.iter_mut().chain(fold.history.iter_mut());
+        named.for_each(|index| *index += 1);
+        let repeated = FactualTickDependenciesV1::new(
+            repeated.tick(),
+            repeated.record().clone(),
+            repeated.output_bindings().to_vec(),
+            repeated.event_nodes().to_vec(),
+            fold,
+        );
+        let case = "node repeated from an earlier Tick";
+        assert_refused(name, case, store.as_mut(), &third, repeated, &invalid);
+        commit_declared(store.as_mut(), &third, valid);
+        assert_eq!(head_of(store.as_ref(), timeline), head(3, 10), "{name}");
+    }
+}
+
 // ── Fold-head rows (ADR-064 Revision 4, Redmine #751) ──────────────────────
 //
 // A scheduled Tick writes one fold-head row with its Events; a human Tick

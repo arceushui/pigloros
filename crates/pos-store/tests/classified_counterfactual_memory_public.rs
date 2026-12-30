@@ -21,9 +21,9 @@ use pos_core::{
     CounterfactualDependencyReadPortV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, CounterfactualTickOutcomeV1,
     DependencyPageRequestV1, DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, EventDraft,
-    EventStore, Hash, InvalidationConflictV1, Kind, PipelineDraftBatchV1, RecordedNodeOriginV1,
-    Seq, SeqRange, TickDependencyRecordV1, TimelineId, WallTime, MAX_DEPENDENCY_PAGE_ROWS_V1,
-    MAX_PIPELINE_DRAFT_BATCH_BYTES,
+    EventStore, ForkAdmissionOperationResultV1, Hash, InvalidationConflictV1, Kind,
+    PipelineDraftBatchV1, RecordedNodeOriginV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
+    TimelineMeta, WallTime, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::{
@@ -635,5 +635,27 @@ fn a_maximal_single_draft_batch_commits() -> Fallible<()> {
     assert_eq!(world.snapshot()?, [1, 1, 1, 0], "one Event with provenance");
     let operations = world.operations(PARENT_CUT + 1)?;
     assert_eq!(operations, operation_ids(BASE, 1), "its FOP1 operation ID");
+    Ok(())
+}
+
+#[test]
+fn a_classified_append_on_an_owned_fork_returns_the_opened_payload() -> Fallible<()> {
+    let mut store = open()?;
+    let authority = Authority::open(&mut store)?;
+    let meta = TimelineMeta::root_owned("owned-parent", EntityId::new());
+    let parent = store.create_timeline_with_meta(meta)?.id();
+    store.append(parent, &[draft(1, "factual"), draft(2, "factual")])?;
+    let ForkAdmissionOperationResultV1::Fork(receipt) =
+        authority.fork(&mut store, parent, PARENT_CUT, 0xb2)??
+    else {
+        return Err("FCC1 did not admit a Fork".into());
+    };
+    authority.register(&mut store, receipt.child_id, 0xb2)?;
+    let permit = authority.host_permit(&store, receipt.child_id)?;
+
+    let appended =
+        store.append_classified(&authority.session, &permit, hash(0x71), draft(5, TICK_KIND))?;
+
+    assert_eq!(appended.event.payload.as_slice(), [5]);
     Ok(())
 }

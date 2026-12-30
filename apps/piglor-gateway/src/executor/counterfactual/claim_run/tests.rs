@@ -8,7 +8,8 @@ use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1}
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 
 use super::super::member_run::{
-    AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, ResumeStepRefusalV1, SuffixOutcomeV1,
+    AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, RecordedGraphCheckV1,
+    ResumeStepRefusalV1, SuffixOutcomeV1,
 };
 use super::super::plan_rebuild::ResumeRefusalV1;
 use super::super::records::{FailureV1, ForkProvenanceV1};
@@ -168,8 +169,8 @@ impl MemberPortsV1 for MemberDouble {
         self.0.suffix.clone()
     }
 
-    async fn verify_recorded_graph(&mut self) -> Result<(), GuardFailureV1> {
-        Ok(())
+    async fn verify_recorded_graph(&mut self) -> Result<RecordedGraphCheckV1, GuardFailureV1> {
+        Ok(RecordedGraphCheckV1::Verified)
     }
 }
 

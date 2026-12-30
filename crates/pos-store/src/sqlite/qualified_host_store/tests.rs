@@ -1148,6 +1148,17 @@ fn refuse_counter_reads(view: &QualifiedHostStoreV1, refuse: bool) -> TestResult
 }
 
 #[test]
+fn the_view_takes_the_key_service_and_shows_stored_rows() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    pos_core::ServedPersonKeysPortV1::serve_person_keys(&mut view, None)?;
+    let page = view.stored_rows_page(pos_core::TimelineId::new(), None, 1, 1)?;
+    assert_eq!((page.next, page.keys.len()), (None, 0));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
 fn a_store_without_an_installed_baseline_never_reports_it_moved() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;

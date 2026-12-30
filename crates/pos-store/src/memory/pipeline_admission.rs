@@ -13,15 +13,16 @@ use pos_core::{
     clock::{Seq, WallTime},
     crypto::Hash,
     error::CoreError,
-    event::Event,
+    event::{Event, EventDraft},
     ids::TimelineId,
     store::{checked_append_identity_expires_at, AppendDedupKey, AppendDedupScope, PurgeOutcome},
-    ErasureProtectedOperationV1, PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1,
-    PipelineAdmissionFenceV1, PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineOutcomeV1,
-    PipelineReceiptLookupV1,
+    ErasureProtectedOperationV1, PersonKeyColumnV1, PersonRecordRefV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
+    PipelineAttemptIdV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
 };
 
-use super::{gateway_mode_binding::commit_epoch_in_state, MemoryStore};
+use super::counterfactual_store::sealed::{timeline_key, SealedValuesV1};
+use super::{gateway_mode_binding::commit_epoch_in_state, MemoryStore, TimelineState};
 use crate::{
     committed_pipeline_receipt, evaluate_pipeline_admission,
     factual_tick_plan::{FactualInstallV1, PlannedTickV1},
@@ -35,18 +36,43 @@ thread_local! {
     static FAIL_NEXT_PIPELINE_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Retained exact-retry state for one committed admitted batch.
-#[derive(Clone, Copy)]
+/// The table that a receipt's sealed values belong to, as `SQLite` names it.
+const RECEIPTS_TABLE_NAME: &str = "pipeline_admission_receipts";
+
+/// Retained exact-retry state for one committed admitted batch. Its attempt
+/// and digests stay sealed until the record is known to be of the asked
+/// Timeline.
+#[derive(Clone)]
 pub(super) struct PipelineReceiptRecordV1 {
     timeline: TimelineId,
     /// Subject-scoped cleanup group shared with append identities.
     pub(super) scope: AppendDedupScope,
     pub(super) expires_at: WallTime,
-    attempt_id: PipelineAttemptIdV1,
-    basis_digest: Hash,
-    draft_batch_digest: Hash,
+    values: SealedValuesV1,
     first_local_seq: u64,
     event_count: usize,
+}
+
+/// The opened values of one retained receipt record.
+struct ReceiptValuesV1 {
+    attempt_id: Vec<u8>,
+    basis_digest: Vec<u8>,
+    draft_batch_digest: Hash,
+}
+
+/// Run `use_row` on the record reference of one retained receipt.
+fn with_receipt_row<T>(
+    timeline: TimelineId,
+    dedup_key: AppendDedupKey,
+    use_row: impl FnOnce(&PersonRecordRefV1<'_>) -> T,
+) -> T {
+    let dedup_key = dedup_key.as_bytes();
+    let row_key = [PersonKeyColumnV1::Blob(&dedup_key)];
+    use_row(&PersonRecordRefV1 {
+        timeline,
+        table: RECEIPTS_TABLE_NAME,
+        row_key: &row_key,
+    })
 }
 
 impl MemoryStore {
@@ -66,7 +92,7 @@ impl MemoryStore {
         let key = basis.attempt().idempotency().dedup_key;
         // An expired receipt stays retained until a successful install
         // replaces it, so every rejection leaves the receipts unchanged.
-        match self.pipeline_admission_receipts.get(&key).copied() {
+        match self.pipeline_admission_receipts.get(&key) {
             Some(record) if record.expires_at > now => {
                 self.recover_pipeline_receipt(timeline, basis, record)
             }
@@ -78,13 +104,47 @@ impl MemoryStore {
         &self,
         timeline: TimelineId,
         basis: &PipelineAdmissionBasisV1,
-        record: PipelineReceiptRecordV1,
+        record: &PipelineReceiptRecordV1,
     ) -> Result<PipelineOutcomeV1, CoreError> {
-        if record.timeline != timeline || record.basis_digest != basis.digest() {
+        if record.timeline != timeline {
             return Ok(PipelineOutcomeV1::AdmissionConflict);
         }
-        self.retained_pipeline_events(timeline, record)
-            .and_then(|(events, epoch)| recovered_pipeline_receipt(basis, timeline, &events, epoch))
+        let dedup_key = basis.attempt().idempotency().dedup_key;
+        self.open_receipt(dedup_key, record).and_then(|values| {
+            if values.basis_digest.as_slice() != basis.digest().as_bytes() {
+                return Ok(PipelineOutcomeV1::AdmissionConflict);
+            }
+            self.retained_pipeline_events(timeline, record)
+                .and_then(|(events, epoch)| {
+                    recovered_pipeline_receipt(basis, timeline, &events, epoch)
+                })
+        })
+    }
+
+    /// Open the sealed values of a retained receipt record.
+    fn open_receipt(
+        &self,
+        dedup_key: AppendDedupKey,
+        record: &PipelineReceiptRecordV1,
+    ) -> Result<ReceiptValuesV1, CoreError> {
+        let corrupt = || CoreError::Storage("a retained pipeline receipt is corrupt".to_owned());
+        let opened = with_receipt_row(record.timeline, dedup_key, |row| {
+            record.values.open::<3>(self, row)
+        });
+        opened.and_then(|values| {
+            values
+                .ok()
+                .and_then(|[attempt_id, basis_digest, draft_batch_digest]| {
+                    <[u8; 32]>::try_from(draft_batch_digest)
+                        .ok()
+                        .map(|draft_batch_digest| ReceiptValuesV1 {
+                            attempt_id,
+                            basis_digest,
+                            draft_batch_digest: Hash::from_bytes(draft_batch_digest),
+                        })
+                })
+                .ok_or_else(corrupt)
+        })
     }
 
     /// The committed logical Events a retained receipt record names, with the
@@ -92,17 +152,24 @@ impl MemoryStore {
     fn retained_pipeline_events(
         &self,
         timeline: TimelineId,
-        record: PipelineReceiptRecordV1,
+        record: &PipelineReceiptRecordV1,
     ) -> Result<(Vec<Event>, Option<std::num::NonZeroU64>), CoreError> {
         self.logical_prefix(timeline).and_then(|prefix| {
             let state = self.state(timeline);
-            state
+            let mut events: Vec<Event> = state
                 .events
                 .iter()
                 .skip_while(|event| event.seq.as_u64() < record.first_local_seq)
                 .take(record.event_count)
-                .map(|event| Self::logical_event(prefix, event.clone()))
-                .collect::<Result<Vec<_>, _>>()
+                .cloned()
+                .collect();
+            self.open_events(timeline, &mut events)
+                .and_then(|()| {
+                    events
+                        .into_iter()
+                        .map(|event| Self::logical_event(prefix, event))
+                        .collect::<Result<Vec<_>, _>>()
+                })
                 .map(|events| (events, commit_epoch_in_state(state, record.first_local_seq)))
         })
     }
@@ -115,21 +182,26 @@ impl MemoryStore {
         attempt_id: PipelineAttemptIdV1,
         now: WallTime,
     ) -> Result<PipelineReceiptLookupV1, CoreError> {
-        match self.pipeline_admission_receipts.get(&key).copied() {
+        match self.pipeline_admission_receipts.get(&key) {
             Some(record) if record.expires_at > now => {
-                if record.timeline != timeline || record.attempt_id != attempt_id {
+                if record.timeline != timeline {
                     return Ok(PipelineReceiptLookupV1::Conflict);
                 }
-                self.retained_pipeline_events(timeline, record)
-                    .and_then(|(events, epoch)| {
-                        retained_pipeline_receipt(
-                            attempt_id,
-                            timeline,
-                            record.draft_batch_digest,
-                            &events,
-                            epoch,
-                        )
-                    })
+                self.open_receipt(key, record).and_then(|values| {
+                    if values.attempt_id.as_slice() != attempt_id.as_bytes() {
+                        return Ok(PipelineReceiptLookupV1::Conflict);
+                    }
+                    self.retained_pipeline_events(timeline, record)
+                        .and_then(|(events, epoch)| {
+                            retained_pipeline_receipt(
+                                attempt_id,
+                                timeline,
+                                values.draft_batch_digest,
+                                &events,
+                                epoch,
+                            )
+                        })
+                })
             }
             Some(_) | None => Ok(PipelineReceiptLookupV1::Absent),
         }
@@ -201,22 +273,7 @@ impl MemoryStore {
     ) -> Result<PipelineOutcomeV1, CoreError> {
         let mut staged = self.state(timeline).clone();
         let first_local_seq = staged.timeline.head.next().as_u64();
-        let hasher = self.hasher.as_ref();
-        let mode = self.mode_binding.append_mode();
-        basis
-            .batch()
-            .drafts()
-            .iter()
-            .map(|draft| {
-                Self::append_one_to_state(
-                    &mut staged,
-                    draft,
-                    hasher,
-                    self.key_registry.as_ref(),
-                    mode,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
+        self.stage_keyed_drafts(&mut staged, timeline, basis.batch().drafts())
             .and_then(|committed| {
                 let epoch = commit_epoch_in_state(&staged, first_local_seq);
                 committed
@@ -229,12 +286,19 @@ impl MemoryStore {
                             .map(|expires_at| (committed, receipt, expires_at))
                     })
             })
-            .map(|(committed, receipt, expires_at)| {
+            .and_then(|(committed, receipt, expires_at)| {
                 let record = basis.dependencies().record();
+                let rows = self.seal_planned_factual_tick(timeline, record, install);
+                let values = self.seal_receipt(timeline, basis);
+                rows.and_then(|rows| {
+                    values.map(|values| (committed, receipt, expires_at, rows, values))
+                })
+            })
+            .map(|(committed, receipt, expires_at, rows, values)| {
                 self.event_ids
                     .extend(committed.iter().map(|event| event.id));
                 self.timelines.insert(timeline, staged);
-                self.install_planned_factual_tick(timeline, record, install);
+                self.install_planned_factual_tick(timeline, rows);
                 self.pipeline_admission_fences.insert(timeline, *next_fence);
                 self.pipeline_admission_receipts.insert(
                     basis.attempt().idempotency().dedup_key,
@@ -242,15 +306,61 @@ impl MemoryStore {
                         timeline,
                         scope: basis.attempt().idempotency().scope,
                         expires_at,
-                        attempt_id: basis.attempt().attempt_id(),
-                        basis_digest: basis.digest(),
-                        draft_batch_digest: basis.batch().digest(),
+                        values,
                         first_local_seq,
                         event_count: committed.len(),
                     },
                 );
                 PipelineOutcomeV1::Committed(receipt)
             })
+    }
+
+    /// Append `drafts` to the staged state of `timeline`, under its key.
+    fn stage_keyed_drafts(
+        &self,
+        staged: &mut TimelineState,
+        timeline: TimelineId,
+        drafts: &[EventDraft],
+    ) -> Result<Vec<Event>, CoreError> {
+        let hasher = self.hasher.as_ref();
+        let mode = self.mode_binding.append_mode();
+        self.timeline_key(timeline).and_then(|key| {
+            drafts
+                .iter()
+                .map(|draft| {
+                    Self::append_one_to_state(
+                        staged,
+                        draft,
+                        hasher,
+                        self.key_registry.as_ref(),
+                        mode,
+                        &key,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// Seal the attempt and digests of the receipt of `basis`, with a new salt.
+    fn seal_receipt(
+        &self,
+        timeline: TimelineId,
+        basis: &PipelineAdmissionBasisV1,
+    ) -> Result<SealedValuesV1, CoreError> {
+        let attempt_id = basis.attempt().attempt_id().as_bytes();
+        let basis_digest = basis.digest();
+        let draft_batch_digest = basis.batch().digest();
+        let values: [&[u8]; 3] = [
+            &attempt_id,
+            basis_digest.as_bytes(),
+            draft_batch_digest.as_bytes(),
+        ];
+        timeline_key(self, timeline).and_then(|key| {
+            let dedup_key = basis.attempt().idempotency().dedup_key;
+            with_receipt_row(timeline, dedup_key, |row| {
+                SealedValuesV1::seal(&key, row, &values)
+            })
+        })
     }
 }
 
@@ -559,6 +669,57 @@ mod tests {
                 last_seq: Seq::from_u64(2),
             }
         );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_retained_receipt_that_does_not_open_is_a_storage_error() {
+        // Bytes that are no value list, and a list of three empty values.
+        let corruptions: [&[u8]; 2] = [&[0], &[0x83, 0x40, 0x40, 0x40]];
+        for corrupted in corruptions {
+            let mut store = MemoryStore::new();
+            let timeline = ok(store.create_timeline("admission-corrupt")).id();
+            ok(store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open())));
+            let basis = basis(timeline);
+            let fence = ok(PipelineAdmissionFenceV1::try_new(
+                Hash::from_bytes([7; 32]),
+                basis.security_revisions(),
+                None,
+                10,
+            ));
+            ok(store.set_pipeline_admission_fence(timeline, fence));
+            let staged_fence = ok(fence.after_commit(2).ok_or("budget"));
+            ok(store.install_pipeline_batch(
+                timeline,
+                &basis,
+                WallTime::from_micros(1),
+                0,
+                Seq::from_u64(1),
+                &staged_fence,
+            ));
+            let key = basis.attempt().idempotency().dedup_key;
+            let values = ok(timeline_key(&store, timeline).and_then(|sealing| {
+                with_receipt_row(timeline, key, |row| {
+                    SealedValuesV1::seal_encoded(&sealing, row, corrupted)
+                })
+            }));
+            for record in store.pipeline_admission_receipts.values_mut() {
+                record.values = values.clone();
+            }
+
+            let now = WallTime::from_micros(2);
+            let retried = store.admit_visible_pipeline_batch(timeline, &basis, now);
+            let attempt_id = basis.attempt().attempt_id();
+            let looked = store.lookup_visible_pipeline_receipt(timeline, key, attempt_id, now);
+
+            for fault in [retried.err(), looked.err()] {
+                assert!(
+                    matches!(&fault, Some(CoreError::Storage(text))
+                        if text == "a retained pipeline receipt is corrupt"),
+                    "{corrupted:?} {fault:?}"
+                );
+            }
+        }
     }
 
     /// ADR-064 R4.3: a scheduled Tick installs one fold-head row with its
