@@ -210,12 +210,12 @@ class Verification(unittest.TestCase):
 
 
 class Lanes(unittest.TestCase):
-    def test_each_lane_runs_on_pull_requests_daily_and_on_request(self) -> None:
+    def test_each_lane_runs_from_ci_daily_and_on_request(self) -> None:
         for lane in LANES:
             with self.subTest(lane=lane):
                 text = (ROOT / f".github/workflows/{lane}-qemu.yml").read_text(encoding="utf-8")
                 workflow = yaml.load(text, Loader=yaml.BaseLoader)
-                self.assertEqual(set(workflow["on"]), {"pull_request", "schedule", "workflow_dispatch"})
+                self.assertEqual(set(workflow["on"]), {"workflow_call", "schedule", "workflow_dispatch"})
                 (schedule,) = workflow["on"]["schedule"]
                 self.assertEqual(set(schedule), {"cron"})
                 self.assertRegex(schedule["cron"], r"^\d+ \d+ \* \* \*$")
@@ -243,15 +243,14 @@ class Lanes(unittest.TestCase):
             [entry["architecture"] for entry in pull_request], ["x86_64", "aarch64"]
         )
 
-    def test_the_selection_files_trigger_and_are_recorded(self) -> None:
+    def test_the_selection_files_are_in_scope_and_recorded(self) -> None:
         files = {"scripts/qemu_accelerator.py", "scripts/test_qemu_accelerator.py",
                  "deploy/nixos/qemu-accelerator.nix"}
         for lane in LANES:
             with self.subTest(lane=lane):
                 script = (ROOT / f"scripts/qemu-{lane}.sh").read_text(encoding="utf-8")
                 self.assertLessEqual(files, guest_sources.recorded_files(script))
-                text = (ROOT / f".github/workflows/{lane}-qemu.yml").read_text(encoding="utf-8")
-                patterns = guest_sources.pull_request_paths(text)
+                patterns = guest_sources.lane_paths(lane)
                 self.assertEqual(guest_sources.untriggered(files, patterns), set())
 
     def test_artifacts_are_named_after_the_selected_accelerator(self) -> None:
