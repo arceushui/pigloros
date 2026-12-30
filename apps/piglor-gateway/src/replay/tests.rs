@@ -562,7 +562,7 @@ fn a_changed_release_refuses_a_waiting_replay_without_reading_on_both_stores() {
         (
             |installed| {
                 Some(other_release(installed, |release| {
-                    release.evaluator_digest = [0; 32]
+                    release.evaluator_digest = [0; 32];
                 }))
             },
             unsupported(),
