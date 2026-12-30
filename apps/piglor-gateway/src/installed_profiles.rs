@@ -487,6 +487,37 @@ impl InstalledProfilesV1 for DeploymentProfilesV1 {
     }
 }
 
+/// The port of a release whose trust state did not open.
+///
+/// It installs nothing and gives a Replay no answer, so a waiting Replay is
+/// repeated instead of finding its profile absent.
+struct UnopenedTrustV1;
+
+impl InstalledProfilesV1 for UnopenedTrustV1 {
+    fn installed_epf1(&self, _profile_id: &str) -> Option<InstalledEpf1V1> {
+        None
+    }
+
+    fn replay_trust(&self) -> Option<ReplayTrustV1> {
+        None
+    }
+}
+
+/// The port of `profiles`, or without them that of an unopened trust state
+/// when the release holds a Replay tuple, `has_replay`, for the scope.
+fn installed_port(
+    profiles: Option<DeploymentProfilesV1>,
+    refused: &[InstallErrorV1],
+    has_replay: bool,
+) -> Option<Arc<dyn InstalledProfilesV1>> {
+    profiles
+        .map(|profiles| Arc::new(profiles) as Arc<dyn InstalledProfilesV1>)
+        .or_else(|| {
+            (has_replay && matches!(refused, [InstallErrorV1::TrustState(_)]))
+                .then(|| Arc::new(UnopenedTrustV1) as Arc<dyn InstalledProfilesV1>)
+        })
+}
+
 /// Write each refusal to `log`; a failed write changes nothing.
 fn report(log: &mut dyn io::Write, refused: &[InstallErrorV1]) {
     for error in refused {
@@ -517,8 +548,8 @@ impl Gateway {
     ) -> Self {
         let (profiles, refused) = DeploymentProfilesV1::compose(table, trust_state, scope, closure);
         report(&mut io::stderr().lock(), &refused);
-        self.decision_previews.installed =
-            profiles.map(|profiles| Arc::new(profiles) as Arc<dyn InstalledProfilesV1>);
+        let has_replay = tuple_of(table, replay_row(scope)).is_some();
+        self.decision_previews.installed = installed_port(profiles, &refused, has_replay);
         self
     }
 }

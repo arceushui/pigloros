@@ -899,11 +899,31 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
         .clone()
         .with_registration_for_test(true)
         .with_table_profiles(&tuples, &missing, LOCAL, None);
-    assert!(gateway.decision_previews.installed.is_none());
+    // The release's Replay profile is unknown, not absent.
+    assert!(gateway.replay_trust_now().is_none());
+    assert_eq!(gateway.export_replay_release(), None);
+    let port = gateway
+        .decision_previews
+        .installed
+        .as_ref()
+        .ok_or("no port")?;
+    assert!(port.installed_epf1("replay-v1").is_none());
     assert_eq!(
         outcome(&gateway, "k-1", request).await?,
         "IncompatibleProfile"
     );
+    // A release without a Replay tuple, or without any, has none to wait for.
+    for rows in [&[Row::LiveLocal][..], &[]] {
+        let tuples = deployment.tuples(rows);
+        let without = served
+            .gateway
+            .clone()
+            .with_table_profiles(&tuples, &missing, LOCAL, None);
+        assert!(matches!(
+            without.replay_trust_now(),
+            Some(ReplayTrustV1::NotInstalled(None))
+        ));
+    }
     drop(gateway);
     served.gateway.shutdown().await?;
     drop(served);
