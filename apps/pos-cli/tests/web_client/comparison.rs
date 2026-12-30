@@ -128,7 +128,8 @@ fn two_forks_are_asked_for_and_compared_tick_by_tick() -> TestResult {
     );
     let read = stub.seen(&format!("GET /v1/timelines/{ORDINARY}/events"));
     assert!(read[0].path.contains("from_seq=2&"), "{}", read[0].path);
-    browser.holds("document.querySelector('.compared .state-line [data-state=forking]') !== null")?;
+    browser
+        .holds("document.querySelector('.compared .state-line [data-state=forking]') !== null")?;
     values_are_drawn(browser)?;
     browser.run(&[
         "t.click('Read comparison again')",
