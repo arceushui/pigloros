@@ -1,6 +1,7 @@
 //! The transcript checker through its public functions and its command.
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
@@ -46,7 +47,10 @@ fn rules_value() -> Value {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 fn answer(status: u16, body: &Value) -> Value {
@@ -185,7 +189,7 @@ fn outcome(rules_of_case: &Value, exchanges: Vec<Value>) -> TestResult<Value> {
 }
 
 /// The code and exchange number of a rejected transcript, `("pass", 0)` for a passing one.
-fn verdict_of(result: &Result<Vec<u8>, TranscriptRejectionV1>) -> (&'static str, u64) {
+const fn verdict_of(result: &Result<Vec<u8>, TranscriptRejectionV1>) -> (&'static str, u64) {
     match result {
         Ok(_) => ("pass", 0),
         Err(rejection @ TranscriptRejectionV1::Unavailable(_)) => (rejection.code(), 0),
@@ -219,7 +223,7 @@ fn the_recorded_transcript_counts_a_dropped_answer_and_its_retry_once() -> TestR
     let mut stand_in = rules_value();
     stand_in["peer"] = json!("stand-in");
     let result = check_bytes(&contract()?, &stand_in, RECORDED)?;
-    let bytes = result.map_err(|rejection| rejection.code())?;
+    let bytes = result.map_err(TranscriptRejectionV1::code)?;
     let decoded: ciborium::value::Value = ciborium::from_reader(bytes.as_slice())?;
     let decoded: Value = decoded.deserialized()?;
     assert_eq!(
@@ -542,7 +546,8 @@ fn an_action_answer_holds_its_event() -> TestResult {
     let mut action = synthetic(&json!(true));
     action["paths"]["/x"]["post"]["operationId"] = json!("submitAction");
     let loaded =
-        GatewayContractV1::parse(action.to_string().as_bytes()).map_err(|error| error.code())?;
+        GatewayContractV1::parse(action.to_string().as_bytes())
+            .map_err(TranscriptSetupErrorV1::code)?;
     let send = |reply: Value| -> TestResult<Result<Vec<u8>, TranscriptRejectionV1>> {
         let one = exchange("POST", "/x", None, "{}", reply);
         let bytes = transcript_value(vec![one]).to_string().into_bytes();
@@ -551,7 +556,7 @@ fn an_action_answer_holds_its_event() -> TestResult {
     let empty = send(answer(201, &json!({})))?;
     assert_eq!(verdict_of(&empty), ("invalid-answer", 1));
     let held = send(answer(201, &event("e", 1, &json!({}))))?;
-    let bytes = held.map_err(|rejection| rejection.code())?;
+    let bytes = held.map_err(TranscriptRejectionV1::code)?;
     let decoded: ciborium::value::Value = ciborium::from_reader(bytes.as_slice())?;
     let decoded: Value = decoded.deserialized()?;
     assert_eq!(
@@ -1041,7 +1046,7 @@ fn events_are_ordered_by_sequence_then_masked_content_then_id() -> TestResult {
     let one = event("a", 1, &json!({"who": "x"}));
     let two = event("b", 1, &json!({"who": "y"}));
     let tied = |read: &[Value]| {
-        let again = events("?limit=2", page(&[two.clone()]));
+        let again = events("?limit=2", page(std::slice::from_ref(&two)));
         outcome(&labelled, vec![events("", page(read)), again])
     };
     assert_eq!(
