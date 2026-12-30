@@ -95,6 +95,7 @@ const REASONS: [SuffixInvalidationReasonV1; 5] = [
     SuffixInvalidationReasonV1::RetryAfterAtomicFailure,
     SuffixInvalidationReasonV1::TrustOrErasureChange,
 ];
+
 /// What one suffix-invalidation schema fixes: its header, digest domain, and
 /// closed reason set.
 trait ReasonSet: Copy + PartialEq + 'static {
@@ -240,7 +241,7 @@ const INVALIDATION_FIELD_NAMES: [&str; 34] = [
     "invalidation_digest",
 ];
 
-/// Closed safe errors exposed by the `RCF1` and `SIV1` contracts.
+/// Closed safe errors exposed by the frontier and suffix-invalidation contracts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontierArtifactErrorV1 {
     /// The bytes are malformed, noncanonical, or contain a forbidden CBOR type.
@@ -266,15 +267,15 @@ pub enum FrontierArtifactErrorV1 {
 impl std::fmt::Display for FrontierArtifactErrorV1 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidEncoding => "invalid RCF1/SIV1 artifact encoding",
-            Self::UnsupportedVersion => "unsupported RCF1/SIV1 artifact version",
-            Self::UnknownEnum => "RCF1/SIV1 artifact enum code is unknown",
-            Self::FieldOutOfBounds => "RCF1/SIV1 artifact field is out of bounds",
-            Self::NonCanonicalOrder => "RCF1/SIV1 artifact lists are not canonical",
-            Self::DuplicateIdentity => "RCF1/SIV1 artifact lists repeat an identity",
-            Self::FrontierOutOfRange => "RCF1/SIV1 artifact coordinate is out of range",
-            Self::PriorGenerationMismatch => "SIV1 Fork generation does not follow its prior",
-            Self::DigestMismatch => "RCF1/SIV1 artifact digest does not match",
+            Self::InvalidEncoding => "invalid frontier artifact encoding",
+            Self::UnsupportedVersion => "unsupported frontier artifact version",
+            Self::UnknownEnum => "frontier artifact enum code is unknown",
+            Self::FieldOutOfBounds => "frontier artifact field is out of bounds",
+            Self::NonCanonicalOrder => "frontier artifact lists are not canonical",
+            Self::DuplicateIdentity => "frontier artifact lists repeat an identity",
+            Self::FrontierOutOfRange => "frontier artifact coordinate is out of range",
+            Self::PriorGenerationMismatch => "invalidation Fork generation does not follow its prior",
+            Self::DigestMismatch => "frontier artifact digest does not match",
         })
     }
 }

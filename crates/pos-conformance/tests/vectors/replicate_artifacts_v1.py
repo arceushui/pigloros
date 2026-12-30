@@ -1,14 +1,18 @@
 """Independent encoder of the RCF2 and SIV2 golden vectors.
 
 Writes the `.hex` files beside this script from the accepted record layouts,
-with its own deterministic-CBOR encoder and no repository code:
+with its own deterministic-CBOR encoder. With `--check` it writes nothing and
+fails when a file differs:
 
-    uv run --no-project --with blake3==1.0.8 python replicate_artifacts_v1.py
+    python3 replicate_artifacts_v1.py [--check]
 """
 
+import sys
 from pathlib import Path
 
-from blake3 import blake3
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
+
+from generate_pmf1_golden_vectors import blake3  # noqa: E402
 
 
 def head(major, value):
@@ -33,7 +37,7 @@ def cbor(value):
 
 
 def sealed(domain, fields):
-    digest = blake3(domain.encode() + b"\0" + cbor(fields)).digest()
+    digest = blake3(domain.encode() + b"\0" + cbor(fields))
     return cbor([*fields, digest])
 
 
@@ -76,7 +80,7 @@ def invalidation():
     )
 
 
-def main():
+def main(argv):
     vectors = {
         # A zero-Intervention control of a suffix with no Driver step.
         "rcf2-control-v1": frontier([], [], [], b(14)),
@@ -89,10 +93,17 @@ def main():
         ),
         "siv2-v1": invalidation(),
     }
+    stale = []
     for name, encoded in vectors.items():
         path = Path(__file__).with_name(f"{name}.hex")
-        path.write_text(encoded.hex() + "\n", encoding="ascii")
+        text = encoded.hex() + "\n"
+        if "--check" not in argv:
+            path.write_text(text, encoding="ascii")
+        elif path.read_text(encoding="ascii") != text:
+            stale.append(path.name)
+    if stale:
+        sys.exit(f"stale golden vectors: {', '.join(stale)}")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
