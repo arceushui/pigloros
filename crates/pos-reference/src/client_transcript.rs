@@ -1092,6 +1092,7 @@ fn pattern(source: &str) -> Option<Matcher> {
         r"^[a-z][a-z0-9]*(-[a-z0-9]+)*-v[1-9][0-9]*$" => versioned_slug,
         r"^[0-9]+\.[0-9]+\.[0-9]+$" => semantic_version,
         r"^[0-9a-f]{64}$" => digest_hex,
+        r"^[0-9a-f]{128}$" => |text| text.len() == 128 && all_hex(text),
         r"^(?!0{32})[0-9a-f]{32}$" => nonzero_hex,
         r"^([0-9a-f]{2})*$" => even_hex,
         r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$" => plain_version,

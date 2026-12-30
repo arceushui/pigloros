@@ -1536,6 +1536,11 @@ fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
             vec![digest.clone()],
             vec!["0".repeat(63), "0".repeat(65), "A".repeat(64)],
         ),
+        (
+            r"^[0-9a-f]{128}$",
+            vec!["0f".repeat(64)],
+            vec!["0".repeat(127), "0".repeat(129), "A".repeat(128)],
+        ),
     ];
     assert_patterns(&cases)
 }
