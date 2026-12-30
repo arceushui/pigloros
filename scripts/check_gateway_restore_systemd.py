@@ -23,9 +23,12 @@ import time
 
 from check_resident_keys_systemd import (
     BINARY,
+    CLOSURE_FIXTURE,
+    CLOSURE_HOME,
     CREDENTIALS,
     DATABASE,
     KEY_FILE,
+    MANIFEST,
     ROOT,
     SCRIPT,
     STATE,
@@ -34,6 +37,7 @@ from check_resident_keys_systemd import (
     check,
     digest,
     exists,
+    install_closure,
     keys,
     root,
     set_up_local_erasure,
@@ -135,7 +139,7 @@ def reset_host() -> None:
         f"{UNITS}/piglor-gateway*", f"{CREDENTIALS}/pigloros.*", STATE, BACKUPS,
         "/etc/pigloros", "/run/pigloros", "/etc/systemd/journald@pigloros.conf",
         f"{UNITS}/multi-user.target.wants/piglor-gateway*", BINARY, SCRIPT, DATABASE_TOOL,
-        COPIES, PREVIOUS,
+        COPIES, PREVIOUS, CLOSURE_HOME,
     )
     root("bash", "-c", f"rm -rf {' '.join(gone)}")
     root("systemctl", "daemon-reload")
@@ -171,6 +175,8 @@ def install(gateway: str, mode: str) -> None:
         ("journald@pigloros.conf", "/etc/systemd/journald@pigloros.conf"),
     ):
         root("install", "-m", "0644", str(ROOT / "deploy/systemd" / source), target)
+    if mode == "air-gapped":
+        install_closure()
     root("install", "-d", "-m", "0700", CREDENTIALS)
     run_block(runbook_blocks("## Back up", 3)[0])
     root("systemctl", "daemon-reload")
@@ -429,7 +435,7 @@ def restore_as_on_a_lost_host(backup: str) -> None:
 
 def upgrade(gateway: Gateway, binary: str) -> tuple[str, str]:
     """The runbook's upgrade, to the same program; returns its backup and the old digest."""
-    chain, start = runbook_blocks("## Upgrade", 2)
+    chain, _, start = runbook_blocks("## Upgrade", 3)
     with tempfile.TemporaryDirectory() as work:
         shutil.copy(binary, pathlib.Path(work) / "piglor-gateway")
         # A backup that fails stops the chain before anything is kept or installed.
@@ -445,9 +451,37 @@ def upgrade(gateway: Gateway, binary: str) -> tuple[str, str]:
     return saved_backup(output), old[0]
 
 
+def closure_moves_with_the_program(gateway: Gateway, binary: str) -> None:
+    """The runbook's closure blocks: an upgrade replaces the folder, a rollback puts it back."""
+    chain, replace, _ = runbook_blocks("## Upgrade", 3)
+    put_back = runbook_blocks("## Roll back", 6)[3]
+    present, saved = f"{CLOSURE_HOME}/closure", f"{PREVIOUS}/closure"
+    old = digest(f"{present}/{MANIFEST}")
+    text = (CLOSURE_FIXTURE / MANIFEST).read_bytes().replace(b'"0.0.0"', b'"0.0.1"')
+    with tempfile.TemporaryDirectory() as work:
+        shutil.copy(binary, pathlib.Path(work) / "piglor-gateway")
+        release = pathlib.Path(work) / "closure"
+        shutil.copytree(CLOSURE_FIXTURE, release)
+        (release / MANIFEST).write_bytes(text)
+        run_block(chain, work=work)
+        run_block(replace, work=work)
+        new = digest(f"{present}/{MANIFEST}")
+        check(new != old, "the new closure isn't in place")
+        check(digest(f"{saved}/{MANIFEST}") == old, "the old closure wasn't saved")
+        check(not exists(f"{present}/closure"), "the closure was put inside the old one")
+    gateway.start()
+    gateway.stop()
+    # A second rollback run finds the same saved closure.
+    for _ in range(2):
+        run_block(put_back)
+        check(digest(f"{present}/{MANIFEST}") == old, "the old closure wasn't put back")
+        check(not exists(f"{present}/closure"), "the closure was put inside the new one")
+    gateway.start()
+
+
 def roll_back(gateway: Gateway, saved: str, old: str) -> None:
     """The runbook's rollback, in its order, from a Gateway whose units an upgrade changed."""
-    record, disable, units, restore_and_start = runbook_blocks("## Roll back", 5)[:4]
+    record, disable, units, _, restore_and_start = runbook_blocks("## Roll back", 6)[:5]
     added = (f"{UNITS}/{UNIT}.d/added-by-upgrade.conf", f"{UNITS}/piglor-gateway-added.service")
     mark = "# changed by the upgrade"
     changed = f"{UNITS}/{UNIT}"
@@ -642,6 +676,8 @@ def run_mode(mode: str, gateway_binary: str, signer_tool: str) -> None:
     gateway = Gateway(mode)
     with tempfile.TemporaryDirectory() as work:
         set_up(gateway, signer_tool, work)
+    if mode == "air-gapped":
+        closure_moves_with_the_program(gateway, gateway_binary)
     without_resident_keys(gateway)
     events, backup = with_resident_keys(gateway, gateway_binary)
     interrupted_restore(gateway, events, backup)

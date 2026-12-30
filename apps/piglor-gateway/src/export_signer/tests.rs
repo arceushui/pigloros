@@ -92,6 +92,7 @@ fn host(store: StoreConfig) -> TestResult<(ErasureExecutionHostV1, GatewayModeBi
         ledger_source: None,
         network_grants: BTreeSet::new(),
         listed_hosts: BTreeSet::new(),
+        bundle: None,
     };
     let mode = test_bind_vouched(GatewayModeProfileIdV1::Local, composition, &mut host)?;
     Ok((host, mode))

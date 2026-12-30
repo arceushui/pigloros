@@ -248,7 +248,7 @@ flowchart TD
     C --> N["Normal checks: at most six runners"]
     P --> Q["CodeQL"]
     P --> B["ASan archive build"]
-    P --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
+    P --> M["Mutation: up to twenty-four shards on at most eight shard runners, plus the baseline"]
     B --> A["ASan: eight shards on at most five runners"]
     R --> G["ci-gate"]
     N --> G
@@ -404,7 +404,7 @@ requires every core and normal check, CodeQL, mutation and ASan. A draft pull
 request skips both lanes.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
-them over at most sixteen shards, counting each run's build and baseline as six
+them over at most twenty-four shards, counting each run's build and baseline as six
 mutants; a shard may run slices of several packages. At most eight shards run at
 once; a diff with no mutants takes no shard runner. Each cargo-mutants run takes
 a slice of one package, so its unmutated baseline tests only that package, as

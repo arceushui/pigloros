@@ -20,6 +20,7 @@ macro_rules! output_stderr {
     }};
 }
 
+use piglor_gateway::bundle_closure::verify_bundle_closure;
 #[cfg(target_os = "linux")]
 use piglor_gateway::export_signer::local_signing_gateway;
 use piglor_gateway::export_signer::provision_export_signer;
@@ -136,10 +137,11 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>] [--bundle <folder>]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|verify-bundle <folder>|version>"
 );
+const VERIFY_BUNDLE_USAGE: &str = "Usage: piglor-gateway verify-bundle <folder>";
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
 fn handle_run_error(e: &dyn std::error::Error) {
@@ -179,7 +181,30 @@ fn run_exit_code(result: Result<(), RunError>) -> std::process::ExitCode {
 }
 
 fn run_main(args: &[String]) -> Result<(), RunError> {
-    run_with_args(args)
+    verify_bundle_command(args).unwrap_or_else(|| run_with_args(args))
+}
+
+/// The offline `verify-bundle` command of `args`: the Air-Gapped startup check
+/// of one folder, with no store and no network.
+fn verify_bundle_command(args: &[String]) -> Option<Result<(), RunError>> {
+    args.get(1)
+        .filter(|command| *command == "verify-bundle")
+        .map(|_| verify_bundle(&args[2..]))
+}
+
+/// Check the folder that `args` names and print its closure digest and
+/// `bundle_version`.
+fn verify_bundle(args: &[String]) -> Result<(), RunError> {
+    let [folder] = args else {
+        return Err(VERIFY_BUNDLE_USAGE.into());
+    };
+    let closure = verify_bundle_closure(Path::new(folder))?;
+    let digest = blake3::Hash::from_bytes(closure.manifest_digest).to_hex();
+    output_stdout!(
+        "closure_digest {digest}\nbundle_version {}",
+        closure.bundle_version
+    );
+    Ok(())
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
@@ -799,6 +824,7 @@ struct ServeArgs {
     owner_store: bool,
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
+    bundle: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -824,6 +850,7 @@ struct ServeFlags {
     owner_store: bool,
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
+    bundle: Option<PathBuf>,
 }
 
 impl ServeFlags {
@@ -895,8 +922,17 @@ fn path_serve_flag<'a>(flags: &'a mut ServeFlags, arg: &str) -> Option<PathServe
             "Resident second place option may be specified once",
             "Resident second place path is required",
         )),
-        _ => None,
+        _ => bundle_flag(flags, arg),
     }
+}
+
+/// The `--bundle` folder of the Air-Gapped bundle closure.
+fn bundle_flag<'a>(flags: &'a mut ServeFlags, arg: &str) -> Option<PathServeFlag<'a>> {
+    (arg == "--bundle").then_some((
+        &mut flags.bundle,
+        "Bundle option may be specified once",
+        "Bundle folder is required",
+    ))
 }
 
 /// Set a `serve` option that takes a path and may be given once.
@@ -954,6 +990,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         owner_store: false,
         registration: PositiveRegistrationV1::Refused,
         resident_second_place: None,
+        bundle: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -1072,6 +1109,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         owner_store: flags.owner_store,
         registration: flags.registration,
         resident_second_place: flags.resident_second_place,
+        bundle: flags.bundle,
     })
 }
 
@@ -1098,6 +1136,7 @@ impl ServeRequest {
             ledger_source: environment.source.clone(),
             network_grants: self.network_grants.clone(),
             listed_hosts: self.listed_hosts.clone(),
+            bundle: self.args.bundle.clone(),
         }
     }
 }
@@ -1832,6 +1871,44 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn serve_takes_one_bundle_folder() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+            parse_serve_args(&args)
+        };
+        let named = parse(&["--bundle", "/srv/closure"])?;
+        assert_eq!(named.bundle, Some(PathBuf::from("/srv/closure")));
+        assert_eq!(parse(&[])?.bundle, None);
+        for (args, refusal) in [
+            (
+                ["--bundle", "/a", "--bundle", "/b"].as_slice(),
+                "Bundle option may be specified once",
+            ),
+            (["--bundle"].as_slice(), "Bundle folder is required"),
+        ] {
+            let error = parse(args).err().ok_or("accepted")?;
+            assert_eq!(error.to_string(), refusal);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_bundle_checks_one_folder_offline() {
+        let run = |args: &[&str]| {
+            let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+            run_main(&args).map_err(|error| error.to_string())
+        };
+        let closure = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/air_gapped_closure");
+        assert_eq!(run(&["piglor-gateway", "verify-bundle", closure]), Ok(()));
+        let usage = Err(VERIFY_BUNDLE_USAGE.to_owned());
+        assert_eq!(run(&["piglor-gateway", "verify-bundle"]), usage);
+        assert_eq!(run(&["piglor-gateway", "verify-bundle", "a", "b"]), usage);
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        let broken = run(&["piglor-gateway", "verify-bundle", data]);
+        assert!(broken.is_err_and(|error| error.contains("manifest.json")));
+    }
+
+    #[test]
     fn a_build_without_the_owner_store_refuses_its_flag_as_an_argument_error() {
         let flags = ServeFlags {
             positional: Vec::new(),
@@ -1842,6 +1919,7 @@ mod tests {
             owner_store: true,
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
+            bundle: None,
         };
         assert_eq!(
             owner_store_refusal(&flags, true, false),
@@ -3675,20 +3753,37 @@ mod erasure_gate_coverage_tests {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("gateway.db");
         let path = database.to_string_lossy().into_owned();
-        let serve_as = |profile: &str| {
+        let serve_with = |profile: &str, bundle: &[&str]| {
+            let mut args = [
+                "piglor-gateway",
+                "serve",
+                "--profile",
+                profile,
+                "127.0.0.1:0",
+                &path,
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            args.extend(bundle.iter().map(|&arg| arg.to_owned()));
             run_with_args_and_shutdown_with_environment(
-                &[
-                    "piglor-gateway".to_owned(),
-                    "serve".to_owned(),
-                    "--profile".to_owned(),
-                    profile.to_owned(),
-                    "127.0.0.1:0".to_owned(),
-                    path.clone(),
-                ],
+                &args,
                 Box::pin(async {}),
                 LedgerEnvironment::default(),
             )
         };
+        let closure = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/air_gapped_closure");
+        let serve_as = |profile: &str| match profile {
+            "gateway-mode-air-gapped-v1" => serve_with(profile, &["--bundle", closure]),
+            _ => serve_with(profile, &[]),
+        };
+        let needs = serve_with("gateway-mode-air-gapped-v1", &[])
+            .err()
+            .ok_or("Air-Gapped served without a bundle")?;
+        assert!(needs.to_string().contains("--bundle"), "{needs}");
+        let refused = serve_with("gateway-mode-local-v1", &["--bundle", closure])
+            .err()
+            .ok_or("Local served with a bundle")?;
+        assert!(refused.to_string().contains("--bundle"), "{refused}");
         serve_as("gateway-mode-local-v1")?;
         serve_as("gateway-mode-local-v1")?;
         let switched = serve_as("gateway-mode-air-gapped-v1")
@@ -3878,7 +3973,7 @@ mod erasure_gate_coverage_tests {
         use pos_core::GatewayModeBindingPortV1 as _;
         use std::time::Duration;
         const AIR_GAPPED_DIGEST: &str =
-            "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb";
+            "09d0fc3872c49eb16de3260541d298292504b484b7e9dde442d8a31643957bd1";
         let directory = tempfile::tempdir()?;
         let path = directory
             .path()
@@ -4022,6 +4117,7 @@ fn local_request(
             owner_store: false,
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
+            bundle: None,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,

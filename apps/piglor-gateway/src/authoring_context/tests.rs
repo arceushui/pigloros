@@ -695,3 +695,22 @@ async fn an_unreadable_store_snapshot_refuses_the_context() -> TestResult {
     drop(app);
     Ok(())
 }
+
+#[test]
+fn the_bundled_plugin_list_is_the_compiled_catalogue() -> TestResult {
+    let listed: Value =
+        serde_json::from_str(include_str!("../../../../deploy/gateway/plugins.json"))?;
+    let catalogue = crate::scenario_room::room_catalogue();
+    let compiled = canonical_admitted_plugins(&catalogue_plugins(&catalogue))?
+        .into_iter()
+        .map(|plugin| {
+            serde_json::json!({
+                "plugin_id": plugin.plugin_id,
+                "release_digest": plugin.release_digest,
+                "version": plugin.version,
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(listed, Value::from(compiled));
+    Ok(())
+}

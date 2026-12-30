@@ -1592,3 +1592,6 @@ fn sqlite_reads_back_the_largest_fork() -> TestResult {
     assert_eq!(knowledge[0].changes_total, 1_024);
     Ok(())
 }
+
+#[path = "fork_parity/verified_exact.rs"]
+mod fork_parity;
