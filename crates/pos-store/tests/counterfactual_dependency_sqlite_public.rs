@@ -1733,7 +1733,7 @@ fn insert_prefix_run(path: &Path, root: TimelineId, count: u64) {
              )
              INSERT INTO counterfactual_dependency_nodes ({NODE_COLUMNS})
              SELECT '{root}', -1, value, 0, 'o', 0, 7, randomblob(32), 2, 0,
-                    X'82405820{provenance}', value, 0
+                    X'82405820{provenance}', value, 0, 0, 0
              FROM sequence;",
             provenance = hash_hex(99)
         ),
