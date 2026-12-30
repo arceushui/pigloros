@@ -5,8 +5,9 @@ import os
 
 from pigloros_client import blake3, shapes
 
-from .stub import StubCase, example
+from .stub import OPENAPI, StubCase, example
 from .test_commands import EXPORT, TIMELINE, known
+from .test_problems import problem
 
 REPLAY = "01JC0GATEWAYW90REP1AY00001"
 DIGEST = "10" * 32
@@ -54,6 +55,30 @@ class Replays(StubCase):
                 result = self.run_cli(*CREATE)
                 self.assertEqual(result.code, 3, result.err)
                 self.assertEqual(result.doc["problem"]["code"], code)
+
+    def test_only_the_four_listed_claims_can_be_asked_for(self):
+        published = OPENAPI["components"]["schemas"]["CreateReplayRequest"]["properties"]["minimum_replay_claim"]
+        for claim in published["enum"]:
+            self.assertEqual(self.run_cli(*CREATE, "--minimum-claim", claim).code, 0, claim)
+        self.stub.requests.clear()
+        body = dict(example("replay-admitted")["request"]["body"], minimum_replay_claim="incompatible-profile")
+        for argv in (CREATE + ["--minimum-claim", "incompatible-profile"],
+                     ["replay", "create", "--file", self.file("r.json", body)]):
+            self.assertEqual(self.run_cli(*argv).code, 2)
+        self.assertEqual(self.stub.requests, [])
+
+    def test_failure_statuses_of_reading_a_replay(self):
+        for status, code, retryable, exit_code, sends in (
+                (500, "internal-safe-failure", False, 3, 1), (504, "temporarily-unavailable", True, 4, 3),
+                (410, "deleted", False, 3, 1)):
+            with self.subTest(status):
+                self.stub.requests.clear()
+                reply = problem(code, status, retryable)
+                self.stub.always["getReplay"] = reply
+                result = self.run_cli("replay", "get", REPLAY)
+                self.assertEqual(result.code, exit_code, result.err)
+                self.assertEqual(result.doc["problem"]["status"], status)
+                self.assertEqual(len(self.stub.sent("getReplay")), sends)
 
     def get(self, reply):
         self.stub.always["getReplay"] = reply

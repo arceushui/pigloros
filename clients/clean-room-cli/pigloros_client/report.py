@@ -16,10 +16,11 @@ REASONS = {"unknown": "for an unstated reason", "unauthorized": "because you may
 VERIFICATION = {
     "verified-exact": "the recorded outputs were reproduced.",
     "diverged": "NOT REPRODUCED: the replay gave different outputs.",
-    "invalid-manifest": "NOT VERIFIED: the export's manifest was not accepted (an unsigned one is not), "
-                        "and nothing was run.",
+    "invalid-manifest": "NOT VERIFIED: nothing was run, because the export's manifest was not accepted "
+                        "(an unsigned one is not) or the current trust policy revokes its inputs.",
     "unverifiable-artifacts-missing": "NOT VERIFIED: something needed to check it is missing.",
-    "incompatible-profile": "NOT VERIFIED: the profile does not fit the record.",
+    "incompatible-profile": "NOT VERIFIED: the profile does not fit the record, for instance because the "
+                            "release that made it was replaced.",
     "resource-limit-exceeded": "NOT VERIFIED: a limit was reached.",
 }
 

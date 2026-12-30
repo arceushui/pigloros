@@ -695,9 +695,8 @@ def build_parser():
     add("--export", type=ulid)
     add("--timeline", type=ulid, help="one of your Timelines that the export holds")
     add("--manifest-digest", type=digest, help="repro_manifest.digest from 'export get'")
-    add("--minimum-claim", default="exact",
-        choices=["exact", "exact-authoritative-with-redacted-views", "structural-only",
-                 "unverifiable-artifacts-missing"], help="the weakest claim you accept (default exact)")
+    accepted = shapes.SCHEMAS["CreateReplayRequest"]["properties"]["minimum_replay_claim"]["enum"]
+    add("--minimum-claim", default="exact", choices=accepted, help="the weakest claim you accept (default exact)")
     add("--class", dest="reproducibility_class", default="recorded-replay",
         choices=["recorded-replay", "profile-recomputation", "cross-profile-conformance"])
     add("--profile", default="replay-v1")

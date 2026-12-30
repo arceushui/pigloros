@@ -38,7 +38,7 @@ MEANINGS = {
 # problem types of their own.
 FAILURE_MEANINGS = {
     "input-deleted": "An input it needed was erased before it finished.",
-    "input-changed": "What it was to replay changed for a reason other than erasure.",
+    "input-changed": "What it was to replay changed, not by your own erasure; another owner's erasure can do this.",
 }
 
 

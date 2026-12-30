@@ -70,3 +70,8 @@
     `timeline_id` became required in `CreateReplayRequest`, and `export_id` and `timeline_id` in
     `Replay`. The Draft Replay may change; the domain change breaks every v1 client that saved
     exports, and rule 5 does not allow it. *Assumed:* only the new form is supported.
+21. **The same kind of change again.** `CreateReplayRequest.minimum_replay_claim` went from a
+    reference to `ReplayClaim` to its own list of four values. It narrows a request and changes a
+    keyword, which README "Compatibility" rule 5 does not allow within v1. It changes nothing in
+    practice if `incompatible-profile` was always refused, as the description says. *Assumed:* only
+    the new list is valid.

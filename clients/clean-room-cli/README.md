@@ -99,11 +99,13 @@ A Replay checks one of your Timelines against the records kept in one of your ex
 The export must include `events`. `<TIMELINE>` is the id of one of your own Timelines; the export's
 member list does not show Timeline ids. `replay create` prints `replay_id`: use that, not
 `data.request_id`. Only `recorded-replay` with `replay-v1` is served, which is the default; the
-default `--minimum-claim` is `exact`.
+default `--minimum-claim` is `exact`; the others are `exact-authoritative-with-redacted-views`,
+`structural-only` and `unverifiable-artifacts-missing`.
 
 A Replay can be `complete` without having verified anything: read `verification_outcome`. Any
-outcome but `verified-exact` ends with exit code 9 and a note (`diverged`, or for instance
-`invalid-manifest` for an unsigned export).
+outcome but `verified-exact` ends with exit code 9 and a note: for instance `diverged`,
+`invalid-manifest` (an unsigned export, or inputs the current trust policy revokes) or
+`incompatible-profile` (the release was replaced).
 
 ## Keeping a copy of your export
 
