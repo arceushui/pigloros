@@ -17,6 +17,16 @@ use crate::{
 };
 
 /// One reviewed entry of the closed host catalogue that is used only to fold.
+///
+/// A caller cannot author its own entry, because the fields are private.
+///
+/// ```compile_fail
+/// struct Foreign;
+/// let _entry = pos_runtime::HostFoldEntryV1::<Foreign> {
+///     spec: unimplemented!(),
+///     factory: std::marker::PhantomData,
+/// };
+/// ```
 pub struct HostFoldEntryV1<F> {
     spec: OutputPolicySourceV1,
     factory: PhantomData<fn() -> F>,
@@ -39,35 +49,37 @@ impl<F: InstalledPluginFactoryV1> HostFoldEntryV1<F> {
     /// Plugin, for one fold.
     ///
     /// # Errors
-    /// Rejects a foreign Plugin, a factory that is not the Plugin's own type
-    /// and a product without a Reducer.
+    /// Rejects a factory that is not the Plugin's own type, before building
+    /// it, then a foreign Plugin and a product without a Reducer.
     pub fn replay_reducers_v1(
         &self,
         frozen_configuration: &F::Configuration,
     ) -> Result<ExportReplayReducersV1, RuntimeError> {
-        let product = F::build(frozen_configuration, &PluginRunInputsV1::unstepped());
-        let own_factory = type_name::<F>() == type_name::<F::Plugin>();
-        self.spec
-            .accepts_plugin(&product.plugin)
-            .then_some(())
-            .ok_or(OutputAdmissionErrorV1::PluginMismatch)
-            .and_then(|()| {
-                product
-                    .reducer
-                    .filter(|_| own_factory)
-                    .ok_or(OutputAdmissionErrorV1::CallbackMismatch { kind: "reducer" })
-            })
-            .map(|reducer| {
-                let name = product.plugin.name();
-                let mut projections = ProjectionRegistry::new();
-                projections.register(name, reducer);
-                ExportReplayReducersV1 {
-                    projections,
-                    plugin_versions: BTreeMap::from([(
-                        name.to_owned(),
-                        product.plugin.version().to_owned(),
-                    )]),
-                }
+        (type_name::<F>() == type_name::<F::Plugin>())
+            .then(|| F::build(frozen_configuration, &PluginRunInputsV1::unstepped()))
+            .ok_or(OutputAdmissionErrorV1::CallbackMismatch { kind: "reducer" })
+            .and_then(|product| {
+                self.spec
+                    .accepts_plugin(&product.plugin)
+                    .then_some(())
+                    .ok_or(OutputAdmissionErrorV1::PluginMismatch)
+                    .and_then(|()| {
+                        product
+                            .reducer
+                            .ok_or(OutputAdmissionErrorV1::CallbackMismatch { kind: "reducer" })
+                    })
+                    .map(|reducer| {
+                        let name = product.plugin.name();
+                        let mut projections = ProjectionRegistry::new();
+                        projections.register(name, reducer);
+                        ExportReplayReducersV1 {
+                            projections,
+                            plugin_versions: BTreeMap::from([(
+                                name.to_owned(),
+                                product.plugin.version().to_owned(),
+                            )]),
+                        }
+                    })
             })
             .map_err(RuntimeError::from)
     }
@@ -76,7 +88,14 @@ impl<F: InstalledPluginFactoryV1> HostFoldEntryV1<F> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use pos_core::{Capability, Event, PluginId, Reducer, State};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    use pos_core::{
+        Capability, ErasureContainmentGateV1, Event, PluginId, Reducer, State, TimelineId,
+    };
 
     use super::*;
     use crate::registry::{InstalledPluginProductV1, NoActionApproverV1};
@@ -140,23 +159,25 @@ mod tests {
         }
     }
 
-    /// A factory of the same Plugin that is not the Plugin's own type.
+    /// A factory of the same Plugin that is not the Plugin's own type; its
+    /// configuration records that it was built.
     struct OtherFactory;
 
     impl InstalledPluginFactoryV1 for OtherFactory {
-        type Configuration = bool;
+        type Configuration = AtomicBool;
         type Plugin = FoldPlugin;
         type Approver = NoActionApproverV1;
 
-        fn configuration_details(configuration: &bool) -> Vec<u8> {
-            vec![u8::from(*configuration)]
+        fn configuration_details(_configuration: &AtomicBool) -> Vec<u8> {
+            vec![]
         }
 
         fn build(
-            configuration: &bool,
+            configuration: &AtomicBool,
             _inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<FoldPlugin, NoActionApproverV1> {
-            product(*configuration)
+            configuration.store(true, Ordering::SeqCst);
+            product(true)
         }
     }
 
@@ -180,9 +201,19 @@ mod tests {
     }
 
     #[test]
-    fn the_own_factory_gives_its_reducer_and_version() {
-        let built = fixture_entry::<FoldPlugin>().replay_reducers_v1(&true);
-        assert_eq!(shown(built), r#"Ok({"fold-fixture": "0.1.0"})"#);
+    fn the_own_factory_gives_its_reducer_and_version() -> Result<(), Box<dyn std::error::Error>> {
+        let mut built = fixture_entry::<FoldPlugin>().replay_reducers_v1(&true)?;
+        let version = "0.1.0".to_owned();
+        assert_eq!(
+            built.plugin_versions,
+            BTreeMap::from([("fold-fixture".to_owned(), version)])
+        );
+        built
+            .projections
+            .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()));
+        let snapshot = built.projections.state_snapshot(TimelineId::new())?;
+        assert_eq!(snapshot.keys().collect::<Vec<_>>(), ["fold-fixture"]);
+        Ok(())
     }
 
     #[test]
@@ -194,11 +225,13 @@ mod tests {
     }
 
     #[test]
-    fn another_factory_of_the_plugin_is_refused() {
+    fn another_factory_of_the_plugin_is_refused_without_a_build() {
+        let built = AtomicBool::new(false);
         assert_eq!(
-            shown(fixture_entry::<OtherFactory>().replay_reducers_v1(&true)),
+            shown(fixture_entry::<OtherFactory>().replay_reducers_v1(&built)),
             expected(OutputAdmissionErrorV1::CallbackMismatch { kind: "reducer" })
         );
+        assert!(!built.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -135,12 +135,11 @@ pub use recorder::{RecordedOutput, Recorder, RunMode};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use registry::is_reviewed_staged_factory;
-pub use registry::HostFoldEntryV1;
 pub use registry::{
     fold_detached_candidate_v1, recover_local_cut_owner_retry_v1,
     recover_manifest_owner_admission_retry_v1, AuthorizedDriverViewV1, AuthorizedViewAuthorityV1,
     CatalogueDriverV1, ClosedAdapterTranscriptV1, FallbackSwapRefusalV1, HostCatalogueEntryV1,
-    HostProjectionProviderV1, HumanActionAdmissionErrorV1, HumanActionAdmissionV1,
+    HostFoldEntryV1, HostProjectionProviderV1, HumanActionAdmissionErrorV1, HumanActionAdmissionV1,
     HumanActionReceiptV1, InstalledPluginFactoryV1, InstalledPluginProductV1, LocalAdapterErrorV1,
     LocalAdapterIdempotencyKeyV1, LocalAdapterProviderResponseV1, LocalAdapterProviderV1,
     LocalAdapterSessionV1, ManifestRosterBuildErrorV1, NoActionApproverV1, OperationContext,

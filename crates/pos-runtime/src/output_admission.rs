@@ -2310,13 +2310,20 @@ mod tests {
 
     #[test]
     fn the_world_source_bundle_holds_the_world_reducer() {
-        let names = OutputPolicySourceV1::World
-            .descriptor()
-            .source_files
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["src/lib.rs", "src/reducer.rs"]);
+        let expected = [
+            (
+                "src/lib.rs",
+                include_bytes!("../../../plugins/world/src/lib.rs").as_slice(),
+            ),
+            (
+                "src/reducer.rs",
+                include_bytes!("../../../plugins/world/src/reducer.rs").as_slice(),
+            ),
+        ];
+        assert_eq!(
+            OutputPolicySourceV1::World.descriptor().source_files,
+            expected
+        );
     }
 
     #[test]
