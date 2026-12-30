@@ -10,6 +10,7 @@
 //!   pos timeline replay|snapshot|compare … (require CLI owner-verified evidence)
 //!   pos events log …
 //!   pos experiment run|verify|reproduce …
+//!   pos starter-worlds list|show|verify|bind …
 //!   pos web … (serve the web client, check its folder, write a host's setup files)
 //!   pos version
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
@@ -113,6 +114,8 @@ macro_rules! output_stderr {
 
 // The `pos web` command; `pub` only so its `pub(crate)` items pass Clippy.
 pub mod web;
+// The `pos starter-worlds` command; `pub` only so its `pub(crate)` items pass Clippy.
+pub mod starter_worlds;
 
 use pos_core::{clock::Seq, ids::TimelineId, plugin::Plugin, store::SeqRange};
 use pos_experiment::{ReproductionManifest, ReproductionRecipe, RunResult};
@@ -287,7 +290,17 @@ fn handle_web_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     if args.get(1).is_some_and(|command| command == "web") {
         return web::handle_web(&args[2..]);
     }
-    output_stderr!("Usage: pos <store|timeline|events|experiment|web|version>");
+    handle_starter_worlds_or_usage(args)
+}
+
+fn handle_starter_worlds_or_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args
+        .get(1)
+        .is_some_and(|command| command == "starter-worlds")
+    {
+        return starter_worlds::handle_cli(&args[2..]);
+    }
+    output_stderr!("Usage: pos <store|timeline|events|experiment|starter-worlds|web|version>");
     Ok(())
 }
 
