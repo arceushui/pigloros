@@ -16,7 +16,7 @@ MEANINGS = {
     "approval-rejected": "The host's approver refused the simulated action. No action was committed, though an empty factual Timeline may remain and counts against your limit.",
     "append-conflict": "The Timeline or cursor moved on since you read it. Read the current state and decide again.",
     "idempotency-conflict": "This Idempotency-Key was already used for a different request.",
-    "artifact-missing": "A file the operation needs is absent from the deployment.",
+    "artifact-missing": "Something the operation needs is absent: a file of the deployment, or a Replay record in the export.",
     "artifact-untrusted": "A required file failed its integrity or trust check.",
     "replay-claim-insufficient": "What can still be replayed is weaker than the operation requires.",
     "dependency-graph-incomplete": "The record of what depends on what is incomplete, so the Fork or Replay cannot be computed.",

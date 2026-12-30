@@ -41,7 +41,9 @@ but the last is one step, named in `step`. A step that was refused or got no usa
 prints that answer, and the summary gives its status. The last line is the `goldenPath` summary, whose `steps` include the one
 that failed. (A mistake in the command itself, found before anything is sent, prints no lines.)
 
-- The **release build of the Gateway cannot run Forks**. When a Fork is refused, the walkthrough
+- Forks need the operator's full set-up: erasure authority, `--allow-positive-registration` over
+  an installed live profile, and the installed deterministic profile. A release build set up that
+  way runs them. When a Fork is refused, the walkthrough
   skips the Forks and the comparison, carries on to erasure, reports itself `failed` and ends
   with exit code 9.
 - If anything else fails, or an outcome is unknown, it **stops before revoking or erasing**. After
@@ -65,7 +67,7 @@ that failed. (A mistake in the command itself, found before anything is sent, pr
 | `fork` | `create --preview ID ...`, `get ID [--wait]` |
 | `ensemble` | `create --preview ID --file`, `get ID [--wait]`, `result ID` |
 | `compare` | `forks --ordinary ID --adversarial ID` |
-| `replay` | `create`, `get ID` |
+| `replay` | `create --export ID --timeline ID --manifest-digest D` (or `--file`), `get ID [--wait]` |
 | `export` | `create --acknowledge-external-copies`, `get ID [--all]`, `member ID INDEX`, `save ID --dir DIR` |
 | `consent` | `revoke CONSENT` |
 | `erasure` | `request --scope private-subject-data --impact-acknowledged`, `status ID` |
@@ -75,27 +77,49 @@ that failed. (A mistake in the command itself, found before anything is sent, pr
 `--file` takes a JSON request body shaped like the contract's examples (`-` reads standard
 input). For rooms you may give just the descriptor.
 
-`replay` is a draft in the contract. It prints "not served yet" and exits with code 0.
-
 `preview evidence` shows what a preview rests on; with `--ensemble` also what each simulated rule
 read. That is not a claim of cause.
-
-## Keeping a copy of your export
-
-    python3 -I pigloros.py export save <EXPORT> --dir my-export
-
-writes each member as `<index>.cbor`, readable only by you; member 0 is the manifest. The
-directory must be new, or empty, yours and closed to others (`chmod 700`); a symbolic link is
-refused. Nothing is written unless **every** member matches its digest (member 0 the manifest's).
-If one does not, for instance because an erasure came in between, the client starts again, and
-after three tries saves nothing (exit 6). A member that is listed but cannot be read makes the save
-incomplete (exit 9). **A saved export is your copy: an erasure cannot recall it.**
 
 A Fork from the command line:
 
     python3 -I pigloros.py fork create --preview <PREVIEW> --timeline <TIMELINE> --seq 1 \
         --horizon 3 --profile deterministic-local-v1 --label Ordinary \
         --target <SOCIETY> --set signal_a=250000@2
+
+## Replays
+
+A Replay checks one of your Timelines against the records kept in one of your exports.
+
+    python3 -I pigloros.py export create --acknowledge-external-copies
+    python3 -I pigloros.py export get <EXPORT>          # data.repro_manifest.digest
+    python3 -I pigloros.py replay create --export <EXPORT> --manifest-digest <DIGEST> \
+        --timeline <TIMELINE>
+    python3 -I pigloros.py replay get <REPLAY> --wait
+
+The export must include `events`. `<TIMELINE>` is the id of one of your own Timelines; the export's
+member list does not show Timeline ids. `replay create` prints `replay_id`: use that, not
+`data.request_id`. Only `recorded-replay` with `replay-v1` is served, which is the default; the
+default `--minimum-claim` is `exact`.
+
+A Replay can be `complete` without having verified anything: read `verification_outcome`. Any
+outcome but `verified-exact` ends with exit code 9 and a note (`diverged`, or for instance
+`invalid-manifest` for an unsigned export).
+
+## Keeping a copy of your export
+
+    python3 -I pigloros.py export save <EXPORT> --dir my-export
+
+writes the layout the contract gives for a saved export, readable only by you:
+
+    my-export/signature.json        the manifest's signature (only if the export is signed)
+    my-export/members/0.cbor        member 0, the manifest
+    my-export/members/<index>.cbor  every other member; the last may hold the replay records
+
+The directory must be new, or empty, yours and closed to others (`chmod 700`); a symbolic link is
+refused. Nothing is written unless **every** member matches its digest (member 0 the manifest's).
+If one does not, for instance because an erasure came in between, the client starts again, and
+after three tries saves nothing (exit 6). A member that is listed but cannot be read makes the save
+incomplete (exit 9). **A saved export is your copy: an erasure cannot recall it.**
 
 ## What you see
 
