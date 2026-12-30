@@ -624,6 +624,13 @@ class ReplayTests(Fixture):
                 self.assertIsNone(record["values"]["execution_steps"])
                 self.assertIsNone(record["values"]["host_calls"])
 
+    def test_a_replay_of_fewer_events_than_claimed_fails(self) -> None:
+        fewer = {t: n - 1 for t, n in exp1_member()[1].items()}
+        with mock.patch.object(tool, "replay_records", lambda member: fewer):
+            record = self.replay_run()
+        self.assertEqual("failed", record["status"])
+        self.assertIn("has 3 Events, not the claimed 4", record["failure"])
+
     def test_the_tool_requires_the_outcome_itself(self) -> None:
         """Also for a list that states no expected outcome."""
         plan = json.loads((LISTS / "replay.json").read_text())

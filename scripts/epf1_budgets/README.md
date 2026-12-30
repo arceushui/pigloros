@@ -30,9 +30,8 @@ the workloads need on top of those steps:
    to `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
 
 **The workloads need recorded consent.** Rooms, exports, Replays and Forks depend on it;
-`live.json` and `deterministic.json` start by reading it from the Session. Step 5 needs a `provision-local-principal`
-that records the consent grants in the ordinary store, and step 4 needs the `resident-keys
-switch-on` command. Until the binary has both, no list passes its first step.
+`live.json` and `deterministic.json` start by reading it from the Session.
+Step 4 switches the resident keys on and step 5 records the consent; a run fails without either.
 
 Prepare from a new first start: a store that has run a workload holds its writes. The trust state
 store stays, and its README step is skipped when it exists.
