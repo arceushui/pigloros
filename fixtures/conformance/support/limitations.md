@@ -78,16 +78,20 @@ Gateway router of `apps/pos-gateway-conformance-adapter`, whose `authorized`
 composition is the production serve composition with a fixture Local Principal
 document; no production authority is sourced from it.
 
-For the gateway-client-conformance layer: the normative surface is the
-documented ADR-014 route table only; there is no OpenAPI document, Golden Path
-transition or public client action or authentication contract. Timeline and
-Event IDs, cursors and error messages are normalized away.
+For the gateway-client-conformance layer: the normative surface is the served
+operations of the Gateway v1 contract, and not every one is exercised: the
+decision path, from a Preference to an Ensemble, is one Local sub-case over
+fixture execution profiles and resident keys, the Ensemble result has only its
+refusal, since the Gateway holds no result, and no case calls the ledger
+prediction or OwnTracks operations. A successful preview evidence read is not
+covered, only its refusals: its answer lists consent ids under an
+`authorization` member, a name the conformance secret check refuses in a
+published bundle. No case calls createReplay or getReplay. Timeline and Event IDs, cursors
+and error messages are normalized away.
 
 For the gateway-client-conformance layer: deletion-redaction is redaction from
-the public (spectator) listener, not ADR-060 deletion. The ADR-060 erasure
-lifecycle cannot be reached through the Gateway until a Gateway erasure route
-exists: once the Gateway owns its erasure host, no Gateway API or route runs an
-erasure command.
+the public (spectator) listener, not ADR-060 deletion. The erasure cases admit
+and read a request but run no erasure driver, so no case reads erased data.
 
 For the artifact-integrity layer: results are Local-relaxation engineering
 evidence, not hosted conformance.

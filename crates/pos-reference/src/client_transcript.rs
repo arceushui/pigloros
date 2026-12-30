@@ -845,7 +845,7 @@ impl GatewayContractV1 {
         let payload = body
             .and_then(|body| body.get("payload"))
             .filter(|_| operation.id == "submitAction");
-        let bytes = payload.map_or(0, |payload| canonical_bytes(payload).len());
+        let bytes = payload.map_or(0, |payload| client_outcome_bytes_v1(payload).len());
         self.within_limit("event_payload_bytes", bytes)
     }
 
@@ -1816,7 +1816,12 @@ fn canonical_member((name, member): (&String, &Value)) -> (Cbor, Cbor) {
     (Cbor::Text(name.clone()), canonical(member))
 }
 
-fn canonical_bytes(value: &Value) -> Vec<u8> {
+/// The deterministic CBOR bytes of an outcome written as JSON.
+///
+/// A fixture's expected outcome is encoded with it, to be compared with the bytes a
+/// transcript gives.
+#[must_use]
+pub fn client_outcome_bytes_v1(value: &Value) -> Vec<u8> {
     let encoded = encode_with_limit(&canonical(value), usize::MAX);
     encoded.unwrap_or_default()
 }
@@ -1882,7 +1887,11 @@ impl Run {
                         .map(|claim| ("replay_claim".to_owned(), json!(claim))),
                 );
                 let entry = Value::Object(entry);
-                (of.unwrap_or(usize::MAX), canonical_bytes(&entry), entry)
+                (
+                    of.unwrap_or(usize::MAX),
+                    client_outcome_bytes_v1(&entry),
+                    entry,
+                )
             })
             .collect();
         entries.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
@@ -1911,7 +1920,7 @@ impl Run {
             .iter()
             .map(|(id, event)| {
                 let masked = event_entry(event, rules, &mut |_| json!("label"));
-                (event.sequence, canonical_bytes(&masked), id, event)
+                (event.sequence, client_outcome_bytes_v1(&masked), id, event)
             })
             .collect();
         ordered.sort_by_cached_key(|entry| (entry.0, entry.1.clone(), entry.2));
@@ -1926,7 +1935,7 @@ impl Run {
                 json!({"operation": operation, "status": status, "code": code})
             })
             .collect();
-        canonical_bytes(&json!({
+        client_outcome_bytes_v1(&json!({
             "format": OUTCOME_FORMAT,
             "operations": operations,
             "events": events,

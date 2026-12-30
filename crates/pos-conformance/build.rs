@@ -1403,17 +1403,17 @@ fn profile_paths(
     let semantic_version = json_text(&profile_value, "semantic_version")?;
     let normative_requirements_path = json_text(&profile_value, "normative_requirements")?;
     let claim_layer = json_text(&profile_value, "claim_layer")?;
-    let expected_profile_id = match claim_layer.as_str() {
-        "artifact-integrity" => "pigloros.w8.artifact-integrity",
-        "empirical-evaluation" => "pigloros.w8.empirical-evaluation",
-        "gateway-client-conformance" => "pigloros.w8.gateway-client-seam",
-        "knowledge-non-interference" => "pigloros.w8.knowledge-non-interference",
-        "metric-conformance" => "pigloros.w8.metric-computation",
-        "plugin-conformance" => "pigloros.w8.plugin-host-seam",
-        "replay-conformance" => "pigloros.w8.replay",
+    let (expected_profile_id, expected_version) = match claim_layer.as_str() {
+        "artifact-integrity" => ("pigloros.w8.artifact-integrity", "1.0.0"),
+        "empirical-evaluation" => ("pigloros.w8.empirical-evaluation", "1.0.0"),
+        "gateway-client-conformance" => ("pigloros.w8.gateway-client-seam", "2.0.0"),
+        "knowledge-non-interference" => ("pigloros.w8.knowledge-non-interference", "1.0.0"),
+        "metric-conformance" => ("pigloros.w8.metric-computation", "1.0.0"),
+        "plugin-conformance" => ("pigloros.w8.plugin-host-seam", "1.0.0"),
+        "replay-conformance" => ("pigloros.w8.replay", "1.0.0"),
         _ => return Err(invalid_data("profile manifest has an unknown claim layer").into()),
     };
-    if profile_id != expected_profile_id || semantic_version != "1.0.0" {
+    if profile_id != expected_profile_id || semantic_version != expected_version {
         return Err(invalid_data(format!(
             "profile manifest {profile} has a non-canonical profile identity"
         ))

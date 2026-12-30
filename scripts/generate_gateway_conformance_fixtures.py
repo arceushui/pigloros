@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the gateway-client-conformance fixtures (provider contract 2.0.0, #1295).
+"""Generate the gateway-client-conformance fixtures (provider contract 3.0.0, #196).
 
 This is the only writer of the payloads, oracles and evidence-status records of the
 `gateway-client-conformance` layer, of its seven provider schemas and of the subject adapter's
@@ -52,7 +52,7 @@ BLAKE3_VECTORS = HERE / "data/blake3_test_vectors.json"
 SCHEMA_DIGESTS_RUST = ROOT / "apps/pos-gateway-conformance-adapter/src/subject/schema_digests.rs"
 
 CLAIM_LAYER = "gateway-client-conformance"
-SCHEMA_ID = "pigloros.gateway-client-conformance.case.v2"
+SCHEMA_ID = "pigloros.gateway-client-conformance.case.v3"
 FAMILIES = (
     "positive",
     "denied",
@@ -119,6 +119,11 @@ ROOM_GRANTS = [
     "export.read",
     "fork.create",
     "fork.read",
+    "option-spec.create",
+    "option-spec.read",
+    "preference.create",
+    "preference.read",
+    "preview-evidence.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",
@@ -127,6 +132,29 @@ ROOM_GRANTS = [
     "timeline.projection.read",
     "world.action.v1.submit",
 ]
+# The operations the `authorized-keyed` fixture Principal is granted: the web client's and the
+# Fork's, sorted. Its one consent permits Forks and no export.
+KEYED_GRANTS = sorted(
+    set(ROOM_GRANTS) - {"fork.create", "fork.read", "timeline.create"}
+    | {"erasure.read", "erasure.request", "fork.create", "fork.read", "timeline.events.read"}
+)
+# The slots each capture fills (requirements section 2).
+CAPTURE_SLOTS = {
+    "timeline": ("{timeline}",),
+    "consent": ("{consent}",),
+    "room": ("{room}",),
+    "room-ref": ("{room}", "{room_digest}"),
+    "erasure": ("{erasure}",),
+    "export": ("{export}",),
+    "preference": ("{preference}", "{preference_digest}"),
+    "option-spec": ("{option_spec}", "{option_spec_digest}"),
+    "preview": ("{preview}", "{profile_digest}"),
+    "action": ("{factual}",),
+    "fork": ("{fork}",),
+    "fork-timeline": ("{fork_timeline}",),
+    "ensemble": ("{ensemble}",),
+    "ensemble-members": ("{ordinary_timeline}", "{adversarial_timeline}"),
+}
 # The single-participant governance record the `authorized-rooms` Principal document records.
 GOVERNANCE = "01JC0GATEWAYW90G0VERN00001"
 # The society participant of the fixture rooms, which the grant need not name.
@@ -160,6 +188,13 @@ ROUTE_CAPABILITY = {
     "ensembles": "ensemble.create",
     "ensemble": "ensemble.read",
     "ensemble-result": "ensemble.result.read",
+    "authoring-context": "session.read",
+    "preferences": "preference.create",
+    "preference": "preference.read",
+    "option-specs": "option-spec.create",
+    "option-spec": "option-spec.read",
+    "evidence": "preview-evidence.read",
+    "other-major": "session.read",
 }
 CAPABILITIES = tuple(sorted(set(ROUTE_CAPABILITY.values())))
 # The Events a `201` response of a route commits (requirements section 5): a room create or
@@ -201,6 +236,10 @@ def route_of(path: str) -> str | None:
         "/v1/me/consent-revocations": "revoke",
         "/v1/me/erasures": "erasures",
         "/v1/me/exports": "exports",
+        "/v1/authoring-context": "authoring-context",
+        "/v1/preferences": "preferences",
+        "/v1/option-specs": "option-specs",
+        "/v2/session": "other-major",
     }
     if base in fixed:
         return fixed[base]
@@ -223,7 +262,12 @@ def route_of(path: str) -> str | None:
         return "preview-actions"
     if re.fullmatch(r"/v1/decision-previews/[^/]+", base):
         return "preview"
+    if re.fullmatch(r"/v1/preferences/[^/]+/revisions/[1-9][0-9]*", base):
+        return "preference"
+    if re.fullmatch(r"/v1/option-specs/[^/]+/revisions/[1-9][0-9]*", base):
+        return "option-spec"
     counterfactual = {
+        r"/v1/decision-previews/[^/]+/evidence": "evidence",
         r"/v1/decision-previews/[^/]+/forks": "forks",
         r"/v1/decision-previews/[^/]+/ensembles": "ensembles",
         r"/v1/forks/[^/]+": "fork",
@@ -286,9 +330,12 @@ class Exchange:
     actor: bool = False
     body: object = None
     has_body: bool = False
-    # The slot this exchange's response fills: `timeline` or `room` (its `id`), `consent`
-    # (the `consent_ref` of its first consent), `erasure` or `export` (its `request_id`).
+    # The slots this exchange's response fills: a key of `CAPTURE_SLOTS`.
     capture: str | None = None
+    # A `GET` is sent again until the member at this pointer has this text.
+    until: tuple[str, str] | None = None
+    # The `Idempotency-Key` sent instead of the sub-case ID.
+    key: str | None = None
 
     def payload(self) -> dict:
         value: dict = {
@@ -303,6 +350,10 @@ class Exchange:
             value["body"] = self.body
         if self.capture is not None:
             value["capture"] = self.capture
+        if self.until is not None:
+            value["until"] = {"pointer": self.until[0], "value": self.until[1]}
+        if self.key is not None:
+            value["key"] = self.key
         return value
 
 
@@ -1152,6 +1203,632 @@ def counterfactual_reads(status: int, code: str) -> list[Exchange]:
     ]
 
 
+# --- Authoring context, Preference, OptionSpec and evidence requests ---
+
+AUTHORING_PATH = "/v1/authoring-context"
+AUTHORING_SCHEMA = "urn:pigloros:gateway:v1:schema:authoring-context"
+AUTHORING_DOMAIN = b"PiglorOS.GatewayAuthoringContext.v1\x00"
+# The golden `getAuthoringContext` examples of the contract, which pin the release digest of
+# each admitted Plugin.
+AUTHORING_EXAMPLES = tuple(
+    ROOT / f"contracts/gateway/v1/examples/authoring-context-{name}.json"
+    for name in ("local", "air-gapped")
+)
+PREFERENCES_PATH = "/v1/preferences"
+OPTION_SPECS_PATH = "/v1/option-specs"
+PREFERENCE_INSTANCE = f"{PREFERENCES_PATH}/{{preference_id}}/revisions/{{revision}}"
+OPTION_SPEC_INSTANCE = f"{OPTION_SPECS_PATH}/{{option_spec_id}}/revisions/{{revision}}"
+EVIDENCE_INSTANCE = f"{PREVIEW_INSTANCE}/evidence"
+# A Preference and an OptionSpec ID no fixture Gateway holds.
+UNKNOWN_PREFERENCE = "01JC0GATEWAYW9PREF00000099"
+UNKNOWN_OPTION_SPEC = "01JC0GATEWAYW9QPT10N000099"
+OTHER_MAJOR_PATH = "/v2/session"
+
+
+def cbor_array(items: list[bytes]) -> bytes:
+    return cbor_head(4, len(items)) + b"".join(items)
+
+
+def authoring_digest(body: dict) -> str:
+    """The `provenance.digest` of an `AuthoringContext`, as its schema states it: BLAKE3 of the
+    domain tag and the deterministic CBOR array of the disclosed fields."""
+    governance = body["governance_record_id"]
+    record = cbor_array(
+        [
+            cbor_text(body["id"]),
+            cbor_head(0, body["generation"]),
+            cbor_head(0, body["redaction_generation"]),
+            cbor_text(body["mode_profile"]["mode_profile_digest"]),
+            cbor_head(0, body["mode_profile"]["binding_epoch"]),
+            b"\xf6" if governance is None else cbor_text(governance),
+            cbor_array(
+                [
+                    cbor_array(
+                        [
+                            cbor_text(plugin[name])
+                            for name in ("plugin_id", "version", "release_digest")
+                        ]
+                    )
+                    for plugin in body["admitted_plugins"]
+                ]
+            ),
+            cbor_array([cbor_text(entity) for entity in body["world_bodies"]]),
+        ]
+    )
+    return golden.blake3(AUTHORING_DOMAIN + record).hex()
+
+
+def admitted_plugins() -> list[dict]:
+    example = json.loads(AUTHORING_EXAMPLES[0].read_text(encoding="utf-8"))
+    return example["response"]["body"]["admitted_plugins"]
+
+
+def authoring_body(mode_profile_id: str, mode: str) -> dict:
+    """The `AuthoringContext` of the `authorized` Principal: no governance record and no world
+    body, so its generation is the session generation 1 plus the Plugin catalogue's 1."""
+    body = {
+        "admitted_plugins": admitted_plugins(),
+        "availability": {"state": "available", "withheld": []},
+        "execution_profile": {
+            "profile_kind": "epf1",
+            "reason": "not-installed",
+            "state": "unavailable",
+        },
+        "generation": 2,
+        "governance_record_id": None,
+        "id": ulid_text(PRINCIPAL_BYTES),
+        "mode_profile": {
+            "binding_epoch": 1,
+            "mode": mode,
+            "mode_profile_digest": MODE_PROFILE_DIGESTS[mode_profile_id],
+            "mode_profile_id": mode_profile_id,
+            "profile_kind": "gateway-mode-v1",
+        },
+        "redaction_generation": 0,
+        "schema_id": AUTHORING_SCHEMA,
+        "world_bodies": [],
+    }
+    body["provenance"] = {"digest": authoring_digest(body), "origin": "host-derived"}
+    # The digest covers the Principal ID, which the observation masks.
+    body["id"] = "<ulid>"
+    return body
+
+
+def authoring(expect: dict, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "GET", AUTHORING_PATH, expect, actor=actor)
+
+
+def preference_request(version: int = 1, weight: int = 800000) -> dict:
+    return {"schema_version": version, "weights": [{"dimension": "nature", "weight_micro": weight}]}
+
+
+def option_spec_request(version: int = 1, options: int = 2) -> dict:
+    alternatives = [
+        {"key": "coast", "label": "Move to the coast", "tags": ["nature"]},
+        {"key": "city", "label": "Stay in the city", "tags": ["cost"]},
+    ]
+    return {"schema_version": version, "options": alternatives[:options]}
+
+
+def create_revision(path: str, body: dict, expect: dict, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "POST", path, expect, actor=actor, body=body, has_body=True)
+
+
+def read_revision(path: str, resource: str, expect: dict, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "GET", f"{path}/{resource}/revisions/1", expect, actor=actor)
+
+
+def revision_exchanges(status: int, code: str, actor: bool = True) -> list[Exchange]:
+    """One create and one read of each family, all answered with the same problem."""
+    return [
+        create_revision(
+            PREFERENCES_PATH,
+            preference_request(),
+            problem(status, code, PREFERENCES_PATH),
+            actor,
+        ),
+        create_revision(
+            OPTION_SPECS_PATH,
+            option_spec_request(),
+            problem(status, code, OPTION_SPECS_PATH),
+            actor,
+        ),
+        read_revision(
+            PREFERENCES_PATH,
+            UNKNOWN_PREFERENCE,
+            problem(status, code, PREFERENCE_INSTANCE),
+            actor,
+        ),
+        read_revision(
+            OPTION_SPECS_PATH,
+            UNKNOWN_OPTION_SPEC,
+            problem(status, code, OPTION_SPEC_INSTANCE),
+            actor,
+        ),
+    ]
+
+
+def read_evidence(
+    expect: dict, actor: bool = True, preview: str = UNKNOWN_PREVIEW, query: str = ""
+) -> Exchange:
+    path = f"{PREVIEWS_PATH}/{preview}/evidence{query}"
+    return Exchange("loopback", "GET", path, expect, actor=actor)
+
+
+def paging_exchanges() -> list[Exchange]:
+    """Two Events read one page at a time: the first page names the second Event's sequence and
+    a cursor, the second is exhausted."""
+    first = {"events": [signal_view("alice", 1)], "next_cursor": "<cursor>", "next_from_seq": 2}
+    last = {"events": [signal_view("bob", 2)], "next_cursor": None, "next_from_seq": None}
+    return [
+        create("pos-15"),
+        signal("alice", observed(201, json_body(signal_view("alice", 1)))),
+        signal("bob", observed(201, json_body(signal_view("bob", 2)))),
+        poll(observed(200, json_body(first)), "?from_seq=0&limit=1"),
+        poll(observed(200, json_body(last)), "?from_seq=2&limit=1"),
+    ]
+
+
+# --- The keyed decision path ---
+
+# The ticks each counterfactual Fork recomputes, after the one simulated action.
+KEYED_HORIZON = 3
+LOCAL_MODE_PROFILE = {
+    "binding_epoch": 1,
+    "mode": "local",
+    "mode_profile_digest": MODE_PROFILE_DIGESTS["gateway-mode-local-v1"],
+    "mode_profile_id": "gateway-mode-local-v1",
+    "profile_kind": "gateway-mode-v1",
+}
+NOT_INSTALLED = {"profile_kind": "epf1", "reason": "not-installed", "state": "unavailable"}
+# The installed test execution profile; its digest is captured once, from the preview's receipt.
+INSTALLED = {
+    "profile_digest": "{profile_digest}",
+    "profile_id": "deterministic-local-v1",
+    "profile_kind": "epf1",
+    "state": "installed",
+}
+AVAILABLE = {"state": "available", "withheld": []}
+
+
+def keyed_plugins() -> list[dict]:
+    """The four Plugins a Fork's room names, in their canonical order."""
+    return [
+        {"plugin_id": plugin["plugin_id"], "version": plugin["version"]}
+        for plugin in admitted_plugins()
+    ]
+
+
+# The one Event type each room Plugin owns.
+KEYED_OWNED = {
+    "gateway-world-actions": "world.action.v1",
+    "society-area-a": "society.signal.area_a",
+    "society-area-b": "society.signal.area_b",
+    "society-area-c": "society.signal.area_c",
+}
+
+
+def capability_set_hash(plugin_id: str) -> bytes:
+    """The capability-set hash of a Plugin that owns one Event type."""
+    return golden.blake3(
+        CAPABILITY_SET_TAG
+        + (1).to_bytes(8, "little")
+        + framed(KEYED_OWNED[plugin_id].encode("ascii"))
+    )
+
+
+def keyed_composition_hash() -> str:
+    """The ADR-041 amendment A4 hash of the four Plugins: each owns one Event type."""
+    plugins = keyed_plugins()
+    record = PLUGIN_COMPOSITION_TAG + len(plugins).to_bytes(8, "little")
+    for plugin in plugins:
+        record += (
+            framed(plugin["plugin_id"].encode("ascii"))
+            + framed(plugin["version"].encode("ascii"))
+            + capability_set_hash(plugin["plugin_id"])
+        )
+    return golden.blake3(record).hex()
+
+
+def keyed_post(
+    path: str, body: dict, expect: dict, capture: str | None, key: str
+) -> Exchange:
+    return Exchange(
+        "loopback",
+        "POST",
+        path,
+        expect,
+        actor=True,
+        body=body,
+        has_body=True,
+        capture=capture,
+        key=key,
+    )
+
+
+def keyed_get(
+    path: str, body: dict, until: tuple[str, str] | None = None, capture: str | None = None
+) -> Exchange:
+    return Exchange(
+        "loopback",
+        "GET",
+        path,
+        observed(200, json_body(body)),
+        actor=True,
+        until=until,
+        capture=capture,
+    )
+
+
+def crockford_bytes(ulid: str) -> bytes:
+    """The sixteen big-endian bytes of a ULID."""
+    number = 0
+    for character in ulid:
+        number = number * 32 + CROCKFORD.index(character)
+    return number.to_bytes(16, "big")
+
+
+def world_action_view(params: list[float]) -> dict:
+    """The committed `world.action.v1` Event as `listEvents` shows it. Its payload is the
+    canonical CBOR array of the `WAC1` magic, version 1, the actor and body IDs, the action
+    kind, the CBOR actuator pair, scope 0, catalogue version 1 and Tick 1; the JSON view of a
+    CBOR byte string is an array of its bytes."""
+    action = world_action(params)
+    pair = cbor_head(4, len(params)) + b"".join(cbor_float(value) for value in params)
+    actor = crockford_bytes(action["actor_entity_id"])
+    body = crockford_bytes(action["body_entity_id"])
+    items = [
+        cbor_head(2, 4) + b"WAC1",
+        cbor_head(0, 1),
+        cbor_head(2, len(actor)) + actor,
+        cbor_head(2, len(body)) + body,
+        cbor_text(action["action_kind"]),
+        cbor_head(2, len(pair)) + pair,
+        cbor_head(0, action["action_scope"]),
+        cbor_head(0, action["catalogue_version"]),
+        cbor_head(0, action["tick"]),
+    ]
+    payload = [
+        list(b"WAC1"),
+        1,
+        list(actor),
+        list(body),
+        action["action_kind"],
+        list(pair),
+        action["action_scope"],
+        action["catalogue_version"],
+        action["tick"],
+    ]
+    return {
+        "entity": ACTOR,
+        "event_type": "world.action.v1",
+        "id": "<ulid>",
+        "payload": payload,
+        "payload_hex": (cbor_head(4, len(items)) + b"".join(items)).hex(),
+        "seq": 1,
+    }
+
+
+def events_page(events: list[dict]) -> dict:
+    return {"events": events, "next_cursor": None, "next_from_seq": None}
+
+
+# The three society areas in the order they are stepped, with the dimension each signals.
+AREAS = (("area_a", "trust"), ("area_b", "opinion"), ("area_c", "economy"))
+# The Event sequences of a Fork's three Ticks after the factual action at 1; 8 is a checkpoint
+# Event that clients do not see.
+FORK_SEQUENCES = (2, 3, 4, 5, 6, 7, 9, 10, 11)
+
+
+def fork_view(assigned: float) -> dict:
+    """The society Events of a Fork that assigns `assigned` to `signal_a` from its first Tick:
+    area A keeps the assigned value, area B is half of A's and area C three quarters of B's,
+    each of the Tick before."""
+    ticks = []
+    a = b = 0.0
+    for _ in range(KEYED_HORIZON):
+        a, b, c = assigned, a * 0.5, b * 0.75
+        ticks.append((a, b + 0.0, c + 0.0))
+    values = [(area, value) for tick in ticks for area, value in zip(AREAS, tick, strict=True)]
+    return events_page(
+        [
+            {
+                "entity": SOCIETY,
+                "event_type": f"society.signal.{area}",
+                "id": "<ulid>",
+                "payload": {
+                    "dimension": dimension,
+                    "object": None,
+                    "subject": None,
+                    "value": value,
+                },
+                "payload_hex": signal_payload(dimension, value, None).hex(),
+                "seq": seq,
+            }
+            for seq, ((area, dimension), value) in zip(FORK_SEQUENCES, values, strict=True)
+        ]
+    )
+
+
+def timeline_events(slot: str, page: dict, query: str = "") -> Exchange:
+    return keyed_get(f"/v1/timelines/{slot}/events{query}", page)
+
+
+def keyed_room() -> Exchange:
+    """A room a Fork can be made of: the four Plugins and one society participant."""
+    descriptor = room_descriptor(250000)
+    descriptor["plugins"] = keyed_plugins()
+    created = room_revision_body(1, 250000, 1)
+    created["descriptor"].update(
+        {"plugins": keyed_plugins(), "plugin_composition_hash": keyed_composition_hash()}
+    )
+    created["provenance"] = {"digest": "{room_digest}", "origin": "principal-authored"}
+    return keyed_post(
+        ROOMS_PATH,
+        {"descriptor": descriptor},
+        observed(201, json_body(created)),
+        "room-ref",
+        "keyed-room",
+    )
+
+
+def revision_body(schema: str, slot: str, member: str, entries: list) -> dict:
+    """The first revision of the fixture actor's Preference or OptionSpec."""
+    return {
+        "availability": AVAILABLE,
+        "blind": "<hash>",
+        "digest": f"{{{slot}_digest}}",
+        "execution_profile": NOT_INSTALLED,
+        "id": f"{{{slot}}}",
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "parent_revision": None,
+        "provenance": {"digest": "<hash>", "origin": "principal-authored"},
+        "revision": 1,
+        "schema_id": f"urn:pigloros:gateway:v1:schema:{schema}",
+        "schema_version": 1,
+        "subject_entity_id": ACTOR,
+        member: entries,
+    }
+
+
+def keyed_revisions() -> list[Exchange]:
+    """A Preference and an OptionSpec are created and read back."""
+    preference = preference_request()
+    options = option_spec_request()
+    families = (
+        (PREFERENCES_PATH, preference, "preference-revision", "preference", "weights"),
+        (OPTION_SPECS_PATH, options, "option-spec-revision", "option_spec", "options"),
+    )
+    exchanges = []
+    for path, request, schema, slot, member in families:
+        body = revision_body(schema, slot, member, request[member])
+        capture = slot.replace("_", "-")
+        expect = observed(201, json_body(body))
+        exchanges.append(keyed_post(path, request, expect, capture, f"keyed-{capture}"))
+        exchanges.append(keyed_get(f"{path}/{{{slot}}}/revisions/1", body))
+    return exchanges
+
+
+def keyed_receipt(key: str, slot: str, collection: str, bound_inputs: dict) -> dict:
+    """The `202` admission receipt of the resource captured as `slot`."""
+    return observed(
+        202,
+        json_body(
+            {
+                "bound_inputs": bound_inputs,
+                "idempotency_key_digest": golden.blake3(key.encode("ascii")).hex(),
+                "operation_id": f"{{{slot}}}",
+                "operation_url": f"/v1/{collection}/<ulid>",
+                "request_id": f"{{{slot}}}",
+                "schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+                "state": "admitted",
+            }
+        ),
+    )
+
+
+def committed_receipt(seq: int, event_schema_id: str, next_cursor: str | None) -> dict:
+    return {
+        "event_id": "<ulid>",
+        "event_schema_id": event_schema_id,
+        "next_cursor": next_cursor,
+        "schema_id": "urn:pigloros:gateway:v1:schema:committed-event-receipt",
+        "seq": seq,
+        "timeline_id": "<ulid>",
+    }
+
+
+def keyed_preview() -> list[Exchange]:
+    """A Decision Preview is admitted and read until it commits its Recommendation: the one
+    weight, on `nature`, scores the `coast` option alone."""
+    references = {
+        "scenario_room": {"id": "{room}", "revision": 1, "digest": "{room_digest}"},
+        "preference": {"id": "{preference}", "revision": 1, "digest": "{preference_digest}"},
+        "option_spec": {"id": "{option_spec}", "revision": 1, "digest": "{option_spec_digest}"},
+    }
+    request = {"schema_version": 1, "profile_id": "deterministic-local-v1", **references}
+    bound = {name: reference["digest"] for name, reference in references.items()}
+    bound["execution_profile"] = "{profile_digest}"
+    bound["mode_profile"] = MODE_PROFILE_DIGESTS["gateway-mode-local-v1"]
+    weight = preference_request()["weights"][0]["weight_micro"]
+    committed = {
+        "actuation": "none",
+        "availability": AVAILABLE,
+        "calibration": {"reason": "no-resolved-predictions", "status": "unavailable"},
+        "committed": committed_receipt(2, "preview.result.v1", None),
+        "execution_profile": INSTALLED,
+        "factual_timeline_id": None,
+        "failure": None,
+        "generation": 2,
+        "id": "{preview}",
+        "inputs": references,
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "proposals": "inert",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "recommendation": {
+            "margin_micro": weight,
+            "option_key": "coast",
+            "scores": [
+                {"match_score_micro": weight, "option_key": "coast"},
+                {"match_score_micro": 0, "option_key": "city"},
+            ],
+            "status": "computed",
+            "toss_up": False,
+        },
+        "schema_id": "urn:pigloros:gateway:v1:schema:decision-preview",
+        "state": "committed",
+        "uncertainty": {"status": "unavailable"},
+    }
+    receipt = keyed_receipt("keyed-preview", "preview", "decision-previews", bound)
+    return [
+        keyed_post(PREVIEWS_PATH, request, receipt, "preview", "keyed-preview"),
+        keyed_get(f"{PREVIEWS_PATH}/{{preview}}", committed, ("/state", "committed")),
+    ]
+
+
+def keyed_action() -> Exchange:
+    """One simulated action opens the preview's factual Timeline."""
+    body = {
+        "entity_id": ACTOR,
+        "event_type": "world.action.v1",
+        "capability": "world.action.v1.submit",
+        "payload": world_action([0.5, 0.25]),
+        "observed_seq": 0,
+    }
+    receipt = committed_receipt(1, "world.action.v1", "<cursor>")
+    return keyed_post(
+        f"{PREVIEWS_PATH}/{{preview}}/actions",
+        body,
+        observed(201, json_body(receipt)),
+        "action",
+        "keyed-action",
+    )
+
+
+def keyed_intervention(value: int) -> dict:
+    return {**intervention(value), "effective_tick": 2}
+
+
+def keyed_cut(**members) -> dict:
+    return {
+        "parent_cut": {"timeline_id": "{factual}", "seq": 1},
+        "horizon_ticks": KEYED_HORIZON,
+        "profile_id": "deterministic-local-v1",
+        **members,
+    }
+
+
+def keyed_resource(schema: str, slot: str, generation: int) -> dict:
+    """The members an ended Fork and an ended Ensemble share."""
+    return {
+        "availability": AVAILABLE,
+        "execution_profile": INSTALLED,
+        "generation": generation,
+        "horizon_ticks": KEYED_HORIZON,
+        "id": f"{{{slot}}}",
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "parent_cut": {"timeline_id": "<ulid>", "seq": 1},
+        "people_after_cut": "absent",
+        "preview_id": "{preview}",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "replay_claim": "exact",
+        "schema_id": f"urn:pigloros:gateway:v1:schema:{schema}",
+        "tier": "strict",
+    }
+
+
+def keyed_member(label: str) -> dict:
+    """One completed Fork: the action is Tick 1, so it recomputes Ticks 2 to 4."""
+    return {
+        "counterfactual_claim": "profile-recomputation",
+        "failure": None,
+        "fork_generation": 1,
+        "label": label,
+        "recomputed_through_tick": 1 + KEYED_HORIZON,
+        "state": "complete",
+        "timeline_id": "<ulid>",
+    }
+
+
+def keyed_counterfactuals() -> list[Exchange]:
+    """One Fork, then an ordinary and an adversarial Ensemble, each read until it completes."""
+    bound = {"preview": "<hash>", "request": "<hash>", "execution_profile": "{profile_digest}"}
+    fork_request = keyed_cut(label="Ordinary", interventions=[keyed_intervention(250000)])
+    fork = {
+        **keyed_resource("fork", "fork", 2),
+        **keyed_member("Ordinary"),
+        "correlation_id": "<correlation>",
+    }
+    conditions = (("Ordinary", "ordinary", 250000), ("Adversarial", "adversarial", -750000))
+    ensemble_request = keyed_cut(
+        conditions=[
+            {"label": label, "condition": name, "interventions": [keyed_intervention(value)]}
+            for label, name, value in conditions
+        ],
+        measures=[],
+    )
+    ensemble = {
+        **keyed_resource("ensemble", "ensemble", 3),
+        "counterfactual_claim": "profile-recomputation",
+        "forks": [
+            {
+                **keyed_member(label),
+                "condition": name,
+                "condition_index": index,
+                "control_check": False,
+                "ordinal": index,
+                "replicate_index": 0,
+            }
+            for index, (label, name, _) in enumerate(conditions)
+        ],
+        "state": "complete",
+    }
+    complete = ("/state", "complete")
+    return [
+        keyed_post(
+            f"{PREVIEWS_PATH}/{{preview}}/forks",
+            fork_request,
+            keyed_receipt("keyed-fork", "fork", "forks", bound),
+            "fork",
+            "keyed-fork",
+        ),
+        keyed_get("/v1/forks/{fork}", fork, complete, "fork-timeline"),
+        timeline_events("{fork_timeline}", fork_view(0.25), "?from_seq=2"),
+        keyed_post(
+            f"{PREVIEWS_PATH}/{{preview}}/ensembles",
+            ensemble_request,
+            keyed_receipt("keyed-ensemble", "ensemble", "ensembles", bound),
+            "ensemble",
+            "keyed-ensemble",
+        ),
+        keyed_get("/v1/ensembles/{ensemble}", ensemble, complete, "ensemble-members"),
+        timeline_events("{ordinary_timeline}", fork_view(0.25), "?from_seq=2"),
+        timeline_events("{adversarial_timeline}", fork_view(-0.75), "?from_seq=2"),
+        Exchange(
+            "loopback",
+            "GET",
+            "/v1/ensembles/{ensemble}/result",
+            problem(404, "not-found-or-unavailable", "/v1/ensembles/{ensemble_id}/result"),
+            actor=True,
+        ),
+    ]
+
+
+def keyed_exchanges() -> list[Exchange]:
+    """The decision path of a host with person keys and installed execution profiles."""
+    listed = [{"consent_ref": "{consent}", "export_permitted": False, "state": "granted"}]
+    body = session_body("gateway-mode-local-v1", "local", "denied", KEYED_GRANTS, 3, listed)
+    return [
+        session(observed(200, json_body(body)), capture="consent"),
+        keyed_room(),
+        *keyed_revisions(),
+        *keyed_preview(),
+        keyed_action(),
+        timeline_events("{factual}", events_page([world_action_view([0.5, 0.25])])),
+        *keyed_counterfactuals(),
+    ]
+
+
 def positive_subcases() -> list[SubCase]:
     page = {"events": [signal_view("alice", 1)], "next_cursor": None, "next_from_seq": None}
     return [
@@ -1238,6 +1915,38 @@ def positive_subcases() -> list[SubCase]:
             "a subject export is admitted, replayed and read back",
             "authorized-rooms",
             export_exchanges(),
+        ),
+        SubCase(
+            "pos.13",
+            "the authoring context discloses the admitted Plugins under the Local mode",
+            "authorized",
+            [authoring(observed(200, json_body(authoring_body("gateway-mode-local-v1", "local"))))],
+        ),
+        SubCase(
+            "pos.14",
+            "on an Air-Gapped store the authoring context discloses the Air-Gapped mode",
+            "authorized-air-gapped",
+            [
+                authoring(
+                    observed(
+                        200,
+                        json_body(authoring_body("gateway-mode-air-gapped-v1", "air-gapped")),
+                    )
+                )
+            ],
+        ),
+        SubCase(
+            "pos.15",
+            "committed Events are read one page at a time until the Timeline is exhausted",
+            "open",
+            paging_exchanges(),
+        ),
+        SubCase(
+            "pos.16",
+            "a Preference and OptionSpec give a committed preview, an action, a Fork and an "
+            "Ensemble with their Events",
+            "authorized-keyed",
+            keyed_exchanges(),
         ),
     ]
 
@@ -1416,11 +2125,11 @@ def denied_subcases() -> list[SubCase]:
             [preview_action(problem(403, "unauthorized", PREVIEW_ACTIONS_INSTANCE))],
         ),
         SubCase(
-            "den.18",
+            "den.23",
             "without the Projection grant a read is unauthorized",
             "authorized",
             [
-                create("den-18", actor=True),
+                create("den-23", actor=True),
                 read_projection(routed_problem(403, "unauthorized", PROJECTION_PATH)),
             ],
         ),
@@ -1464,6 +2173,58 @@ def denied_subcases() -> list[SubCase]:
             [
                 *counterfactual_reads(404, "not-found-or-unavailable"),
                 create_fork(problem(401, "unauthenticated", FORKS_INSTANCE), actor=False),
+            ],
+        ),
+        SubCase(
+            "den.24",
+            "an authoring context read without the actor header is unauthenticated",
+            "authorized",
+            [authoring(problem(401, "unauthenticated", AUTHORING_PATH), actor=False)],
+        ),
+        SubCase(
+            "den.25",
+            "without the Preference and OptionSpec grants every request is unauthorized",
+            "authorized",
+            [
+                *revision_exchanges(403, "unauthorized"),
+                create_revision(
+                    PREFERENCES_PATH,
+                    preference_request(),
+                    problem(401, "unauthenticated", PREFERENCES_PATH),
+                    actor=False,
+                ),
+            ],
+        ),
+        SubCase(
+            "den.26",
+            "an unknown Preference or OptionSpec revision is not found",
+            "authorized-rooms",
+            [
+                read_revision(
+                    PREFERENCES_PATH,
+                    UNKNOWN_PREFERENCE,
+                    problem(404, "not-found-or-unavailable", PREFERENCE_INSTANCE),
+                ),
+                read_revision(
+                    OPTION_SPECS_PATH,
+                    UNKNOWN_OPTION_SPEC,
+                    problem(404, "not-found-or-unavailable", OPTION_SPEC_INSTANCE),
+                ),
+            ],
+        ),
+        SubCase(
+            "den.27",
+            "without the evidence grant a preview evidence read is unauthorized",
+            "authorized",
+            [read_evidence(problem(403, "unauthorized", EVIDENCE_INSTANCE))],
+        ),
+        SubCase(
+            "den.28",
+            "the evidence of an unknown preview is not found and a read needs the actor",
+            "authorized-rooms",
+            [
+                read_evidence(problem(404, "not-found-or-unavailable", EVIDENCE_INSTANCE)),
+                read_evidence(problem(401, "unauthenticated", EVIDENCE_INSTANCE), actor=False),
             ],
         ),
     ]
@@ -1576,11 +2337,11 @@ def malformed_subcases() -> list[SubCase]:
             ],
         ),
         SubCase(
-            "mal.9",
+            "mal.13",
             "a negative Projection cut is a bad query before the authority decision",
             "authorized",
             [
-                create("mal-9", actor=True),
+                create("mal-13", actor=True),
                 read_projection(
                     routed_problem(400, "invalid-request", PROJECTION_PATH), "?at_seq=-1"
                 ),
@@ -1597,6 +2358,46 @@ def malformed_subcases() -> list[SubCase]:
                 ),
                 read_counterfactual(
                     "/v1/forks/not-a-ulid", problem(400, "invalid-request", FORK_INSTANCE)
+                ),
+            ],
+        ),
+        SubCase(
+            "mal.11",
+            "an out-of-range weight, a single option and non-canonical revision IDs are refused",
+            "authorized-rooms",
+            [
+                create_revision(
+                    PREFERENCES_PATH,
+                    preference_request(weight=1500000),
+                    problem(400, "invalid-request", PREFERENCES_PATH),
+                ),
+                create_revision(
+                    OPTION_SPECS_PATH,
+                    option_spec_request(options=1),
+                    problem(400, "invalid-request", OPTION_SPECS_PATH),
+                ),
+                read_revision(
+                    PREFERENCES_PATH,
+                    "not-a-preference",
+                    problem(400, "invalid-request", PREFERENCE_INSTANCE),
+                ),
+                read_revision(
+                    OPTION_SPECS_PATH,
+                    "not-an-option-spec",
+                    problem(400, "invalid-request", OPTION_SPEC_INSTANCE),
+                ),
+            ],
+        ),
+        SubCase(
+            "mal.12",
+            "a non-canonical preview ID and an unknown evidence query member are bad requests",
+            "authorized-rooms",
+            [
+                read_evidence(
+                    problem(400, "invalid-request", EVIDENCE_INSTANCE), preview="not-a-preview"
+                ),
+                read_evidence(
+                    problem(400, "invalid-request", EVIDENCE_INSTANCE), query="?unknown=1"
                 ),
             ],
         ),
@@ -1650,7 +2451,26 @@ def redaction_subcases() -> list[SubCase]:
                 poll(observed(200, json_body(page))),
             ],
             canary=CANARY,
-        )
+        ),
+        SubCase(
+            "del.2",
+            "the public listener serves no erasure route and discloses no erasure",
+            "authorized-erasure",
+            erasure_redaction_exchanges(),
+        ),
+    ]
+
+
+def erasure_redaction_exchanges() -> list[Exchange]:
+    """An erasure admitted on the loopback router is unknown to the public listener."""
+    hidden_request = request_erasure(not_routed(ERASURES_PATH))
+    hidden_read = read_erasure(not_routed(f"{ERASURES_PATH}/<ulid>"))
+    hidden_request.router = hidden_read.router = "spectator"
+    return [
+        request_erasure(observed(202, json_body(admission_receipt("del.2"))), capture=True),
+        hidden_request,
+        hidden_read,
+        read_erasure(observed(200, json_body(submitted_erasure()))),
     ]
 
 
@@ -1722,7 +2542,58 @@ def downgrade_subcases() -> list[SubCase]:
                 ),
             ],
         ),
+        SubCase(
+            "dgr.7",
+            "a host without person keys stores no Preference and no OptionSpec, retries included",
+            "authorized-rooms",
+            keyless_revision_exchanges(),
+        ),
+        SubCase(
+            "dgr.8",
+            "a Preference or OptionSpec of schema version 2 is refused with no fallback",
+            "authorized-rooms",
+            [
+                create_revision(
+                    PREFERENCES_PATH,
+                    preference_request(version=2),
+                    problem(400, "unsupported-version", PREFERENCES_PATH),
+                ),
+                create_revision(
+                    OPTION_SPECS_PATH,
+                    option_spec_request(version=2),
+                    problem(400, "unsupported-version", OPTION_SPECS_PATH),
+                ),
+            ],
+        ),
+        SubCase(
+            "dgr.9",
+            "a request under another API major is an unsupported version",
+            "open",
+            [
+                Exchange(
+                    "loopback",
+                    "GET",
+                    OTHER_MAJOR_PATH,
+                    problem(400, "unsupported-version", OTHER_MAJOR_PATH),
+                )
+            ],
+        ),
     ]
+
+
+def keyless_revision_exchanges() -> list[Exchange]:
+    """A refused create records nothing, so its exact retry is refused again."""
+    preference = create_revision(
+        PREFERENCES_PATH,
+        preference_request(),
+        problem(409, "incompatible-profile", PREFERENCES_PATH),
+    )
+    option_spec = create_revision(
+        OPTION_SPECS_PATH,
+        option_spec_request(),
+        problem(409, "incompatible-profile", OPTION_SPECS_PATH),
+    )
+    return [preference, preference, option_spec, option_spec]
 
 
 def independent_subcases() -> list[SubCase]:
@@ -1913,7 +2784,14 @@ def family_schema(family: str) -> dict:
             "path": {"type": "string", "pattern": "^/[!-~]{0,255}$"},
             "actor": {"const": True},
             "body": {},
-            "capture": {"enum": ["timeline", "consent", "room", "erasure", "export"]},
+            "capture": {"enum": list(CAPTURE_SLOTS)},
+            "until": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["pointer", "value"],
+                "properties": {"pointer": {"type": "string"}, "value": {"type": "string"}},
+            },
+            "key": {"type": "string", "pattern": "^[!-~]{1,64}$"},
             "expect": {"$ref": "#/$defs/observation"},
         },
     }
@@ -1935,6 +2813,7 @@ def family_schema(family: str) -> dict:
                     "authorized-erasure-held",
                     "authorized-erasure-expired",
                     "authorized-erasure-closed",
+                    "authorized-keyed",
                 ]
             },
             "exchanges": {
@@ -1948,7 +2827,7 @@ def family_schema(family: str) -> dict:
     }
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": f"urn:pigloros:gateway-client-conformance:case:v2:{family}",
+        "$id": f"urn:pigloros:gateway-client-conformance:case:v3:{family}",
         "title": f"Gateway client conformance case payload, family {family}",
         "type": "object",
         "additionalProperties": False,
@@ -2029,7 +2908,9 @@ def check_blake3_vectors() -> None:
 
 
 def cbor_decode(data: bytes) -> object:
-    """An independent decoder of the CBOR subset of a signal payload (text, map, null, floats)."""
+    """An independent decoder of the CBOR subset of the committed payloads: unsigned integers,
+    byte and text strings, arrays, maps, null and floats. A byte string is a list of its bytes,
+    as the JSON view shows it."""
 
     def item(pos: int) -> tuple[object, int]:
         initial = data[pos]
@@ -2048,6 +2929,16 @@ def cbor_decode(data: bytes) -> object:
             length, pos = data[pos + 1], pos + 2
         else:
             length, pos = int.from_bytes(data[pos + 1 : pos + 3], "big"), pos + 3
+        if major == 0:
+            return length, pos
+        if major == 2:
+            return list(data[pos : pos + length]), pos + length
+        if major == 4:
+            items = []
+            for _ in range(length):
+                element, pos = item(pos)
+                items.append(element)
+            return items, pos
         if major == 3:
             return data[pos : pos + length].decode("utf-8"), pos + length
         if major == 5:
@@ -2068,8 +2959,15 @@ def every_subcase() -> list[tuple[str, SubCase]]:
     return [(family, sub) for family in FAMILIES for sub in SUBCASES[family]()]
 
 
+def payload_entity(event_type: str) -> str:
+    """The entity a fixture Event of `event_type` is on."""
+    if event_type.startswith("society.signal.area_"):
+        return SOCIETY
+    return ACTOR if event_type == "world.action.v1" else ENTITY
+
+
 def check_signal_payloads() -> None:
-    """Each payload_hex decodes back to the polled `payload` view and to the request."""
+    """Each payload_hex decodes back to its `payload` view."""
     for family, sub in every_subcase():
         for exchange in sub.exchanges:
             body = exchange.expect.get("body")
@@ -2081,12 +2979,13 @@ def check_signal_payloads() -> None:
                 if not isinstance(view, dict) or "payload_hex" not in view:
                     continue
                 decoded = cbor_decode(bytes.fromhex(view["payload_hex"]))
-                if list(decoded) != ["dimension", "value", "subject", "object"]:
+                signal = view["event_type"].startswith("society.signal")
+                if signal and list(decoded) != ["dimension", "value", "subject", "object"]:
                     raise SystemExit(f"{sub.id}: the signal keys are not in declaration order")
                 if decoded != view["payload"]:
                     raise SystemExit(f"{sub.id}: payload_hex does not decode to the payload view")
-                if view["entity"] != ENTITY:
-                    raise SystemExit(f"{sub.id}: the signal entity is not the fixture entity")
+                if view["entity"] != payload_entity(view["event_type"]):
+                    raise SystemExit(f"{sub.id}: an Event is on another entity")
     if cbor_float(0.5) != b"\xf9\x38\x00" or cbor_float(0.1)[0] != 0xFB:
         raise SystemExit("the shortest-float rule is broken")
 
@@ -2111,6 +3010,16 @@ MASKED_DIGESTS = (
     ("urn:pigloros:gateway:v1:schema:erasure", "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:projection", "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", "trust"),
+    ("urn:pigloros:gateway:v1:schema:preference-revision", "provenance", "digest"),
+    ("urn:pigloros:gateway:v1:schema:option-spec-revision", "provenance", "digest"),
+    *(
+        (f"urn:pigloros:gateway:v1:schema:{schema}", "provenance", "digest")
+        for schema in ("decision-preview", "fork", "ensemble")
+    ),
+    *(
+        ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", field_name)
+        for field_name in ("preview", "request")
+    ),
 )
 # `n` lowercase hex digits, not all zero (the contract's hash and correlation ID patterns).
 NONZERO_HEX = "(?!0+$)[0-9a-f]{{{}}}"
@@ -2155,7 +3064,7 @@ def normalize(value: object, key: str | None = None) -> object:
             )
         if key == "correlation_id" and re.fullmatch(NONZERO_HEX.format(32), value):
             return "<correlation>"
-        if key == "descriptor_hash" and re.fullmatch(NONZERO_HEX.format(64), value):
+        if key in ("blind", "descriptor_hash") and re.fullmatch(NONZERO_HEX.format(64), value):
             return "<hash>"
     return value
 
@@ -2316,26 +3225,18 @@ def check_routes_and_usage() -> None:
         needed: set[str] = set()
         steps = events = 0
         for sub in SUBCASES[family]():
-            captured = consent_captured = room_captured = erasure_captured = export_captured = False
+            captured: set[str] = set()
             for exchange in sub.exchanges:
                 route = route_of(exchange.path)
                 if route is None:
                     raise SystemExit(f"{sub.id}: {exchange.path} is no Gateway route")
-                if "{timeline}" in exchange.path and not captured:
-                    raise SystemExit(f"{sub.id}: a Timeline is used before it is captured")
-                if "{consent}" in json.dumps(exchange.body) and not consent_captured:
-                    raise SystemExit(f"{sub.id}: a consent is used before it is captured")
-                if "{room}" in exchange.path and not room_captured:
-                    raise SystemExit(f"{sub.id}: a room is used before it is captured")
-                if "{erasure}" in exchange.path and not erasure_captured:
-                    raise SystemExit(f"{sub.id}: an erasure is used before it is captured")
-                if "{export}" in exchange.path and not export_captured:
-                    raise SystemExit(f"{sub.id}: an export is used before it is captured")
-                export_captured = export_captured or exchange.capture == "export"
-                erasure_captured = erasure_captured or exchange.capture == "erasure"
-                captured = captured or exchange.capture == "timeline"
-                room_captured = room_captured or exchange.capture == "room"
-                consent_captured = consent_captured or exchange.capture == "consent"
+                text = exchange.path + json.dumps(exchange.body)
+                for slot in {slot for slots in CAPTURE_SLOTS.values() for slot in slots}:
+                    if slot in text and slot not in captured:
+                        raise SystemExit(f"{sub.id}: {slot} is used before it is captured")
+                if exchange.until is not None and exchange.method != "GET":
+                    raise SystemExit(f"{sub.id}: only a GET waits")
+                captured.update(CAPTURE_SLOTS.get(exchange.capture, ()))
                 if exchange.expect == REFUSED:
                     continue
                 needed.add(ROUTE_CAPABILITY[route])
@@ -2364,7 +3265,19 @@ def check_payload_schemas() -> None:
             raise SystemExit(f"{family}: the payload violates its schema: {errors[:3]}")
 
 
+def check_authoring_digests() -> None:
+    """This module's encoder reproduces the provenance digest of both golden authoring-context
+    examples, which name the same admitted Plugins."""
+    for path in AUTHORING_EXAMPLES:
+        body = json.loads(path.read_text(encoding="utf-8"))["response"]["body"]
+        if authoring_digest(body) != body["provenance"]["digest"]:
+            raise SystemExit(f"{path.name}: the authoring-context digest differs")
+        if body["admitted_plugins"] != admitted_plugins():
+            raise SystemExit(f"{path.name}: the admitted Plugins differ")
+
+
 def self_test() -> None:
+    check_authoring_digests()
     check_blake3_vectors()
     check_signal_payloads()
     check_normalization()
@@ -2409,11 +3322,11 @@ def schema_digests_rust() -> str:
 // @generated by scripts/generate_gateway_conformance_fixtures.py; do not edit.
 
 //! The pinned digests of the gateway-client-conformance schema members of the seven families
-//! (provider contract 2.0.0, #1295).
+//! (provider contract 3.0.0).
 //!
 //! The digest of the schema member of an attempt must equal the digest pinned here for its
-//! family; a mismatch, such as a schema member of the Draft provider contract 1.0.0, is a
-//! non-executed outcome: there is no reader for 1.0.0. The fixture generator writes this file
+//! family; a mismatch, such as a schema member of the replaced provider contracts, is a
+//! non-executed outcome: there is no reader for 1.0.0 or 2.0.0. The fixture generator writes this file
 //! from the checked-in schema members and its `--check` verifies it.
 
 use pos_reference::evaluator_domain::FixtureFamily;

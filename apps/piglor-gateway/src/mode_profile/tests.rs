@@ -1191,3 +1191,30 @@ fn a_failed_open_keeps_a_version_refusal() {
         GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unavailable)
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_composition_is_told_the_verified_closure() -> TestResult {
+    in_air_gapped_namespace(
+        "a_test_composition_is_told_the_verified_closure",
+        verified_closure_is_told,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn verified_closure_is_told() -> TestResult {
+    let (_directory, path) = temporary_database()?;
+    let mut host = sqlite_host(&path)?;
+    let mode = bind_gateway_mode_v1(
+        GatewayModeProfileIdV1::AirGapped,
+        bundled(loopback()),
+        &mut host,
+    )?;
+    let named = crate::test_composition::verified_closure_for_test(&mode);
+    assert_eq!(named.as_ref().map(|(_, members)| members.len()), Some(1));
+    assert_eq!(
+        named.map(|(manifest, _)| manifest),
+        mode.verified_closure().map(|(manifest, _)| manifest)
+    );
+    Ok(())
+}

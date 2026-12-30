@@ -2,27 +2,36 @@
 
 Profile `pigloros.w8.gateway-client-seam`, claim layer `GatewayClientConformance = 3`, subject
 adapter `public-gateway-protocol`, provider `pigloros.fixture.gateway-client-conformance`
-contract `2.0.0`, ABI 1.0 (Redmine #1295; owner decisions of 2026-11-07 on #1295). The normative
-surface is the served routes of the Draft Gateway v1 contract `contracts/gateway/v1/openapi.json`
-and its RFC 9457 problem-type registry (#301, #1312); `scripts/check_gateway_contract.py`
-validates every expected response below against that description. There is no Golden Path
-transition, Scenario Room execution, or new authentication or action contract in this profile;
-Scenario Room authoring is the immutable revision routes of #303. No fixture relies on a live
+contract `3.0.0`, ABI 1.0, profile version 2.0.0. The normative
+surface is the served operations of the Draft Gateway v1 contract `contracts/gateway/v1/openapi.json`
+and its RFC 9457 problem-type registry; `scripts/check_gateway_contract.py`
+validates every expected response below against that description. The `authorized-keyed`
+sub-case commits a Decision Preview, runs an action on it, runs a Fork and an Ensemble, and
+reads the Events of the factual, Fork and member Timelines, over fixture execution profiles and
+resident keys. A successful preview evidence read has no case: its body names consent ids under
+an `authorization` member, a name the conformance secret check refuses in a published bundle, so
+only the evidence refusals are pinned. `getEnsembleResult` has no success case: this Gateway
+holds no Ensemble result, so the sub-case pins its refusal. No case covers the ledger
+prediction or OwnTracks operations. No case calls `createReplay` or `getReplay`, so the
+profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
 service or on the Gateway implementation as its oracle: every expected exchange is written by
 `scripts/generate_gateway_conformance_fixtures.py` from this text.
 
 ## 1. Case payload
 
 A case payload is RFC 8785 JSON with exactly the members `schema`
-(`pigloros.gateway-client-conformance.case.v2`), `family` (the family name) and `subcases`
-(1 to 64). There is no reader for provider contract 1.0.0. A sub-case has exactly `id`
+(`pigloros.gateway-client-conformance.case.v3`), `family` (the family name) and `subcases`
+(1 to 64). There is no reader for provider contract 1.0.0 or 2.0.0. A sub-case has exactly `id`
 (`<prefix>.<n>`), `title`, `composition` (`open`, `authorized`, `authorized-air-gapped`,
 `authorized-consented`, `authorized-rooms`, `authorized-erasure`, `authorized-erasure-held`,
-`authorized-erasure-expired` or `authorized-erasure-closed`), `exchanges` (1 to 128), and
+`authorized-erasure-expired`, `authorized-erasure-closed` or `authorized-keyed`), `exchanges` (1 to 128), and
 optionally `canary` (1 to 64 printable ASCII bytes). An exchange has exactly `router`
 (`loopback` or `spectator`), `method` (`GET` or `POST`), `path`, `expect`, and optionally
-`actor` (`true`), `body` (any JSON value other than null) and `capture` (`"timeline"`,
-`"consent"`, `"room"`, `"erasure"` or `"export"`). An
+`actor` (`true`), `body` (any JSON value other than null), `capture` (`"timeline"`,
+`"consent"`, `"room"`, `"room-ref"`, `"erasure"`, `"export"`, `"preference"`, `"option-spec"`,
+`"preview"`, `"action"`, `"fork"`, `"fork-timeline"`, `"ensemble"` or `"ensemble-members"`),
+`until` (exactly `pointer`, a JSON pointer,
+and `value`, a text; only on a `GET`) and `key` (1 to 64 printable ASCII bytes without space). An
 optional member that is null is the same as an absent one. A `title` is 1 to 160 printable ASCII
 bytes (space allowed), a `path` 1 to 256 printable ASCII bytes without space, and a sub-case `id`
 is the family prefix, a dot and one or more decimal digits. A payload outside
@@ -59,6 +68,13 @@ The path without its query names one route; any other path is outside the gramma
 | ensembles | `POST /v1/decision-previews/:preview/ensembles` | `ensemble.create` |
 | ensemble | `GET /v1/ensembles/:ensemble` | `ensemble.read` |
 | ensemble-result | `GET /v1/ensembles/:ensemble/result` | `ensemble.result.read` |
+| authoring-context | `GET /v1/authoring-context` | `session.read` |
+| preferences | `POST /v1/preferences` | `preference.create` |
+| preference | `GET /v1/preferences/:preference/revisions/:revision` | `preference.read` |
+| option-specs | `POST /v1/option-specs` | `option-spec.create` |
+| option-spec | `GET /v1/option-specs/:option-spec/revisions/:revision` | `option-spec.read` |
+| evidence | `GET /v1/decision-previews/:preview/evidence` | `preview-evidence.read` |
+| other-major | `GET /v2/session` | `session.read` |
 
 The `actions` and `preview-actions` routes need the same grant, `world.action.v1.submit`, so a
 provider that declares it serves both routes.
@@ -71,10 +87,24 @@ of the response of the last earlier sent exchange of the sub-case that sets `cap
 sets `capture` to `room`, and `:revision` is a positive decimal integer without a leading zero.
 The literal `{erasure}` in a path is the `request_id` of the response of the last earlier sent
 exchange that sets `capture` to `erasure`, and `{export}` likewise of the last one that sets it to
-`export`. `:preview` is any non-empty segment; no capture fills
-it, since no fixture Gateway admits a Decision Preview before an EPF1 is installed (#305).
-`:fork` and `:ensemble` are likewise any non-empty segment that no capture fills, since no
-fixture Gateway admits a Fork or an Ensemble.
+`export`. `:preview`, `:fork`, `:ensemble`, `:preference` and `:option-spec` are each any
+non-empty segment; the captures below fill the literals of the same names.
+
+A `room-ref` capture fills `{room}` and, from `provenance.digest`, `{room_digest}`. A
+`preference` capture fills `{preference}` from `id` and `{preference_digest}` from `digest`, and
+`option-spec` likewise `{option_spec}` and `{option_spec_digest}`. A `preview`, `fork` or
+`ensemble` capture fills `{preview}`, `{fork}` or `{ensemble}` from `request_id`, and a
+`preview` capture also fills `{profile_digest}` from `bound_inputs.execution_profile`. An
+`action` capture fills `{factual}` from `timeline_id`, a `fork-timeline` capture fills
+`{fork_timeline}` likewise, and an `ensemble-members` capture fills `{ordinary_timeline}` and
+`{adversarial_timeline}` from the `timeline_id` of the first and second member of `forks`. A
+literal is replaced in a path and in a request body alike, and an exchange that uses one before
+its capture is outside the grammar. A value is captured only in its shape, a digest of 64
+lowercase hex digits not all zero for a `digest` literal and a ULID for every other.
+
+An exchange with `until` is sent again, after 50 ms, while it answers `200` without the text
+`value` at `pointer`, until 80 seconds have passed since the sub-case began; only its last
+response is observed, and it counts as one step.
 The literal
 `{consent}` in a request body is replaced by the `consent_ref` of the first member of
 `consents` of the response of the last earlier sent exchange that sets `capture` to `consent`;
@@ -132,7 +162,10 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   `world.action.v1.submit` (#306), and `export.create`, `export.read` (resource `export.status`,
   action `read`) and `export.member.read` (resource `export.member`, action `read`), and
   `fork.create`, `fork.read` (resource `fork.status`, action `read`), `ensemble.create`,
-  `ensemble.read` (resource `ensemble.status`, action `read`) and `ensemble.result.read`, records the
+  `ensemble.read` (resource `ensemble.status`, action `read`) and `ensemble.result.read`, and
+  `preference.create`, `preference.read` (resource `preference.revision`, action `read`),
+  `option-spec.create`, `option-spec.read` (resource `option-spec.revision`, action `read`) and
+  `preview-evidence.read`, records the
   single-participant governance record `01JC0GATEWAYW90G0VERN00001`, and binds one consent of
   the fixture actor to itself, purpose `operation`, data categories `timeline` and `export`,
   export permitted, so it governs `timeline.create` and `export.create` and a room may name it as its `privacy_export_ref`. Its
@@ -142,8 +175,21 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   `gateway-world-actions` `0.1.0`, which owns the Event type `world.action.v1`, with one rule
   `gateway-world-actions.nudge.scale`.
 
+- `authorized-keyed`: the serve composition of a host with resident keys, installed fixture
+  execution profiles and a running Fork worker, over a fresh SQLite store bound to the Local
+  execution mode. In order: the store is bound; a Local Principal is provisioned without keys;
+  the world body `01JC0GATEWAYF1XTVREB0DY000` is provisioned; a fixture Local erasure bundle is
+  built as for `authorized-erasure`; `resident-keys switch-on` writes a key file under a fixture
+  file key; the Principal is provisioned again, which records its consent; and the Gateway serves
+  with Local erasure required. The key file, status file and trust state are in the sub-case's
+  own directory. The Principal is granted the operations of `authorized-rooms` other than
+  `timeline.create`, and `timeline.events.read`, `erasure.request` and `erasure.read`; its one consent, by the fixture actor to itself, purpose `operation`, data
+  categories `decision-preview`, `ensemble`, `fork`, `option-spec`, `preference`,
+  `scenario-room` and `scenario-room.revision`, permits Forks and no export. Its room requests
+  the four reviewed Plugins `gateway-world-actions` and `society-area-a`, `-b` and `-c` `0.1.0`.
+
 A request `body` is sent as compact JSON with `content-type: application/json`. Every request
-carries `idempotency-key: <sub-case id>`; routes without an idempotency key ignore it, and two
+carries `idempotency-key: <key>`, or `<sub-case id>` without one; routes without an idempotency key ignore it, and two
 identical actions of one sub-case are an exact retry.
 
 ## 4. Observations and normalization
@@ -156,10 +202,10 @@ answer `Cache-Control: no-store`, so every expected observation of a sent exchan
 `"headers": {"cache-control": "no-store"}` and an answer without it, or with any other value,
 does not match. The body is
 `{"json": <value>}` when the response bytes are one JSON value, else the string `"non-json"`.
-The value is normalized. First, every text value equal to the consent, room or erasure the
-sub-case has captured so far (including by this exchange) becomes the slot literal
-`"{consent}"`, `"{room}"`, `"{erasure}"` or `"{export}"`, so a response echoing the captured
-consent, room, erasure or export is pinned and an echo of any other value stays raw. Then the identities, cursors and messages the documentation does not
+The value is normalized. First, every text value equal to one the sub-case has captured so far
+(including by this exchange) becomes its slot literal, such as `"{consent}"` or
+`"{preference_digest}"`, so a response echoing a captured value is pinned and an echo of any
+other value stays raw; `{timeline}` and `{factual}` values are not substituted. Then the identities, cursors and messages the documentation does not
 fix are permitted nondeterministic operational fields:
 
 - a member `next_cursor` whose value is `v1.<64 lowercase hex>.<ULID>.<positive integer>` or
@@ -185,6 +231,13 @@ fix are permitted nondeterministic operational fields:
   masked the same way, as are the `bound_inputs` `cut` and `consent` of an admission receipt
   (they cover the run-local export, Timeline and consent IDs); every other provenance digest,
   such as a Session's, stays as it is;
+- a member `blind` whose value is 64 lowercase hex digits, not all zero, becomes `"<hash>"` (a
+  revision's blind is random);
+- under the same rule, so do the `provenance` `digest` of a `preference-revision`,
+  `option-spec-revision`, `decision-preview`, `fork` or `ensemble` object,
+  and the `bound_inputs` `preview` and `request` of an admission receipt (they cover run-local
+  IDs). The execution profile digest is not masked: it is captured once and every later
+  response must give the same one;
 - a member `request_id`, `operation_id` or `operation_url` is treated as a member `id`: every
   ULID segment of it becomes `<ulid>`, after a value equal to the captured erasure became
   `"{erasure}"`.
@@ -195,6 +248,11 @@ match. An exchange matches when its observation equals `expect`.
 The payload of a `society.signal` Event is the CBOR map of its four text keys in declaration
 order (`dimension`, `value`, `subject`, `object`), the value in the shortest IEEE 754 width that
 holds it exactly, and an absent subject or object as null; `payload_hex` is its lowercase hex.
+The society areas `society.signal.area_a`, `_b` and `_c` use the same map. The payload of a
+`world.action.v1` Event is the CBOR array of the bytes `WAC1`, version 1, the 16 bytes of the
+actor and of the body, the action kind, the bytes of the CBOR pair of actuator values, scope 0,
+the catalogue version and the Tick; its `payload` view shows each byte string as an array of
+numbers.
 
 ## 5. Results and usage
 
@@ -238,8 +296,13 @@ are 0.
   no driver committed a client-cache redaction generation (#1449, #1407); on `authorized-rooms`
   a subject export is admitted with the `202` admission receipt, an exact retry answers the same
   receipt, and the export reads back `exported` with the `exact` claim and, as the actor owns no
-  Timeline, its manifest of 72 bytes as its one member. No member read is a `200` case: its
-  CBOR body is not JSON.
+  Timeline, its manifest of 63 bytes as its one member. No member read is a `200` case: its
+  CBOR body is not JSON. The
+  authoring context of the `authorized` and `authorized-air-gapped` compositions discloses no
+  governance record and no world body, generation 2, the admitted Plugins with the release
+  digests the contract's golden examples state, and the provenance digest its schema states;
+  two Society Signals are polled one page at a time, the first page naming the second Event's
+  sequence and a cursor and the second page exhausted.
 - **denied** (`capability-denied`): an action without a host authorizer is the `401`
   `unauthenticated` problem and an action the fixture authority does not grant is the `403`
   `unauthorized` problem, each followed by an empty poll (denial without state change); a route
@@ -270,7 +333,13 @@ are 0.
   `not-found-or-unavailable` problem and a Fork request without the actor header the `401`
   `unauthenticated` problem; on `authorized`, which holds no export grant, a
   subject export request, a status read and a member read are each the `403` `unauthorized`
-  problem and an export request without the actor header is the `401` `unauthenticated` problem.
+  problem and an export request without the actor header is the `401` `unauthenticated` problem;
+  an authoring context read without the actor header is the `401` `unauthenticated` problem; on
+  `authorized`, which holds no Preference, OptionSpec or evidence grant, their creates and reads
+  are each the `403` `unauthorized` problem and a create without the actor header the `401`
+  `unauthenticated` problem; on `authorized-rooms` a read of an unknown Preference or OptionSpec
+  revision, and of the evidence of an unknown preview, is the `404` `not-found-or-unavailable`
+  problem, and an evidence read without the actor header the `401` `unauthenticated` problem.
 - **malformed** (`malformed-payload`): `cursor` with `from_seq` and `limit=101` are the `400`
   `invalid-request` problem; a Timeline ID that is not a ULID is `400` `invalid-request`;
   integer action `params` are the `422` `admission-rejected` problem, and nothing is committed;
@@ -290,7 +359,10 @@ are 0.
   canonical decimal of 0 to 1023, and one of `schema_version` 2 is the `400`
   `unsupported-version` problem, each before the authority decision. On `authorized-rooms` a
   Fork request naming a tier, an Ensemble request naming one measure twice and a Fork ID that is
-  not a ULID are the `400` `invalid-request` problem, each before the authority decision.
+  not a ULID are the `400` `invalid-request` problem, each before the authority decision. On
+  `authorized-rooms` a Preference weight outside [-1, 1], an OptionSpec of one option, a
+  Preference or OptionSpec ID that is not a ULID, a preview ID that is not a ULID in an evidence
+  read and an unknown evidence query member are the `400` `invalid-request` problem.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.
@@ -298,7 +370,10 @@ are 0.
   through the loopback router; on the same Gateway the spectator router answers the Timeline
   events and signals routes with the `404` `not-found-or-unavailable` problem, still answers `/health` and `/v1/ledger`, and no
   spectator response contains the canary; the loopback poll still returns the Event. This is
-  redaction from the public surface, not ADR-060 deletion (see `support/limitations.md`).
+  redaction from the public surface, not ADR-060 deletion (see `support/limitations.md`). On
+  `authorized-erasure` an erasure is admitted through the loopback router; the spectator router
+  answers the erasure request and read routes with the `404` `not-found-or-unavailable` problem,
+  and the loopback read still answers `submitted`.
 - **downgrade** (`incompatible-contract`): the legacy `world.action` event type is the `400`
   `unsupported-version` problem and the legacy `world.action.submit` capability is the `403`
   `unauthorized` problem, with no fallback and nothing committed; on `authorized-rooms` a
@@ -309,9 +384,19 @@ are 0.
   the `409` `incompatible-profile` problem and one of `event_type` `world.action.v2` the `400`
   `unsupported-version` problem, with no fallback and nothing committed (#306); on
   `authorized-rooms` an Ensemble request naming a measure, and one declaring `replicates`, are
-  each the `422` `admission-rejected` problem, refused before the authority decision. No fixture
-  sends a well-formed Fork or Ensemble create that the Gateway would admit or refuse by profile:
-  the subject runs no counterfactual composition.
+  each the `422` `admission-rejected` problem, refused before the authority decision. On
+  `authorized-keyed`, a Preference and an OptionSpec are each created and read back; a Decision
+  Preview over them and the room is admitted and read until `committed`, recommending the only
+  option the weight matches; one
+  simulated action commits and its Event is read; a Fork, then an ordinary and an adversarial
+  Ensemble, are admitted and each read until `complete`; and the society Events of the Fork and
+  of both members are read. Area A keeps the assigned `signal_a` (0.25, or -0.75 for the
+  adversarial member), area B is half of A's value and area C three quarters of B's, each of the
+  Tick before, over three Ticks. The Ensemble result is `not-found-or-unavailable`. On `authorized-rooms`, on a host without
+  person keys, a well-formed Preference and OptionSpec create and each one's exact retry are
+  the `409` `incompatible-profile` problem, with nothing recorded, and one of `schema_version` 2
+  is the `400` `unsupported-version` problem; a request under another API major (`GET
+  /v2/session`) is the `400` `unsupported-version` problem.
 - **independent-evaluation:** the digests of a health exchange and of a created Timeline with
   its empty page.
 

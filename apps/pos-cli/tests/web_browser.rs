@@ -9,19 +9,24 @@
 /// The fixture consent grants of the setup document, as the Gateway adapter records them.
 #[path = "../../pos-gateway-conformance-adapter/src/subject/grant_fixture.rs"]
 pub mod grant_fixture;
+/// The keys, trust state and credential directories of a host with person keys.
+#[path = "../../../crates/pos-local-erasure-loader/tests/support/signing.rs"]
+pub mod signing;
 
 #[path = "web_client/answers.rs"]
 pub mod answers;
 #[path = "web_client/cdp.rs"]
 pub mod cdp;
 #[path = "web_client/clean_room.rs"]
-mod clean_room;
+pub mod clean_room;
 #[path = "web_client/comparison.rs"]
 mod comparison;
 #[path = "web_client/journey.rs"]
 mod journey;
 #[path = "web_client/late.rs"]
 mod late;
+#[path = "web_client/launch_path.rs"]
+mod launch_path;
 #[path = "web_client/rules.rs"]
 pub mod rules;
 #[path = "web_client/sources.rs"]
@@ -57,7 +62,7 @@ use piglor_gateway::{
     router_for_addr,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     world_bodies::provision_world_bodies_on_host,
-    AppState, LedgerWriteMode,
+    AppState, Gateway, LedgerWriteMode,
 };
 use piglor_ledger::LedgerView;
 use pos_core::EntityId;
@@ -122,11 +127,14 @@ fn the_page_creates_and_reads_a_room_in_air_gapped_mode() -> TestResult {
     )
 }
 
+/// The program that gives a command the Air-Gapped test shape.
+fn air_gapped_runner() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh")
+}
+
 /// This test binary, to run `test` alone in the Air-Gapped test shape.
 fn again_in_the_namespace(test: &str) -> TestResult<Command> {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
-    let mut command = Command::new(script);
+    let mut command = Command::new(air_gapped_runner());
     command
         .arg(std::env::current_exe()?)
         .args(["--exact", test, "--nocapture"])
@@ -356,38 +364,72 @@ struct Host {
 
 impl Host {
     fn start(mode: GatewayModeProfileIdV1, client: &Path) -> TestResult<Self> {
-        let directory = tempfile::tempdir()?;
-        let out = directory.path();
-        pos(&["web", "setup-files"], client, "--out", out)?;
-        let document = out.join("local-principal.toml");
-        pos(&["web", "check"], client, "--setup", &document)?;
-
-        let person = fs::read_to_string(out.join("person-id.txt"))?
-            .trim()
-            .to_owned();
-        let text = fs::read_to_string(&document)?;
-        let parsed: toml::Value = toml::from_str(&text)?;
-        let governance = parsed
-            .get("governance_record_id")
-            .and_then(toml::Value::as_str)
-            .ok_or("a governance record id")?
-            .to_owned();
-        let store = out.join("store.sqlite");
-        let store = store.to_str().ok_or("UTF-8 store path")?;
-        provision(store, mode, &text, &person, &parsed)?;
-        let bodies = fs::read_to_string(out.join("world-bodies.toml"))?;
-        provision_world_bodies_on_host(&mut open_host(store)?, &bodies)?;
+        let files = SetupFiles::write(client)?;
+        let store = &files.store;
+        provision(store, mode, &files.document, &files.person)?;
+        files.provision_world_bodies()?;
         Ok(Self {
             gateway: serve_gateway(store, mode)?,
-            directory,
-            person,
-            governance,
+            directory: files.directory,
+            person: files.person,
+            governance: files.governance,
         })
     }
 
     /// The part of the page address that tells the stand-in page its two ids.
     fn fragment(&self) -> String {
         format!("#actor={}&governance={}", self.person, self.governance)
+    }
+}
+
+/// What `pos web setup-files` writes for a new host, and where the host's store goes.
+struct SetupFiles {
+    directory: tempfile::TempDir,
+    person: String,
+    governance: String,
+    /// The setup document.
+    document: String,
+    store: String,
+}
+
+impl SetupFiles {
+    fn write(client: &Path) -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        let out = directory.path();
+        pos(&["web", "setup-files"], client, "--out", out)?;
+        let setup = out.join("local-principal.toml");
+        pos(&["web", "check"], client, "--setup", &setup)?;
+        Self::read(directory)
+    }
+
+    /// The host set up in `directory`, whose store goes there too.
+    fn read(directory: tempfile::TempDir) -> TestResult<Self> {
+        let out = directory.path();
+        let setup = out.join("local-principal.toml");
+        let person = fs::read_to_string(out.join("person-id.txt"))?
+            .trim()
+            .to_owned();
+        let document = fs::read_to_string(&setup)?;
+        let governance = toml::from_str::<toml::Value>(&document)?
+            .get("governance_record_id")
+            .and_then(toml::Value::as_str)
+            .ok_or("a governance record id")?
+            .to_owned();
+        let store = out.join("store.sqlite");
+        let store = store.to_str().ok_or("UTF-8 store path")?.to_owned();
+        Ok(Self {
+            directory,
+            person,
+            governance,
+            document,
+            store,
+        })
+    }
+
+    fn provision_world_bodies(&self) -> TestResult {
+        let bodies = fs::read_to_string(self.directory.path().join("world-bodies.toml"))?;
+        provision_world_bodies_on_host(&mut open_host(&self.store)?, &bodies)?;
+        Ok(())
     }
 }
 
@@ -445,8 +487,8 @@ fn provision(
     mode: GatewayModeProfileIdV1,
     document: &str,
     person: &str,
-    parsed: &toml::Value,
 ) -> TestResult {
+    let parsed: toml::Value = toml::from_str(document)?;
     bind(&mut open_host(store)?, mode)?;
     let provision = LocalPrincipalProvisionV1::from_toml(document)?;
     provision_on_host(&mut open_host(store)?, &provision)?;
@@ -470,6 +512,15 @@ fn provision(
 fn serve_gateway(store: &str, mode: GatewayModeProfileIdV1) -> TestResult<RunningGateway> {
     let mut host = open_host(store)?;
     let binding = bind(&mut host, mode)?;
+    listen(host, &binding, |_| ())
+}
+
+/// Serve `host` on a new loopback port, after `started` has had its Gateway.
+fn listen(
+    host: ErasureExecutionHostV1,
+    binding: &GatewayModeBindingV1,
+    started: impl FnOnce(&Gateway),
+) -> TestResult<RunningGateway> {
     let runtime = tokio::runtime::Runtime::new()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
     let address = listener.local_addr()?;
@@ -477,7 +528,10 @@ fn serve_gateway(store: &str, mode: GatewayModeProfileIdV1) -> TestResult<Runnin
     // The Gateway schedules its maintenance on the runtime it is built in.
     let app = {
         let _context = runtime.enter();
-        gateway_app(address, host, &binding, Arc::clone(&seen))?
+        let refused = piglor_gateway::PositiveRegistrationV1::Refused;
+        let gateway = local_gateway(host, None, binding, refused)?;
+        started(&gateway);
+        gateway_app(address, gateway, Arc::clone(&seen))
     };
     runtime.spawn(async move { axum::serve(listener, app).await });
     Ok(RunningGateway {
@@ -487,31 +541,21 @@ fn serve_gateway(store: &str, mode: GatewayModeProfileIdV1) -> TestResult<Runnin
     })
 }
 
-/// The Gateway's routes over `host`, remembering each request in `seen`.
-fn gateway_app(
-    address: SocketAddr,
-    host: ErasureExecutionHostV1,
-    binding: &GatewayModeBindingV1,
-    seen: Arc<Mutex<Vec<String>>>,
-) -> TestResult<Router> {
+/// The routes of `gateway`, remembering each request in `seen`.
+fn gateway_app(address: SocketAddr, gateway: Gateway, seen: Arc<Mutex<Vec<String>>>) -> Router {
     let routes = router_for_addr(
         address,
         AppState {
-            gateway: local_gateway(
-                host,
-                None,
-                binding,
-                piglor_gateway::PositiveRegistrationV1::Refused,
-            )?,
+            gateway,
             ledger_view: LedgerView::default(),
             ledger_write: LedgerWriteMode::Disabled,
         },
         &BTreeSet::new(),
     );
-    Ok(routes.layer(map_request(move |request: Request| {
+    routes.layer(map_request(move |request: Request| {
         if let Ok(mut seen) = seen.lock() {
             seen.push(format!("{} {}", request.method(), request.uri().path()));
         }
         std::future::ready(request)
-    })))
+    }))
 }

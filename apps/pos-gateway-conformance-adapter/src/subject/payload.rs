@@ -1,10 +1,9 @@
 //! The case payload grammar of the requirements text (sections 1 and 2).
 //!
 //! The payload decodes into these exact records (no unknown member), then [`parse`] checks the
-//! schema string, the family, the counts and texts, every route, and that each `{timeline}`,
-//! each `{room}`, each `{erasure}`, each `{export}` and each `{consent}` follows its capture. A
-//! payload outside
-//! the grammar is `None`, which is `payload-invalid`.
+//! schema string, the family, the counts and texts, every route, that each slot follows its
+//! capture and that only a `GET` waits. A payload outside the grammar is `None`, which is
+//! `payload-invalid`.
 
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
 use serde::Deserialize;
@@ -18,20 +17,40 @@ pub(super) const TIMELINE_SLOT: &str = "{timeline}";
 pub(super) const CONSENT_SLOT: &str = "{consent}";
 /// The literal a path names the captured Scenario Room by.
 pub(super) const ROOM_SLOT: &str = "{room}";
+/// The literal a request names the digest of the captured Scenario Room revision by.
+const ROOM_DIGEST_SLOT: &str = "{room_digest}";
+/// The literal a request body names the digest of the captured Preference revision by.
+const PREFERENCE_DIGEST_SLOT: &str = "{preference_digest}";
+/// The literal a request body names the digest of the captured `OptionSpec` revision by.
+const OPTION_SPEC_DIGEST_SLOT: &str = "{option_spec_digest}";
+/// The literal a request body names the captured Factual Timeline by.
+pub(super) const FACTUAL_SLOT: &str = "{factual}";
+/// The literal a request body names the captured execution profile digest by.
+const PROFILE_DIGEST_SLOT: &str = "{profile_digest}";
+/// The literal a path names the captured Fork's Timeline by.
+pub(super) const FORK_TIMELINE_SLOT: &str = "{fork_timeline}";
+/// The literal a path names the Timeline of the captured Ensemble's first member by.
+pub(super) const ORDINARY_TIMELINE_SLOT: &str = "{ordinary_timeline}";
+/// The literal a path names the Timeline of the captured Ensemble's second member by.
+pub(super) const ADVERSARIAL_TIMELINE_SLOT: &str = "{adversarial_timeline}";
 /// The literal a path names the captured erasure by (#1449).
 pub(super) const ERASURE_SLOT: &str = "{erasure}";
 /// The route-table segment a path names a revision number by: a positive decimal integer
 /// without a leading zero.
 const REVISION_SEGMENT: &str = "{revision}";
-/// The route-table segment a path names a Decision Preview by: any non-empty segment. No
-/// capture fills it, as no fixture Gateway admits a preview before an EPF1 is installed (#305).
+/// The route-table segment a path names a Decision Preview by: any non-empty segment. A
+/// `preview` capture fills the same literal.
 const PREVIEW_SEGMENT: &str = "{preview}";
-/// The route-table segment a path names a counterfactual Fork by: any non-empty segment. No
-/// capture fills it, as no fixture Gateway admits a Fork.
+/// The route-table segment a path names a counterfactual Fork by: any non-empty segment. A
+/// `fork` capture fills the same literal.
 const FORK_SEGMENT: &str = "{fork}";
-/// The route-table segment a path names an Ensemble by: any non-empty segment, filled by no
-/// capture either.
+/// The route-table segment a path names an Ensemble by: any non-empty segment. An
+/// `ensemble` capture fills the same literal.
 const ENSEMBLE_SEGMENT: &str = "{ensemble}";
+/// The route-table segment a path names a Preference by: any non-empty segment.
+const PREFERENCE_SEGMENT: &str = "{preference}";
+/// The route-table segment a path names an `OptionSpec` by: any non-empty segment.
+const OPTION_SPEC_SEGMENT: &str = "{option_spec}";
 /// The literal a path names the captured subject export by.
 pub(super) const EXPORT_SLOT: &str = "{export}";
 /// The route-table segment a path names an export member by: any non-empty segment.
@@ -91,6 +110,10 @@ pub(super) enum CompositionV2 {
     /// The `authorized-erasure` Principal on a Gateway without a Local erasure authority.
     #[serde(rename = "authorized-erasure-closed")]
     AuthorizedErasureClosed,
+    /// The Local composition of a host with person keys and installed test execution
+    /// profiles, whose Fork worker runs.
+    #[serde(rename = "authorized-keyed")]
+    AuthorizedKeyed,
 }
 
 impl CompositionV2 {
@@ -105,7 +128,8 @@ impl CompositionV2 {
             | Self::AuthorizedErasure
             | Self::AuthorizedErasureHeld
             | Self::AuthorizedErasureExpired
-            | Self::AuthorizedErasureClosed => Some(GatewayModeProfileIdV1::Local),
+            | Self::AuthorizedErasureClosed
+            | Self::AuthorizedKeyed => Some(GatewayModeProfileIdV1::Local),
             Self::AuthorizedAirGapped => Some(GatewayModeProfileIdV1::AirGapped),
         }
     }
@@ -144,8 +168,9 @@ pub(super) enum MethodV2 {
     Post,
 }
 
+/// What the response of an exchange fills for the later ones.
 #[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub(super) enum CaptureV2 {
     /// The `id` of the response fills [`TIMELINE_SLOT`].
     Timeline,
@@ -153,41 +178,97 @@ pub(super) enum CaptureV2 {
     Consent,
     /// The `id` of the response fills [`ROOM_SLOT`].
     Room,
+    /// [`Self::Room`], and the revision's digest fills [`ROOM_DIGEST_SLOT`].
+    RoomRef,
     /// The `request_id` of the response fills [`ERASURE_SLOT`].
     Erasure,
     /// The `request_id` of the response fills [`EXPORT_SLOT`].
     Export,
+    /// The `id` and `digest` of the response fill the Preference slots.
+    Preference,
+    /// The `id` and `digest` of the response fill the `OptionSpec` slots.
+    OptionSpec,
+    /// The `request_id` of the response fills [`PREVIEW_SEGMENT`], and the execution profile
+    /// digest it binds fills [`PROFILE_DIGEST_SLOT`].
+    Preview,
+    /// The `timeline_id` of the response fills [`FACTUAL_SLOT`].
+    Action,
+    /// The `request_id` of the response fills [`FORK_SEGMENT`].
+    Fork,
+    /// The `timeline_id` of the response fills [`FORK_TIMELINE_SLOT`].
+    ForkTimeline,
+    /// The `request_id` of the response fills [`ENSEMBLE_SEGMENT`].
+    Ensemble,
+    /// The `timeline_id` of the response's two Forks fills [`ORDINARY_TIMELINE_SLOT`] and
+    /// [`ADVERSARIAL_TIMELINE_SLOT`].
+    EnsembleMembers,
 }
 
+/// A slot literal and the JSON pointer of the response value that fills it.
+pub(super) type FillV2 = (&'static str, &'static str);
+
+/// Every slot literal a capture can fill.
+pub(super) const SLOTS: [&str; 18] = [
+    TIMELINE_SLOT,
+    CONSENT_SLOT,
+    ROOM_SLOT,
+    ROOM_DIGEST_SLOT,
+    ERASURE_SLOT,
+    EXPORT_SLOT,
+    PREFERENCE_SEGMENT,
+    PREFERENCE_DIGEST_SLOT,
+    OPTION_SPEC_SEGMENT,
+    OPTION_SPEC_DIGEST_SLOT,
+    PREVIEW_SEGMENT,
+    FACTUAL_SLOT,
+    FORK_SEGMENT,
+    ENSEMBLE_SEGMENT,
+    PROFILE_DIGEST_SLOT,
+    FORK_TIMELINE_SLOT,
+    ORDINARY_TIMELINE_SLOT,
+    ADVERSARIAL_TIMELINE_SLOT,
+];
+
 impl CaptureV2 {
-    /// Every capture, at the index of its discriminant.
-    pub(super) const ALL: [Self; 5] = [
-        Self::Timeline,
-        Self::Consent,
-        Self::Room,
-        Self::Erasure,
-        Self::Export,
-    ];
-
-    /// The slot literal the capture fills.
-    pub(super) const fn slot(self) -> &'static str {
+    /// The slots the capture fills.
+    pub(super) const fn fills(self) -> &'static [FillV2] {
         match self {
-            Self::Timeline => TIMELINE_SLOT,
-            Self::Consent => CONSENT_SLOT,
-            Self::Room => ROOM_SLOT,
-            Self::Erasure => ERASURE_SLOT,
-            Self::Export => EXPORT_SLOT,
+            Self::Timeline => &[(TIMELINE_SLOT, "/id")],
+            Self::Consent => &[(CONSENT_SLOT, "/consents/0/consent_ref")],
+            Self::Room => &[(ROOM_SLOT, "/id")],
+            Self::RoomRef => &[(ROOM_SLOT, "/id"), (ROOM_DIGEST_SLOT, "/provenance/digest")],
+            Self::Erasure => &[(ERASURE_SLOT, "/request_id")],
+            Self::Export => &[(EXPORT_SLOT, "/request_id")],
+            Self::Preference => &[
+                (PREFERENCE_SEGMENT, "/id"),
+                (PREFERENCE_DIGEST_SLOT, "/digest"),
+            ],
+            Self::OptionSpec => &[
+                (OPTION_SPEC_SEGMENT, "/id"),
+                (OPTION_SPEC_DIGEST_SLOT, "/digest"),
+            ],
+            Self::Preview => &[
+                (PREVIEW_SEGMENT, "/request_id"),
+                (PROFILE_DIGEST_SLOT, "/bound_inputs/execution_profile"),
+            ],
+            Self::Action => &[(FACTUAL_SLOT, "/timeline_id")],
+            Self::Fork => &[(FORK_SEGMENT, "/request_id")],
+            Self::ForkTimeline => &[(FORK_TIMELINE_SLOT, "/timeline_id")],
+            Self::Ensemble => &[(ENSEMBLE_SEGMENT, "/request_id")],
+            Self::EnsembleMembers => &[
+                (ORDINARY_TIMELINE_SLOT, "/forks/0/timeline_id"),
+                (ADVERSARIAL_TIMELINE_SLOT, "/forks/1/timeline_id"),
+            ],
         }
     }
+}
 
-    /// The JSON pointer of the captured value in the response.
-    pub(super) const fn pointer(self) -> &'static str {
-        match self {
-            Self::Timeline | Self::Room => "/id",
-            Self::Consent => "/consents/0/consent_ref",
-            Self::Erasure | Self::Export => "/request_id",
-        }
-    }
+/// The condition a `GET` is sent again for until it holds.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UntilV2 {
+    pub(super) pointer: String,
+    pub(super) value: String,
 }
 
 /// One HTTP exchange and its expected observation.
@@ -204,6 +285,11 @@ pub(super) struct ExchangeV2 {
     pub(super) body: Option<Value>,
     #[serde(default)]
     capture: Option<CaptureV2>,
+    #[serde(default)]
+    pub(super) until: Option<UntilV2>,
+    /// The `Idempotency-Key` the exchange sends instead of the sub-case ID.
+    #[serde(default)]
+    pub(super) key: Option<String>,
     /// The route [`parse`] matched the path to; never part of the payload.
     #[serde(skip)]
     route: Option<RouteV2>,
@@ -220,16 +306,19 @@ impl ExchangeV2 {
         self.capture
     }
 
-    /// Whether the exchange names `slot`: the consent in its request body, any other in its
-    /// path.
+    /// Whether the exchange names `slot` in its path or its request body.
     fn uses(&self, slot: &str) -> bool {
         let body = self.body.as_ref().map(Value::to_string).unwrap_or_default();
-        let text = if slot == CONSENT_SLOT {
-            body.as_str()
-        } else {
-            self.path.as_str()
-        };
-        text.contains(slot)
+        self.path.contains(slot) || body.contains(slot)
+    }
+
+    /// Whether only a `GET` waits, and each key is printable.
+    fn waits_and_keys_are_valid(&self) -> bool {
+        (self.until.is_none() || matches!(self.method, MethodV2::Get))
+            && self
+                .key
+                .as_deref()
+                .is_none_or(|key| printable(key, 1, 64, false))
     }
 
     /// The route [`parse`] matched the path to; every parsed exchange has one.
@@ -253,7 +342,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 25] = [
+const ROUTES: [RouteV2; 32] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -379,6 +468,41 @@ const ROUTES: [RouteV2; 25] = [
         capability: "ensemble.result.read",
         events: 0,
     },
+    RouteV2 {
+        path: "/v1/authoring-context",
+        capability: "session.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/preferences",
+        capability: "preference.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/preferences/{preference}/revisions/{revision}",
+        capability: "preference.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/option-specs",
+        capability: "option-spec.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/option-specs/{option_spec}/revisions/{revision}",
+        capability: "option-spec.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/decision-previews/{preview}/evidence",
+        capability: "preview-evidence.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v2/session",
+        capability: "session.read",
+        events: 0,
+    },
 ];
 
 impl RouteV2 {
@@ -410,15 +534,16 @@ fn terminated_segments(path: &str) -> impl Iterator<Item = Option<&str>> {
 
 /// Whether a path segment names the route-table segment it pairs with.
 ///
-/// A Timeline, room, erasure, preview, Fork or Ensemble segment takes any non-empty segment
-/// and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
+/// A Timeline, room, erasure, preview, Fork, Ensemble, Preference or `OptionSpec` segment takes
+/// any non-empty segment and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
 /// path only pairs with the end of the other.
 fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
         (
             Some(
                 TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | EXPORT_SLOT | PREVIEW_SEGMENT
-                | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT,
+                | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT | PREFERENCE_SEGMENT
+                | OPTION_SPEC_SEGMENT,
             ),
             Some(segment),
         ) => !segment.is_empty(),
@@ -455,7 +580,7 @@ fn subcase_id_is_valid(id: &str, prefix: &str) -> bool {
 
 /// Whether every exchange is in the grammar; each one's route is recorded as it is matched.
 fn exchanges_are_valid(exchanges: &mut [ExchangeV2]) -> bool {
-    let mut captured = Vec::new();
+    let mut captured: Vec<&str> = Vec::new();
     (1..=128).contains(&exchanges.len())
         && exchanges.iter_mut().all(|exchange| {
             exchange.route = route_of(&exchange.path);
@@ -463,11 +588,18 @@ fn exchanges_are_valid(exchanges: &mut [ExchangeV2]) -> bool {
                 && printable(&exchange.path, 1, 256, false)
                 && exchange.route.is_some()
                 && exchange.actor != Some(false)
-                && CaptureV2::ALL
+                && exchange.waits_and_keys_are_valid()
+                && SLOTS
                     .into_iter()
-                    .map(CaptureV2::slot)
                     .all(|slot| captured.contains(&slot) || !exchange.uses(slot));
-            captured.extend(exchange.capture.map(CaptureV2::slot));
+            captured.extend(
+                exchange
+                    .capture
+                    .map(CaptureV2::fills)
+                    .into_iter()
+                    .flatten()
+                    .map(|fill| fill.0),
+            );
             valid
         })
 }
@@ -512,7 +644,8 @@ mod tests {
     /// The `(path, capability)` rows of the requirements' route table (section 2), with `:id`
     /// written as the Timeline slot, `:room` as the room slot, `:erasure` as the erasure slot,
     /// `:preview` as the preview segment, `:fork` as the Fork segment, `:ensemble` as the
-    /// Ensemble segment and `:revision` as the revision segment.
+    /// Ensemble segment, `:preference` and `:option-spec` as theirs and `:revision` as the
+    /// revision segment.
     fn documented_routes() -> Vec<(String, String)> {
         let section = REQUIREMENTS
             .split("## 2. Routes and capabilities")
@@ -533,6 +666,8 @@ mod tests {
                         .replace(":preview", PREVIEW_SEGMENT)
                         .replace(":fork", FORK_SEGMENT)
                         .replace(":ensemble", ENSEMBLE_SEGMENT)
+                        .replace(":preference", PREFERENCE_SEGMENT)
+                        .replace(":option-spec", OPTION_SPEC_SEGMENT)
                         .replace(":export", EXPORT_SLOT)
                         .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
@@ -582,7 +717,10 @@ mod tests {
         assert_eq!(generator_capabilities(), capabilities);
         assert_eq!(
             ROUTES.map(RouteV2::events),
-            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+            [
+                0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ]
         );
     }
 
@@ -613,6 +751,8 @@ mod tests {
                 .replace(PREVIEW_SEGMENT, "p")
                 .replace(FORK_SEGMENT, "f")
                 .replace(ENSEMBLE_SEGMENT, "n")
+                .replace(PREFERENCE_SEGMENT, "q")
+                .replace(OPTION_SPEC_SEGMENT, "o")
                 .replace(EXPORT_SLOT, "x")
                 .replace(MEMBER_SEGMENT, "m")
                 .replace(REVISION_SEGMENT, "1");
@@ -648,8 +788,10 @@ mod tests {
             "/v1/scenario-rooms/r/revisions/1/x",
             "/v1/decision-previews/",
             "/v1/decision-previews/p/x",
-            "/v2/session",
+            "/v3/session",
             "/v2/timelines/t/events",
+            "/v1/preferences/p/revisions/0",
+            "/v1/option-specs//revisions/1",
             "",
         ] {
             assert_eq!(route_of(path), None, "{path}");

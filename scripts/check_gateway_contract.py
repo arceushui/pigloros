@@ -175,6 +175,20 @@ PLACEHOLDERS = {
     "{room}": SAMPLE_ULID,
     "{erasure}": SAMPLE_ULID,
     "{export}": SAMPLE_ULID,
+    # The resources of the keyed decision path, and the digests of its captured revisions.
+    "{preference}": SAMPLE_ULID,
+    "{option_spec}": SAMPLE_ULID,
+    "{preview}": SAMPLE_ULID,
+    "{factual}": SAMPLE_ULID,
+    "{fork}": SAMPLE_ULID,
+    "{ensemble}": SAMPLE_ULID,
+    "{fork_timeline}": SAMPLE_ULID,
+    "{ordinary_timeline}": SAMPLE_ULID,
+    "{adversarial_timeline}": SAMPLE_ULID,
+    "{profile_digest}": "ab" * 32,
+    "{room_digest}": "ab" * 32,
+    "{preference_digest}": "ab" * 32,
+    "{option_spec_digest}": "ab" * 32,
 }
 
 
@@ -1666,6 +1680,21 @@ def restore(value: object, key: str | None = None) -> object:
     return value
 
 
+def exchange_errors(
+    contract: Contract, method: str, concrete: str, status: int, body: object
+) -> list[str]:
+    """Check one expected fixture response. A request under another API major has no
+    operation: it must answer the unsupported-version problem of its own path."""
+    path = concrete.split("?", 1)[0]
+    if unrouted_problem(path) != ("unsupported-version", 400):
+        template, operation = contract.operation_for(method, concrete)
+        return contract.response_errors(operation, status, body, template, path)
+    errors = contract.schema_errors(body, {"$ref": "#/components/schemas/Problem"})
+    if not errors and (body["code"], status) != unrouted_problem(path):
+        errors = [f"{path} answers 400 unsupported-version"]
+    return errors or contract.problem_errors(status, body, path, path)
+
+
 def check_fixtures(
     contract: Contract, inputs: Path = FIXTURE_INPUTS, oracles: Path = FIXTURE_ORACLES
 ) -> int:
@@ -1698,10 +1727,9 @@ def check_fixtures(
                     .replace("{erasure}", SAMPLE_ULID)
                     .replace("{export}", SAMPLE_ULID)
                 )
-                template, operation = contract.operation_for(exchange["method"], concrete)
                 body = restore(expect["body"]["json"])
-                errors = contract.response_errors(
-                    operation, expect["status"], body, template, concrete.split("?", 1)[0]
+                errors = exchange_errors(
+                    contract, exchange["method"], concrete, expect["status"], body
                 )
                 if errors:
                     raise ContractError(f"{where}: {errors[:3]}")
