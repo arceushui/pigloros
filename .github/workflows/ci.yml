@@ -1452,6 +1452,31 @@ jobs:
           path: ${{ runner.temp }}/coverage.lcov
           retention-days: 1
           if-no-files-found: error
+      - name: Install b3sum for the client reports
+        run: bash scripts/prepare-ubuntu-package-mirror.sh b3sum
+      # From the transcripts that the client tests of this run kept, one report for each
+      # client and mode, with the results and limitations. No report is issued.
+      - name: Assemble the client conformance reports
+        run: |
+          set -euo pipefail
+          built=target/llvm-cov-target
+          mkdir "${RUNNER_TEMP}/client-reports"
+          for mode in local air-gapped; do
+            for client in command-line web; do
+              pos=()
+              [[ "${client}" == web ]] && pos=(--pos "${built}/debug/pos")
+              python3 scripts/client_report.py "${client}" "${mode}" "${pos[@]}" \
+                --transcripts "${built}/tmp/client-transcripts" \
+                --judge "${built}/debug/pos-reference-transcript" --require-pass \
+                >"${RUNNER_TEMP}/client-reports/${client}.${mode}.json"
+            done
+          done
+      - name: Upload the client conformance reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-conformance-reports-${{ github.sha }}
+          path: ${{ runner.temp }}/client-reports
+          if-no-files-found: error
       - *report-free-disk
 
   cargo-crap:

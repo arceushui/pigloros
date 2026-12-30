@@ -1,12 +1,17 @@
 {
  "format": "pigloros.client-fixture-rules.v1",
- "peer": "stand-in",
+ "peer": "real-gateway",
  "request_fields": {
-  "createExport": [
-   "/include"
-  ],
   "createPreference": [
    "/weights"
+  ],
+  "createEnsemble": [
+   "/conditions",
+   "/horizon_ticks",
+   "/measures"
+  ],
+  "createExport": [
+   "/include"
   ]
  },
  "drop": [],

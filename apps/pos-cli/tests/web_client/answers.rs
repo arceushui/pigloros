@@ -312,14 +312,15 @@ pub(super) struct Page {
 }
 
 pub(super) fn signed_in(stub: &Stub) -> TestResult<Page> {
-    signed_in_at(stub.address, "Local mode")
+    signed_in_at(stub.address, ACTOR, "Local mode")
 }
 
-/// A browser signed in to the client over the Gateway at `address`, which shows `badge`.
-pub(super) fn signed_in_at(address: SocketAddr, badge: &str) -> TestResult<Page> {
+/// A browser on the client over the Gateway at `address`, signed in as `person`, which shows
+/// `badge`.
+pub(super) fn signed_in_at(address: SocketAddr, person: &str, badge: &str) -> TestResult<Page> {
     let mut page = opened_at(address)?;
     page.browser.run(&[
-        &format!("t.fill('Your id', '{ACTOR}')"),
+        &format!("t.fill('Your id', '{person}')"),
         "t.click('Sign in')",
         &format!("t.sees('{badge}')"),
     ])?;

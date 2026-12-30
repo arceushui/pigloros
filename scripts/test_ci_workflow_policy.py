@@ -2179,6 +2179,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(installers, {
             "Install evaluator packaging tools": [prepare + "b3sum jq"],
             "Install fixture verification tools": [prepare + "b3sum jq"] * 2,
+            "Install b3sum for the client reports": [prepare + "b3sum"],
             "Install the musl and aarch64 cross toolchains": [
                 prepare + "--no-install-recommends musl-tools gcc-aarch64-linux-gnu "
                 "libc6-dev-arm64-cross",

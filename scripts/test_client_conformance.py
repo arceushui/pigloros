@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import client_identity  # noqa: E402
+import client_report  # noqa: E402
 import generate_client_conformance_fixtures as fixtures  # noqa: E402
 
 
@@ -107,6 +108,87 @@ class Identity(unittest.TestCase):
         self.assertEqual(printed["review"]["state"], "not yet reviewed")
         self.assertFalse(printed["organisationally_independent"])
         self.assertIsNone(printed["implementation"]["organization_id"])
+
+
+# Stands in for the offline checker: the transcript says the exit code and the outcome.
+CHECKER = """#!/usr/bin/env python3
+import json, sys
+found = json.load(open(sys.argv[3]))
+open(sys.argv[4], "wb").write(bytes.fromhex(found.get("outcome", "")))
+print("said")
+sys.exit(found["exit"])
+"""
+
+
+class Reports(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.kept = Path(folder.name)
+        self.judge = self.kept / "checker"
+        self.judge.write_text(CHECKER, encoding="utf-8")
+        self.judge.chmod(0o755)
+
+    def keep(self, mode: str, case: str, **said: object) -> None:
+        name = f"command-line.{mode}.{case}.transcript.json"
+        (self.kept / name).write_text(json.dumps(said), encoding="utf-8")
+
+    def expected(self, case: str) -> str:
+        return (fixtures.OUTPUT / case / "outcome.cbor").read_bytes().hex()
+
+    def run_report(self, client: str, mode: str, *more: str) -> tuple[int, dict]:
+        arguments = [client, mode, "--transcripts", str(self.kept), "--judge", str(self.judge)]
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = client_report.main([*arguments, *more])
+        return code, json.loads(said.getvalue())
+
+    def test_a_report_says_what_the_checker_says_of_each_kept_transcript(self) -> None:
+        (self.kept / "local.main-path.expected.cbor").write_bytes(b"\x01")
+        self.keep("local", "main-path", exit=0, outcome="01")
+        self.keep("local", "denied", exit=0, outcome=self.expected("denied"))
+        self.keep("local", "revoked", exit=0, outcome="00")
+        self.keep("local", "lost-answer", exit=1)
+        self.keep("local", "erased", exit=2)
+        code, report = self.run_report("command-line", "local")
+        self.assertEqual(code, 0)
+        results = {case["id"]: case["result"] for case in report["cases"]}
+        self.assertEqual(
+            results,
+            {
+                "main-path": "pass",
+                "denied": "pass",
+                "revoked": "fail",
+                "lost-answer": "fail",
+                "unsupported-version": "non-executed",
+                "erased": "non-executed",
+                "incomplete-fork": "non-executed",
+                "missing-artifact": "non-executed",
+                "missing-artifact-replay": "non-executed",
+            },
+        )
+        self.assertEqual(report["review"]["state"], "not yet reviewed")
+        self.assertIn("not issued", report["report"])
+        self.assertEqual(report["format"], "pigloros.client-report.v1")
+        self.assertNotIn(client_report.AIR_GAPPED, report["limitations"])
+        self.assertEqual(self.run_report("command-line", "local", "--require-pass")[0], 1)
+
+    def test_an_unmet_case_is_named_with_its_reason_and_air_gapped_is_limited(self) -> None:
+        with mock.patch.object(client_identity, "program_digest", return_value=bytes(32)):
+            _, report = self.run_report("web", "air-gapped", "--pos", "pos")
+        unmet = [case for case in report["cases"] if case["result"] == "not-met"]
+        self.assertEqual([case["id"] for case in unmet], ["missing-artifact-replay"])
+        self.assertIn("no Replay view", unmet[0]["reason"])
+        self.assertIn(client_report.AIR_GAPPED, report["limitations"])
+
+    def test_every_case_passed_is_accepted(self) -> None:
+        passed = [{"id": "denied", "result": "pass"}, {"id": "other", "result": "not-met"}]
+        with mock.patch.object(client_report, "results", return_value=passed):
+            self.assertEqual(self.run_report("command-line", "local", "--require-pass")[0], 0)
+
+    def test_a_checker_that_cannot_run_stops_the_report(self) -> None:
+        self.keep("local", "denied", exit=3)
+        with self.assertRaises(SystemExit):
+            self.run_report("command-line", "local")
 
 
 if __name__ == "__main__":
