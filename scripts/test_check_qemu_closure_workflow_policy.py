@@ -17,13 +17,19 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
     def setUp(self):
         self.workflow = policy.load_workflow((policy.ROOT / policy.WORKFLOW).read_text())
         self.producers = {name: (policy.ROOT / name).read_text() for name in policy.PRODUCER_SHA256}
+        self.scope = policy.load_scope((policy.ROOT / policy.SCOPE_FILTER).read_text())
 
-    def refuses(self, workflow=None, producers=None):
+    def check(self, workflow=None, producers=None, scope=None):
+        policy.check(workflow or self.workflow,
+                     self.producers if producers is None else producers,
+                     self.scope if scope is None else scope)
+
+    def refuses(self, workflow=None, producers=None, scope=None):
         with self.assertRaises(policy.PolicyError):
-            policy.check(workflow or self.workflow, self.producers if producers is None else producers)
+            self.check(workflow, producers, scope)
 
     def test_current_programs_and_complete_graph_are_reviewed(self):
-        policy.check(self.workflow, self.producers)
+        self.check()
         policy.check_repository()
         self.assertIn("${{ github.run_attempt }}", policy.ARTIFACT_SUFFIX)
 
@@ -46,9 +52,16 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
             lambda w: w.update(env={"NIX_CONFIG": "substituters = https://example.org"}),
             lambda w: w[True].update(pull_request_target={}),
             lambda w: w[True].update(push={"branches": ["main"]}),
-            lambda w: w[True]["pull_request"].update(paths=["README.md"]),
-            # The lane consumes the sysctl drop-in, so a change to it alone must run the lane.
-            lambda w: w[True]["pull_request"]["paths"].remove("deploy/sysctl.d/**"),
+            # ci.yml alone calls the workflow for a pull request.
+            lambda w: w[True].update(pull_request={"paths": ["README.md"]}),
+            lambda w: w[True].pop("workflow_call"),
+            lambda w: w[True].update(workflow_call={"inputs": {"skip": {"type": "boolean"}}}),
+            lambda w: w["jobs"].pop("verdict"),
+            lambda w: w["jobs"]["verdict"].update(needs=["policy"]),
+            lambda w: w["jobs"]["verdict"].update(**{"if": "false"}),
+            lambda w: w["jobs"]["verdict"].update(**{"continue-on-error": True}),
+            lambda w: w["jobs"]["verdict"]["steps"][0]["env"].update(QUICK="true"),
+            lambda w: w["jobs"]["verdict"]["steps"][0]["env"].update(EVIDENCE_RESULT="success"),
             lambda w: w[True].update(workflow_dispatch={"inputs": {"skip": {"default": "true"}}}),
             lambda w: w["concurrency"].update(group="shared"),
             lambda w: w["jobs"].update(fabricate={"runs-on": "ubuntu-24.04", "steps": [{"run": "true"}]}),
@@ -119,12 +132,29 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
             lambda w: w[True]["push"]["paths"].pop(),
             lambda w: w[True].update(schedule=[{"cron": "23 4 * * *"}]),
         ]
-        policy.check(self.workflow, self.producers)
+        self.check()
         for mutate in mutations:
             changed = copy.deepcopy(self.workflow)
             mutate(changed)
             with self.subTest(mutate=mutate):
                 self.refuses(changed)
+
+    def test_the_scope_paths_cannot_change(self):
+        # The lane consumes the sysctl drop-in, so a change to it alone must run the lane.
+        self.assertIn("deploy/sysctl.d/**", self.scope)
+        for name, scope in (
+            ("absent", "rust:\n  - '**'\n"),
+            ("emptied", "qemu_closure: []\n"),
+            ("replaced", "qemu_closure: [README.md]\n"),
+        ):
+            with self.subTest(name=name):
+                changed = policy.load_scope(scope)
+                with self.assertRaises(policy.PolicyError):
+                    policy.check(self.workflow, self.producers, changed)
+        for path in self.scope:
+            with self.subTest(dropped=path):
+                self.refuses(scope=[other for other in self.scope if other != path])
+        self.refuses(scope=[*self.scope, "!deploy/nixos/**"])
 
     def test_the_guest_must_keep_producing_the_control_and_admission_cases(self):
         policy.check_guest_cases(self.producers)
@@ -163,7 +193,7 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
                 self.refuses(changed)
 
     def test_every_step_is_mandatory_ordered_and_blocking(self):
-        policy.check(self.workflow, self.producers)
+        self.check()
         for job, data in self.workflow["jobs"].items():
             for index, _ in enumerate(data["steps"]):
                 for action in ("remove", "skip", "ignore", "fabricate", "duplicate"):
@@ -181,13 +211,15 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
                         steps.insert(index, copy.deepcopy(steps[index]))
                     with self.subTest(job=job, index=index, action=action):
                         self.refuses(changed)
+            if len(data["steps"]) == 1:
+                continue
             changed = copy.deepcopy(self.workflow)
             changed["jobs"][job]["steps"].reverse()
             with self.subTest(job=job):
                 self.refuses(changed)
 
     def test_producer_indirection_cannot_skip_checks_or_fabricate_evidence(self):
-        policy.check(self.workflow, self.producers)
+        self.check()
         for name, original in self.producers.items():
             for changed in ("", original + "\n# changed program\n", original.replace("tcg", "kvm"),
                             original.replace("allow_userspace_verity=0", "allow_userspace_verity=1"),
@@ -211,7 +243,9 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            files = {policy.WORKFLOW: (policy.ROOT / policy.WORKFLOW).read_text(), **self.producers}
+            files = {name: (policy.ROOT / name).read_text()
+                     for name in (policy.WORKFLOW, policy.SCOPE_FILTER)}
+            files.update(self.producers)
             for name, text in files.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)

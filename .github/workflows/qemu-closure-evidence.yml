@@ -8,39 +8,7 @@ name: qemu-closure-evidence
 # signing key stays offline (ADR-087 Part C.4).
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - .github/workflows/qemu-closure-evidence.yml
-      - deploy/nixos/**
-      # The production sysctl drop-in the guest installs (ADR-069 R14 N12).
-      - deploy/sysctl.d/**
-      # The guest's part (b) driver and the crates it compiles.
-      - Cargo.lock
-      - Cargo.toml
-      - apps/pos-sandbox-evidence-adapter/**
-      - apps/pos-sandboxd/**
-      - crates/pos-reference/**
-      - crates/pos-conformance/tests/vectors/provider-cases-v1.json
-      - fixtures/conformance/**
-      - scripts/check_provider_conformance.py
-      - scripts/check_qemu_closure_evidence.py
-      - scripts/test_check_qemu_closure_evidence.py
-      - scripts/qemu_timeout_proof.py
-      - scripts/test_qemu_timeout_proof.py
-      - scripts/generate_pmf1_golden_vectors.py
-      - scripts/provider_conformance_report.py
-      - scripts/provider_records.py
-      - scripts/check_qemu_closure_workflow_policy.py
-      - scripts/test_check_qemu_closure_workflow_policy.py
-      - scripts/check_asan_ci_policy.py
-      - scripts/ci_stage_policy.py
-      - scripts/check_owner_runtime_custody_policy.py
-      - scripts/install-pinned-nix.sh
-      - scripts/qemu-closure-evidence.sh
-      - scripts/qemu_qmp_query_kvm.py
-      - scripts/test_qemu_closure_evidence_producer.py
-      - scripts/qemu-kernel-cache.sh
+  workflow_call:
   # Main publishes the signed kernel cache that pull requests fetch whenever
   # the kernel's inputs change. Release assets are never evicted, so no
   # scheduled refresh is needed.
@@ -87,7 +55,7 @@ jobs:
     name: evidence (${{ matrix.architecture }})
     needs: policy
     # The evidence binds the pull request's merge commit and head. A draft pull
-    # request runs only the policy and self-test jobs.
+    # request leaves this job out.
     if: >-
       ${{ github.event_name == 'pull_request' &&
       !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
@@ -203,6 +171,27 @@ jobs:
           path: ${{ runner.temp }}/qemu-closure-evidence/
           if-no-files-found: ignore
           retention-days: 7
+
+  # ci.yml sees this workflow succeed when the evidence job is skipped, so this
+  # job fails a run that had to produce evidence and did not.
+  verdict:
+    name: evidence verdict
+    needs: [policy, evidence]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the evidence unless the pull request is a draft
+        env:
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+          QUICK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') }}
+        run: |
+          expected=success
+          if [[ "${QUICK}" == true ]]; then expected=skipped; fi
+          if [[ "${EVIDENCE_RESULT}" != "${expected}" ]]; then
+            echo "::error::evidence is ${EVIDENCE_RESULT}, expected ${expected}"
+            exit 1
+          fi
 
   # Runs the cache's signing, verifying and import code with a throwaway key,
   # so a pull request exercises the real Nix commands that main uses.

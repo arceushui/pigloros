@@ -245,6 +245,12 @@ TESTED_PUSH_JOBS = frozenset({
     "ci_change_scope", "coverage", "owner-bridge-windows", "owner-ctap-uhid",
     "cargo-crap", "codeql", "codeql-required", "mutation-required", "modules-structure", "depgraph", "materialize-conformance-bundles", "ci-gate",
 })
+# Each QEMU guest lane's job -> the scope key that puts a pull request in it.
+QEMU_LANES = {
+    "plugin-conformance-qemu": "plugin_conformance_qemu",
+    "non-interference-qemu": "non_interference_qemu",
+    "qemu-closure-evidence": "qemu_closure",
+}
 # Every job a draft pull request leaves out although a ready one runs it.
 QUICK_SKIPPED_JOBS = frozenset({
     "coverage", "rustdoc", "reference-evaluator-release", "materialize-conformance-bundles",
@@ -656,6 +662,50 @@ OWNER_WINDOWS_SCOPE_STEP = {
         '  fi\n'
         'fi\n'
         'printf \'owner_windows=%s\\n\' "${scope}" >> "$GITHUB_OUTPUT"\n'
+    ),
+}
+QEMU_SCOPE_STEP = {
+    "name": "Resolve the QEMU guest lane scopes",
+    "id": "qemu_scope",
+    "env": {
+        **{
+            name: "${{ github.event_name == 'pull_request' && steps.scope.outcome == 'success' && "
+                  f"steps.scope.outputs.{key} || '' }}}}"
+            for name, key in (
+                ("PLUGIN_CONFORMANCE", "plugin_conformance_qemu"),
+                ("NON_INTERFERENCE", "non_interference_qemu"),
+                ("CLOSURE", "qemu_closure"),
+            )
+        },
+        "CHANGED_FILES": "${{ github.event.pull_request.changed_files }}",
+        "PULL_NUMBER": "${{ github.event.pull_request.number }}",
+        "GH_TOKEN": "${{ github.token }}",
+    },
+    "run": (
+        'may_skip=false\n'
+        'if [[ "${PLUGIN_CONFORMANCE}" = false || "${NON_INTERFERENCE}" = false || "${CLOSURE}" = false ]]; then\n'
+        '  if [[ ! "${CHANGED_FILES}" =~ ^[0-9]+$ ]] || (( 10#${CHANGED_FILES} >= 3000 )); then\n'
+        "    echo '::warning::The changed-file list may be truncated; running every QEMU guest lane.'\n"
+        '  elif [[ ! "${PULL_NUMBER}" =~ ^[0-9]+$ ]]; then\n'
+        "    echo '::warning::The pull request number is unavailable; running every QEMU guest lane.'\n"
+        '  elif ! renamed="$(gh api --method GET --paginate -f per_page=100 \\\n'
+        '    "repos/${GITHUB_REPOSITORY}/pulls/${PULL_NUMBER}/files" \\\n'
+        '    --jq \'.[] | select(.status == "renamed") | .filename\')"; then\n'
+        "    echo '::warning::Renamed files could not be listed; running every QEMU guest lane.'\n"
+        '  elif [[ -n "${renamed}" ]]; then\n'
+        "    echo 'A renamed file may move a lane input; running every QEMU guest lane.'\n"
+        '  else\n'
+        '    may_skip=true\n'
+        '  fi\n'
+        'fi\n'
+        'resolve() {\n'
+        '  local scope=true\n'
+        '  if [[ "${may_skip}" = true && "$2" = false ]]; then scope=false; fi\n'
+        '  printf \'%s=%s\\n\' "$1" "${scope}" >> "$GITHUB_OUTPUT"\n'
+        '}\n'
+        'resolve plugin_conformance_qemu "${PLUGIN_CONFORMANCE}"\n'
+        'resolve non_interference_qemu "${NON_INTERFERENCE}"\n'
+        'resolve qemu_closure "${CLOSURE}"\n'
     ),
 }
 RUST_PACKAGES_SCOPE_STEP = {
@@ -1344,7 +1394,9 @@ class Scenario:
 
     def __init__(self, results: dict[str, str], *, rust: str, event: str,
                  cancelled: bool = False, change: str = "every job passes",
-                 tested: str = "", draft: bool = False, head_ref: str = "topic") -> None:
+                 tested: str = "", draft: bool = False, head_ref: str = "topic",
+                 guests: str = "true") -> None:
+        self.guests = guests
         self.tested = tested
         self.draft = draft
         self.head_ref = head_ref
@@ -1414,6 +1466,8 @@ def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
                 return scenario.tested
             if parts[3] in ("owner_windows", "owner_uhid"):
                 return "true"
+            if parts[3] in QEMU_LANES.values():
+                return scenario.guests
         raise AssertionError(f"unsupported job condition reference: {reference}")
 
     def truthy(item: object) -> bool:
@@ -1443,6 +1497,8 @@ def baseline_result(job: str, *, rust: str, event: str, tested: str = "",
         return "skipped"
     if event == "push" and tested == "true" and job not in TESTED_PUSH_JOBS:
         return "skipped"
+    if job in QEMU_LANES:
+        return "success" if event == "pull_request" else "skipped"
     if job == "mutation-checks":
         return "success" if event == "pull_request" and rust == "true" else "skipped"
     if job == "cargo-crap" or job in ("asan", "credential-custody", "test-shard"):
@@ -1549,8 +1605,9 @@ def gate_baseline(needs: list[str], event: str, rust: str | None,
 
 
 def run_ci_gate(jobs: dict, results: dict[str, str], *, event: str, rust: str | None,
-                owner: str = "true", tested: str | None = None, quick: str = "false") -> bool:
-    published = {} if rust is None else {"rust": rust}
+                owner: str = "true", tested: str | None = None, quick: str = "false",
+                **scopes: str) -> bool:
+    published = dict(scopes) if rust is None else {"rust": rust, **scopes}
     if tested is not None:
         published["tested"] = tested
     return stages.ci_gate_passes(
@@ -4207,11 +4264,14 @@ STATIC_LAUNCHER_JOB_SET = ['asan',
  'modules-structure',
  'mutation-checks',
  'mutation-required',
+ 'non-interference-qemu',
  'owner-bridge-policies',
  'owner-bridge-windows',
  'owner-ctap-uhid',
  'pinned-dependencies',
  'plugin-component-fixtures',
+ 'plugin-conformance-qemu',
+ 'qemu-closure-evidence',
  'reference-evaluator-release',
  'rustdoc',
  'source-policies',
@@ -4256,7 +4316,8 @@ def assert_static_launcher_contract(workflow: dict) -> None:
 
 
 def simulate_jobs(jobs: dict, *, event: str, tested: str, rust: str = "true",
-                  draft: bool = False, head_ref: str = "topic") -> dict[str, str]:
+                  draft: bool = False, head_ref: str = "topic",
+                  guests: str = "true") -> dict[str, str]:
     """Each job's result when every job that starts passes."""
     results: dict[str, str] = {}
     pending = [name for name in jobs if name != "dynamic-ci"]
@@ -4273,7 +4334,7 @@ def simulate_jobs(jobs: dict, *, event: str, tested: str, rust: str = "true",
                 if not text.startswith("${{"):
                     text = "${{ " + text + " }}"
                 scenario = Scenario(results, rust=rust, event=event, tested=tested,
-                                    draft=draft, head_ref=head_ref)
+                                    draft=draft, head_ref=head_ref, guests=guests)
                 starts = evaluate_condition(text, needs, scenario, results)
             results[name] = "success" if starts else "skipped"
             pending.remove(name)
@@ -4335,12 +4396,15 @@ def left_out_jobs(jobs: dict, prefix: str = ""):
     """Each left-out job, and every caller and called job on the way to it."""
     left_out = {*main_run_scope.LEFT_OUT_JOBS, main_run_scope.SOAK_JOB}
     for job_id, job in jobs.items():
+        caller = f"{prefix}{job.get('name', job_id)} / "
+        if "uses" in job and not any(name.startswith(caller) for name in left_out):
+            continue
         if not left_out & {prefix + name for name in run_job_names(job_id, job)}:
             continue
         yield job_id, job
         if "uses" in job:
             callee = load_workflow(ROOT / job["uses"].removeprefix("./"))
-            yield from left_out_jobs(callee["jobs"], f"{prefix}{job.get('name', job_id)} / ")
+            yield from left_out_jobs(callee["jobs"], caller)
 
 
 def event_dependencies(job: dict) -> list[str]:
@@ -4381,7 +4445,7 @@ class TestedPushTests(unittest.TestCase):
         self.assertEqual(self.ran(event="push", tested="true"), TESTED_PUSH_JOBS)
 
     def test_every_other_run_is_unchanged(self) -> None:
-        full = set(self.jobs) - {"dynamic-ci", "trunk-pr", "mutation-checks"}
+        full = set(self.jobs) - {"dynamic-ci", "trunk-pr", "mutation-checks", *QEMU_LANES}
         for event in ("push", "schedule", "workflow_dispatch"):
             for tested in ("", "false", "unknown"):
                 with self.subTest(event=event, tested=tested):
@@ -4512,6 +4576,8 @@ QUICK_RULE_JOBS = {
     "qemu-closure-evidence.yml": {"evidence"},
     "fuzz.yml": {"fuzz"},
 }
+# The draft-rule workflows that no pull_request event starts: ci.yml calls them.
+CALLED_QUICK_RULE_WORKFLOWS = frozenset(f"{lane}.yml" for lane in QEMU_LANES)
 # Run name -> event, head branch, draft state and whether it is a quick run.
 DRAFT_RUNS = {
     "draft": ("pull_request", "topic", True, True),
@@ -4557,7 +4623,10 @@ def assert_quick_rule_placement(workflows: dict[str, dict]) -> None:
     """Exactly the reviewed lanes read the draft state, and their triggers see it."""
     for file_name, workflow in workflows.items():
         triggers = workflow_triggers(workflow)
-        if (triggers["pull_request"] or {}).get("types") != stages.QUICK_TRIGGER_TYPES:
+        if file_name in CALLED_QUICK_RULE_WORKFLOWS:
+            if "workflow_call" not in triggers or "pull_request" in triggers:
+                raise AssertionError(f"{file_name} must get pull requests only from ci.yml")
+        elif (triggers["pull_request"] or {}).get("types") != stages.QUICK_TRIGGER_TYPES:
             raise AssertionError(f"{file_name} must start a full run on ready_for_review")
         ruled = {
             job_id for job_id, job in workflow["jobs"].items()
@@ -4669,7 +4738,7 @@ class DraftQuickRunTests(unittest.TestCase):
                 "plugin-component-fixtures", "third-party-notices", "fmt", "feature-matrix",
                 "test", "test-shard", "test-shards", "clippy", "ledger-windows",
                 "static-launcher", "credential-custody",
-                "codeql-required", "mutation-required", "ci-gate",
+                "codeql-required", "mutation-required", "ci-gate", *QEMU_LANES,
             })
 
     def test_the_draft_gate_accepts_only_the_quick_results(self) -> None:
@@ -4776,6 +4845,8 @@ class DraftQuickRunTests(unittest.TestCase):
              lambda workflow: workflow["jobs"]["fuzz"].update(
                  {"if": "${{ github.event_name == 'pull_request' && "
                         + stages.NOT_QUICK + " }}"})),
+            ("a called lane with its own pull-request trigger", "qemu-closure-evidence.yml",
+             lambda workflow: workflow_triggers(workflow).update(pull_request={})),
             ("heavy lane without the rule", "non-interference-qemu.yml",
              lambda workflow: workflow["jobs"]["evidence"].pop("if")),
             ("policy job gains the rule", "plugin-conformance-qemu.yml",
@@ -4789,6 +4860,245 @@ class DraftQuickRunTests(unittest.TestCase):
             mutate(workflows[file_name])
             with self.subTest(label), self.assertRaises(AssertionError):
                 assert_quick_rule_placement(workflows)
+
+
+# What a verdict job runs: a draft leaves the evidence out, every other run needs it.
+QEMU_VERDICT_STEP = {
+    "name": "Require the evidence unless the pull request is a draft",
+    "env": {"EVIDENCE_RESULT": "${{ needs.evidence.result }}", "QUICK": stages.QUICK_ENV},
+    "run": 'expected=success\n'
+           'if [[ "${QUICK}" == true ]]; then expected=skipped; fi\n'
+           'if [[ "${EVIDENCE_RESULT}" != "${expected}" ]]; then\n'
+           '  echo "::error::evidence is ${EVIDENCE_RESULT}, expected ${expected}"\n'
+           '  exit 1\n'
+           'fi\n',
+}
+PERMISSION_LEVELS = {"none": 0, "read": 1, "write": 2}
+
+
+def ungranted_permissions(workflow: dict) -> list[str]:
+    """What a called job asks for above its caller's grant.
+
+    GitHub refuses to start the whole run for one, even if the job would skip.
+    """
+    refused = []
+    for job_id, job in workflow["jobs"].items():
+        if "uses" not in job:
+            continue
+        granted = job.get("permissions", workflow["permissions"])
+        callee = load_workflow(ROOT / job["uses"].removeprefix("./"))
+        for inner_id, inner in callee["jobs"].items():
+            asked = inner.get("permissions", callee.get("permissions", {}))
+            refused.extend(
+                f"{job_id}/{inner_id}: {scope}: {level}"
+                for scope, level in asked.items()
+                if PERMISSION_LEVELS[level] > PERMISSION_LEVELS[granted.get(scope, "none")])
+    return refused
+
+
+class QemuGuestLaneTests(unittest.TestCase):
+    """A red QEMU guest run fails ci-gate; a pull request outside a lane does not wait."""
+
+    def setUp(self) -> None:
+        self.workflow = load_workflow(CI_WORKFLOW_PATH)
+        self.jobs = self.workflow["jobs"]
+        self.needs = job_needs(self.jobs["ci-gate"])
+
+    def gate(self, lane: str, result: str, *, event: str = "pull_request",
+             scope: str | None = "true", rust: str = "true", quick: bool = False) -> bool:
+        """ci-gate's verdict on an all-green run with one lane's result replaced."""
+        self.assertIn(lane, self.needs)
+        results = gate_baseline(self.needs, event, rust, "true", quick=quick)
+        results[lane] = result
+        scopes = {} if scope is None else {QEMU_LANES[lane]: scope}
+        return run_ci_gate(self.jobs, results, event=event, rust=rust,
+                           quick="true" if quick else "false", **scopes)
+
+    def test_ci_calls_each_lane_beside_preflight_when_it_is_in_scope(self) -> None:
+        scope = self.jobs["ci_change_scope"]
+        (step,) = [step for step in scope["steps"] if step.get("id") == "qemu_scope"]
+        self.assertEqual(step, QEMU_SCOPE_STEP)
+        for lane, key in QEMU_LANES.items():
+            with self.subTest(lane=lane):
+                self.assertEqual(scope["outputs"][key], f"${{{{ steps.qemu_scope.outputs.{key} }}}}")
+                job = dict(self.jobs[lane])
+                job["if"] = " ".join(job["if"].split())
+                self.assertEqual(job, {
+                    "name": lane,
+                    "needs": ["ci_change_scope"],
+                    "if": "${{ github.event_name == 'pull_request' && "
+                          f"needs.ci_change_scope.outputs.{key} != 'false' }}}}",
+                    "uses": f"./.github/workflows/{lane}.yml",
+                    "permissions": {
+                        "contents": "write" if lane == "qemu-closure-evidence" else "read"},
+                })
+                self.assertIn(lane, self.needs)
+
+    def test_every_caller_grants_what_its_called_jobs_ask(self) -> None:
+        self.assertEqual(ungranted_permissions(self.workflow), [])
+        narrowed = copy.deepcopy(self.workflow)
+        narrowed["jobs"]["qemu-closure-evidence"]["permissions"] = {"contents": "read"}
+        self.assertEqual(ungranted_permissions(narrowed),
+                         ["qemu-closure-evidence/kernel-cache: contents: write"])
+        # Only the main kernel publisher, which no pull request runs, uses it.
+        closure = load_workflow(ROOT / ".github/workflows/qemu-closure-evidence.yml")
+        self.assertEqual(closure["permissions"], {"contents": "read"})
+        self.assertEqual(
+            {job_id: job.get("if") for job_id, job in closure["jobs"].items() if "permissions" in job},
+            {"kernel-cache": "${{ github.event_name != 'pull_request' }}"})
+
+    def resolve_scopes(self, *, plugin: str = "false", non_interference: str = "false",
+                       closure: str = "false", changed: str = "12", number: str = "848",
+                       gh_status: int = 0, gh_output: str = "") -> tuple[dict, int]:
+        """Run the workflow's resolving step with a fake gh; return outputs and gh calls."""
+        (step,) = [step for step in self.jobs["ci_change_scope"]["steps"]
+                   if step.get("id") == "qemu_scope"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "gh").write_text(
+                "#!/usr/bin/env bash\n"
+                'echo call >> "${GH_CALLS}"\n'
+                'printf \'%s\' "${GH_FAKE_OUTPUT}"\n'
+                'exit "${GH_FAKE_STATUS}"\n',
+                encoding="utf-8",
+            )
+            (root / "gh").chmod(0o755)
+            output, calls = root / "output", root / "calls"
+            subprocess.run(
+                ["bash", "-e", "-c", step["run"]], check=True, capture_output=True,
+                env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                         PLUGIN_CONFORMANCE=plugin, NON_INTERFERENCE=non_interference,
+                         CLOSURE=closure, CHANGED_FILES=changed, PULL_NUMBER=number,
+                         GITHUB_REPOSITORY="owner/repository", GITHUB_OUTPUT=str(output),
+                         GH_CALLS=str(calls), GH_FAKE_STATUS=str(gh_status),
+                         GH_FAKE_OUTPUT=gh_output),
+            )
+            values = dict(
+                line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            made = len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0
+            return values, made
+
+    def test_only_an_explicit_false_skips_a_lane(self) -> None:
+        keys = list(QEMU_LANES.values())
+        arguments = ("plugin", "non_interference", "closure")
+        for value in ("true", "", "False", "0", "unknown"):
+            for index, argument in enumerate(arguments):
+                with self.subTest(value=value, lane=argument):
+                    values, calls = self.resolve_scopes(**{argument: value})
+                    self.assertEqual(values, {
+                        key: "true" if position == index else "false"
+                        for position, key in enumerate(keys)})
+                    self.assertEqual(calls, 1)
+        values, calls = self.resolve_scopes(plugin="", non_interference="", closure="true")
+        self.assertEqual(values, dict.fromkeys(keys, "true"))
+        self.assertEqual(calls, 0)
+
+    def test_an_uncertain_file_list_runs_every_lane(self) -> None:
+        everything = dict.fromkeys(QEMU_LANES.values(), "true")
+        for label, overrides in (
+            ("api limit", {"changed": "3000"}),
+            ("zero-padded api limit", {"changed": "03000"}),
+            ("unknown count", {"changed": ""}),
+            ("malformed count", {"changed": "12; true"}),
+            ("unknown pull request", {"number": ""}),
+            ("api failure", {"gh_status": 1}),
+            ("renamed file", {"gh_output": "docs/moved.md\n"}),
+        ):
+            with self.subTest(label=label):
+                values, _ = self.resolve_scopes(**overrides)
+                self.assertEqual(values, everything)
+        values, _ = self.resolve_scopes(changed="2999")
+        self.assertEqual(values, dict.fromkeys(QEMU_LANES.values(), "false"))
+
+    def test_every_lane_is_in_scope_for_its_workflow_and_its_gates(self) -> None:
+        for lane, key in QEMU_LANES.items():
+            patterns = load_patterns(key)
+            with self.subTest(lane=lane):
+                self.assertFalse([pattern for pattern in patterns if pattern.startswith("!")])
+                for path in (f".github/workflows/{lane}.yml", ".github/workflows/ci.yml",
+                             ".github/rust-scope.yml", "Cargo.lock", "deploy/sysctl.d/x.conf"):
+                    self.assertTrue(scope_matches(path, patterns), path)
+                for path in ("README.md", "docs/test-policy.md", "crates/pos-time-x/src/lib.rs"):
+                    self.assertFalse(scope_matches(path, patterns), path)
+
+    def test_a_documentation_path_can_run_a_lane_without_the_rust_gate(self) -> None:
+        path = "deploy/nixos/README.md"
+        self.assertTrue(scope_matches(path, load_patterns("qemu_closure")))
+        self.assertFalse(scope_matches(path, load_patterns()))
+        results = simulate_jobs(self.jobs, event="pull_request", tested="", rust="false")
+        for lane in QEMU_LANES:
+            with self.subTest(lane=lane):
+                self.assertEqual(results[lane], "success")
+                self.assertTrue(self.gate(lane, "success", rust="false"))
+                for result in ("failure", "cancelled", "skipped"):
+                    self.assertFalse(self.gate(lane, result, rust="false"))
+
+    def test_a_red_or_missing_lane_fails_the_gate(self) -> None:
+        for lane in QEMU_LANES:
+            for scope in ("true", "", None, "unknown"):
+                with self.subTest(lane=lane, scope=scope):
+                    self.assertTrue(self.gate(lane, "success", scope=scope))
+                    for result in ("failure", "cancelled", "skipped", ""):
+                        self.assertFalse(self.gate(lane, result, scope=scope), result)
+
+    def test_only_a_lane_out_of_scope_may_skip(self) -> None:
+        for lane in QEMU_LANES:
+            with self.subTest(lane=lane):
+                self.assertTrue(self.gate(lane, "skipped", scope="false"))
+                for result in ("success", "failure", "cancelled", ""):
+                    self.assertFalse(self.gate(lane, result, scope="false"), result)
+
+    def test_a_draft_still_requires_the_policy_jobs_of_a_lane_in_scope(self) -> None:
+        results = simulate_jobs(self.jobs, event="pull_request", tested="", draft=True)
+        for lane in QEMU_LANES:
+            with self.subTest(lane=lane):
+                self.assertEqual(results[lane], "success")
+                self.assertTrue(self.gate(lane, "success", quick=True))
+                for result in ("failure", "cancelled", "skipped"):
+                    self.assertFalse(self.gate(lane, result, quick=True), result)
+                self.assertTrue(self.gate(lane, "skipped", scope="false", quick=True))
+
+    def test_other_events_never_call_a_lane(self) -> None:
+        for event in ("push", "schedule", "workflow_dispatch"):
+            results = simulate_jobs(self.jobs, event=event, tested="")
+            for lane in QEMU_LANES:
+                with self.subTest(event=event, lane=lane):
+                    self.assertEqual(results[lane], "skipped")
+                    self.assertTrue(self.gate(lane, "skipped", event=event, scope="true"))
+                    for result in ("success", "failure", "cancelled"):
+                        self.assertFalse(self.gate(lane, result, event=event), result)
+
+    def test_the_scope_outputs_drive_the_lanes_and_the_gate_alike(self) -> None:
+        for scope, ran in (("true", "success"), ("", "success"), ("false", "skipped")):
+            results = simulate_jobs(self.jobs, event="pull_request", tested="", guests=scope)
+            with self.subTest(scope=scope):
+                self.assertEqual({results[lane] for lane in QEMU_LANES}, {ran})
+                self.assertTrue(run_ci_gate(
+                    self.jobs, {job: results[job] for job in self.needs}, event="pull_request",
+                    rust="true", **dict.fromkeys(QEMU_LANES.values(), scope)))
+
+    def test_a_called_lane_fails_when_it_lost_its_evidence(self) -> None:
+        for lane in QEMU_LANES:
+            called = load_workflow(ROOT / ".github/workflows" / f"{lane}.yml")
+            with self.subTest(lane=lane):
+                self.assertEqual(called["jobs"]["verdict"], {
+                    "name": "evidence verdict",
+                    "needs": ["policy", "evidence"],
+                    "if": "${{ !cancelled() && github.event_name == 'pull_request' }}"
+                          if lane == "qemu-closure-evidence" else "${{ !cancelled() }}",
+                    "runs-on": "ubuntu-24.04",
+                    "timeout-minutes": 5,
+                    "steps": [QEMU_VERDICT_STEP],
+                })
+        for quick in ("true", "false", ""):
+            for result in (*JOB_RESULTS, ""):
+                with self.subTest(quick=quick, result=result):
+                    completed = subprocess.run(
+                        ["bash", "-e", "-c", QEMU_VERDICT_STEP["run"]], capture_output=True,
+                        check=False, env={"PATH": os.environ.get("PATH", os.defpath),
+                                          "QUICK": quick, "EVIDENCE_RESULT": result})
+                    expected = "skipped" if quick == "true" else "success"
+                    self.assertEqual(completed.returncode == 0, result == expected)
 
 
 class StaticLauncherPolicyTests(unittest.TestCase):
