@@ -7,6 +7,7 @@ use std::hint::black_box;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use pos_core::counterfactual_dependency::encode_row_values_v1;
 use pos_core::{EntityId, EventId, PersonRecordSaltV1, Seq, TimelineId};
 use pos_crypto::person_event::{
     open_person_column, seal_person_column, PersonColumnV1, PersonEventContextV1, PersonEventV1,
@@ -33,8 +34,10 @@ const FORK_EDGES: usize = 2_900_000;
 // and with its Events it reads about 94 MB.
 const FORK_NODE_BYTES: usize = FORK_EDGES / FORK_NODES * 32 + 32;
 const FORK_EVENT_BYTES: usize = 256;
-// About 1 GB of edge rows.
+// About 1 GB of edges.
 const FORK_EDGE_BYTES: usize = 345;
+// The edges that follow each other in a record are sealed as one row.
+const EDGES_PER_BLOCK: usize = 256;
 
 // One command of the final graph check reads at most this much.
 const CHECK_ROWS: usize = 8_192;
@@ -119,33 +122,42 @@ fn open_history(person: &Person, history: &History) -> Outcome<()> {
     Ok(())
 }
 
-/// The primary key of a node row, or of an edge row, which ends in its
-/// encrypted source digest.
-fn row_key(
-    timeline: &str,
-    table: PersonTickTableV1,
-    tick: u64,
-    position: u64,
-    digest: &Column,
-) -> Outcome<SealedRowKeyV1> {
-    let mut columns = vec![
+/// The primary key of a node row.
+fn node_key(timeline: &str, tick: u64, position: u64) -> Outcome<SealedRowKeyV1> {
+    Ok(SealedRowKeyV1::new(&[
         SealedRowKeyColumnV1::Text(timeline),
         SealedRowKeyColumnV1::Integer(1),
         SealedRowKeyColumnV1::Integer(i64::try_from(tick)?),
         SealedRowKeyColumnV1::Integer(0),
         SealedRowKeyColumnV1::Text("world.agent"),
         SealedRowKeyColumnV1::Integer(i64::try_from(position)?),
-    ];
-    if table == PersonTickTableV1::Edges {
-        columns.push(SealedRowKeyColumnV1::Blob(digest));
-    }
-    Ok(SealedRowKeyV1::new(&columns))
+    ]))
 }
 
+/// The primary key of a block of edges.
+fn block_key(timeline: &str, tick: u64, block: u64) -> Outcome<SealedRowKeyV1> {
+    Ok(SealedRowKeyV1::new(&[
+        SealedRowKeyColumnV1::Text(timeline),
+        SealedRowKeyColumnV1::Integer(1),
+        SealedRowKeyColumnV1::Integer(i64::try_from(tick)?),
+        SealedRowKeyColumnV1::Integer(i64::try_from(block)?),
+    ]))
+}
+
+/// The values of one block of `held` edges.
+fn block_values(held: usize, edge_bytes: usize) -> Vec<u8> {
+    let edge = vec![0x3c; edge_bytes];
+    encode_row_values_v1(&vec![edge.as_slice(); held])
+}
+
+/// A node row, or the row of one block of edges.
 struct Row {
     tick: u64,
     position: u64,
-    digest: Column,
+    /// The node's encrypted digest column; a block has none.
+    digest: Option<Column>,
+    /// The nodes or edges that the row holds.
+    held: usize,
     sealed: Vec<u8>,
 }
 
@@ -163,6 +175,7 @@ fn digest(number: u64) -> [u8; 32] {
     digest
 }
 
+/// The sealed rows of `count` nodes or edges of `values` bytes each.
 fn rows(
     person: &Person,
     table: PersonTickTableV1,
@@ -171,23 +184,36 @@ fn rows(
     values: usize,
 ) -> Outcome<Rows> {
     let timeline = person.timeline.to_string();
-    let plaintext = vec![0x3c; values];
+    let size = match table {
+        PersonTickTableV1::Nodes => 1,
+        PersonTickTableV1::Edges => EDGES_PER_BLOCK,
+    };
+    let node = vec![0x3c; values];
     let longer = count % ticks;
     let mut salts = Vec::with_capacity(ticks);
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = Vec::with_capacity(count.div_ceil(size) + ticks);
     for tick in 0..ticks {
         let here = count / ticks + usize::from(tick < longer);
         let tick = u64::try_from(tick)?;
         let mut writer = PersonTickSealerV1::new(person.key(), person.tick(tick))?;
-        for position in 0..u64::try_from(here)? {
-            let value = digest(u64::try_from(rows.len())?);
-            let digest = seal_person_column(person.key(), person.column(), &value)?;
-            let row_key = row_key(&timeline, table, tick, position, &digest)?;
-            let sealed = writer.seal_row(table, &row_key, position, &plaintext)?;
+        for (position, first) in (0_u64..).zip((0..here).step_by(size)) {
+            let held = size.min(here - first);
+            let (digest, sealed) = if table == PersonTickTableV1::Nodes {
+                let value = digest(u64::try_from(rows.len())?);
+                let column = seal_person_column(person.key(), person.column(), &value)?;
+                let row_key = node_key(&timeline, tick, position)?;
+                let sealed = writer.seal_row(table, &row_key, position, &node)?;
+                (Some(column), sealed)
+            } else {
+                let row_key = block_key(&timeline, tick, position)?;
+                let block = block_values(held, values);
+                (None, writer.seal_row(table, &row_key, position, &block)?)
+            };
             rows.push(Row {
                 tick,
                 position,
                 digest,
+                held,
                 sealed,
             });
         }
@@ -201,6 +227,25 @@ fn rows(
     })
 }
 
+/// The nodes or edges that `rows` hold.
+fn held(rows: &[Row]) -> usize {
+    rows.iter().map(|row| row.held).sum()
+}
+
+/// The first of `rows` that hold at least `count` nodes or edges, or all.
+fn holding(rows: &[Row], count: usize) -> &[Row] {
+    let mut left = count;
+    let taken = rows
+        .iter()
+        .take_while(|row| {
+            let wanted = left > 0;
+            left = left.saturating_sub(row.held);
+            wanted
+        })
+        .count();
+    &rows[..taken]
+}
+
 /// Opens the rows of one command: one derived key for each Tick, one opening
 /// for each row, and the digest column of each node.
 fn open_rows(person: &Person, graph: &Rows, rows: &[Row]) -> Outcome<()> {
@@ -212,14 +257,13 @@ fn open_rows(person: &Person, graph: &Rows, rows: &[Row]) -> Outcome<()> {
         let salt = &graph.salts[usize::try_from(first.tick)?];
         let opener = PersonTickOpenerV1::new(person.key(), person.tick(first.tick), salt)?;
         for row in record {
-            let row_key = row_key(&timeline, graph.table, row.tick, row.position, &row.digest)?;
+            let row_key = match graph.table {
+                PersonTickTableV1::Nodes => node_key(&timeline, row.tick, row.position)?,
+                PersonTickTableV1::Edges => block_key(&timeline, row.tick, row.position)?,
+            };
             black_box(opener.open_row(graph.table, &row_key, row.position, &row.sealed)?);
-            if graph.table == PersonTickTableV1::Nodes {
-                black_box(open_person_column(
-                    person.key(),
-                    person.column(),
-                    &row.digest,
-                )?);
+            if let Some(digest) = &row.digest {
+                black_box(open_person_column(person.key(), person.column(), digest)?);
             }
         }
     }
@@ -270,17 +314,29 @@ impl Commit {
         black_box(seal_record(person, head, &head_key, &hash)?);
 
         let mut sealer = PersonTickSealerV1::new(person.key(), person.tick(1))?;
-        for (table, count, values) in [
-            (PersonTickTableV1::Nodes, self.nodes, self.node_bytes),
-            (PersonTickTableV1::Edges, self.edges, self.edge_bytes),
-        ] {
-            let plaintext = vec![0x3c; values];
-            for number in 0..count {
-                let position = u64::try_from(number)?;
-                let column = seal_person_column(person.key(), person.column(), &digest(position))?;
-                let row_key = row_key(&timeline, table, 1, position, &column)?;
-                black_box(sealer.seal_row(table, &row_key, position, &plaintext)?);
-            }
+        let node = vec![0x3c; self.node_bytes];
+        for position in 0..u64::try_from(self.nodes)? {
+            black_box(seal_person_column(
+                person.key(),
+                person.column(),
+                &digest(position),
+            )?);
+            let row_key = node_key(&timeline, 1, position)?;
+            let table = PersonTickTableV1::Nodes;
+            black_box(sealer.seal_row(table, &row_key, position, &node)?);
+        }
+        let full = block_values(EDGES_PER_BLOCK, self.edge_bytes);
+        let rest = block_values(self.edges % EDGES_PER_BLOCK, self.edge_bytes);
+        for number in 0..self.edges.div_ceil(EDGES_PER_BLOCK) {
+            let block = if number < self.edges / EDGES_PER_BLOCK {
+                &full
+            } else {
+                &rest
+            };
+            let position = u64::try_from(number)?;
+            let row_key = block_key(&timeline, 1, position)?;
+            let table = PersonTickTableV1::Edges;
+            black_box(sealer.seal_row(table, &row_key, position, block)?);
         }
         Ok(())
     }
@@ -331,8 +387,13 @@ impl Check {
         )
     }
 
+    /// The blocks that one command of edges opens.
+    fn edge_command(&self) -> &[Row] {
+        holding(&self.edges.entries, CHECK_ROWS)
+    }
+
     fn open_edge_command(&self, person: &Person) -> Outcome<()> {
-        open_rows(person, &self.edges, &self.edges.entries[..CHECK_ROWS])
+        open_rows(person, &self.edges, self.edge_command())
     }
 
     fn open_whole(&self, person: &Person) -> Outcome<()> {
@@ -340,13 +401,12 @@ impl Check {
             open_rows(person, &self.nodes, command)?;
         }
         let mut left = FORK_EDGES;
-        for command in self.edges.entries.chunks(CHECK_ROWS).cycle() {
-            let count = left.min(command.len());
-            open_rows(person, &self.edges, &command[..count])?;
-            left -= count;
-            if left == 0 {
-                break;
-            }
+        let mut next = 0;
+        while left > 0 {
+            let command = holding(&self.edges.entries[next..], left.min(CHECK_ROWS));
+            open_rows(person, &self.edges, command)?;
+            left = left.saturating_sub(held(command));
+            next = (next + command.len()) % self.edges.entries.len();
         }
         Ok(())
     }
@@ -484,7 +544,7 @@ fn commit_cases(report: &mut Report, person: &Person) -> Outcome<()> {
     };
     report.case(
         "5 Commit of the last Tick",
-        "3 Events, 1 fold head, 6 node rows, 3600 edge rows",
+        "3 Events, 1 fold head, 6 node rows, 3600 edges in 15 blocks",
         last.bytes(),
         Some(Duration::from_millis(25)),
         || last.run(person),
@@ -497,7 +557,7 @@ fn commit_cases(report: &mut Report, person: &Person) -> Outcome<()> {
     };
     report.case(
         "A Tick at the contract's edge bound",
-        "3 Events, 64 node rows, 262144 edge rows",
+        "3 Events, 64 node rows, 262144 edges in 1024 blocks",
         bound.bytes(),
         None,
         || bound.run(person),
@@ -514,16 +574,17 @@ fn check_cases(report: &mut Report, person: &Person, nodes: Rows) -> Outcome<()>
         limit,
         || check.open_node_command(person),
     )?;
+    let blocks = check.edge_command();
     report.case(
-        "7b Final check, one command of edge rows",
-        &format!("{CHECK_ROWS} edge rows"),
-        CHECK_ROWS * FORK_EDGE_BYTES,
+        "7b Final check, one command of edges",
+        &format!("{} edges in {} blocks", held(blocks), blocks.len()),
+        held(blocks) * FORK_EDGE_BYTES,
         limit,
         || check.open_edge_command(person),
     )?;
     report.case(
         "7c Final check, the whole graph",
-        &format!("{FORK_NODES} node rows, {FORK_EDGES} edge rows"),
+        &format!("{FORK_NODES} node rows, {FORK_EDGES} edges in blocks"),
         check.nodes.bytes + FORK_EDGES * FORK_EDGE_BYTES,
         Some(Duration::from_secs(10)),
         || check.open_whole(person),
@@ -576,7 +637,7 @@ fn other_reports(report: &mut Report, person: &Person) -> Outcome<()> {
     )?;
     report.case(
         "A dry run's read of a parent's history",
-        "10000 Events, 10000 node rows, 262144 edge rows",
+        "10000 Events, 10000 node rows, 262144 edges in 1024 blocks",
         events.bytes + nodes.bytes + edges.bytes,
         None,
         || {
