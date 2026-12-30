@@ -32,6 +32,10 @@ const FORK_SEGMENT: &str = "{fork}";
 /// The route-table segment a path names an Ensemble by: any non-empty segment, filled by no
 /// capture either.
 const ENSEMBLE_SEGMENT: &str = "{ensemble}";
+/// The route-table segment a path names a Preference by: any non-empty segment.
+const PREFERENCE_SEGMENT: &str = "{preference}";
+/// The route-table segment a path names an `OptionSpec` by: any non-empty segment.
+const OPTION_SPEC_SEGMENT: &str = "{option_spec}";
 /// The literal a path names the captured subject export by.
 pub(super) const EXPORT_SLOT: &str = "{export}";
 /// The route-table segment a path names an export member by: any non-empty segment.
@@ -253,7 +257,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 25] = [
+const ROUTES: [RouteV2; 32] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -379,6 +383,41 @@ const ROUTES: [RouteV2; 25] = [
         capability: "ensemble.result.read",
         events: 0,
     },
+    RouteV2 {
+        path: "/v1/authoring-context",
+        capability: "session.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/preferences",
+        capability: "preference.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/preferences/{preference}/revisions/{revision}",
+        capability: "preference.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/option-specs",
+        capability: "option-spec.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/option-specs/{option_spec}/revisions/{revision}",
+        capability: "option-spec.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/decision-previews/{preview}/evidence",
+        capability: "preview-evidence.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v2/session",
+        capability: "session.read",
+        events: 0,
+    },
 ];
 
 impl RouteV2 {
@@ -410,15 +449,16 @@ fn terminated_segments(path: &str) -> impl Iterator<Item = Option<&str>> {
 
 /// Whether a path segment names the route-table segment it pairs with.
 ///
-/// A Timeline, room, erasure, preview, Fork or Ensemble segment takes any non-empty segment
-/// and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
+/// A Timeline, room, erasure, preview, Fork, Ensemble, Preference or `OptionSpec` segment takes
+/// any non-empty segment and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
 /// path only pairs with the end of the other.
 fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
         (
             Some(
                 TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | EXPORT_SLOT | PREVIEW_SEGMENT
-                | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT,
+                | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT | PREFERENCE_SEGMENT
+                | OPTION_SPEC_SEGMENT,
             ),
             Some(segment),
         ) => !segment.is_empty(),
@@ -512,7 +552,8 @@ mod tests {
     /// The `(path, capability)` rows of the requirements' route table (section 2), with `:id`
     /// written as the Timeline slot, `:room` as the room slot, `:erasure` as the erasure slot,
     /// `:preview` as the preview segment, `:fork` as the Fork segment, `:ensemble` as the
-    /// Ensemble segment and `:revision` as the revision segment.
+    /// Ensemble segment, `:preference` and `:option-spec` as theirs and `:revision` as the
+    /// revision segment.
     fn documented_routes() -> Vec<(String, String)> {
         let section = REQUIREMENTS
             .split("## 2. Routes and capabilities")
@@ -533,6 +574,8 @@ mod tests {
                         .replace(":preview", PREVIEW_SEGMENT)
                         .replace(":fork", FORK_SEGMENT)
                         .replace(":ensemble", ENSEMBLE_SEGMENT)
+                        .replace(":preference", PREFERENCE_SEGMENT)
+                        .replace(":option-spec", OPTION_SPEC_SEGMENT)
                         .replace(":export", EXPORT_SLOT)
                         .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
@@ -582,7 +625,10 @@ mod tests {
         assert_eq!(generator_capabilities(), capabilities);
         assert_eq!(
             ROUTES.map(RouteV2::events),
-            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+            [
+                0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ]
         );
     }
 
@@ -613,6 +659,8 @@ mod tests {
                 .replace(PREVIEW_SEGMENT, "p")
                 .replace(FORK_SEGMENT, "f")
                 .replace(ENSEMBLE_SEGMENT, "n")
+                .replace(PREFERENCE_SEGMENT, "q")
+                .replace(OPTION_SPEC_SEGMENT, "o")
                 .replace(EXPORT_SLOT, "x")
                 .replace(MEMBER_SEGMENT, "m")
                 .replace(REVISION_SEGMENT, "1");
@@ -648,8 +696,10 @@ mod tests {
             "/v1/scenario-rooms/r/revisions/1/x",
             "/v1/decision-previews/",
             "/v1/decision-previews/p/x",
-            "/v2/session",
+            "/v3/session",
             "/v2/timelines/t/events",
+            "/v1/preferences/p/revisions/0",
+            "/v1/option-specs//revisions/1",
             "",
         ] {
             assert_eq!(route_of(path), None, "{path}");

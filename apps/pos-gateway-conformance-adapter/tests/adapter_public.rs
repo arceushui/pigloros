@@ -1,7 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 //! Public-interface tests of the gateway-client-conformance subject adapter (provider contract
-//! 2.0.0, #1295).
+//! 3.0.0).
 //!
 //! The attempts are built from the checked-in files of `fixtures/conformance` the way the
 //! evaluator delivers them (the schema member, the payload, then the evidence-status record and
@@ -761,7 +761,7 @@ fn normalization_masks_an_export_and_its_receipt() {
 fn the_executor_declaration_names_the_exact_provider_and_every_route_capability() {
     let declaration = executor_declaration([7; 32]);
     assert_eq!(declaration.provider.provider_id, PROVIDER_ID);
-    assert_eq!(declaration.provider.contract_version, "2.0.0");
+    assert_eq!(declaration.provider.contract_version, "3.0.0");
     assert_eq!(
         (
             declaration.provider.abi_major,

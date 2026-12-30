@@ -6,8 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The gateway-client-conformance subject adapter of apps/piglor-gateway (provider contract 2.0.0,
-# #1295): it reads one EAI1 attempt, runs the HTTP exchanges of its payload on fresh in-process
+# The gateway-client-conformance subject adapter of apps/piglor-gateway (provider contract 3.0.0): it reads one EAI1 attempt, runs the HTTP exchanges of its payload on fresh in-process
 # Gateways through the public router, and writes one EAO1 observation. It speaks the
 # pos-reference codec; pos-reference does not import it.
 

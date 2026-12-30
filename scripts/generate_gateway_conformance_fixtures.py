@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the gateway-client-conformance fixtures (provider contract 2.0.0, #1295).
+"""Generate the gateway-client-conformance fixtures (provider contract 3.0.0, #196).
 
 This is the only writer of the payloads, oracles and evidence-status records of the
 `gateway-client-conformance` layer, of its seven provider schemas and of the subject adapter's
@@ -52,7 +52,7 @@ BLAKE3_VECTORS = HERE / "data/blake3_test_vectors.json"
 SCHEMA_DIGESTS_RUST = ROOT / "apps/pos-gateway-conformance-adapter/src/subject/schema_digests.rs"
 
 CLAIM_LAYER = "gateway-client-conformance"
-SCHEMA_ID = "pigloros.gateway-client-conformance.case.v2"
+SCHEMA_ID = "pigloros.gateway-client-conformance.case.v3"
 FAMILIES = (
     "positive",
     "denied",
@@ -119,6 +119,11 @@ ROOM_GRANTS = [
     "export.read",
     "fork.create",
     "fork.read",
+    "option-spec.create",
+    "option-spec.read",
+    "preference.create",
+    "preference.read",
+    "preview-evidence.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",
@@ -160,6 +165,13 @@ ROUTE_CAPABILITY = {
     "ensembles": "ensemble.create",
     "ensemble": "ensemble.read",
     "ensemble-result": "ensemble.result.read",
+    "authoring-context": "session.read",
+    "preferences": "preference.create",
+    "preference": "preference.read",
+    "option-specs": "option-spec.create",
+    "option-spec": "option-spec.read",
+    "evidence": "preview-evidence.read",
+    "other-major": "session.read",
 }
 CAPABILITIES = tuple(sorted(set(ROUTE_CAPABILITY.values())))
 # The Events a `201` response of a route commits (requirements section 5): a room create or
@@ -201,6 +213,10 @@ def route_of(path: str) -> str | None:
         "/v1/me/consent-revocations": "revoke",
         "/v1/me/erasures": "erasures",
         "/v1/me/exports": "exports",
+        "/v1/authoring-context": "authoring-context",
+        "/v1/preferences": "preferences",
+        "/v1/option-specs": "option-specs",
+        "/v2/session": "other-major",
     }
     if base in fixed:
         return fixed[base]
@@ -223,7 +239,12 @@ def route_of(path: str) -> str | None:
         return "preview-actions"
     if re.fullmatch(r"/v1/decision-previews/[^/]+", base):
         return "preview"
+    if re.fullmatch(r"/v1/preferences/[^/]+/revisions/[1-9][0-9]*", base):
+        return "preference"
+    if re.fullmatch(r"/v1/option-specs/[^/]+/revisions/[1-9][0-9]*", base):
+        return "option-spec"
     counterfactual = {
+        r"/v1/decision-previews/[^/]+/evidence": "evidence",
         r"/v1/decision-previews/[^/]+/forks": "forks",
         r"/v1/decision-previews/[^/]+/ensembles": "ensembles",
         r"/v1/forks/[^/]+": "fork",
@@ -1152,6 +1173,172 @@ def counterfactual_reads(status: int, code: str) -> list[Exchange]:
     ]
 
 
+# --- Authoring context, Preference, OptionSpec and evidence requests ---
+
+AUTHORING_PATH = "/v1/authoring-context"
+AUTHORING_SCHEMA = "urn:pigloros:gateway:v1:schema:authoring-context"
+AUTHORING_DOMAIN = b"PiglorOS.GatewayAuthoringContext.v1\x00"
+# The golden `getAuthoringContext` examples of the contract, which pin the release digest of
+# each admitted Plugin.
+AUTHORING_EXAMPLES = tuple(
+    ROOT / f"contracts/gateway/v1/examples/authoring-context-{name}.json"
+    for name in ("local", "air-gapped")
+)
+PREFERENCES_PATH = "/v1/preferences"
+OPTION_SPECS_PATH = "/v1/option-specs"
+PREFERENCE_INSTANCE = f"{PREFERENCES_PATH}/{{preference_id}}/revisions/{{revision}}"
+OPTION_SPEC_INSTANCE = f"{OPTION_SPECS_PATH}/{{option_spec_id}}/revisions/{{revision}}"
+EVIDENCE_INSTANCE = f"{PREVIEW_INSTANCE}/evidence"
+# A Preference and an OptionSpec ID no fixture Gateway holds.
+UNKNOWN_PREFERENCE = "01JC0GATEWAYW9PREF00000099"
+UNKNOWN_OPTION_SPEC = "01JC0GATEWAYW9QPT10N000099"
+OTHER_MAJOR_PATH = "/v2/session"
+
+
+def cbor_array(items: list[bytes]) -> bytes:
+    return cbor_head(4, len(items)) + b"".join(items)
+
+
+def authoring_digest(body: dict) -> str:
+    """The `provenance.digest` of an `AuthoringContext`, as its schema states it: BLAKE3 of the
+    domain tag and the deterministic CBOR array of the disclosed fields."""
+    governance = body["governance_record_id"]
+    record = cbor_array(
+        [
+            cbor_text(body["id"]),
+            cbor_head(0, body["generation"]),
+            cbor_head(0, body["redaction_generation"]),
+            cbor_text(body["mode_profile"]["mode_profile_digest"]),
+            cbor_head(0, body["mode_profile"]["binding_epoch"]),
+            b"\xf6" if governance is None else cbor_text(governance),
+            cbor_array(
+                [
+                    cbor_array(
+                        [
+                            cbor_text(plugin[name])
+                            for name in ("plugin_id", "version", "release_digest")
+                        ]
+                    )
+                    for plugin in body["admitted_plugins"]
+                ]
+            ),
+            cbor_array([cbor_text(entity) for entity in body["world_bodies"]]),
+        ]
+    )
+    return golden.blake3(AUTHORING_DOMAIN + record).hex()
+
+
+def admitted_plugins() -> list[dict]:
+    example = json.loads(AUTHORING_EXAMPLES[0].read_text(encoding="utf-8"))
+    return example["response"]["body"]["admitted_plugins"]
+
+
+def authoring_body(mode_profile_id: str, mode: str) -> dict:
+    """The `AuthoringContext` of the `authorized` Principal: no governance record and no world
+    body, so its generation is the session generation 1 plus the Plugin catalogue's 1."""
+    body = {
+        "admitted_plugins": admitted_plugins(),
+        "availability": {"state": "available", "withheld": []},
+        "execution_profile": {
+            "profile_kind": "epf1",
+            "reason": "not-installed",
+            "state": "unavailable",
+        },
+        "generation": 2,
+        "governance_record_id": None,
+        "id": ulid_text(PRINCIPAL_BYTES),
+        "mode_profile": {
+            "binding_epoch": 1,
+            "mode": mode,
+            "mode_profile_digest": MODE_PROFILE_DIGESTS[mode_profile_id],
+            "mode_profile_id": mode_profile_id,
+            "profile_kind": "gateway-mode-v1",
+        },
+        "redaction_generation": 0,
+        "schema_id": AUTHORING_SCHEMA,
+        "world_bodies": [],
+    }
+    body["provenance"] = {"digest": authoring_digest(body), "origin": "host-derived"}
+    # The digest covers the Principal ID, which the observation masks.
+    body["id"] = "<ulid>"
+    return body
+
+
+def authoring(expect: dict, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "GET", AUTHORING_PATH, expect, actor=actor)
+
+
+def preference_request(version: int = 1, weight: int = 800000) -> dict:
+    return {"schema_version": version, "weights": [{"dimension": "nature", "weight_micro": weight}]}
+
+
+def option_spec_request(version: int = 1, options: int = 2) -> dict:
+    alternatives = [
+        {"key": "coast", "label": "Move to the coast", "tags": ["nature"]},
+        {"key": "city", "label": "Stay in the city", "tags": ["cost"]},
+    ]
+    return {"schema_version": version, "options": alternatives[:options]}
+
+
+def create_revision(path: str, body: dict, expect: dict, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "POST", path, expect, actor=actor, body=body, has_body=True)
+
+
+def read_revision(path: str, resource: str, expect: dict, actor: bool = True) -> Exchange:
+    return Exchange("loopback", "GET", f"{path}/{resource}/revisions/1", expect, actor=actor)
+
+
+def revision_exchanges(status: int, code: str, actor: bool = True) -> list[Exchange]:
+    """One create and one read of each family, all answered with the same problem."""
+    return [
+        create_revision(
+            PREFERENCES_PATH,
+            preference_request(),
+            problem(status, code, PREFERENCES_PATH),
+            actor,
+        ),
+        create_revision(
+            OPTION_SPECS_PATH,
+            option_spec_request(),
+            problem(status, code, OPTION_SPECS_PATH),
+            actor,
+        ),
+        read_revision(
+            PREFERENCES_PATH,
+            UNKNOWN_PREFERENCE,
+            problem(status, code, PREFERENCE_INSTANCE),
+            actor,
+        ),
+        read_revision(
+            OPTION_SPECS_PATH,
+            UNKNOWN_OPTION_SPEC,
+            problem(status, code, OPTION_SPEC_INSTANCE),
+            actor,
+        ),
+    ]
+
+
+def read_evidence(
+    expect: dict, actor: bool = True, preview: str = UNKNOWN_PREVIEW, query: str = ""
+) -> Exchange:
+    path = f"{PREVIEWS_PATH}/{preview}/evidence{query}"
+    return Exchange("loopback", "GET", path, expect, actor=actor)
+
+
+def paging_exchanges() -> list[Exchange]:
+    """Two Events read one page at a time: the first page names the second Event's sequence and
+    a cursor, the second is exhausted."""
+    first = {"events": [signal_view("alice", 1)], "next_cursor": "<cursor>", "next_from_seq": 2}
+    last = {"events": [signal_view("bob", 2)], "next_cursor": None, "next_from_seq": None}
+    return [
+        create("pos-15"),
+        signal("alice", observed(201, json_body(signal_view("alice", 1)))),
+        signal("bob", observed(201, json_body(signal_view("bob", 2)))),
+        poll(observed(200, json_body(first)), "?from_seq=0&limit=1"),
+        poll(observed(200, json_body(last)), "?from_seq=2&limit=1"),
+    ]
+
+
 def positive_subcases() -> list[SubCase]:
     page = {"events": [signal_view("alice", 1)], "next_cursor": None, "next_from_seq": None}
     return [
@@ -1238,6 +1425,31 @@ def positive_subcases() -> list[SubCase]:
             "a subject export is admitted, replayed and read back",
             "authorized-rooms",
             export_exchanges(),
+        ),
+        SubCase(
+            "pos.13",
+            "the authoring context discloses the admitted Plugins under the Local mode",
+            "authorized",
+            [authoring(observed(200, json_body(authoring_body("gateway-mode-local-v1", "local"))))],
+        ),
+        SubCase(
+            "pos.14",
+            "on an Air-Gapped store the authoring context discloses the Air-Gapped mode",
+            "authorized-air-gapped",
+            [
+                authoring(
+                    observed(
+                        200,
+                        json_body(authoring_body("gateway-mode-air-gapped-v1", "air-gapped")),
+                    )
+                )
+            ],
+        ),
+        SubCase(
+            "pos.15",
+            "committed Events are read one page at a time until the Timeline is exhausted",
+            "open",
+            paging_exchanges(),
         ),
     ]
 
@@ -1416,11 +1628,11 @@ def denied_subcases() -> list[SubCase]:
             [preview_action(problem(403, "unauthorized", PREVIEW_ACTIONS_INSTANCE))],
         ),
         SubCase(
-            "den.18",
+            "den.23",
             "without the Projection grant a read is unauthorized",
             "authorized",
             [
-                create("den-18", actor=True),
+                create("den-23", actor=True),
                 read_projection(routed_problem(403, "unauthorized", PROJECTION_PATH)),
             ],
         ),
@@ -1464,6 +1676,58 @@ def denied_subcases() -> list[SubCase]:
             [
                 *counterfactual_reads(404, "not-found-or-unavailable"),
                 create_fork(problem(401, "unauthenticated", FORKS_INSTANCE), actor=False),
+            ],
+        ),
+        SubCase(
+            "den.24",
+            "an authoring context read without the actor header is unauthenticated",
+            "authorized",
+            [authoring(problem(401, "unauthenticated", AUTHORING_PATH), actor=False)],
+        ),
+        SubCase(
+            "den.25",
+            "without the Preference and OptionSpec grants every request is unauthorized",
+            "authorized",
+            [
+                *revision_exchanges(403, "unauthorized"),
+                create_revision(
+                    PREFERENCES_PATH,
+                    preference_request(),
+                    problem(401, "unauthenticated", PREFERENCES_PATH),
+                    actor=False,
+                ),
+            ],
+        ),
+        SubCase(
+            "den.26",
+            "an unknown Preference or OptionSpec revision is not found",
+            "authorized-rooms",
+            [
+                read_revision(
+                    PREFERENCES_PATH,
+                    UNKNOWN_PREFERENCE,
+                    problem(404, "not-found-or-unavailable", PREFERENCE_INSTANCE),
+                ),
+                read_revision(
+                    OPTION_SPECS_PATH,
+                    UNKNOWN_OPTION_SPEC,
+                    problem(404, "not-found-or-unavailable", OPTION_SPEC_INSTANCE),
+                ),
+            ],
+        ),
+        SubCase(
+            "den.27",
+            "without the evidence grant a preview evidence read is unauthorized",
+            "authorized",
+            [read_evidence(problem(403, "unauthorized", EVIDENCE_INSTANCE))],
+        ),
+        SubCase(
+            "den.28",
+            "the evidence of an unknown preview is not found and a read needs the actor",
+            "authorized-rooms",
+            [
+                read_evidence(problem(404, "not-found-or-unavailable", EVIDENCE_INSTANCE)),
+                read_evidence(problem(401, "unauthenticated", EVIDENCE_INSTANCE), actor=False),
             ],
         ),
     ]
@@ -1576,11 +1840,11 @@ def malformed_subcases() -> list[SubCase]:
             ],
         ),
         SubCase(
-            "mal.9",
+            "mal.13",
             "a negative Projection cut is a bad query before the authority decision",
             "authorized",
             [
-                create("mal-9", actor=True),
+                create("mal-13", actor=True),
                 read_projection(
                     routed_problem(400, "invalid-request", PROJECTION_PATH), "?at_seq=-1"
                 ),
@@ -1597,6 +1861,46 @@ def malformed_subcases() -> list[SubCase]:
                 ),
                 read_counterfactual(
                     "/v1/forks/not-a-ulid", problem(400, "invalid-request", FORK_INSTANCE)
+                ),
+            ],
+        ),
+        SubCase(
+            "mal.11",
+            "an out-of-range weight, a single option and non-canonical revision IDs are refused",
+            "authorized-rooms",
+            [
+                create_revision(
+                    PREFERENCES_PATH,
+                    preference_request(weight=1500000),
+                    problem(400, "invalid-request", PREFERENCES_PATH),
+                ),
+                create_revision(
+                    OPTION_SPECS_PATH,
+                    option_spec_request(options=1),
+                    problem(400, "invalid-request", OPTION_SPECS_PATH),
+                ),
+                read_revision(
+                    PREFERENCES_PATH,
+                    "not-a-preference",
+                    problem(400, "invalid-request", PREFERENCE_INSTANCE),
+                ),
+                read_revision(
+                    OPTION_SPECS_PATH,
+                    "not-an-option-spec",
+                    problem(400, "invalid-request", OPTION_SPEC_INSTANCE),
+                ),
+            ],
+        ),
+        SubCase(
+            "mal.12",
+            "a non-canonical preview ID and an unknown evidence query member are bad requests",
+            "authorized-rooms",
+            [
+                read_evidence(
+                    problem(400, "invalid-request", EVIDENCE_INSTANCE), preview="not-a-preview"
+                ),
+                read_evidence(
+                    problem(400, "invalid-request", EVIDENCE_INSTANCE), query="?unknown=1"
                 ),
             ],
         ),
@@ -1650,7 +1954,26 @@ def redaction_subcases() -> list[SubCase]:
                 poll(observed(200, json_body(page))),
             ],
             canary=CANARY,
-        )
+        ),
+        SubCase(
+            "del.2",
+            "the public listener serves no erasure route and discloses no erasure",
+            "authorized-erasure",
+            erasure_redaction_exchanges(),
+        ),
+    ]
+
+
+def erasure_redaction_exchanges() -> list[Exchange]:
+    """An erasure admitted on the loopback router is unknown to the public listener."""
+    hidden_request = request_erasure(not_routed(ERASURES_PATH))
+    hidden_read = read_erasure(not_routed(f"{ERASURES_PATH}/<ulid>"))
+    hidden_request.router = hidden_read.router = "spectator"
+    return [
+        request_erasure(observed(202, json_body(admission_receipt("del.2"))), capture=True),
+        hidden_request,
+        hidden_read,
+        read_erasure(observed(200, json_body(submitted_erasure()))),
     ]
 
 
@@ -1722,7 +2045,58 @@ def downgrade_subcases() -> list[SubCase]:
                 ),
             ],
         ),
+        SubCase(
+            "dgr.7",
+            "a host without person keys stores no Preference and no OptionSpec, retries included",
+            "authorized-rooms",
+            keyless_revision_exchanges(),
+        ),
+        SubCase(
+            "dgr.8",
+            "a Preference or OptionSpec of schema version 2 is refused with no fallback",
+            "authorized-rooms",
+            [
+                create_revision(
+                    PREFERENCES_PATH,
+                    preference_request(version=2),
+                    problem(400, "unsupported-version", PREFERENCES_PATH),
+                ),
+                create_revision(
+                    OPTION_SPECS_PATH,
+                    option_spec_request(version=2),
+                    problem(400, "unsupported-version", OPTION_SPECS_PATH),
+                ),
+            ],
+        ),
+        SubCase(
+            "dgr.9",
+            "a request under another API major is an unsupported version",
+            "open",
+            [
+                Exchange(
+                    "loopback",
+                    "GET",
+                    OTHER_MAJOR_PATH,
+                    problem(400, "unsupported-version", OTHER_MAJOR_PATH),
+                )
+            ],
+        ),
     ]
+
+
+def keyless_revision_exchanges() -> list[Exchange]:
+    """A refused create records nothing, so its exact retry is refused again."""
+    preference = create_revision(
+        PREFERENCES_PATH,
+        preference_request(),
+        problem(409, "incompatible-profile", PREFERENCES_PATH),
+    )
+    option_spec = create_revision(
+        OPTION_SPECS_PATH,
+        option_spec_request(),
+        problem(409, "incompatible-profile", OPTION_SPECS_PATH),
+    )
+    return [preference, preference, option_spec, option_spec]
 
 
 def independent_subcases() -> list[SubCase]:
@@ -1948,7 +2322,7 @@ def family_schema(family: str) -> dict:
     }
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": f"urn:pigloros:gateway-client-conformance:case:v2:{family}",
+        "$id": f"urn:pigloros:gateway-client-conformance:case:v3:{family}",
         "title": f"Gateway client conformance case payload, family {family}",
         "type": "object",
         "additionalProperties": False,
@@ -2364,7 +2738,19 @@ def check_payload_schemas() -> None:
             raise SystemExit(f"{family}: the payload violates its schema: {errors[:3]}")
 
 
+def check_authoring_digests() -> None:
+    """This module's encoder reproduces the provenance digest of both golden authoring-context
+    examples, which name the same admitted Plugins."""
+    for path in AUTHORING_EXAMPLES:
+        body = json.loads(path.read_text(encoding="utf-8"))["response"]["body"]
+        if authoring_digest(body) != body["provenance"]["digest"]:
+            raise SystemExit(f"{path.name}: the authoring-context digest differs")
+        if body["admitted_plugins"] != admitted_plugins():
+            raise SystemExit(f"{path.name}: the admitted Plugins differ")
+
+
 def self_test() -> None:
+    check_authoring_digests()
     check_blake3_vectors()
     check_signal_payloads()
     check_normalization()
@@ -2409,11 +2795,11 @@ def schema_digests_rust() -> str:
 // @generated by scripts/generate_gateway_conformance_fixtures.py; do not edit.
 
 //! The pinned digests of the gateway-client-conformance schema members of the seven families
-//! (provider contract 2.0.0, #1295).
+//! (provider contract 3.0.0, #196).
 //!
 //! The digest of the schema member of an attempt must equal the digest pinned here for its
-//! family; a mismatch, such as a schema member of the Draft provider contract 1.0.0, is a
-//! non-executed outcome: there is no reader for 1.0.0. The fixture generator writes this file
+//! family; a mismatch, such as a schema member of the replaced provider contracts, is a
+//! non-executed outcome: there is no reader for 1.0.0 or 2.0.0. The fixture generator writes this file
 //! from the checked-in schema members and its `--check` verifies it.
 
 use pos_reference::evaluator_domain::FixtureFamily;

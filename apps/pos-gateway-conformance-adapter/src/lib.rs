@@ -3,7 +3,7 @@
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 //! The gateway-client-conformance subject adapter of apps/piglor-gateway (provider contract
-//! 2.0.0, Redmine #1295).
+//! 3.0.0).
 //!
 //! [`run()`] reads one EAI1 attempt, runs the HTTP exchanges of its payload on fresh
 //! in-process Gateways through the public `router` and `spectator_router` (raw HTTP requests,
@@ -19,8 +19,8 @@
 //! 2. The claim layer is `gateway-client-conformance` and the mode is Local or Air-Gapped, else
 //!    the result is `Unavailable` with zero usage.
 //! 3. The BLAKE3 of the schema member is the digest pinned for the family (provider contract
-//!    2.0.0), else the attempt is not executed (no EAO1 stream, a non-zero exit). There is no
-//!    reader for the Draft provider contract 1.0.0.
+//!    3.0.0), else the attempt is not executed (no EAO1 stream, a non-zero exit). There is no
+//!    reader for provider contract 1.0.0 or 2.0.0.
 //! 4. A payload that violates the grammar is the failure `payload-invalid`.
 //! 5. Each sub-case runs on its own Gateway. An exchange whose route capability the attempt
 //!    does not hold is refused before any request.

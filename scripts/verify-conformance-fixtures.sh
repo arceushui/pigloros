@@ -398,6 +398,7 @@ declare -A profile_ids=(
   [plugin-conformance]="pigloros.w8.plugin-host-seam"
   [replay-conformance]="pigloros.w8.replay"
 )
+declare -A profile_versions=([gateway-client-conformance]="2.0.0")
 for layer in "${profile_layers[@]}"; do
   profile="${profile_root}/${layer}/profile.json"
   [[ -s "${profile}" ]] || {
@@ -418,6 +419,7 @@ for layer in "${profile_layers[@]}"; do
     --arg matrix "matrix/execution-matrix.json" \
     --arg matrix_lifecycle "${matrix_lifecycle}" \
     --arg matrix_blake3 "${matrix_blake3_digest}" \
+    --arg profile_version "${profile_versions[${layer}]:-1.0.0}" \
     --argjson wire_code "${wire_code}" \
     --argjson matrix_size "$(wc -c < "${matrix_path}")" \
     --argjson family_names "${family_names}" \
@@ -435,7 +437,7 @@ for layer in "${profile_layers[@]}"; do
       .claim_layer == $layer and
       .profile_id == $profile_id and
       .wire_code == $wire_code and .fixture_root == $layer and
-      .semantic_version == "1.0.0" and
+      .semantic_version == $profile_version and
       .normative_requirements == ("profiles/" + $layer + "/normative-requirements.md") and
       (.subject_adapter | type == "string" and length > 0) and
       .authority_inventory == $authority and .authority_inventory_sha256_digest == $authority_sha256 and

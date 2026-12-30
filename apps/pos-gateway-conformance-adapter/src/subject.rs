@@ -22,7 +22,7 @@ mod schema_digests;
 pub const PROVIDER_ID: &str = "pigloros.fixture.gateway-client-conformance";
 
 /// The contract version of every failure the adapter returns: the only contract it reads.
-pub const CONTRACT_VERSION: &str = "2.0.0";
+pub const CONTRACT_VERSION: &str = "3.0.0";
 
 /// The ABI major version of the provider contract the adapter implements.
 pub const ABI_MAJOR: u16 = 1;
@@ -31,10 +31,10 @@ pub const ABI_MAJOR: u16 = 1;
 pub const ABI_MINOR: u16 = 0;
 
 /// The `schema` string of a case payload.
-pub const SCHEMA_ID: &str = "pigloros.gateway-client-conformance.case.v2";
+pub const SCHEMA_ID: &str = "pigloros.gateway-client-conformance.case.v3";
 
 /// The route capabilities the adapter implements, sorted.
-pub const CAPABILITY_IDS: [&str; 24] = [
+pub const CAPABILITY_IDS: [&str; 29] = [
     "consent.revoke",
     "decision-preview.create",
     "decision-preview.read",
@@ -50,6 +50,11 @@ pub const CAPABILITY_IDS: [&str; 24] = [
     "fork.read",
     "gateway.health.read",
     "gateway.ledger.read",
+    "option-spec.create",
+    "option-spec.read",
+    "preference.create",
+    "preference.read",
+    "preview-evidence.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",

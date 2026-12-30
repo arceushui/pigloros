@@ -2,20 +2,22 @@
 
 Profile `pigloros.w8.gateway-client-seam`, claim layer `GatewayClientConformance = 3`, subject
 adapter `public-gateway-protocol`, provider `pigloros.fixture.gateway-client-conformance`
-contract `2.0.0`, ABI 1.0 (Redmine #1295; owner decisions of 2026-11-07 on #1295). The normative
-surface is the served routes of the Draft Gateway v1 contract `contracts/gateway/v1/openapi.json`
-and its RFC 9457 problem-type registry (#301, #1312); `scripts/check_gateway_contract.py`
-validates every expected response below against that description. There is no Golden Path
-transition, Scenario Room execution, or new authentication or action contract in this profile;
-Scenario Room authoring is the immutable revision routes of #303. No fixture relies on a live
+contract `3.0.0`, ABI 1.0, profile version 2.0.0. The normative
+surface is the served operations of the Draft Gateway v1 contract `contracts/gateway/v1/openapi.json`
+and its RFC 9457 problem-type registry; `scripts/check_gateway_contract.py`
+validates every expected response below against that description. No case commits a Decision
+Preview, runs an action on one, or runs a Fork or an Ensemble: the subject cannot install an
+execution profile or hold person keys. No case covers the ledger prediction or OwnTracks
+operations. Replay is `Unavailable`: `createReplay` and `getReplay` are Draft operations, so the
+profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
 service or on the Gateway implementation as its oracle: every expected exchange is written by
 `scripts/generate_gateway_conformance_fixtures.py` from this text.
 
 ## 1. Case payload
 
 A case payload is RFC 8785 JSON with exactly the members `schema`
-(`pigloros.gateway-client-conformance.case.v2`), `family` (the family name) and `subcases`
-(1 to 64). There is no reader for provider contract 1.0.0. A sub-case has exactly `id`
+(`pigloros.gateway-client-conformance.case.v3`), `family` (the family name) and `subcases`
+(1 to 64). There is no reader for provider contract 1.0.0 or 2.0.0. A sub-case has exactly `id`
 (`<prefix>.<n>`), `title`, `composition` (`open`, `authorized`, `authorized-air-gapped`,
 `authorized-consented`, `authorized-rooms`, `authorized-erasure`, `authorized-erasure-held`,
 `authorized-erasure-expired` or `authorized-erasure-closed`), `exchanges` (1 to 128), and
@@ -59,6 +61,13 @@ The path without its query names one route; any other path is outside the gramma
 | ensembles | `POST /v1/decision-previews/:preview/ensembles` | `ensemble.create` |
 | ensemble | `GET /v1/ensembles/:ensemble` | `ensemble.read` |
 | ensemble-result | `GET /v1/ensembles/:ensemble/result` | `ensemble.result.read` |
+| authoring-context | `GET /v1/authoring-context` | `session.read` |
+| preferences | `POST /v1/preferences` | `preference.create` |
+| preference | `GET /v1/preferences/:preference/revisions/:revision` | `preference.read` |
+| option-specs | `POST /v1/option-specs` | `option-spec.create` |
+| option-spec | `GET /v1/option-specs/:option-spec/revisions/:revision` | `option-spec.read` |
+| evidence | `GET /v1/decision-previews/:preview/evidence` | `preview-evidence.read` |
+| other-major | `GET /v2/session` | `session.read` |
 
 The `actions` and `preview-actions` routes need the same grant, `world.action.v1.submit`, so a
 provider that declares it serves both routes.
@@ -74,7 +83,8 @@ exchange that sets `capture` to `erasure`, and `{export}` likewise of the last o
 `export`. `:preview` is any non-empty segment; no capture fills
 it, since no fixture Gateway admits a Decision Preview before an EPF1 is installed (#305).
 `:fork` and `:ensemble` are likewise any non-empty segment that no capture fills, since no
-fixture Gateway admits a Fork or an Ensemble.
+fixture Gateway admits a Fork or an Ensemble. `:preference` and `:option-spec` are likewise any
+non-empty segment that no capture fills.
 The literal
 `{consent}` in a request body is replaced by the `consent_ref` of the first member of
 `consents` of the response of the last earlier sent exchange that sets `capture` to `consent`;
@@ -132,7 +142,10 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   `world.action.v1.submit` (#306), and `export.create`, `export.read` (resource `export.status`,
   action `read`) and `export.member.read` (resource `export.member`, action `read`), and
   `fork.create`, `fork.read` (resource `fork.status`, action `read`), `ensemble.create`,
-  `ensemble.read` (resource `ensemble.status`, action `read`) and `ensemble.result.read`, records the
+  `ensemble.read` (resource `ensemble.status`, action `read`) and `ensemble.result.read`, and
+  `preference.create`, `preference.read` (resource `preference.revision`, action `read`),
+  `option-spec.create`, `option-spec.read` (resource `option-spec.revision`, action `read`) and
+  `preview-evidence.read`, records the
   single-participant governance record `01JC0GATEWAYW90G0VERN00001`, and binds one consent of
   the fixture actor to itself, purpose `operation`, data categories `timeline` and `export`,
   export permitted, so it governs `timeline.create` and `export.create` and a room may name it as its `privacy_export_ref`. Its
@@ -239,7 +252,12 @@ are 0.
   a subject export is admitted with the `202` admission receipt, an exact retry answers the same
   receipt, and the export reads back `exported` with the `exact` claim and, as the actor owns no
   Timeline, its manifest of 72 bytes as its one member. No member read is a `200` case: its
-  CBOR body is not JSON.
+  CBOR body is not JSON. The
+  authoring context of the `authorized` and `authorized-air-gapped` compositions discloses no
+  governance record and no world body, generation 2, the admitted Plugins with the release
+  digests the contract's golden examples state, and the provenance digest its schema states;
+  two Society Signals are polled one page at a time, the first page naming the second Event's
+  sequence and a cursor and the second page exhausted.
 - **denied** (`capability-denied`): an action without a host authorizer is the `401`
   `unauthenticated` problem and an action the fixture authority does not grant is the `403`
   `unauthorized` problem, each followed by an empty poll (denial without state change); a route
@@ -270,7 +288,13 @@ are 0.
   `not-found-or-unavailable` problem and a Fork request without the actor header the `401`
   `unauthenticated` problem; on `authorized`, which holds no export grant, a
   subject export request, a status read and a member read are each the `403` `unauthorized`
-  problem and an export request without the actor header is the `401` `unauthenticated` problem.
+  problem and an export request without the actor header is the `401` `unauthenticated` problem;
+  an authoring context read without the actor header is the `401` `unauthenticated` problem; on
+  `authorized`, which holds no Preference, OptionSpec or evidence grant, their creates and reads
+  are each the `403` `unauthorized` problem and a create without the actor header the `401`
+  `unauthenticated` problem; on `authorized-rooms` a read of an unknown Preference or OptionSpec
+  revision, and of the evidence of an unknown preview, is the `404` `not-found-or-unavailable`
+  problem, and an evidence read without the actor header the `401` `unauthenticated` problem.
 - **malformed** (`malformed-payload`): `cursor` with `from_seq` and `limit=101` are the `400`
   `invalid-request` problem; a Timeline ID that is not a ULID is `400` `invalid-request`;
   integer action `params` are the `422` `admission-rejected` problem, and nothing is committed;
@@ -290,7 +314,10 @@ are 0.
   canonical decimal of 0 to 1023, and one of `schema_version` 2 is the `400`
   `unsupported-version` problem, each before the authority decision. On `authorized-rooms` a
   Fork request naming a tier, an Ensemble request naming one measure twice and a Fork ID that is
-  not a ULID are the `400` `invalid-request` problem, each before the authority decision.
+  not a ULID are the `400` `invalid-request` problem, each before the authority decision. On
+  `authorized-rooms` a Preference weight outside [-1, 1], an OptionSpec of one option, a
+  Preference or OptionSpec ID that is not a ULID, a preview ID that is not a ULID in an evidence
+  read and an unknown evidence query member are the `400` `invalid-request` problem.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.
@@ -298,7 +325,10 @@ are 0.
   through the loopback router; on the same Gateway the spectator router answers the Timeline
   events and signals routes with the `404` `not-found-or-unavailable` problem, still answers `/health` and `/v1/ledger`, and no
   spectator response contains the canary; the loopback poll still returns the Event. This is
-  redaction from the public surface, not ADR-060 deletion (see `support/limitations.md`).
+  redaction from the public surface, not ADR-060 deletion (see `support/limitations.md`). On
+  `authorized-erasure` an erasure is admitted through the loopback router; the spectator router
+  answers the erasure request and read routes with the `404` `not-found-or-unavailable` problem,
+  and the loopback read still answers `submitted`.
 - **downgrade** (`incompatible-contract`): the legacy `world.action` event type is the `400`
   `unsupported-version` problem and the legacy `world.action.submit` capability is the `403`
   `unauthorized` problem, with no fallback and nothing committed; on `authorized-rooms` a
@@ -311,7 +341,11 @@ are 0.
   `authorized-rooms` an Ensemble request naming a measure, and one declaring `replicates`, are
   each the `422` `admission-rejected` problem, refused before the authority decision. No fixture
   sends a well-formed Fork or Ensemble create that the Gateway would admit or refuse by profile:
-  the subject runs no counterfactual composition.
+  the subject runs no counterfactual composition. On `authorized-rooms`, on a host without
+  person keys, a well-formed Preference and OptionSpec create and each one's exact retry are
+  the `409` `incompatible-profile` problem, with nothing recorded, and one of `schema_version` 2
+  is the `400` `unsupported-version` problem; a request under another API major (`GET
+  /v2/session`) is the `400` `unsupported-version` problem.
 - **independent-evaluation:** the digests of a health exchange and of a created Timeline with
   its empty page.
 
