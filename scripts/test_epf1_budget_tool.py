@@ -626,8 +626,9 @@ class ReplayTests(Fixture):
 
     def test_a_replay_of_fewer_events_than_claimed_fails(self) -> None:
         fewer = {t: n - 1 for t, n in exp1_member()[1].items()}
-        with mock.patch.object(tool, "replay_records", lambda member: fewer):
-            record = self.replay_run()
+        shortened = mock.patch.object(tool, "replay_records", lambda member: fewer)
+        self.addCleanup(mock.patch.stopall)
+        record = self.replay_run(lambda host: shortened.start())
         self.assertEqual("failed", record["status"])
         self.assertIn("has 3 Events, not the claimed 4", record["failure"])
 
