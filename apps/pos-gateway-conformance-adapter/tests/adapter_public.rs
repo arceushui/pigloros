@@ -480,7 +480,9 @@ fn grammar_violations() -> Vec<Rewrite> {
             first_exchange(p)["until"] = json!({"pointer": "/state", "value": "x", "more": 1});
         }),
         case("empty key", |p| first_exchange(p)["key"] = json!("")),
-        case("long key", |p| first_exchange(p)["key"] = json!("k".repeat(65))),
+        case("long key", |p| {
+            first_exchange(p)["key"] = json!("k".repeat(65))
+        }),
     ]
 }
 

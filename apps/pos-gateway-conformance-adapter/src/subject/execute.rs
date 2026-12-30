@@ -559,12 +559,9 @@ fn filled(text: &str, slots: &Slots) -> String {
 /// captured value. It carries the exchange's idempotency key, else the sub-case ID; routes
 /// without one ignore it.
 fn request(exchange: &ExchangeV2, slots: &Slots, subcase: &str) -> Request<Body> {
-    let body = exchange
-        .body
-        .as_ref()
-        .map_or_else(Body::empty, |value| {
-            Body::from(filled(&value.to_string(), slots))
-        });
+    let body = exchange.body.as_ref().map_or_else(Body::empty, |value| {
+        Body::from(filled(&value.to_string(), slots))
+    });
     let mut request = Request::new(body);
     *request.method_mut() = match exchange.method {
         MethodV2::Get => Method::GET,

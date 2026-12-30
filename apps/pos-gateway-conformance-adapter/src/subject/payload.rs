@@ -218,10 +218,7 @@ impl CaptureV2 {
             Self::Timeline => &[(TIMELINE_SLOT, "/id")],
             Self::Consent => &[(CONSENT_SLOT, "/consents/0/consent_ref")],
             Self::Room => &[(ROOM_SLOT, "/id")],
-            Self::RoomRef => &[
-                (ROOM_SLOT, "/id"),
-                (ROOM_DIGEST_SLOT, "/provenance/digest"),
-            ],
+            Self::RoomRef => &[(ROOM_SLOT, "/id"), (ROOM_DIGEST_SLOT, "/provenance/digest")],
             Self::Erasure => &[(ERASURE_SLOT, "/request_id")],
             Self::Export => &[(EXPORT_SLOT, "/request_id")],
             Self::Preference => &[
