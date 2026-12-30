@@ -12,8 +12,8 @@
 //! This host has no resident keys, so it stores no `Preference` and no `OptionSpec`. The
 //! walkthrough therefore stops at step 4, and nothing that needs a committed Decision
 //! Preview can be served: the preview itself, the simulated actions, the Forks, their
-//! comparison and the walkthrough's own export and erasure. The export, revocation and
-//! erasure commands run on their own instead.
+//! comparison and the walkthrough's own export and erasure. The export, Replay, revocation
+//! and erasure commands run on their own instead; a Replay is refused for the same reason.
 
 use std::{
     fs,
@@ -142,8 +142,8 @@ fn drive(mode: GatewayModeProfileIdV1, host: &ServedHost) -> TestResult {
         GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",
     };
     without_a_preview(&cli, profile)?;
-    timelines_and_ledger(&cli)?;
-    export_and_erasure(&cli, &consent)
+    let timeline = timelines_and_ledger(&cli)?;
+    export_and_erasure(&cli, &consent, &timeline)
 }
 
 /// A client folder whose setup grants what the committed client's does, but no Fork or
@@ -530,13 +530,7 @@ fn without_a_preview(cli: &Cli, profile: &str) -> TestResult {
             "0",
         ],
     )?;
-    without_fork_grants(cli, profile)?;
-    for arguments in [["replay", "create"].as_slice(), &["replay", "get", UNKNOWN]] {
-        let ran = cli.expect(0, arguments)?;
-        let last = ran.documents.last().ok_or("a result document")?;
-        assert_eq!(last["served"], false, "{}", ran.report);
-    }
-    Ok(())
+    without_fork_grants(cli, profile)
 }
 
 /// The setup document grants no evidence, Fork or ensemble operation.
@@ -582,7 +576,8 @@ fn without_fork_grants(cli: &Cli, profile: &str) -> TestResult {
     Ok(())
 }
 
-fn timelines_and_ledger(cli: &Cli) -> TestResult {
+/// Answers the id of the Timeline the actor now owns.
+fn timelines_and_ledger(cli: &Cli) -> TestResult<String> {
     assert_eq!(cli.data(&["ledger", "show"])?["ledger"], json!([]));
     let missing = "not-found-or-unavailable";
     cli.refused(3, missing, &["timeline", "events", UNKNOWN])?;
@@ -602,10 +597,11 @@ fn timelines_and_ledger(cli: &Cli) -> TestResult {
             "--value",
             "0.5",
         ],
-    )
+    )?;
+    Ok(own)
 }
 
-fn export_and_erasure(cli: &Cli, consent: &str) -> TestResult {
+fn export_and_erasure(cli: &Cli, consent: &str, timeline: &str) -> TestResult {
     let create = ["export", "create", "--acknowledge-external-copies"];
     let receipt = cli.data(&create)?;
     let id = text(&receipt["request_id"])?;
@@ -616,17 +612,45 @@ fn export_and_erasure(cli: &Cli, consent: &str) -> TestResult {
     let directory = saved.to_str().ok_or("a UTF-8 path")?;
     // The client checks every member against its digest before it writes any.
     let report = cli.data(&["export", "save", &id, "--dir", directory])?;
-    assert_eq!(report["files"], json!(["0.cbor", "1.cbor"]));
+    let members = ["members/0.cbor", "members/1.cbor"];
+    assert_eq!(report["files"], json!(members));
+    // This host holds no export key, so there is no signature file.
+    assert_eq!(report["signature"], "unsigned");
     assert_eq!(report["missing"], json!([]));
     // The client wrote these, so a link out of its folder does not count.
     assert!(fs::symlink_metadata(&saved)?.is_dir());
-    for name in ["0.cbor", "1.cbor"] {
+    assert!(fs::symlink_metadata(saved.join("members"))?.is_dir());
+    for name in members {
         assert!(fs::symlink_metadata(saved.join(name))?.is_file());
     }
+    assert!(!saved.join("signature.json").exists());
+    replays_need_resident_keys(cli, &id, timeline)?;
     let revoked = cli.data(&["consent", "revoke", consent])?;
     assert_eq!(revoked["state"], "revoked");
     cli.refused(3, "revoked", &create)?;
     erasure(cli)
+}
+
+/// A Replay of the caller's own export is stored only under a resident key.
+fn replays_need_resident_keys(cli: &Cli, export: &str, timeline: &str) -> TestResult {
+    let manifest = cli.data(&["export", "get", export])?["repro_manifest"].take();
+    let digest = text(&manifest["digest"])?;
+    cli.refused(
+        3,
+        "incompatible-profile",
+        &[
+            "replay",
+            "create",
+            "--export",
+            export,
+            "--timeline",
+            timeline,
+            "--manifest-digest",
+            &digest,
+        ],
+    )?;
+    let missing = "not-found-or-unavailable";
+    cli.refused(3, missing, &["replay", "get", UNKNOWN])
 }
 
 /// This host has no erasure composition, so the outcome of a request stays unknown.
