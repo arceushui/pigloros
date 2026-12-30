@@ -67,7 +67,9 @@ async fn scene_in(
         .must()
         .ok_or("the host ran the setup")
         .must();
-    served.gateway = served.gateway.with_export_signer(signer.filter(|_| with_key));
+    served.gateway = served
+        .gateway
+        .with_export_signer(signer.filter(|_| with_key));
     served.app = router_of(&served.gateway);
     Scene { served, timeline }
 }
