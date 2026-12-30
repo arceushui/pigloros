@@ -1104,7 +1104,7 @@ pub fn decode_row_value_list_v1(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
         .map_while(|_| read_row_value(&mut cursor))
         .collect();
     let complete = count == Some(values.len() as u64) && cursor.is_finished();
-    Some(values).filter(|_| complete)
+    complete.then_some(values)
 }
 
 /// The next byte string of a row's values, if one follows.
