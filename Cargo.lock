@@ -5896,6 +5896,7 @@ dependencies = [
  "pos-local-erasure-loader",
  "pos-plugin-rule-agent",
  "pos-plugin-synthetic-obs",
+ "pos-reference",
  "pos-runtime",
  "pos-store",
  "pos-time",
