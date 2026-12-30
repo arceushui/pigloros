@@ -12,6 +12,8 @@ export const FEATURES = [
   ["Decision Previews", ["decision-preview.create", "decision-preview.read"]],
   ["Simulated actions", ["world.action.v1.submit"]],
   ["The world stage", ["timeline.events.read", "timeline.projection.read"]],
+  ["Comparing Forks", ["ensemble.create", "ensemble.read"]],
+  ["Preview evidence", ["preview-evidence.read"]],
   ["Export", ["export.create", "export.read", "export.member.read"]],
   ["Taking back consent", ["consent.revoke"]],
   ["Erasure", ["erasure.request", "erasure.read"]],
@@ -156,6 +158,8 @@ export const WITHHELD = {
 const WITHHELD_MEMBERS = [
   [/^\/recommendation$/, () => "The Recommendation"],
   [/^\/last_action$/, () => "The last simulated action"],
+  [/^\/reactions$/, () => "The reactions"],
+  [/^\/knowledge$/, () => "What the areas knew"],
   [/^\/members\/(\d+)\//, ([, position], members) => `Export member ${members?.[position]?.index ?? position}`],
   [/^\/entries\/(\d+)\//, ([, entry]) => `The value of Projection entry ${Number(entry) + 1}`],
 ];

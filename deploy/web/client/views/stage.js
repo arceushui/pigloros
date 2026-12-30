@@ -14,6 +14,7 @@ import {
   withheldNode,
 } from "../states.js";
 import {
+  allEvents,
   change,
   chosenThing,
   contextFailure,
@@ -24,25 +25,10 @@ import {
   thingSelect,
   turns,
   whole,
+  wholeTimeline,
 } from "./shared.js";
 
-const MOST_PAGES = 20;
 const score = (value) => (value / 1_000_000).toFixed(6);
-
-// Every Event of `timeline`, or the answer that stopped the read.
-async function allEvents(ctx, timeline) {
-  const events = [];
-  let from = 0;
-  for (let page = 0; page < MOST_PAGES && from !== null; page += 1) {
-    const answer = await ctx.read(requests.events(timeline, from));
-    if (!answer.ok || answer.data === null) {
-      return { answer };
-    }
-    events.push(...answer.data.events);
-    from = answer.data.next_from_seq;
-  }
-  return { events, partial: from !== null };
-}
 
 function recommendation(value) {
   if (value.status === "computed") {
@@ -111,7 +97,7 @@ export function render(root, ctx) {
   const stage = mount(world, {
     onSelectEntity(area) {
       const { label } = AREAS.find((each) => each.id === area);
-      replace(selected, `${label}: no value. Area values come with comparing Forks.`);
+      replace(selected, `${label}: no value on the factual Timeline. Compare shows the values of Forks.`);
     },
     onProposeAction() {
       body.focus();
@@ -287,17 +273,11 @@ export function render(root, ctx) {
       }
       let head = 0;
       if (current.factual_timeline_id !== null) {
-        const read = await allEvents(ctx, current.factual_timeline_id);
-        if (read.answer || read.partial) {
-          replace(
-            status,
-            read.answer
-              ? problemNode(read.answer)
-              : h("p", { class: "problem", role: "alert" }, "The Timeline is too long to read."),
-          );
+        const events = await wholeTimeline(ctx, current.factual_timeline_id, status);
+        if (events === null) {
           return;
         }
-        head = read.events.at(-1)?.seq ?? 0;
+        head = events.at(-1)?.seq ?? 0;
       }
       const spec = requests.submitAction(thing.id, { ...action, observedSeq: head });
       const receipt = await change(ctx, spec, "Submit a simulated action", status);
@@ -332,8 +312,8 @@ export function render(root, ctx) {
       h(
         "p",
         { class: "hint" },
-        "No area shows a number yet. Area values come with comparing Forks, ",
-        "which this client cannot do yet.",
+        "The factual Timeline has no area values, so no area shows a number here. ",
+        "Compare shows the values of two Forks.",
       ),
       field("Tick", slider),
       h("p", {}, "Tick ", sliderText),
