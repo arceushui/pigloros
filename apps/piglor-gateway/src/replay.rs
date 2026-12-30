@@ -402,7 +402,7 @@ impl Gateway {
                 .assign_person_key(acting.actor)
                 .await
                 .map(|_| consent_ref)
-                .or_else(|_| Err(CounterfactualErrorV1::Unavailable.into())),
+                .map_err(|_| CounterfactualErrorV1::Unavailable.into()),
             Err(error) => Err(error),
         }?;
         let admit = AdmitReplayV1 {

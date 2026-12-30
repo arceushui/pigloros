@@ -1068,9 +1068,9 @@ fn a_run_without_an_export_or_record_fails_on_both_stores() {
         let run = lab.run_of(id);
         let content = replay_records(&mut lab.host, &run.replay).must().content;
         let mut unowned = (*run.replay).clone();
-        unowned.claim.principal_id = Ulid::new();
+        unowned.claim.principal_id = Ulid::generate();
         let mut unrecorded = (*run.replay).clone();
-        unrecorded.claim.timeline_id = Ulid::new();
+        unrecorded.claim.timeline_id = Ulid::generate();
         for replay in [unowned, unrecorded] {
             let other = ReplayRunV1 {
                 replay: Arc::new(replay),
@@ -1133,7 +1133,7 @@ fn the_admitting_command_refuses_a_reused_key_and_an_unknown_export() {
         "{refusal:?}"
     );
     let mut unknown = request;
-    unknown.export_id = Ulid::new();
+    unknown.export_id = Ulid::generate();
     let refusal = lab.admit_as(b"r-2", unknown, release);
     assert!(format!("{refusal:?}").contains("NotFound"), "{refusal:?}");
 }
