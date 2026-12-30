@@ -3,7 +3,7 @@
 
 //! Public port calls exercise the harness wrappers with modeled native operations.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::rc::Rc;
@@ -95,6 +95,38 @@ fn query_failures(port: &dyn OwnerWebSurface, model: &Factory) {
     );
     assert!(reply.as_bytes().iter().all(|byte| *byte == 0xa5));
     model.failure.set(None);
+}
+
+fn post_ready_reply(port: &mut dyn OwnerWebSurface, model: &Factory) -> TestResult {
+    navigate_port(port, model)?;
+    let id = CeremonyId::from_bytes([MODEL_CASE; 16]);
+    let request_header = OwnerBridgeControlV1::new_request(CeremonyKind::Create, 1, id, 1)
+        .map_err(|error| error.to_string())?
+        .encode();
+    let reply_header = OwnerBridgeControlV1::new_reply(CeremonyKind::Create, 1, id)
+        .map_err(|error| error.to_string())?
+        .encode();
+    let mut request = RequestImage::zeroed();
+    request.as_mut_bytes()[..64].copy_from_slice(&request_header);
+    port.create_and_write(&request, &reply_header)
+        .map_err(SurfaceError::error)?;
+    port.post(&PostGuard {
+        generation: 1,
+        navigation_id: NavigationId(7),
+        served_count: 1,
+    })
+    .map_err(SurfaceError::error)?;
+    for (from, to) in [
+        (ControlState::Empty, ControlState::Received),
+        (ControlState::Received, ControlState::Writing),
+        (ControlState::Writing, ControlState::Ready),
+    ] {
+        assert_eq!(
+            port.reply_compare_exchange(from as u32, to as u32),
+            Ok(true)
+        );
+    }
+    Ok(())
 }
 
 fn exercise_port(port: &mut dyn OwnerWebSurface, model: &Factory) -> TestResult {
@@ -229,34 +261,7 @@ fn consuming_port_preserves_successful_cas_when_fault_authority_has_expired() ->
             failure: RefCell::new(None),
             reached: RefCell::new(false),
         };
-        navigate_port(&mut port, &model)?;
-        let id = CeremonyId::from_bytes([MODEL_CASE; 16]);
-        let request_header = OwnerBridgeControlV1::new_request(CeremonyKind::Create, 1, id, 1)
-            .map_err(|error| error.to_string())?
-            .encode();
-        let reply_header = OwnerBridgeControlV1::new_reply(CeremonyKind::Create, 1, id)
-            .map_err(|error| error.to_string())?
-            .encode();
-        let mut request = RequestImage::zeroed();
-        request.as_mut_bytes()[..64].copy_from_slice(&request_header);
-        port.create_and_write(&request, &reply_header)
-            .map_err(SurfaceError::error)?;
-        port.post(&PostGuard {
-            generation: 1,
-            navigation_id: NavigationId(7),
-            served_count: 1,
-        })
-        .map_err(SurfaceError::error)?;
-        for (from, to) in [
-            (ControlState::Empty, ControlState::Received),
-            (ControlState::Received, ControlState::Writing),
-            (ControlState::Writing, ControlState::Ready),
-        ] {
-            assert_eq!(
-                port.reply_compare_exchange(from as u32, to as u32),
-                Ok(true)
-            );
-        }
+        post_ready_reply(&mut port, &model)?;
         assert!(Instant::now() >= deadline);
         assert_eq!(
             port.reply_compare_exchange(ControlState::Ready as u32, ControlState::Consuming as u32),
@@ -288,11 +293,46 @@ fn shared_surface_port_preserves_modeled_calls_and_results() -> TestResult {
     let (mut fixture, model) = fixture(&root)?;
     {
         let surface = RefCell::new(&mut fixture.surface);
-        let mut port = SharedSurfacePort { inner: &surface };
+        let mut port = SharedSurfacePort {
+            inner: &surface,
+            hold_ready: Cell::new(false),
+        };
         exercise_port(&mut port, &model)?;
     }
     assert!(fixture.surface.idle());
     assert!(fixture.trace.borrow().is_empty());
+    drop(fixture);
+    root.remove()
+}
+
+#[test]
+fn shared_surface_port_holds_ready_back_until_an_exchange_is_lost() -> TestResult {
+    let _port = crate::Native::fixed_port_fixture();
+    let root = FixtureRoot::new()?;
+    let (mut fixture, model) = fixture(&root)?;
+    {
+        let surface = RefCell::new(&mut fixture.surface);
+        let mut port = SharedSurfacePort {
+            inner: &surface,
+            hold_ready: Cell::new(true),
+        };
+        post_ready_reply(&mut port, &model)?;
+        assert_eq!(port.reply_load_state(), Ok(ControlState::Writing as u32));
+        assert_eq!(
+            port.reply_compare_exchange(
+                ControlState::Writing as u32,
+                ControlState::ReleaseRequested as u32
+            ),
+            Ok(false)
+        );
+        assert_eq!(port.reply_load_state(), Ok(ControlState::Ready as u32));
+        port.zero_close_buffers().map_err(SurfaceError::error)?;
+        port.close_controller().map_err(SurfaceError::error)?;
+        let sink = model.sink.borrow().clone().ok_or("missing modeled sink")?;
+        let _action = sink.event(NativeEvent::BrowserExited { pid: 42 });
+        port.finish().map_err(SurfaceError::error)?;
+    }
+    assert!(fixture.surface.idle());
     drop(fixture);
     root.remove()
 }
