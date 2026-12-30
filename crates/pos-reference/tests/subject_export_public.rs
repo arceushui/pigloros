@@ -422,7 +422,7 @@ fn a_signature_of_another_key_identity_or_digest_fails() -> TestResult {
     let other = TrustedExportKey::parse(&line).ok_or("other key")?;
     assert_eq!(
         verify_saved_subject_export(Saved::load()?.write()?.path(), &other),
-        Err(Failure::SignatureInvalid)
+        Err(Failure::SignatureKey)
     );
     Ok(())
 }
