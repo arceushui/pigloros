@@ -1449,7 +1449,7 @@ fn each_keyword_that_only_answers_use_is_applied() -> TestResult {
 fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
     let digest = "0a".repeat(32);
     let cursor = |digest: &str, id: &str, sequence: &str| format!("v1.{digest}.{id}.{sequence}");
-    let cases: [(&str, Vec<String>, Vec<String>); 11] = [
+    let cases: [(&str, Vec<String>, Vec<String>); 12] = [
         (
             r"^[a-z][a-z0-9_.-]*$",
             vec!["a".into(), "a0_.-".into()],
