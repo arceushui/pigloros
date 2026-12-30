@@ -3,7 +3,7 @@
 
 //! Public port calls exercise the harness wrappers with modeled native operations.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::rc::Rc;
@@ -295,7 +295,7 @@ fn shared_surface_port_preserves_modeled_calls_and_results() -> TestResult {
         let surface = RefCell::new(&mut fixture.surface);
         let mut port = SharedSurfacePort {
             inner: &surface,
-            hold_ready: false,
+            hold_ready: Cell::new(false),
         };
         exercise_port(&mut port, &model)?;
     }
@@ -306,7 +306,7 @@ fn shared_surface_port_preserves_modeled_calls_and_results() -> TestResult {
 }
 
 #[test]
-fn shared_surface_port_holds_ready_back_until_released() -> TestResult {
+fn shared_surface_port_holds_ready_back_until_an_exchange_is_lost() -> TestResult {
     let _port = crate::Native::fixed_port_fixture();
     let root = FixtureRoot::new()?;
     let (mut fixture, model) = fixture(&root)?;
@@ -314,11 +314,17 @@ fn shared_surface_port_holds_ready_back_until_released() -> TestResult {
         let surface = RefCell::new(&mut fixture.surface);
         let mut port = SharedSurfacePort {
             inner: &surface,
-            hold_ready: true,
+            hold_ready: Cell::new(true),
         };
         post_ready_reply(&mut port, &model)?;
         assert_eq!(port.reply_load_state(), Ok(ControlState::Writing as u32));
-        port.hold_ready = false;
+        assert_eq!(
+            port.reply_compare_exchange(
+                ControlState::Writing as u32,
+                ControlState::ReleaseRequested as u32
+            ),
+            Ok(false)
+        );
         assert_eq!(port.reply_load_state(), Ok(ControlState::Ready as u32));
         port.zero_close_buffers().map_err(SurfaceError::error)?;
         port.close_controller().map_err(SurfaceError::error)?;
