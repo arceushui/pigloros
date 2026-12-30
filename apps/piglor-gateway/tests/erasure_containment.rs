@@ -547,6 +547,7 @@ async fn specialized_gate_gateway_constructors_bind_and_shutdown(
                 piglor_gateway::mode_profile::GatewayNetworkGrantV1::OwnTracks,
             ]),
             listed_hosts: std::collections::BTreeSet::new(),
+            bundle: None,
         },
         &mut owntracks_host,
     )?;
