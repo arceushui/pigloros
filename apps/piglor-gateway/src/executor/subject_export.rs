@@ -1236,28 +1236,26 @@ fn export_member_of_read(
     }
 }
 
-/// `member` with the read it was built from.
-#[cfg(target_os = "linux")]
+/// `member` with the read it was built from; only Linux builds fold it.
 fn export_keep_read(
-    mut member: BuiltExportMemberV1,
+    member: BuiltExportMemberV1,
     meta: &TimelineMeta,
     read: ExportTimelineReadV1,
 ) -> BuiltExportMemberV1 {
-    member.read = Some(ExportMemberReadBackV1 {
-        meta: meta.clone(),
-        events: read.events,
-    });
-    member
-}
-
-/// No export is folded without the executor's Reducers.
-#[cfg(not(target_os = "linux"))]
-fn export_keep_read(
-    member: BuiltExportMemberV1,
-    _meta: &TimelineMeta,
-    _read: ExportTimelineReadV1,
-) -> BuiltExportMemberV1 {
-    member
+    #[cfg(target_os = "linux")]
+    {
+        let mut member = member;
+        member.read = Some(ExportMemberReadBackV1 {
+            meta: meta.clone(),
+            events: read.events,
+        });
+        member
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (meta, read);
+        member
+    }
 }
 
 /// A read error of the build: a host error stays one, a store with fewer
