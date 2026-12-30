@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Allowlist the #444 QEMU closure evidence workflow and pin its producers.
+"""Allowlist the QEMU closure evidence workflows and pin their producers.
 
-The workflow graph must equal the reviewed one exactly: triggers, read-only
-permissions, jobs, matrix, ordered steps and the producer commands. Every
+Both workflow graphs, the evidence lane and the main-only kernel publisher, must
+equal the reviewed ones exactly: triggers, permissions, environment, secrets,
+jobs, matrix, ordered steps and the producer commands, as must the paths that
+put a pull request in the lane's scope. Every
 program the evidence steps reach, including the guest definition and its
 collector, is pinned by SHA-256 so that changing a producer also changes
 this reviewed checker.
@@ -21,11 +23,13 @@ import yaml
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
 from check_owner_runtime_custody_policy import PolicyError as CustodyPolicyError
 from check_owner_runtime_custody_policy import UniqueKeys, same_graph
-from ci_stage_policy import NOT_QUICK, QUICK_TRIGGER_TYPES
+from ci_stage_policy import NOT_QUICK, QUICK_ENV
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/qemu-closure-evidence.yml"
+KERNEL_CACHE_WORKFLOW = ".github/workflows/qemu-kernel-cache.yml"
+SCOPE_FILTER = ".github/rust-scope.yml"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 # Only the steps that read or write the kernel cache releases get a token.
@@ -71,70 +75,78 @@ PRODUCER_SHA256 = {
 CHECKOUT_STEP = {"uses": CHECKOUT, "with": {"persist-credentials": False}}
 INSTALL_NIX_STEP = {"name": "Install the hash-pinned Nix release",
                     "run": "bash scripts/install-pinned-nix.sh"}
+# The pull-request paths that make ci.yml call the workflow.
+SCOPE_PATHS = [
+    WORKFLOW,
+    ".github/workflows/ci.yml",
+    SCOPE_FILTER,
+    KERNEL_CACHE_WORKFLOW,
+    "deploy/nixos/**",
+    "deploy/sysctl.d/**",
+    "Cargo.lock",
+    "Cargo.toml",
+    "apps/pos-sandbox-evidence-adapter/**",
+    "apps/pos-sandboxd/**",
+    "crates/pos-reference/**",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
+    "fixtures/conformance/**",
+    "scripts/check_provider_conformance.py",
+    "scripts/check_qemu_closure_evidence.py",
+    "scripts/test_check_qemu_closure_evidence.py",
+    "scripts/qemu_timeout_proof.py",
+    "scripts/test_qemu_timeout_proof.py",
+    "scripts/generate_pmf1_golden_vectors.py",
+    "scripts/provider_conformance_report.py",
+    "scripts/provider_records.py",
+    "scripts/check_qemu_closure_workflow_policy.py",
+    "scripts/test_check_qemu_closure_workflow_policy.py",
+    "scripts/check_asan_ci_policy.py",
+    "scripts/ci_stage_policy.py",
+    "scripts/check_owner_runtime_custody_policy.py",
+    "scripts/install-pinned-nix.sh",
+    "scripts/qemu-closure-evidence.sh",
+    "scripts/qemu_qmp_query_kvm.py",
+    "scripts/test_qemu_closure_evidence_producer.py",
+    "scripts/qemu-kernel-cache.sh",
+]
+VERDICT_RUN = (
+    'expected=success\n'
+    'if [[ "${QUICK}" == true ]]; then expected=skipped; fi\n'
+    'if [[ "${EVIDENCE_RESULT}" != "${expected}" ]]; then\n'
+    '  echo "::error::evidence is ${EVIDENCE_RESULT}, expected ${expected}"\n'
+    '  exit 1\n'
+    'fi\n'
+)
 ARCHITECTURES = {"fail-fast": False, "matrix": {"include": [
     {"architecture": "x86_64", "runner": "ubuntu-24.04"},
     {"architecture": "aarch64", "runner": "ubuntu-24.04-arm"},
 ]}}
+POLICY_JOB = {
+    "runs-on": "ubuntu-24.04", "timeout-minutes": 5,
+    "steps": [
+        CHECKOUT_STEP,
+        {"name": "Enforce the evidence workflow and producer pins",
+         "run": "python scripts/check_qemu_closure_workflow_policy.py"},
+        {"name": "Test the evidence workflow policy",
+         "run": "python scripts/test_check_qemu_closure_workflow_policy.py"},
+        {"name": "Test the evidence checker",
+         "run": "python scripts/test_check_qemu_closure_evidence.py"},
+        {"name": "Test the independent timeout proof oracle",
+         "run": "python scripts/test_qemu_timeout_proof.py"},
+        {"name": "Test the evidence producer",
+         "run": "python scripts/test_qemu_closure_evidence_producer.py"},
+    ],
+}
 EXPECTED = {
     "name": "qemu-closure-evidence",
     True: {
-        "pull_request": {"types": QUICK_TRIGGER_TYPES, "paths": [
-            WORKFLOW,
-            "deploy/nixos/**",
-            "deploy/sysctl.d/**",
-            "Cargo.lock",
-            "Cargo.toml",
-            "apps/pos-sandbox-evidence-adapter/**",
-            "apps/pos-sandboxd/**",
-            "crates/pos-reference/**",
-            "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
-            "fixtures/conformance/**",
-            "scripts/check_provider_conformance.py",
-            "scripts/check_qemu_closure_evidence.py",
-            "scripts/test_check_qemu_closure_evidence.py",
-            "scripts/qemu_timeout_proof.py",
-            "scripts/test_qemu_timeout_proof.py",
-            "scripts/generate_pmf1_golden_vectors.py",
-            "scripts/provider_conformance_report.py",
-            "scripts/provider_records.py",
-            "scripts/check_qemu_closure_workflow_policy.py",
-            "scripts/test_check_qemu_closure_workflow_policy.py",
-            "scripts/check_asan_ci_policy.py",
-            "scripts/ci_stage_policy.py",
-            "scripts/check_owner_runtime_custody_policy.py",
-            "scripts/install-pinned-nix.sh",
-            "scripts/qemu-closure-evidence.sh",
-            "scripts/qemu_qmp_query_kvm.py",
-            "scripts/test_qemu_closure_evidence_producer.py",
-            "scripts/qemu-kernel-cache.sh",
-        ]},
-        "push": {"branches": ["main"], "paths": [
-            WORKFLOW,
-            "deploy/nixos/**",
-            "scripts/install-pinned-nix.sh",
-            "scripts/qemu-kernel-cache.sh",
-        ]},
+        "workflow_call": None,
     },
     "permissions": {"contents": "read"},
     "env": {"RUSTUP_AUTO_INSTALL": "0"},
-    "concurrency": {"group": "qemu-closure-evidence-${{ github.ref }}", "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"},
+    "concurrency": {"group": "qemu-closure-evidence-${{ github.ref }}", "cancel-in-progress": True},
     "jobs": {
-        "policy": {
-            "runs-on": "ubuntu-24.04", "timeout-minutes": 5,
-            "steps": [
-                CHECKOUT_STEP,
-                {"name": "Enforce the evidence workflow and producer pins",
-                 "run": "python scripts/check_qemu_closure_workflow_policy.py"},
-                {"name": "Test the evidence workflow policy",
-                 "run": "python scripts/test_check_qemu_closure_workflow_policy.py"},
-                {"name": "Test the evidence checker",
-                 "run": "python scripts/test_check_qemu_closure_evidence.py"},
-                {"name": "Test the independent timeout proof oracle",
-                 "run": "python scripts/test_qemu_timeout_proof.py"},
-                {"name": "Test the evidence producer",
-                 "run": "python scripts/test_qemu_closure_evidence_producer.py"},
-            ],
-        },
+        "policy": POLICY_JOB,
         "evidence": {
             "name": "evidence (${{ matrix.architecture }})",
             "needs": "policy",
@@ -199,6 +211,18 @@ EXPECTED = {
                  }},
             ],
         },
+        "verdict": {
+            "name": "evidence verdict",
+            "needs": ["policy", "evidence"],
+            "if": "${{ !cancelled() }}",
+            "runs-on": "ubuntu-24.04",
+            "timeout-minutes": 5,
+            "steps": [
+                {"name": "Require the evidence unless the pull request is a draft",
+                 "env": {"EVIDENCE_RESULT": "${{ needs.evidence.result }}", "QUICK": QUICK_ENV},
+                 "run": VERDICT_RUN},
+            ],
+        },
         "kernel-cache-selftest": {
             "name": "kernel cache self-test",
             "needs": "policy",
@@ -212,10 +236,26 @@ EXPECTED = {
                  "run": 'bash scripts/qemu-kernel-cache.sh selftest "${RUNNER_TEMP}/qemu-kernel-cache-selftest"'},
             ],
         },
+    },
+}
+KERNEL_CACHE_EXPECTED = {
+    "name": "qemu-kernel-cache",
+    True: {
+        "push": {"branches": ["main"], "paths": [
+            KERNEL_CACHE_WORKFLOW,
+            "deploy/nixos/**",
+            "scripts/install-pinned-nix.sh",
+            "scripts/qemu-kernel-cache.sh",
+        ]},
+    },
+    "permissions": {"contents": "read"},
+    "env": {"RUSTUP_AUTO_INSTALL": "0"},
+    "concurrency": {"group": "qemu-kernel-cache-${{ github.ref }}", "cancel-in-progress": False},
+    "jobs": {
+        "policy": POLICY_JOB,
         "kernel-cache": {
             "name": "kernel cache",
             "needs": "policy",
-            "if": "${{ github.event_name != 'pull_request' }}",
             "environment": "qemu-kernel-cache",
             "permissions": {"contents": "write"},
             "strategy": ARCHITECTURES,
@@ -286,9 +326,17 @@ def check_guest_cases(producers: dict[str, str]) -> None:
             raise PolicyError(f"the guest does not run the case {case_id}")
 
 
-def check(workflow: dict, producers: dict[str, str]) -> None:
+def load_scope(text: str) -> object:
+    return load_workflow(text).get("qemu_closure")
+
+
+def check(workflow: dict, kernel_cache: dict, producers: dict[str, str], scope: object) -> None:
     if not same_graph(workflow, EXPECTED):
         raise PolicyError("evidence workflow differs from the reviewed execution graph")
+    if not same_graph(kernel_cache, KERNEL_CACHE_EXPECTED):
+        raise PolicyError("kernel cache workflow differs from the reviewed execution graph")
+    if not same_graph(scope, SCOPE_PATHS):
+        raise PolicyError("evidence lane scope differs from the reviewed paths")
     if producers.keys() != PRODUCER_SHA256.keys():
         raise PolicyError("evidence producer set changed")
     for name, expected in PRODUCER_SHA256.items():
@@ -298,9 +346,10 @@ def check(workflow: dict, producers: dict[str, str]) -> None:
 
 
 def check_repository(root: pathlib.Path = ROOT) -> None:
-    check(load_workflow((root / WORKFLOW).read_text(encoding="utf-8")), {
-        name: (root / name).read_text(encoding="utf-8") for name in PRODUCER_SHA256
-    })
+    check(load_workflow((root / WORKFLOW).read_text(encoding="utf-8")),
+          load_workflow((root / KERNEL_CACHE_WORKFLOW).read_text(encoding="utf-8")),
+          {name: (root / name).read_text(encoding="utf-8") for name in PRODUCER_SHA256},
+          load_scope((root / SCOPE_FILTER).read_text(encoding="utf-8")))
 
 
 def main() -> int:
@@ -309,7 +358,7 @@ def main() -> int:
     except (PolicyError, OSError, UnicodeError) as error:
         print(f"qemu closure evidence policy: {error}", file=sys.stderr)
         return 1
-    print("qemu closure evidence graph and producer pins hold")
+    print("qemu closure evidence graphs and producer pins hold")
     return 0
 
 
