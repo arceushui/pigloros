@@ -687,7 +687,7 @@ async fn answer(
     deadline: Instant,
 ) -> AnswerV2 {
     let mut answer = send(service.clone(), exchange, slots, subcase).await;
-    while !settled(exchange, &answer) && Instant::now() < deadline {
+    while !settled(exchange, &answer) && Instant::now().checked_duration_since(deadline).is_none() {
         tokio::time::sleep(WAIT_PAUSE).await;
         answer = send(service.clone(), exchange, slots, subcase).await;
     }
@@ -915,7 +915,16 @@ mod tests {
             workers,
             runtime,
         } = keyed_gateway().ok_or("the keyed composition is unavailable")?;
+        let running = runtime.metrics().num_alive_tasks();
         runtime.block_on(workers.stop());
+        // Both workers end. A task leaves the count just after its handle resolves.
+        let patience = Instant::now() + Duration::from_secs(10);
+        while runtime.metrics().num_alive_tasks() + 2 > running
+            && Instant::now().checked_duration_since(patience).is_none()
+        {
+            std::thread::yield_now();
+        }
+        assert!(runtime.metrics().num_alive_tasks() + 2 <= running);
         runtime.block_on(gateway.shutdown())?;
         drop(gateway);
         let identity = SqliteStore::open(&store.path_text())?.erasure_store_identity()?;
