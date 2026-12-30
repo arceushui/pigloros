@@ -3222,7 +3222,8 @@ mod tests {
             "DROP TABLE counterfactual_dependency_nodes",
             "DROP TABLE counterfactual_dependency_edge_blocks",
             "DROP TRIGGER counterfactual_dependency_nodes_immutable;
-             UPDATE counterfactual_dependency_nodes SET owner_id = X'00' WHERE edge_count != 0",
+             UPDATE counterfactual_dependency_nodes SET owner_id = CAST(X'FF' AS TEXT)
+             WHERE edge_count != 0",
         ] {
             let (mut store, fork) = published_store();
             ok(store.commit_counterfactual_invalidation_with_dependencies(

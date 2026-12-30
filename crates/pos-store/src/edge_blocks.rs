@@ -125,10 +125,13 @@ impl EdgeBlockNameV1<'_> {
     }
 }
 
-/// The last block that a page opened, with its record Tick and number. The
-/// edges of the next node mostly follow in it.
+/// An opened block: its record Tick, its number and its edges.
+type OpenedBlockV1 = (i64, u64, Rc<Vec<Vec<u8>>>);
+
+/// The last block that a page opened. The edges of the next node mostly follow
+/// in it.
 #[derive(Default)]
-pub(crate) struct LastBlockV1(Option<(i64, u64, Rc<Vec<Vec<u8>>>)>);
+pub(crate) struct LastBlockV1(Option<OpenedBlockV1>);
 
 impl LastBlockV1 {
     /// The block `number` of the record of `record_tick`, from `open` unless it
