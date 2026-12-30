@@ -453,6 +453,13 @@ fn grammar_violations() -> Vec<Rewrite> {
         case("slot before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/timelines/{timeline}/events");
         }),
+    ]
+}
+
+/// The rewrites of one exchange that leave the grammar.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn exchange_violations() -> Vec<Rewrite> {
+    vec![
         case("erasure before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/me/erasures/{erasure}");
         }),
@@ -481,7 +488,7 @@ fn grammar_violations() -> Vec<Rewrite> {
         }),
         case("empty key", |p| first_exchange(p)["key"] = json!("")),
         case("long key", |p| {
-            first_exchange(p)["key"] = json!("k".repeat(65))
+            first_exchange(p)["key"] = json!("k".repeat(65));
         }),
     ]
 }
@@ -503,7 +510,7 @@ fn payloads_outside_the_grammar_are_payload_invalid_body() -> TestResult {
     let mut not_json = base.clone();
     not_json.payload = artifact(b"{".to_vec());
     assert_eq!(observation(&not_json)?, invalid, "not JSON");
-    for (label, rewrite) in grammar_violations() {
+    for (label, rewrite) in grammar_violations().into_iter().chain(exchange_violations()) {
         let attempt = with_payload(base.clone(), rewrite)?;
         assert_eq!(observation(&attempt)?, invalid, "{label}");
     }
