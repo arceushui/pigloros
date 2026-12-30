@@ -148,7 +148,7 @@ def reset_host() -> None:
 
 
 def rehearse_rollback(gateway: str, signer_tool: str) -> None:
-    """The rollback drill, with one program as both: a real prior one isn't chosen yet."""
+    """The rollback drill, with one program as both: CI builds no prior one."""
     done = subprocess.run(
         [str(ROOT / "scripts/drill_gateway_rollback.py"), gateway, gateway, signer_tool],
         capture_output=True,
