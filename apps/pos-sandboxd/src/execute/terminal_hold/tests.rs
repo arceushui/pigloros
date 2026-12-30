@@ -116,15 +116,11 @@ enum CaptureObservation {
     CancelAfterControlPid,
     ReleaseControlPidAfterEnforcement,
     HoldSettledResult,
-    ReleaseSettledResultAfter(Duration),
 }
 
 impl CaptureObservation {
     const fn holds_settled_result(self) -> bool {
-        matches!(
-            self,
-            Self::HoldSettledResult | Self::ReleaseSettledResultAfter(_)
-        )
+        matches!(self, Self::HoldSettledResult)
     }
 }
 
@@ -219,12 +215,6 @@ impl SupervisorScenario {
     };
     const HOLD_SETTLED_RESULT: Self = Self {
         capture: CaptureObservation::HoldSettledResult,
-        ..Self::STANDARD
-    };
-    const RESULT_RELEASED_IN_THE_EXTENSION: Self = Self {
-        capture: CaptureObservation::ReleaseSettledResultAfter(Duration::from_millis(400)),
-        cleanup_grace: Duration::from_millis(760),
-        attempt_limit: Duration::from_secs(5),
         ..Self::STANDARD
     };
     const RESULT_HELD_PAST_THE_EXTENSION: Self = Self {
@@ -1167,13 +1157,6 @@ async fn observe_capture(
             result_gate.wait_until_entered(LIMIT).await?;
             Ok(None)
         }
-        CaptureObservation::ReleaseSettledResultAfter(delay) => {
-            result_gate.wait_until_entered(LIMIT).await?;
-            let entered = Instant::now();
-            tokio::time::sleep_until((entered + delay).into()).await;
-            result_gate.release();
-            Ok(None)
-        }
     }
 }
 
@@ -1181,10 +1164,15 @@ fn assert_settled_execution(execution: &SystemdExecution, ending: AttemptEnding)
     assert_eq!(execution.attempt_id, ATTEMPT);
     assert_eq!(execution.ending, ending);
     assert!(matches!(execution.network, NetworkEvidence::None));
-    let terminal = execution
-        .evidence
-        .terminal()
-        .ok_or("missing terminal evidence")?;
+    assert_successful_terminal(
+        execution
+            .evidence
+            .terminal()
+            .ok_or("missing terminal evidence")?,
+    )
+}
+
+fn assert_successful_terminal(terminal: &TerminalResources) -> TestResult {
     let snapshot = terminal.terminal().as_ref().map_err(ToString::to_string)?;
     assert_eq!(
         snapshot.raw(AttemptLimitEventSource::PidsEventsLocal),
@@ -1656,21 +1644,65 @@ async fn a_settled_result_read_held_past_its_limit_returns_before_the_grace_dead
 
 #[tokio::test]
 async fn a_result_read_past_the_settle_cutoff_still_settles_within_the_reserve() -> TestResult {
-    let run = Box::pin(run_supervisor(
-        SupervisorScenario::RESULT_RELEASED_IN_THE_EXTENSION,
-        INVOCATION,
-    ))
-    .await?;
-    let CaptureObservation::ReleaseSettledResultAfter(release) =
-        SupervisorScenario::RESULT_RELEASED_IN_THE_EXTENSION.capture
-    else {
-        return Err("the scenario does not release the result".into());
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let cutoff = Instant::now() + LIMIT;
+    let helper = require_held(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+    )?;
+    let capture = helper.capture(cutoff).await?.retire(cutoff).await?;
+    processes.finish_after_retirement(false, LIMIT).await?;
+    processes.hold_settled_result();
+    let result_gate = processes.settled_result_gate();
+    let mut adapter = tokio::spawn(std::future::ready(
+        crate::test_fixtures::adapter_io().ok_or("no adapter record")?,
+    ));
+    // The settle cutoff is already reached, so only the reserves remain.
+    let settle_by = Instant::now();
+    let window = SettleWindow {
+        deadlines: TerminalDeadlines::bounded(settle_by, budget()?, settle_by + LIMIT),
+        settle_by,
     };
-    assert!(release > SupervisorScenario::RESULT_RELEASED_IN_THE_EXTENSION.cleanup_grace / 2);
-    assert!(run.cgroup_empty);
-    assert!(!run.cgroup_killed);
-    assert_settled_execution(&run.execution?, AttemptEnding::CgroupEmpty)?;
-    assert!(run.unpinned);
+    let settling = Box::pin(manager.settle_terminal_hold(
+        &started,
+        TerminalRunWitness {
+            invocation_id: Some(INVOCATION),
+            running_timeout: None,
+        },
+        capture,
+        window,
+        TerminalNetworkResult {
+            evidence: NetworkEvidence::None,
+            main_process_kill: MainProcessKill::NotRequested,
+        },
+        false,
+        &mut adapter,
+    ));
+    let releasing = async {
+        result_gate.wait_until_entered(LIMIT).await?;
+        let released_at = Instant::now();
+        result_gate.release();
+        Ok::<_, std::io::Error>(released_at)
+    };
+    let (settled, released_at) = tokio::join!(settling, releasing);
+    let settled = settled?;
+    assert!(released_at? > settle_by);
+    assert_successful_terminal(&settled.terminal)?;
+    assert!(matches!(settled.network, NetworkEvidence::None));
+    assert!(!settled.protocol_failure_killed);
+    assert!(!settled.watchdog_kill);
+    assert!(processes.unpinned());
+    assert!(processes.cgroup_empty()?);
+    assert!(!processes.cgroup_kill_requested()?);
     Ok(())
 }
 
