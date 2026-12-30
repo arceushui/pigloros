@@ -196,6 +196,32 @@ runs with `--locked`, a change to the internal dependency graph also changes
 `Cargo.lock` and so runs everything. The merge queue therefore always tests
 the whole workspace before anything reaches `main`.
 
+### QEMU guest lanes
+
+Three lanes boot a guest under QEMU: `plugin-conformance-qemu`,
+`non-interference-qemu` and `qemu-closure-evidence`. `ci.yml` calls a lane on a
+pull request that changes a path in the lane's list in
+`.github/rust-scope.yml` (`plugin_conformance_qemu`, `non_interference_qemu` or
+`qemu_closure`), read from the trusted base revision. Each list includes the
+lane's workflow, `ci.yml` and `rust-scope.yml`. A matching path runs the lane
+even if the change does not affect Rust. All three run when change detection
+fails, the base revision has no list, or the pull request changes 3000 files or
+more. A rename matches by its old and its new path.
+
+`ci-gate` requires success from a lane in scope and accepts a skip only from a
+lane out of scope. A failed guest run therefore stops the merge. A pull request
+in scope waits for the guest run, which can take hours. On a draft, a lane runs
+its policy jobs and, for the closure lane, the kernel cache self-test. It does
+not build evidence. Each lane ends with an `evidence verdict` job, which fails a
+full run whose evidence did not succeed. Check names start with the lane's name,
+for example `qemu-closure-evidence / evidence (x86_64)`.
+
+The plugin conformance and non-interference lanes also run daily and on
+request. The closure lane runs only from `ci.yml`. The separate
+`qemu-kernel-cache` workflow publishes the signed kernel on a push to `main`
+that changes the kernel's inputs, after the closure lane's policy checks. It is
+the only QEMU workflow with `contents: write`, which no pull request run gets.
+
 ### Pushes to `main` that the merge queue already tested
 
 On a push to `main`, `scripts/main_run_scope.py` asks the GitHub API for a
@@ -237,8 +263,10 @@ cargo-crap baseline only for a commit that has none.
 CI is deliberately staged. A draft pull request gets the quick checks without
 the expensive lanes. On a ready one, preflight gates all Cargo-heavy work and
 the core set gates the normal checks; CodeQL, mutation and the ASan build start
-beside the core jobs to shorten the run. The normal checks, the mutation
-shards and the ASan shards each have their own limit on concurrent runners.
+beside the core jobs to shorten the run. The QEMU guest lanes are the exception:
+they start right after the scope job, before the preflight checks. The normal
+checks, the mutation shards and the ASan shards each have their own limit on
+concurrent runners.
 
 ```mermaid
 flowchart TD

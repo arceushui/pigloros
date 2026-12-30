@@ -108,6 +108,7 @@ linked job log before changing anything.
 | Symptom | Usual cause | Action |
 |---|---|---|
 | "Waiting to enter queue" / **Not Ready** | The pull request's own required checks are red or pending, or it has merge conflicts | Fix or re-run the failing check; resolve conflicts by merging the latest `origin/main` into the branch |
+| `ci-gate` is pending for hours | The pull request, or one ahead of it in the queue test, changes a path of a [QEMU guest lane](../CONTRIBUTING.md#qemu-guest-lanes) | Wait for the lane; read its job log if it fails |
 | Labelled pull request never enters the queue | Label enqueueing is off in Trunk, or the label name does not match | Check Trunk's label setting (see [Repository configuration](#repository-configuration)), then remove and re-add the label |
 | "target branch (`main`) was updated outside of the merge queue" | Something merged without the queue | Nothing; Trunk restarts the affected tests |
 | `cargo-crap` fails at "Resolve trusted cargo-crap baseline" | Neither the base commit (after waiting up to 30 minutes for an unfinished `main` run) nor any of the 30 `main` commits before it has a trusted baseline; Rust changes fail closed rather than self-baseline | Wait for `main`'s `ci` run to publish one; Trunk re-tests, or remove and re-add the label afterwards |
@@ -136,7 +137,9 @@ these.
     `diff mutation testing`, `Trunk Code Quality` and `CodeQL (Rust)`;
     "require branches to be up to date" stays **off**. `ci-gate` needs every
     blocking CI job directly and checks each result, so no further job of that
-    workflow needs to be a required check. A draft run reports `ci-gate`,
+    workflow needs to be a required check. It also needs the three
+    [QEMU guest lanes](../CONTRIBUTING.md#qemu-guest-lanes), so a failed guest
+    run stops a pull request in their scope. A draft run reports `ci-gate`,
     `diff mutation testing` and `CodeQL (Rust)` under `draft-*` names, so they
     stay pending: GitHub counts a skipped required check as passed, and quick
     checks alone must never satisfy the ruleset. Trunk's `trunk-merge/*` test
