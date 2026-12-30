@@ -149,11 +149,13 @@ fn exchange(client: &TcpStream, gateway: SocketAddr, record: &Mutex<Record>) -> 
 /// A request that could not be recorded is not forwarded.
 fn refuse_when_full(record: &Mutex<Record>) -> io::Result<()> {
     let mut record = locked(record);
-    if record.exchanges.len() < MAX_EXCHANGES {
-        return Ok(());
+    let full = record.exchanges.len() >= MAX_EXCHANGES;
+    record.truncated |= full;
+    drop(record);
+    if full {
+        return Err(invalid("too many exchanges"));
     }
-    record.truncated = true;
-    Err(invalid("too many exchanges"))
+    Ok(())
 }
 
 /// Record one exchange, and give the answer the client is to get.
@@ -207,7 +209,7 @@ fn recorded_answer(answer: &Message) -> io::Result<Value> {
 
 fn forward(gateway: SocketAddr, request: &Message) -> io::Result<Message> {
     let mut stream = TcpStream::connect(gateway)?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_read_timeout(Some(Duration::from_mins(1)))?;
     stream.write_all(&written(request, !request.body.is_empty()))?;
     read_message(&mut BufReader::new(stream), true)
 }
