@@ -211,9 +211,27 @@ pub(crate) trait InstalledProfilesV1: Send + Sync {
     fn replay_release(&self) -> Option<ExportReplayReleaseV1> {
         None
     }
+
+    /// The operator key of the release anchor, which signs the trust policy.
+    #[cfg(target_os = "linux")]
+    fn replay_operator_key(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 impl crate::Gateway {
+    /// What a Replay takes from the installed release: what
+    /// [`Self::export_replay_release`] answers with the operator key.
+    ///
+    /// It reads the trust state store, so it must not run on the async runtime.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay_release_with_key(&self) -> Option<(ExportReplayReleaseV1, [u8; 32])> {
+        self.decision_previews
+            .installed
+            .as_ref()
+            .and_then(|profiles| profiles.replay_release().zip(profiles.replay_operator_key()))
+    }
+
     /// What the installed release answers for a replayable export.
     ///
     /// That is its Replay profile, the current trust policy and the one before

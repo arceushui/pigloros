@@ -7,6 +7,7 @@
 //! re-checks both consents before it answers.
 
 mod plan;
+pub mod replay;
 pub mod sources;
 mod values;
 
@@ -457,6 +458,15 @@ fn root_slot_free(
     .map_err(CommitErrorV1::from)
 }
 
+/// Whose members a commit adds, and when.
+#[derive(Clone, Copy)]
+struct RequestedMembers {
+    principal: Ulid,
+    actor: Ulid,
+    members: u8,
+    now: Instant,
+}
+
 fn check_quota(
     host: &mut ErasureExecutionHostV1,
     quota: &CounterfactualQuotaV1,
@@ -464,14 +474,30 @@ fn check_quota(
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
 ) -> Result<(), CommitErrorV1> {
+    let requested = RequestedMembers {
+        principal: Ulid::from_bytes(command.requester.principal_id),
+        actor: command.requester.actor,
+        members: command.request.member_count(),
+        now: command.now,
+    };
+    check_members(host, quota, root, limits, requested)
+}
+
+fn check_members(
+    host: &mut ErasureExecutionHostV1,
+    quota: &CounterfactualQuotaV1,
+    root: &ActorRoot,
+    limits: &CommitLimitsV1,
+    requested: RequestedMembers,
+) -> Result<(), CommitErrorV1> {
     let used = u64::try_from(root.events.len()).unwrap_or(u64::MAX);
     let mut slot = Ok(true);
     let checked = quota.check_commit(
-        Ulid::from_bytes(command.requester.principal_id),
-        command.requester.actor,
-        command.request.member_count(),
+        requested.principal,
+        requested.actor,
+        requested.members,
         limits.actor_root_events.saturating_sub(used),
-        command.now,
+        requested.now,
         || {
             slot = root_slot_free(host, root, limits);
             slot == Ok(true)

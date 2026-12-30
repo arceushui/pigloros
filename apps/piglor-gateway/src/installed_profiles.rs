@@ -300,6 +300,8 @@ pub(crate) struct DeploymentProfilesV1 {
     /// Only [`install`] makes an entry.
     installed: Vec<InstalledRowV1>,
     live: Option<ClaimV1>,
+    /// The operator key of the scope's release anchor.
+    operator_key: Option<[u8; 32]>,
 }
 
 impl DeploymentProfilesV1 {
@@ -345,6 +347,10 @@ impl DeploymentProfilesV1 {
             registry: Mutex::new(registry),
             installed: passed.into_iter().flatten().collect(),
             live: tuple_of(table, live).map(ClaimV1::of),
+            operator_key: table
+                .iter()
+                .find(|tuple| tuple.scope == scope)
+                .map(|tuple| tuple.operator_public_key),
         };
         (
             profiles,
@@ -407,6 +413,10 @@ impl DeploymentProfilesV1 {
 }
 
 impl InstalledProfilesV1 for DeploymentProfilesV1 {
+    fn replay_operator_key(&self) -> Option<[u8; 32]> {
+        self.operator_key
+    }
+
     fn replay_release(&self) -> Option<ExportReplayReleaseV1> {
         self.replay_release_at(SystemTime::now())
     }

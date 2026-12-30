@@ -15,12 +15,14 @@ use std::{
 use pos_conformance::{export_timeline_result_v1, ExportTimelineResultErrorV1};
 use pos_core::{
     CoreError, EntityId, ErasureHostErrorV1, Event, EventId, ExportSealDraftV1, ExportSealErrorV1,
-    ExportSealStateV1, TimelineId, TimelineMeta,
+    ExportSealStateV1, KeyRegistryStateV1, TimelineId, TimelineMeta,
 };
+use pos_crypto::{key_roles::verify_for_role, signing::verifying_key_from_public_key};
 use pos_plugin_world::WorldPlugin;
 use pos_runtime::{
     decode_export_seal_v1, encode_export_replay_records_v1, encode_export_seal_v1,
-    export_event_rows_v1, export_replay_records_v1, ErasureExecutionHostV1, ExportClaimV1,
+    export_event_rows_v1, export_manifest_signature_payload_v1, export_replay_records_v1,
+    ErasureExecutionHostV1, ExportClaimV1,
     ExportDataSourceV1, ExportEventRowV1, ExportReadBudgetV1, ExportReadErrorV1,
     ExportReplayMemberV1, ExportReplayReducersV1, ExportReplayReleaseV1, ExportSealResultV1,
     ExportSealV1, ExportSkipReasonV1, ExportSkippedTimelineV1, ExportTimelineReadV1,
@@ -96,7 +98,7 @@ fn export_can_seal(claim: &ExportClaimV1, built: &[BuiltExportMemberV1]) -> bool
 }
 
 /// A fresh set of World Reducers with its Plugin versions.
-fn world_reducers() -> ExportResult<ExportReplayReducersV1> {
+pub(crate) fn world_reducers() -> ExportResult<ExportReplayReducersV1> {
     HostFoldEntryV1::<WorldPlugin>::world()
         .replay_reducers_v1(&())
         .ok()
@@ -245,7 +247,9 @@ fn export_history_is_hidden(
 }
 
 /// Why a Timeline whose history gave no result has none.
-fn export_fold_skip(error: &ExportTimelineResultErrorV1) -> ExportResult<ExportSkipReasonV1> {
+const fn export_fold_skip(
+    error: &ExportTimelineResultErrorV1,
+) -> ExportResult<ExportSkipReasonV1> {
     match error {
         ExportTimelineResultErrorV1::Stopped => Ok(ExportSkipReasonV1::PastLimit),
         ExportTimelineResultErrorV1::Unavailable => Ok(ExportSkipReasonV1::AncestorUnreadable),
@@ -309,7 +313,7 @@ fn export_seal_commit_outcome(
 }
 
 /// The seal a claim names, or `None` once its content is erased.
-fn export_loaded_seal(
+pub(super) fn export_loaded_seal(
     loaded: Result<Option<ExportSealStateV1>, ExportSealErrorV1>,
 ) -> ExportResult<Option<ExportSealV1>> {
     match loaded {
@@ -405,6 +409,50 @@ pub(super) fn export_manifest_signature(
             identity: signer.identity(),
             public_key: *signer.public_verification_key().as_bytes(),
             signature: *signature.as_bytes(),
+        })
+}
+
+/// Whether the export key signs the manifest with `manifest_digest`, as the
+/// key registry verifies it.
+///
+/// A serve without the key, and a registry that does not authorize or verify
+/// it, have no signature.
+///
+/// # Errors
+/// The failures of the key registry read.
+pub(crate) fn export_manifest_signed(
+    host: &mut ErasureExecutionHostV1,
+    signer: Option<&ExportSignerV1>,
+    manifest_digest: [u8; 32],
+) -> Result<bool, ErasureHostErrorV1> {
+    host.read_sender()
+        .and_then(|mut reads| reads.key_registry())
+        .map(|registry| {
+            registry
+                .zip(signer)
+                .is_some_and(|(registry, signer)| {
+                    registry_verifies(&registry, signer, manifest_digest)
+                })
+        })
+}
+
+fn registry_verifies(
+    registry: &KeyRegistryStateV1,
+    signer: &ExportSignerV1,
+    manifest_digest: [u8; 32],
+) -> bool {
+    let identity = signer.identity();
+    let payload = export_manifest_signature_payload_v1(manifest_digest);
+    let signature = signer
+        .sign_export_manifest(&mut registry.clone(), manifest_digest)
+        .ok();
+    let key = registry
+        .key_record(identity)
+        .and_then(|record| record.public_verification_key)
+        .and_then(|key| verifying_key_from_public_key(&key).ok());
+    key.zip(signature)
+        .is_some_and(|(key, signature)| {
+            verify_for_role(&key, identity, &payload, &signature).is_ok()
         })
 }
 

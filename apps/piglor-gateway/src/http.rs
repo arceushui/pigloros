@@ -2,10 +2,12 @@
 use crate::{
     counterfactual_routes::route as counterfactual_route,
     operation::{
-        CreateEnsembleOperation, CreateForkOperation, ReadEnsembleOperation,
+        CreateEnsembleOperation, CreateForkOperation, CreateReplayOperation, ReadEnsembleOperation,
         ReadEnsembleResultOperation, ReadForkOperation, ReadPreviewEvidenceOperation,
+        ReadReplayOperation,
     },
     preview_evidence::route as evidence_route,
+    replay::route as replay_route,
 };
 use crate::{
     decision_preview::route,
@@ -270,7 +272,7 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
     ))
 }
 
-/// The Fork and Ensemble routes.
+/// The Fork, Ensemble and Replay routes.
 #[cfg(target_os = "linux")]
 fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {
     routes
@@ -284,6 +286,8 @@ fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {
             "/v1/decision-previews/{preview_id}/ensembles",
             post(post_ensemble),
         )
+        .route("/v1/replays", post(post_replay))
+        .route("/v1/replays/{replay_id}", get(get_replay))
         .route("/v1/ensembles/{ensemble_id}", get(get_ensemble))
         .route(
             "/v1/ensembles/{ensemble_id}/result",
@@ -361,6 +365,10 @@ pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/ensembles/{ensemble_id}"),
     #[cfg(target_os = "linux")]
     ("GET", "/v1/ensembles/{ensemble_id}/result"),
+    #[cfg(target_os = "linux")]
+    ("POST", "/v1/replays"),
+    #[cfg(target_os = "linux")]
+    ("GET", "/v1/replays/{replay_id}"),
 ];
 
 async fn reject_unprovisioned(
@@ -1049,6 +1057,25 @@ async fn get_fork(
     authority: OperationAuthority<ReadForkOperation>,
 ) -> Response {
     counterfactual_route::read_fork_route(&state.gateway, authority, &fork_id).await
+}
+
+#[cfg(target_os = "linux")]
+async fn post_replay(
+    State(state): State<AppState>,
+    authority: OperationAuthority<CreateReplayOperation>,
+    IdempotencyKey(key): IdempotencyKey,
+    ContractJson(body): ContractJson<serde_json::Value>,
+) -> Response {
+    replay_route::create_replay_route(&state.gateway, authority, key, &body).await
+}
+
+#[cfg(target_os = "linux")]
+async fn get_replay(
+    State(state): State<AppState>,
+    ContractPath(replay_id): ContractPath<String>,
+    authority: OperationAuthority<ReadReplayOperation>,
+) -> Response {
+    replay_route::read_replay_route(&state.gateway, authority, &replay_id).await
 }
 
 #[cfg(target_os = "linux")]

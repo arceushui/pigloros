@@ -15,7 +15,7 @@ use ulid::Ulid;
 use super::{
     host::{REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     quota::CounterfactualQuotaV1,
-    records::{is_replay_claim, ClaimRecordV1},
+    records::{is_replay_claim, replay::ReplayClaimRecordV1, ClaimRecordV1},
     timelines::RebuildClaimV1,
 };
 
@@ -26,8 +26,8 @@ pub enum HostClaimV1 {
     Readable(Box<ClaimRecordV1>),
     /// A claim that did not decode.
     Corrupt,
-    /// A Replay claim, which only its own handler decodes.
-    Replay,
+    /// A Replay claim, with its record when it decodes.
+    Replay(Option<Box<ReplayClaimRecordV1>>),
 }
 
 /// One claim Event and its first marker.
@@ -53,9 +53,17 @@ pub struct HostClassificationV1 {
 fn read_claim(payload: &[u8]) -> HostClaimV1 {
     match ClaimRecordV1::from_payload(payload) {
         Ok(record) => HostClaimV1::Readable(Box::new(record)),
-        Err(_) if is_replay_claim(payload) => HostClaimV1::Replay,
+        Err(_) if is_replay_claim(payload) => read_replay_claim(payload),
         Err(_) => HostClaimV1::Corrupt,
     }
+}
+
+fn read_replay_claim(payload: &[u8]) -> HostClaimV1 {
+    HostClaimV1::Replay(
+        ReplayClaimRecordV1::from_payload(payload)
+            .ok()
+            .map(Box::new),
+    )
 }
 
 fn rebuild_claim(claim: &ClassifiedClaimV1) -> Option<RebuildClaimV1> {
@@ -64,7 +72,7 @@ fn rebuild_claim(claim: &ClassifiedClaimV1) -> Option<RebuildClaimV1> {
             Some(RebuildClaimV1::readable(claim.claim_event_id, record))
         }
         HostClaimV1::Corrupt => Some(RebuildClaimV1::corrupt(claim.claim_event_id)),
-        HostClaimV1::Replay => None,
+        HostClaimV1::Replay(_) => None,
     }
 }
 
@@ -169,8 +177,11 @@ impl ClassifiedClaimV1 {
                 let ended = self.ended_members(record, ended_members)?;
                 quota.restore_claim(self.claim_event_id, record, &ended, self.marker.is_some());
             }
-            HostClaimV1::Corrupt | HostClaimV1::Replay => {
+            HostClaimV1::Corrupt | HostClaimV1::Replay(None) => {
                 quota.restore_corrupt(self.claim_event_id);
+            }
+            HostClaimV1::Replay(Some(record)) => {
+                quota.restore_replay(self.claim_event_id, record, self.marker.is_some());
             }
         }
         Ok(())

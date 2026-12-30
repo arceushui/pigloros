@@ -79,7 +79,7 @@ use crate::{
 };
 
 #[cfg(target_os = "linux")]
-mod replay;
+pub mod replay;
 #[cfg(target_os = "linux")]
 use replay::{export_built_records, export_manifest_signature, seal_new_export};
 #[cfg(not(target_os = "linux"))]
@@ -87,13 +87,25 @@ use replay::{export_built_records, export_manifest_signature, seal_new_export};
 mod replay;
 #[cfg(not(target_os = "linux"))]
 use replay::{export_built_records, export_manifest_signature, seal_new_export};
+#[cfg(target_os = "linux")]
+pub mod replayed;
+#[cfg(target_os = "linux")]
+pub(crate) use replayed::{
+    is_erased_history, rebuild_replay_export, replay_export_claim, ReplayExportClaimV1,
+    ReplayExportQueryV1, ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use replay::{export_manifest_signed, world_reducers};
 
 use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
 #[cfg(target_os = "linux")]
 use super::counterfactual::{
     claim_records::RESULT_EVENT_TYPE,
     commit::CONTENT_EVENT_TYPE,
-    records::{EnsembleContentV1, ForkContentV1, MemberResultV1},
+    records::{
+        replay::{ReplayContentV1, ReplayResultRecordV1},
+        EnsembleContentV1, ForkContentV1, MemberResultV1,
+    },
     timelines::CounterfactualTimelinesV1,
 };
 use super::scenario_room::room_timelines;
@@ -1329,10 +1341,13 @@ fn export_disclosed_record(event: &Event) -> Result<Option<Vec<u8>>, SubjectExpo
     {
         let payload = event.payload.as_slice();
         match event.event_type.as_str() {
-            CONTENT_EVENT_TYPE => export_disclosed_content(payload).map(Some),
+            CONTENT_EVENT_TYPE => export_disclosed_content(payload)
+                .or_else(|_| export_disclosed_replay_content(payload))
+                .map(Some),
             RESULT_EVENT_TYPE => MemberResultV1::from_payload(payload)
-                .map(|result| Some(result.disclosed_bytes()))
-                .map_err(|_| SubjectExportErrorV1::Corrupt),
+                .map(|result| result.disclosed_bytes())
+                .or_else(|_| export_disclosed_replay_result(payload))
+                .map(Some),
             _ => Ok(None),
         }
     }
@@ -1352,6 +1367,22 @@ fn export_disclosed_content(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErro
         .or_else(|_| {
             EnsembleContentV1::from_payload(payload).map(|content| content.disclosed_bytes())
         })
+        .map_err(|_| SubjectExportErrorV1::Corrupt)
+}
+
+/// A Replay request content record, which is disclosed as it is stored.
+#[cfg(target_os = "linux")]
+fn export_disclosed_replay_content(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    ReplayContentV1::from_payload(payload)
+        .map(|_| payload.to_vec())
+        .map_err(|_| SubjectExportErrorV1::Corrupt)
+}
+
+/// A Replay result record, which is disclosed as it is stored.
+#[cfg(target_os = "linux")]
+fn export_disclosed_replay_result(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    ReplayResultRecordV1::from_payload(payload)
+        .map(|_| payload.to_vec())
         .map_err(|_| SubjectExportErrorV1::Corrupt)
 }
 

@@ -108,6 +108,10 @@ pub mod profile_serve;
 pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+#[cfg(target_os = "linux")]
+pub mod replay;
 #[cfg(target_os = "linux")]
 pub mod resident_keys;
 #[cfg(target_os = "linux")]

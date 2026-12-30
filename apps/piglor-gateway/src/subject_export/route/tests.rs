@@ -51,6 +51,9 @@ use crate::{
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
+#[cfg(target_os = "linux")]
+mod replay;
+
 /// The create route.
 const EXPORTS: &str = "/v1/me/exports";
 /// The golden GMP1 digest of the Local mode profile.

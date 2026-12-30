@@ -189,7 +189,7 @@ pub struct SubjectExportSignatureV1 {
 /// The Subject Export state one Gateway holds in memory.
 #[derive(Clone)]
 pub(crate) struct SubjectExportsV1 {
-    limits: ExportLimitsV1,
+    pub(crate) limits: ExportLimitsV1,
     quota: Arc<Mutex<ExportQuotaV1>>,
     building: Arc<AtomicBool>,
     /// The export signing key of this serve, set by `Gateway::with_export_signer`.
@@ -208,7 +208,7 @@ impl Default for SubjectExportsV1 {
 }
 
 /// The taken store-wide build slot, released when it is dropped (P33).
-struct ExportBuildSlotV1 {
+pub(crate) struct ExportBuildSlotV1 {
     building: Arc<AtomicBool>,
 }
 
@@ -423,7 +423,7 @@ impl Gateway {
 
     /// What the installed release answers for a replayable export, read off
     /// the async runtime.
-    async fn export_release(&self) -> Option<ExportReplayReleaseV1> {
+    pub(crate) async fn export_release(&self) -> Option<ExportReplayReleaseV1> {
         let gateway = self.clone();
         tokio::task::spawn_blocking(move || gateway.export_replay_release())
             .await
@@ -432,7 +432,7 @@ impl Gateway {
     }
 
     /// The store-wide build slot, or [`SubjectExportFailureV1::BuildBusy`].
-    fn export_build_slot(&self) -> Result<ExportBuildSlotV1, SubjectExportFailureV1> {
+    pub(crate) fn export_build_slot(&self) -> Result<ExportBuildSlotV1, SubjectExportFailureV1> {
         ExportBuildSlotV1::take_export_build_slot(&self.subject_exports.building)
             .ok_or(SubjectExportFailureV1::BuildBusy)
     }

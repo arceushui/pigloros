@@ -1,0 +1,485 @@
+//! How a Replay runs: one guarded step in one store command.
+
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
+
+use pos_conformance::{
+    execute_export_replay_v1, export_manifest_signature_invalid,
+    recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1},
+    verification_execution::{
+        trust_signature_evidence_v1, ResultHeader, VerificationExecutionOutcomeV1,
+    },
+    ArtifactClosureStatusV1, ArtifactRevocationStatusV1, ExecutionProfileV1, ExportReplayErrorV1,
+    ExportReplayInputV1, ExportResultDisclosureV1, ProfileSupportStatusV1, ReproManifestV1,
+    ReproVerificationRequestV1, ReproducibilityClassV1, TrustPolicySnapshotV1,
+    TrustRootStatusV1, TrustSignatureStatusV1, TrustSnapshotContinuityV1,
+    VerificationPreflightEvidenceV1, VerificationPreflightInputV1,
+};
+use pos_core::{
+    ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
+    ArtifactTransitionRuleV1, CanonicalBytes, CoreError, ErasureArtifactClassV1, ErasureErrorV1,
+    ErasureHostErrorV1, ErasureReferenceV1, ErasureReplayClaimV1, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, Timeline, TimelineExport, TimelineId,
+};
+use pos_runtime::{
+    export_owner_ref_v1, export_record_digest_v1, ErasureExecutionHostV1, ExportExpectedFormV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayReleaseV1, ExportSealV1,
+    SubjectExportClassV1,
+};
+
+use super::{
+    append_replay_result, replay_records, ReplayInputErrorV1, StoredReplayV1,
+};
+use crate::{
+    executor::{
+        counterfactual::{
+            claim_records::refusal_of,
+            claim_run::WriteRefusalV1,
+            records::{
+                replay::{ReplayContentV1, ReplayOutcomeV1},
+                FailureV1,
+            },
+            worker::ConsentStopV1,
+        },
+        subject_export::{
+            export_manifest_signed, is_erased_history, rebuild_replay_export, world_reducers,
+            ExportLimitsV1, ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
+        },
+    },
+    export_signer::ExportSignerV1,
+    subject_export::SubjectExportFailureV1,
+};
+
+/// The most report bytes a Replay's verification request allows.
+const REPORT_BYTES_LIMIT: u64 = 16_384;
+const MANIFEST_DOMAIN: &[u8] = b"PiglorOS.ReproManifest.v1\0";
+
+/// What the installed release gives a Replay, read before its store command.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayReleaseV1 {
+    pub(crate) release: ExportReplayReleaseV1,
+    /// The release anchor's operator key, which signs the trust policy.
+    pub(crate) operator_key: [u8; 32],
+}
+
+/// Everything one run step takes besides the store.
+#[derive(Clone)]
+pub(crate) struct ReplayRunV1 {
+    pub(crate) replay: Arc<StoredReplayV1>,
+    /// `None` when no Replay profile is installed.
+    pub(crate) release: Option<ReplayReleaseV1>,
+    pub(crate) signer: Option<Arc<ExportSignerV1>>,
+    /// How the claim's consent stops it, read under the authority fence.
+    pub(crate) stop: Option<ConsentStopV1>,
+    pub(crate) limits: ExportLimitsV1,
+    /// The most Events the results root may hold.
+    pub(crate) max_events: u64,
+}
+
+/// How one run step ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayStepV1 {
+    /// The claim has this result.
+    Recorded(ReplayOutcomeV1),
+    /// An erasure reached an input, so there is no result.
+    Erased,
+    /// A record of the claim is corrupt, so there is no result.
+    Corrupt,
+    /// Nothing was written; the step may be repeated.
+    Retry,
+    /// The mode binding is stale: write nothing more.
+    Stale,
+}
+
+/// A final answer of a step, or how the step ends without one.
+type Verdict = Result<ReplayOutcomeV1, ReplayStepV1>;
+
+/// A closed failure as a Replay result records it.
+pub(crate) fn replay_failed(code: &str, retryable: bool) -> ReplayOutcomeV1 {
+    ReplayOutcomeV1::Failed(FailureV1 {
+        code: code.to_owned(),
+        retryable,
+    })
+}
+
+/// The answer to damage and to a passed read limit, never repeated.
+fn internal() -> ReplayOutcomeV1 {
+    replay_failed("internal-safe-failure", false)
+}
+
+const fn write_step(refusal: WriteRefusalV1) -> ReplayStepV1 {
+    match refusal {
+        WriteRefusalV1::Erased => ReplayStepV1::Erased,
+        WriteRefusalV1::Stale => ReplayStepV1::Stale,
+        WriteRefusalV1::Refused => ReplayStepV1::Retry,
+    }
+}
+
+const fn host_step(error: ErasureHostErrorV1) -> ReplayStepV1 {
+    write_step(refusal_of(error))
+}
+
+const fn input_step(error: ReplayInputErrorV1) -> ReplayStepV1 {
+    match error {
+        ReplayInputErrorV1::Erased => ReplayStepV1::Erased,
+        ReplayInputErrorV1::Corrupt => ReplayStepV1::Corrupt,
+        ReplayInputErrorV1::Read(refusal) => write_step(refusal),
+    }
+}
+
+/// What a rebuild or seal read that failed means for the claim.
+fn export_failure(failure: &SubjectExportFailureV1) -> Verdict {
+    match failure {
+        SubjectExportFailureV1::Store(CoreError::ErasureAccessFrozen) => Err(ReplayStepV1::Erased),
+        SubjectExportFailureV1::Store(_) | SubjectExportFailureV1::Gateway(_) => {
+            Err(ReplayStepV1::Retry)
+        }
+        _ => Ok(internal()),
+    }
+}
+
+/// What a history that was not read means for the claim.
+fn history_failure(error: &ExportReadErrorV1) -> Verdict {
+    match error {
+        ExportReadErrorV1::ReadBytesExceeded => Ok(internal()),
+        ExportReadErrorV1::Host(error) => Err(host_step(*error)),
+        _ => Err(ReplayStepV1::Retry),
+    }
+}
+
+/// End a claim whose steps kept failing: its result, if it has one, stays.
+pub(crate) fn give_up_replay(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+) -> ReplayStepV1 {
+    record_unavailable(host, run).map_or_else(|step| step, ReplayStepV1::Recorded)
+}
+
+fn record_unavailable(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
+    let records = replay_records(host, &run.replay).map_err(input_step)?;
+    if let Some((stored, _)) = records.result {
+        return Ok(stored.outcome);
+    }
+    let outcome = replay_failed("temporarily-unavailable", true);
+    append_replay_result(host, &run.replay, outcome.clone(), run.max_events)
+        .map_err(write_step)
+        .map(|()| outcome)
+}
+
+/// Run the claim's step: check its inputs, then give it its result.
+pub(crate) fn run_replay(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayStepV1 {
+    run_open(host, run).map_or_else(|step| step, ReplayStepV1::Recorded)
+}
+
+fn run_open(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
+    let records = replay_records(host, &run.replay).map_err(input_step)?;
+    if let Some((stored, _)) = records.result {
+        return Ok(stored.outcome);
+    }
+    let outcome = match run.stop {
+        Some(stop) => ReplayOutcomeV1::Failed(stop.failure()),
+        None => verify(host, run, &records.content)?,
+    };
+    append_replay_result(host, &run.replay, outcome.clone(), run.max_events)
+        .map_err(write_step)
+        .map(|()| outcome)
+}
+
+/// Rebuild the export and replay the claim's Timeline.
+fn verify(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    content: &ReplayContentV1,
+) -> Verdict {
+    let query = run.replay.export_query();
+    let export = match rebuild_replay_export(host, query, &run.limits, Instant::now()) {
+        Ok(export) => export,
+        Err(failure) => return export_failure(&failure),
+    };
+    if export.manifest_digest() != content.request.expected_manifest_digest {
+        return Ok(replay_failed("input-changed", false));
+    }
+    let seal = match export.seal(host) {
+        Ok(seal) => seal,
+        Err(failure) => return export_failure(&failure),
+    };
+    let timeline = TimelineId::from_ulid(run.replay.claim.timeline_id);
+    let Some((record, seal)) = export.record(timeline).zip(seal) else {
+        return Ok(internal());
+    };
+    let Some(inputs) = Inputs::decode(&record, &seal, timeline) else {
+        return Ok(internal());
+    };
+    execute(host, run, content, &export, &inputs)
+}
+
+/// The decoded inputs of one Timeline's record.
+struct Inputs<'a> {
+    record: &'a ReplayExportRecordV1,
+    seal: &'a ExportSealV1,
+    timeline: TimelineId,
+    manifest: ReproManifestV1,
+    profile: ExecutionProfileV1,
+    trust: TrustPolicySnapshotV1,
+    expected_history: [u8; 32],
+    /// The Plugin versions of the installed Reducers.
+    plugin_versions: BTreeMap<String, String>,
+}
+
+impl<'a> Inputs<'a> {
+    fn decode(
+        record: &'a ReplayExportRecordV1,
+        seal: &'a ExportSealV1,
+        timeline: TimelineId,
+    ) -> Option<Self> {
+        let bytes = CanonicalBytes::from_vec(record.manifest.clone());
+        let manifest = pos_crypto::canonical::decode(&bytes).ok();
+        let profile = ExecutionProfileV1::from_canonical_cbor(&record.shared.epf1).ok();
+        let trust = TrustPolicySnapshotV1::from_canonical_cbor(&record.shared.tps1).ok();
+        let expected_history = seal
+            .results
+            .iter()
+            .find(|result| result.timeline_id == timeline)
+            .map(|result| result.history_digest);
+        let plugin_versions = world_reducers()
+            .ok()
+            .map(|reducers| reducers.plugin_versions);
+        manifest
+            .zip(profile)
+            .zip(trust.zip(expected_history))
+            .zip(plugin_versions)
+            .map(
+                |(((manifest, profile), (trust, expected_history)), plugin_versions)| Self {
+                    record,
+                    seal,
+                    timeline,
+                    manifest,
+                    profile,
+                    trust,
+                    expected_history,
+                    plugin_versions,
+                },
+            )
+    }
+
+    /// Whether the installed release is the one the claim and the record name.
+    fn supported(&self, release: &ReplayReleaseV1, profile_digest: [u8; 32]) -> bool {
+        let installed = *blake3::hash(&release.release.epf1).as_bytes();
+        installed == profile_digest
+            && *blake3::hash(&self.record.shared.epf1).as_bytes() == profile_digest
+            && self.seal.evaluator_digest == release.release.evaluator_digest
+            && self.plugin_versions == self.manifest.plugin_versions
+    }
+
+    /// Whether the current trust policy revokes an artifact of the record.
+    fn revoked(&self, release: &ReplayReleaseV1) -> bool {
+        let named = [
+            export_record_digest_v1(&self.record.manifest),
+            *blake3::hash(&self.record.shared.epf1).as_bytes(),
+            self.profile.profile_digest,
+            *blake3::hash(&self.record.shared.tps1).as_bytes(),
+            self.manifest.artifact_closure_digest,
+            self.manifest.evaluator_digest,
+            self.record.member_digest,
+        ];
+        TrustPolicySnapshotV1::from_canonical_cbor(&release.release.tps1).is_ok_and(|current| {
+            current
+                .revoked_artifact_digests
+                .iter()
+                .any(|revoked| named.contains(revoked))
+        })
+    }
+
+    /// The preflight evidence of this record under the installed release.
+    fn evidence(&self, run: &ReplayRunV1) -> VerificationPreflightEvidenceV1 {
+        let release = run.release.as_ref();
+        let profile_digest = run.replay.claim.profile_digest;
+        let supported = release.is_some_and(|release| self.supported(release, profile_digest));
+        let revoked = release.is_some_and(|release| self.revoked(release));
+        let continuity = self.record.shared.continuity;
+        VerificationPreflightEvidenceV1 {
+            trust_root: TrustRootStatusV1::Known,
+            // Without an installed release nothing checks the signature, and
+            // the profile is unsupported anyway.
+            trust_signature: release.map_or(TrustSignatureStatusV1::Valid, |release| {
+                trust_signature_evidence_v1(&self.trust, &release.operator_key)
+            }),
+            artifact_revocation: if revoked {
+                ArtifactRevocationStatusV1::Revoked
+            } else {
+                ArtifactRevocationStatusV1::Clear
+            },
+            trust_continuity: TrustSnapshotContinuityV1 {
+                previous_epoch: continuity.map(|continuity| continuity.previous_epoch),
+                previous_snapshot_digest: continuity.map(|continuity| continuity.previous_digest),
+            },
+            artifact_closure: ArtifactClosureStatusV1::Complete,
+            profile_support: if supported {
+                ProfileSupportStatusV1::Supported
+            } else {
+                ProfileSupportStatusV1::Unsupported
+            },
+        }
+    }
+
+    /// The `RVR1` of this record for the request digest of the claim.
+    fn request(&self, request_digest: [u8; 32]) -> ReproVerificationRequestV1 {
+        let mut manifest_digest = blake3::Hasher::new();
+        manifest_digest.update(MANIFEST_DOMAIN);
+        manifest_digest.update(&self.record.manifest);
+        ReproVerificationRequestV1 {
+            request_digest,
+            manifest_digest: *manifest_digest.finalize().as_bytes(),
+            reproducibility_class: ReproducibilityClassV1::RecordedReplay,
+            execution_profile_digest: self.manifest.execution_profile_digest,
+            trust_policy_snapshot_digest: self.manifest.trust_policy_snapshot_digest,
+            artifact_closure_digest: self.manifest.artifact_closure_digest,
+            evaluator_digest: self.manifest.evaluator_digest,
+            report_bytes_limit: REPORT_BYTES_LIMIT,
+        }
+    }
+}
+
+/// The claim evaluation of the one exported member a Replay reads.
+fn member_evaluation(member_digest: [u8; 32]) -> Result<ReplayClaimEvaluationV1, ErasureErrorV1> {
+    let owner = export_owner_ref_v1(SubjectExportClassV1::Events);
+    let member = ArtifactClaimInputV1 {
+        registration: RegisteredArtifactV1::new(
+            ErasureArtifactClassV1::Export,
+            ErasureReferenceV1::from_digest(member_digest),
+            ArtifactDataClassV1::PrivateSubjectData,
+            None,
+            ErasureReferenceV1::from_digest(owner),
+            ArtifactOptionalityV1::Required,
+            ArtifactTransitionRuleV1::Remove,
+        ),
+        current_claim: ErasureReplayClaimV1::Exact,
+        state: ArtifactStateV1::Retained,
+    };
+    ReplayClaimEvaluatorV1::evaluate(ErasureReplayClaimV1::Exact, &[member])
+}
+
+/// The canonical `VRR1` and `DVR1` of `outcome`.
+fn completed(outcome: &VerificationExecutionOutcomeV1) -> ReplayOutcomeV1 {
+    let report = outcome
+        .divergence
+        .as_ref()
+        .map(pos_conformance::DivergenceReportV1::to_canonical_cbor)
+        .transpose();
+    outcome
+        .result
+        .to_canonical_cbor()
+        .ok()
+        .zip(report.ok())
+        .map_or_else(internal, |(vrr1, dvr1)| ReplayOutcomeV1::Complete {
+            vrr1,
+            dvr1,
+        })
+}
+
+/// Check the manifest signature, then the preflight, the fold and the
+/// comparison.
+fn execute(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    content: &ReplayContentV1,
+    export: &ReplayExportV1,
+    inputs: &Inputs<'_>,
+) -> Verdict {
+    let request = inputs.request(content.request_digest);
+    let Some((bytes, digest)) = request.to_canonical_cbor().ok().zip(request.digest().ok()) else {
+        return Ok(internal());
+    };
+    let preflight = VerificationPreflightInputV1 {
+        request: &request,
+        canonical_request_bytes: &bytes,
+        canonical_request_digest: digest,
+        manifest: &inputs.manifest,
+        execution_profile: &inputs.profile,
+        trust_policy_snapshot: &inputs.trust,
+        evidence: inputs.evidence(run),
+    };
+    let signed = export_manifest_signed(host, run.signer.as_deref(), export.manifest_digest())
+        .map_err(host_step)?;
+    if !signed {
+        let member = Some(inputs.record.member_digest);
+        let licence = Some(inputs.record.shared.licence.as_slice());
+        let refusal = export_manifest_signature_invalid(inputs.manifest.replay_claim);
+        return Ok(ResultHeader::new(&preflight, member, licence, None)
+            .refuse(refusal)
+            .map_or_else(|_| internal(), |outcome| completed(&outcome)));
+    }
+    fold(host, run, export, inputs, preflight)
+}
+
+/// Read the full history and replay it against the export's stored result.
+fn fold(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    export: &ReplayExportV1,
+    inputs: &Inputs<'_>,
+    preflight: VerificationPreflightInputV1<'_>,
+) -> Verdict {
+    let deadline = Instant::now() + run.limits.replay_time;
+    let mut budget = ExportReadBudgetV1 {
+        deadline,
+        remaining_read_bytes: run.limits.replay_read_bytes,
+    };
+    let history = match export.history(host, inputs.timeline, &mut budget) {
+        Ok(history) => Some(history),
+        Err(error) if is_erased_history(&error) => None,
+        Err(error) => return history_failure(&error),
+    };
+    let Ok(evaluation) = member_evaluation(inputs.record.member_digest) else {
+        return Ok(internal());
+    };
+    let exported = history.as_ref().map(exported_timeline);
+    let closure = RecordedReplayClosureV1 {
+        timeline_export: exported.as_ref().map(|export| ExportedTimelineMemberV1 {
+            export,
+            artifact_digest: ErasureReferenceV1::from_digest(inputs.record.member_digest),
+        }),
+        licence: Some(&inputs.record.shared.licence),
+    };
+    let disclosure = match inputs.record.expected_form {
+        ExportExpectedFormV1::Plain => ExportResultDisclosureV1::Plain,
+        ExportExpectedFormV1::Commitment => ExportResultDisclosureV1::Committed {
+            secret: &inputs.seal.secret,
+            export_id: run.replay.claim.export_id.to_bytes(),
+        },
+    };
+    let input = ExportReplayInputV1 {
+        preflight,
+        closure,
+        replay_claim_evaluation: &evaluation,
+        ancestry: history
+            .as_ref()
+            .map_or(&[], |history| history.ancestry.as_slice()),
+        disclosure,
+        expected: inputs.record.expected,
+        expected_history: inputs.expected_history,
+    };
+    let Ok(mut reducers) = world_reducers() else {
+        return Ok(internal());
+    };
+    reducers
+        .projections
+        .bind_erasure_gate(host.containment_gate());
+    let may_continue = || deadline.checked_duration_since(Instant::now()).is_some();
+    match execute_export_replay_v1(input, &mut reducers.projections, may_continue) {
+        Ok(outcome) => Ok(completed(&outcome)),
+        Err(ExportReplayErrorV1::Stopped) => Err(ReplayStepV1::Retry),
+        Err(ExportReplayErrorV1::Codec(_)) => Ok(internal()),
+    }
+}
+
+fn exported_timeline(history: &ReplayHistoryV1) -> TimelineExport {
+    let head = history.events.last().map_or(Seq::ZERO, |event| event.seq);
+    TimelineExport {
+        timeline: Timeline {
+            meta: history.meta.clone(),
+            head,
+        },
+        events: history.events.clone(),
+        parent_fork_hash: None,
+    }
+}
