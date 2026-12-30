@@ -1189,13 +1189,13 @@ pub struct RecomputationFrontierV1 {
 /// One invalidated factual artifact in the old Fork generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InvalidArtifactV1 {
+pub struct InvalidArtifactV1<R = SuffixInvalidationReasonV1> {
     pub artifact_class: String,
     pub schema_id: u32,
     pub artifact_digest: [u8; 32],
     pub producer: DependencyNodeV1,
     pub prior_generation: u64,
-    pub reason: SuffixInvalidationReasonV1,
+    pub reason: R,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -1211,7 +1211,7 @@ pub enum SuffixInvalidationReasonV1 {
 /// Suffix invalidation, represented as the exact 18-field logical record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SuffixInvalidationV1 {
+pub struct SuffixInvalidationV1<R = SuffixInvalidationReasonV1> {
     pub invalidation_id: [u8; 16],
     pub plan_digest: [u8; 32],
     pub fork_id: [u8; 16],
@@ -1220,11 +1220,11 @@ pub struct SuffixInvalidationV1 {
     pub frontier_digest: [u8; 32],
     pub invalid_start: DependencyNodeV1,
     pub invalid_end: DependencyNodeV1,
-    pub invalid_artifacts: Vec<InvalidArtifactV1>,
+    pub invalid_artifacts: Vec<InvalidArtifactV1<R>>,
     pub invalid_checkpoint_digests: Vec<[u8; 32]>,
     pub invalid_projection_digests: Vec<[u8; 32]>,
     pub retained_exogenous_digests: Vec<[u8; 32]>,
-    pub reason: SuffixInvalidationReasonV1,
+    pub reason: R,
     pub commit_timeline_id: [u8; 16],
     pub commit_seq: u64,
     pub commit_tick: u64,
