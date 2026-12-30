@@ -124,8 +124,9 @@ pub mod subject_export;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod lifecycle_coverage_tests {
     use super::{
-        host_error_to_core, worker_loop, worker_loop_with_runtime, Command, CommandClass,
-        CommandEnvelope, CommandLifecycle, ExecutorStore, GatewayExecutorStore, LifecycleState,
+        host_error_to_core, owned_creation_error, worker_loop, worker_loop_with_runtime, Command,
+        CommandClass, CommandEnvelope, CommandLifecycle, ExecutorStore, GatewayExecutorStore,
+        LifecycleState,
     };
     use pos_core::{CoreError, ErasureHostErrorV1};
     use pos_runtime::ErasureExecutionHostV1;
@@ -274,6 +275,18 @@ mod lifecycle_coverage_tests {
         }
         assert_eq!(walked, ErasureHostErrorV1::COUNT);
         assert_eq!(last as usize, ErasureHostErrorV1::COUNT - 1);
+    }
+
+    #[test]
+    fn only_a_held_owner_makes_a_refused_creation_temporary() {
+        assert_eq!(
+            std::mem::discriminant(&owned_creation_error(ErasureHostErrorV1::Conflict)),
+            std::mem::discriminant(&CoreError::ErasureContainmentUnavailable),
+        );
+        assert_eq!(
+            std::mem::discriminant(&owned_creation_error(ErasureHostErrorV1::AdapterFailure)),
+            std::mem::discriminant(&CoreError::Storage(String::new())),
+        );
     }
 
     #[test]
