@@ -13,7 +13,7 @@ use std::sync::Arc;
 use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1};
 use pos_core::counterfactual_store::test_fixtures::{
     assert_ok, class_row as row, collect_rows, coord, coord_at, edge_row as edge, err, facts,
-    fork_scope, frontier_frame, hash, hash_field, id_field, invalidation_frame,
+    fork_scope, frontier_frame, hash, hash_field, id_field, indexed_hash, invalidation_frame,
     invalidation_middle, ok, prefix_scope, provisional_row as provisional, record_of, request,
     uint, SeededFactualTickV1,
 };
@@ -3554,6 +3554,51 @@ fn a_corrupt_stored_tick_is_not_a_last_committed_tick() {
         store.last_committed_tick(generation_at(fork, 1)),
         Err(StoreError::CorruptState)
     );
+}
+
+/// A block of an owned Timeline's edges is sealed under the columns that name
+/// it, so a block that takes another's place does not open. Both blocks hold
+/// edges of one consumer, and the first page holds edges of one block, so no
+/// check of the opened edges would refuse it.
+#[test]
+fn a_moved_edge_block_of_an_owned_timeline_reads_back_as_corrupt_state() {
+    let consumer = coord(FIRST_TICK, "a", 201);
+    let sources: Vec<Hash> = (1..=512).map(indexed_hash).collect();
+    let edges = sources
+        .iter()
+        .map(|source| edge(&consumer, &coord_at(0, "s", 0, *source)))
+        .collect();
+    let node = provisional(consumer, sources);
+    let record = record_of(FIRST_TICK, vec![node], edges);
+
+    let directory = ok(tempdir());
+    let path = directory.path().join("owned.db");
+    let mut store = open(&path);
+    let meta = TimelineMeta::root_owned("factual-owned", EntityId::new());
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    let events: Vec<EventDraft> = (0..4).map(|value| draft(value, "factual")).collect();
+    assert_ok(store.append(root, &events));
+    let fork = ok(store.fork(root, Seq::from_u64(2), "counterfactual")).id();
+    assert_ok(store.publish_counterfactual_facts(fork, facts()));
+    commit_recorded(&mut store, fork, &record);
+    assert_eq!(recorded_rows(&path, fork), [1, 1, 2]);
+    let scope = fork_scope(fork, 1);
+    let stored = ok(collect_rows(scope, 256, |page| {
+        store.read_dependency_edges(page)
+    }));
+    assert_eq!(stored, record.edges());
+    drop(store);
+
+    assert_ok(execute(
+        &path,
+        "DROP TRIGGER counterfactual_dependency_edge_blocks_immutable;
+         UPDATE counterfactual_dependency_edge_blocks SET block = 2 WHERE block = 0;
+         UPDATE counterfactual_dependency_edge_blocks SET block = 0 WHERE block = 1;
+         UPDATE counterfactual_dependency_edge_blocks SET block = 1 WHERE block = 2;",
+    ));
+    let store = open(&path);
+    assert_eq!(err(edges(&store, scope, 8)), StoreError::CorruptState);
+    assert_eq!(ok(nodes(&store, scope, 8)).len(), 1);
 }
 
 /// An Event binding of an owned Timeline that names another key, or none, is
