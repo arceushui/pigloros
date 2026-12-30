@@ -52,6 +52,9 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DATA_MEMBERS: usize = 1_023;
 const MAX_BINDINGS: usize = 64;
+const MAX_PROFILE_ID_BYTES: usize = 64;
+/// The tag of an `events` row the actor may see.
+const KEPT_ROW: u8 = 0;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const MAX_PLUGIN_VERSIONS: usize = 256;
 /// The class code of the `EXP1` row; the manifest itself has no row.
@@ -153,6 +156,9 @@ impl TrustedExportKey {
 pub enum SubjectExportResult {
     /// The result digest is published, but this checker does not fold Events.
     NotRecomputed,
+    /// As `NotRecomputed`, and an ancestor's member is not there to rule out a
+    /// withheld inherited row.
+    AncestorsNotChecked,
     /// A keyed commitment: only the Gateway that made the export can check it.
     OnlyGatewayCanCheck,
 }
@@ -203,6 +209,9 @@ impl SubjectExportReport {
             let timeline = u128::from_be_bytes(record.timeline_id);
             let result = match record.result {
                 SubjectExportResult::NotRecomputed => "signed; results not re-computed",
+                SubjectExportResult::AncestorsNotChecked => {
+                    "signed; results not re-computed; ancestors not checked"
+                }
                 SubjectExportResult::OnlyGatewayCanCheck => {
                     "signed, but the result can only be checked by the Gateway that made it"
                 }
@@ -318,6 +327,18 @@ struct StatedRecord {
     fork_cut_seq: Option<u64>,
 }
 
+/// What a record check takes from one saved `events` member.
+struct EventsMember {
+    /// The parent Timeline and the Fork point, or `None` for a root.
+    parent: Option<([u8; 16], u64)>,
+    local_head: u64,
+    /// The local sequence of the first row the export withholds.
+    first_withheld: Option<u64>,
+}
+
+/// The saved `events` members by `ref`, `None` for one that is not an `EXE2`.
+type SavedEvents = BTreeMap<[u8; 32], Option<EventsMember>>;
+
 /// What every record takes from the `EXP1` shared inputs.
 struct ReplayInputs {
     profile_digest: [u8; 32],
@@ -341,7 +362,8 @@ impl Manifest {
             && is_ascending(include);
         let bound = bindings.len() <= MAX_BINDINGS
             && bindings.first().is_none_or(|binding| binding.2 != 0)
-            && bindings.windows(2).all(|pair| pair[0].2 < pair[1].2);
+            && bindings.windows(2).all(|pair| pair[0].2 < pair[1].2)
+            && bindings.iter().all(|binding| is_profile_id(&binding.0));
         let ordered = keys.is_some_and(|keys| is_ascending(&keys)) && ensembles <= 1;
         header
             && classes
@@ -401,6 +423,14 @@ impl Row {
             _ => None,
         }
     }
+}
+
+/// Whether `text` is a mode profile ID: lower-case letters, digits, hyphens.
+fn is_profile_id(text: &str) -> bool {
+    (1..=MAX_PROFILE_ID_BYTES).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn is_ascending<T: Ord>(items: &[T]) -> bool {
@@ -498,7 +528,7 @@ fn check_members(
     };
     let mut listed = BTreeSet::from([OsString::from("0.cbor")]);
     let mut records = None;
-    let mut fork_points = BTreeMap::new();
+    let mut events = SavedEvents::new();
     for (index, row) in (1_u64..).zip(rows) {
         let Some((digest, byte_size)) = row.6.as_ref().zip(row.7) else {
             report.without_bytes.push(index);
@@ -517,9 +547,8 @@ fn check_members(
         if !matches {
             return Err(SubjectExportCheckError::MemberMismatch(index));
         }
-        if row.9.is_some() {
-            let point = fork_point(&bytes, &row.1).ok_or(SubjectExportCheckError::ReplayRecords)?;
-            fork_points.insert(row.2 .0, point);
+        if row.0 == EVENTS_CLASS {
+            events.insert(row.2 .0, events_member(&bytes, &row.1));
         }
         if row.0 == RECORDS_CLASS {
             records = Some(bytes);
@@ -529,26 +558,64 @@ fn check_members(
         return Err(SubjectExportCheckError::UnexpectedFile);
     }
     if let Some(bytes) = records {
-        report.records = check_records(&bytes, manifest, &fork_points)
+        report.records = check_records(&bytes, manifest, &events)
             .ok_or(SubjectExportCheckError::ReplayRecords)?;
     }
     Ok(report)
 }
 
-/// The Fork point an `EXE2` member of the Timeline `source_key` states.
-fn fork_point(member: &[u8], source_key: &Value) -> Option<Option<u64>> {
+/// The `EXE2` member of the Timeline `source_key` names.
+fn events_member(member: &[u8], source_key: &Value) -> Option<EventsMember> {
     let value = decode_canonical::<Value>(member)?;
-    let [magic, _, timeline, _, _, fork_seq, _, _] = value.as_array()?.as_slice() else {
+    let [magic, _, timeline, _, parent, fork_seq, head, rows] = value.as_array()?.as_slice() else {
         return None;
     };
     let named =
         magic.as_text() == Some("EXE2") && *source_key == Value::Array(vec![timeline.clone()]);
-    let point = if fork_seq.is_null() {
-        Some(None)
-    } else {
-        unsigned(fork_seq).map(Some)
+    let parent = match (parent.is_null(), fork_seq.is_null()) {
+        (true, true) => None,
+        (false, false) => Some((fixed(parent)?, unsigned(fork_seq)?)),
+        _ => return None,
     };
-    point.filter(|_| named)
+    let rows = rows.as_array()?;
+    let local_head = unsigned(head).filter(|head| u64::try_from(rows.len()) == Ok(*head))?;
+    let kept = Value::from(KEPT_ROW);
+    let first_withheld = (1_u64..)
+        .zip(rows)
+        .find(|(_, row)| row.as_array().and_then(|fields| fields.first()) != Some(&kept))
+        .map(|(local_seq, _)| local_seq);
+    named.then_some(EventsMember {
+        parent,
+        local_head,
+        first_withheld,
+    })
+}
+
+/// Whether every ancestor of `member` is saved, or `None` when one refutes a
+/// plain result.
+///
+/// An ancestor must have an `events` row, and no row inherited from a saved one
+/// may be withheld.
+fn ancestors_checked(member: &EventsMember, rows: &[Row], events: &SavedEvents) -> Option<bool> {
+    let mut current = member;
+    let mut inherited_to = u64::MAX;
+    let mut passed = BTreeSet::new();
+    while let Some((parent, fork_seq)) = current.parent {
+        inherited_to = inherited_to.min(fork_seq);
+        let row = events_row(rows, &parent).filter(|_| passed.insert(parent))?;
+        let Some(saved) = events.get(&row.2 .0) else {
+            return Some(false);
+        };
+        current = saved.as_ref()?;
+        let start = current.parent.map_or(0, |(_, fork_seq)| fork_seq);
+        let withheld = current
+            .first_withheld
+            .is_some_and(|local_seq| start.saturating_add(local_seq) <= inherited_to);
+        if withheld {
+            return None;
+        }
+    }
+    Some(true)
 }
 
 /// The `events` row of one Timeline.
@@ -564,7 +631,7 @@ fn events_row<'rows>(rows: &'rows [Row], timeline: &[u8; 16]) -> Option<&'rows R
 fn check_records(
     bytes: &[u8],
     manifest: &Manifest,
-    fork_points: &BTreeMap<[u8; 32], Option<u64>>,
+    events: &SavedEvents,
 ) -> Option<Vec<SubjectExportRecord>> {
     let Records(magic, version, export_id, shared, entries, skipped) = decode_canonical(bytes)?;
     let Manifest(_, _, manifest_export_id, .., rows) = manifest;
@@ -587,7 +654,7 @@ fn check_records(
     }
     entries
         .iter()
-        .map(|entry| check_record(entry, inputs.as_ref()?, rows, fork_points))
+        .map(|entry| check_record(entry, inputs.as_ref()?, rows, events))
         .collect()
 }
 
@@ -620,27 +687,45 @@ fn check_record(
     entry: &Entry,
     inputs: &ReplayInputs,
     rows: &[Row],
-    fork_points: &BTreeMap<[u8; 32], Option<u64>>,
+    events: &SavedEvents,
 ) -> Option<SubjectExportRecord> {
     let (timeline, event_count, record_bytes, disclosure, _) = entry;
     let row = events_row(rows, &timeline.0)?;
     let member_digest = row.6.as_ref()?.0;
     let record_digest = row.9.as_ref()?.0;
+    let bytes = &record_bytes.0;
+    let stated: StatedRecord = ciborium::from_reader(bytes.as_slice()).ok()?;
+    let member = match events.get(&row.2 .0) {
+        Some(saved) => Some(saved.as_ref()?),
+        None => None,
+    };
+    let fork_seq = member.map_or(stated.fork_cut_seq, |member| {
+        member.parent.map(|(_, fork_seq)| fork_seq)
+    });
+    // The record covers the inherited Events and the member's own.
+    let counted = member.is_none_or(|member| {
+        fork_seq.unwrap_or(0).checked_add(member.local_head) == Some(*event_count)
+    });
     // A member with withheld rows never publishes a plain result.
     let (result, claim) = match disclosure {
-        0 if row.3 != REDACTED_VIEWS => (SubjectExportResult::NotRecomputed, "exact"),
+        0 if row.3 != REDACTED_VIEWS => {
+            let checked = match member {
+                Some(member) => ancestors_checked(member, rows, events)?,
+                None => false,
+            };
+            let result = if checked {
+                SubjectExportResult::NotRecomputed
+            } else {
+                SubjectExportResult::AncestorsNotChecked
+            };
+            (result, "exact")
+        }
         1 => (
             SubjectExportResult::OnlyGatewayCanCheck,
             "exact_authoritative_with_redacted_views",
         ),
         _ => return None,
     };
-    let bytes = &record_bytes.0;
-    let stated: StatedRecord = ciborium::from_reader(bytes.as_slice()).ok()?;
-    let fork_seq = fork_points
-        .get(&row.2 .0)
-        .copied()
-        .unwrap_or(stated.fork_cut_seq);
     let replayed = encode(&(Fixed(timeline.0), event_count, Fixed(member_digest)));
     let closure = [
         &CLOSURE_MEMBERS.to_be_bytes()[..],
@@ -687,7 +772,8 @@ fn check_record(
         ),
         ("budget_digest", integers(inputs.budget_digest)),
     ]);
-    let agrees = bytes.len() <= MAX_RECORD_BYTES
+    let agrees = counted
+        && bytes.len() <= MAX_RECORD_BYTES
         && stated.plugin_versions.len() <= MAX_PLUGIN_VERSIONS
         && record_digest == digest_of(RECORD_DOMAIN, bytes)
         && *bytes == encode(&expected);

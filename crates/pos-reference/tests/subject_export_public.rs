@@ -276,6 +276,28 @@ fn every_case_of_the_encoder_has_its_outcome() -> TestResult {
 }
 
 #[test]
+fn a_parent_that_is_not_saved_or_has_no_bytes_is_named() -> TestResult {
+    let corpus: serde_json::Value = serde_json::from_str(CORPUS)?;
+    for name in ["plain: parent not saved", "plain: parent without bytes"] {
+        let case = corpus["cases"]
+            .as_array()
+            .ok_or("cases")?
+            .iter()
+            .find(|case| case["name"] == name)
+            .ok_or("case")?;
+        let directory = case_export(&corpus, case)?;
+        let passed = verify_saved_subject_export(directory.path(), &trusted()?)?;
+        assert_eq!(
+            passed.records[1].result,
+            SubjectExportResult::AncestorsNotChecked,
+            "{name}"
+        );
+        assert!(passed.summary().contains("; ancestors not checked\n"));
+    }
+    Ok(())
+}
+
+#[test]
 fn the_report_names_an_unknown_claim() {
     let mut unknown = report(false, &[]);
     unknown.replay_claim = 9;
@@ -290,9 +312,11 @@ fn a_members_directory_that_cannot_be_listed_fails() -> TestResult {
     let directory = Saved::load()?.write()?;
     let members = directory.path().join("members");
     fs::set_permissions(&members, fs::Permissions::from_mode(0o300))?;
+    // Root lists it all the same, so the condition does not arise there.
+    let unlistable = fs::read_dir(&members).is_err();
     let outcome = verify_saved_subject_export(directory.path(), &trusted()?);
     fs::set_permissions(&members, fs::Permissions::from_mode(0o700))?;
-    assert_eq!(outcome, Err(Failure::UnexpectedFile));
+    assert!(!unlistable || outcome == Err(Failure::UnexpectedFile));
     Ok(())
 }
 
@@ -301,7 +325,10 @@ fn a_member_that_was_not_saved_leaves_the_export_incomplete() -> TestResult {
     let mut saved = Saved::load()?;
     saved.members[1] = None;
     let partial = saved.check()??;
-    assert_eq!(partial, report(true, &[1]));
+    // Without the root's member its ancestors are unknown.
+    let mut expected = report(true, &[1]);
+    expected.records[0].result = SubjectExportResult::AncestorsNotChecked;
+    assert_eq!(partial, expected);
     assert!(!partial.is_complete());
     assert!(partial.summary().ends_with("\nnot completely checked"));
 
@@ -534,24 +561,6 @@ fn a_member_that_differs_from_the_manifest_fails() -> TestResult {
     Ok(())
 }
 
-/// The signed manifest, padded to `length` bytes by a mode profile ID.
-fn padded_manifest(length: usize) -> TestResult<Saved> {
-    let pad = |saved: &mut Saved, width: usize| -> TestResult {
-        saved.edit_manifest(|manifest| {
-            let binding = items(&mut items(&mut manifest[6])?[0])?;
-            binding[0] = Value::Text("m".repeat(width));
-            Ok(())
-        })?;
-        Ok(())
-    };
-    let mut saved = Saved::load()?;
-    pad(&mut saved, 200_000)?;
-    let width = 200_000 + length - saved.member(0)?.len();
-    pad(&mut saved, width)?;
-    assert_eq!(saved.member(0)?.len(), length);
-    Ok(saved)
-}
-
 #[test]
 fn members_are_read_up_to_their_bounds() -> TestResult {
     // A revision is in no record, so only the manifest binds its bytes.
@@ -561,8 +570,11 @@ fn members_are_read_up_to_their_bounds() -> TestResult {
     largest.members[4] = Some(vec![0; 8 * 1024 * 1024 + 1]);
     assert_eq!(largest.check()?, Err(Failure::MemberUnreadable(4)));
 
-    assert!(padded_manifest(256 * 1024)?.check()?.is_ok());
-    let mut manifest = padded_manifest(256 * 1024 + 1)?;
+    // No manifest can be as large as the bound, so only its read is checked.
+    let mut manifest = Saved::load()?;
+    manifest.members[0] = Some(vec![0; 256 * 1024]);
+    assert_eq!(manifest.check()?, Err(Failure::SignatureInvalid));
+    manifest.members[0] = Some(vec![0; 256 * 1024 + 1]);
     assert_eq!(manifest.check()?, Err(Failure::MemberUnreadable(0)));
     manifest.members[0] = None;
     assert_eq!(manifest.check()?, Err(Failure::MemberUnreadable(0)));

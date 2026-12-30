@@ -199,11 +199,18 @@ def build(
 ):
     """One export: its members, with the manifest first."""
     epf1 = epf1 or profile()
-    root_member = cbor(root_exe2 or ROOT_EXE2)
-    fork_member = cbor(fork_exe2 or FORK_EXE2)
+    root_exe2 = root_exe2 or ROOT_EXE2
+    fork_exe2 = fork_exe2 or FORK_EXE2
+    root_member = cbor(root_exe2)
+    fork_member = cbor(fork_exe2)
+    # A Fork point that is not a number is the member's own fault.
+    points = [
+        exe2[5] if len(exe2) > 5 and not isinstance(exe2[5], str) else 1
+        for exe2 in (root_exe2, fork_exe2)
+    ]
     fields = {
-        "root": fields_of(ROOT, counts[0], root_member, None, claims[0], epf1, licence),
-        "fork": fields_of(FORK, counts[1], fork_member, 1, claims[1], epf1, licence),
+        "root": fields_of(ROOT, counts[0], root_member, points[0], claims[0], epf1, licence),
+        "fork": fields_of(FORK, counts[1], fork_member, points[1], claims[1], epf1, licence),
     }
     for name, edit in (records or {}).items():
         edit(fields[name])
@@ -328,8 +335,8 @@ def set_field(name, field, value):
     return {name: edit}
 
 
-def bindings_of(epochs):
-    return [["m", bytes([0x72]) * 32, epoch] for epoch in epochs]
+def bindings_of(epochs, profile_id="m"):
+    return [[profile_id, bytes([0x72]) * 32, epoch] for epoch in epochs]
 
 
 # The signature file.
@@ -363,6 +370,14 @@ bad_manifest("bindings: epoch 0", bindings=bindings_of([0, 1]))
 bad_manifest("bindings: repeated epoch", bindings=bindings_of([2, 2]))
 bad_manifest("bindings: unordered epochs", bindings=bindings_of([3, 2]))
 bad_manifest("claim above the weakest row", claim=4)
+passes("bindings: a 64-byte profile ID", bindings=bindings_of([1], "a-0" + "z" * 61))
+for name, profile_id in [
+    ("empty", ""),
+    ("65-byte", "m" * 65),
+    ("upper-case", "M"),
+    ("underscored", "m_1"),
+]:
+    bad_manifest(f"bindings: {name} profile ID", bindings=bindings_of([1], profile_id))
 
 
 # Rows.
@@ -493,8 +508,9 @@ bad_records("record: plain result of a redacted member", disclosures=(0, 0),
             claims=("exact", "exact"))
 passes("record: commitment for a member without withheld rows", disclosures=(1, 1),
        claims=(REDACTED, REDACTED))
-passes("record: no Events", counts=(0, 2))
-bad_records("record: no limit for no Events", counts=(0, 2),
+EMPTY_EXE2 = ["EXE2", 1, ROOT, ACTOR, None, None, 0, []]
+passes("record: no Events", root_exe2=EMPTY_EXE2, counts=(0, 2))
+bad_records("record: no limit for no Events", root_exe2=EMPTY_EXE2, counts=(0, 2),
             records=set_field("root", "resource_limit", 0))
 
 
@@ -558,6 +574,83 @@ bad_records("member: another Timeline", fork_exe2=exe2(2, ABSENT))
 bad_records("member: Fork point not a number", fork_exe2=exe2(5, "1"))
 bad_records("member: a field missing", fork_exe2=FORK_EXE2[:7])
 passes("member: the Fork not saved", rows=change(1, unsaved=True))
+bad_records("member: parent without a Fork point", fork_exe2=exe2(5, None))
+bad_records("member: Fork point without a parent", fork_exe2=exe2(4, None))
+bad_records("member: a short parent ID", fork_exe2=exe2(4, ROOT[:15]))
+bad_records("member: head is not the row count", fork_exe2=exe2(6, 2), counts=(1, 3))
+bad_records("member: more Events than the history", counts=(1, 3))
+bad_records("member: fewer Events than the history", counts=(1, 1))
+
+
+# Plain results of a Fork. A withheld row is [1, local sequence, reason].
+def kept(position):
+    return event(position, b"kept")
+
+
+def withheld(position):
+    return [1, position, 1]
+
+
+def member(timeline, parent, fork_seq, events):
+    return ["EXE2", 1, timeline, ACTOR, parent, fork_seq, len(events), events]
+
+
+def plain_fork(
+    *, root=None, grand=None, parent=ROOT, fork_seq=1, rows=None, **changes
+):
+    """An export whose Fork publishes a plain result.
+
+    A `root` with withheld rows publishes a commitment. With `grand`, the
+    frozen row becomes a readable Timeline holding it.
+    """
+    root = root or member(ROOT, None, None, [kept(1)])
+    redacted = any(item[0] == 1 for item in root[7])
+
+    def table(items):
+        items[1].update(state=0, claim=0, evaluator=[0, 0, 1, 0, 0])
+        if redacted:
+            items[0].update(state=1, claim=1, evaluator=[0, 0, 1, 0, 1])
+        if grand:
+            items[2].update(state=0, claim=0, evaluator=[0, 0, 1, 0, 0], data=cbor(grand))
+        if rows:
+            rows(items)
+
+    inherited = (root[5] or 0) + root[6]
+    return {
+        "root_exe2": root,
+        "fork_exe2": member(FORK, parent, fork_seq, [kept(1)]),
+        "rows": table,
+        "counts": (inherited, fork_seq + 1),
+        "disclosures": (int(redacted), 0),
+        "claims": (REDACTED if redacted else "exact", "exact"),
+    } | changes
+
+
+passes("plain: a Fork", **plain_fork())
+passes("plain: a withheld row after the Fork point",
+       **plain_fork(root=member(ROOT, None, None, [kept(1), withheld(2)])))
+bad_records("plain: an inherited withheld row",
+            **plain_fork(root=member(ROOT, None, None, [withheld(1)])))
+bad_records("plain: a parent that is not listed", **plain_fork(parent=ABSENT))
+bad_records("plain: its own parent", **plain_fork(parent=FORK))
+passes("plain: parent without bytes", **plain_fork(parent=FROZEN))
+passes("plain: parent not saved", **plain_fork(rows=change(0, unsaved=True)))
+
+# The root forks the Timeline of the frozen row, so its rows start after it.
+MIDDLE = member(ROOT, FROZEN, 1, [withheld(1)])
+CLEAN = member(FROZEN, None, None, [kept(1)])
+passes("plain: a parent's withheld row after the Fork point",
+       **plain_fork(root=MIDDLE, grand=CLEAN, fork_seq=1))
+bad_records("plain: a parent's withheld row at the Fork point",
+            **plain_fork(root=MIDDLE, grand=CLEAN, fork_seq=2))
+FORKED = member(ROOT, FROZEN, 2, [kept(1)])
+TAIL = member(FROZEN, None, None, [kept(1), withheld(2)])
+passes("plain: a grandparent's withheld row after the Fork point",
+       **plain_fork(root=FORKED, grand=TAIL, fork_seq=1))
+bad_records("plain: a grandparent's withheld row at the Fork point",
+            **plain_fork(root=FORKED, grand=TAIL, fork_seq=2))
+bad_records("plain: an ancestor that is not an EXE2",
+            **plain_fork(root=FORKED, grand=["EXE1"] + CLEAN[1:]))
 
 base = build()
 corpus = {
