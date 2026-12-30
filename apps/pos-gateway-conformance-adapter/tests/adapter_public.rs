@@ -510,7 +510,10 @@ fn payloads_outside_the_grammar_are_payload_invalid_body() -> TestResult {
     let mut not_json = base.clone();
     not_json.payload = artifact(b"{".to_vec());
     assert_eq!(observation(&not_json)?, invalid, "not JSON");
-    for (label, rewrite) in grammar_violations().into_iter().chain(exchange_violations()) {
+    for (label, rewrite) in grammar_violations()
+        .into_iter()
+        .chain(exchange_violations())
+    {
         let attempt = with_payload(base.clone(), rewrite)?;
         assert_eq!(observation(&attempt)?, invalid, "{label}");
     }
