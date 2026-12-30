@@ -150,11 +150,18 @@ fieldset {
   margin: 0 0 1rem;
 }
 
-form {
+form,
+.starter-worlds {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 0.5rem;
   padding: 0 1rem 1rem;
+}
+
+.digest {
+  font-family: ui-monospace, monospace;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
 }
 
 fieldset {
