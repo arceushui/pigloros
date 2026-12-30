@@ -341,10 +341,10 @@ type SavedEvents = BTreeMap<[u8; 32], Option<EventsMember>>;
 
 /// What every record takes from the `EXP1` shared inputs.
 struct ReplayInputs {
-    profile_digest: [u8; 32],
-    budget_digest: [u8; 32],
-    policy_digest: [u8; 32],
-    licence_digest: [u8; 32],
+    profile: [u8; 32],
+    budget: [u8; 32],
+    policy: [u8; 32],
+    licence: [u8; 32],
 }
 
 impl Manifest {
@@ -676,10 +676,10 @@ fn replay_inputs((epf1, tps1, _, licence): &Shared) -> Option<ReplayInputs> {
         && *embedded == Value::from(profile_digest.to_vec())
         && !licence.0.is_empty();
     holds.then(|| ReplayInputs {
-        profile_digest,
-        budget_digest: digest_of(BUDGET_DOMAIN, &encode(&unsigned_fields[12])),
-        policy_digest: *blake3::hash(&tps1.0).as_bytes(),
-        licence_digest: *blake3::hash(&licence.0).as_bytes(),
+        profile: profile_digest,
+        budget: digest_of(BUDGET_DOMAIN, &encode(&unsigned_fields[12])),
+        policy: *blake3::hash(&tps1.0).as_bytes(),
+        licence: *blake3::hash(&licence.0).as_bytes(),
     })
 }
 
@@ -732,7 +732,7 @@ fn check_record(
         &[EXPORTED_TIMELINE_ROLE],
         &member_digest,
         &[LICENCE_ROLE],
-        &inputs.licence_digest,
+        &inputs.licence,
     ]
     .concat();
     let plugins = stated
@@ -750,10 +750,10 @@ fn check_record(
         ("network_enabled", Value::from(false)),
         ("reproducibility_class", Value::from("recorded_replay")),
         ("execution_profile", Value::from(REPLAY_PROFILE)),
-        ("execution_profile_digest", integers(inputs.profile_digest)),
+        ("execution_profile_digest", integers(inputs.profile)),
         (
             "trust_policy_snapshot_digest",
-            integers(inputs.policy_digest),
+            integers(inputs.policy),
         ),
         (
             "artifact_closure_digest",
@@ -770,7 +770,7 @@ fn check_record(
             "scheduler_digest",
             integers(digest_of(NO_SCHEDULER_DOMAIN, &[])),
         ),
-        ("budget_digest", integers(inputs.budget_digest)),
+        ("budget_digest", integers(inputs.budget)),
     ]);
     let agrees = counted
         && bytes.len() <= MAX_RECORD_BYTES
