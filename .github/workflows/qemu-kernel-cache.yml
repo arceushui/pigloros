@@ -1,0 +1,134 @@
+name: qemu-kernel-cache
+
+# Main publishes the signed kernel cache that the QEMU guest lanes fetch
+# whenever the kernel's inputs change. Release assets are never evicted, so no
+# scheduled refresh is needed. The publisher is apart from the lane that
+# ci.yml calls, so no pull request run carries its write permission.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/qemu-kernel-cache.yml
+      - deploy/nixos/**
+      - scripts/install-pinned-nix.sh
+      - scripts/qemu-kernel-cache.sh
+
+permissions:
+  contents: read
+
+# A main kernel build always finishes, so its cache is published.
+concurrency:
+  group: qemu-kernel-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Enforce the evidence workflow and producer pins
+        run: python scripts/check_qemu_closure_workflow_policy.py
+      - name: Test the evidence workflow policy
+        run: python scripts/test_check_qemu_closure_workflow_policy.py
+      - name: Test the evidence checker
+        run: python scripts/test_check_qemu_closure_evidence.py
+      - name: Test the independent timeout proof oracle
+        run: python scripts/test_qemu_timeout_proof.py
+      - name: Test the evidence producer
+        run: python scripts/test_qemu_closure_evidence_producer.py
+
+  # Builds the guest kernel once per kernel derivation on main, signs it with
+  # the main-only key and publishes it as a release asset for pull requests
+  # (scripts/qemu-kernel-cache.sh). The qemu-kernel-cache environment allows
+  # only main to deploy; that is a repository setting this workflow's policy
+  # oracle cannot read. Only this job may write the release.
+  kernel-cache:
+    name: kernel cache
+    needs: policy
+    environment: qemu-kernel-cache
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x86_64
+            runner: ubuntu-24.04
+          - architecture: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 345
+    env:
+      EVIDENCE_ARCHITECTURE: ${{ matrix.architecture }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reclaim unused SDK headroom
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          printf 'CI SDK headroom before (bytes)\n'
+          df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          printf 'CI SDK headroom before (inodes)\n'
+          df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          ci_root_device="$(stat -c '%d' -- /)"
+          for ci_sdk_path in /usr/local/lib/android/sdk /usr/share/dotnet/sdk; do
+            if [[ ! -e "${ci_sdk_path}" && ! -L "${ci_sdk_path}" ]]; then
+              printf 'CI SDK absent: %s\n' "${ci_sdk_path}"
+              continue
+            fi
+            printf 'CI SDK candidate: %s\n' "${ci_sdk_path}"
+            test -d "${ci_sdk_path}"
+            test ! -L "${ci_sdk_path}"
+            test "$(readlink -e -- "${ci_sdk_path}")" = "${ci_sdk_path}"
+            ci_sdk_device="$(stat -c '%d' -- "${ci_sdk_path}")"
+            printf 'CI SDK device: %s root=%s sdk=%s\n' "${ci_sdk_path}" "${ci_root_device}" "${ci_sdk_device}"
+            test "${ci_sdk_device}" = "${ci_root_device}"
+            sudo rm -rf --one-file-system -- "${ci_sdk_path}"
+            printf 'CI SDK removed: %s\n' "${ci_sdk_path}"
+          done
+          printf 'CI SDK headroom after (bytes)\n'
+          df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          printf 'CI SDK headroom after (inodes)\n'
+          df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+      - name: Install the hash-pinned Nix release
+        run: bash scripts/install-pinned-nix.sh
+      # A full download, so a hit is verified: an asset that is not intact and
+      # signed by the trusted key fails this job on main until it is deleted.
+      - name: Fetch the published kernel
+        id: kernel-fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/qemu-kernel-cache.sh fetch "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache" >>"${GITHUB_OUTPUT}"
+      - name: Verify the published kernel
+        if: ${{ steps.kernel-fetch.outputs.hit == 'true' }}
+        run: bash scripts/qemu-kernel-cache.sh verify "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"
+      - name: Build the kernel
+        if: ${{ steps.kernel-fetch.outputs.hit != 'true' }}
+        run: bash scripts/qemu-kernel-cache.sh build "${EVIDENCE_ARCHITECTURE}"
+      - name: Sign the kernel
+        if: ${{ steps.kernel-fetch.outputs.hit != 'true' }}
+        env:
+          QEMU_KERNEL_CACHE_SIGNING_KEY: ${{ secrets.QEMU_KERNEL_CACHE_SIGNING_KEY }}
+        run: bash scripts/qemu-kernel-cache.sh export "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"
+      - name: Publish the signed kernel
+        if: ${{ steps.kernel-fetch.outputs.hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/qemu-kernel-cache.sh publish "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"
+      # Every run, so a failed deletion is retried on the next one.
+      - name: Prune week-old kernel assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/qemu-kernel-cache.sh prune "${EVIDENCE_ARCHITECTURE}"

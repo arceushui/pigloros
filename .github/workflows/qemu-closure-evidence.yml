@@ -9,25 +9,14 @@ name: qemu-closure-evidence
 
 on:
   workflow_call:
-  # Main publishes the signed kernel cache that pull requests fetch whenever
-  # the kernel's inputs change. Release assets are never evicted, so no
-  # scheduled refresh is needed.
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/qemu-closure-evidence.yml
-      - deploy/nixos/**
-      - scripts/install-pinned-nix.sh
-      - scripts/qemu-kernel-cache.sh
 
 permissions:
   contents: read
 
 concurrency:
   group: qemu-closure-evidence-${{ github.ref }}
-  # A newer push supersedes a pull request run; a main kernel build always
-  # finishes, so its cache is published.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push supersedes a pull request run.
+  cancel-in-progress: true
 
 env:
   RUSTUP_AUTO_INSTALL: "0"
@@ -78,8 +67,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - &sdk-headroom
-        name: Reclaim unused SDK headroom
+      - name: Reclaim unused SDK headroom
         if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
@@ -177,7 +165,7 @@ jobs:
   verdict:
     name: evidence verdict
     needs: [policy, evidence]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -209,66 +197,3 @@ jobs:
         run: bash scripts/install-pinned-nix.sh
       - name: Sign, verify and import a throwaway path
         run: bash scripts/qemu-kernel-cache.sh selftest "${RUNNER_TEMP}/qemu-kernel-cache-selftest"
-
-  # Builds the guest kernel once per kernel derivation on main, signs it with
-  # the main-only key and publishes it as a release asset for pull requests
-  # (scripts/qemu-kernel-cache.sh). The qemu-kernel-cache environment allows
-  # only main to deploy; that is a repository setting this workflow's policy
-  # oracle cannot read. Only this job may write the release.
-  kernel-cache:
-    name: kernel cache
-    needs: policy
-    if: ${{ github.event_name != 'pull_request' }}
-    environment: qemu-kernel-cache
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - architecture: x86_64
-            runner: ubuntu-24.04
-          - architecture: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 345
-    env:
-      EVIDENCE_ARCHITECTURE: ${{ matrix.architecture }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - *sdk-headroom
-      - name: Install the hash-pinned Nix release
-        run: bash scripts/install-pinned-nix.sh
-      # A full download, so a hit is verified: an asset that is not intact and
-      # signed by the trusted key fails this job on main until it is deleted.
-      - name: Fetch the published kernel
-        id: kernel-fetch
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/qemu-kernel-cache.sh fetch "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache" >>"${GITHUB_OUTPUT}"
-      - name: Verify the published kernel
-        if: ${{ steps.kernel-fetch.outputs.hit == 'true' }}
-        run: bash scripts/qemu-kernel-cache.sh verify "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"
-      - name: Build the kernel
-        if: ${{ steps.kernel-fetch.outputs.hit != 'true' }}
-        run: bash scripts/qemu-kernel-cache.sh build "${EVIDENCE_ARCHITECTURE}"
-      - name: Sign the kernel
-        if: ${{ steps.kernel-fetch.outputs.hit != 'true' }}
-        env:
-          QEMU_KERNEL_CACHE_SIGNING_KEY: ${{ secrets.QEMU_KERNEL_CACHE_SIGNING_KEY }}
-        run: bash scripts/qemu-kernel-cache.sh export "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"
-      - name: Publish the signed kernel
-        if: ${{ steps.kernel-fetch.outputs.hit != 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/qemu-kernel-cache.sh publish "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"
-      # Every run, so a failed deletion is retried on the next one.
-      - name: Prune week-old kernel assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/qemu-kernel-cache.sh prune "${EVIDENCE_ARCHITECTURE}"

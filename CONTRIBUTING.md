@@ -216,9 +216,11 @@ not build evidence. Each lane ends with an `evidence verdict` job, which fails a
 full run whose evidence did not succeed. Check names start with the lane's name,
 for example `qemu-closure-evidence / evidence (x86_64)`.
 
-The lanes keep their other triggers. The plugin conformance and
-non-interference lanes also run daily and on request. The closure lane runs on
-a push to `main` that changes the kernel's inputs, to publish the kernel cache.
+The plugin conformance and non-interference lanes also run daily and on
+request. The closure lane runs only from `ci.yml`. The separate
+`qemu-kernel-cache` workflow publishes the signed kernel on a push to `main`
+that changes the kernel's inputs, after the closure lane's policy checks. It is
+the only part with write permission, which no pull request run gets.
 
 ### Pushes to `main` that the merge queue already tested
 

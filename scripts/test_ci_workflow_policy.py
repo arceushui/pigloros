@@ -4929,23 +4929,26 @@ class QemuGuestLaneTests(unittest.TestCase):
                     "if": "${{ github.event_name == 'pull_request' && "
                           f"needs.ci_change_scope.outputs.{key} != 'false' }}}}",
                     "uses": f"./.github/workflows/{lane}.yml",
-                    "permissions": {
-                        "contents": "write" if lane == "qemu-closure-evidence" else "read"},
+                    "permissions": {"contents": "read"},
                 })
                 self.assertIn(lane, self.needs)
 
     def test_every_caller_grants_what_its_called_jobs_ask(self) -> None:
         self.assertEqual(ungranted_permissions(self.workflow), [])
         narrowed = copy.deepcopy(self.workflow)
-        narrowed["jobs"]["qemu-closure-evidence"]["permissions"] = {"contents": "read"}
-        self.assertEqual(ungranted_permissions(narrowed),
-                         ["qemu-closure-evidence/kernel-cache: contents: write"])
-        # Only the main kernel publisher, which no pull request runs, uses it.
-        closure = load_workflow(ROOT / ".github/workflows/qemu-closure-evidence.yml")
-        self.assertEqual(closure["permissions"], {"contents": "read"})
-        self.assertEqual(
-            {job_id: job.get("if") for job_id, job in closure["jobs"].items() if "permissions" in job},
-            {"kernel-cache": "${{ github.event_name != 'pull_request' }}"})
+        narrowed["jobs"]["qemu-closure-evidence"]["permissions"] = {}
+        self.assertIn("qemu-closure-evidence/evidence: contents: read",
+                      ungranted_permissions(narrowed))
+
+    def test_no_guest_lane_asks_for_more_than_read(self) -> None:
+        read_only = {"contents": "read"}
+        for lane in QEMU_LANES:
+            called = load_workflow(ROOT / ".github/workflows" / f"{lane}.yml")
+            with self.subTest(lane=lane):
+                self.assertEqual(self.jobs[lane]["permissions"], read_only)
+                self.assertEqual(called["permissions"], read_only)
+                for job_id, job in called["jobs"].items():
+                    self.assertEqual(job.get("permissions", read_only), read_only, job_id)
 
     def resolve_scopes(self, *, plugin: str = "false", non_interference: str = "false",
                        closure: str = "false", changed: str = "12", number: str = "848",
@@ -5084,8 +5087,7 @@ class QemuGuestLaneTests(unittest.TestCase):
                 self.assertEqual(called["jobs"]["verdict"], {
                     "name": "evidence verdict",
                     "needs": ["policy", "evidence"],
-                    "if": "${{ !cancelled() && github.event_name == 'pull_request' }}"
-                          if lane == "qemu-closure-evidence" else "${{ !cancelled() }}",
+                    "if": "${{ !cancelled() }}",
                     "runs-on": "ubuntu-24.04",
                     "timeout-minutes": 5,
                     "steps": [QEMU_VERDICT_STEP],

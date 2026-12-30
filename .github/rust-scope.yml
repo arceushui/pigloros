@@ -198,6 +198,7 @@ qemu_closure:
   - .github/workflows/qemu-closure-evidence.yml
   - .github/workflows/ci.yml
   - .github/rust-scope.yml
+  - .github/workflows/qemu-kernel-cache.yml
   - deploy/nixos/**
   # The production sysctl drop-in the guest installs.
   - deploy/sysctl.d/**
