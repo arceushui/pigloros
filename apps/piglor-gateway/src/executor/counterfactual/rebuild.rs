@@ -66,6 +66,19 @@ fn read_replay_claim(payload: &[u8]) -> HostClaimV1 {
     )
 }
 
+/// Count a claim that has no member to restore.
+fn restore_unrun(
+    quota: &mut CounterfactualQuotaV1,
+    claim_event_id: Ulid,
+    claim: &HostClaimV1,
+    marked: bool,
+) {
+    match claim {
+        HostClaimV1::Replay(Some(record)) => quota.restore_replay(claim_event_id, record, marked),
+        _ => quota.restore_corrupt(claim_event_id),
+    }
+}
+
 fn rebuild_claim(claim: &ClassifiedClaimV1) -> Option<RebuildClaimV1> {
     match &claim.claim {
         HostClaimV1::Readable(record) => {
@@ -177,12 +190,7 @@ impl ClassifiedClaimV1 {
                 let ended = self.ended_members(record, ended_members)?;
                 quota.restore_claim(self.claim_event_id, record, &ended, self.marker.is_some());
             }
-            HostClaimV1::Corrupt | HostClaimV1::Replay(None) => {
-                quota.restore_corrupt(self.claim_event_id);
-            }
-            HostClaimV1::Replay(Some(record)) => {
-                quota.restore_replay(self.claim_event_id, record, self.marker.is_some());
-            }
+            unrun => restore_unrun(quota, self.claim_event_id, unrun, self.marker.is_some()),
         }
         Ok(())
     }

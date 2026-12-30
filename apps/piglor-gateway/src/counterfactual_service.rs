@@ -701,6 +701,15 @@ async fn prepare(
     Ok(RebuiltCounterfactualV1 { worker })
 }
 
+/// One pass of a new worker, and whether it settled, for a test that drives it
+/// by hand.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) async fn pass_once(gateway: &Gateway) -> bool {
+    let pass = WorkerV1::new(gateway, true, Arc::default()).pass().await;
+    pass == PassV1::Settled
+}
+
 /// Rebuild and spawn at once, for a test that runs no Local erasure driver.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

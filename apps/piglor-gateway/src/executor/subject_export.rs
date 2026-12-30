@@ -1913,14 +1913,7 @@ fn rebuild_subject_export(
     let mut budget = export_budget(limits, now);
     let members = rebuild_export_members(host, stored, &mut budget, limits)
         .map_err(|error| export_rebuild_failure(error, limits))?;
-    let produced_under = export_produced_under(
-        host.gateway_mode_binding(),
-        &stored.claim.produced_under_epochs,
-    )?;
-    #[cfg(target_os = "linux")]
-    let records = export_built_records(host, stored, &members)?;
-    #[cfg(not(target_os = "linux"))]
-    let records: Option<ExportBuiltRecordsV1> = None;
+    let (produced_under, records) = export_manifest_inputs(host, stored, &members)?;
     let manifest = export_manifest(stored, produced_under, &members, records.as_ref());
     evaluate_export_manifest_v2(&manifest)
         .ok()
@@ -1933,6 +1926,23 @@ fn rebuild_subject_export(
             records,
         })
         .ok_or(SubjectExportFailureV1::Internal)
+}
+
+/// The bindings the export was produced under and, on Linux, its records.
+fn export_manifest_inputs(
+    host: &mut ErasureExecutionHostV1,
+    stored: &StoredExportV1,
+    members: &[BuiltExportMemberV1],
+) -> ExportResult<(Vec<GatewayModeBindingRecordV1>, Option<ExportBuiltRecordsV1>)> {
+    let produced_under = export_produced_under(
+        host.gateway_mode_binding(),
+        &stored.claim.produced_under_epochs,
+    )?;
+    #[cfg(target_os = "linux")]
+    let records = export_built_records(host, stored, members)?;
+    #[cfg(not(target_os = "linux"))]
+    let records: Option<ExportBuiltRecordsV1> = None;
+    Ok((produced_under, records))
 }
 
 /// The `EXM2` of the rebuilt `members` and, in an export with a seal, of its

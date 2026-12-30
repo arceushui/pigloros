@@ -214,6 +214,17 @@ pub(crate) enum ReplayTrustV1 {
     Revoked,
 }
 
+#[cfg(target_os = "linux")]
+impl ReplayTrustV1 {
+    /// The admitted release, when the Replay profile is installed.
+    pub(crate) fn into_release(self) -> Option<ExportReplayReleaseV1> {
+        match self {
+            Self::Installed(installed) => Some(installed.release),
+            _ => None,
+        }
+    }
+}
+
 /// The installed-profile port of ADR-140 P31.
 ///
 /// [`crate::installed_profiles`] implements it over the release table. A

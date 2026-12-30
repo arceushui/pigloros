@@ -496,10 +496,8 @@ impl DeploymentProfilesV1 {
 
     /// The answer of the installed Replay row, when it is admitted at `now`.
     fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
-        match self.replay_trust_at(now) {
-            Some(ReplayTrustV1::Installed(installed)) => Some(installed.release),
-            _ => None,
-        }
+        self.replay_trust_at(now)
+            .and_then(ReplayTrustV1::into_release)
     }
 }
 

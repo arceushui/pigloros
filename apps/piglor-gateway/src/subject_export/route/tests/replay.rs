@@ -32,6 +32,7 @@ use crate::{
     installed_profiles::tests::{
         revoke_digest, Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE,
     },
+    counterfactual_service::pass_once,
     replay::worker::GatewayReplayHandlerV1,
 };
 
@@ -394,7 +395,7 @@ async fn a_replay_of_an_own_export_is_admitted_run_and_read() {
         (&waiting["state"], &waiting["generation"]),
         (&json!("admitted"), &json!(1))
     );
-    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
+    assert!(pass_once(gateway).await);
     let done = read(app, &id).await.json();
     assert_eq!(
         (&done["state"], &done["generation"], &done["failure"]),
