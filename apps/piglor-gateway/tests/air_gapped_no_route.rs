@@ -359,6 +359,7 @@ fn loopback() -> GatewayServeCompositionV1 {
         ledger_source: None,
         network_grants: std::collections::BTreeSet::new(),
         listed_hosts: std::collections::BTreeSet::new(),
+        bundle: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/air_gapped_closure")),
     }
 }
 
@@ -433,6 +434,11 @@ fn the_air_gapped_mode_is_refused_where_a_network_capability_is_held() -> TestRe
             .starts_with("air-gapped-no-route refused"),
         "{refusal}"
     );
-    verify_gateway_serve_composition_v1(GatewayModeProfileIdV1::Local, &loopback())?;
+    // Local takes no bundle.
+    let local = GatewayServeCompositionV1 {
+        bundle: None,
+        ..loopback()
+    };
+    verify_gateway_serve_composition_v1(GatewayModeProfileIdV1::Local, &local)?;
     Ok(())
 }

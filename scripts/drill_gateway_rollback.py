@@ -182,15 +182,18 @@ class KeyedHost:
             bundle_key,
         )
         bundle_root = output.split("public-key ")[1].split()[0]
+        # A release trust credential refuses the repository's public test keys.
+        operator_seed = self.secrets / "operator.seed"
+        operator_seed.write_text(f"{os.urandom(32).hex()}\n", encoding="ascii")
         valid_through = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
         genesis_digest = self.sign(
             "trust-snapshot",
-            *("--operator-key", keys_drill.OPERATOR_SEED),
+            *("--operator-key", operator_seed),
             *("--bundle-root", f"{BUNDLE_ROOT}={bundle_root}"),
             *("--policy-id", "pigloros-local", "--epoch", "1"),
             *("--valid-through", valid_through, "--out", genesis),
         )
-        operator = self.sign("public-key", "--key", keys_drill.OPERATOR_SEED)
+        operator = self.sign("public-key", "--key", operator_seed)
         return (
             'policy_id = "pigloros-local"\n'
             f'operator_public_key = "{operator}"\n'

@@ -73,6 +73,9 @@ The reason is in the journal, mostly on a line that starts with `Error:`.
 | `no active export signing key`, `not the store's active export signing key`, `the export signer credential ...`, or the unit can't load `pigloros.gateway-export-signer` | Make the seed if the host has none, and register it with `piglor-gateway-export-signer-provision.service` ([export signing key](../apps/piglor-gateway/README.md#export-signing-key)). If registration refuses the seed because it was registered before, make a new seed first. Then start |
 | `authority record is unreadable or conflicts` | [Restore](#restore) |
 | `air-gapped-no-route refused` | The unit was changed. Install the shipped Air-Gapped unit again |
+| `the Air-Gapped mode requires --bundle <folder>` | The unit was changed, or is older than the program. Install the Air-Gapped unit of the program's release |
+| `only the Air-Gapped mode accepts --bundle` | A Local unit was changed. Install the shipped unit again |
+| `the Air-Gapped bundle closure is refused: <path>: <reason>` | `/usr/share/pigloros/closure` is missing or changed. Put back the closure of the program's release, then check it with `piglor-gateway verify-bundle /usr/share/pigloros/closure` |
 | `the database is newer than this program`, or `the database was not made by this version of the program` | Nothing was written, and this release can't convert the database. Install the program that made it, or [restore](#restore) a backup that this program made |
 
 On a host with [resident keys](resident-keys-operator-guide.md), the key file can stop a start too.
@@ -171,7 +174,7 @@ cut short leaves the old one for the next run to keep:
 systemctl stop piglor-gateway \
   && piglor-gateway-database back-up /mnt/backup/gateway \
   && install -D -m 0755 /usr/bin/piglor-gateway /root/previous/piglor-gateway \
-  && rm -rf /root/previous/units && mkdir /root/previous/units \
+  && rm -rf /root/previous/units /root/previous/closure && mkdir /root/previous/units \
   && cp -a /etc/systemd/system/piglor-gateway* /etc/systemd/journald@pigloros.conf /root/previous/units/ \
   && sha256sum /root/previous/piglor-gateway \
   && install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway.new \
@@ -180,6 +183,31 @@ systemctl stop piglor-gateway \
 
 If it stopped part way, don't go on: fix the cause and run it all again. Don't run it again after it
 has succeeded: it would keep the new program and units as the previous ones.
+
+On an Air-Gapped host the program and the closure always move together. Next, from the new
+[release folder](../apps/piglor-gateway/README.md#release-bundle), which holds `closure`, check the
+new closure, keep the old one and put the new one in its place:
+
+```bash
+ls /usr/share/pigloros/closure/manifest.json \
+  && rm -rf /usr/share/pigloros/closure.new \
+  && cp -r closure /usr/share/pigloros/closure.new \
+  && chmod -R u=rwX,go=rX /usr/share/pigloros/closure.new \
+  && /usr/bin/piglor-gateway verify-bundle /usr/share/pigloros/closure.new \
+  && rm -rf /root/previous/closure \
+  && cp -a /usr/share/pigloros/closure /root/previous/closure \
+  && rm -rf /usr/share/pigloros/closure.old \
+  && mv /usr/share/pigloros/closure /usr/share/pigloros/closure.old \
+  && mv /usr/share/pigloros/closure.new /usr/share/pigloros/closure \
+  && rm -rf /usr/share/pigloros/closure.old
+```
+
+If it stops at `ls` and `/usr/share/pigloros/closure.new` is there, an earlier run moved the old
+closure away and didn't finish: run `mv /usr/share/pigloros/closure.new /usr/share/pigloros/closure`.
+A host that never had a closure has none to keep:
+[install it](../apps/piglor-gateway/README.md#release-bundle) instead.
+Don't run the block again after it has succeeded: it would keep the new closure as the previous
+one.
 
 If the release changes unit files, install them now and run `systemctl daemon-reload`. Then start
 and check health (on an Air-Gapped host with [its command](#start-stop-is-it-healthy)):
@@ -193,7 +221,8 @@ If it doesn't answer, read the journal. If it says `the database was not made by
 program`, the new program can't take the database over. Nothing was written: run
 `systemctl stop piglor-gateway`,
 `install -o root -g root -m 0755 /root/previous/piglor-gateway /usr/bin/piglor-gateway`,
-put the old unit files back as under [Roll back](#roll-back) if you changed any, and start.
+put the old unit files back as under [Roll back](#roll-back) if you changed any, on an Air-Gapped
+host put the old closure back with its command there, and start.
 
 Write the old digest and the backup's name on the [record sheet](#record-sheet).
 `piglor-gateway version` can print the same text for two different builds, so go by the digest.
@@ -377,6 +406,19 @@ ls /root/previous/units/piglor-gateway.service \
   && cp -a /root/previous/units/journald@pigloros.conf /etc/systemd/ \
   && systemctl daemon-reload
 ```
+
+On an Air-Gapped host also put the previous closure back: an older program doesn't go with a
+newer closure.
+
+```bash
+ls /root/previous/closure/manifest.json \
+  && rm -rf /usr/share/pigloros/closure /usr/share/pigloros/closure.new \
+  && cp -a /root/previous/closure /usr/share/pigloros/closure
+```
+
+**Rolling back may not bring Air-Gapped availability back.** The trust state is never set back. If
+the current trust policy has revoked the older program's execution profile, or asks for a newer
+version of it, the older program's Air-Gapped profiles stay uninstalled.
 
 Then restore while the newer program is still installed, so that the saved copy of the present
 database records the program that served it. Put the previous program back and start. For

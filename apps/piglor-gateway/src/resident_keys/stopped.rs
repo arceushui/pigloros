@@ -50,11 +50,11 @@ pub(super) fn open_database(
 ) -> Result<(GatewayModeStoreLockV1, SqliteStore), ResidentCommandErrorV1> {
     existing_database(database)?;
     GatewayModeStoreLockV1::shared(database)
-        .map_err(lock_refusal)
+        .map_err(|error| lock_refusal(&error))
         .and_then(|lock| {
             let mut store = SqliteStore::open(database)
                 .map_err(GatewayModeErrorV1::from_open)
-                .map_err(lock_refusal)?;
+                .map_err(|error| lock_refusal(&error))?;
             let attached = attach_offline_writer_v1(&mut store).ok();
             attached
                 .map(|_| (lock, store))
@@ -63,9 +63,9 @@ pub(super) fn open_database(
 }
 
 /// A database of another store version keeps its own message.
-const fn lock_refusal(error: GatewayModeErrorV1) -> ResidentCommandErrorV1 {
+const fn lock_refusal(error: &GatewayModeErrorV1) -> ResidentCommandErrorV1 {
     match error {
-        GatewayModeErrorV1::StoreVersion(refusal) => ResidentCommandErrorV1::StoreVersion(refusal),
+        GatewayModeErrorV1::StoreVersion(refusal) => ResidentCommandErrorV1::StoreVersion(*refusal),
         _ => ResidentCommandErrorV1::Database,
     }
 }

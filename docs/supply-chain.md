@@ -211,6 +211,13 @@ compatibility fixtures must:
 2. ship the `third-party-notices` artifact from the same commit with the
    release.
 
+### Gateway release bundle
+
+`scripts/package_gateway.py` puts the same workspace-scope `third-party-notices`
+artifact into the bundle's `closure/notices/`, so the notices also cover the
+reference evaluator the closure holds. The ci `reference-evaluator-release` job
+assembles and verifies the bundle and publishes nothing outside the run.
+
 ### Gateway image
 
 The `piglor-gateway` image ships the same bundle (#798) at
