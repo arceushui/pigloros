@@ -8,27 +8,19 @@ and their id.
 
 Not everything this guide needs can be downloaded yet:
 
-- **No release package of the Gateway exists.** Someone has to build the `piglor-gateway` program
-  from the source code and give it to you with the `deploy/systemd` folder.
+- **No release of the Gateway is published.** `scripts/package_gateway.py` makes the release folder,
+  and CI makes one in its runs and keeps it for a short time. Someone has to give you one. It holds
+  `piglor-gateway`, the `systemd` folder, the `closure` folder that an Air-Gapped host needs, and
+  `SHA256SUMS`.
 - **The web package is not published either.** Someone has to assemble it. It holds `bin/pos`,
-  `systemd/`, `client/`, the licence notices, an SBOM and `SHA256SUMS`.
-- **The web client in this version is a test page**, not the Workbench that the use guide
-  describes. The test page only creates one Scenario Room and reads it back. It takes its two ids
-  from the address:
-  `http://localhost:8081/#actor=<person id>&governance=<governance_record_id>`. Step 2 writes both:
-  the person id is in `/root/setup/person-id.txt`, and `governance_record_id` is a line of
-  `/root/setup/local-principal.toml`.
-- **The signing tool has to be built from the source code** too. See
+  `systemd/`, `desktop/`, `client/`, the licence notices, an SBOM and `SHA256SUMS`.
+- **The signing tool has to be built from the source code.** See
   [For the person who signs](#for-the-person-who-signs).
 
-Once you have those files, you need no source code, no database tool and no repair by hand.
+Once you have those files, the host needs no source code, no database tool and no repair by hand.
 
-Two more limits:
-
-- **Decision Previews and simulated actions are off** in a normal install. See
-  [Decision Previews](#decision-previews).
-- **In Air-Gapped mode, no way for a person's browser to reach the web client is shipped.** See
-  [Air-Gapped mode](#air-gapped-mode).
+One more limit: **Decision Previews, simulated actions, Forks and their evidence are off** in a
+normal install. See [Decision Previews](#decision-previews).
 
 ## What you need
 
@@ -36,9 +28,13 @@ Two more limits:
   virtual TPM counts) and `curl`. You work as root.
 - A second computer that keeps the signing keys. They never go to the host.
 - In one directory on the host, for example `/root/import`:
-  - the program `piglor-gateway`;
-  - the files and folders inside `deploy/systemd`;
+  - the program `piglor-gateway`, from the release folder;
+  - the files and folders inside the release folder's `systemd` folder;
+  - the release folder's `closure` folder, for an Air-Gapped host;
   - the web package, in a folder named `web`.
+- Before you copy them, check the release folder from inside it:
+  `sha256sum --quiet --check SHA256SUMS`. This finds a damaged copy. It does not prove who made the
+  files.
 
 Run every command below in that directory, after `umask 077`.
 
@@ -70,14 +66,23 @@ Then install the serve unit of your mode. For Local:
 install -o root -g root -m 0644 piglor-gateway.service /etc/systemd/system/
 ```
 
-For Air-Gapped, which also puts the web server into the Gateway's private network:
+For Air-Gapped, which also puts the web server into the Gateway's private network and installs the
+closure that the Gateway checks at every start:
 
 ```bash
 install -o root -g root -m 0644 air-gapped/piglor-gateway.service /etc/systemd/system/
+install -d -o root -g root -m 0755 /usr/share/pigloros
+rm -rf /usr/share/pigloros/closure
+cp -r closure /usr/share/pigloros/closure
+chmod -R u=rwX,go=rX /usr/share/pigloros/closure
+piglor-gateway verify-bundle /usr/share/pigloros/closure
 install -d -o root -g root -m 0755 /etc/systemd/system/piglor-web.service.d
 install -o root -g root -m 0644 web/systemd/piglor-web.service.d/air-gapped.conf \
   /etc/systemd/system/piglor-web.service.d/air-gapped.conf
 ```
+
+`verify-bundle` prints the digest of the closure. Compare it with the one that whoever gave you the
+release folder states.
 
 ## 2. Make the setup documents
 
@@ -239,8 +244,10 @@ Check health as in step 3.
 
 ## 6. Switch on resident keys
 
-These keys protect what the person writes and the purposes of their consents. Without them the
-Gateway refuses to save a Preference or an OptionSpec, and no consent is recorded. Once they are on, the Gateway no longer starts without the erasure setup.
+These keys protect what the person writes and does, and the purposes of their consents. Without them
+the Gateway refuses to save a Scenario Room, a Preference, an OptionSpec or anything else of the
+person's, and no consent is recorded. Once they are on, the Gateway no longer starts without the
+erasure setup.
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -292,8 +299,80 @@ On a Local host, check that the web server reaches the Gateway:
 curl --fail http://localhost:8081/health
 ```
 
-The person opens `http://localhost:8081/` **in a browser on the host itself**. The web server
-listens on the loopback addresses only. Give them the id in `/root/setup/person-id.txt`.
+The web server listens on the loopback addresses only, so the person uses **a browser on the host
+itself**. Give them the id in `/root/setup/person-id.txt`, and set up their icon as below.
+
+## 9. Desktop, browser and icon
+
+The person then opens PiglorOS with an icon and types no command. Run these commands as root, in the
+directory with `web`, after `umask 022`. `<user>` is the account the person signs in to the desktop
+with.
+
+Steps 1 and 2 download packages, so **do them while the host still has its network adapter**.
+
+1. Add Mozilla's package repository and prefer it, so that `firefox` is not Ubuntu's snap package.
+   The key is trusted only after it is checked: if the block stops at `test`, add nothing and find
+   out why.
+
+   ```bash
+   (
+     key=$(mktemp)
+     trap 'rm -f "$key"' EXIT
+     wget -qO "$key" https://packages.mozilla.org/apt/repo-signing-key.gpg &&
+     test "$(gpg --show-keys --with-colons "$key" |
+       awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')" \
+       = 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3 &&
+     install -D -m 0644 "$key" /etc/apt/keyrings/packages.mozilla.org.asc &&
+     echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+       > /etc/apt/sources.list.d/mozilla.list &&
+     printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
+       > /etc/apt/preferences.d/mozilla
+   )
+   ```
+
+2. Remove the snap browser if there is one, then install the desktop and the browser. Then
+   `snap list firefox` must find nothing, and `apt-cache policy firefox` must show
+   `packages.mozilla.org`:
+
+   ```bash
+   if snap list firefox >/dev/null 2>&1; then snap remove --purge firefox; fi
+   apt-get update
+   apt-get install --allow-downgrades ubuntu-desktop-minimal firefox acl python3
+   ```
+
+3. Install the browser's settings, on both kinds of host:
+
+   ```bash
+   install -D -m 0644 web/desktop/firefox-policies.json /etc/firefox/policies/policies.json
+   ```
+
+4. **Local host.** The icon opens the browser in the person's own session:
+
+   ```bash
+   runuser -u <user> -- sh -c 'mkdir -p "$1" && cat > "$1/pigloros.desktop" &&
+     chmod 0755 "$1/pigloros.desktop"' sh /home/<user>/Desktop < web/desktop/pigloros-local.desktop
+   ```
+
+5. **Air-Gapped host.** The icon starts the browser inside the Gateway's network. Each person who
+   uses it has a browser account of their own, `piglor-browser-<user id>`:
+
+   ```bash
+   uid=$(id -u <user>)
+   id "piglor-browser-$uid" >/dev/null 2>&1 ||
+     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "piglor-browser-$uid"
+   groupadd --system --force piglor-client
+   usermod -a -G piglor-client <user>
+   install -m 0644 web/systemd/piglor-browser@.service web/systemd/piglor-browser-open@.service \
+     /etc/systemd/system/
+   install -m 0755 web/desktop/piglor-open-client web/desktop/piglor-browser-socket \
+     web/desktop/piglor-copy-downloads /usr/bin/
+   install -m 0644 web/desktop/49-piglor-client.rules /etc/polkit-1/rules.d/
+   runuser -u <user> -- sh -c 'mkdir -p "$1" && cat > "$1/pigloros.desktop" &&
+     chmod 0755 "$1/pigloros.desktop"' sh /home/<user>/Desktop < web/desktop/pigloros-air-gapped.desktop
+   systemctl daemon-reload
+   ```
+
+6. Sign in as `<user>`, right-click the icon and choose **Allow Launching**, once.
 
 ## Air-Gapped mode
 
@@ -306,12 +385,24 @@ nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.ser
   curl --fail http://localhost:8081/health
 ```
 
-No supported way to run a person's browser inside that network is shipped yet.
+The person's browser gets into that network only through the icon of
+[step 9](#9-desktop-browser-and-icon). It needs a Wayland session whose socket is `wayland-0`
+(`echo $WAYLAND_DISPLAY`). The browser runs as a user of its own, and of the host's sockets it
+reaches that session's compositor and no other. What the person copies can be pasted into it. It
+closes when the Gateway stops. After a start, the person opens the icon again.
+
+The browser keeps its profile and downloads in `/var/lib/piglor-browser/<user id>`. It can put links
+there, so never copy from it as root. To give the person the files they downloaded, such as export
+members, run this as root with a folder that does not exist yet:
+
+```bash
+piglor-copy-downloads <user> /home/<user>/piglor-downloads
+```
 
 To carry files to the host, use a small disk that never holds a private key or a seed: only the
-program, `deploy/systemd`, the web package, the trust record, `release-trust.toml` and the signed
-bundle file. Note each file's `sha256sum` before, attach the disk read-only with
-`mount -o ro,nosuid,nodev,noexec`, and compare the values after copying.
+release folder's archive and its `.sha256`, the web package, these guides, the trust record,
+`release-trust.toml` and the signed bundle file. Note each file's `sha256sum` before, attach the
+disk read-only with `mount -o ro,nosuid,nodev,noexec`, and compare the values after copying.
 
 To take `local-erasure-bundle.elb1` off the host for signing, attach such a disk and mount it
 without `ro` (`-o nosuid,nodev,noexec`). Copy the file, compare the `sha256sum` of both copies,
@@ -323,8 +414,9 @@ with). Do not put them on the transfer disk.
 
 ## Decision Previews
 
-A normal install refuses to make a Decision Preview, so the person cannot send a simulated action
-either. The client then says "This Gateway is not set up to do this."
+A normal install refuses to make a Decision Preview, so the person can't send a simulated action,
+compare Forks or read evidence either. The client then says "This Gateway is not set up to do
+this." Rooms, Preferences, options, export, taking back consent and erasure work without previews.
 
 They work only on a **Local** host, and only with a `piglor-gateway` that was built with a release
 profile table. None is published. Ask whoever built your program. If it has a table, your trust
@@ -343,7 +435,8 @@ journalctl --namespace=pigloros -u piglor-gateway.service
 ```
 
 The journal says whether registration is active, and if not, why. Delete the file and restart to
-turn it off. An Air-Gapped Gateway cannot make previews yet.
+turn it off. An Air-Gapped Gateway cannot make previews yet, so it has no simulated actions, Forks
+or evidence.
 
 For the simulated action the person is asked for two numbers: the catalogue version is `1`, and
 the World Tick is any whole number, such as `1`.
