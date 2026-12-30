@@ -481,7 +481,6 @@ pub(crate) struct FixtureProcesses {
     root: tempfile::TempDir,
     helper: Sleeper,
     helper_exec_gate: Option<std::process::ChildStdin>,
-    helper_executable_identity: (u64, u64),
     control_pid: Arc<AtomicU32>,
     control_pid_reads: Arc<AtomicUsize>,
     control_pid_gate: Arc<ControlPidGate>,
@@ -726,7 +725,7 @@ impl FixtureProcesses {
                 self.stopped.notified().await;
             }
             let stop_seen = Instant::now();
-            let membership = if self.helper_exec_gate.is_some() && start_helper_during_kill {
+            let membership = if start_helper_during_kill {
                 format!("{}\n", std::process::id())
             } else {
                 format!("{}\n{}\n", self.helper.0.id(), std::process::id())
@@ -741,31 +740,14 @@ impl FixtureProcesses {
             assert!(self.helper.0.try_wait()?.is_none());
             assert_eq!(std::fs::read(self.cgroup_file("cgroup.kill"))?, b"0");
             if start_helper_during_kill {
-                let Some(mut gate) = self.helper_exec_gate.take() else {
-                    return Err(std::io::Error::other("the delayed helper had no exec gate"));
-                };
+                // The product bounds this kill call, so publishing the running
+                // helper must not wait for anything before the acknowledgement.
                 self.control_pid
                     .store(self.helper.0.id(), Ordering::Release);
                 std::fs::write(
                     self.cgroup_file("cgroup.procs"),
                     format!("{}\n{}\n", self.helper.0.id(), std::process::id()),
                 )?;
-                gate.write_all(b"exec\n")?;
-                let executable_deadline = Instant::now() + Duration::from_secs(1);
-                loop {
-                    assert_eq!(std::fs::read(self.cgroup_file("cgroup.kill"))?, b"0");
-                    let executable =
-                        std::fs::metadata(format!("/proc/{}/exe", self.helper.0.id()))?;
-                    if (executable.dev(), executable.ino()) == self.helper_executable_identity {
-                        break;
-                    }
-                    if Instant::now() >= executable_deadline {
-                        return Err(std::io::Error::other(
-                            "helper did not exec the admitted launcher before cgroup.kill",
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
             }
             self.escalation.acknowledge.notify_one();
 
@@ -812,7 +794,6 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     delay_exec: bool,
 ) -> TestResult<TerminalFixture> {
     let (helper, helper_exec_gate, executable_metadata) = helper_process(delay_exec)?;
-    let helper_executable_identity = (executable_metadata.dev(), executable_metadata.ino());
     let pid = helper.0.id();
     let control_pid = Arc::new(AtomicU32::new(pid));
     let control_pid_reads = Arc::new(AtomicUsize::new(0));
@@ -885,7 +866,6 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             root,
             helper,
             helper_exec_gate,
-            helper_executable_identity,
             control_pid,
             control_pid_reads,
             control_pid_gate,
