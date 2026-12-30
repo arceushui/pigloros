@@ -8,7 +8,6 @@
 
 use std::{
     io::Write as _,
-    num::NonZeroU64,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -21,6 +20,7 @@ use pos_time::counterfactual::dependency_graph::{
 
 use super::lab::{fork_timeline, lab, stored_claim, LabV1, PlanV1, TestResult};
 use crate::{
+    counterfactual_service::SUFFIX_TICK_BUDGET,
     executor::counterfactual::{
         claim_ports::GatewayClaimRunV1,
         claim_records::ParentCheckV1,
@@ -133,7 +133,7 @@ async fn run_member(lab: &LabV1, size: SizeV1) -> TestResult<TimesV1> {
         max_nodes: MAX_DEPENDENCY_GRAPH_NODES_V1,
         max_edges: MAX_DEPENDENCY_GRAPH_EDGES_V1,
     };
-    let setup = lab.setup(1, NonZeroU64::MIN.saturating_add(15), bounds);
+    let setup = lab.setup(1, SUFFIX_TICK_BUDGET, bounds);
     let mut ports = GatewayClaimRunV1::new(&lab.gateway, claim, ParentCheckV1::Skip, setup);
     let mut member = ports.member_ports(0);
     drop(ports);
