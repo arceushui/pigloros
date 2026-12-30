@@ -1,16 +1,19 @@
 //! Export seals, `EXP1` and the manifest signature on a bound in-memory host.
 
 use pos_conformance::draft_execution_profile_bytes_v1;
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
-use pos_core::{subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1, Seq};
+use pos_core::{
+    subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, Seq,
+};
 use pos_runtime::{
     decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
     encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
     export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
-    subject_export_claim_key_v1, ExportClaimTimelineV1, ExportClaimV2, ExportExpectedFormV1,
-    ExportManifestRowV1, ExportReplayRecordsV1, SubjectExportClassV1, SubjectExportMemberFactV1,
-    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    subject_export_claim_key_v1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV2,
+    ExportExpectedFormV1, ExportManifestRowV1, ExportReplayRecordsV1, SubjectExportClassV1,
+    SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 
 use super::super::tests::{
@@ -349,7 +352,18 @@ fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1)
 fn a_claim_of_too_many_members_takes_no_seal() {
     let actor = EntityId::new();
     let member = export_built_member(TimelineId::new());
-    let pinned = |count: usize| {
+    let pinned = |count: usize, revisions: u64| {
+        let revisions = (1..=revisions)
+            .filter_map(NonZeroU64::new)
+            .map(|revision| ExportClaimRevisionV1 {
+                key: GatewayRevisionKeyV1::new(
+                    GatewayRevisionKindV1::Preference,
+                    [3; 16],
+                    revision,
+                ),
+                available_at_creation: true,
+            })
+            .collect();
         let timelines = (0..count)
             .map(|_| ExportClaimTimelineV1 {
                 timeline_id: TimelineId::new(),
@@ -357,12 +371,14 @@ fn a_claim_of_too_many_members_takes_no_seal() {
                 available_at_creation: true,
             })
             .collect();
-        claim_of(actor, timelines, Vec::new())
+        claim_of(actor, timelines, revisions)
     };
     let built = [member];
-    assert!(export_can_seal(&pinned(1_022), &built));
-    assert!(!export_can_seal(&pinned(1_023), &built));
-    assert!(!export_can_seal(&pinned(1), &[]));
+    assert!(export_can_seal(&pinned(1_022, 0), &built));
+    assert!(export_can_seal(&pinned(1_021, 1), &built));
+    assert!(!export_can_seal(&pinned(1_023, 0), &built));
+    assert!(!export_can_seal(&pinned(1_022, 1), &built));
+    assert!(!export_can_seal(&pinned(1, 0), &[]));
 }
 
 /// A readable `events` member of `timeline_id`.

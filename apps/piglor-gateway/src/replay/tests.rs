@@ -23,11 +23,15 @@ use crate::{
     decision_preview::{tests::store_path, InstalledProfilesV1, ReplayReleaseV1, ReplayTrustV1},
     executor::{
         counterfactual::{
+            claim_records::RESULT_EVENT_TYPE,
             host::scan_requests,
             quota::{CounterfactualQuotaV1, QuotaLimitsV1},
             read_models::CounterfactualReadErrorV1,
             rebuild::HostClassificationV1,
-            records::{replay::ReplayOutcomeV1, MemberStateV1},
+            records::{
+                replay::{ReplayOutcomeV1, ReplayResultRecordV1},
+                MemberStateV1,
+            },
             replay::{
                 append_replay_result,
                 run::{give_up_replay, replay_failed, run_replay, ReplayRunV1, ReplayStepV1},
@@ -364,6 +368,31 @@ fn a_second_result_is_damage_on_both_stores() {
         }
         assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
         assert_eq!(give_up_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
+        assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
+    }
+}
+
+/// A result of the claim's entity that the claim did not cause does not bind
+/// it.
+#[test]
+fn a_result_the_claim_did_not_cause_is_damage_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let record = ReplayResultRecordV1 {
+            claim_event_id: run.replay.claim_event_id,
+            outcome: replay_failed("input-changed", false),
+        };
+        append_export_event(
+            &mut lab.host,
+            TimelineId::from_ulid(run.replay.claim.request_content_ref.timeline_id),
+            run.replay.entity,
+            RESULT_EVENT_TYPE,
+            record.to_payload().must(),
+        );
+        assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
         assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
     }
 }
