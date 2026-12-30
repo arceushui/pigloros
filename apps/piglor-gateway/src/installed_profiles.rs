@@ -61,6 +61,24 @@ pub(crate) enum InstallErrorV1 {
     Refused(&'static str, TrustPolicyRegistryErrorV1),
 }
 
+/// Whether `error` refused the Replay tuple without saying anything lasting of
+/// it: the trust state did not let the policy be asked.
+fn defers_replay(error: &InstallErrorV1) -> bool {
+    use TrustPolicyRegistryErrorV1 as Refusal;
+    matches!(
+        error,
+        InstallErrorV1::Refused(profile_id, refusal)
+            if *profile_id == ExecutionProfileRowV1::ReplayLocal.profile_id()
+                && !matches!(
+                    refusal,
+                    Refusal::Revoked
+                        | Refusal::UnsupportedRoot
+                        | Refusal::UnsupportedVersion
+                        | Refusal::InvalidEpf1
+                )
+    )
+}
+
 /// One tuple's exact EPF1 bytes, reviewed source tree and signing claims.
 struct ClaimV1 {
     epf1: Vec<u8>,
@@ -305,25 +323,23 @@ fn replay_answer(
 /// answers; `None` when the trust state gives no answer.
 ///
 /// A policy that already revoked the release's Replay tuple `claim` at startup
-/// kept it from being installed, so it is checked here all the same.
+/// kept it from being installed, so it is checked here all the same. A policy
+/// that now admits a `deferred` tuple gives no answer: nothing installs it
+/// before a restart.
 fn uninstalled_replay_trust(
     registry: &DeploymentTrustPolicyRegistryV1,
     claim: Option<&ClaimV1>,
+    deferred: bool,
     now: SystemTime,
 ) -> Option<ReplayTrustV1> {
     let requests: Vec<_> = claim.into_iter().map(ClaimV1::request).collect();
     registry
         .verify_current_epf1s(&requests, now)
         .ok()
-        .map(|(current, verdicts)| {
-            if matches!(
-                verdicts.first(),
-                Some(Err(TrustPolicyRegistryErrorV1::Revoked))
-            ) {
-                ReplayTrustV1::Revoked
-            } else {
-                ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))
-            }
+        .and_then(|(current, verdicts)| match verdicts.first() {
+            Some(Err(TrustPolicyRegistryErrorV1::Revoked)) => Some(ReplayTrustV1::Revoked),
+            Some(Ok(_)) if deferred => None,
+            _ => Some(ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))),
         })
 }
 
@@ -336,6 +352,8 @@ pub(crate) struct DeploymentProfilesV1 {
     live: Option<ClaimV1>,
     /// The release's Replay tuple of the scope, installed or not.
     replay: Option<ClaimV1>,
+    /// Whether startup could not check that tuple; see [`defers_replay`].
+    replay_deferred: bool,
     /// The operator key of the scope's release anchor.
     operator_key: Option<[u8; 32]>,
 }
@@ -379,20 +397,19 @@ impl DeploymentProfilesV1 {
             .filter_map(|row| tuple_of(table, row).map(|tuple| (row, tuple)))
             .map(|(row, tuple)| install(&mut registry, current_tps1, (table, closure), row, tuple))
             .partition(Result::is_ok);
+        let refused: Vec<_> = failed.into_iter().filter_map(Result::err).collect();
         let profiles = Self {
             registry: Mutex::new(registry),
             installed: passed.into_iter().flatten().collect(),
             live: tuple_of(table, live).map(ClaimV1::of),
             replay: tuple_of(table, replay_row(scope)).map(ClaimV1::of),
+            replay_deferred: refused.iter().any(defers_replay),
             operator_key: table
                 .iter()
                 .find(|tuple| tuple.scope == scope)
                 .map(|tuple| tuple.operator_public_key),
         };
-        (
-            profiles,
-            failed.into_iter().filter_map(Result::err).collect(),
-        )
+        (profiles, refused)
     }
 
     /// Check `requests` against one read of the current trust policy, holding
@@ -459,7 +476,9 @@ impl DeploymentProfilesV1 {
             None
             | Some(Err(
                 Refusal::UnsupportedRoot | Refusal::UnsupportedVersion | Refusal::InvalidEpf1,
-            )) => uninstalled_replay_trust(&registry, self.replay.as_ref(), now),
+            )) => {
+                uninstalled_replay_trust(&registry, self.replay.as_ref(), self.replay_deferred, now)
+            }
             Some(Err(_)) => None,
         }
     }

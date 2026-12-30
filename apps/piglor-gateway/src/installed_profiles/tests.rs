@@ -880,6 +880,32 @@ fn a_successor_committed_during_composition_installs_nothing() -> TestResult {
     Ok(())
 }
 
+/// A Replay tuple startup could not check gives a Replay no answer once the
+/// policy reads as valid; one the policy refused stays not installed.
+#[test]
+fn only_a_refusal_by_the_policy_makes_the_replay_profile_absent() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let tuples = deployment.tuples(&[Row::ReplayLocal]);
+    let (registry, current) = open_trust_state(&tuples, &deployment.path(), LOCAL)?;
+    deployment.advance(|_| {})?;
+    let (stale, _) = DeploymentProfilesV1::install_all(registry, &current, &tuples, LOCAL, None);
+    assert!(stale.installed.is_empty());
+    assert!(stale.replay_trust().is_none());
+
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let digest = deployment.digest(Row::ReplayLocal);
+    deployment.advance(|successor| raise_minimum(successor, digest))?;
+    let (refused, _) = deployment.compose(&deployment.tuples(&[Row::ReplayLocal]), None);
+    let refused = refused.ok_or("nothing was composed")?;
+    deployment.restore()?;
+    let current = stored_tps1(&deployment)?;
+    assert!(matches!(
+        refused.replay_trust(),
+        Some(ReplayTrustV1::NotInstalled(Some(tps1))) if tps1 == current
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
