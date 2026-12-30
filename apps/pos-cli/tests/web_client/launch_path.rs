@@ -1,6 +1,7 @@
-//! Both Wave 9 clients against one kind of host, one with person keys, through the recording
-//! proxy, in Local and in Air-Gapped mode. The offline checker judges each transcript, and the
-//! two canonical outcomes must be equal.
+//! Both Wave 9 clients against one kind of host, through the recording proxy.
+//!
+//! The host has person keys, and runs in Local and in Air-Gapped mode. The offline checker judges
+//! each transcript, and the two canonical outcomes must be equal.
 //!
 //! A host keeps its trust state and its key file under fixed paths. So each client's host runs
 //! in a child of the test, with mounts of its own over `/var/lib` and `/run`. It needs
@@ -305,16 +306,16 @@ fn command_line_transcript(
     let mut command = in_private_state(test, COMMAND_LINE, true, setup)?;
     let mut running = Running::start(&mut command)?;
     let serving = announced(&mut running.output, SERVING)?;
-    let text = |name: &str| -> TestResult<String> {
+    let field = |name: &str| -> TestResult<String> {
         Ok(serving[name].as_str().ok_or("a string")?.to_owned())
     };
     drive_the_command_line(
         mode,
         &ServedHost {
             process: serving["process"].as_u64().ok_or("a process id")?,
-            address: text("address")?,
-            person: text("person")?,
-            governance: text("governance")?,
+            address: field("address")?,
+            person: field("person")?,
+            governance: field("governance")?,
         },
     )?;
     running.transcript()
@@ -824,6 +825,7 @@ fn listen_with_profiles(
         // The driver gives the Gateway its resident keys, and both run as long as the runtime.
         let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
         drop(rebuilt.spawn(&driver));
+        drop(rebuilt);
         drop(driver);
         gateway_app(address, gateway, Arc::clone(&seen))
     };

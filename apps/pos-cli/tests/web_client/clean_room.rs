@@ -85,7 +85,7 @@ struct Served {
 }
 
 /// What the client and the test need to know of the served host.
-pub(super) struct ServedHost {
+pub struct ServedHost {
     pub(super) process: u64,
     pub(super) address: String,
     pub(super) person: String,
@@ -178,7 +178,7 @@ fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
 }
 
 /// The client as a user of this host runs it.
-pub(super) struct Cli {
+pub struct Cli {
     /// Input files the test writes; the client can only read them.
     inputs: tempfile::TempDir,
     /// The only folder the client can write.
@@ -190,7 +190,7 @@ pub(super) struct Cli {
 }
 
 /// One run of the client.
-pub(super) struct Ran {
+pub struct Ran {
     code: Option<i32>,
     lines: usize,
     pub(super) documents: Vec<Value>,
@@ -417,7 +417,7 @@ fn walkthrough(cli: &Cli) -> TestResult {
 }
 
 /// The one consent that permits an export, as the Session lists it.
-pub(super) fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String> {
+pub fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String> {
     assert_eq!(cli.data(&["host", "health"])?["ok"], true);
     let session = cli.data(&["session", "show"])?;
     let name = match mode {
