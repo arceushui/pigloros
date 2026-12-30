@@ -229,7 +229,11 @@ impl crate::Gateway {
         self.decision_previews
             .installed
             .as_ref()
-            .and_then(|profiles| profiles.replay_release().zip(profiles.replay_operator_key()))
+            .and_then(|profiles| {
+                profiles
+                    .replay_release()
+                    .zip(profiles.replay_operator_key())
+            })
     }
 
     /// What the installed release answers for a replayable export.

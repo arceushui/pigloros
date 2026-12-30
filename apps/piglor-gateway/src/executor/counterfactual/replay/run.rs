@@ -10,9 +10,9 @@ use pos_conformance::{
     },
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, ExecutionProfileV1, ExportReplayErrorV1,
     ExportReplayInputV1, ExportResultDisclosureV1, ProfileSupportStatusV1, ReproManifestV1,
-    ReproVerificationRequestV1, ReproducibilityClassV1, TrustPolicySnapshotV1,
-    TrustRootStatusV1, TrustSignatureStatusV1, TrustSnapshotContinuityV1,
-    VerificationPreflightEvidenceV1, VerificationPreflightInputV1,
+    ReproVerificationRequestV1, ReproducibilityClassV1, TrustPolicySnapshotV1, TrustRootStatusV1,
+    TrustSignatureStatusV1, TrustSnapshotContinuityV1, VerificationPreflightEvidenceV1,
+    VerificationPreflightInputV1,
 };
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
@@ -26,9 +26,7 @@ use pos_runtime::{
     SubjectExportClassV1,
 };
 
-use super::{
-    append_replay_result, replay_records, ReplayInputErrorV1, StoredReplayV1,
-};
+use super::{append_replay_result, replay_records, ReplayInputErrorV1, StoredReplayV1};
 use crate::{
     executor::{
         counterfactual::{
@@ -147,10 +145,7 @@ fn history_failure(error: &ExportReadErrorV1) -> Verdict {
 }
 
 /// End a claim whose steps kept failing: its result, if it has one, stays.
-pub(crate) fn give_up_replay(
-    host: &mut ErasureExecutionHostV1,
-    run: &ReplayRunV1,
-) -> ReplayStepV1 {
+pub(crate) fn give_up_replay(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayStepV1 {
     record_unavailable(host, run).map_or_else(|step| step, ReplayStepV1::Recorded)
 }
 

@@ -80,10 +80,7 @@ pub(crate) type StoredResultV1 = (ReplayResultRecordV1, Vec<u8>);
 
 /// The one result of a claim among the Events of its root; a record that does
 /// not bind the claim, and a second one, are `Err`.
-fn replay_result(
-    events: &[Event],
-    replay: &StoredReplayV1,
-) -> Result<Option<StoredResultV1>, ()> {
+fn replay_result(events: &[Event], replay: &StoredReplayV1) -> Result<Option<StoredResultV1>, ()> {
     let cause = EventId::from_ulid(replay.claim_event_id);
     let mut found = events.iter().filter(|event| {
         event.event_type.as_str() == RESULT_EVENT_TYPE
