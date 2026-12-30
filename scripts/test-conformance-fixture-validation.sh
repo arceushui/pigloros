@@ -225,6 +225,7 @@ case_authorization_that_is_no_consent_listing() {
 text|"Bearer abcdefghijklmnop"
 foreign-id|[{"consent_refs": ["abcdefghijklmnop"], "subject": "preview"}]
 extra-member|[{"consent_refs": [], "subject": "preview", "value": "abcdefghijklmnop"}]
+free-subject|[{"consent_refs": [], "subject": "correct-horse-battery-staple"}]
 VALUES
 }
 

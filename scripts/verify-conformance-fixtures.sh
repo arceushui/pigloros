@@ -797,11 +797,11 @@ json_secret_query='
   # The evidence answer of a Decision Preview names, under "authorization", the consents each
   # subject rests on: ids only. Anything else under that name is still a secret.
   def consent_id:
-    type == "string" and test("^([0-7][0-9A-HJKMNP-TV-Z]{25}|[{]consent[}])$");
+    type == "string" and test("^([0-7][0-9A-HJKMNP-TV-Z]{25}|[{]consent[}])\\z");
   def consent_listing:
     type == "array" and length > 0 and all(.[];
       type == "object" and keys == ["consent_refs", "subject"] and
-      (.subject | type == "string" and test("^[a-z][a-z-]*$")) and
+      (.subject == "preview" or .subject == "ensemble" or .subject == "fork") and
       (.consent_refs | type == "array" and all(.[]; consent_id)));
   def contains_secret:
     if type == "object" then

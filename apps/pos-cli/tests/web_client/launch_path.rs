@@ -1,4 +1,4 @@
-//! Both Wave 9 clients against one kind of host, through the recording proxy.
+//! Both launch clients against one kind of host, through the recording proxy.
 //!
 //! The host has person keys, and runs in Local and in Air-Gapped mode. The offline checker judges
 //! each transcript, and the two canonical outcomes must be equal.

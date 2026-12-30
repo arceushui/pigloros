@@ -789,7 +789,7 @@ async fn exchange_all(
 mod tests {
     use super::{
         answer, bind_mode, compose, entity, fixture_principal, keyed_gateway, provision_phase,
-        settled, store_host, AnswerV2, ScratchStore, Slots,
+        settled, store_host, AnswerV2, ScratchStore, Slots, WAIT_LIMIT,
     };
     use crate::subject::keyed_fixture::KeyedGatewayV1;
     use crate::subject::payload::{CaptureV2, CompositionV2, ExchangeV2};
@@ -875,6 +875,35 @@ mod tests {
             );
             drop(store);
         }
+        Ok(())
+    }
+
+    /// Each waiting sub-case gets the whole [`WAIT_LIMIT`], so the case's watchdog has to
+    /// stay above it, and a second waiting sub-case would need a larger watchdog.
+    #[test]
+    fn the_wait_limit_stays_below_the_watchdog_of_the_one_waiting_sub_case() -> TestResult {
+        let provider: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/conformance/providers/gateway-client-conformance/provider.json"
+        ))?;
+        let watchdog = provider
+            .pointer("/fixture_contracts/positive/watchdog_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("the positive case has no watchdog")?;
+        assert!(WAIT_LIMIT < Duration::from_millis(watchdog));
+        let input: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/conformance/inputs/gateway-client-conformance/positive.json"
+        ))?;
+        let waiting = input["subcases"]
+            .as_array()
+            .ok_or("the positive case has no sub-cases")?
+            .iter()
+            .filter(|subcase| {
+                subcase["exchanges"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|exchange| exchange.get("until").is_some()))
+            })
+            .count();
+        assert_eq!(waiting, 1);
         Ok(())
     }
 
