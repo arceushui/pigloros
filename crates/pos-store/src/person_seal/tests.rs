@@ -889,14 +889,14 @@ fn reads_the_recorded_owner<S: SealingStoreV1>(
 ) -> TestResult {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     store.bind_erasure_gate(Arc::clone(&gate))?;
-    let owner = EntityId::new();
-    let (owned, _) = owned_root(store, owner)?;
+    let person = EntityId::new();
+    let (owned, _) = owned_root(store, person)?;
     let unowned = store.create_timeline("clear")?.id();
     let permit = gate.host_timeline_read_permit();
-    assert_eq!(read(store, &permit, owned)?, Some(owner));
+    assert_eq!(read(store, &permit, owned)?, Some(person));
     assert_eq!(read(store, &permit, unowned)?, None);
     gate.freeze_timeline_for_test(owned);
-    assert_eq!(read(store, &permit, owned)?, Some(owner));
+    assert_eq!(read(store, &permit, owned)?, Some(person));
     Ok(())
 }
 
