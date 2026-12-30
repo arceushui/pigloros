@@ -539,10 +539,10 @@ fn refused(step: &ReplayStepV1) -> (String, Option<SafeErrorCodeV1>) {
 fn other_release(
     installed: &ReplayReleaseV1,
     change: fn(&mut ExportReplayReleaseV1),
-) -> Option<ReplayTrustV1> {
+) -> ReplayTrustV1 {
     let mut installed = installed.clone();
     change(&mut installed.release);
-    Some(ReplayTrustV1::Installed(installed))
+    ReplayTrustV1::Installed(installed)
 }
 
 /// The trust state after a change, from the installed one.
@@ -560,11 +560,11 @@ fn a_changed_release_refuses_a_waiting_replay_without_reading_on_both_stores() {
     };
     let cases: [(TrustChange, (String, Option<SafeErrorCodeV1>)); 4] = [
         (
-            |installed| other_release(installed, |release| release.evaluator_digest = [0; 32]),
+            |installed| Some(other_release(installed, |release| release.evaluator_digest = [0; 32])),
             unsupported(),
         ),
         (
-            |installed| other_release(installed, |release| release.epf1.push(0)),
+            |installed| Some(other_release(installed, |release| release.epf1.push(0))),
             unsupported(),
         ),
         (|_| Some(ReplayTrustV1::NotInstalled(None)), unsupported()),
