@@ -2309,6 +2309,24 @@ mod tests {
     }
 
     #[test]
+    fn the_world_source_bundle_holds_the_world_reducer() {
+        let expected = [
+            (
+                "src/lib.rs",
+                include_bytes!("../../../plugins/world/src/lib.rs").as_slice(),
+            ),
+            (
+                "src/reducer.rs",
+                include_bytes!("../../../plugins/world/src/reducer.rs").as_slice(),
+            ),
+        ];
+        assert_eq!(
+            OutputPolicySourceV1::World.descriptor().source_files,
+            expected
+        );
+    }
+
+    #[test]
     fn policy_source_descriptors_bind_native_types_and_event_types() {
         let plugin = FixturePlugin {
             id: PluginId::new(),

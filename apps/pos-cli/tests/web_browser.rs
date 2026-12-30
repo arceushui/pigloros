@@ -28,6 +28,8 @@ pub mod rules;
 mod sources;
 #[path = "web_client/starter_worlds.rs"]
 mod starter_worlds;
+#[path = "web_client/transcript_proxy.rs"]
+pub mod transcript_proxy;
 
 use std::{
     collections::BTreeSet,

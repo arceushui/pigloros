@@ -33,6 +33,7 @@ pub use non_interference_report::{
 
 pub mod adapter_transport;
 pub mod bounded_input;
+pub mod client_transcript;
 pub mod evaluator;
 pub mod evaluator_build_identity;
 pub mod evaluator_domain;
@@ -61,6 +62,7 @@ pub mod selector;
 #[doc(hidden)]
 pub mod selector_protocol;
 pub mod signed_bundle;
+pub mod subject_export;
 
 // Unit tests reuse the public integration corpus. Keeping this test-only module
 // reachable at the crate boundary preserves the integration helper's ordinary
