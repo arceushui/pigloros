@@ -1,0 +1,158 @@
+{
+  "header": {
+    "schema_version": 1,
+    "template_id": "housing-zoning-reform",
+    "source_kind": "starter-template",
+    "template_digest": "f6a2881281d0862b6bedd9e0129a6c26acbeb6dc012d76a1fb88ff8106fef365"
+  },
+  "body": {
+    "required_plugins": [
+      "gateway-world-actions",
+      "society-area-a",
+      "society-area-b",
+      "society-area-c"
+    ],
+    "preference_template": {
+      "schema_version": 1,
+      "weights": [
+        {
+          "dimension": "housing_affordability",
+          "weight_micro": 850000
+        },
+        {
+          "dimension": "neighborhood_cohesion",
+          "weight_micro": 650000
+        },
+        {
+          "dimension": "transit_access",
+          "weight_micro": 550000
+        },
+        {
+          "dimension": "displacement_risk",
+          "weight_micro": -700000
+        }
+      ]
+    },
+    "option_spec_templates": [
+      {
+        "schema_version": 1,
+        "options": [
+          {
+            "key": "infill-corridor",
+            "label": "Mixed-use transit corridor infill",
+            "tags": [
+              "housing_affordability",
+              "transit_access"
+            ],
+            "lean_hint_micro": 200000,
+            "coordinates": {
+              "x_micro": 1200000,
+              "z_micro": 400000
+            }
+          },
+          {
+            "key": "inclusionary-overlay",
+            "label": "Inclusionary housing overlay with tenant support",
+            "tags": [
+              "housing_affordability",
+              "neighborhood_cohesion",
+              "transit_access"
+            ],
+            "lean_hint_micro": 100000,
+            "coordinates": {
+              "x_micro": 500000,
+              "z_micro": -600000
+            }
+          },
+          {
+            "key": "status-quo-zoning",
+            "label": "Keep existing single-family zoning cap",
+            "tags": [
+              "neighborhood_cohesion",
+              "displacement_risk"
+            ],
+            "coordinates": {
+              "x_micro": -800000,
+              "z_micro": 200000
+            }
+          }
+        ]
+      }
+    ],
+    "scenario_room_template": {
+      "descriptor": {
+        "schema_version": 1,
+        "tick_duration_ms": 100,
+        "max_ticks": 600,
+        "scheduler_seed": "1111111111111111111111111111111111111111111111111111111111111111",
+        "scheduler_policy": 0,
+        "intervention_policy": 1,
+        "plugins": [
+          {
+            "plugin_id": "gateway-world-actions",
+            "version": "$ADMITTED_PLUGIN_VERSION:gateway-world-actions"
+          },
+          {
+            "plugin_id": "society-area-a",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-a"
+          },
+          {
+            "plugin_id": "society-area-b",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-b"
+          },
+          {
+            "plugin_id": "society-area-c",
+            "version": "$ADMITTED_PLUGIN_VERSION:society-area-c"
+          }
+        ],
+        "rules": [
+          {
+            "rule_id": "gateway-world-actions.nudge.scale",
+            "value_micro": 250000
+          },
+          {
+            "rule_id": "society-area-a.housing.supply_shift",
+            "value_micro": 400000
+          },
+          {
+            "rule_id": "society-area-b.opinion.civic_sensitivity",
+            "value_micro": 500000
+          },
+          {
+            "rule_id": "society-area-c.economy.rent_elasticity",
+            "value_micro": -350000
+          }
+        ],
+        "participants": [
+          {
+            "entity_id": "$ACTOR_ENTITY_ID",
+            "kind": "persona"
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DH0VS00001",
+            "kind": "society"
+          }
+        ],
+        "initial_conditions": [
+          {
+            "entity_id": "01JC0STARTERW0R1DH0VS00001",
+            "dimension": "trust",
+            "value_micro": 620000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DH0VS00001",
+            "dimension": "opinion",
+            "value_micro": 540000
+          },
+          {
+            "entity_id": "01JC0STARTERW0R1DH0VS00001",
+            "dimension": "economy",
+            "value_micro": 480000
+          }
+        ],
+        "governance_ref": "$GOVERNANCE_REF",
+        "privacy_export_ref": "$CONSENT_REF"
+      }
+    }
+  }
+}
