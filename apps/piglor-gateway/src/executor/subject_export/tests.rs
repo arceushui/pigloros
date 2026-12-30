@@ -215,7 +215,7 @@ pub(crate) fn read_export_page(
 }
 
 /// The bytes of member `index` of `export_id` as `actor` reads it.
-pub(super) fn member_bytes_of(
+pub(crate) fn member_bytes_of(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     export_id: EventId,
