@@ -51,7 +51,9 @@ use crate::{
         tests::{replace_signing_root, revoke_digest, revoke_signing_key, Deployment, Row, LOCAL},
         DeploymentProfilesV1,
     },
-    mode_profile::{migrate_gateway_mode_v1, test_bound_host, GatewayModeProfileIdV1},
+    mode_profile::{
+        attach_offline_writer_v1, migrate_gateway_mode_v1, test_bound_host, GatewayModeProfileIdV1,
+    },
 };
 
 const CLAIMS: [RequestedClaimV1; 2] = [
@@ -767,6 +769,8 @@ fn a_tampered_withheld_event_is_an_invalid_manifest() {
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )
     .must();
+    // As a serve does, or every write is refused as stale.
+    attach_offline_writer_v1(lab.host.gateway_mode_binding()).must();
     lab.host.assign_test_person_key(lab.actor).must();
     assert_eq!(
         refused(&run_replay(&mut lab.host, &run)),
