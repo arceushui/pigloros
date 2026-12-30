@@ -1554,45 +1554,6 @@ def timeline_events(slot: str, page: dict, query: str = "") -> Exchange:
     return keyed_get(f"/v1/timelines/{slot}/events{query}", page)
 
 
-def keyed_evidence() -> Exchange:
-    """The evidence of the preview before any Fork: its consent, its claim and the four room
-    Plugins, each with the capability-set hash of the one Event type it owns."""
-    plugins = [
-        {
-            "capability_set_hash": capability_set_hash(plugin["plugin_id"]).hex(),
-            "may_write": [KEYED_OWNED[plugin["plugin_id"]]],
-            "plugin_id": plugin["plugin_id"],
-            "release_digest": None,
-            "trust_state": "admitted",
-            "version": plugin["version"],
-        }
-        for plugin in keyed_plugins()
-    ]
-    body = {
-        "authorization": [{"consent_refs": ["{consent}"], "subject": "preview"}],
-        "availability": AVAILABLE,
-        "calibration": {"reason": "no-resolved-predictions", "status": "unavailable"},
-        "claims": {"counterfactual_claim": None, "replay_claim": "exact"},
-        "ensemble_id": None,
-        "execution_profile": INSTALLED,
-        "forks": [],
-        "generation": 2,
-        "id": "{preview}",
-        "knowledge": [],
-        "knowledge_next_cursor": None,
-        "mode_profile": LOCAL_MODE_PROFILE,
-        "next_cursor": None,
-        "plugin_metadata": "disclosure-only",
-        "plugins": plugins,
-        "preview_id": "{preview}",
-        "provenance": {"digest": "<hash>", "origin": "host-derived"},
-        "reactions": [],
-        "schema_id": "urn:pigloros:gateway:v1:schema:preview-evidence",
-        "uncertainty": {"status": "unavailable"},
-    }
-    return keyed_get(f"{PREVIEWS_PATH}/{{preview}}/evidence", body)
-
-
 def keyed_room() -> Exchange:
     """A room a Fork can be made of: the four Plugins and one society participant."""
     descriptor = room_descriptor(250000)
@@ -1862,7 +1823,6 @@ def keyed_exchanges() -> list[Exchange]:
         keyed_room(),
         *keyed_revisions(),
         *keyed_preview(),
-        keyed_evidence(),
         keyed_action(),
         timeline_events("{factual}", events_page([world_action_view([0.5, 0.25])])),
         *keyed_counterfactuals(),
@@ -1983,8 +1943,8 @@ def positive_subcases() -> list[SubCase]:
         ),
         SubCase(
             "pos.16",
-            "a Preference and OptionSpec give a committed preview with evidence, an action, a "
-            "Fork and an Ensemble with their Events",
+            "a Preference and OptionSpec give a committed preview, an action, a Fork and an "
+            "Ensemble with their Events",
             "authorized-keyed",
             keyed_exchanges(),
         ),

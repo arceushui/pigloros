@@ -6,9 +6,11 @@ contract `3.0.0`, ABI 1.0, profile version 2.0.0. The normative
 surface is the served operations of the Draft Gateway v1 contract `contracts/gateway/v1/openapi.json`
 and its RFC 9457 problem-type registry; `scripts/check_gateway_contract.py`
 validates every expected response below against that description. The `authorized-keyed`
-sub-case commits a Decision Preview, reads its evidence, runs an action on it, runs a Fork and
-an Ensemble, and reads the Events of the factual, Fork and member Timelines, over fixture
-execution profiles and resident keys. `getEnsembleResult` has no success case: this Gateway
+sub-case commits a Decision Preview, runs an action on it, runs a Fork and an Ensemble, and
+reads the Events of the factual, Fork and member Timelines, over fixture execution profiles and
+resident keys. A successful preview evidence read has no case: its body names consent ids under
+an `authorization` member, a name the conformance secret check refuses in a published bundle, so
+only the evidence refusals are pinned. `getEnsembleResult` has no success case: this Gateway
 holds no Ensemble result, so the sub-case pins its refusal. No case covers the ledger
 prediction or OwnTracks operations. Replay is `Unavailable`: `createReplay` and `getReplay` are Draft operations, so the
 profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
@@ -385,7 +387,7 @@ are 0.
   each the `422` `admission-rejected` problem, refused before the authority decision. On
   `authorized-keyed`, a Preference and an OptionSpec are each created and read back; a Decision
   Preview over them and the room is admitted and read until `committed`, recommending the only
-  option the weight matches; its evidence names the consent and the four room Plugins; one
+  option the weight matches; one
   simulated action commits and its Event is read; a Fork, then an ordinary and an adversarial
   Ensemble, are admitted and each read until `complete`; and the society Events of the Fork and
   of both members are read. Area A keeps the assigned `signal_a` (0.25, or -0.75 for the
