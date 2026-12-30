@@ -107,6 +107,7 @@ fn bind_local_mode(host: &mut ErasureExecutionHostV1) -> TestResult<GatewayModeB
             ledger_source: None,
             network_grants: BTreeSet::new(),
             listed_hosts: BTreeSet::new(),
+            bundle: None,
         },
         host,
     )?)
