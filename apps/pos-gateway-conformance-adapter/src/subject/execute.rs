@@ -957,7 +957,11 @@ mod tests {
             .build()?;
         let slots = Slots::default();
         let asked = (&slots, "pos.1");
-        let past = runtime.block_on(answer(service.clone(), &exchange, asked, Instant::now()));
+        // Bounded, so that a loop that ignores the deadline fails instead of hanging.
+        let past = runtime.block_on(async {
+            let first = answer(service.clone(), &exchange, asked, Instant::now());
+            tokio::time::timeout(Duration::from_secs(5), first).await
+        })?;
         assert_eq!((past.status, sent.load(Ordering::SeqCst)), (200, 1));
         runtime.block_on(async {
             let deadline = Instant::now() + Duration::from_millis(200);
