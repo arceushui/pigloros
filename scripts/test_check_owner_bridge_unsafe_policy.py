@@ -2350,7 +2350,7 @@ def test_external_qualification_is_sealed() -> None:
         (f"{SHIM}/src/adapter/native_tests/process_fault/model_tests.rs", "assert_eq!(fixture.evidence_complete, expected.is_none());", "assert!(fixture.evidence_complete);"),
         (f"{SHIM}/src/adapter/native_tests/process_fault/model_tests.rs", "process_observation=scripted native_zeroing=scripted", "process_observation=observed native_zeroing=observed"),
         (f"{SHIM}/src/adapter/native_tests/process_fault/model_tests.rs", "fresh success driver ended without result", "fresh success accepted a completed driver"),
-        (f"{SHIM}/src/adapter/native_tests/process_fault.rs", "self.observe_fault_with_clock(target, first, deadline, &clock)", "self.observe_fault_with_clock(target, first, deadline + Duration::from_secs(1), &clock)"),
+        (f"{SHIM}/src/adapter/native_tests/process_fault.rs", "self.observe_fault_with_clock(target, first, deadline, &SystemClock)", "self.observe_fault_with_clock(target, first, deadline + Duration::from_secs(1), &SystemClock)"),
         (f"{SHIM}/src/adapter/native_tests/process_fault.rs", "validate_process_failures(&observed, expected)", "Ok(())"),
         (f"{SHIM}/src/adapter/native_tests/process_fault.rs", "pass(verdict.validate());", "let _ignored = verdict.validate();"),
         (f"{SHIM}/src/adapter/native_tests/process_fault/port_tests.rs", "assert!(!*port.reached.borrow());", "assert!(*port.reached.borrow());"),

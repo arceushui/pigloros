@@ -398,7 +398,7 @@ EXPECTED_NATIVE["jobs"]["readiness-soak"] = {
     ],
 }
 
-PRODUCER_SHA256 = {'scripts/check_owner_bridge_unsafe_policy.py': '5cd146ca50199dbd41666476230c838bc39b685f28ba21bc3fb0405afd885cc9',
+PRODUCER_SHA256 = {'scripts/check_owner_bridge_unsafe_policy.py': 'a27e48e3f972573439f7e4f6b562f317c028106a0607f8751ba45eb6fae7614c',
  'scripts/owner_bridge_windows_cov_ignore.py': '82f97a7eb43588f05c469fe72d22c78c4a78d56f0033e6b25cc6277a8f3f24a6',
  'scripts/observe-owner-desktop.ps1': '2045bc3d18b34c5508286e1d28b418d4c7fafd6d10fd08d7f1450fa36bb225e4'}
 

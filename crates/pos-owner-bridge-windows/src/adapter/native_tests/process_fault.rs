@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step};
 use pos_owner_bridge::ceremony::plan::Verified;
+use pos_owner_bridge::ceremony::timing::RELEASE_WINDOW;
+use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::listener::FixtureProfile;
 use pos_owner_bridge::{
     BridgeError, CleanupStore, MonotonicClock, OwnerWebSurface, SurfaceSpec, SystemClock,
@@ -737,62 +739,13 @@ fn run_later_scenarios(runtime: &Path, root: &Path) -> TestResult {
     .map(|()| run_before_record_cases(runtime, root))
 }
 
-/// The longest system time one hold may stop a fixture clock, so a hang fails.
-const HOLD_LIMIT: Duration = Duration::from_mins(1);
-
-/// One fault case's Surface and driver clock. It follows the system clock except
-/// while held, so a slow browser start or fault report is not charged to a
-/// product limit.
-#[derive(Clone, Default)]
-struct FixtureClock(Rc<FixtureTime>);
-
-#[derive(Default)]
-struct FixtureTime {
-    lag: Cell<Duration>,
-    held: Cell<Option<(Instant, Duration)>>,
-}
-
-impl FixtureClock {
-    /// Stops the clock for at most `limit` of system time.
-    fn hold(&self, limit: Duration) {
-        self.resume();
-        self.0.held.set(Some((Instant::now(), limit)));
-    }
-
-    fn resume(&self) {
-        if let Some((since, _)) = self.0.held.take() {
-            self.0.lag.set(self.0.lag.get() + since.elapsed());
-        }
-    }
-
-    /// The system instant that leaves as much time as `deadline` leaves here.
-    fn system_deadline(&self, deadline: Instant) -> Instant {
-        Instant::now() + deadline.saturating_duration_since(self.now())
-    }
-
-    fn behind(&self, system: Instant) -> Instant {
-        system.checked_sub(self.0.lag.get()).unwrap_or(system)
-    }
-}
-
-impl MonotonicClock for FixtureClock {
-    fn now(&self) -> Instant {
-        if let Some((since, limit)) = self.0.held.get() {
-            if since.elapsed() < limit {
-                return self.behind(since);
-            }
-            let _logged = writeln!(
-                std::io::stderr(),
-                "NATIVE_FIXTURE_CLOCK hold ran out after {limit:?}"
-            );
-            self.0.held.set(None);
-        }
-        self.behind(Instant::now())
-    }
-}
+/// How long a stepped case may run in system time before it reports a hang. It
+/// is far beyond any healthy run, so it never decides one.
+const HANG_GUARD: Duration = Duration::from_mins(5);
 
 struct Fixture {
-    clock: FixtureClock,
+    /// The clock of a stepped case's Surface and driver.
+    stepped: FakeClock,
     number: u8,
     profile: FixtureProfile,
     surface: Surface,
@@ -845,7 +798,7 @@ impl Fixture {
         let deadline = Instant::now() + Duration::from_secs(15);
         surface.set_deadline(deadline);
         Self {
-            clock: FixtureClock::default(),
+            stepped: FakeClock::start(),
             number,
             profile: FixtureProfile::Pending,
             surface,
@@ -900,15 +853,12 @@ impl Fixture {
         driver: &mut CeremonyDriver,
         attempt: std::thread::Result<DriveResult>,
     ) -> AttemptResult {
-        // Cancellation runs under the product limits again.
-        self.clock.resume();
         let failure = match attempt {
             Ok(Ok(result)) => return (result, None),
             Ok(Err(error)) => error,
             Err(_) => "process fault fixture panicked".into(),
         };
-        let result = readiness::cancel_driver_on(
-            &self.clock,
+        let result = readiness::cancel_driver(
             driver,
             &mut self.surface,
             &mut self.loopback,
@@ -917,21 +867,85 @@ impl Fixture {
         (result, Some(failure))
     }
 
-    /// Steps the driver on this case's clock.
-    fn step(&mut self, driver: &mut CeremonyDriver) -> Step {
+    fn new(runtime_path: &Path, root: &Path, number: u8, profile: FixtureProfile) -> Self {
+        Self::with_clock(
+            runtime_path,
+            root,
+            number,
+            profile,
+            Box::new(SystemClock),
+            Duration::from_secs(15),
+        )
+    }
+
+    /// A case whose Surface and driver clock moves only when the case moves it,
+    /// so no browser wait can use up a product limit. Its `deadline` is then
+    /// only the hang guard, in system time.
+    fn new_stepped(runtime_path: &Path, root: &Path, number: u8, profile: FixtureProfile) -> Self {
+        let clock = FakeClock::start();
+        let surface_clock = Box::new(clock.clone());
+        let fixture = Self::with_clock(
+            runtime_path,
+            root,
+            number,
+            profile,
+            surface_clock,
+            HANG_GUARD,
+        );
+        Self {
+            stepped: clock,
+            ..fixture
+        }
+    }
+
+    /// Steps a stepped case's driver on its own clock.
+    fn stepped_step(&mut self, driver: &mut CeremonyDriver) -> Step {
         let mut env = readiness::env(&mut self.surface, &mut self.loopback, &mut self.store);
-        env.clock = &self.clock;
+        env.clock = &self.stepped;
         driver.step(&mut env)
     }
 
-    fn new(runtime_path: &Path, root: &Path, number: u8, profile: FixtureProfile) -> Self {
+    /// Waits for a stepped case's next event. The clock moves only to the end of
+    /// a receipt or release window: the withheld page answers neither, so no
+    /// event can end those. Every other wait ends on its own event.
+    fn stepped_wait(&self, driver: &CeremonyDriver) {
+        let awaited = if self.trace.borrow().is_empty() {
+            "the case's cutpoint"
+        } else {
+            "the driver's result"
+        };
+        assert!(
+            Instant::now() < self.deadline,
+            "no event within {HANG_GUARD:?} while awaiting {awaited}"
+        );
+        pass(readiness::pump(&self.surface));
+        if driver.posts() == 0 {
+            return;
+        }
+        let now = self.stepped.now();
+        let wait = driver
+            .next_wake()
+            .map(|wake| wake.saturating_duration_since(now));
+        // Once a request is posted, only those two windows are this short.
+        if let Some(wait) = wait.filter(|wait| *wait <= RELEASE_WINDOW) {
+            self.stepped.advance(wait);
+        }
+    }
+
+    fn with_clock(
+        runtime_path: &Path,
+        root: &Path,
+        number: u8,
+        profile: FixtureProfile,
+        clock: Box<dyn MonotonicClock>,
+        limit: Duration,
+    ) -> Self {
         let root = root.join(format!("process-fault-{number}"));
         pass(crate::create_private_directory(&root));
         let runtime = Arc::new(pass(crate::verify_fixed_runtime(runtime_path, &root)));
         let factory: Rc<dyn NativeFactory> = Rc::new(pass(crate::Native::owner_factory()));
         let store = pass(WindowsCleanupStore::open(root.clone()));
         let loopback = pass(SharedLoopback::start_fixture(profile));
-        let clock = FixtureClock::default();
         let mut surface = pass(
             Surface::new(
                 Rc::clone(&factory),
@@ -939,14 +953,14 @@ impl Fixture {
                 root,
                 Box::new(loopback.clone()),
                 Box::new(store.clone()),
-                Box::new(clock.clone()),
+                clock,
             )
             .map_err(pos_owner_bridge::SurfaceError::error),
         );
-        let deadline = clock.now() + Duration::from_secs(15);
+        let deadline = Instant::now() + limit;
         surface.set_deadline(deadline);
         Self {
-            clock,
+            stepped: FakeClock::start(),
             number,
             profile,
             surface,
@@ -1081,8 +1095,7 @@ impl Fixture {
         first: ProcessFaultMark,
         deadline: Instant,
     ) -> TestResult {
-        let clock = self.clock.clone();
-        self.observe_fault_with_clock(target, first, deadline, &clock)
+        self.observe_fault_with_clock(target, first, deadline, &SystemClock)
     }
 
     fn observe_fault_with_clock(
@@ -2276,7 +2289,7 @@ fn native_exit_cutpoint_uses_exit_window_after_fixture_readiness_ceiling() -> Te
 }
 
 fn restart_recordless_orphans(store: &mut WindowsCleanupStore) {
-    use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
+    use pos_owner_bridge::fake::clock::FakeRandom;
     use pos_owner_bridge::fake::honest::{HonestConfig, HonestPage};
     use pos_owner_bridge::fake::host::{FakeLoopback, FakeStore};
     use pos_owner_bridge::fake::stepper::FakeHost;
@@ -2329,11 +2342,7 @@ impl Fixture {
     ) -> Result<(Result<Verified, BridgeError>, ProcessFaultMark), Box<dyn std::error::Error>> {
         let mut reached = None;
         loop {
-            let step = driver.step(&mut readiness::env(
-                &mut self.surface,
-                &mut self.loopback,
-                &mut self.store,
-            ));
+            let step = self.stepped_step(driver);
             if reached.is_none() && step_pending(&step) && self.surface.awaiting_load_fault_ready()
             {
                 let mark = pass(
@@ -2381,7 +2390,7 @@ impl Fixture {
                     ))
                 }
                 Step::Done => return Err("awaiting-load driver ended without result".into()),
-                Step::Pending => pass(readiness::pump(&self.surface)),
+                Step::Pending => self.stepped_wait(driver),
             }
         }
     }
@@ -2389,8 +2398,9 @@ impl Fixture {
 
 fn run_awaiting_load(runtime: &Path, root: &Path, number: u8, inject: bool) -> ProcessFaultMark {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(runtime, root, number, FixtureProfile::Pending);
-    let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), Instant::now());
+    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::Pending);
+    let mut driver =
+        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.stepped.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_awaiting_load(&mut driver, inject)
     }));
@@ -2421,11 +2431,7 @@ impl Fixture {
     ) -> Result<(Result<Verified, BridgeError>, ProcessFaultMark), Box<dyn std::error::Error>> {
         let mut reached = None;
         loop {
-            let step = driver.step(&mut readiness::env(
-                &mut self.surface,
-                &mut self.loopback,
-                &mut self.store,
-            ));
+            let step = self.stepped_step(driver);
             if reached.is_none() && step_pending(&step) && self.surface.navigating_fault_ready() {
                 let mark = pass(
                     self.surface
@@ -2472,7 +2478,7 @@ impl Fixture {
                     ))
                 }
                 Step::Done => return Err("navigating driver ended without result".into()),
-                Step::Pending => pass(readiness::pump(&self.surface)),
+                Step::Pending => self.stepped_wait(driver),
             }
         }
     }
@@ -2480,8 +2486,9 @@ impl Fixture {
 
 fn run_navigating(runtime: &Path, root: &Path, number: u8, inject: bool) -> ProcessFaultMark {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(runtime, root, number, FixtureProfile::Pending);
-    let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), Instant::now());
+    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::Pending);
+    let mut driver =
+        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.stepped.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_navigating(&mut driver, inject)
     }));
@@ -2512,27 +2519,24 @@ impl Fixture {
         inject: bool,
     ) -> Result<Result<Verified, BridgeError>, Box<dyn std::error::Error>> {
         loop {
-            let step = self.step(driver);
+            let step = self.stepped_step(driver);
             if self.reached.is_none()
                 && step_pending(&step)
                 && driver.posts() == 1
                 && driver.first_receipt_at().is_none()
             {
-                // Neither the evidence below nor the fault report may use up
-                // the post's receipt window.
-                self.clock.hold(HOLD_LIMIT);
-                let deadline = self.deadline.min(pass(
+                let deadline = pass(
                     driver
                         .next_wake()
                         .ok_or("empty-reply driver deadline missing"),
-                ));
+                );
                 let state = pass(
                     self.surface
                         .posted_empty_fault_state(driver.posts())
                         .map_err(|()| "empty-reply fault state was not observed"),
                 );
                 assert!(
-                    self.clock.now() < deadline,
+                    self.stepped.now() < deadline,
                     "empty-reply fault point expired"
                 );
                 self.reached = Some(state);
@@ -2540,28 +2544,30 @@ impl Fixture {
                     .borrow_mut()
                     .push(ProcessFaultMark::Reached(state));
                 if inject {
-                    let until = self.clock.system_deadline(deadline);
+                    // The stepped clock holds the post's window open, so only
+                    // the hang guard bounds the injection and the fault report.
                     let seal = crate::FaultSeal {
                         trace: Rc::clone(&self.trace),
-                        deadline: until,
+                        deadline: self.deadline,
                     };
                     let started = Instant::now();
                     let injected = self.surface.inject_posted_empty_fault(target, seal);
                     pass(writeln!(
                         std::io::stderr(),
                         "NATIVE_POSTED_EMPTY_INJECT budget={:?} elapsed={:?} injected={}",
-                        until.saturating_duration_since(started),
+                        self.deadline.saturating_duration_since(started),
                         started.elapsed(),
                         injected.is_ok()
                     ));
+                    assert!(
+                        Instant::now() < self.deadline,
+                        "fault injection outlived the hang guard"
+                    );
                     self.handle = Some(pass(
                         injected.map_err(|()| "empty-reply owned fault refused"),
                     ));
-                    pass(self.observe_fault_until(
-                        target,
-                        ProcessFaultMark::Reached(state),
-                        deadline,
-                    ));
+                    let reached = ProcessFaultMark::Reached(state);
+                    pass(self.observe_fault_from(target, reached));
                 } else {
                     self.evidence_complete = true;
                 }
@@ -2579,13 +2585,10 @@ impl Fixture {
                     self.trace.borrow()
                 ));
             }
-            if driver.posts() > 0 {
-                self.clock.resume();
-            }
             match step {
                 Step::Finished(result) => return Ok(result),
                 Step::Done => return Err("empty-reply driver ended without result".into()),
-                Step::Pending => pass(readiness::pump(&self.surface)),
+                Step::Pending => self.stepped_wait(driver),
             }
         }
     }
@@ -2599,12 +2602,10 @@ fn run_posted_empty(
     inject: bool,
 ) -> ProcessFaultState {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(runtime, root, number, FixtureProfile::WithheldDelivery);
+    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::WithheldDelivery);
     let _zero_witness = ZeroWitness::arm();
-    // The browser's start is not charged to the readiness limit.
-    fixture.clock.hold(HOLD_LIMIT);
     let mut driver =
-        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.clock.now());
+        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.stepped.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_posted_empty(&mut driver, target, inject)
     }));
@@ -3264,20 +3265,17 @@ impl Fixture {
         inject: bool,
     ) -> Result<Result<Verified, BridgeError>, Box<dyn std::error::Error>> {
         loop {
-            let step = self.step(driver);
+            let step = self.stepped_step(driver);
             if self.reached.is_none()
                 && step_pending(&step)
                 && driver.posts() == point.post()
                 && driver.first_receipt_at().is_none()
             {
-                // Neither the evidence below nor the fault report may use up
-                // the post's receipt window.
-                self.clock.hold(HOLD_LIMIT);
-                let deadline = self.deadline.min(pass(
+                let deadline = pass(
                     driver
                         .next_wake()
                         .ok_or("retry empty-reply driver deadline missing"),
-                ));
+                );
                 let previous = crate::Native::take_native_zero_observations();
                 assert!(
                     previous.len() == usize::from(point.post() - 1) * 2
@@ -3294,7 +3292,7 @@ impl Fixture {
                         .map_err(|()| "retry empty-reply fault state was not observed"),
                 );
                 assert!(
-                    self.clock.now() < deadline,
+                    self.stepped.now() < deadline,
                     "retry empty-reply fault point expired"
                 );
                 self.reached = Some(state);
@@ -3302,20 +3300,22 @@ impl Fixture {
                     .borrow_mut()
                     .push(ProcessFaultMark::Reached(state));
                 if inject {
+                    // The stepped clock holds the post's window open, so only
+                    // the hang guard bounds the injection and the fault report.
                     let seal = crate::FaultSeal {
                         trace: Rc::clone(&self.trace),
-                        deadline: self.clock.system_deadline(deadline),
+                        deadline: self.deadline,
                     };
+                    let injected = self.surface.inject_posted_retry_fault(target, point, seal);
+                    assert!(
+                        Instant::now() < self.deadline,
+                        "fault injection outlived the hang guard"
+                    );
                     self.handle = Some(pass(
-                        self.surface
-                            .inject_posted_retry_fault(target, point, seal)
-                            .map_err(|()| "retry empty-reply owned fault refused"),
+                        injected.map_err(|()| "retry empty-reply owned fault refused"),
                     ));
-                    pass(self.observe_fault_until(
-                        target,
-                        ProcessFaultMark::Reached(state),
-                        deadline,
-                    ));
+                    let reached = ProcessFaultMark::Reached(state);
+                    pass(self.observe_fault_from(target, reached));
                 } else {
                     self.evidence_complete = true;
                 }
@@ -3333,13 +3333,10 @@ impl Fixture {
                     self.trace.borrow()
                 ));
             }
-            if driver.posts() > 0 {
-                self.clock.resume();
-            }
             match step {
                 Step::Finished(result) => return Ok(result),
                 Step::Done => return Err("retry empty-reply driver ended without result".into()),
-                Step::Pending => pass(readiness::pump(&self.surface)),
+                Step::Pending => self.stepped_wait(driver),
             }
         }
     }
@@ -3354,12 +3351,10 @@ fn run_posted_retry(
     inject: bool,
 ) -> ProcessFaultState {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(runtime, root, number, FixtureProfile::WithheldDelivery);
+    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::WithheldDelivery);
     let _zero_witness = ZeroWitness::arm();
-    // The browser's start is not charged to the readiness limit.
-    fixture.clock.hold(HOLD_LIMIT);
     let mut driver =
-        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.clock.now());
+        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.stepped.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_posted_retry(&mut driver, target, point, inject)
     }));
@@ -4172,7 +4167,7 @@ impl Fixture {
             let attempt = catch_unwind(AssertUnwindSafe(|| {
                 driver.step(&mut pos_owner_bridge::ceremony::driver::StepEnv {
                     surface: &mut surface,
-                    clock: &SystemClock,
+                    clock: &self.stepped,
                     loopback: &mut self.loopback,
                     store: &mut store,
                 })
@@ -4210,11 +4205,7 @@ impl Fixture {
         let mut cancelled = false;
         loop {
             let step = if self.evidence_complete {
-                driver.step(&mut readiness::env(
-                    &mut self.surface,
-                    &mut self.loopback,
-                    &mut self.store,
-                ))
+                self.stepped_step(driver)
             } else {
                 self.before_record_step(driver, ceremony_id, target, inject)
             };
@@ -4225,7 +4216,7 @@ impl Fixture {
             match step {
                 Step::Finished(result) => return Ok(result),
                 Step::Done => return Err("pre-record driver ended without result".into()),
-                Step::Pending => pass(readiness::pump(&self.surface)),
+                Step::Pending => self.stepped_wait(driver),
             }
         }
     }
@@ -4239,9 +4230,9 @@ fn run_before_record(
     inject: bool,
 ) -> (ProcessFaultMark, Option<crate::RendererPresence>) {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(runtime, root, number, FixtureProfile::Pending);
+    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::Pending);
     let ceremony_id = CeremonyId::from_bytes([number; 16]);
-    let mut driver = readiness::new_driver(ceremony_id, Instant::now());
+    let mut driver = readiness::new_driver(ceremony_id, fixture.stepped.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_before_record(&mut driver, ceremony_id, target, inject)
     }));
@@ -4363,11 +4354,7 @@ impl Fixture {
     ) -> Result<(Result<Verified, BridgeError>, ProcessFaultMark), Box<dyn std::error::Error>> {
         let mut reached = None;
         loop {
-            let step = driver.step(&mut readiness::env(
-                &mut self.surface,
-                &mut self.loopback,
-                &mut self.store,
-            ));
+            let step = self.stepped_step(driver);
             if reached.is_none() && step_pending(&step) {
                 if let Some(mark) = self.early_renderer_state(driver, phase) {
                     let presence = pass(self.settled_early_presence(phase, &SystemClock));
@@ -4424,7 +4411,7 @@ impl Fixture {
                     ))
                 }
                 Step::Done => return Err("early renderer driver ended without result".into()),
-                Step::Pending => pass(readiness::pump(&self.surface)),
+                Step::Pending => self.stepped_wait(driver),
             }
         }
     }
@@ -4516,8 +4503,9 @@ fn run_early_renderer(
     inject: bool,
 ) -> (ProcessFaultMark, crate::RendererPresence) {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new(runtime, root, number, FixtureProfile::Pending);
-    let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), Instant::now());
+    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::Pending);
+    let mut driver =
+        readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.stepped.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_early_renderer(&mut driver, phase, inject)
     }));

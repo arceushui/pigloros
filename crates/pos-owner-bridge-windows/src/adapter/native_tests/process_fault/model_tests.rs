@@ -19,8 +19,7 @@ use pos_owner_bridge::{
 use pos_owner_bridge_codec::{CeremonyId, ControlState, ImagePathSha256};
 
 use super::{
-    fixed_competing_spec, readiness, DriveResult, FailureFinish, Fixture, FixtureClock,
-    FixtureRoot, TestResult, HOLD_LIMIT,
+    fixed_competing_spec, readiness, DriveResult, FailureFinish, Fixture, FixtureRoot, TestResult,
 };
 use crate::adapter::surface::tests::native::{Creation, Factory};
 use crate::adapter::surface::tests::Runtime;
@@ -59,7 +58,7 @@ pub(super) fn fixture(
     surface.set_deadline(deadline);
     Ok((
         Fixture {
-            clock: FixtureClock::default(),
+            stepped: FakeClock::start(),
             number: MODEL_CASE,
             profile: FixtureProfile::Pending,
             surface,
@@ -77,30 +76,6 @@ pub(super) fn fixture(
         },
         model,
     ))
-}
-
-#[test]
-fn modeled_fixture_clock_stops_while_held_and_only_up_to_its_limit() {
-    let clock = FixtureClock::default();
-    let started = Instant::now();
-    clock.hold(HOLD_LIMIT);
-    let stopped = clock.now();
-    let held = Instant::now();
-    std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(clock.now(), stopped);
-    // What a deadline leaves here it also leaves in system time.
-    let window = Duration::from_millis(250);
-    let asked = Instant::now();
-    assert!(clock.system_deadline(stopped + window) >= asked + window);
-    let slept = held.elapsed();
-    clock.resume();
-    let resumed = clock.now();
-    assert!(resumed >= stopped);
-    assert!(resumed.saturating_duration_since(started) <= started.elapsed().saturating_sub(slept));
-    // A hold that runs out gives none of its time back.
-    clock.hold(Duration::from_millis(20));
-    std::thread::sleep(Duration::from_millis(40));
-    assert!(clock.now() >= resumed + Duration::from_millis(40));
 }
 
 #[test]

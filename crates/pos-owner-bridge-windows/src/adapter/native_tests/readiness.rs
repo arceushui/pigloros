@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step, StepEnv};
 use pos_owner_bridge::ceremony::plan::{CeremonyPlan, StoredGet, Verified};
 use pos_owner_bridge::fake::signer::FIXTURE_COSE_KEY;
-use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, MonotonicClock, SystemClock};
+use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, SystemClock};
 use pos_owner_bridge_codec::{
     CeremonyId, CeremonyKind, CoseEs256PublicKey, OwnerUserHandle, PrfInput, WebAuthnChallenge,
 };
@@ -366,22 +366,9 @@ pub(super) fn cancel_driver(
     loopback: &mut SharedLoopback,
     store: &mut WindowsCleanupStore,
 ) -> Result<Verified, BridgeError> {
-    cancel_driver_on(&SystemClock, driver, surface, loopback, store)
-}
-
-/// `cancel_driver` for a driver that runs on `clock`.
-pub(super) fn cancel_driver_on(
-    clock: &dyn MonotonicClock,
-    driver: &mut CeremonyDriver,
-    surface: &mut Surface,
-    loopback: &mut SharedLoopback,
-    store: &mut WindowsCleanupStore,
-) -> Result<Verified, BridgeError> {
     surface.controller_lost();
     loop {
-        let mut step_env = env(surface, loopback, store);
-        step_env.clock = clock;
-        match driver.step(&mut step_env) {
+        match driver.step(&mut env(surface, loopback, store)) {
             Step::Finished(result) => return result,
             Step::Done => return Err(BridgeError::Lifecycle(LifecycleCode::ControllerLost)),
             Step::Pending => pump_retaining(surface),
