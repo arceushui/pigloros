@@ -6,9 +6,11 @@ contract `3.0.0`, ABI 1.0, profile version 2.0.0. The normative
 surface is the served operations of the Draft Gateway v1 contract `contracts/gateway/v1/openapi.json`
 and its RFC 9457 problem-type registry; `scripts/check_gateway_contract.py`
 validates every expected response below against that description. The `authorized-keyed`
-sub-case commits a Decision Preview, runs an action on it and runs a Fork and an Ensemble, over
-fixture execution profiles and resident keys. No case covers the ledger prediction or OwnTracks
-operations. Replay is `Unavailable`: `createReplay` and `getReplay` are Draft operations, so the
+sub-case commits a Decision Preview, reads its evidence, runs an action on it, runs a Fork and
+an Ensemble, and reads the Events of the factual, Fork and member Timelines, over fixture
+execution profiles and resident keys. `getEnsembleResult` has no success case: this Gateway
+holds no Ensemble result, so the sub-case pins its refusal. No case covers the ledger
+prediction or OwnTracks operations. Replay is `Unavailable`: `createReplay` and `getReplay` are Draft operations, so the
 profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
 service or on the Gateway implementation as its oracle: every expected exchange is written by
 `scripts/generate_gateway_conformance_fixtures.py` from this text.
@@ -25,7 +27,8 @@ optionally `canary` (1 to 64 printable ASCII bytes). An exchange has exactly `ro
 (`loopback` or `spectator`), `method` (`GET` or `POST`), `path`, `expect`, and optionally
 `actor` (`true`), `body` (any JSON value other than null), `capture` (`"timeline"`,
 `"consent"`, `"room"`, `"room-ref"`, `"erasure"`, `"export"`, `"preference"`, `"option-spec"`,
-`"preview"`, `"action"`, `"fork"` or `"ensemble"`), `until` (exactly `pointer`, a JSON pointer,
+`"preview"`, `"action"`, `"fork"`, `"fork-timeline"`, `"ensemble"` or `"ensemble-members"`),
+`until` (exactly `pointer`, a JSON pointer,
 and `value`, a text; only on a `GET`) and `key` (1 to 64 printable ASCII bytes without space). An
 optional member that is null is the same as an absent one. A `title` is 1 to 160 printable ASCII
 bytes (space allowed), a `path` 1 to 256 printable ASCII bytes without space, and a sub-case `id`
@@ -88,12 +91,18 @@ non-empty segment; the captures below fill the literals of the same names.
 A `room-ref` capture fills `{room}` and, from `provenance.digest`, `{room_digest}`. A
 `preference` capture fills `{preference}` from `id` and `{preference_digest}` from `digest`, and
 `option-spec` likewise `{option_spec}` and `{option_spec_digest}`. A `preview`, `fork` or
-`ensemble` capture fills `{preview}`, `{fork}` or `{ensemble}` from `request_id`, and an `action`
-capture fills `{factual}` from `timeline_id`. A literal is replaced in a path and in a request
-body alike, and an exchange that uses one before its capture is outside the grammar.
+`ensemble` capture fills `{preview}`, `{fork}` or `{ensemble}` from `request_id`, and a
+`preview` capture also fills `{profile_digest}` from `bound_inputs.execution_profile`. An
+`action` capture fills `{factual}` from `timeline_id`, a `fork-timeline` capture fills
+`{fork_timeline}` likewise, and an `ensemble-members` capture fills `{ordinary_timeline}` and
+`{adversarial_timeline}` from the `timeline_id` of the first and second member of `forks`. A
+literal is replaced in a path and in a request body alike, and an exchange that uses one before
+its capture is outside the grammar. A value is captured only in its shape, a digest of 64
+lowercase hex digits not all zero for a `digest` literal and a ULID for every other.
 
 An exchange with `until` is sent again, after 50 ms, while it answers `200` without the text
-`value` at `pointer`, at most 1200 times; only its last response is observed, and it counts as one step.
+`value` at `pointer`, until 80 seconds have passed since the sub-case began; only its last
+response is observed, and it counts as one step.
 The literal
 `{consent}` in a request body is replaced by the `consent_ref` of the first member of
 `consents` of the response of the last earlier sent exchange that sets `capture` to `consent`;
@@ -172,8 +181,7 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   file key; the Principal is provisioned again, which records its consent; and the Gateway serves
   with Local erasure required. The key file, status file and trust state are in the sub-case's
   own directory. The Principal is granted the operations of `authorized-rooms` other than
-  `timeline.create` and `ensemble.result.read`, and `timeline.events.read`, `erasure.request` and
-  `erasure.read`; its one consent, by the fixture actor to itself, purpose `operation`, data
+  `timeline.create`, and `timeline.events.read`, `erasure.request` and `erasure.read`; its one consent, by the fixture actor to itself, purpose `operation`, data
   categories `decision-preview`, `ensemble`, `fork`, `option-spec`, `preference`,
   `scenario-room` and `scenario-room.revision`, permits Forks and no export. Its room requests
   the four reviewed Plugins `gateway-world-actions` and `society-area-a`, `-b` and `-c` `0.1.0`.
@@ -224,10 +232,10 @@ fix are permitted nondeterministic operational fields:
 - a member `blind` whose value is 64 lowercase hex digits, not all zero, becomes `"<hash>"` (a
   revision's blind is random);
 - under the same rule, so do the `provenance` `digest` of a `preference-revision`,
-  `option-spec-revision`, `decision-preview`, `fork` or `ensemble` object, the
-  `execution_profile` `profile_digest` of the last three, and the `bound_inputs`
-  `execution_profile`, `preview` and `request` of an admission receipt (they cover run-local IDs
-  or the fixture profile's bytes);
+  `option-spec-revision`, `decision-preview`, `preview-evidence`, `fork` or `ensemble` object,
+  and the `bound_inputs` `preview` and `request` of an admission receipt (they cover run-local
+  IDs). The execution profile digest is not masked: it is captured once and every later
+  response must give the same one;
 - a member `request_id`, `operation_id` or `operation_url` is treated as a member `id`: every
   ULID segment of it becomes `<ulid>`, after a value equal to the captured erasure became
   `"{erasure}"`.
@@ -238,6 +246,11 @@ match. An exchange matches when its observation equals `expect`.
 The payload of a `society.signal` Event is the CBOR map of its four text keys in declaration
 order (`dimension`, `value`, `subject`, `object`), the value in the shortest IEEE 754 width that
 holds it exactly, and an absent subject or object as null; `payload_hex` is its lowercase hex.
+The society areas `society.signal.area_a`, `_b` and `_c` use the same map. The payload of a
+`world.action.v1` Event is the CBOR array of the bytes `WAC1`, version 1, the 16 bytes of the
+actor and of the body, the action kind, the bytes of the CBOR pair of actuator values, scope 0,
+the catalogue version and the Tick; its `payload` view shows each byte string as an array of
+numbers.
 
 ## 5. Results and usage
 
@@ -372,8 +385,12 @@ are 0.
   each the `422` `admission-rejected` problem, refused before the authority decision. On
   `authorized-keyed`, a Preference and an OptionSpec are each created and read back; a Decision
   Preview over them and the room is admitted and read until `committed`, recommending the only
-  option the weight matches; one simulated action commits; and a Fork, then an ordinary and an
-  adversarial Ensemble, are admitted and each read until `complete`. On `authorized-rooms`, on a host without
+  option the weight matches; its evidence names the consent and the four room Plugins; one
+  simulated action commits and its Event is read; a Fork, then an ordinary and an adversarial
+  Ensemble, are admitted and each read until `complete`; and the society Events of the Fork and
+  of both members are read. Area A keeps the assigned `signal_a` (0.25, or -0.75 for the
+  adversarial member), area B is half of A's value and area C three quarters of B's, each of the
+  Tick before, over three Ticks. The Ensemble result is `not-found-or-unavailable`. On `authorized-rooms`, on a host without
   person keys, a well-formed Preference and OptionSpec create and each one's exact retry are
   the `409` `incompatible-profile` problem, with nothing recorded, and one of `schema_version` 2
   is the `400` `unsupported-version` problem; a request under another API major (`GET

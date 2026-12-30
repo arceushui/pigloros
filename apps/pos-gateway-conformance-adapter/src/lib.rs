@@ -38,7 +38,8 @@ mod normalize;
 mod subject;
 
 pub use normalize::{
-    cache_control_v1, normalize_response_v1, observation_v1, substitute_captured_v1,
+    cache_control_v1, captured_shape_v1, normalize_response_v1, observation_v1,
+    substitute_captured_v1,
 };
 pub use subject::{
     executor_declaration, exit_code, run, AdapterRunErrorV1, ABI_MAJOR, ABI_MINOR, ACTOR_ENTITY_ID,

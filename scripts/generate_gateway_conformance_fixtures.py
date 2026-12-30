@@ -135,7 +135,7 @@ ROOM_GRANTS = [
 # The operations the `authorized-keyed` fixture Principal is granted: the web client's and the
 # Fork's, sorted. Its one consent permits Forks and no export.
 KEYED_GRANTS = sorted(
-    set(ROOM_GRANTS) - {"ensemble.result.read", "fork.create", "fork.read", "timeline.create"}
+    set(ROOM_GRANTS) - {"fork.create", "fork.read", "timeline.create"}
     | {"erasure.read", "erasure.request", "fork.create", "fork.read", "timeline.events.read"}
 )
 # The slots each capture fills (requirements section 2).
@@ -148,10 +148,12 @@ CAPTURE_SLOTS = {
     "export": ("{export}",),
     "preference": ("{preference}", "{preference_digest}"),
     "option-spec": ("{option_spec}", "{option_spec_digest}"),
-    "preview": ("{preview}",),
+    "preview": ("{preview}", "{profile_digest}"),
     "action": ("{factual}",),
     "fork": ("{fork}",),
+    "fork-timeline": ("{fork_timeline}",),
     "ensemble": ("{ensemble}",),
+    "ensemble-members": ("{ordinary_timeline}", "{adversarial_timeline}"),
 }
 # The single-participant governance record the `authorized-rooms` Principal document records.
 GOVERNANCE = "01JC0GATEWAYW90G0VERN00001"
@@ -1379,8 +1381,9 @@ LOCAL_MODE_PROFILE = {
     "profile_kind": "gateway-mode-v1",
 }
 NOT_INSTALLED = {"profile_kind": "epf1", "reason": "not-installed", "state": "unavailable"}
+# The installed test execution profile; its digest is captured once, from the preview's receipt.
 INSTALLED = {
-    "profile_digest": "<hash>",
+    "profile_digest": "{profile_digest}",
     "profile_id": "deterministic-local-v1",
     "profile_kind": "epf1",
     "state": "installed",
@@ -1396,26 +1399,33 @@ def keyed_plugins() -> list[dict]:
     ]
 
 
+# The one Event type each room Plugin owns.
+KEYED_OWNED = {
+    "gateway-world-actions": "world.action.v1",
+    "society-area-a": "society.signal.area_a",
+    "society-area-b": "society.signal.area_b",
+    "society-area-c": "society.signal.area_c",
+}
+
+
+def capability_set_hash(plugin_id: str) -> bytes:
+    """The capability-set hash of a Plugin that owns one Event type."""
+    return golden.blake3(
+        CAPABILITY_SET_TAG
+        + (1).to_bytes(8, "little")
+        + framed(KEYED_OWNED[plugin_id].encode("ascii"))
+    )
+
+
 def keyed_composition_hash() -> str:
     """The ADR-041 amendment A4 hash of the four Plugins: each owns one Event type."""
-    owned = {
-        "gateway-world-actions": "world.action.v1",
-        "society-area-a": "society.signal.area_a",
-        "society-area-b": "society.signal.area_b",
-        "society-area-c": "society.signal.area_c",
-    }
     plugins = keyed_plugins()
     record = PLUGIN_COMPOSITION_TAG + len(plugins).to_bytes(8, "little")
     for plugin in plugins:
-        capabilities = golden.blake3(
-            CAPABILITY_SET_TAG
-            + (1).to_bytes(8, "little")
-            + framed(owned[plugin["plugin_id"]].encode("ascii"))
-        )
         record += (
             framed(plugin["plugin_id"].encode("ascii"))
             + framed(plugin["version"].encode("ascii"))
-            + capabilities
+            + capability_set_hash(plugin["plugin_id"])
         )
     return golden.blake3(record).hex()
 
@@ -1436,10 +1446,151 @@ def keyed_post(
     )
 
 
-def keyed_get(path: str, body: dict, until: tuple[str, str] | None = None) -> Exchange:
+def keyed_get(
+    path: str, body: dict, until: tuple[str, str] | None = None, capture: str | None = None
+) -> Exchange:
     return Exchange(
-        "loopback", "GET", path, observed(200, json_body(body)), actor=True, until=until
+        "loopback",
+        "GET",
+        path,
+        observed(200, json_body(body)),
+        actor=True,
+        until=until,
+        capture=capture,
     )
+
+
+def crockford_bytes(ulid: str) -> bytes:
+    """The sixteen big-endian bytes of a ULID."""
+    number = 0
+    for character in ulid:
+        number = number * 32 + CROCKFORD.index(character)
+    return number.to_bytes(16, "big")
+
+
+def world_action_view(params: list[float]) -> dict:
+    """The committed `world.action.v1` Event as `listEvents` shows it. Its payload is the
+    canonical CBOR array of the `WAC1` magic, version 1, the actor and body IDs, the action
+    kind, the CBOR actuator pair, scope 0, catalogue version 1 and Tick 1; the JSON view of a
+    CBOR byte string is an array of its bytes."""
+    action = world_action(params)
+    pair = cbor_head(4, len(params)) + b"".join(cbor_float(value) for value in params)
+    actor = crockford_bytes(action["actor_entity_id"])
+    body = crockford_bytes(action["body_entity_id"])
+    items = [
+        cbor_head(2, 4) + b"WAC1",
+        cbor_head(0, 1),
+        cbor_head(2, len(actor)) + actor,
+        cbor_head(2, len(body)) + body,
+        cbor_text(action["action_kind"]),
+        cbor_head(2, len(pair)) + pair,
+        cbor_head(0, action["action_scope"]),
+        cbor_head(0, action["catalogue_version"]),
+        cbor_head(0, action["tick"]),
+    ]
+    payload = [
+        list(b"WAC1"),
+        1,
+        list(actor),
+        list(body),
+        action["action_kind"],
+        list(pair),
+        action["action_scope"],
+        action["catalogue_version"],
+        action["tick"],
+    ]
+    return {
+        "entity": ACTOR,
+        "event_type": "world.action.v1",
+        "id": "<ulid>",
+        "payload": payload,
+        "payload_hex": (cbor_head(4, len(items)) + b"".join(items)).hex(),
+        "seq": 1,
+    }
+
+
+def events_page(events: list[dict]) -> dict:
+    return {"events": events, "next_cursor": None, "next_from_seq": None}
+
+
+# The three society areas in the order they are stepped, with the dimension each signals.
+AREAS = (("area_a", "trust"), ("area_b", "opinion"), ("area_c", "economy"))
+# The Event sequences of a Fork's three Ticks after the factual action at 1; 8 is a checkpoint
+# Event that clients do not see.
+FORK_SEQUENCES = (2, 3, 4, 5, 6, 7, 9, 10, 11)
+
+
+def fork_view(assigned: float) -> dict:
+    """The society Events of a Fork that assigns `assigned` to `signal_a` from its first Tick:
+    area A keeps the assigned value, area B is half of A's and area C three quarters of B's,
+    each of the Tick before."""
+    ticks = []
+    a = b = 0.0
+    for _ in range(KEYED_HORIZON):
+        a, b, c = assigned, a * 0.5, b * 0.75
+        ticks.append((a, b + 0.0, c + 0.0))
+    values = [(area, value) for tick in ticks for area, value in zip(AREAS, tick, strict=True)]
+    return events_page(
+        [
+            {
+                "entity": SOCIETY,
+                "event_type": f"society.signal.{area}",
+                "id": "<ulid>",
+                "payload": {
+                    "dimension": dimension,
+                    "object": None,
+                    "subject": None,
+                    "value": value,
+                },
+                "payload_hex": signal_payload(dimension, value, None).hex(),
+                "seq": seq,
+            }
+            for seq, ((area, dimension), value) in zip(FORK_SEQUENCES, values, strict=True)
+        ]
+    )
+
+
+def timeline_events(slot: str, page: dict, query: str = "") -> Exchange:
+    return keyed_get(f"/v1/timelines/{slot}/events{query}", page)
+
+
+def keyed_evidence() -> Exchange:
+    """The evidence of the preview before any Fork: its consent, its claim and the four room
+    Plugins, each with the capability-set hash of the one Event type it owns."""
+    plugins = [
+        {
+            "capability_set_hash": capability_set_hash(plugin["plugin_id"]).hex(),
+            "may_write": [KEYED_OWNED[plugin["plugin_id"]]],
+            "plugin_id": plugin["plugin_id"],
+            "release_digest": None,
+            "trust_state": "admitted",
+            "version": plugin["version"],
+        }
+        for plugin in keyed_plugins()
+    ]
+    body = {
+        "authorization": [{"consent_refs": ["{consent}"], "subject": "preview"}],
+        "availability": AVAILABLE,
+        "calibration": {"reason": "no-resolved-predictions", "status": "unavailable"},
+        "claims": {"counterfactual_claim": None, "replay_claim": "exact"},
+        "ensemble_id": None,
+        "execution_profile": INSTALLED,
+        "forks": [],
+        "generation": 2,
+        "id": "{preview}",
+        "knowledge": [],
+        "knowledge_next_cursor": None,
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "next_cursor": None,
+        "plugin_metadata": "disclosure-only",
+        "plugins": plugins,
+        "preview_id": "{preview}",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "reactions": [],
+        "schema_id": "urn:pigloros:gateway:v1:schema:preview-evidence",
+        "uncertainty": {"status": "unavailable"},
+    }
+    return keyed_get(f"{PREVIEWS_PATH}/{{preview}}/evidence", body)
 
 
 def keyed_room() -> Exchange:
@@ -1536,7 +1687,7 @@ def keyed_preview() -> list[Exchange]:
     }
     request = {"schema_version": 1, "profile_id": "deterministic-local-v1", **references}
     bound = {name: reference["digest"] for name, reference in references.items()}
-    bound["execution_profile"] = "<hash>"
+    bound["execution_profile"] = "{profile_digest}"
     bound["mode_profile"] = MODE_PROFILE_DIGESTS["gateway-mode-local-v1"]
     weight = preference_request()["weights"][0]["weight_micro"]
     committed = {
@@ -1640,7 +1791,7 @@ def keyed_member(label: str) -> dict:
 
 def keyed_counterfactuals() -> list[Exchange]:
     """One Fork, then an ordinary and an adversarial Ensemble, each read until it completes."""
-    bound = {"preview": "<hash>", "request": "<hash>", "execution_profile": "<hash>"}
+    bound = {"preview": "<hash>", "request": "<hash>", "execution_profile": "{profile_digest}"}
     fork_request = keyed_cut(label="Ordinary", interventions=[keyed_intervention(250000)])
     fork = {
         **keyed_resource("fork", "fork", 2),
@@ -1680,7 +1831,8 @@ def keyed_counterfactuals() -> list[Exchange]:
             "fork",
             "keyed-fork",
         ),
-        keyed_get("/v1/forks/{fork}", fork, complete),
+        keyed_get("/v1/forks/{fork}", fork, complete, "fork-timeline"),
+        timeline_events("{fork_timeline}", fork_view(0.25), "?from_seq=2"),
         keyed_post(
             f"{PREVIEWS_PATH}/{{preview}}/ensembles",
             ensemble_request,
@@ -1688,7 +1840,16 @@ def keyed_counterfactuals() -> list[Exchange]:
             "ensemble",
             "keyed-ensemble",
         ),
-        keyed_get("/v1/ensembles/{ensemble}", ensemble, complete),
+        keyed_get("/v1/ensembles/{ensemble}", ensemble, complete, "ensemble-members"),
+        timeline_events("{ordinary_timeline}", fork_view(0.25), "?from_seq=2"),
+        timeline_events("{adversarial_timeline}", fork_view(-0.75), "?from_seq=2"),
+        Exchange(
+            "loopback",
+            "GET",
+            "/v1/ensembles/{ensemble}/result",
+            problem(404, "not-found-or-unavailable", "/v1/ensembles/{ensemble_id}/result"),
+            actor=True,
+        ),
     ]
 
 
@@ -1701,7 +1862,9 @@ def keyed_exchanges() -> list[Exchange]:
         keyed_room(),
         *keyed_revisions(),
         *keyed_preview(),
+        keyed_evidence(),
         keyed_action(),
+        timeline_events("{factual}", events_page([world_action_view([0.5, 0.25])])),
         *keyed_counterfactuals(),
     ]
 
@@ -1820,8 +1983,8 @@ def positive_subcases() -> list[SubCase]:
         ),
         SubCase(
             "pos.16",
-            "a Preference and OptionSpec give a committed preview, an action, a Fork and an "
-            "Ensemble",
+            "a Preference and OptionSpec give a committed preview with evidence, an action, a "
+            "Fork and an Ensemble with their Events",
             "authorized-keyed",
             keyed_exchanges(),
         ),
@@ -2785,7 +2948,9 @@ def check_blake3_vectors() -> None:
 
 
 def cbor_decode(data: bytes) -> object:
-    """An independent decoder of the CBOR subset of a signal payload (text, map, null, floats)."""
+    """An independent decoder of the CBOR subset of the committed payloads: unsigned integers,
+    byte and text strings, arrays, maps, null and floats. A byte string is a list of its bytes,
+    as the JSON view shows it."""
 
     def item(pos: int) -> tuple[object, int]:
         initial = data[pos]
@@ -2804,6 +2969,16 @@ def cbor_decode(data: bytes) -> object:
             length, pos = data[pos + 1], pos + 2
         else:
             length, pos = int.from_bytes(data[pos + 1 : pos + 3], "big"), pos + 3
+        if major == 0:
+            return length, pos
+        if major == 2:
+            return list(data[pos : pos + length]), pos + length
+        if major == 4:
+            items = []
+            for _ in range(length):
+                element, pos = item(pos)
+                items.append(element)
+            return items, pos
         if major == 3:
             return data[pos : pos + length].decode("utf-8"), pos + length
         if major == 5:
@@ -2824,8 +2999,15 @@ def every_subcase() -> list[tuple[str, SubCase]]:
     return [(family, sub) for family in FAMILIES for sub in SUBCASES[family]()]
 
 
+def payload_entity(event_type: str) -> str:
+    """The entity a fixture Event of `event_type` is on."""
+    if event_type.startswith("society.signal.area_"):
+        return SOCIETY
+    return ACTOR if event_type == "world.action.v1" else ENTITY
+
+
 def check_signal_payloads() -> None:
-    """Each payload_hex decodes back to the polled `payload` view and to the request."""
+    """Each payload_hex decodes back to its `payload` view."""
     for family, sub in every_subcase():
         for exchange in sub.exchanges:
             body = exchange.expect.get("body")
@@ -2837,12 +3019,13 @@ def check_signal_payloads() -> None:
                 if not isinstance(view, dict) or "payload_hex" not in view:
                     continue
                 decoded = cbor_decode(bytes.fromhex(view["payload_hex"]))
-                if list(decoded) != ["dimension", "value", "subject", "object"]:
+                signal = view["event_type"].startswith("society.signal")
+                if signal and list(decoded) != ["dimension", "value", "subject", "object"]:
                     raise SystemExit(f"{sub.id}: the signal keys are not in declaration order")
                 if decoded != view["payload"]:
                     raise SystemExit(f"{sub.id}: payload_hex does not decode to the payload view")
-                if view["entity"] != ENTITY:
-                    raise SystemExit(f"{sub.id}: the signal entity is not the fixture entity")
+                if view["entity"] != payload_entity(view["event_type"]):
+                    raise SystemExit(f"{sub.id}: an Event is on another entity")
     if cbor_float(0.5) != b"\xf9\x38\x00" or cbor_float(0.1)[0] != 0xFB:
         raise SystemExit("the shortest-float rule is broken")
 
@@ -2870,16 +3053,12 @@ MASKED_DIGESTS = (
     ("urn:pigloros:gateway:v1:schema:preference-revision", "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:option-spec-revision", "provenance", "digest"),
     *(
-        (f"urn:pigloros:gateway:v1:schema:{schema}", member, field_name)
-        for schema in ("decision-preview", "fork", "ensemble")
-        for member, field_name in (
-            ("provenance", "digest"),
-            ("execution_profile", "profile_digest"),
-        )
+        (f"urn:pigloros:gateway:v1:schema:{schema}", "provenance", "digest")
+        for schema in ("decision-preview", "fork", "ensemble", "preview-evidence")
     ),
     *(
         ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", field_name)
-        for field_name in ("execution_profile", "preview", "request")
+        for field_name in ("preview", "request")
     ),
 )
 # `n` lowercase hex digits, not all zero (the contract's hash and correlation ID patterns).

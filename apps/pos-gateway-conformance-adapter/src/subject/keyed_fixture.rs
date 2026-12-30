@@ -50,7 +50,7 @@ const FILE_KEY: [u8; 32] = [0x77; 32];
 const GRANT_SIGNER_SEED: [u8; 32] = [0x66; 32];
 
 /// The operations of the fixture Local Principal: those of the web client, and the Fork's.
-const OPERATIONS: [GatewayOperationV1; 24] = [
+const OPERATIONS: [GatewayOperationV1; 25] = [
     GatewayOperationV1::READ_SESSION,
     GatewayOperationV1::CREATE_SCENARIO_ROOM,
     GatewayOperationV1::DERIVE_SCENARIO_ROOM,
@@ -68,6 +68,7 @@ const OPERATIONS: [GatewayOperationV1; 24] = [
     GatewayOperationV1::READ_FORK,
     GatewayOperationV1::CREATE_ENSEMBLE,
     GatewayOperationV1::READ_ENSEMBLE,
+    GatewayOperationV1::READ_ENSEMBLE_RESULT,
     GatewayOperationV1::READ_PREVIEW_EVIDENCE,
     GatewayOperationV1::CREATE_EXPORT,
     GatewayOperationV1::READ_EXPORT,

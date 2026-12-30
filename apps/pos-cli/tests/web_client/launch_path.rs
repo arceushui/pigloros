@@ -56,7 +56,7 @@ use pos_local_erasure_loader::{
     LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME, RESIDENT_KEYS_CREDENTIAL_NAME,
 };
 use pos_reference::client_transcript::{
-    check_client_transcript_v1, ClientFixtureRulesV1, GatewayContractV1,
+    check_client_transcript_v1, client_outcome_bytes_v1, ClientFixtureRulesV1, GatewayContractV1,
 };
 use pos_runtime::{ErasureExecutionHostV1, LocalErasureSignerRotationV1};
 use pos_store::StoreConfig;
@@ -115,6 +115,7 @@ const RULES: &str = r#"{
   "format": "pigloros.client-fixture-rules.v1",
   "peer": "real-gateway",
   "request_fields": {
+    "createScenarioRoom": ["/descriptor"],
     "createPreference": ["/weights"],
     "createOptionSpec": ["/options"],
     "createDecisionPreview": ["/profile_id"],
@@ -129,7 +130,7 @@ const RULES: &str = r#"{
     "createExport": ["/include"]
   },
   "drop": [],
-  "label": ["target_entity_id"],
+  "label": ["entity_id", "governance_ref", "privacy_export_ref", "target_entity_id"],
   "refused_reads": []
 }"#;
 
@@ -177,8 +178,154 @@ fn compare(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
     ]);
     assert_eq!(changes(&command_line), changes_of_the_path);
     assert_eq!(changes(&web), changes_of_the_path);
-    assert_eq!(judge(&command_line)?, judge(&web)?);
+    let expected = client_outcome_bytes_v1(&expected_outcome(mode, shared)?);
+    assert_eq!(judge(&command_line)?, expected, "the command-line client");
+    assert_eq!(judge(&web)?, expected, "the web client");
     Ok(())
+}
+
+/// The outcome both clients must reach, written from what they are asked to do and from the
+/// ids of the setup files, never from a run.
+///
+/// The ids a run draws are `label:N` in the order they first appear: the governance record,
+/// the society, the person and the consent.
+fn expected_outcome(mode: GatewayModeProfileIdV1, setup: &Path) -> TestResult<Value> {
+    Ok(json!({
+        "format": "pigloros.client-outcome.v1",
+        "operations": expected_operations(profile(mode)),
+        "events": expected_events(setup)?,
+        "claims": [
+            {"operation": "getDecisionPreview", "of": 3, "state": "committed"},
+            {"operation": "getEnsemble", "of": 5, "state": "complete", "replay_claim": "exact"},
+            {"operation": "getExport", "of": 6, "state": "exported", "replay_claim": "exact"},
+        ],
+        "refused_reads": [],
+    }))
+}
+
+/// The Scenario Room both clients save.
+fn expected_room() -> Value {
+    let plugins: Vec<Value> = [
+        "gateway-world-actions",
+        "society-area-a",
+        "society-area-b",
+        "society-area-c",
+    ]
+    .into_iter()
+    .map(|plugin| json!({"plugin_id": plugin, "version": "0.1.0"}))
+    .collect();
+    json!({
+        "schema_version": 1, "tick_duration_ms": 100, "max_ticks": 600,
+        "scheduler_seed": SEED, "scheduler_policy": 0, "intervention_policy": 1,
+        "plugins": plugins,
+        "rules": [{"rule_id": "gateway-world-actions.nudge.scale", "value_micro": 250_000}],
+        "participants": [
+            {"entity_id": "label:3", "kind": "persona"},
+            {"entity_id": "label:2", "kind": "society"},
+        ],
+        "initial_conditions": [
+            {"entity_id": "label:2", "dimension": "trust", "value_micro": 600_000},
+        ],
+        "governance_ref": "label:1",
+        "privacy_export_ref": "label:4",
+    })
+}
+
+/// The nine state-changing requests of the path with the request fields the rules keep.
+fn expected_operations(profile: &str) -> Value {
+    let condition = |label: &str, name: &str, value_micro: i64| {
+        json!({"label": label, "condition": name, "interventions": [{
+            "ordinal": 0, "effective_tick": 2, "target_entity_id": "label:2",
+            "field": "signal_a", "operation": "set", "value_micro": value_micro,
+        }]})
+    };
+    let export = json!({"/include": ["events", "revisions"]});
+    json!([
+        {"operation": "createScenarioRoom", "status": 201,
+         "fields": {"/descriptor": expected_room()}},
+        {"operation": "createPreference", "status": 201, "fields": {"/weights": [
+            {"dimension": "nature", "weight_micro": 800_000},
+            {"dimension": "cost", "weight_micro": -400_000},
+        ]}},
+        {"operation": "createOptionSpec", "status": 201, "fields": {"/options": [
+            {"key": "coast", "label": "Move to the coast", "tags": ["nature", "quiet"]},
+            {"key": "city", "label": "Stay in the city", "tags": ["cost", "culture"]},
+        ]}},
+        {"operation": "createDecisionPreview", "status": 202,
+         "fields": {"/profile_id": profile}},
+        {"operation": "submitSimulatedAction", "status": 201, "fields": {
+            "/observed_seq": 0,
+            "/payload/action_kind": "impulse",
+            "/payload/params": [0.5, 0.25],
+            "/payload/catalogue_version": 1,
+            "/payload/tick": 1,
+        }},
+        {"operation": "createEnsemble", "status": 202, "fields": {
+            "/conditions": [
+                condition("Ordinary", "ordinary", 250_000),
+                condition("Adversarial", "adversarial", -750_000),
+            ],
+            "/horizon_ticks": 3,
+            "/measures": [],
+            "/profile_id": profile,
+        }},
+        {"operation": "createExport", "status": 202, "fields": export},
+        {"operation": "revokeConsent", "status": 201},
+        {"operation": "createExport", "status": 403, "code": "revoked", "fields": export},
+    ])
+}
+
+/// The factual action, then the society Events of both Forks by sequence, the ordinary Fork
+/// first where the two differ.
+///
+/// Area A keeps the assigned value, area B is half of A's and area C three quarters of B's,
+/// each of the Tick before. Sequence 8 is a checkpoint Event that no client sees.
+fn expected_events(setup: &Path) -> TestResult<Vec<Value>> {
+    let mut events = vec![expected_action(setup)?];
+    let ordinary = [[0.25, 0.0, 0.0], [0.25, 0.125, 0.0], [0.25, 0.125, 0.093_75]];
+    let adversarial = [
+        [-0.75, 0.0, 0.0],
+        [-0.75, -0.375, 0.0],
+        [-0.75, -0.375, -0.281_25],
+    ];
+    let areas = [("area_a", "trust"), ("area_b", "opinion"), ("area_c", "economy")];
+    for (first, second) in ordinary.into_iter().zip(adversarial) {
+        for (area, (name, dimension)) in areas.into_iter().enumerate() {
+            events.extend([first[area], second[area]].map(|value| {
+                json!({
+                    "event_type": format!("society.signal.{name}"),
+                    "payload": {
+                        "dimension": dimension, "value": value,
+                        "subject": null, "object": null,
+                    },
+                })
+            }));
+        }
+    }
+    Ok(events)
+}
+
+/// The `world.action.v1` Event: the CBOR array of the `WAC1` magic, version 1, the actor and
+/// body ids, the action kind, the CBOR pair of actuator values, scope 0, catalogue version 1
+/// and Tick 1, whose JSON view shows each byte string as an array of numbers.
+fn expected_action(setup: &Path) -> TestResult<Value> {
+    let bytes = |id: &str| -> TestResult<[u8; 16]> {
+        Ok(u128::from(ulid::Ulid::from_string(id.trim())?).to_be_bytes())
+    };
+    let person = fs::read_to_string(setup.join("person-id.txt"))?;
+    let listed = fs::read_to_string(setup.join("world-bodies.toml"))?;
+    let bodies = toml::from_str::<toml::Value>(&listed)?;
+    let body = bodies
+        .get("bodies")
+        .and_then(|bodies| bodies.get(0))
+        .and_then(toml::Value::as_str)
+        .ok_or("a world body")?;
+    // The half-precision floats 0.5 and 0.25.
+    let params = [0x82_u8, 0xf9, 0x38, 0x00, 0xf9, 0x34, 0x00];
+    Ok(json!({
+        "event_type": "world.action.v1",
+        "payload": [b"WAC1", 1, bytes(&person)?, bytes(body)?, "impulse", params, 0, 1, 1],
+    }))
 }
 
 /// The canonical outcome of a transcript that passes the offline checker.

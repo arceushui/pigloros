@@ -65,7 +65,7 @@ pub fn cache_control_v1<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Optio
 /// cut and consent digests, cover run-local export, Timeline and consent IDs. The digests of a
 /// Preference, `OptionSpec`, Decision Preview, Fork and Ensemble, of their receipts and of the
 /// fixture execution profile cover run-local IDs, random blinds or the profile's bytes.
-const MASKED_DIGESTS: [(&str, &str, &str); 21] = [
+const MASKED_DIGESTS: [(&str, &str, &str); 18] = [
     (
         "urn:pigloros:gateway:v1:schema:scenario-room-revision",
         "provenance",
@@ -124,19 +124,9 @@ const MASKED_DIGESTS: [(&str, &str, &str); 21] = [
         "digest",
     ),
     (
-        "urn:pigloros:gateway:v1:schema:decision-preview",
-        "execution_profile",
-        "profile_digest",
-    ),
-    (
         "urn:pigloros:gateway:v1:schema:fork",
         "provenance",
         "digest",
-    ),
-    (
-        "urn:pigloros:gateway:v1:schema:fork",
-        "execution_profile",
-        "profile_digest",
     ),
     (
         "urn:pigloros:gateway:v1:schema:ensemble",
@@ -144,14 +134,9 @@ const MASKED_DIGESTS: [(&str, &str, &str); 21] = [
         "digest",
     ),
     (
-        "urn:pigloros:gateway:v1:schema:ensemble",
-        "execution_profile",
-        "profile_digest",
-    ),
-    (
-        "urn:pigloros:gateway:v1:schema:admission-receipt",
-        "bound_inputs",
-        "execution_profile",
+        "urn:pigloros:gateway:v1:schema:preview-evidence",
+        "provenance",
+        "digest",
     ),
     (
         "urn:pigloros:gateway:v1:schema:admission-receipt",
@@ -267,6 +252,17 @@ const fn is_text(_: &str) -> bool {
 /// A correlation ID: 32 lowercase hex digits that are not all zero.
 fn is_correlation(text: &str) -> bool {
     is_nonzero_hex(text, 32)
+}
+
+/// Whether `text` has the shape of a captured value: a digest of 64 lowercase hex digits
+/// that are not all zero, or else a canonical ULID.
+#[must_use]
+pub fn captured_shape_v1(text: &str, digest: bool) -> bool {
+    if digest {
+        is_hash(text)
+    } else {
+        is_ulid(text)
+    }
 }
 
 /// A hash: 64 lowercase hex digits that are not all zero.

@@ -81,7 +81,8 @@ document; no production authority is sourced from it.
 For the gateway-client-conformance layer: the normative surface is the served
 operations of the Gateway v1 contract, and not every one is exercised: the
 decision path, from a Preference to an Ensemble, is one Local sub-case over
-fixture execution profiles and resident keys, and no case calls the ledger
+fixture execution profiles and resident keys, the Ensemble result has only its
+refusal, since the Gateway holds no result, and no case calls the ledger
 prediction or OwnTracks operations. Replay is Unavailable. Timeline and Event IDs, cursors
 and error messages are normalized away.
 

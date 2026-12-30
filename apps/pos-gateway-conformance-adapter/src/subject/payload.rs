@@ -25,6 +25,14 @@ const PREFERENCE_DIGEST_SLOT: &str = "{preference_digest}";
 const OPTION_SPEC_DIGEST_SLOT: &str = "{option_spec_digest}";
 /// The literal a request body names the captured Factual Timeline by.
 pub(super) const FACTUAL_SLOT: &str = "{factual}";
+/// The literal a request body names the captured execution profile digest by.
+const PROFILE_DIGEST_SLOT: &str = "{profile_digest}";
+/// The literal a path names the captured Fork's Timeline by.
+pub(super) const FORK_TIMELINE_SLOT: &str = "{fork_timeline}";
+/// The literal a path names the Timeline of the captured Ensemble's first member by.
+pub(super) const ORDINARY_TIMELINE_SLOT: &str = "{ordinary_timeline}";
+/// The literal a path names the Timeline of the captured Ensemble's second member by.
+pub(super) const ADVERSARIAL_TIMELINE_SLOT: &str = "{adversarial_timeline}";
 /// The literal a path names the captured erasure by (#1449).
 pub(super) const ERASURE_SLOT: &str = "{erasure}";
 /// The route-table segment a path names a revision number by: a positive decimal integer
@@ -180,21 +188,27 @@ pub(super) enum CaptureV2 {
     Preference,
     /// The `id` and `digest` of the response fill the `OptionSpec` slots.
     OptionSpec,
-    /// The `request_id` of the response fills [`PREVIEW_SEGMENT`].
+    /// The `request_id` of the response fills [`PREVIEW_SEGMENT`], and the execution profile
+    /// digest it binds fills [`PROFILE_DIGEST_SLOT`].
     Preview,
     /// The `timeline_id` of the response fills [`FACTUAL_SLOT`].
     Action,
     /// The `request_id` of the response fills [`FORK_SEGMENT`].
     Fork,
+    /// The `timeline_id` of the response fills [`FORK_TIMELINE_SLOT`].
+    ForkTimeline,
     /// The `request_id` of the response fills [`ENSEMBLE_SEGMENT`].
     Ensemble,
+    /// The `timeline_id` of the response's two Forks fills [`ORDINARY_TIMELINE_SLOT`] and
+    /// [`ADVERSARIAL_TIMELINE_SLOT`].
+    EnsembleMembers,
 }
 
 /// A slot literal and the JSON pointer of the response value that fills it.
 pub(super) type FillV2 = (&'static str, &'static str);
 
 /// Every slot literal a capture can fill.
-pub(super) const SLOTS: [&str; 14] = [
+pub(super) const SLOTS: [&str; 18] = [
     TIMELINE_SLOT,
     CONSENT_SLOT,
     ROOM_SLOT,
@@ -209,6 +223,10 @@ pub(super) const SLOTS: [&str; 14] = [
     FACTUAL_SLOT,
     FORK_SEGMENT,
     ENSEMBLE_SEGMENT,
+    PROFILE_DIGEST_SLOT,
+    FORK_TIMELINE_SLOT,
+    ORDINARY_TIMELINE_SLOT,
+    ADVERSARIAL_TIMELINE_SLOT,
 ];
 
 impl CaptureV2 {
@@ -229,10 +247,18 @@ impl CaptureV2 {
                 (OPTION_SPEC_SEGMENT, "/id"),
                 (OPTION_SPEC_DIGEST_SLOT, "/digest"),
             ],
-            Self::Preview => &[(PREVIEW_SEGMENT, "/request_id")],
+            Self::Preview => &[
+                (PREVIEW_SEGMENT, "/request_id"),
+                (PROFILE_DIGEST_SLOT, "/bound_inputs/execution_profile"),
+            ],
             Self::Action => &[(FACTUAL_SLOT, "/timeline_id")],
             Self::Fork => &[(FORK_SEGMENT, "/request_id")],
+            Self::ForkTimeline => &[(FORK_TIMELINE_SLOT, "/timeline_id")],
             Self::Ensemble => &[(ENSEMBLE_SEGMENT, "/request_id")],
+            Self::EnsembleMembers => &[
+                (ORDINARY_TIMELINE_SLOT, "/forks/0/timeline_id"),
+                (ADVERSARIAL_TIMELINE_SLOT, "/forks/1/timeline_id"),
+            ],
         }
     }
 }
