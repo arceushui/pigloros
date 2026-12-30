@@ -3014,7 +3014,7 @@ MASKED_DIGESTS = (
     ("urn:pigloros:gateway:v1:schema:option-spec-revision", "provenance", "digest"),
     *(
         (f"urn:pigloros:gateway:v1:schema:{schema}", "provenance", "digest")
-        for schema in ("decision-preview", "fork", "ensemble", "preview-evidence")
+        for schema in ("decision-preview", "fork", "ensemble")
     ),
     *(
         ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", field_name)

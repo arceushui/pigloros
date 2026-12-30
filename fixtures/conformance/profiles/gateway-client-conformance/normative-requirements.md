@@ -234,7 +234,7 @@ fix are permitted nondeterministic operational fields:
 - a member `blind` whose value is 64 lowercase hex digits, not all zero, becomes `"<hash>"` (a
   revision's blind is random);
 - under the same rule, so do the `provenance` `digest` of a `preference-revision`,
-  `option-spec-revision`, `decision-preview`, `preview-evidence`, `fork` or `ensemble` object,
+  `option-spec-revision`, `decision-preview`, `fork` or `ensemble` object,
   and the `bound_inputs` `preview` and `request` of an admission receipt (they cover run-local
   IDs). The execution profile digest is not masked: it is captured once and every later
   response must give the same one;
