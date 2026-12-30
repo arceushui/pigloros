@@ -797,7 +797,11 @@ fn serve_with_person_keys(
 /// Start the Local erasure driver of `started` and the Fork worker of `rebuilt`.
 ///
 /// The driver gives the Gateway its resident keys, and both run as long as the runtime.
-fn start_workers(gateway: &Gateway, rebuilt: RebuiltCounterfactualV1, started: LocalErasureStartV1) {
+fn start_workers(
+    gateway: &Gateway,
+    rebuilt: RebuiltCounterfactualV1,
+    started: LocalErasureStartV1,
+) {
     let driver = LocalErasureDriverTaskV1::spawn(gateway, started);
     drop(rebuilt.spawn(&driver));
     drop(driver);
