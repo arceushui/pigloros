@@ -114,11 +114,14 @@ CONFORMANCE_ARCHIVE_ARTIFACT = "asan-conformance-nextest-archive"
 EXPECTED_BUILD_COMMAND = """set -euo pipefail
 read -ra packages <<<"${CARGO_PACKAGES}"
 # The largest key file's tests were about 30% of the shard time at opt-level
-# 0. Every other workspace crate stays unoptimized.
+# 0. Sealing and opening records is generic code compiled with pos-crypto's
+# level, and needs level 3 to stay inside the store's read time limits. Every
+# other workspace crate stays unoptimized.
 light=()
-for crate in std core alloc pos-core pos-crypto pos-resident-keys; do
+for crate in std core alloc pos-core pos-resident-keys; do
   light+=(--config "profile.dev.package.${crate}.opt-level=1")
 done
+light+=(--config "profile.dev.package.pos-crypto.opt-level=3")
 archive_remainder() {
   RUSTFLAGS="-Z sanitizer=address" \\
     cargo +nightly-2026-07-01 nextest archive "${light[@]}" "${packages[@]}" --all-features \\
@@ -229,9 +232,10 @@ EXPECTED_BUILD_JOB = {
             "run": """set -euo pipefail
 read -ra packages <<<"${CARGO_PACKAGES}"
 light=()
-for crate in std core alloc pos-core pos-crypto pos-resident-keys; do
+for crate in std core alloc pos-core pos-resident-keys; do
   light+=(--config "profile.dev.package.${crate}.opt-level=1")
 done
+light+=(--config "profile.dev.package.pos-crypto.opt-level=3")
 RUSTFLAGS="-Z sanitizer=address" \\
   cargo +nightly-2026-07-01 nextest archive "${light[@]}" "${packages[@]}" --all-features \\
   --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \\

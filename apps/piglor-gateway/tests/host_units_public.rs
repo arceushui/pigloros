@@ -20,7 +20,7 @@ mod tests {
     const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
-    const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
+    const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --bundle /usr/share/pigloros/closure";
     const SERVE_UNIT: [&str; 15] = [
         "Type=exec",
         "User=pigloros",
@@ -156,10 +156,10 @@ mod tests {
 
     #[test]
     fn each_erasure_drop_in_keeps_its_profile_and_requires_the_export_signer() {
-        for (drop_in, serve) in [
-            (ERASURE, LOCAL_SERVE),
-            (AIR_GAPPED_ERASURE, AIR_GAPPED_SERVE),
-        ] {
+        let flags = "--require-local-erasure --require-export-signer";
+        let local = format!("{LOCAL_SERVE} {flags}");
+        let air_gapped = AIR_GAPPED_SERVE.replace(" --bundle", &format!(" {flags} --bundle"));
+        for (drop_in, serve) in [(ERASURE, local), (AIR_GAPPED_ERASURE, air_gapped)] {
             require(drop_in, &["[Service]"]);
             require_credentials(
                 drop_in,
@@ -171,7 +171,6 @@ mod tests {
                     "pigloros.gateway-export-signer",
                 ],
             );
-            let serve = format!("{serve} --require-local-erasure --require-export-signer");
             assert_eq!(
                 starting_with(drop_in, "ExecStart"),
                 ["ExecStart=", serve.as_str()]

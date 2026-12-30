@@ -150,11 +150,18 @@ fieldset {
   margin: 0 0 1rem;
 }
 
-form {
+form,
+.starter-worlds {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 0.5rem;
   padding: 0 1rem 1rem;
+}
+
+.digest {
+  font-family: ui-monospace, monospace;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
 }
 
 fieldset {
@@ -273,6 +280,23 @@ td {
 
 .events {
   overflow-wrap: anywhere;
+}
+
+/* The two Forks of a comparison stand side by side where there is room. */
+.forks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.forks > section {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.compared,
+.evidence {
+  overflow-x: auto;
 }
 
 .stage {

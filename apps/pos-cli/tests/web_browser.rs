@@ -16,6 +16,8 @@ pub mod answers;
 pub mod cdp;
 #[path = "web_client/clean_room.rs"]
 mod clean_room;
+#[path = "web_client/comparison.rs"]
+mod comparison;
 #[path = "web_client/journey.rs"]
 mod journey;
 #[path = "web_client/late.rs"]
@@ -24,6 +26,8 @@ mod late;
 pub mod rules;
 #[path = "web_client/sources.rs"]
 mod sources;
+#[path = "web_client/starter_worlds.rs"]
+mod starter_worlds;
 #[path = "web_client/transcript_proxy.rs"]
 pub mod transcript_proxy;
 
@@ -425,6 +429,10 @@ fn bind(
             ledger_source: None,
             network_grants: BTreeSet::new(),
             listed_hosts: BTreeSet::new(),
+            bundle: (mode == GatewayModeProfileIdV1::AirGapped).then(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../piglor-gateway/tests/data/air_gapped_closure")
+            }),
         },
         host,
     )?)

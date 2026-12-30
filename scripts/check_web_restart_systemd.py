@@ -22,6 +22,8 @@ import tempfile
 import time
 import tomllib
 
+from check_resident_keys_systemd import CLOSURE_HOME, install_closure
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UNIT_SOURCES = ROOT / "deploy/systemd"
 CLIENT_SOURCE = ROOT / "deploy/web/client"
@@ -39,7 +41,7 @@ PROVISION = "piglor-gateway-local-principal-provision.service"
 DROP_IN = f"{WEB}.d/air-gapped.conf"
 # Every file and directory that install(), systemd or the Gateway makes.
 INSTALLED = (
-    GATEWAY_BINARY, POS, SHARE, STATE, RUNTIME, CREDENTIAL,
+    GATEWAY_BINARY, POS, SHARE, CLOSURE_HOME, STATE, RUNTIME, CREDENTIAL,
     *(f"{UNITS}/{name}" for name in (GATEWAY, WEB, f"{WEB}.d", PROVISION)),
     # Where enabling the web server links it.
     f"{UNITS}/{GATEWAY}.wants",
@@ -235,6 +237,7 @@ def install(mode: str, gateway: str, pos: str, work: pathlib.Path) -> Host:
         root("install", "-m", "0644", str(UNIT_SOURCES / source), f"{UNITS}/{name}")
     if drop_in:
         root("install", "-D", "-m", "0644", str(UNIT_SOURCES / drop_in), f"{UNITS}/{DROP_IN}")
+        install_closure()
     root("systemctl", "daemon-reload")
 
     # The first start binds the database to the mode, which provisioning needs.

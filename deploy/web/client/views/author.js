@@ -1,7 +1,9 @@
-// Writing Scenario Rooms, Preferences and OptionSpecs.
+// Writing Scenario Rooms, Preferences and OptionSpecs, or pre-filling them from curated starter worlds.
 
 import { append, field, form, h, replace, rows, select } from "../dom.js";
 import { requests } from "../gateway.js";
+import { bindTemplate } from "../starter-worlds/bind.js";
+import { listGallery, parseAndVerifyTemplate } from "../starter-worlds/templates.js";
 import {
   change,
   chosenThing,
@@ -18,6 +20,8 @@ import {
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const SOCIETY_TRUST = "0.6";
+const CALIBRATION_DISCLOSURE =
+  "Example template only — not real-world predictive truth. Starter templates never author calibration claims; Calibration Reports are derived by the host only from resolved predictions.";
 
 // A new ULID, for a society that takes part in a room.
 function newUlid() {
@@ -53,12 +57,103 @@ function startFrom(ctx, kind, empty, request, fill, place) {
       }
     }
   });
-  return chooser;
+  return {
+    element: chooser,
+    reset() {
+      // Advance the turn counter so any in-flight earlier revision read is ignored.
+      turn();
+      chooser.value = "";
+      replace(place);
+    },
+  };
 }
 
 function saved(ctx, chooser, data, status) {
   chooser.value = thingKey(data);
   done(status, "complete", `Saved as revision ${data.revision} of ${data.id}.`);
+}
+
+function provenanceBadge(kind) {
+  return h("span", { class: "badge", "data-provenance": kind }, kind);
+}
+
+function starterWorldSection(ctx, forms) {
+  let gallery;
+  try {
+    gallery = listGallery();
+  } catch (error) {
+    return h(
+      "section",
+      { class: "starter-worlds", "aria-label": "Curated starter worlds" },
+      h("h3", {}, "Curated starter worlds"),
+      h("p", { role: "alert", class: "problem" }, error.message),
+    );
+  }
+
+  const chooser = select(gallery.map((entry) => [entry.template_id, entry.title]));
+  const details = h("div", { class: "starter-details" });
+  const status = h("div", { class: "status", role: "status" });
+
+  const selectedEntry = () => gallery.find((entry) => entry.template_id === chooser.value) ?? gallery[0];
+
+  const renderDetails = () => {
+    const entry = selectedEntry();
+    replace(
+      details,
+      h("p", {}, provenanceBadge(entry.source_kind), " ", entry.summary),
+      h("p", { class: "hint" }, `Required Plugins: ${entry.required_plugins.join(", ")}`),
+      h("p", { class: "hint digest" }, `Verified template digest: ${entry.template_digest}`),
+      h("p", { class: "hint" }, CALIBRATION_DISCLOSURE),
+    );
+  };
+  chooser.addEventListener("change", () => {
+    replace(status);
+    renderDetails();
+  });
+  renderDetails();
+
+  const loadSelected = () => {
+    const entry = selectedEntry();
+    try {
+      const verified = parseAndVerifyTemplate(entry.rawJson);
+      const bundle = bindTemplate(verified, ctx.session(), ctx.context(), {
+        actorEntityId: ctx.actor,
+      });
+      forms.room.fill(bundle.scenario_room_draft.descriptor, true);
+      forms.preference.fill(bundle.preference_draft, true);
+      forms.option.fill(bundle.option_spec_drafts[0], true);
+      replace(
+        status,
+        h(
+          "p",
+          { class: "state-line" },
+          provenanceBadge(bundle.source_kind),
+          ` Loaded "${entry.title}" into the forms below. Nothing has been saved yet: review or edit the fields and save each form.`,
+        ),
+        h("p", { class: "hint digest" }, `Template digest: ${bundle.template_digest}`),
+      );
+    } catch (error) {
+      replace(
+        status,
+        h("p", { role: "alert", class: "problem" }, h("span", { "aria-hidden": "true" }, "⚠ "), error.message),
+      );
+    }
+  };
+
+  return h(
+    "section",
+    { class: "starter-worlds", "aria-label": "Curated starter worlds" },
+    h("h3", {}, "Curated starter worlds"),
+    h(
+      "p",
+      {},
+      "Start from an offline multi-tick society template. Loading fills the forms below without saving until you choose Save.",
+    ),
+    field("Starter world", chooser),
+    details,
+    h("button", { type: "button", onclick: loadSelected }, "Load starter world"),
+    status,
+  );
 }
 
 function roomForm(ctx) {
@@ -95,29 +190,39 @@ function roomForm(ctx) {
     ]),
   );
   const read = h("div", {});
+  const fill = (descriptor, resetSource = false) => {
+    if (resetSource) {
+      source.reset();
+    }
+    tick.value = descriptor.tick_duration_ms;
+    ticks.value = descriptor.max_ticks;
+    seed.value = descriptor.scheduler_seed;
+    scheduler.value = descriptor.scheduler_policy;
+    intervention.value = descriptor.intervention_policy;
+    chosenPlugins.set(descriptor.plugins);
+    rules.set(descriptor.rules.map((rule) => ({ rule_id: rule.rule_id, value: fromMicro(rule.value_micro) })));
+    participants.set(descriptor.participants);
+    conditions.set(
+      descriptor.initial_conditions.map((each) => ({ ...each, value: fromMicro(each.value_micro) })),
+    );
+    if (
+      descriptor.privacy_export_ref &&
+      [...consent.options].some((option) => option.value === descriptor.privacy_export_ref)
+    ) {
+      consent.value = descriptor.privacy_export_ref;
+    }
+  };
   const source = startFrom(
     ctx,
     "room",
     "Nothing: a new Scenario Room",
     requests.room,
-    ({ descriptor }) => {
-      tick.value = descriptor.tick_duration_ms;
-      ticks.value = descriptor.max_ticks;
-      seed.value = descriptor.scheduler_seed;
-      scheduler.value = descriptor.scheduler_policy;
-      intervention.value = descriptor.intervention_policy;
-      chosenPlugins.set(descriptor.plugins);
-      rules.set(descriptor.rules.map((rule) => ({ rule_id: rule.rule_id, value: fromMicro(rule.value_micro) })));
-      participants.set(descriptor.participants);
-      conditions.set(
-        descriptor.initial_conditions.map((each) => ({ ...each, value: fromMicro(each.value_micro) })),
-      );
-    },
+    ({ descriptor }) => fill(descriptor),
     read,
   );
   // A room that starts from nothing gets its own seed.
-  source.addEventListener("change", () => {
-    if (source.value === "") {
+  source.element.addEventListener("change", () => {
+    if (source.element.value === "") {
       seed.value = newSeed();
     }
   });
@@ -129,7 +234,7 @@ function roomForm(ctx) {
   const addBody = (body) => () =>
     participants.set([...participants.read(), { entity_id: body, kind: "world-body" }]);
 
-  return form(
+  const element = form(
     "Scenario Room",
     "Save Scenario Room",
     async (status) => {
@@ -151,13 +256,13 @@ function roomForm(ctx) {
         governance_ref: context?.governance_record_id,
         privacy_export_ref: consent.value,
       };
-      const from = chosenThing(ctx, "room", source);
+      const from = chosenThing(ctx, "room", source.element);
       const spec = from
         ? requests.deriveRoom(from.id, from.revision, descriptor)
         : requests.createRoom(descriptor);
       const room = await change(ctx, spec, "Save a Scenario Room", status);
       if (room) {
-        source.value = thingKey(room);
+        source.element.value = thingKey(room);
         done(
           status,
           "committed",
@@ -165,7 +270,7 @@ function roomForm(ctx) {
         );
       }
     },
-    field("Start from", source),
+    field("Start from", source.element),
     read,
     field("Tick length in milliseconds", tick),
     field("Number of Ticks", ticks),
@@ -195,27 +300,33 @@ function roomForm(ctx) {
           : "This host named no governance record, so it will refuse a room.",
     ),
   );
+  return { element, fill };
 }
 
 function preferenceForm(ctx) {
   const weights = rows("weight", [["dimension", "Dimension"], ["weight", "Weight, from -1 to 1"]], [{}, {}], 64);
   const read = h("div", {});
+  const fill = (preference, resetSource = false) => {
+    if (resetSource) {
+      source.reset();
+    }
+    weights.set(
+      preference.weights.map((each) => ({ dimension: each.dimension, weight: fromMicro(each.weight_micro) })),
+    );
+  };
   const source = startFrom(
     ctx,
     "preference",
     "Nothing: a new Preference",
     requests.preference,
-    (preference) =>
-      weights.set(
-        preference.weights.map((each) => ({ dimension: each.dimension, weight: fromMicro(each.weight_micro) })),
-      ),
+    fill,
     read,
   );
-  return form(
+  const element = form(
     "Preference",
     "Save Preference",
     async (status) => {
-      const from = chosenThing(ctx, "preference", source);
+      const from = chosenThing(ctx, "preference", source.element);
       const value = {
         schema_version: 1,
         weights: weights.read().map(({ dimension, weight }) => ({
@@ -226,13 +337,14 @@ function preferenceForm(ctx) {
       };
       const preference = await change(ctx, requests.createPreference(value), "Save a Preference", status);
       if (preference) {
-        saved(ctx, source, preference, status);
+        saved(ctx, source.element, preference, status);
       }
     },
-    field("Start from", source),
+    field("Start from", source.element),
     read,
     weights.element,
   );
+  return { element, fill };
 }
 
 function optionForm(ctx) {
@@ -242,31 +354,40 @@ function optionForm(ctx) {
     [{}, {}],
   );
   const read = h("div", {});
-  // Coordinates are not edited here, so a derived revision keeps those it had.
+  // Coordinates are not edited here, so a derived revision or starter world keeps those it had.
   let places = new Map();
+  const fill = (spec, resetSource = false) => {
+    if (resetSource) {
+      source.reset();
+    }
+    places = new Map(spec.options.map((option) => [option.key, option.coordinates]));
+    options.set(
+      spec.options.map((option) => ({
+        key: option.key,
+        label: option.label,
+        tags: option.tags.join(", "),
+        lean: option.lean_hint_micro === undefined ? "" : fromMicro(option.lean_hint_micro),
+      })),
+    );
+  };
   const source = startFrom(
     ctx,
     "option-spec",
     "Nothing: a new OptionSpec",
     requests.optionSpec,
-    (spec) => {
-      places = new Map(spec.options.map((option) => [option.key, option.coordinates]));
-      options.set(
-        spec.options.map((option) => ({
-          key: option.key,
-          label: option.label,
-          tags: option.tags.join(", "),
-          lean: option.lean_hint_micro === undefined ? "" : fromMicro(option.lean_hint_micro),
-        })),
-      );
-    },
+    fill,
     read,
   );
-  return form(
+  source.element.addEventListener("change", () => {
+    if (source.element.value === "") {
+      places = new Map();
+    }
+  });
+  const element = form(
     "OptionSpec",
     "Save OptionSpec",
     async (status) => {
-      const from = chosenThing(ctx, "option-spec", source);
+      const from = chosenThing(ctx, "option-spec", source.element);
       const value = {
         schema_version: 1,
         options: options.read().map(({ key, label, tags, lean }) => ({
@@ -274,29 +395,34 @@ function optionForm(ctx) {
           label,
           tags: tags.split(",").map((tag) => tag.trim()).filter(Boolean),
           ...(lean !== "" && { lean_hint_micro: micro(lean, "A lean hint") }),
-          ...(from && places.get(key) && { coordinates: places.get(key) }),
+          ...(places.get(key) && { coordinates: places.get(key) }),
         })),
         ...(from && { parent: { id: from.id, revision: from.revision } }),
       };
       const spec = await change(ctx, requests.createOptionSpec(value), "Save an OptionSpec", status);
       if (spec) {
-        saved(ctx, source, spec, status);
+        saved(ctx, source.element, spec, status);
       }
     },
-    field("Start from", source),
+    field("Start from", source.element),
     read,
     options.element,
   );
+  return { element, fill };
 }
 
 export function render(root, ctx) {
+  const room = roomForm(ctx);
+  const preference = preferenceForm(ctx);
+  const option = optionForm(ctx);
   append(
     root,
     h("h2", { tabindex: "-1" }, "Author"),
     h("p", {}, "Each save makes a new revision. An earlier revision never changes."),
     contextFailure(ctx),
-    roomForm(ctx),
-    preferenceForm(ctx),
-    optionForm(ctx),
+    starterWorldSection(ctx, { room, preference, option }),
+    room.element,
+    preference.element,
+    option.element,
   );
 }

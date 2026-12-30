@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 
+from check_resident_keys_systemd import CLOSURE_HOME, install_closure
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SYSTEMD = ROOT / "deploy/systemd"
 # The Fork admission credentials and the two user ids they name; a test in
@@ -40,9 +42,21 @@ FORK_CREDENTIALS = {
     "pigloros.fork-admission-host-signer": "FAHK1.cbor",
     "pigloros.fork-classifier-profile": "FCP1.cbor",
 }
+# Every lasting file and directory that install(), the checks or the Gateway makes.
+INSTALLED = (
+    BINARY, STATE, CLOSURE_HOME, JOURNAL_CONF,
+    *(f"{UNITS}/{name}" for name in (UNIT, f"{UNIT}.d", PROVISION)),
+    *(f"{CREDENTIALS}/{name}.cred" for name in FORK_CREDENTIALS),
+)
+# Each mode's unit, profile, and what its command line adds to the Fork drop-in's.
 MODES = (
-    ("Local", "piglor-gateway.service", "gateway-mode-local-v1"),
-    ("Air-Gapped", "air-gapped/piglor-gateway.service", "gateway-mode-air-gapped-v1"),
+    ("Local", "piglor-gateway.service", "gateway-mode-local-v1", ""),
+    (
+        "Air-Gapped",
+        "air-gapped/piglor-gateway.service",
+        "gateway-mode-air-gapped-v1",
+        f" --bundle {CLOSURE_HOME}/closure",
+    ),
 )
 TIMEOUT = 120
 
@@ -67,7 +81,15 @@ def attempt(*command: str) -> str:
 
 
 def exists(path: str) -> bool:
-    return subprocess.run(["sudo", "test", "-e", path], timeout=TIMEOUT).returncode == 0
+    """Whether anything, also a dangling link, is at the path."""
+    test = ["sudo", "test", "-e", path, "-o", "-L", path]
+    return subprocess.run(test, timeout=TIMEOUT).returncode == 0
+
+
+def known(database: str) -> bool:
+    """Whether the passwd or group database has the pigloros entry."""
+    query = ["getent", database, "pigloros"]
+    return subprocess.run(query, capture_output=True, timeout=TIMEOUT).returncode == 0
 
 
 def waited(read, wanted: str) -> str:
@@ -81,10 +103,18 @@ def waited(read, wanted: str) -> str:
         time.sleep(0.5)
 
 
-def install(gateway: str, work: str) -> None:
+def preflight() -> None:
+    """Refuses a host on which removing what install() makes would lose something."""
     check(os.environ.get("CI") == "true", "this check runs only on a CI runner")
-    for path in (BINARY, STATE, f"{UNITS}/{UNIT}", JOURNAL_CONF):
+    # Without this a refused sudo would read as "nothing is there".
+    root("true")
+    for path in INSTALLED:
         check(not exists(path), f"{path} is there already: this isn't a fresh runner")
+    for database in ("passwd", "group"):
+        check(not known(database), f"pigloros is in {database} already")
+
+
+def install(gateway: str, work: str) -> None:
     drill = json.loads(DRILL.read_text(encoding="utf-8"))
     uid = str(drill["service_uid"])
     account = ("useradd", "--system", "--user-group", "--no-create-home", "--uid", uid)
@@ -92,6 +122,7 @@ def install(gateway: str, work: str) -> None:
     root("install", "-m", "0755", gateway, BINARY)
     root("install", "-m", "0644", str(SYSTEMD / JOURNAL_CONF.rsplit("/", 1)[1]), JOURNAL_CONF)
     root("install", "-m", "0644", str(SYSTEMD / PROVISION), f"{UNITS}/{PROVISION}")
+    install_closure()
     root("mkdir", "-p", "-m", "0700", CREDENTIALS)
     for name, source in FORK_CREDENTIALS.items():
         target = f"{CREDENTIALS}/{name}.cred"
@@ -137,7 +168,7 @@ def serve_and_check(what: str, fork: bool) -> None:
     print(f"{what}: the line is in the Gateway's journal and the file was written", flush=True)
 
 
-def serve_both_ways(mode: str, unit: str, profile: str, work: str) -> None:
+def serve_both_ways(mode: str, unit: str, profile: str, bundle: str, work: str) -> None:
     root("rm", "-rf", STATE)
     root("install", "-m", "0644", str(SYSTEMD / unit), f"{UNITS}/{UNIT}")
     root("systemctl", "daemon-reload")
@@ -146,8 +177,10 @@ def serve_both_ways(mode: str, unit: str, profile: str, work: str) -> None:
     root("systemctl", "start", PROVISION)
     shipped = (SYSTEMD / "drop-ins/local-fork-admission.conf").read_text(encoding="utf-8")
     drop_in = pathlib.Path(work, "local-fork-admission.conf")
-    # The drop-in serves the Local profile; an Air-Gapped host changes it.
-    drop_in.write_text(shipped.replace("gateway-mode-local-v1", profile), encoding="utf-8")
+    # The drop-in serves the Local profile; an Air-Gapped host changes it and names its bundle.
+    fork = "--require-local-fork-authority"
+    served = shipped.replace("gateway-mode-local-v1", profile).replace(fork, f"{fork}{bundle}")
+    drop_in.write_text(served, encoding="utf-8")
     root("install", "-D", "-m", "0644", str(drop_in), DROP_IN)
     root("systemctl", "daemon-reload")
     serve_and_check(f"{mode} with the Fork drop-in", fork=True)
@@ -155,21 +188,24 @@ def serve_both_ways(mode: str, unit: str, profile: str, work: str) -> None:
 
 
 def remove() -> None:
+    """Undoes install() as far as it got."""
     attempt("systemctl", "stop", UNIT, PROVISION)
-    credentials = [f"{CREDENTIALS}/{name}.cred" for name in FORK_CREDENTIALS]
-    units = [f"{UNITS}/{UNIT}", f"{UNITS}/{UNIT}.d", f"{UNITS}/{PROVISION}"]
-    root("rm", "-rf", BINARY, STATE, JOURNAL_CONF, *units, *credentials)
+    root("rm", "-rf", *INSTALLED)
     root("systemctl", "daemon-reload")
-    root("userdel", "pigloros")
+    if known("passwd"):
+        root("userdel", "pigloros")
+    if known("group"):
+        root("groupdel", "pigloros")
 
 
 def main() -> None:
     gateway = str(pathlib.Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory() as work:
-        install(gateway, work)
+        preflight()
         try:
-            for mode, unit, profile in MODES:
-                serve_both_ways(mode, unit, profile, work)
+            install(gateway, work)
+            for mode in MODES:
+                serve_both_ways(*mode, work)
         except BaseException:
             units = ("--namespace=*", "--no-pager", "--boot", "--unit=piglor-gateway*")
             print(attempt("journalctl", *units), flush=True)

@@ -84,6 +84,20 @@ export const requests = {
   createPreview: (value) => json("createDecisionPreview", "/decision-previews", value),
   submitAction: (preview, action) =>
     post("submitSimulatedAction", `/decision-previews/${id(preview)}/actions`, actionBody(action)),
+  createEnsemble: (preview, value) =>
+    json("createEnsemble", `/decision-previews/${id(preview)}/ensembles`, value),
+  ensemble: (ensemble) => get(`/ensembles/${id(ensemble)}`),
+  evidence: (preview, ensemble, cursor, knowledgeCursor) => {
+    const query = [
+      ["ensemble_id", ensemble],
+      ["cursor", cursor],
+      ["knowledge_cursor", knowledgeCursor],
+    ]
+      .filter(([, value]) => value)
+      .map(([name, value]) => `${name}=${id(value)}`)
+      .join("&");
+    return get(`/decision-previews/${id(preview)}/evidence${query && `?${query}`}`);
+  },
   events: (timeline, from) => get(`/timelines/${id(timeline)}/events?from_seq=${id(from)}&limit=100`),
   projection: (timeline) => get(`/timelines/${id(timeline)}/projection`),
   createExport: (include) =>

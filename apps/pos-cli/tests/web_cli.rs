@@ -58,17 +58,21 @@ fn check_names_the_release_the_digest_and_each_missing_grant() -> TestResult {
                    missing permission world.action.v1.submit\n\
                    missing permission timeline.events.read\n\
                    missing permission timeline.projection.read\n\
+                   missing permission ensemble.create\n\
+                   missing permission ensemble.read\n\
+                   missing permission preview-evidence.read\n\
                    missing permission export.create\n\
                    missing permission export.read\n\
                    missing permission export.member.read\n\
                    missing permission consent.revoke\n\
                    missing permission erasure.request\n\
                    missing permission erasure.read\n\
-                   missing consent operation scenario-room\n\
-                   missing consent operation scenario-room.revision\n\
-                   missing consent operation preference\n\
-                   missing consent operation option-spec\n\
-                   missing consent operation decision-preview\n\
+                   missing consent operation scenario-room with Forks\n\
+                   missing consent operation scenario-room.revision with Forks\n\
+                   missing consent operation preference with Forks\n\
+                   missing consent operation option-spec with Forks\n\
+                   missing consent operation decision-preview with Forks\n\
+                   missing consent operation ensemble with Forks\n\
                    missing consent operation export with export\n";
     assert_eq!(
         pos_web(&["check", client, "--setup", document])?,

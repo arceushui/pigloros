@@ -538,6 +538,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         for name in names:
             for kept, changed in (
                 ("opt-level=1", "opt-level=3"),
+                ("pos-crypto.opt-level=3", "pos-crypto.opt-level=1"),
                 ("in std core", "in std pos-sandboxd core"),
                 ('package.${crate}.opt-level', "opt-level"),
                 ('"${light[@]}" ', ""),
