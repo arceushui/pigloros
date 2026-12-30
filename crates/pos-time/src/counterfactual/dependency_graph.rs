@@ -336,10 +336,11 @@ fn keep_first(
     edge: &InputDependencyV1,
     error: DependencyGraphErrorV1,
 ) {
-    let key = edge_coordinate(edge);
-    if first.as_ref().is_none_or(|(kept, _)| key < *kept) {
-        *first = Some((key, error));
-    }
+    *first = first
+        .take()
+        .into_iter()
+        .chain(std::iter::once((edge_coordinate(edge), error)))
+        .min_by(|left, right| left.0.cmp(&right.0));
 }
 
 fn check_work_bounds(

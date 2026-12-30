@@ -65,7 +65,7 @@ use pos_time::counterfactual::frontier::{
     dependency_graph_digest_v1, derive_recomputation_frontier_v1,
 };
 use pos_time::counterfactual::frontier_source::{
-    RecordedFrontierSourceV1, RecordedGraphScanV1, MAX_GRAPH_SCAN_ROWS_V1,
+    RecordedFrontierSourceV1, RecordedGraphScanV1, MAX_GRAPH_SCAN_BYTES_V1, MAX_GRAPH_SCAN_ROWS_V1,
 };
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
@@ -615,6 +615,8 @@ struct FakePort {
     fault: Option<StoreError>,
     /// Edges that the count claims beyond those stored.
     miscount: u64,
+    /// Edges that the count leaves out of those stored.
+    uncounted: u64,
     requests: RefCell<Vec<Request>>,
 }
 
@@ -690,7 +692,8 @@ impl CounterfactualDependencyReadPortV1 for FakePort {
                 .through_tick()
                 .is_none_or(|tick| edge.consumer().tick() <= tick)
         });
-        Ok(u64::try_from(within.count()).unwrap_or(u64::MAX) + self.miscount)
+        let counted = u64::try_from(within.count()).unwrap_or(u64::MAX);
+        Ok(counted.saturating_sub(self.uncounted) + self.miscount)
     }
 }
 
@@ -1060,6 +1063,106 @@ fn a_step_reads_large_nodes_in_parts() -> TestResult {
     let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
     assert_eq!(source.scan_recorded_graph(&plan, &mut scan)?, None);
     assert_eq!(source.port().pages(true, RowKind::Nodes), 4);
+    Ok(())
+}
+
+/// The bytes that a step counts for the row of `node`.
+fn row_bytes(node: &Node) -> usize {
+    node.node.owner_id.len() + 32 * node.input_digests.len() + 128
+}
+
+/// A step reads no further page once its node bytes are exactly its share.
+#[test]
+fn a_step_reads_no_node_past_its_share_of_bytes() -> TestResult {
+    let plan = plan(|_| {})?;
+    let mut graph = graph_with(&plan, &[])?;
+    let last = graph.nodes.last().ok_or("the graph has nodes")?.node.tick;
+    let inputs: Vec<[u8; 32]> = (1..=4_096_u32)
+        .map(|number| {
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&number.to_be_bytes());
+            digest
+        })
+        .collect();
+    for position in 0..15 {
+        let mut large = endogenous(last, 1_000 + position, "large", 40);
+        large.input_digests.clone_from(&inputs);
+        graph.nodes.push(large);
+    }
+    // One node that ends exactly at a step's node bytes, and one after it.
+    let read: usize = graph.nodes.iter().map(row_bytes).sum();
+    let rest = MAX_GRAPH_SCAN_BYTES_V1 / 4 - read - 128;
+    let owner = "f".repeat((rest - 1) % 32 + 1);
+    let mut filler = endogenous(last, 1_015, &owner, 40);
+    filler.input_digests = inputs[..(rest - owner.len()) / 32].to_vec();
+    graph.nodes.push(filler);
+    graph.nodes.push(endogenous(last, 1_016, "after", 40));
+    let source = recorded_source(&graph, 1)?;
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
+    assert_eq!(source.scan_recorded_graph(&plan, &mut scan)?, None);
+    assert_eq!(source.port().requests.borrow().len(), graph.nodes.len() - 1);
+    Ok(())
+}
+
+/// The node rows that a step reads count against its row bound.
+#[test]
+fn a_step_reads_at_most_its_rows_of_nodes() -> TestResult {
+    let plan = plan(|_| {})?;
+    let hand_built = graph_with(&plan, &[])?;
+    let source = recorded_source(&hand_built, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    let mut scan = RecordedGraphScanV1::new(3);
+    assert_eq!(source.scan_recorded_graph(&plan, &mut scan)?, None);
+    let requests = source.port().requests.borrow();
+    let asked: Vec<usize> = requests.iter().map(|&(_, _, asked)| asked).collect();
+    // The two prefix nodes leave one row for the generation's.
+    assert_eq!(asked, [3, 1]);
+    Ok(())
+}
+
+/// A step checks nodes until their bytes reach its share, and none after.
+#[test]
+fn a_step_checks_nodes_up_to_its_share_of_bytes() -> TestResult {
+    let plan = plan(|_| {})?;
+    let hand_built = graph_with(&plan, &[])?;
+    let (_, earlier) = hand_built.nodes.split_last().ok_or("the graph has nodes")?;
+    let earlier: usize = earlier.iter().map(row_bytes).sum();
+    for (check_bytes, expected) in [(earlier, 2), (earlier + 1, 1)] {
+        let source = recorded_source(&hand_built, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+        let mut scan =
+            RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1).with_check_bytes(check_bytes);
+        let (_, steps) = scanned(&source, &plan, &mut scan)?;
+        assert_eq!(steps, expected, "{check_bytes}");
+    }
+    Ok(())
+}
+
+/// A scan reads no page after the one with the row past a bound.
+#[test]
+fn a_scan_stops_reading_at_the_row_past_its_bounds() -> TestResult {
+    let plan = plan(|_| {})?;
+    // Nodes that declare no input and a count that leaves every edge out, so
+    // that only the rows read can pass a bound.
+    let mut bare = graph_with(&plan, &[])?;
+    for node in &mut bare.nodes {
+        node.input_digests.clear();
+    }
+    let (prefix, fork) = split_rows(&bare)?;
+    // The fourth node; all twelve nodes and then the third edge.
+    for (max_nodes, max_edges, pages) in [(3, 5_000, 4), (5_000, 2, 15)] {
+        let mut port = FakePort::recorded(prefix.clone(), 1, vec![(1, fork.clone())]);
+        port.uncounted = u64::MAX;
+        let bounds = Bounds {
+            max_nodes,
+            max_edges,
+        };
+        let source = RecordedFrontierSourceV1::new(port, generation(1), bounds).with_page_limit(1);
+        let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
+        assert_eq!(
+            scanned(&source, &plan, &mut scan),
+            Err(Box::new(AdmissionError::DependencyGraphInvalid))
+        );
+        assert_eq!(source.port().requests.borrow().len(), pages);
+    }
     Ok(())
 }
 

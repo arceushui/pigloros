@@ -715,6 +715,9 @@ fn verify(
     Ok(checked.map(|finished| assert!(finished)))
 }
 
+/// The most calls a check of one row a call takes in these tests.
+const MAX_CHECK_CALLS: usize = 1_000;
+
 struct FailingReads(CounterfactualStoreErrorV1);
 
 impl CounterfactualDependencyReadPortV1 for FailingReads {
@@ -1758,6 +1761,62 @@ fn the_recorded_graph_of_a_completed_run_has_the_published_digest() -> TestResul
     let admitted = admit_all(&mut lab, &run)?;
     finish(&mut lab, &run, admitted.receipt)?;
     assert_eq!(verify(&mut lab, &run)?, Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_check_of_one_row_a_call_goes_on_from_the_part_it_read() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    finish(&mut lab, &run, admitted.receipt)?;
+    let mut progress = RecordedGraphProgressV1 {
+        step_rows: 1,
+        ..RecordedGraphProgressV1::default()
+    };
+    for call in 1..=MAX_CHECK_CALLS {
+        let checked = lab.lend(|ports, _| run.verify_recorded_graph(&*ports, &mut progress))?;
+        if settled(checked)? {
+            assert!(call > 1);
+            return Ok(());
+        }
+        assert!(progress.open.is_some(), "call {call} kept nothing");
+    }
+    Err("the check did not finish".into())
+}
+
+#[test]
+fn a_basis_that_moved_since_the_first_part_ends_incomplete() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    finish(&mut lab, &run, admitted.receipt)?;
+    let first = settled(lab.lend(|ports, _| run.current_basis(&*ports))?)?;
+    assert_eq!(
+        lab.lend(|ports, _| run.unchanged_basis(&*ports, &first))?,
+        Ok(())
+    );
+    let head = CounterfactualBasisV1 {
+        fork_logical_head: first.fork_logical_head.next(),
+        ..first
+    };
+    let generation = CounterfactualBasisV1 {
+        generation: first.generation + 1,
+        ..first
+    };
+    let digest = CounterfactualBasisV1 {
+        facts: CounterfactualFactsV1 {
+            dependency_graph_digest: Hash::from_bytes([0xee; 32]),
+            ..first.facts
+        },
+        ..first
+    };
+    for moved in [head, generation, digest] {
+        assert_eq!(
+            lab.lend(|ports, _| run.unchanged_basis(&*ports, &moved))?,
+            Err(terminal(FailureCodeV1::CounterfactualIncomplete))
+        );
+    }
     Ok(())
 }
 

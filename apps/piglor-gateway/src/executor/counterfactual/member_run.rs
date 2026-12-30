@@ -134,9 +134,7 @@ pub trait MemberPortsV1: Send {
 
     /// The flag that tells the run to stop. Ports that hold no opened data
     /// never set it.
-    fn stop_flag(&self) -> Arc<AtomicBool> {
-        Arc::default()
-    }
+    fn stop_flag(&self) -> Arc<AtomicBool>;
 
     /// Whether the host's probe read also fails as unavailable.
     fn host_poisoned(&mut self) -> impl Future<Output = bool> + Send;
