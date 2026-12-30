@@ -3027,6 +3027,22 @@ fn run_posted_writing(
 }
 
 impl Fixture {
+    /// Steps the driver without letting it consume a READY reply before the
+    /// fixture has reached its fault point.
+    fn step_before_ready(&mut self, driver: &mut CeremonyDriver) -> Step {
+        let shared = RefCell::new(&mut self.surface);
+        let mut surface = SharedSurfacePort {
+            inner: &shared,
+            hold_ready: self.reached.is_none(),
+        };
+        driver.step(&mut pos_owner_bridge::ceremony::driver::StepEnv {
+            surface: &mut surface,
+            clock: &SystemClock,
+            loopback: &mut self.loopback,
+            store: &mut self.store,
+        })
+    }
+
     fn drive_posted_ready(
         &mut self,
         driver: &mut CeremonyDriver,
@@ -3034,8 +3050,6 @@ impl Fixture {
         inject: bool,
     ) -> DriveResult {
         loop {
-            // Inspect after pumping and before the next driver step: that step
-            // may otherwise consume READY immediately in the same call.
             if let (None, Some(receipt)) = (self.reached, driver.first_receipt_at()) {
                 let state = pass(
                     self.surface
@@ -3046,11 +3060,7 @@ impl Fixture {
                     self.at_posted_ready(driver, target, inject, receipt);
                 }
             }
-            let step = driver.step(&mut readiness::env(
-                &mut self.surface,
-                &mut self.loopback,
-                &mut self.store,
-            ));
+            let step = self.step_before_ready(driver);
             match step {
                 Step::Finished(result) => return Ok(result),
                 Step::Done => return Err("ready driver ended without result".into()),
@@ -3492,11 +3502,7 @@ impl Fixture {
                 assert!(Instant::now() < deadline, "consuming fault point expired");
                 self.consuming_step(driver, target, inject, state, deadline)
             } else {
-                driver.step(&mut readiness::env(
-                    &mut self.surface,
-                    &mut self.loopback,
-                    &mut self.store,
-                ))
+                self.step_before_ready(driver)
             };
             match step {
                 Step::Finished(result) => return Ok(result),
@@ -3740,6 +3746,7 @@ fn run_consuming(
 // before it calls the record store, so their RefCell borrows never overlap.
 struct SharedSurfacePort<'a, 's> {
     inner: &'a RefCell<&'s mut Surface>,
+    hold_ready: bool,
 }
 
 impl OwnerWebSurface for SharedSurfacePort<'_, '_> {
@@ -3768,7 +3775,13 @@ impl OwnerWebSurface for SharedSurfacePort<'_, '_> {
         self.inner.borrow_mut().post(guard)
     }
     fn reply_load_state(&self) -> Result<u32, pos_owner_bridge::SurfaceError> {
-        self.inner.borrow().reply_load_state()
+        let state = self.inner.borrow().reply_load_state()?;
+        // A driver step that reads READY also consumes the reply. Reporting the
+        // preceding phase leaves READY in place for the fixture to observe.
+        if self.hold_ready && state == ControlState::Ready as u32 {
+            return Ok(ControlState::Writing as u32);
+        }
+        Ok(state)
     }
     fn reply_compare_exchange(
         &self,
@@ -4049,7 +4062,10 @@ impl Fixture {
     ) -> Step {
         let (attempt, handle, failure, reached, written, presence) = {
             let shared = RefCell::new(&mut self.surface);
-            let mut surface = SharedSurfacePort { inner: &shared };
+            let mut surface = SharedSurfacePort {
+                inner: &shared,
+                hold_ready: false,
+            };
             let mut store = BeforeRecordStore {
                 inner: &mut self.store,
                 surface: &shared,
