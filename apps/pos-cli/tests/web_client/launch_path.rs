@@ -111,28 +111,10 @@ const CONTRACT: &str = concat!(
     "/../../contracts/gateway/v1/openapi.json"
 );
 /// How the two clients' transcripts are judged and what their outcomes keep of the requests.
-const RULES: &str = r#"{
-  "format": "pigloros.client-fixture-rules.v1",
-  "peer": "real-gateway",
-  "request_fields": {
-    "createScenarioRoom": ["/descriptor"],
-    "createPreference": ["/weights"],
-    "createOptionSpec": ["/options"],
-    "createDecisionPreview": ["/profile_id"],
-    "submitSimulatedAction": [
-      "/observed_seq",
-      "/payload/action_kind",
-      "/payload/params",
-      "/payload/catalogue_version",
-      "/payload/tick"
-    ],
-    "createEnsemble": ["/conditions", "/horizon_ticks", "/measures", "/profile_id"],
-    "createExport": ["/include"]
-  },
-  "drop": [],
-  "label": ["entity_id", "governance_ref", "privacy_export_ref", "target_entity_id"],
-  "refused_reads": []
-}"#;
+const RULES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/client-conformance/main-path/rules.json"
+));
 
 #[test]
 fn both_clients_reach_one_outcome_in_local_mode() -> TestResult {

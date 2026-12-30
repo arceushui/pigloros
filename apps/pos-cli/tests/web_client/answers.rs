@@ -232,9 +232,10 @@ fn operations() -> TestResult<Value> {
     Ok(manifest["operations"].take())
 }
 
-/// The routes of a host on which everything part of the client does succeeds.
-pub(super) fn set_routes(stub: &Stub) -> TestResult {
-    let (status, mut session) = response("session-local")?;
+/// Answer the Session, with the client's grants and two consents, and the authoring context
+/// as a host in `mode` does: `local` or `air-gapped`.
+pub(super) fn set_session_routes(stub: &Stub, mode: &str) -> TestResult {
+    let (status, mut session) = response(&format!("session-{mode}"))?;
     session["grants"] = operations()?;
     session["consents"] = json!([
         { "consent_ref": "01JC0GATEWAYW90C0NSENT0001", "state": "granted", "export_permitted": false },
@@ -243,8 +244,14 @@ pub(super) fn set_routes(stub: &Stub) -> TestResult {
     stub.on("GET /v1/session", [Reply::Answer(status, session)]);
     stub.on(
         "GET /v1/authoring-context",
-        [example("authoring-context-local")?],
+        [example(&format!("authoring-context-{mode}"))?],
     );
+    Ok(())
+}
+
+/// The routes of a host on which everything part of the client does succeeds.
+pub(super) fn set_routes(stub: &Stub) -> TestResult {
+    set_session_routes(stub, "local")?;
     stub.on(
         "POST /v1/scenario-rooms",
         [example("scenario-room-create")?],
@@ -305,18 +312,27 @@ pub(super) struct Page {
 }
 
 pub(super) fn signed_in(stub: &Stub) -> TestResult<Page> {
-    let mut page = opened(stub)?;
+    signed_in_at(stub.address, "Local mode")
+}
+
+/// A browser signed in to the client over the Gateway at `address`, which shows `badge`.
+pub(super) fn signed_in_at(address: SocketAddr, badge: &str) -> TestResult<Page> {
+    let mut page = opened_at(address)?;
     page.browser.run(&[
         &format!("t.fill('Your id', '{ACTOR}')"),
         "t.click('Sign in')",
-        "t.sees('Local mode')",
+        &format!("t.sees('{badge}')"),
     ])?;
     Ok(page)
 }
 
 /// A browser on the client over `stub`, where nobody has signed in.
 pub(super) fn opened(stub: &Stub) -> TestResult<Page> {
-    let web = Web::start(&committed_client(), stub.address)?;
+    opened_at(stub.address)
+}
+
+fn opened_at(address: SocketAddr) -> TestResult<Page> {
+    let web = Web::start(&committed_client(), address)?;
     let url = format!("http://localhost:{}/", web.port);
     let directory = tempfile::tempdir()?;
     let mut browser = Browser::start(directory.path())?;

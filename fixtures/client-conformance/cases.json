@@ -1,0 +1,93 @@
+{
+ "format": "pigloros.client-cases.v1",
+ "subject_adapter": "exported-artifact",
+ "cases": [
+  {
+   "id": "main-path",
+   "peer": "real-gateway",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "expected_outcome": "derived by the test from the ids of its setup files"
+  },
+  {
+   "id": "denied",
+   "peer": "stand-in",
+   "stand_in_reason": "a real Gateway cannot be made to give this answer on demand",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "revoked",
+   "peer": "stand-in",
+   "stand_in_reason": "the refusal is isolated from the person keys that a real revocation needs; the main path covers it on a real Gateway",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "lost-answer",
+   "peer": "stand-in",
+   "stand_in_reason": "the recorder drops one answer, and the stand-in answers the retry",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "unsupported-version",
+   "peer": "stand-in",
+   "stand_in_reason": "a real Gateway cannot be made to give this answer on demand",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "erased",
+   "peer": "stand-in",
+   "stand_in_reason": "a real Gateway cannot be made to give this answer on demand",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  }
+ ],
+ "not_covered": [
+  "incomplete-fork",
+  "missing-artifact"
+ ],
+ "limitations": [
+  "The stand-in answers are the contract's examples, with the Session, the authoring context and the mode identity of the case's mode. They prove nothing about the Gateway.",
+  "A stand-in case blocks no network route of a client, so it says nothing about Air-Gapped network use.",
+  "A transcript does not show what a client displays; each client's own tests cover that."
+ ]
+}

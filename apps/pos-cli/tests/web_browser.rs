@@ -21,6 +21,8 @@ pub mod cdp;
 pub mod clean_room;
 #[path = "web_client/comparison.rs"]
 mod comparison;
+#[path = "web_client/failures.rs"]
+mod failures;
 #[path = "web_client/journey.rs"]
 mod journey;
 #[path = "web_client/late.rs"]
