@@ -949,6 +949,7 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
             without.replay_trust_now(),
             Some(ReplayTrustV1::NotInstalled(None))
         ));
+        drop(without);
     }
     drop(gateway);
     served.gateway.shutdown().await?;
