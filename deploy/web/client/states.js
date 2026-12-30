@@ -15,6 +15,7 @@ export const FEATURES = [
   ["Comparing Forks", ["ensemble.create", "ensemble.read"]],
   ["Preview evidence", ["preview-evidence.read"]],
   ["Export", ["export.create", "export.read", "export.member.read"]],
+  ["Replay", ["replay.create", "replay.read"]],
   ["Taking back consent", ["consent.revoke"]],
   ["Erasure", ["erasure.request", "erasure.read"]],
 ];

@@ -20,7 +20,7 @@ use pos_crypto::{
     signing::verifying_key_from_public_key,
 };
 use pos_runtime::{
-    decode_export_ensemble_member_v1, decode_export_events_member_v1, decode_export_manifest_v1,
+    decode_export_ensemble_member_v1, decode_export_events_member_v1, decode_export_manifest_v2,
     decode_export_revision_member_v1, export_claim_entity_v1, subject_export_claim_key_v1,
     ErasureCoordinatorCompositionV1, ExportEnsembleWithheldV1, ExportWithheldReasonV1,
     PreviewRevisionRefV1, SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1,
@@ -114,17 +114,18 @@ fn unbound_host() -> ErasureExecutionHostV1 {
     .must()
 }
 
-fn export_host() -> ErasureExecutionHostV1 {
+pub(super) fn export_host() -> ErasureExecutionHostV1 {
     let mut host = unbound_host();
     drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
     host
 }
 
-fn export_admission_of(limits: ExportLimitsV1) -> ExportAdmissionV1 {
+pub(crate) fn export_admission_of(limits: ExportLimitsV1) -> ExportAdmissionV1 {
     ExportAdmissionV1 {
         limits,
         quota: Arc::default(),
         excluded: export_excluded_of(CounterfactualTimelinesV1::default()),
+        release: None,
     }
 }
 
@@ -189,7 +190,7 @@ pub(crate) fn owned_root(
 }
 
 /// Admit `commit` now, under `admission`.
-fn admit_export(
+pub(super) fn admit_export(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
     admission: &ExportAdmissionV1,
@@ -198,7 +199,7 @@ fn admit_export(
 }
 
 /// The first page of `export_id` as `actor` reads it.
-fn read_export_page(
+pub(crate) fn read_export_page(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     export_id: EventId,
@@ -214,7 +215,7 @@ fn read_export_page(
 }
 
 /// The bytes of member `index` of `export_id` as `actor` reads it.
-fn member_bytes_of(
+pub(crate) fn member_bytes_of(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     export_id: EventId,
@@ -249,7 +250,7 @@ fn raw_export_event(
 
 /// A claim of the fixture Principal and `actor`, bound to the current
 /// binding, with `timelines` and `revisions` pinned.
-fn claim_of(
+pub(super) fn claim_of(
     actor: EntityId,
     timelines: Vec<ExportClaimTimelineV1>,
     revisions: Vec<ExportClaimRevisionV1>,
@@ -268,8 +269,16 @@ fn claim_of(
 }
 
 /// Write `claim` as a raw `export.request.v1` Event under `key`.
-fn raw_claim(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1, key: &str) -> EventId {
-    let payload = encode_export_claim_v1(claim, &is_export_results_root)
+pub(super) fn raw_claim(
+    host: &mut ErasureExecutionHostV1,
+    claim: &ExportClaimV1,
+    key: &str,
+) -> EventId {
+    let claim_v2 = ExportClaimV2 {
+        claim: claim.clone(),
+        seal_id: None,
+    };
+    let payload = encode_export_claim_v2(&claim_v2, &is_export_results_root)
         .map_err(|error| error.to_string())
         .must();
     let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
@@ -306,7 +315,8 @@ fn a_fresh_export_appends_one_claim_and_an_exact_retry_returns_it() {
     assert_eq!(stored[0].event_type.as_str(), "export.request.v1");
     assert_eq!(stored[0].entity, export_claim_entity_v1(&fresh.claim_key));
     assert_eq!(
-        decode_export_claim_v1(stored[0].payload.as_slice(), &is_export_results_root),
+        decode_export_claim_v2(stored[0].payload.as_slice(), &is_export_results_root)
+            .map(|stored| stored.claim),
         Ok(admitted.claim.clone())
     );
     assert_eq!(
@@ -1245,6 +1255,7 @@ fn the_per_minute_quota_counts_only_committed_claims() {
         },
         quota: Arc::clone(&served.quota),
         excluded: export_excluded_of(CounterfactualTimelinesV1::default()),
+        release: None,
     };
     let admission = served;
     let now = Instant::now();
@@ -2373,12 +2384,12 @@ fn member_zero_is_the_manifest_of_the_page() {
     .must();
     let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 0)).must();
-    let manifest = decode_export_manifest_v1(&bytes)
+    let manifest = decode_export_manifest_v2(&bytes)
         .map_err(|error| error.to_string())
         .must();
     assert_eq!(manifest.members.len(), 1);
     assert_eq!(manifest.export_id, admitted.export_id);
-    assert_eq!(read.manifest.digest, export_manifest_digest_v1(&bytes));
+    assert_eq!(read.manifest.digest, export_manifest_digest_v2(&bytes));
     let item = read.members[0];
     assert_eq!(
         (item.index, item.class),

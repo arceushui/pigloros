@@ -119,6 +119,7 @@ pub(crate) const COMMITS_PER_POST: &[(&str, u64)] = &[
     ("/v1/me/consent-revocations", 1),
     ("/v1/me/erasures", 1),
     ("/v1/me/exports", 1),
+    ("/v1/replays", 1),
     ("/v1/preferences", 1),
     ("/v1/option-specs", 1),
     ("/v1/decision-previews", 1),

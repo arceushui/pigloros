@@ -5,8 +5,8 @@
 
 use pos_core::{ArtifactRedactionStateV1, GatewayRevisionPortV1 as _, GatewayRevisionStateV1};
 use pos_runtime::{
-    decode_export_manifest_v1, decode_export_revision_member_v1, evaluate_export_manifest_v1,
-    export_manifest_digest_v1, ExportEvaluationV1, ExportMemberEvaluationV1,
+    decode_export_manifest_v2, decode_export_revision_member_v1, evaluate_export_manifest_v2,
+    export_manifest_digest_v2, ExportEvaluationV1, ExportMemberEvaluationV1,
 };
 
 use super::*;
@@ -780,7 +780,7 @@ fn digest_hex(digest: [u8; 32]) -> String {
     blake3::Hash::from_bytes(digest).to_hex().to_string()
 }
 
-/// The `EXM1` bytes of the export `id`, member 0, as `actor`.
+/// The `EXM2` bytes of the export `id`, member 0, as `actor`.
 async fn manifest_bytes(served: &Served, actor: EntityId, id: &str) -> TestResult<Vec<u8>> {
     let uri = format!("/v1/me/exports/{id}/members/0");
     let answer = served.send("GET", &uri, actor, None, None).await?;
@@ -788,10 +788,10 @@ async fn manifest_bytes(served: &Served, actor: EntityId, id: &str) -> TestResul
     Ok(answer.bytes)
 }
 
-/// The evaluation of the `EXM1` `bytes` by the public offline evaluator.
+/// The evaluation of the `EXM2` `bytes` by the public offline evaluator.
 fn offline_evaluation(bytes: &[u8]) -> TestResult<ExportEvaluationV1> {
-    let manifest = decode_export_manifest_v1(bytes).map_err(|error| error.to_string())?;
-    Ok(evaluate_export_manifest_v1(&manifest).map_err(|error| error.to_string())?)
+    let manifest = decode_export_manifest_v2(bytes).map_err(|error| error.to_string())?;
+    Ok(evaluate_export_manifest_v2(&manifest).map_err(|error| error.to_string())?)
 }
 
 /// The evaluated member in `state` with `replay_claim`.
@@ -916,7 +916,7 @@ async fn exact_snapshot(
     let manifest = manifest_bytes(served, actor, &id).await?;
     assert_eq!(
         page["repro_manifest"]["digest"],
-        digest_hex(export_manifest_digest_v1(&manifest))
+        digest_hex(export_manifest_digest_v2(&manifest))
     );
     assert_exact_manifest(&manifest)?;
     Ok(ExportSnapshot {
@@ -959,7 +959,7 @@ async fn assert_changed_commitments(
     assert_ne!(manifest, before.manifest);
     assert_eq!(
         manifest_digest,
-        digest_hex(export_manifest_digest_v1(&manifest))
+        digest_hex(export_manifest_digest_v2(&manifest))
     );
     assert_unavailable_manifest(&manifest)
 }

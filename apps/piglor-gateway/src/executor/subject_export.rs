@@ -28,8 +28,9 @@
 //!
 //! A member is never stored: its bytes are recomputed from the immutable
 //! Events up to the pinned head and from the current revision and freeze
-//! state (D6). Every inconsistency the store can show is the closed
-//! internal-failure arm (P32), which appends nothing.
+//! state (D6). An export that can be replayed also has a seal, which holds
+//! the results its `EXP1` member publishes. Every inconsistency the store can
+//! show is the closed internal-failure arm (P32), which appends nothing.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -47,25 +48,28 @@ use pos_core::{
     Kind, Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
-    decode_export_claim_v1, encode_export_claim_v1, encode_export_ensemble_member_v1,
-    encode_export_events_member_v1, encode_export_manifest_v1, encode_export_revision_member_v1,
-    evaluate_export_manifest_v1, export_claim_entity_v1, export_ensemble_rows_v1,
-    export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v1, export_manifest_ref_v1,
-    export_member_digest_v1, export_member_ref_v1, export_source_class_v1,
-    subject_export_provenance_digest_v1, subject_export_request_digest_v1, ErasureExecutionHostV1,
-    ErasureReadSenderV1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1,
-    ExportDataSourceV1, ExportEnsembleMemberV1, ExportEnsembleRowV1, ExportEvaluationV1,
-    ExportEventRowV1, ExportEventsMemberV1, ExportForkPointV1, ExportIncludeV1,
-    ExportManifestRowV1, ExportManifestV1, ExportMemberContentV1, ExportProvenanceInputV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportRevisionMemberV1, ExportTimelineReadV1,
-    SubjectExportClassV1, SubjectExportErrorV1, SubjectExportMemberFactV1,
-    EXPORT_READ_EVENT_OVERHEAD_V1, MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1,
-    MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1,
-    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    decode_export_claim_v2, encode_export_claim_v2, encode_export_ensemble_member_v1,
+    encode_export_events_member_v1, encode_export_manifest_v2, encode_export_revision_member_v1,
+    evaluate_export_manifest_v2, export_claim_entity_v1, export_ensemble_rows_v1,
+    export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v2, export_manifest_ref_v1,
+    export_member_digest_v1, export_member_ref_v1, export_record_digest_v1,
+    export_replay_records_ref_v1, export_source_class_v1, subject_export_provenance_digest_v1,
+    subject_export_request_digest_v1, ErasureExecutionHostV1, ErasureReadSenderV1,
+    ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1, ExportClaimV2, ExportDataSourceV1,
+    ExportEnsembleMemberV1, ExportEnsembleRowV1, ExportEvaluationV1, ExportEventRowV1,
+    ExportEventsMemberV1, ExportForkPointV1, ExportIncludeV1, ExportManifestMemberV2,
+    ExportManifestRowV1, ExportManifestV2, ExportMemberContentV1, ExportProvenanceInputV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayRecordsV1, ExportReplayReleaseV1,
+    ExportRevisionMemberV1, ExportTimelineReadV1, SubjectExportClassV1, SubjectExportErrorV1,
+    SubjectExportMemberFactV1, EXPORT_READ_EVENT_OVERHEAD_V1, EXPORT_REPLAY_TIME_LIMIT_V1,
+    MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1,
+    MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1, MAX_EXPORT_REPLAY_READ_BYTES_V1,
+    MAX_EXPORT_REPLAY_RECORDS_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 use tokio::sync::oneshot;
 
 use crate::{
+    export_signer::ExportSignerV1,
     host_timelines::ResultsRootsV1,
     subject_export::{
         SubjectExportCursorV1, SubjectExportFailureV1, SubjectExportMemberItemV1,
@@ -74,12 +78,29 @@ use crate::{
     GatewayError,
 };
 
+#[cfg(target_os = "linux")]
+pub mod replay;
+#[cfg(target_os = "linux")]
+use replay::{export_built_records, export_manifest_signature, seal_new_export};
+#[cfg(target_os = "linux")]
+pub mod replayed;
+#[cfg(target_os = "linux")]
+pub(crate) use replay::{export_manifest_signed, world_reducers};
+#[cfg(target_os = "linux")]
+pub(crate) use replayed::{
+    is_erased_history, rebuild_replay_export, replay_export_claim, ReplayExportQueryV1,
+    ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
+};
+
 use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
 #[cfg(target_os = "linux")]
 use super::counterfactual::{
     claim_records::RESULT_EVENT_TYPE,
     commit::CONTENT_EVENT_TYPE,
-    records::{EnsembleContentV1, ForkContentV1, MemberResultV1},
+    records::{
+        replay::{ReplayContentV1, ReplayResultRecordV1},
+        EnsembleContentV1, ForkContentV1, MemberResultV1,
+    },
     timelines::CounterfactualTimelinesV1,
 };
 use super::scenario_room::room_timelines;
@@ -136,6 +157,12 @@ pub(crate) struct ExportLimitsV1 {
     pub(crate) per_minute: u32,
     /// The time one build may take, below the five-second command deadline.
     pub(crate) build_budget: Duration,
+    /// The most bytes of inherited Events one export folds for its results.
+    pub(crate) replay_read_bytes: u64,
+    /// The time all folds of one new export have together.
+    pub(crate) replay_time: Duration,
+    /// The most bytes of the `EXP1` member of a new export.
+    pub(crate) replay_records_bytes: usize,
 }
 
 impl ExportLimitsV1 {
@@ -148,6 +175,9 @@ impl ExportLimitsV1 {
         exports: 1_024,
         per_minute: 8,
         build_budget: Duration::from_secs(2),
+        replay_read_bytes: MAX_EXPORT_REPLAY_READ_BYTES_V1,
+        replay_time: EXPORT_REPLAY_TIME_LIMIT_V1,
+        replay_records_bytes: MAX_EXPORT_REPLAY_RECORDS_BYTES_V1,
     };
 
     /// The build budget in microseconds, as a passed deadline reports it.
@@ -217,6 +247,9 @@ pub(crate) struct ExportAdmissionV1 {
     pub(crate) limits: ExportLimitsV1,
     pub(crate) quota: Arc<Mutex<ExportQuotaV1>>,
     pub(crate) excluded: ExportExcludedV1,
+    /// What the installed release answers for a replayable export; `None`
+    /// gives an export without a seal.
+    pub(crate) release: Option<ExportReplayReleaseV1>,
 }
 
 /// The Timelines that are no `events` member of any export.
@@ -347,6 +380,8 @@ struct StoredExportV1 {
     export_id: EventId,
     seq: Seq,
     claim: ExportClaimV1,
+    /// The export seal the claim names.
+    seal_id: Option<[u8; 16]>,
     payload: Vec<u8>,
     roots: ResultsRootsV1,
 }
@@ -366,6 +401,22 @@ struct BuiltExportMemberV1 {
     row: ExportManifestRowV1,
     bytes: Option<Vec<u8>>,
     epoch: Option<NonZeroU64>,
+    /// The Timeline read behind the member, which a fold reads again.
+    #[cfg(target_os = "linux")]
+    read: Option<ExportMemberReadBackV1>,
+}
+
+/// The metadata and own-segment Events one Timeline member was built from.
+#[cfg(target_os = "linux")]
+struct ExportMemberReadBackV1 {
+    meta: TimelineMeta,
+    events: Vec<Event>,
+}
+
+/// The rebuilt `EXP1` member and its bytes.
+struct ExportBuiltRecordsV1 {
+    records: ExportReplayRecordsV1,
+    bytes: Vec<u8>,
 }
 
 /// Every data member of a pinned cut, rebuilt, with its manifest.
@@ -374,6 +425,7 @@ struct RebuiltExportV1 {
     produced_under: Vec<GatewayModeBindingRecordV1>,
     manifest_bytes: Vec<u8>,
     evaluation: ExportEvaluationV1,
+    records: Option<ExportBuiltRecordsV1>,
 }
 
 /// Why a build stops; admission and reads answer it differently (P30, P32).
@@ -518,7 +570,7 @@ pub(crate) fn lookup_subject_export_member(
     read: &ExportMemberReadV1,
 ) -> ExportResult<EventId> {
     stored_subject_export(host, read.export_id, read.principal_id, read.actor).and_then(|stored| {
-        (read.index < export_member_count(&stored.claim))
+        (read.index < export_stored_member_count(&stored))
             .then_some(stored.claim.consent_ref)
             .ok_or(SubjectExportFailureV1::NotFound)
     })
@@ -543,7 +595,57 @@ pub(crate) fn build_subject_export_member(
         None => {
             rebuild_subject_export(host, &stored, limits, now).map(|built| built.manifest_bytes)
         }
-        Some(data_index) => export_data_member_bytes(host, &stored, data_index, limits, now),
+        Some(data_index) => export_later_bytes(host, &stored, data_index, limits, now),
+    }
+}
+
+/// The bytes of member `data_index + 1`: the `EXP1` member, the last one of
+/// an export with a seal, which rebuilds every member, else that member only.
+fn export_later_bytes(
+    host: &mut ErasureExecutionHostV1,
+    stored: &StoredExportV1,
+    data_index: u64,
+    limits: &ExportLimitsV1,
+    now: Instant,
+) -> ExportResult<Vec<u8>> {
+    if stored.seal_id.is_some() && data_index + 1 == export_member_count(&stored.claim) {
+        rebuild_subject_export(host, stored, limits, now).and_then(|built| {
+            built
+                .records
+                .map(|records| records.bytes)
+                .ok_or(SubjectExportFailureV1::Internal)
+        })
+    } else {
+        export_data_member_bytes(host, stored, data_index, limits, now)
+    }
+}
+
+/// `page` with the signature of its manifest, when the serve holds the
+/// export key.
+///
+/// # Errors
+/// The errors of the signing.
+pub(crate) fn sign_export_page(
+    host: &mut ErasureExecutionHostV1,
+    page: SubjectExportPageV1,
+    signer: Option<&ExportSignerV1>,
+) -> ExportResult<SubjectExportPageV1> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut page = page;
+        signer
+            .map(|signer| export_manifest_signature(host, signer, page.manifest.digest))
+            .transpose()
+            .map(|signature| {
+                page.signature = signature;
+                page
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Only Linux builds hold the signing code.
+        let _ = host;
+        signer.map_or_else(|| Ok(page), |_| Err(SubjectExportFailureV1::Internal))
     }
 }
 
@@ -604,17 +706,17 @@ fn is_export_claim(event: &Event) -> bool {
     event.event_type.as_str() == SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1
 }
 
-/// The `EXQ1` of a claim Event; one that does not decode to its own bytes
+/// The `EXQ2` of a claim Event; one that does not decode to its own bytes
 /// is the internal-failure arm.
-fn export_claim_of(event: &Event, roots: &ResultsRootsV1) -> ExportResult<ExportClaimV1> {
+fn export_claim_of(event: &Event, roots: &ResultsRootsV1) -> ExportResult<ExportClaimV2> {
     let is_root = |actor, timeline| roots.is_results_root(actor, timeline);
-    decode_export_claim_v1(event.payload.as_slice(), &is_root)
+    decode_export_claim_v2(event.payload.as_slice(), &is_root)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
 }
 
 /// The claim of `commit`'s key among `events`, if any, when it is of the
-/// same request: the request digest it recomputes from its `EXQ1` field 4
+/// same request: the request digest it recomputes from its `EXQ2` field 4
 /// equals the presented request's (P24).
 fn find_export_claim(
     events: &[Event],
@@ -627,7 +729,8 @@ fn find_export_claim(
         .iter()
         .find(|event| is_export_claim(event) && event.entity == entity)
         .map(|event| {
-            export_claim_of(event, roots).and_then(|claim| {
+            export_claim_of(event, roots).and_then(|stored| {
+                let claim = stored.claim;
                 (subject_export_request_digest_v1(claim.include) == presented)
                     .then_some(AdmittedExportV1 {
                         export_id: event.id,
@@ -656,7 +759,18 @@ fn claim_subject_export(
         .check_export_quota(commit.principal_id, now, limits.per_minute)
         .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
     require_export_headroom(&scan.events, limits.exports)?;
-    let claim = build_export_claim(host, commit, (admission, roots), now)?;
+    let release = admission.release.as_ref();
+    let cut = build_export_claim(host, commit, (admission, roots), now);
+    let claim = cut.and_then(|(claim, built)| {
+        #[cfg(target_os = "linux")]
+        let seal_id = seal_new_export(host, &claim, &built, release, limits);
+        #[cfg(not(target_os = "linux"))]
+        let seal_id: ExportResult<Option<[u8; 16]>> = {
+            let _ = (release, built);
+            Ok(None)
+        };
+        seal_id.map(|seal_id| ExportClaimV2 { claim, seal_id })
+    })?;
     let appended =
         append_export_claim(host, scan.recorded, commit, (&claim, roots)).inspect(|_| {
             quota.count_export_claim(commit.principal_id, now);
@@ -664,7 +778,7 @@ fn claim_subject_export(
     drop(quota);
     appended.map(|event| AdmittedExportV1 {
         export_id: event.id,
-        claim,
+        claim: claim.claim,
     })
 }
 
@@ -684,7 +798,7 @@ fn build_export_claim(
     commit: &ExportCommitV1,
     (admission, roots): (&ExportAdmissionV1, &ResultsRootsV1),
     now: Instant,
-) -> ExportResult<ExportClaimV1> {
+) -> ExportResult<(ExportClaimV1, Vec<BuiltExportMemberV1>)> {
     let limits = &admission.limits;
     let mut budget = export_budget(limits, now);
     let pins = (&admission.excluded, roots, &mut budget);
@@ -700,16 +814,19 @@ fn build_export_claim(
         })
         .map_err(|error| export_admission_failure(error, limits));
     let (built, produced_under_epochs) = admitted?;
-    export_binding_digest(host.gateway_mode_binding()).map(|mode_profile_digest| ExportClaimV1 {
-        principal_id: commit.principal_id,
-        actor_entity_id: commit.actor,
-        include: commit.include,
-        consent_ref: commit.consent_ref,
-        consent_digest: commit.consent_digest,
-        mode_profile_digest,
-        produced_under_epochs,
-        timelines: export_claim_timelines(&cut, &built),
-        revisions: revisions.iter().map(export_claim_revision).collect(),
+    export_binding_digest(host.gateway_mode_binding()).map(|mode_profile_digest| {
+        let claim = ExportClaimV1 {
+            principal_id: commit.principal_id,
+            actor_entity_id: commit.actor,
+            include: commit.include,
+            consent_ref: commit.consent_ref,
+            consent_digest: commit.consent_digest,
+            mode_profile_digest,
+            produced_under_epochs,
+            timelines: export_claim_timelines(&cut, &built),
+            revisions: revisions.iter().map(export_claim_revision).collect(),
+        };
+        (claim, built)
     })
 }
 
@@ -1108,11 +1225,34 @@ fn export_member_of_read(
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
     match read {
-        Ok(read) => export_read_member(meta, subject, local_head, &read, limits),
+        Ok(read) => export_read_member(meta, subject, local_head, &read, limits)
+            .map(|member| export_keep_read(member, meta, read)),
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
             Ok(frozen_export_member(meta.id))
         }
         Err(error) => Err(subject_export_read_error(error, limits)),
+    }
+}
+
+/// `member` with the read it was built from; only Linux builds fold it.
+fn export_keep_read(
+    member: BuiltExportMemberV1,
+    meta: &TimelineMeta,
+    read: ExportTimelineReadV1,
+) -> BuiltExportMemberV1 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut member = member;
+        member.read = Some(ExportMemberReadBackV1 {
+            meta: meta.clone(),
+            events: read.events,
+        });
+        member
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (meta, read);
+        member
     }
 }
 
@@ -1170,6 +1310,8 @@ const fn unread_export_member(
         },
         bytes: None,
         epoch: None,
+        #[cfg(target_os = "linux")]
+        read: None,
     }
 }
 
@@ -1213,10 +1355,13 @@ fn export_disclosed_record(event: &Event) -> Result<Option<Vec<u8>>, SubjectExpo
     {
         let payload = event.payload.as_slice();
         match event.event_type.as_str() {
-            CONTENT_EVENT_TYPE => export_disclosed_content(payload).map(Some),
+            CONTENT_EVENT_TYPE => export_disclosed_content(payload)
+                .or_else(|_| export_disclosed_replay_content(payload))
+                .map(Some),
             RESULT_EVENT_TYPE => MemberResultV1::from_payload(payload)
-                .map(|result| Some(result.disclosed_bytes()))
-                .map_err(|_| SubjectExportErrorV1::Corrupt),
+                .map(|result| result.disclosed_bytes())
+                .or_else(|_| export_disclosed_replay_result(payload))
+                .map(Some),
             _ => Ok(None),
         }
     }
@@ -1236,6 +1381,22 @@ fn export_disclosed_content(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErro
         .or_else(|_| {
             EnsembleContentV1::from_payload(payload).map(|content| content.disclosed_bytes())
         })
+        .map_err(|_| SubjectExportErrorV1::Corrupt)
+}
+
+/// A Replay request content record, which is disclosed as it is stored.
+#[cfg(target_os = "linux")]
+fn export_disclosed_replay_content(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    ReplayContentV1::from_payload(payload)
+        .map(|_| payload.to_vec())
+        .map_err(|_| SubjectExportErrorV1::Corrupt)
+}
+
+/// A Replay result record, which is disclosed as it is stored.
+#[cfg(target_os = "linux")]
+fn export_disclosed_replay_result(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    ReplayResultRecordV1::from_payload(payload)
+        .map(|_| payload.to_vec())
         .map_err(|_| SubjectExportErrorV1::Corrupt)
 }
 
@@ -1344,6 +1505,8 @@ fn export_built_member(
         },
         bytes: Some(bytes),
         epoch,
+        #[cfg(target_os = "linux")]
+        read: None,
     }
 }
 
@@ -1584,10 +1747,10 @@ fn append_export_claim(
     host: &mut ErasureExecutionHostV1,
     recorded: bool,
     commit: &ExportCommitV1,
-    (claim, roots): (&ExportClaimV1, &ResultsRootsV1),
+    (claim, roots): (&ExportClaimV2, &ResultsRootsV1),
 ) -> ExportResult<Event> {
     let is_root = |actor, timeline| roots.is_results_root(actor, timeline);
-    encode_export_claim_v1(claim, &is_root)
+    encode_export_claim_v2(claim, &is_root)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
         .and_then(|payload| open_subject_exports_timeline(host, recorded).map(|()| payload))
@@ -1659,10 +1822,11 @@ fn stored_subject_export(
         })
         .and_then(|event| export_roots(host).map(|roots| (event, roots)))
         .and_then(|(event, roots)| {
-            export_claim_of(&event, &roots).map(|claim| StoredExportV1 {
+            export_claim_of(&event, &roots).map(|stored| StoredExportV1 {
                 export_id: event.id,
                 seq: event.seq,
-                claim,
+                claim: stored.claim,
+                seal_id: stored.seal_id,
                 payload: event.payload.as_slice().to_vec(),
                 roots,
             })
@@ -1679,6 +1843,12 @@ fn export_member_count(claim: &ExportClaimV1) -> u64 {
     subject_export_bound(1 + claim.timelines.len() + claim.revisions.len())
 }
 
+/// The members of a stored export: those of its claim, and `EXP1` when it
+/// has a seal.
+fn export_stored_member_count(stored: &StoredExportV1) -> u64 {
+    export_member_count(&stored.claim) + u64::from(stored.seal_id.is_some())
+}
+
 /// The claim of a page read, the store's redaction generation and the
 /// first index of the page (P34 steps 5 and 6, P36).
 fn export_page_origin(
@@ -1686,7 +1856,7 @@ fn export_page_origin(
     read: &ExportPageReadV1,
 ) -> ExportResult<(StoredExportV1, u64, u64)> {
     let stored = stored_subject_export(host, read.export_id, read.principal_id, read.actor)?;
-    let member_count = export_member_count(&stored.claim);
+    let member_count = export_stored_member_count(&stored);
     export_generation(host).and_then(|generation| {
         export_page_start(read.cursor, generation, member_count)
             .map(|start| (stored, generation, start))
@@ -1743,28 +1913,87 @@ fn rebuild_subject_export(
     let mut budget = export_budget(limits, now);
     let members = rebuild_export_members(host, stored, &mut budget, limits)
         .map_err(|error| export_rebuild_failure(error, limits))?;
-    let produced_under = export_produced_under(
-        host.gateway_mode_binding(),
-        &stored.claim.produced_under_epochs,
-    )?;
-    let manifest = ExportManifestV1 {
-        export_id: stored.export_id,
-        principal_id: stored.claim.principal_id,
-        actor_entity_id: stored.claim.actor_entity_id,
-        include: stored.claim.include,
-        produced_under,
-        members: members.iter().map(|member| member.row).collect(),
-    };
-    evaluate_export_manifest_v1(&manifest)
+    let (produced_under, records) = export_manifest_inputs(host, stored, &members)?;
+    let manifest = export_manifest(stored, produced_under, &members, records.as_ref());
+    evaluate_export_manifest_v2(&manifest)
         .ok()
-        .zip(encode_export_manifest_v1(&manifest).ok())
+        .zip(encode_export_manifest_v2(&manifest).ok())
         .map(|(evaluation, manifest_bytes)| RebuiltExportV1 {
             members,
             produced_under: manifest.produced_under,
             manifest_bytes,
             evaluation,
+            records,
         })
         .ok_or(SubjectExportFailureV1::Internal)
+}
+
+/// The bindings the export was produced under and, on Linux, its records.
+fn export_manifest_inputs(
+    host: &mut ErasureExecutionHostV1,
+    stored: &StoredExportV1,
+    members: &[BuiltExportMemberV1],
+) -> ExportResult<(
+    Vec<GatewayModeBindingRecordV1>,
+    Option<ExportBuiltRecordsV1>,
+)> {
+    let produced_under = export_produced_under(
+        host.gateway_mode_binding(),
+        &stored.claim.produced_under_epochs,
+    )?;
+    #[cfg(target_os = "linux")]
+    let records = export_built_records(host, stored, members)?;
+    #[cfg(not(target_os = "linux"))]
+    let records = {
+        let _ = members;
+        None::<ExportBuiltRecordsV1>
+    };
+    Ok((produced_under, records))
+}
+
+/// The `EXM2` of the rebuilt `members` and, in an export with a seal, of its
+/// `EXP1` member.
+fn export_manifest(
+    stored: &StoredExportV1,
+    produced_under: Vec<GatewayModeBindingRecordV1>,
+    members: &[BuiltExportMemberV1],
+    records: Option<&ExportBuiltRecordsV1>,
+) -> ExportManifestV2 {
+    ExportManifestV2 {
+        export_id: stored.export_id,
+        principal_id: stored.claim.principal_id,
+        actor_entity_id: stored.claim.actor_entity_id,
+        include: stored.claim.include,
+        produced_under,
+        members: members
+            .iter()
+            .map(|member| ExportManifestMemberV2 {
+                row: member.row,
+                record_digest: export_member_record_digest(records, member.row.source),
+            })
+            .collect(),
+        replay_records: records.map(export_records_content),
+    }
+}
+
+/// The digest of the `ReproManifestV1` that `EXP1` holds for `source`.
+fn export_member_record_digest(
+    records: Option<&ExportBuiltRecordsV1>,
+    source: ExportDataSourceV1,
+) -> Option<[u8; 32]> {
+    records
+        .into_iter()
+        .flat_map(|built| &built.records.entries)
+        .find(|entry| source == ExportDataSourceV1::Timeline(entry.timeline_id))
+        .map(|entry| export_record_digest_v1(&entry.manifest))
+}
+
+/// The content address and size of the `EXP1` member.
+fn export_records_content(records: &ExportBuiltRecordsV1) -> ExportMemberContentV1 {
+    ExportMemberContentV1 {
+        digest: export_member_digest_v1(&records.bytes),
+        byte_size: subject_export_bound(records.bytes.len()),
+    }
 }
 
 /// Rebuild the pinned Timelines, then the pinned revisions, then the
@@ -2120,13 +2349,37 @@ fn export_member_items(
             replay_claim: evaluated.replay_claim,
             hidden: member.row.fact == SubjectExportMemberFactV1::TimelineHidden,
         });
-    std::iter::once(manifest).chain(data).collect()
+    std::iter::once(manifest)
+        .chain(data)
+        .chain(export_records_item(export_id, rebuilt))
+        .collect()
 }
 
-/// The content address and size of one `EXM1` (P12).
+/// The item of the `EXP1` member, behind every data member.
+fn export_records_item(
+    export_id: EventId,
+    rebuilt: &RebuiltExportV1,
+) -> Option<SubjectExportMemberItemV1> {
+    let data = rebuilt.members.len();
+    rebuilt
+        .records
+        .as_ref()
+        .zip(rebuilt.evaluation.members.get(data))
+        .map(|(records, evaluated)| SubjectExportMemberItemV1 {
+            index: subject_export_bound(data + 1),
+            class: SubjectExportClassV1::ReproManifest,
+            member_ref: export_replay_records_ref_v1(export_id),
+            content: Some(export_records_content(records)),
+            state: evaluated.state,
+            replay_claim: evaluated.replay_claim,
+            hidden: false,
+        })
+}
+
+/// The content address and size of one `EXM2` (P12).
 fn export_manifest_content(manifest_bytes: &[u8]) -> ExportMemberContentV1 {
     ExportMemberContentV1 {
-        digest: export_manifest_digest_v1(manifest_bytes),
+        digest: export_manifest_digest_v2(manifest_bytes),
         byte_size: subject_export_bound(manifest_bytes.len()),
     }
 }
@@ -2157,7 +2410,7 @@ fn export_page(
     rebuilt: &RebuiltExportV1,
     mode_profile: GatewayModeBindingRecordV1,
 ) -> SubjectExportPageV1 {
-    let member_count = export_member_count(&stored.claim);
+    let member_count = export_stored_member_count(stored);
     let members = export_page_members(export_member_items(stored.export_id, rebuilt), start);
     let next_index = start + subject_export_bound(members.len());
     let availability: Vec<(bool, SubjectExportMemberFactV1)> =
@@ -2189,6 +2442,7 @@ fn export_page(
             generation,
             next_index,
         }),
+        signature: None,
     }
 }
 
