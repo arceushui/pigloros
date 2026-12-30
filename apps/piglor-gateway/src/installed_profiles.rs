@@ -353,7 +353,7 @@ pub(crate) struct DeploymentProfilesV1 {
     replay: Option<ClaimV1>,
     /// Whether startup could not check that tuple; see [`defers_replay`].
     replay_deferred: bool,
-    /// The operator key of the scope's release anchor.
+    /// The operator key of that tuple's release anchor.
     operator_key: Option<[u8; 32]>,
 }
 
@@ -397,16 +397,14 @@ impl DeploymentProfilesV1 {
             .map(|(row, tuple)| install(&mut registry, current_tps1, (table, closure), row, tuple))
             .partition(Result::is_ok);
         let refused: Vec<_> = failed.into_iter().filter_map(Result::err).collect();
+        let replay = tuple_of(table, replay_row(scope));
         let profiles = Self {
             registry: Mutex::new(registry),
             installed: passed.into_iter().flatten().collect(),
             live: tuple_of(table, live).map(ClaimV1::of),
-            replay: tuple_of(table, replay_row(scope)).map(ClaimV1::of),
+            replay: replay.map(ClaimV1::of),
             replay_deferred: refused.iter().any(defers_replay),
-            operator_key: table
-                .iter()
-                .find(|tuple| tuple.scope == scope)
-                .map(|tuple| tuple.operator_public_key),
+            operator_key: replay.map(|tuple| tuple.operator_public_key),
         };
         (profiles, refused)
     }

@@ -82,11 +82,6 @@ use crate::{
 pub mod replay;
 #[cfg(target_os = "linux")]
 use replay::{export_built_records, export_manifest_signature, seal_new_export};
-#[cfg(not(target_os = "linux"))]
-#[path = "subject_export/replay_closed.rs"]
-mod replay;
-#[cfg(not(target_os = "linux"))]
-use replay::{export_built_records, export_manifest_signature, seal_new_export};
 #[cfg(target_os = "linux")]
 pub mod replayed;
 #[cfg(target_os = "linux")]
@@ -632,16 +627,26 @@ fn export_later_bytes(
 /// The errors of the signing.
 pub(crate) fn sign_export_page(
     host: &mut ErasureExecutionHostV1,
-    mut page: SubjectExportPageV1,
+    page: SubjectExportPageV1,
     signer: Option<&ExportSignerV1>,
 ) -> ExportResult<SubjectExportPageV1> {
-    signer
-        .map(|signer| export_manifest_signature(host, signer, page.manifest.digest))
-        .transpose()
-        .map(|signature| {
-            page.signature = signature;
-            page
-        })
+    #[cfg(target_os = "linux")]
+    {
+        let mut page = page;
+        signer
+            .map(|signer| export_manifest_signature(host, signer, page.manifest.digest))
+            .transpose()
+            .map(|signature| {
+                page.signature = signature;
+                page
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Only Linux builds hold the signing code.
+        let _ = host;
+        signer.map_or_else(|| Ok(page), |_| Err(SubjectExportFailureV1::Internal))
+    }
 }
 
 /// The results roots that one export command works with.
@@ -756,7 +761,17 @@ fn claim_subject_export(
     require_export_headroom(&scan.events, limits.exports)?;
     let (claim, built) = build_export_claim(host, commit, (admission, roots), now)?;
     let release = admission.release.as_ref();
-    let seal_id = seal_new_export(host, &claim, &built, release, limits)?;
+    let seal_id = {
+        #[cfg(target_os = "linux")]
+        {
+            seal_new_export(host, &claim, &built, release, limits)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = release;
+            None
+        }
+    };
     let claim = ExportClaimV2 { claim, seal_id };
     let appended =
         append_export_claim(host, scan.recorded, commit, (&claim, roots)).inspect(|_| {
@@ -1906,7 +1921,10 @@ fn rebuild_subject_export(
         host.gateway_mode_binding(),
         &stored.claim.produced_under_epochs,
     )?;
+    #[cfg(target_os = "linux")]
     let records = export_built_records(host, stored, &members)?;
+    #[cfg(not(target_os = "linux"))]
+    let records: Option<ExportBuiltRecordsV1> = None;
     let manifest = export_manifest(stored, produced_under, &members, records.as_ref());
     evaluate_export_manifest_v2(&manifest)
         .ok()

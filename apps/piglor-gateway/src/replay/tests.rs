@@ -517,10 +517,15 @@ fn a_failed_read_of_the_source_export_keeps_its_cause() {
         "Counterfactual(Internal)"
     );
     let store = SubjectExportFailureV1::Store(CoreError::ModeBindingStale);
+    assert_eq!(
+        cause(store),
+        "Counterfactual(Gateway(Store(ModeBindingStale)))"
+    );
     let gateway = SubjectExportFailureV1::Gateway(GatewayError::AuthorizationUnavailable);
-    for failure in [store, gateway] {
-        assert!(cause(failure).starts_with("Counterfactual("));
-    }
+    assert_eq!(
+        cause(gateway),
+        "Counterfactual(Gateway(AuthorizationUnavailable))"
+    );
 }
 
 /// The outcome and the first error of the `VRR1` a step recorded.
