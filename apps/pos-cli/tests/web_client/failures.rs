@@ -133,9 +133,7 @@ const CASES: [Case; 8] = [
     },
     Case {
         id: "unsupported-version",
-        stand_in: Some(|stub, mode| {
-            refuse(stub, mode, "me/exports", "export-unsupported-version")
-        }),
+        stand_in: Some(|stub, mode| refuse(stub, mode, "me/exports", "export-unsupported-version")),
         withheld: &[],
         dropped: None,
         command_line: Some(|cli, _| cli.refused(7, "unsupported-version", &MAKE_EXPORT)),
@@ -198,7 +196,11 @@ const CASES: [Case; 8] = [
         command_line: Some(|cli, _| {
             let body = request("replay-artifact-missing")?;
             let file = cli.file("replay.json", &body)?;
-            cli.refused(3, "artifact-missing", &["replay", "create", "--file", &file])
+            cli.refused(
+                3,
+                "artifact-missing",
+                &["replay", "create", "--file", &file],
+            )
         }),
         web: None,
     },
@@ -381,7 +383,10 @@ fn against_a_real_gateway(case: &Case, mode: &Mode, test: &str) -> TestResult {
 /// runs here, or for the command-line client, which the parent runs.
 fn play(case: &Case, role: &str) -> TestResult {
     let (client, name) = role.split_once(' ').ok_or("a client and a mode")?;
-    let mode = MODES.iter().find(|mode| mode.name == name).ok_or("a mode")?;
+    let mode = MODES
+        .iter()
+        .find(|mode| mode.name == name)
+        .ok_or("a mode")?;
     let setup = tempfile::tempdir()?;
     let manifest = if case.withheld.is_empty() {
         committed_client()
