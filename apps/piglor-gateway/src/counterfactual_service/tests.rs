@@ -20,7 +20,7 @@ use crate::{
         claim_run::ClaimStorePortsV1,
         member_fork::tests::{fork_host, poison},
         quota::QuotaRefusalV1,
-        records::{MemberResultV1, MemberStateV1},
+        records::{MemberResultV1, MemberStateV1, TerminalMarkerV1},
         timelines::actor_results_root,
     },
     mode_profile::{
@@ -83,6 +83,37 @@ pub async fn until_marked(gateway: &Gateway, count: usize) -> Vec<Ulid> {
         }
     };
     tokio::time::timeout(WAIT, marked).await.unwrap_or_default()
+}
+
+/// The terminal marker of every marked claim.
+pub async fn markers_of(gateway: &Gateway) -> Vec<TerminalMarkerV1> {
+    let command = |host: &mut ErasureExecutionHostV1| {
+        scan_requests(host).map(|scan| {
+            let classified = HostClassificationV1::of(&scan.events);
+            classified
+                .claims
+                .iter()
+                .filter_map(|claim| claim.marker)
+                .flat_map(|marker| {
+                    let events = scan.events.iter();
+                    events.filter(move |event| event.id.inner() == marker)
+                })
+                .filter_map(|event| TerminalMarkerV1::from_payload(event.payload.as_slice()).ok())
+                .collect::<Vec<_>>()
+        })
+    };
+    let scanned = gateway.store.run_on_host(command).await;
+    scanned
+        .ok()
+        .flatten()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// Whether one pass of a worker with Local erasure over `gateway` settles.
+pub async fn settles(gateway: &Gateway) -> bool {
+    let pass = WorkerV1::new(gateway, true, Arc::default()).pass().await;
+    pass == PassV1::Settled
 }
 
 /// The results written for the members of `claim`.
@@ -204,10 +235,11 @@ async fn assert_closed_worker(config: StoreConfig) {
     );
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
     let erasure = LocalErasureStartV1::default();
-    let worker = must(start_counterfactual_worker(&gateway, &erasure, &mode).await);
-    // The claims end before the start returns, not when the worker gets to run.
+    drop(must(
+        rebuild_counterfactual_state(&gateway, &erasure, &mode).await,
+    ));
+    // The claims end before the rebuild returns: no worker runs here.
     let marked = marked_claims(&gateway).await;
-    worker.stop().await;
     assert_eq!(marked, [claim.claim_event_id, corrupt.inner()]);
     assert_eq!(room_for_sixteen(&gateway, &claim), Ok(()));
     let results = results_of(&gateway, &claim).await;

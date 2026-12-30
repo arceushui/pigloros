@@ -12,7 +12,10 @@ use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock,
 };
 
-use pos_core::{CounterfactualGenerationReceiptV1, EntityId, ForkGenerationV1, TimelineId};
+use pos_core::{
+    ArtifactStateV1, CounterfactualGenerationReceiptV1, EntityId, ForkGenerationV1,
+    ReplayClaimEvaluationV1, TimelineId,
+};
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualHostPortsV1};
 use pos_runtime::{
@@ -23,10 +26,10 @@ use ulid::Ulid;
 
 use super::StoredClaimV1;
 use crate::executor::counterfactual::{
+    admission::InstalledAdmissionV1,
     claim_consents::{ClaimRoomV1, MemberGuardV1, RoomParticipantsV1},
     claim_records::ClaimRefV1,
     claim_run::WriteRefusalV1,
-    commit::AdmittedInputsV1,
     member_fork::{
         fork_member, host_poisoned, member_input_erased, resume_fork, ForkedMemberV1,
         PreForkInputsV1,
@@ -40,6 +43,7 @@ use crate::executor::counterfactual::{
     },
     plan_rebuild::{reload_receipt, ResumeRefusalV1},
     records::ClaimRecordV1,
+    replay_claim::parent_history_evaluation,
     run::{
         read_prefix, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, ForkConsentGateV1,
         StepFailureV1, PREFIX_READ_BOUNDS,
@@ -87,7 +91,7 @@ pub trait ForkRegistryPortV1: Send + Sync {
 #[derive(Debug)]
 pub struct MemberInputsV1 {
     /// What the host binds for the member's plan.
-    pub admitted: AdmittedInputsV1,
+    pub admission: InstalledAdmissionV1,
     /// What its steps run under.
     pub host: MemberHostInputsV1,
 }
@@ -96,7 +100,8 @@ pub struct MemberInputsV1 {
 pub trait MemberInputsPortV1: Send + Sync {
     /// The inputs of member `member`, or `None` when none are installed.
     ///
-    /// It is read before the step takes the fence.
+    /// It is read before the step takes the fence, and it may read the trust
+    /// state store, so it must not run on the async runtime.
     fn member_inputs(&self, claim: ClaimRefV1<'_>, member: u8) -> Option<MemberInputsV1>;
 }
 
@@ -119,9 +124,9 @@ impl MemberInputsPortV1 for UninstalledMemberPortsV1 {
 /// What the members of every claim run under.
 pub struct MemberRunSetupV1 {
     /// Builds each Fork's registry.
-    pub registries: Box<dyn ForkRegistryPortV1>,
+    pub registries: Arc<dyn ForkRegistryPortV1>,
     /// Supplies each member's host inputs.
-    pub inputs: Box<dyn MemberInputsPortV1>,
+    pub inputs: Arc<dyn MemberInputsPortV1>,
     /// The Gateway's counterfactual Timelines, which gain each member's Fork.
     pub timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
     /// The most Ticks one suffix step commits.
@@ -132,6 +137,7 @@ pub struct MemberRunSetupV1 {
 struct LiveMemberV1 {
     forked: ForkedMemberV1,
     inputs: MemberHostInputsV1,
+    replay_claim: ReplayClaimEvaluationV1,
     registry: PluginRegistry,
     gate: Arc<ForkConsentGateV1>,
     receipt: Option<CounterfactualGenerationReceiptV1>,
@@ -204,10 +210,13 @@ fn restore_over(
 }
 
 /// Bind the consent gate to `registry` and restore it over the parent prefix.
+///
+/// `parent` says whether this step read the parent cut digest. A member that
+/// committed a generation did not, and is never admitted again.
 fn open_live(
     host: &mut ErasureExecutionHostV1,
     record: &ClaimRecordV1,
-    forked: ForkedMemberV1,
+    (forked, parent): (ForkedMemberV1, ArtifactStateV1),
     registry: PluginRegistry,
     inputs: MemberHostInputsV1,
 ) -> Result<LiveMemberV1, GuardFailureV1> {
@@ -216,16 +225,21 @@ fn open_live(
     let gate = Arc::new(ForkConsentGateV1::new(actor, non_personas(participants)));
     let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
     let fork = forked.timeline_id;
-    lend(host, fork, |ports| {
-        restore_over(ports, &forked, &mut registry)
-    })
-    .map(|()| LiveMemberV1 {
-        forked,
-        inputs,
-        registry,
-        gate,
-        receipt: None,
-    })
+    parent_history_evaluation(forked.rebuilt.plan.parent_cut_digest, parent)
+        .or(Err(GuardFailureV1::Step(INTERNAL)))
+        .and_then(|replay_claim| {
+            lend(host, fork, |ports| {
+                restore_over(ports, &forked, &mut registry)
+            })
+            .map(|()| LiveMemberV1 {
+                forked,
+                inputs,
+                replay_claim,
+                registry,
+                gate,
+                receipt: None,
+            })
+        })
 }
 
 /// Keep the receipt of an admission for the suffix steps.
@@ -280,10 +294,19 @@ impl<'a> GatewayMemberPortsV1<'a> {
         }
     }
 
-    /// The inputs a Fork is opened with, when installed.
-    fn inputs(&self) -> Option<MemberInputsV1> {
-        let claim = self.claim.claim_ref();
-        self.setup.inputs.member_inputs(claim, self.member)
+    /// The inputs a Fork is opened with, read on a blocking thread.
+    ///
+    /// Answers [`NOT_INSTALLED`] when nothing is installed for them, and an
+    /// internal failure when the read did not finish.
+    async fn inputs(&self) -> Result<MemberInputsV1, FailureAnswerV1> {
+        let setup = Arc::clone(&self.setup);
+        let claim = Arc::clone(&self.claim);
+        let member = self.member;
+        let read = tokio::task::spawn_blocking(move || {
+            setup.inputs.member_inputs(claim.claim_ref(), member)
+        });
+        read.await
+            .map_or(Err(INTERNAL_ANSWER), |found| found.ok_or(NOT_INSTALLED))
     }
 
     /// Read the room unless the claim has, then take the fence and check.
@@ -325,7 +348,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
     /// Open the member's Fork with `create` in one guarded step.
     async fn open<E: Send + 'static>(
         &self,
-        inputs: MemberInputsV1,
+        (inputs, parent): (MemberInputsV1, ArtifactStateV1),
         absent: E,
         guarded: fn(GuardFailureV1) -> E,
         create: impl FnOnce(
@@ -349,14 +372,15 @@ impl<'a> GatewayMemberPortsV1<'a> {
             .store
             .run_on_host(move |host| {
                 let pre_fork = PreForkInputsV1 {
-                    admitted: inputs.admitted,
+                    admission: inputs.admission,
                     installed: registry.installed,
                     built: registry.registry.composition(),
                 };
                 let created = create(host, &setup.timelines, claim.claim_ref(), member, pre_fork)
                     .inspect(|forked| *locked(&child) = Some(forked.timeline_id));
                 let opened = created.and_then(|forked| {
-                    open_live(host, &claim.record, forked, registry.registry, inputs.host)
+                    let (built, host_inputs) = (registry.registry, inputs.host);
+                    open_live(host, &claim.record, (forked, parent), built, host_inputs)
                         .map_err(guarded)
                 });
                 drop(guard);
@@ -402,6 +426,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
                                 member,
                                 forked: &live.forked,
                                 inputs: &live.inputs,
+                                replay_claim: &live.replay_claim,
                             };
                             command(host, &steps, &mut live.registry, &mut live.receipt, &guard)
                         });
@@ -421,8 +446,9 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn fork_step(&mut self) -> Result<Ulid, ForkRefusalV1> {
         let absent = ForkRefusalV1::Check(NOT_INSTALLED);
-        let inputs = self.inputs().ok_or(absent)?;
-        self.open(inputs, absent, ForkRefusalV1::Guard, fork_member)
+        let inputs = self.inputs().await.map_err(ForkRefusalV1::Check)?;
+        let opened = (inputs, ArtifactStateV1::Retained);
+        self.open(opened, absent, ForkRefusalV1::Guard, fork_member)
             .await
     }
 
@@ -482,6 +508,7 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
                     member,
                     forked: &live.forked,
                     inputs: &live.inputs,
+                    replay_claim: &live.replay_claim,
                 };
                 steps
                     .declare(&snapshot, &mut live.registry, &abandoned)
@@ -533,14 +560,17 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
         let absent = ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(NOT_INSTALLED));
-        let inputs = self.inputs().ok_or(absent)?;
+        let inputs = self
+            .inputs()
+            .await
+            .map_err(|answer| ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(answer)))?;
         let at = self
             .committed
             .ok_or(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(
                 INTERNAL_ANSWER,
             )))?;
         self.open(
-            inputs,
+            (inputs, ArtifactStateV1::MissingParentCut),
             absent,
             ResumeStepRefusalV1::Guard,
             move |host, timelines, claim, member, inputs| {

@@ -155,6 +155,7 @@ def pinned_chrome_steps(condition: str) -> list[dict]:
 BASELINE_STEPS = [
     {
         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "with": {"persist-credentials": False},
     },
     {
         "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
@@ -420,6 +421,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         "steps": [
             {
                 "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "with": {"persist-credentials": False},
             },
             {
                 "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
@@ -493,7 +495,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     if mutation["steps"] != [
         {
             "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-            "with": {"fetch-depth": 0},
+            "with": {"persist-credentials": False, "fetch-depth": 0},
         },
         {
             "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",

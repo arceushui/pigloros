@@ -14,8 +14,8 @@ use axum::{body::Body, http::Request, http::StatusCode, Router};
 use pos_conformance::{
     budget_digest_v1,
     counterfactual::plan::{CounterfactualPlanV1, PlanExecutionProfileRefV1},
-    numeric_profile_digest_v1, scheduler_digest_v1, ExecutionProfileV1, TrustPolicySnapshotV1,
-    UnknownEdgePolicyV1,
+    draft_execution_profile_bytes_v1, evaluator_identity_digest_v1, numeric_profile_digest_v1,
+    scheduler_digest_v1, ExecutionProfileV1, TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
     counterfactual_requests_timeline, decision_previews_timeline, AuthorityPersistencePortV1,
@@ -44,7 +44,6 @@ use crate::{
         counterfactual::{
             admission::tests::{ensemble_of, fork_of, installed_for, record_factual},
             claim_records::{ClaimRefV1, RESULT_EVENT_TYPE},
-            commit::AdmittedInputsV1,
             host::{scan_requests, REQUEST_EVENT_TYPE},
             plan_rebuild::{rebuild_member_plan, tests::installed_bindings, PlanRebuildErrorV1},
             quota::{CounterfactualQuotaV1, QuotaLimitsV1},
@@ -127,6 +126,10 @@ fn admitting(profile_id: &str) -> TestResult<InstalledEpf1V1> {
         numeric_profile_digest: [0x58; 32],
         budget_digest: [0x59; 32],
         failure_policy_digest: [0x5a; 32],
+        evaluator_identity_digest: [0x5b; 32],
+        record: Arc::new(ExecutionProfileV1::from_canonical_cbor(
+            &draft_execution_profile_bytes_v1(STRICT)?,
+        )?),
     };
     let snapshot = seam_snapshot().ok_or("no Draft trust policy")?;
     let digest = [0x44; 32];
@@ -638,19 +641,12 @@ async fn rebuilt(
 ) -> TestResult<Result<CounterfactualPlanV1, PlanRebuildErrorV1>> {
     let (entity, record) = stored_claim(gateway, claim_event_id).await?;
     on_host(gateway, move |host| {
-        let installed = AdmittedInputsV1 {
-            bindings: now.bindings,
-            room: record.scenario_room.clone(),
-            mode_profile_digest: [0; 32],
-            profile_digest: now.profile_digest,
-            schema_ids: vec![vec![7]],
-        };
         let claim = ClaimRefV1 {
             claim_event_id,
             entity,
             record: &record,
         };
-        Ok(rebuild_member_plan(host, claim, 0, installed, true).map(|member| member.plan))
+        Ok(rebuild_member_plan(host, claim, 0, now, true).map(|member| member.plan))
     })
     .await
 }
@@ -695,6 +691,15 @@ async fn a_fork_binds_the_values_of_the_installed_epf1() -> TestResult {
     };
     let bound = gateway.gated_admission(STRICT.to_owned()).await;
     assert_eq!(bound, Some(expected.clone()));
+    // The row keeps what a Fork is also run under.
+    let gated = gateway.gated_profile(STRICT.to_owned()).await;
+    let values = gated.and_then(|read| read.4).ok_or("no plan values")?;
+    let tree = deployment.tuples(&Row::ALL)[0].source_tree_id;
+    assert_eq!(*values.record, profile);
+    assert_eq!(
+        Some(values.evaluator_identity_digest),
+        evaluator_identity_digest_v1(&tree).ok()
+    );
 
     let receipt = forking.create(&gateway, "k", forking.request()).await??;
     assert_eq!(receipt.profile_digest, expected.profile_digest);
@@ -1091,7 +1096,7 @@ fn sixteen_more(gateway: &Gateway) -> TestResult<Result<(), QuotaRefusalV1>> {
 async fn a_commit_and_an_exact_retry_wake_the_worker_and_count_the_claim() -> TestResult {
     let directory = tempfile::tempdir()?;
     let forking = forking(&directory).await?;
-    let signal = forking.gateway.counterfactual.wake_signal_for_test();
+    let signal = forking.gateway.counterfactual.wake_signal();
     let request = forking.request();
     let receipt = forking
         .create(&forking.gateway, "k", request.clone())
