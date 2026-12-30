@@ -894,7 +894,7 @@ fn edge_window(
         .nodes
         .range::<RowKey, _>((start, Bound::Unbounded));
     let within = later.take_while(|(key, _)| key.tick() <= ceiling);
-    let edged = within.filter(|(_, row)| row.edges.count > 0);
+    let edged = within.filter(|(_, row)| row.edges.count != 0);
     let mut last = LastBlockV1::default();
     gather_edges(edged, room, |(key, row)| {
         segment
@@ -2222,6 +2222,37 @@ mod tests {
         );
         let all = ok(read_edges(&store, prefix_scope(root, 9), 10));
         assert_eq!(all.items().len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn an_edge_page_opens_no_block_of_a_node_before_its_cursor() {
+        let (mut store, fork) = recorded_store();
+        let root = parent_of(&store, fork);
+        let consumers = [coord(1, "n", 1), coord(2, "n", 2)];
+        let [first, second] = consumers.map(|consumer| {
+            let source = Hash::from_bytes([90; 32]);
+            let edges = vec![edge_row(&consumer, &coord(0, "w", 90))];
+            let row = node_row(consumer, COMMITTED, vec![source]);
+            (row, edges)
+        });
+        let cursor_at = second.0.clone();
+        let records = [(1, first), (2, second)]
+            .map(|(tick, (row, edges))| committed_record(tick, vec![row], edges));
+        seed_prefix(&mut store, root, &records);
+        let blocks = prefix_of(&mut store, root).blocks.iter_mut();
+        blocks
+            .filter(|((tick, _), _)| *tick == 1)
+            .for_each(|(_, sealed)| sealed.clear());
+
+        assert_eq!(
+            sources_after(&store, root, &cursor_at, 80),
+            vec![Hash::from_bytes([90; 32])]
+        );
+        assert_eq!(
+            read_edges(&store, prefix_scope(root, 9), 10).map(drop),
+            Err(StoreError::CorruptState)
+        );
     }
 
     #[test]
