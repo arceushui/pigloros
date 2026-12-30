@@ -883,7 +883,7 @@ mod tests {
         keyed.runtime.block_on(keyed.workers.stop());
         keyed.runtime.block_on(keyed.gateway.shutdown())?;
         drop(keyed.gateway);
-        let store = SqliteStore::open(&keyed.store.path_text())?;
+        let mut store = SqliteStore::open(&keyed.store.path_text())?;
         assert!(store.erasure_store_identity()?.is_some());
         Ok(())
     }
