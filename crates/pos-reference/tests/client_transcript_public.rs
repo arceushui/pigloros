@@ -764,6 +764,10 @@ fn a_transient_read_that_later_succeeds_is_not_counted() -> TestResult {
         assert_eq!(verdict(vec![failed(), other])?, (FAILED_READ, 1));
     }
 
+    // A refusal that settles the read is not made good by a later success.
+    let denied = get(&target, problem(403, "revoked", false));
+    assert_eq!(verdict(vec![denied, done()])?, (FAILED_READ, 1));
+
     let mut expecting = rules_value();
     expecting["refused_reads"] = json!([
         {"operation": "getExport", "status": 503, "code": "temporarily-unavailable"},
