@@ -277,7 +277,11 @@ fn export_resource(page: &SubjectExportPageV1) -> Option<Value> {
 
 /// The `repro_manifest.signature` value of a page.
 const fn export_signature_state(signed: bool) -> &'static str {
-    if signed { "signed" } else { "unsigned" }
+    if signed {
+        "signed"
+    } else {
+        "unsigned"
+    }
 }
 
 /// `body` with its `manifest_signature` member when the page is signed.
