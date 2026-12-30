@@ -1067,7 +1067,7 @@ fn a_step_reads_large_nodes_in_parts() -> TestResult {
 }
 
 /// The bytes that a step counts for the row of `node`.
-fn row_bytes(node: &Node) -> usize {
+const fn row_bytes(node: &Node) -> usize {
     node.node.owner_id.len() + 32 * node.input_digests.len() + 128
 }
 
