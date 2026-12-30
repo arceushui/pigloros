@@ -84,10 +84,10 @@
 //!   counterfactual state (the generation floor stays), so a re-created
 //!   generic Fork starts with no rows. An admitted (ADR-099) Fork is never
 //!   deleted (ADR-099 revision 13), so its sets are never purged.
-//! - **Sealed rows.** The rows are stored as `SQLite` stores them: node and
-//!   edge rows sealed under their Tick's record, digests in their sealed form,
-//!   and fold heads as records, under the key of the set's Timeline. A read
-//!   opens only the rows it returns.
+//! - **Sealed rows.** The rows are stored as `SQLite` stores them: node rows
+//!   and edge blocks sealed under their Tick's record, digests in their sealed
+//!   form, and fold heads as records, under the key of the set's Timeline. A
+//!   read opens only the rows it returns and the blocks that hold them.
 //! - **Corrupt rows.** A stored row that doesn't open or fails page
 //!   re-validation reads back as `CorruptState`; a request cursor of the other
 //!   row kind is the caller's `BindingMismatch`.
@@ -118,6 +118,9 @@ use super::sealed::{
     SealedValuesV1, Staged,
 };
 use super::{fenced_result, stage_tick, CounterfactualForkStateV1, ForkEntriesV1, StagedTickV1};
+use crate::edge_blocks::{
+    edge_blocks, edge_spans, gather_edges, node_edges, EdgeBlockNameV1, EdgeSpanV1, LastBlockV1,
+};
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
     TickPrefixV1, FOLD_READ_LIMIT,
@@ -129,8 +132,8 @@ type StoreError = CounterfactualStoreErrorV1;
 /// Node rows are keyed by their own page cursor: the canonical coordinate
 /// order.
 type RowKey = DependencyPageCursorV1;
-/// Opens the node rows or the edge rows of one segment of a page: after the
-/// cursor, within the Tick bound, at most so many.
+/// Opens the nodes or the edges of one segment of a page: after the cursor,
+/// within the Tick bound, at most so many.
 type WindowFnV1<T> =
     fn(&MemoryReadV1<'_>, &Segment<'_>, Option<&RowKey>, u64, usize) -> Staged<Vec<T>>;
 
@@ -176,41 +179,8 @@ struct SealedNodeV1 {
     sealed: Vec<u8>,
     record_tick: u64,
     place: u64,
-}
-
-/// The key of one edge row: its consumer's position key and its position in
-/// its record, which is the `IDP1` edge-list order.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct EdgeKeyV1 {
-    tick: u64,
-    scheduler_position: u32,
-    owner_id: String,
-    output_ordinal: u32,
-    place: u64,
-}
-
-impl EdgeKeyV1 {
-    /// The key at `place` of the consumer node that a cursor names.
-    fn of(cursor: &DependencyPageCursorV1, place: u64) -> Self {
-        Self {
-            tick: cursor.tick(),
-            scheduler_position: cursor.scheduler_position(),
-            owner_id: cursor.owner_id().to_owned(),
-            output_ordinal: cursor.output_ordinal(),
-            place,
-        }
-    }
-}
-
-/// One edge row as stored.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct SealedEdgeV1 {
-    consumer_schema_id: u32,
-    /// The sealed source digest.
-    source: Vec<u8>,
-    /// The sealed consumer digest and `IDP1` bytes.
-    sealed: Vec<u8>,
-    record_tick: u64,
+    /// Where the node's edges are in its record.
+    edges: EdgeSpanV1,
 }
 
 /// The nodes and edges of one recorded set, sealed, with the factual indexes
@@ -226,7 +196,8 @@ pub(in crate::memory) struct DependencyRowsV1 {
     /// What opens the rows of each record, by record Tick.
     records: BTreeMap<u64, SealedTickV1>,
     nodes: BTreeMap<RowKey, SealedNodeV1>,
-    edges: BTreeMap<EdgeKeyV1, SealedEdgeV1>,
+    /// The sealed edge blocks, by record Tick and block number.
+    blocks: BTreeMap<(u64, u64), Vec<u8>>,
     /// Commit ranges of the committed factual Ticks, by last `seq`.
     commit_ranges: BTreeMap<u64, CommitRange>,
     // Invariant: `event_nodes`, `bound_seqs` and `digest_rows` are kept in sync
@@ -277,8 +248,7 @@ fn input_bytes(node: &DependencyNodeRecordV1) -> Vec<u8> {
         .collect()
 }
 
-/// The row key of a node of the set; an edge row's key adds its sealed source
-/// digest.
+/// The row key of a node of the set.
 fn node_row_key<'a>(
     timeline: &'a str,
     generation: i64,
@@ -295,15 +265,6 @@ fn node_row_key<'a>(
         PersonKeyColumnV1::Text(owner_id),
         PersonKeyColumnV1::Integer(i64::from(output_ordinal)),
     ]
-}
-
-/// An edge row's key: its consumer's, then its sealed source digest.
-fn edge_row_key<'a>(
-    consumer: [PersonKeyColumnV1<'a>; 6],
-    source: &'a [u8],
-) -> [PersonKeyColumnV1<'a>; 7] {
-    let source = PersonKeyColumnV1::Blob(source);
-    std::array::from_fn(|column| consumer.get(column).copied().unwrap_or(source))
 }
 
 /// Run `use_row` on the record reference of the fold head of one Tick.
@@ -360,74 +321,58 @@ fn sealed_record(
         let mut rows = DependencyRowsV1::new();
         rows.counts = counted(rows.counts, record);
         rows.records.insert(record.tick(), sealed_tick);
-        let nodes = (0_u64..).zip(record.nodes()).try_for_each(|(place, node)| {
-            let coordinate = node.coordinate();
-            let row_key = node_row_key(
-                &timeline,
+        let placed = record.nodes().iter().zip(edge_spans(record));
+        let nodes = (0_u64..)
+            .zip(placed)
+            .try_for_each(|(place, (node, edges))| {
+                let coordinate = node.coordinate();
+                let row_key = node_row_key(
+                    &timeline,
+                    generation,
+                    coordinate.tick(),
+                    coordinate.scheduler_position(),
+                    coordinate.owner_id(),
+                    coordinate.output_ordinal(),
+                );
+                let row = PersonTickRowRefV1 {
+                    table: PersonTickTableV1::Nodes,
+                    row_key: &row_key,
+                    position: place,
+                };
+                let inputs = input_bytes(node);
+                let provenance = node.provenance_digest();
+                let values = encode_row_values_v1(&[&inputs, provenance.as_bytes()]);
+                key.seal_column(column, coordinate.artifact_digest().as_bytes())
+                    .and_then(|digest| {
+                        sealer.seal(&row, &values).map(|sealed| {
+                            let stored = SealedNodeV1 {
+                                schema_id: coordinate.schema_id(),
+                                digest,
+                                class: node.class(),
+                                origin: node.origin(),
+                                sealed,
+                                record_tick: record.tick(),
+                                place,
+                                edges,
+                            };
+                            rows.index_node(node, &stored.digest);
+                            rows.nodes.insert(node.cursor(), stored);
+                        })
+                    })
+            });
+        let record_tick = i64::try_from(record.tick()).unwrap_or(i64::MAX);
+        let blocks = edge_blocks(record).try_for_each(|(block, edges)| {
+            let name = EdgeBlockNameV1 {
+                timeline: &timeline,
                 generation,
-                coordinate.tick(),
-                coordinate.scheduler_position(),
-                coordinate.owner_id(),
-                coordinate.output_ordinal(),
-            );
-            let row = PersonTickRowRefV1 {
-                table: PersonTickTableV1::Nodes,
-                row_key: &row_key,
-                position: place,
+                record_tick,
+                block,
             };
-            let inputs = input_bytes(node);
-            let provenance = node.provenance_digest();
-            let values = encode_row_values_v1(&[&inputs, provenance.as_bytes()]);
-            key.seal_column(column, coordinate.artifact_digest().as_bytes())
-                .and_then(|digest| {
-                    sealer.seal(&row, &values).map(|sealed| {
-                        let stored = SealedNodeV1 {
-                            schema_id: coordinate.schema_id(),
-                            digest,
-                            class: node.class(),
-                            origin: node.origin(),
-                            sealed,
-                            record_tick: record.tick(),
-                            place,
-                        };
-                        rows.index_node(node, &stored.digest);
-                        rows.nodes.insert(node.cursor(), stored);
-                    })
-                })
+            name.with_row(|row| sealer.seal(row, &edges)).map(|sealed| {
+                rows.blocks.insert((record.tick(), block), sealed);
+            })
         });
-        let edges = (0_u64..).zip(record.edges()).try_for_each(|(place, edge)| {
-            let consumer = edge.consumer();
-            key.seal_column(column, edge.source_digest().as_bytes())
-                .and_then(|source| {
-                    let key_of_consumer = node_row_key(
-                        &timeline,
-                        generation,
-                        consumer.tick(),
-                        consumer.scheduler_position(),
-                        consumer.owner_id(),
-                        consumer.output_ordinal(),
-                    );
-                    let row_key = edge_row_key(key_of_consumer, &source);
-                    let row = PersonTickRowRefV1 {
-                        table: PersonTickTableV1::Edges,
-                        row_key: &row_key,
-                        position: place,
-                    };
-                    let digest = consumer.artifact_digest();
-                    let values = encode_row_values_v1(&[digest.as_bytes(), edge.as_bytes()]);
-                    sealer.seal(&row, &values).map(|sealed| {
-                        let at = EdgeKeyV1::of(&edge.cursor(), place);
-                        let stored = SealedEdgeV1 {
-                            consumer_schema_id: consumer.schema_id(),
-                            source,
-                            sealed,
-                            record_tick: record.tick(),
-                        };
-                        rows.edges.insert(at, stored);
-                    })
-                })
-        });
-        nodes.and(edges).map(|()| rows)
+        nodes.and(blocks).map(|()| rows)
     })
 }
 
@@ -479,7 +424,7 @@ impl DependencyRowsV1 {
         Self {
             records: BTreeMap::new(),
             nodes: BTreeMap::new(),
-            edges: BTreeMap::new(),
+            blocks: BTreeMap::new(),
             commit_ranges: BTreeMap::new(),
             event_nodes: BTreeMap::new(),
             digest_rows: BTreeMap::new(),
@@ -524,7 +469,7 @@ impl DependencyRowsV1 {
         }
         self.records.extend(added.records);
         self.nodes.extend(added.nodes);
-        self.edges.extend(added.edges);
+        self.blocks.extend(added.blocks);
         self.commit_ranges.extend(added.commit_ranges);
         self.event_nodes.extend(added.event_nodes);
         self.bound_seqs.extend(added.bound_seqs);
@@ -555,15 +500,25 @@ impl DependencyRowsV1 {
         })
     }
 
-    /// Open the edge row at `key`.
-    fn open_edge(
+    /// The edges after the cursor `after` of the node at `key`.
+    fn open_node_edges(
         &self,
         read: &MemoryReadV1<'_>,
-        key: &EdgeKeyV1,
-        row: &SealedEdgeV1,
-    ) -> Staged<DependencyEdgeRecordV1> {
+        key: &RowKey,
+        row: &SealedNodeV1,
+        after: Option<&DependencyPageCursorV1>,
+        last: &mut LastBlockV1,
+    ) -> Staged<Vec<DependencyEdgeRecordV1>> {
         then_staged(self.opener(read, row.record_tick), |opener| {
-            opener.edge(key, row)
+            then_staged(Ok(opener.coordinate(key, row)), |consumer| {
+                let record_tick = i64::try_from(row.record_tick).unwrap_or(i64::MAX);
+                node_edges(&consumer, row.edges, after, |number| {
+                    last.get(record_tick, number, || {
+                        let sealed = self.blocks.get(&(row.record_tick, number));
+                        Ok(opener.block(record_tick, number, sealed.map(Vec::as_slice)))
+                    })
+                })
+            })
         })
     }
 
@@ -580,8 +535,8 @@ impl DependencyRowsV1 {
 
     /// The edges of the consumers through `tick`; it opens none.
     fn edge_count_through(&self, tick: u64) -> u64 {
-        let within = self.edges.keys().filter(|key| key.tick <= tick);
-        u64::try_from(within.count()).unwrap_or(u64::MAX)
+        let within = self.nodes.iter().filter(|(key, _)| key.tick() <= tick);
+        within.fold(0, |sum, (_, row)| sum.saturating_add(row.edges.count))
     }
 
     /// The highest Tick that ends at or before `limit`.
@@ -653,9 +608,48 @@ impl OpenerV1<'_> {
             .ok_or(StoreError::CorruptState)
     }
 
+    /// The coordinate of the node at `key`, with its opened artifact digest.
+    fn coordinate(
+        &self,
+        key: &RowKey,
+        row: &SealedNodeV1,
+    ) -> Result<DependencyNodeCoordinateV1, StoreError> {
+        self.tick
+            .key
+            .open_column(PersonColumnV1::Node(self.sealed.owner), &row.digest)
+            .or(Err(StoreError::CorruptState))
+            .and_then(|digest| {
+                DependencyNodeCoordinateV1::try_new(
+                    key.tick(),
+                    key.scheduler_position(),
+                    key.owner_id().to_owned(),
+                    key.output_ordinal(),
+                    row.schema_id,
+                    digest,
+                )
+                .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
+            })
+    }
+
+    /// The edges of one block of the record, from its sealed form, if stored.
+    fn block(
+        &self,
+        record_tick: i64,
+        number: u64,
+        sealed: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let timeline = self.sealed.owner.to_string();
+        let name = EdgeBlockNameV1 {
+            timeline: &timeline,
+            generation: self.sealed.generation,
+            record_tick,
+            block: number,
+        };
+        name.open(&self.tick.rows, sealed)
+    }
+
     fn node(&self, key: &RowKey, row: &SealedNodeV1) -> Result<DependencyNodeRecordV1, StoreError> {
-        let owner = self.sealed.owner;
-        let timeline = owner.to_string();
+        let timeline = self.sealed.owner.to_string();
         let row_key = node_row_key(
             &timeline,
             self.sealed.generation,
@@ -664,13 +658,9 @@ impl OpenerV1<'_> {
             key.owner_id(),
             key.output_ordinal(),
         );
-        let digest = self
-            .tick
-            .key
-            .open_column(PersonColumnV1::Node(owner), &row.digest)
-            .or(Err(StoreError::CorruptState));
+        let coordinate = self.coordinate(key, row);
         let values = self.values::<2>(PersonTickTableV1::Nodes, &row_key, row.place, &row.sealed);
-        digest.and_then(|digest| {
+        coordinate.and_then(|coordinate| {
             values.and_then(|[inputs, provenance]| {
                 let inputs = inputs
                     .chunks(32)
@@ -678,66 +668,13 @@ impl OpenerV1<'_> {
                     .collect::<Result<Vec<_>, _>>();
                 stored_digest(provenance).and_then(|provenance| {
                     inputs.and_then(|inputs| {
-                        DependencyNodeCoordinateV1::try_new(
-                            key.tick(),
-                            key.scheduler_position(),
-                            key.owner_id().to_owned(),
-                            key.output_ordinal(),
-                            row.schema_id,
-                            digest,
+                        DependencyNodeRecordV1::try_new(
+                            coordinate, row.class, row.origin, inputs, provenance,
                         )
-                        .and_then(|coordinate| {
-                            DependencyNodeRecordV1::try_new(
-                                coordinate, row.class, row.origin, inputs, provenance,
-                            )
-                        })
                         .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
                     })
                 })
             })
-        })
-    }
-
-    /// An edge's source digest is the one its bytes carry; the stored source
-    /// must be that digest sealed.
-    fn edge(&self, key: &EdgeKeyV1, row: &SealedEdgeV1) -> Staged<DependencyEdgeRecordV1> {
-        let owner = self.sealed.owner;
-        let timeline = owner.to_string();
-        let of_consumer = node_row_key(
-            &timeline,
-            self.sealed.generation,
-            key.tick,
-            key.scheduler_position,
-            &key.owner_id,
-            key.output_ordinal,
-        );
-        let row_key = edge_row_key(of_consumer, &row.source);
-        let values = self.values::<2>(PersonTickTableV1::Edges, &row_key, key.place, &row.sealed);
-        let edge = values.and_then(|[consumer, bytes]| {
-            stored_digest(consumer).and_then(|consumer| {
-                DependencyNodeCoordinateV1::try_new(
-                    key.tick,
-                    key.scheduler_position,
-                    key.owner_id.clone(),
-                    key.output_ordinal,
-                    row.consumer_schema_id,
-                    consumer,
-                )
-                .and_then(|coordinate| {
-                    DependencyEdgeRecordV1::try_from_consumer_bytes(bytes, coordinate)
-                })
-                .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
-            })
-        });
-        then_staged(Ok(edge), |edge| {
-            self.tick
-                .key
-                .seal_column(PersonColumnV1::Node(owner), edge.source_digest().as_bytes())
-                .map(|source| {
-                    (source == row.source)
-                        .then_some(edge)
-                        .ok_or(CounterfactualDependencyErrorV1::READ_BACK_FAULT)
-                })
         })
     }
 }
@@ -941,8 +878,8 @@ fn node_window(
     })
 }
 
-/// [`node_window`] for edge rows, which follow their consumer node and their
-/// position in its record.
+/// [`node_window`] for edges: those after the cursor of the nodes from the
+/// cursor's node on, out of the blocks that hold them.
 fn edge_window(
     read: &MemoryReadV1<'_>,
     segment: &Segment<'_>,
@@ -951,57 +888,33 @@ fn edge_window(
     room: usize,
 ) -> Staged<Vec<DependencyEdgeRecordV1>> {
     let ceiling = through.min(segment.bound);
-    let start = after.map_or(Ok(Ok(Bound::Unbounded)), |cursor| {
-        then_staged(resume_place(read, segment, cursor), |place| {
-            Ok(Ok(Bound::Included(EdgeKeyV1::of(cursor, place))))
-        })
-    });
-    then_staged(start, |start| {
-        let later = segment.rows.edges.range((start, Bound::Unbounded));
-        let within = later.take_while(|(key, _)| key.tick <= ceiling);
-        opened(within.take(room), |(key, row)| {
-            segment.rows.open_edge(read, key, row)
-        })
+    let start = after
+        .and_then(node_key)
+        .map_or(Bound::Unbounded, Bound::Included);
+    let later = segment
+        .rows
+        .nodes
+        .range::<RowKey, _>((start, Bound::Unbounded));
+    let within = later.take_while(|(key, _)| key.tick() <= ceiling);
+    let edged = within.filter(|(_, row)| row.edges.count > 0);
+    let mut last = LastBlockV1::default();
+    gather_edges(edged, room, |(key, row)| {
+        segment
+            .rows
+            .open_node_edges(read, key, row, after, &mut last)
     })
 }
 
-/// The first record position of the cursor's consumer node that an edge page
-/// resumes at.
-///
-/// The cursor's source digest is found by its sealed form. A set whose node
-/// has no edge with it opens the edges of that one node and resumes after the
-/// last one with a smaller source digest.
-fn resume_place(
-    read: &MemoryReadV1<'_>,
-    segment: &Segment<'_>,
-    cursor: &DependencyPageCursorV1,
-) -> Staged<u64> {
-    let edges = &segment.rows.edges;
-    let node = move || edges.range(EdgeKeyV1::of(cursor, 0)..=EdgeKeyV1::of(cursor, u64::MAX));
-    cursor.source_digest().map_or(Ok(Ok(0)), |source| {
-        let column = PersonColumnV1::Node(segment.owner);
-        timeline_key(read.store, segment.owner)
-            .and_then(|key| key.seal_column(column, source.as_bytes()))
-            .and_then(|sealed| {
-                node().find(|(_, row)| row.source == sealed).map_or_else(
-                    || {
-                        let edges = opened(node(), |(key, row)| {
-                            then_staged(segment.rows.open_edge(read, key, row), |edge| {
-                                Ok(Ok((key.place, edge.source_digest())))
-                            })
-                        });
-                        then_staged(edges, |edges| {
-                            let smaller = edges
-                                .into_iter()
-                                .filter(|(_, digest)| (..source).contains(digest));
-                            let next = smaller.map(|(place, _)| place.saturating_add(1)).max();
-                            Ok(Ok(next.unwrap_or(0)))
-                        })
-                    },
-                    |(key, _)| Ok(Ok(key.place.saturating_add(1))),
-                )
-            })
-    })
+/// The key of the node that an edge cursor names.
+fn node_key(cursor: &DependencyPageCursorV1) -> Option<RowKey> {
+    DependencyPageCursorV1::try_new(
+        cursor.tick(),
+        cursor.scheduler_position(),
+        cursor.owner_id().to_owned(),
+        cursor.output_ordinal(),
+        None,
+    )
+    .ok()
 }
 
 /// The provisional rows of one Fork generation.
@@ -1764,7 +1677,7 @@ impl MemoryStore {
     }
 
     /// The rows of the Timeline's own committed prefix set: fold heads, nodes,
-    /// edges, commit ranges, then Event bindings. `sizes()` counts maps, not
+    /// edge blocks, commit ranges, then Event bindings. `sizes()` counts maps, not
     /// the rows inside `dependency_prefixes`.
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(in crate::memory) fn dependency_row_counts(&self, timeline: TimelineId) -> [usize; 5] {
@@ -1772,7 +1685,7 @@ impl MemoryStore {
         [
             rows.fold_heads.len(),
             rows.nodes.len(),
-            rows.edges.len(),
+            rows.blocks.len(),
             rows.commit_ranges.len(),
             rows.event_nodes.len(),
         ]
@@ -2322,8 +2235,8 @@ mod tests {
             |rows| rows.records.clear(),
             |rows| rows.nodes.values_mut().for_each(|row| row.sealed.clear()),
             |rows| rows.nodes.values_mut().for_each(|row| row.digest.clear()),
-            |rows| rows.edges.values_mut().for_each(|row| row.sealed.clear()),
-            |rows| rows.edges.values_mut().for_each(|row| row.source.clear()),
+            |rows| rows.blocks.values_mut().for_each(Vec::clear),
+            |rows| rows.blocks.clear(),
         ];
         for (index, corrupt) in corrupted.into_iter().enumerate() {
             let (mut store, root, consumer) = edged_prefix();
@@ -2332,10 +2245,12 @@ mod tests {
             let nodes = read_nodes(&store, scope, 10).map(drop);
             let edges = read_edges(&store, scope, 10).map(drop);
             let fault = Err(StoreError::CorruptState);
+            // An edge page opens the artifact digest of each consumer, not its
+            // node's sealed values.
             let expected = [
                 (fault, fault),
                 (fault, Ok(())),
-                (fault, Ok(())),
+                (fault, fault),
                 (Ok(()), fault),
                 (Ok(()), fault),
             ];

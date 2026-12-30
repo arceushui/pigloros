@@ -27,8 +27,8 @@ const ENCRYPTED: &[(&str, &str)] = &[
         "timeline_id tick first_seq last_seq",
     ),
     (
-        "counterfactual_dependency_edges",
-        "timeline_id generation tick scheduler_position owner_id output_ordinal source_digest consumer_schema_id sealed record_tick record_position",
+        "counterfactual_dependency_edge_blocks",
+        "timeline_id generation record_tick block sealed",
     ),
     (
         "counterfactual_dependency_event_nodes",
@@ -40,7 +40,7 @@ const ENCRYPTED: &[(&str, &str)] = &[
     ),
     (
         "counterfactual_dependency_nodes",
-        "timeline_id generation tick scheduler_position owner_id output_ordinal schema_id artifact_digest class origin sealed record_tick record_position",
+        "timeline_id generation tick scheduler_position owner_id output_ordinal schema_id artifact_digest class origin sealed record_tick record_position first_edge edge_count",
     ),
     (
         "counterfactual_dependency_records",

@@ -790,6 +790,28 @@ fn sqlite_expired_geographic_dedup_allows_one_new_admission() {
     assert_expired_dedup_allows_one_new_admission(&mut store);
 }
 
+/// An identity has expired at the very moment of its expiry.
+fn expiry_moment_clock() -> SequenceClock {
+    SequenceClock::new([
+        WallTime::from_micros(1),
+        WallTime::from_micros(APPEND_IDENTITY_RETENTION_MICROS.saturating_add(1)),
+    ])
+}
+
+#[test]
+fn memory_geographic_dedup_has_expired_at_its_expiry_moment() {
+    let clock = Box::new(expiry_moment_clock());
+    let mut store = MemoryStore::with_clock(clock).with_unbound_open_gate_for_test();
+    assert_expired_dedup_allows_one_new_admission(&mut store);
+}
+
+#[test]
+fn sqlite_geographic_dedup_has_expired_at_its_expiry_moment() {
+    let clock = Box::new(expiry_moment_clock());
+    let store = SqliteStore::open_with_clock(":memory:", clock);
+    assert_expired_dedup_allows_one_new_admission(&mut gated(store.test_ok()));
+}
+
 #[test]
 fn memory_replaced_geographic_fence_rejects_stale_epoch() {
     assert_replaced_fence_rejects_stale_epoch(

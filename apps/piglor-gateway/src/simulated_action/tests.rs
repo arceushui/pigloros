@@ -1205,6 +1205,27 @@ async fn a_full_root_ceiling_refuses_a_factual_timeline() {
     drop(served);
 }
 
+/// An attempt that the root ceiling refuses writes nothing, so it needs no
+/// person key and is not answered as unavailable without one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn without_a_person_key_a_full_root_ceiling_is_still_the_refusal() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let filler = preview_must(&served, "p-2").await;
+    fill_roots_but_one(&served.gateway).await;
+    commit_on(&served.gateway, filler, "a-1", (1, 0)).await;
+    let keys = must(crate::resident_service::refuse_person_keys(&served.gateway));
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(
+        refusal,
+        format!("Gateway(TimelineLimitReached {{ maximum: {MAX_TIMELINES} }})")
+    );
+    stop_served(&served).await;
+    drop((served, keys));
+}
+
 /// Count `attempts` more fresh attempts of the fixture Principal in the
 /// current quota window.
 pub(super) fn count_attempts(served: &Served, attempts: u32) {

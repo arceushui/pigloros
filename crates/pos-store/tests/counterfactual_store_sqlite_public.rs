@@ -1052,18 +1052,18 @@ const SCHEMA_OBJECTS: [(&str, &str, &str); 38] = [
     ),
     (
         "TRIGGER",
-        "counterfactual_dependency_edges_retained",
-        "BEFORE DELETE ON counterfactual_dependency_edges BEGIN SELECT 1; END",
+        "counterfactual_dependency_edge_blocks_retained",
+        "BEFORE DELETE ON counterfactual_dependency_edge_blocks BEGIN SELECT 1; END",
     ),
     (
         "TRIGGER",
-        "counterfactual_dependency_edges_immutable",
-        "BEFORE UPDATE ON counterfactual_dependency_edges BEGIN SELECT 1; END",
+        "counterfactual_dependency_edge_blocks_immutable",
+        "BEFORE UPDATE ON counterfactual_dependency_edge_blocks BEGIN SELECT 1; END",
     ),
     (
         "TRIGGER",
-        "counterfactual_dependency_edges_not_replaced",
-        "BEFORE INSERT ON counterfactual_dependency_edges BEGIN SELECT 1; END",
+        "counterfactual_dependency_edge_blocks_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_edge_blocks BEGIN SELECT 1; END",
     ),
     (
         "TRIGGER",
@@ -1153,7 +1153,7 @@ fn the_schema_is_additive_idempotent_and_validated_on_every_open() {
          DROP TABLE counterfactual_purge_fence;
          DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",
@@ -1530,7 +1530,7 @@ fn a_pre_schema_file_opens_read_only_without_counterfactual_state() {
          DROP TABLE counterfactual_purge_fence;
          DROP TABLE counterfactual_dependency_records;
          DROP TABLE counterfactual_dependency_nodes;
-         DROP TABLE counterfactual_dependency_edges;
+         DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
          DROP TABLE counterfactual_dependency_fold_heads;",

@@ -18,7 +18,7 @@
 //! Four additive tables (`counterfactual_forks`, `counterfactual_generations`,
 //! `counterfactual_quarantine`, `counterfactual_artifacts`), six dependency
 //! record tables (`counterfactual_dependency_records`,
-//! `counterfactual_dependency_nodes`, `counterfactual_dependency_edges`,
+//! `counterfactual_dependency_nodes`, `counterfactual_dependency_edge_blocks`,
 //! `counterfactual_dependency_commit_ranges`,
 //! `counterfactual_dependency_event_nodes`,
 //! `counterfactual_dependency_fold_heads`, see the `dependency` module), two
@@ -462,7 +462,7 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
     },
     dependency::RECORDS_TABLE,
     dependency::NODES_TABLE,
-    dependency::EDGES_TABLE,
+    dependency::EDGE_BLOCKS_TABLE,
     dependency::COMMIT_RANGES_TABLE,
     dependency::EVENT_NODES_TABLE,
     dependency::FOLD_HEADS_TABLE,
@@ -621,9 +621,9 @@ const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
     dependency::NODES_IMMUTABLE,
     dependency::NODES_DIGEST_NOT_REPLACED,
     dependency::NODES_KEY_NOT_REPLACED,
-    dependency::EDGES_RETAINED,
-    dependency::EDGES_IMMUTABLE,
-    dependency::EDGES_NOT_REPLACED,
+    dependency::EDGE_BLOCKS_RETAINED,
+    dependency::EDGE_BLOCKS_IMMUTABLE,
+    dependency::EDGE_BLOCKS_NOT_REPLACED,
     dependency::RANGES_RETAINED,
     dependency::RANGES_IMMUTABLE,
     dependency::RANGES_NOT_REPLACED,
@@ -647,7 +647,7 @@ const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
 /// parent Timeline's for its committed prefix.
 const PURGE_COUNTERFACTUAL_STATEMENTS: [&str; 13] = [
     "INSERT INTO counterfactual_purge_fence (fork_id) VALUES (?1)",
-    "DELETE FROM counterfactual_dependency_edges WHERE timeline_id = ?1",
+    "DELETE FROM counterfactual_dependency_edge_blocks WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_nodes WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_records WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_event_nodes WHERE timeline_id = ?1",
