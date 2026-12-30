@@ -12,7 +12,7 @@ from . import blake3, files
 from .api import ProblemError
 from .errors import ClientError, UsageError, EXIT_BAD_ANSWER, EXIT_UNFINISHED, EXIT_USAGE
 
-MANIFEST_DOMAIN = b"PiglorOS.GatewayExportManifest.v2\0"
+MANIFEST_DOMAIN = b"PiglorOS.GatewayExportManifest.v1\0"
 MEMBER_DOMAIN = b"PiglorOS.GatewayExportMember.v1\0"
 # What the contract answers for one member that has lost its bytes.
 GONE = ("deleted", "not-found-or-unavailable")
