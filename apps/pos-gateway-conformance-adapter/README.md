@@ -54,6 +54,12 @@ fixture document. The `authorized-consented` composition also grants
   `authorized-erasure-expired` signs a bundle that expired at Unix second 1, and
   `authorized-erasure-closed` serves the closed authority. An exchange that captures `erasure`
   fills the `{erasure}` slot of later paths with the receipt's `request_id`.
+- The `authorized-keyed` composition sets a host up with resident keys, fixture execution
+  profiles and Local erasure, and serves it with the Fork worker running. Its captures fill the
+  Preference, OptionSpec, preview, factual Timeline, Fork and Ensemble slots, an exchange may
+  name its own idempotency `key`, and a `GET` with `until` is sent again until it holds. It uses
+  the `test-support` seams of `piglor-gateway`, so the key file never leaves the sub-case's
+  directory.
 - No subject export member read is a `200` case: its CBOR body is not JSON.
 - Observations are normalized as the profile text states: a value equal to the captured
   consent, room, erasure or export becomes `{consent}`, `{room}`, `{erasure}` or `{export}`, and

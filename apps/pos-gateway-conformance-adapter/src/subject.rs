@@ -15,6 +15,7 @@ use pos_reference::profile::{NamespacedFailure, ProviderKey};
 mod erasure_fixture;
 mod execute;
 mod grant_fixture;
+mod keyed_fixture;
 mod payload;
 mod schema_digests;
 

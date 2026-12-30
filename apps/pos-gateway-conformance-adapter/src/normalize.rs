@@ -10,7 +10,8 @@
 //! of lowercase hex digits that are not all zero, such a provenance digest of a Scenario Room
 //! revision or an erasure and such a `trust` bound input of an admission receipt, and every
 //! problem `detail` text member are replaced by placeholders, and every ULID segment of a
-//! problem `instance` or an `operation_url` path becomes `<ulid>`. Every other value stays as
+//! problem `instance` or an `operation_url` path becomes `<ulid>`. A `blind` hash and the
+//! run-local digests of the keyed resources are masked too. Every other value stays as
 //! it is, so a malformed ID, cursor or hash, or an echo of another consent or room, cannot
 //! match.
 
@@ -54,13 +55,17 @@ pub fn cache_control_v1<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Optio
     (!lines.is_empty()).then(|| lines.join(", "))
 }
 
-/// The `(schema_id, member, field)` rows of the digests a placeholder replaces in an object of
+/// The `(schema_id, member, field)` rows of the run-local digests of an object.
+///
+/// A placeholder replaces each in an object of
 /// that schema, or in each item of an array member: a Scenario Room revision's provenance covers
 /// its run-local descriptor hash and Event ID, an erasure's ERS1 state digest and an admission
 /// receipt's bundle digest cover the store's own erasure identity, a Projection's provenance
 /// covers its run-local Timeline ID, and an export's digests and references, and its receipt's
-/// cut and consent digests, cover run-local export, Timeline and consent IDs.
-const MASKED_DIGESTS: [(&str, &str, &str); 10] = [
+/// cut and consent digests, cover run-local export, Timeline and consent IDs. The digests of a
+/// Preference, `OptionSpec`, Decision Preview, Fork and Ensemble, of their receipts and of the
+/// fixture execution profile cover run-local IDs, random blinds or the profile's bytes.
+const MASKED_DIGESTS: [(&str, &str, &str); 21] = [
     (
         "urn:pigloros:gateway:v1:schema:scenario-room-revision",
         "provenance",
@@ -103,6 +108,61 @@ const MASKED_DIGESTS: [(&str, &str, &str); 10] = [
     ),
     ("urn:pigloros:gateway:v1:schema:export", "members", "digest"),
     ("urn:pigloros:gateway:v1:schema:export", "members", "ref"),
+    (
+        "urn:pigloros:gateway:v1:schema:preference-revision",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:option-spec-revision",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:decision-preview",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:decision-preview",
+        "execution_profile",
+        "profile_digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:fork",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:fork",
+        "execution_profile",
+        "profile_digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:ensemble",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:ensemble",
+        "execution_profile",
+        "profile_digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "bound_inputs",
+        "execution_profile",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "bound_inputs",
+        "preview",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "bound_inputs",
+        "request",
+    ),
 ];
 
 /// Normalize one parsed JSON response value.
@@ -177,7 +237,8 @@ fn normalize(value: Value, key: Option<&str>) -> Value {
 type TextMask = (&'static str, fn(&str) -> bool, &'static str);
 
 /// The rows of the operational text members that a placeholder replaces whole.
-const TEXT_MASKS: [TextMask; 5] = [
+const TEXT_MASKS: [TextMask; 6] = [
+    ("blind", is_hash, "<hash>"),
     ("next_cursor", is_cursor, "<cursor>"),
     ("next_cursor", is_export_cursor, "<cursor>"),
     ("correlation_id", is_correlation, "<correlation>"),

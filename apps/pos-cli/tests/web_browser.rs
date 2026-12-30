@@ -13,8 +13,6 @@ pub mod grant_fixture;
 #[path = "../../../crates/pos-local-erasure-loader/tests/support/signing.rs"]
 pub mod signing;
 
-#[path = "web_client/profile_fixture.rs"]
-pub mod profile_fixture;
 
 #[path = "web_client/answers.rs"]
 pub mod answers;

@@ -1,11 +1,13 @@
-//! The execution of the sub-cases (requirements sections 3 to 5): one fresh in-process Gateway
-//! per sub-case, its exchanges sent as raw HTTP requests through the public `router` and
-//! `spectator_router` of that Gateway, with no socket.
+//! The execution of the sub-cases (requirements sections 3 to 5).
+//!
+//! Each sub-case has one fresh in-process Gateway, its exchanges sent as raw HTTP requests
+//! through the public `router` and `spectator_router` of that Gateway, with no socket.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, Uri};
@@ -34,8 +36,10 @@ use ulid::Ulid;
 
 use super::erasure_fixture::{hold_subject, local_erasure};
 use super::grant_fixture::record_consent_grants;
+use super::keyed_fixture::{keyed_gateway, Workers};
 use super::payload::{
-    CaptureV2, CompositionV2, ExchangeV2, MethodV2, RouteV2, RouterV2, SubCaseV2, CONSENT_SLOT,
+    CaptureV2, CompositionV2, ExchangeV2, MethodV2, RouteV2, RouterV2, SubCaseV2, FACTUAL_SLOT,
+    SLOTS, TIMELINE_SLOT,
 };
 use super::{ACTOR_ENTITY_ID, GOVERNANCE_RECORD_ID};
 use crate::{cache_control_v1, observation_v1, substitute_captured_v1};
@@ -45,6 +49,11 @@ const ACTOR_HEADER: &str = "x-piglor-actor-entity";
 
 /// The largest response body read; a Gateway response is at most 1 MiB.
 const RESPONSE_LIMIT: usize = 2_097_152;
+
+/// How often a waiting exchange is sent before its last answer is observed.
+const WAIT_ATTEMPTS: u32 = 1_200;
+/// The pause between two sends of a waiting exchange.
+const WAIT_PAUSE: Duration = Duration::from_millis(50);
 
 /// The executed sub-cases of one attempt.
 pub(super) struct CaseRunV2 {
@@ -134,17 +143,52 @@ fn run_subcase(
         output_bytes: 0,
         events: 0,
     };
-    // The Gateway schedules its maintenance on the runtime it is built in.
-    let composed = {
-        let _context = runtime.enter();
-        compose(subcase.composition)
-    };
-    composed.map_or(unavailable, |(gateway, _store)| {
-        runtime.block_on(exchange_all(gateway, subcase, capabilities, independent))
+    composed(runtime, subcase.composition).map_or(unavailable, |composed| {
+        let ComposedV2 {
+            gateway,
+            store: _store,
+            workers,
+            own,
+        } = composed;
+        own.as_ref().unwrap_or(runtime).block_on(exchange_all(
+            (gateway, workers),
+            subcase,
+            capabilities,
+            independent,
+        ))
     })
 }
 
-fn entity(text: &str) -> Option<EntityId> {
+/// The Gateway of one sub-case with what it needs while it serves.
+struct ComposedV2 {
+    gateway: Gateway,
+    store: Option<ScratchStore>,
+    workers: Option<Workers>,
+    /// The runtime of a Gateway whose workers need their own.
+    own: Option<Runtime>,
+}
+
+/// The Gateway of `composition`. The Gateway schedules its maintenance on the runtime it is
+/// built in.
+fn composed(runtime: &Runtime, composition: CompositionV2) -> Option<ComposedV2> {
+    if composition == CompositionV2::AuthorizedKeyed {
+        return keyed_gateway().map(|keyed| ComposedV2 {
+            gateway: keyed.gateway,
+            store: Some(keyed.store),
+            workers: Some(keyed.workers),
+            own: Some(keyed.runtime),
+        });
+    }
+    let _context = runtime.enter();
+    compose(composition).map(|(gateway, store)| ComposedV2 {
+        gateway,
+        store,
+        workers: None,
+        own: None,
+    })
+}
+
+pub(super) fn entity(text: &str) -> Option<EntityId> {
     Ulid::from_string(text).ok().map(EntityId::from_ulid)
 }
 
@@ -235,12 +279,12 @@ fn hold_fixture_subject(host: &mut ErasureExecutionHostV1) -> bool {
 }
 
 /// The fixture Local Principal.
-fn fixture_principal() -> Option<PrincipalRefV1> {
+pub(super) fn fixture_principal() -> Option<PrincipalRefV1> {
     PrincipalRefV1::try_new([1; 16], "gateway.fixture").ok()
 }
 
 /// The recovered production host of `store` with the erasure authority `composition`.
-fn store_host(
+pub(super) fn store_host(
     store: &ScratchStore,
     composition: &ErasureCoordinatorCompositionV1,
 ) -> Option<ErasureExecutionHostV1> {
@@ -256,7 +300,7 @@ fn store_host(
 
 /// Bind the store of `host` to the execution mode `id` over a loopback composition, as every
 /// `serve` does: the first binds the empty store, a later one attaches to that binding.
-fn bind_mode(
+pub(super) fn bind_mode(
     host: &mut ErasureExecutionHostV1,
     id: GatewayModeProfileIdV1,
     bundle: Option<PathBuf>,
@@ -315,7 +359,10 @@ fn document(composition: CompositionV2, actor: EntityId) -> FixtureDocument {
             None,
             None,
         ),
-        CompositionV2::Open | CompositionV2::Authorized | CompositionV2::AuthorizedAirGapped => (
+        CompositionV2::Open
+        | CompositionV2::Authorized
+        | CompositionV2::AuthorizedAirGapped
+        | CompositionV2::AuthorizedKeyed => (
             vec![
                 GatewayOperationV1::CREATE_TIMELINE,
                 GatewayOperationV1::READ_EVENTS,
@@ -433,12 +480,12 @@ const CLOSURE_FILES: [(&str, &[u8]); 2] = [
 
 /// One sub-case's `SQLite` file in the temporary directory, removed with its journal files when
 /// the sub-case ends.
-struct ScratchStore {
+pub(super) struct ScratchStore {
     path: PathBuf,
 }
 
 impl ScratchStore {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let unique = NEXT.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -450,7 +497,7 @@ impl ScratchStore {
         }
     }
 
-    fn path_text(&self) -> String {
+    pub(super) fn path_text(&self) -> String {
         self.path.to_string_lossy().into_owned()
     }
 
@@ -479,7 +526,7 @@ impl ScratchStore {
 
     /// The directory beside the store an `authorized-erasure` composition keeps its fixture
     /// trust state, bundle and credentials in.
-    fn directory(&self) -> PathBuf {
+    pub(super) fn directory(&self) -> PathBuf {
         let mut directory = self.path.clone().into_os_string();
         directory.push("-erasure");
         PathBuf::from(directory)
@@ -501,28 +548,29 @@ impl Drop for ScratchStore {
 /// The header that carries the idempotency key of every request.
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
-/// The raw HTTP request of an exchange, with each path slot replaced by its captured ID and the
-/// body's `{consent}` by the captured consent. Every request carries the sub-case ID as its
-/// idempotency key; routes without one ignore it.
-fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
-    let body = exchange.body.as_ref().map_or_else(Body::empty, |value| {
-        Body::from(
-            value
-                .to_string()
-                .replace(CONSENT_SLOT, slots.value(CaptureV2::Consent)),
-        )
-    });
+/// `text` with each slot literal replaced by its captured value.
+fn filled(text: &str, slots: &Slots) -> String {
+    SLOTS.into_iter().fold(text.to_owned(), |text, slot| {
+        text.replace(slot, slots.value(slot))
+    })
+}
+
+/// The raw HTTP request of an exchange, with each slot of its path and body replaced by the
+/// captured value. It carries the exchange's idempotency key, else the sub-case ID; routes
+/// without one ignore it.
+fn request(exchange: &ExchangeV2, slots: &Slots, subcase: &str) -> Request<Body> {
+    let body = exchange
+        .body
+        .as_ref()
+        .map_or_else(Body::empty, |value| {
+            Body::from(filled(&value.to_string(), slots))
+        });
     let mut request = Request::new(body);
     *request.method_mut() = match exchange.method {
         MethodV2::Get => Method::GET,
         MethodV2::Post => Method::POST,
     };
-    let path = CaptureV2::ALL
-        .into_iter()
-        .fold(exchange.path.clone(), |path, capture| {
-            path.replace(capture.slot(), slots.value(capture))
-        });
-    *request.uri_mut() = Uri::try_from(path).unwrap_or_default();
+    *request.uri_mut() = Uri::try_from(filled(&exchange.path, slots)).unwrap_or_default();
     request
         .headers_mut()
         .insert(header::HOST, HeaderValue::from_static("localhost"));
@@ -537,6 +585,7 @@ fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
             .headers_mut()
             .insert(ACTOR_HEADER, HeaderValue::from_static(ACTOR_ENTITY_ID));
     }
+    let key = exchange.key.as_deref().unwrap_or(subcase);
     request.headers_mut().extend(
         HeaderValue::from_str(key)
             .ok()
@@ -545,36 +594,91 @@ fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
     request
 }
 
-/// The captured values a sub-case's later exchanges name, at the index of their capture.
+/// The captured values a sub-case's later exchanges name, by slot literal.
 #[derive(Default)]
-struct Slots([Option<String>; CaptureV2::ALL.len()]);
+struct Slots(BTreeMap<&'static str, String>);
 
 impl Slots {
-    /// The captured value of `capture`, or the empty text before it.
-    fn value(&self, capture: CaptureV2) -> &str {
-        self.0[capture as usize].as_deref().unwrap_or_default()
+    /// The captured value of `slot`, or the empty text before it.
+    fn value(&self, slot: &str) -> &str {
+        self.0.get(slot).map_or("", String::as_str)
     }
 
     /// The `(slot, value)` pairs that later responses echo: every captured value but the
-    /// Timeline ID, which normalization replaces.
+    /// Timeline IDs, which normalization replaces.
     fn captured(&self) -> Vec<(&'static str, &str)> {
-        CaptureV2::ALL
-            .into_iter()
-            .skip(1)
-            .zip(self.0.iter().skip(1))
-            .filter_map(|(capture, value)| value.as_deref().map(|value| (capture.slot(), value)))
+        self.0
+            .iter()
+            .filter(|(slot, _)| ![TIMELINE_SLOT, FACTUAL_SLOT].contains(slot))
+            .map(|(slot, value)| (*slot, value.as_str()))
             .collect()
     }
 
-    /// Fill the slot `capture` names from the response `parsed`.
+    /// Fill the slots `capture` names from the response `parsed`.
     fn capture(&mut self, capture: Option<CaptureV2>, parsed: Option<&Value>) {
-        if let Some(capture) = capture {
-            self.0[capture as usize] = parsed
-                .and_then(|value| value.pointer(capture.pointer()))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        for &(slot, pointer) in capture.map(CaptureV2::fills).into_iter().flatten() {
+            let value = parsed
+                .and_then(|value| value.pointer(pointer))
+                .and_then(Value::as_str);
+            self.0.remove(slot);
+            self.0.extend(value.map(|value| (slot, value.to_owned())));
         }
     }
+}
+
+/// One answer of the Gateway.
+struct AnswerV2 {
+    status: u16,
+    cache_control: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// Send `exchange` once.
+async fn send(service: Router, exchange: &ExchangeV2, slots: &Slots, subcase: &str) -> AnswerV2 {
+    let Ok(response) = service.oneshot(request(exchange, slots, subcase)).await;
+    let status = response.status().as_u16();
+    let cache_control = cache_control_v1(
+        response
+            .headers()
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .map(HeaderValue::as_bytes),
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), RESPONSE_LIMIT)
+        .await
+        .unwrap_or_default()
+        .to_vec();
+    AnswerV2 {
+        status,
+        cache_control,
+        bytes,
+    }
+}
+
+/// Whether `answer` is what `exchange` waits for, or it waits for nothing. An answer other
+/// than `200` is final.
+fn settled(exchange: &ExchangeV2, answer: &AnswerV2) -> bool {
+    exchange.until.as_ref().is_none_or(|until| {
+        answer.status != 200
+            || serde_json::from_slice::<Value>(&answer.bytes)
+                .ok()
+                .is_some_and(|body| {
+                    body.pointer(&until.pointer).and_then(Value::as_str) == Some(&until.value)
+                })
+    })
+}
+
+/// Send `exchange`, again while it waits and its attempts last.
+async fn answer(service: Router, exchange: &ExchangeV2, slots: &Slots, subcase: &str) -> AnswerV2 {
+    let mut answer = send(service.clone(), exchange, slots, subcase).await;
+    for _ in 1..WAIT_ATTEMPTS {
+        if settled(exchange, &answer) {
+            break;
+        }
+        tokio::time::sleep(WAIT_PAUSE).await;
+        answer = send(service.clone(), exchange, slots, subcase).await;
+    }
+    answer
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -595,7 +699,7 @@ fn routers(gateway: &Gateway) -> (Router, Router) {
 
 /// Send every exchange of a sub-case in order and record its observations.
 async fn exchange_all(
-    gateway: Gateway,
+    (gateway, workers): (Gateway, Option<Workers>),
     subcase: &SubCaseV2,
     capabilities: &[String],
     independent: bool,
@@ -620,20 +724,11 @@ async fn exchange_all(
                 RouterV2::Loopback => loopback.clone(),
                 RouterV2::Spectator => spectator.clone(),
             };
-            let Ok(response) = service
-                .oneshot(request(exchange, &slots, &subcase.id))
-                .await;
-            let status = response.status().as_u16();
-            let cache_control = cache_control_v1(
-                response
-                    .headers()
-                    .get_all(header::CACHE_CONTROL)
-                    .iter()
-                    .map(HeaderValue::as_bytes),
-            );
-            let bytes = axum::body::to_bytes(response.into_body(), RESPONSE_LIMIT)
-                .await
-                .unwrap_or_default();
+            let AnswerV2 {
+                status,
+                cache_control,
+                bytes,
+            } = answer(service, exchange, &slots, &subcase.id).await;
             run.steps += 1;
             run.output_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             run.events += route.filter(|_| status == 201).map_or(0, RouteV2::events);
@@ -656,6 +751,9 @@ async fn exchange_all(
         run.matched &= observation == exchange.expect;
         observations.push(observation);
     }
+    if let Some(workers) = workers {
+        workers.stop().await;
+    }
     drop(gateway.shutdown().await);
     let mut record = Map::new();
     record.insert("id".to_owned(), Value::from(subcase.id.as_str()));
@@ -676,9 +774,10 @@ async fn exchange_all(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        bind_mode, compose, entity, fixture_principal, provision_phase, store_host, ScratchStore,
+        bind_mode, compose, entity, fixture_principal, provision_phase, settled, store_host,
+        AnswerV2, ScratchStore,
     };
-    use crate::subject::payload::CompositionV2;
+    use crate::subject::payload::{CompositionV2, ExchangeV2};
     use crate::subject::{grant_fixture::record_consent_grants, ACTOR_ENTITY_ID};
     use piglor_gateway::local_principal::{
         LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
@@ -725,6 +824,7 @@ mod tests {
             CompositionV2::AuthorizedErasureExpired,
             CompositionV2::AuthorizedErasureClosed,
         ]
+        // `authorized-keyed` records an erasure identity too, and its own module tests it.
         .into_iter()
         .enumerate()
         {
@@ -755,6 +855,31 @@ mod tests {
             );
             drop(store);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_exchange_settles_only_on_its_value() -> TestResult {
+        let exchange: ExchangeV2 = serde_json::from_value(serde_json::json!({
+            "router": "loopback",
+            "method": "GET",
+            "path": "/health",
+            "expect": {},
+            "until": {"pointer": "/state", "value": "complete"},
+        }))?;
+        let answer = |body: &str| AnswerV2 {
+            status: 200,
+            cache_control: None,
+            bytes: body.as_bytes().to_vec(),
+        };
+        assert!(settled(&exchange, &answer(r#"{"state":"complete"}"#)));
+        assert!(!settled(&exchange, &answer(r#"{"state":"forking"}"#)));
+        assert!(!settled(&exchange, &answer("no JSON")));
+        let refused = AnswerV2 {
+            status: 404,
+            ..answer("{}")
+        };
+        assert!(settled(&exchange, &refused));
         Ok(())
     }
 

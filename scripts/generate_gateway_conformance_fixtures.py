@@ -132,6 +132,27 @@ ROOM_GRANTS = [
     "timeline.projection.read",
     "world.action.v1.submit",
 ]
+# The operations the `authorized-keyed` fixture Principal is granted: the web client's and the
+# Fork's, sorted. Its one consent permits Forks and no export.
+KEYED_GRANTS = sorted(
+    set(ROOM_GRANTS) - {"ensemble.result.read", "fork.create", "fork.read", "timeline.create"}
+    | {"erasure.read", "erasure.request", "fork.create", "fork.read", "timeline.events.read"}
+)
+# The slots each capture fills (requirements section 2).
+CAPTURE_SLOTS = {
+    "timeline": ("{timeline}",),
+    "consent": ("{consent}",),
+    "room": ("{room}",),
+    "room-ref": ("{room}", "{room_digest}"),
+    "erasure": ("{erasure}",),
+    "export": ("{export}",),
+    "preference": ("{preference}", "{preference_digest}"),
+    "option-spec": ("{option_spec}", "{option_spec_digest}"),
+    "preview": ("{preview}",),
+    "action": ("{factual}",),
+    "fork": ("{fork}",),
+    "ensemble": ("{ensemble}",),
+}
 # The single-participant governance record the `authorized-rooms` Principal document records.
 GOVERNANCE = "01JC0GATEWAYW90G0VERN00001"
 # The society participant of the fixture rooms, which the grant need not name.
@@ -307,9 +328,12 @@ class Exchange:
     actor: bool = False
     body: object = None
     has_body: bool = False
-    # The slot this exchange's response fills: `timeline` or `room` (its `id`), `consent`
-    # (the `consent_ref` of its first consent), `erasure` or `export` (its `request_id`).
+    # The slots this exchange's response fills: a key of `CAPTURE_SLOTS`.
     capture: str | None = None
+    # A `GET` is sent again until the member at this pointer has this text.
+    until: tuple[str, str] | None = None
+    # The `Idempotency-Key` sent instead of the sub-case ID.
+    key: str | None = None
 
     def payload(self) -> dict:
         value: dict = {
@@ -324,6 +348,10 @@ class Exchange:
             value["body"] = self.body
         if self.capture is not None:
             value["capture"] = self.capture
+        if self.until is not None:
+            value["until"] = {"pointer": self.until[0], "value": self.until[1]}
+        if self.key is not None:
+            value["key"] = self.key
         return value
 
 
@@ -1339,6 +1367,345 @@ def paging_exchanges() -> list[Exchange]:
     ]
 
 
+# --- The keyed decision path ---
+
+# The ticks each counterfactual Fork recomputes, after the one simulated action.
+KEYED_HORIZON = 3
+LOCAL_MODE_PROFILE = {
+    "binding_epoch": 1,
+    "mode": "local",
+    "mode_profile_digest": MODE_PROFILE_DIGESTS["gateway-mode-local-v1"],
+    "mode_profile_id": "gateway-mode-local-v1",
+    "profile_kind": "gateway-mode-v1",
+}
+NOT_INSTALLED = {"profile_kind": "epf1", "reason": "not-installed", "state": "unavailable"}
+INSTALLED = {
+    "profile_digest": "<hash>",
+    "profile_id": "deterministic-local-v1",
+    "profile_kind": "epf1",
+    "state": "installed",
+}
+AVAILABLE = {"state": "available", "withheld": []}
+
+
+def keyed_plugins() -> list[dict]:
+    """The four Plugins a Fork's room names, in their canonical order."""
+    return [
+        {"plugin_id": plugin["plugin_id"], "version": plugin["version"]}
+        for plugin in admitted_plugins()
+    ]
+
+
+def keyed_composition_hash() -> str:
+    """The ADR-041 amendment A4 hash of the four Plugins: each owns one Event type."""
+    owned = {
+        "gateway-world-actions": "world.action.v1",
+        "society-area-a": "society.signal.area_a",
+        "society-area-b": "society.signal.area_b",
+        "society-area-c": "society.signal.area_c",
+    }
+    plugins = keyed_plugins()
+    record = PLUGIN_COMPOSITION_TAG + len(plugins).to_bytes(8, "little")
+    for plugin in plugins:
+        capabilities = golden.blake3(
+            CAPABILITY_SET_TAG
+            + (1).to_bytes(8, "little")
+            + framed(owned[plugin["plugin_id"]].encode("ascii"))
+        )
+        record += (
+            framed(plugin["plugin_id"].encode("ascii"))
+            + framed(plugin["version"].encode("ascii"))
+            + capabilities
+        )
+    return golden.blake3(record).hex()
+
+
+def keyed_post(
+    path: str, body: dict, expect: dict, capture: str | None, key: str
+) -> Exchange:
+    return Exchange(
+        "loopback",
+        "POST",
+        path,
+        expect,
+        actor=True,
+        body=body,
+        has_body=True,
+        capture=capture,
+        key=key,
+    )
+
+
+def keyed_get(path: str, body: dict, until: tuple[str, str] | None = None) -> Exchange:
+    return Exchange(
+        "loopback", "GET", path, observed(200, json_body(body)), actor=True, until=until
+    )
+
+
+def keyed_room() -> Exchange:
+    """A room a Fork can be made of: the four Plugins and one society participant."""
+    descriptor = room_descriptor(250000)
+    descriptor["plugins"] = keyed_plugins()
+    created = room_revision_body(1, 250000, 1)
+    created["descriptor"].update(
+        {"plugins": keyed_plugins(), "plugin_composition_hash": keyed_composition_hash()}
+    )
+    created["provenance"] = {"digest": "{room_digest}", "origin": "principal-authored"}
+    return keyed_post(
+        ROOMS_PATH,
+        {"descriptor": descriptor},
+        observed(201, json_body(created)),
+        "room-ref",
+        "keyed-room",
+    )
+
+
+def revision_body(schema: str, slot: str, member: str, entries: list) -> dict:
+    """The first revision of the fixture actor's Preference or OptionSpec."""
+    return {
+        "availability": AVAILABLE,
+        "blind": "<hash>",
+        "digest": f"{{{slot}_digest}}",
+        "execution_profile": NOT_INSTALLED,
+        "id": f"{{{slot}}}",
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "parent_revision": None,
+        "provenance": {"digest": "<hash>", "origin": "principal-authored"},
+        "revision": 1,
+        "schema_id": f"urn:pigloros:gateway:v1:schema:{schema}",
+        "schema_version": 1,
+        "subject_entity_id": ACTOR,
+        member: entries,
+    }
+
+
+def keyed_revisions() -> list[Exchange]:
+    """A Preference and an OptionSpec are created and read back."""
+    preference = preference_request()
+    options = option_spec_request()
+    families = (
+        (PREFERENCES_PATH, preference, "preference-revision", "preference", "weights"),
+        (OPTION_SPECS_PATH, options, "option-spec-revision", "option_spec", "options"),
+    )
+    exchanges = []
+    for path, request, schema, slot, member in families:
+        body = revision_body(schema, slot, member, request[member])
+        capture = slot.replace("_", "-")
+        expect = observed(201, json_body(body))
+        exchanges.append(keyed_post(path, request, expect, capture, f"keyed-{capture}"))
+        exchanges.append(keyed_get(f"{path}/{{{slot}}}/revisions/1", body))
+    return exchanges
+
+
+def keyed_receipt(key: str, slot: str, collection: str, bound_inputs: dict) -> dict:
+    """The `202` admission receipt of the resource captured as `slot`."""
+    return observed(
+        202,
+        json_body(
+            {
+                "bound_inputs": bound_inputs,
+                "idempotency_key_digest": golden.blake3(key.encode("ascii")).hex(),
+                "operation_id": f"{{{slot}}}",
+                "operation_url": f"/v1/{collection}/<ulid>",
+                "request_id": f"{{{slot}}}",
+                "schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+                "state": "admitted",
+            }
+        ),
+    )
+
+
+def committed_receipt(seq: int, event_schema_id: str, next_cursor: str | None) -> dict:
+    return {
+        "event_id": "<ulid>",
+        "event_schema_id": event_schema_id,
+        "next_cursor": next_cursor,
+        "schema_id": "urn:pigloros:gateway:v1:schema:committed-event-receipt",
+        "seq": seq,
+        "timeline_id": "<ulid>",
+    }
+
+
+def keyed_preview() -> list[Exchange]:
+    """A Decision Preview is admitted and read until it commits its Recommendation: the one
+    weight, on `nature`, scores the `coast` option alone."""
+    references = {
+        "scenario_room": {"id": "{room}", "revision": 1, "digest": "{room_digest}"},
+        "preference": {"id": "{preference}", "revision": 1, "digest": "{preference_digest}"},
+        "option_spec": {"id": "{option_spec}", "revision": 1, "digest": "{option_spec_digest}"},
+    }
+    request = {"schema_version": 1, "profile_id": "deterministic-local-v1", **references}
+    bound = {name: reference["digest"] for name, reference in references.items()}
+    bound["execution_profile"] = "<hash>"
+    bound["mode_profile"] = MODE_PROFILE_DIGESTS["gateway-mode-local-v1"]
+    weight = preference_request()["weights"][0]["weight_micro"]
+    committed = {
+        "actuation": "none",
+        "availability": AVAILABLE,
+        "calibration": {"reason": "no-resolved-predictions", "status": "unavailable"},
+        "committed": committed_receipt(2, "preview.result.v1", None),
+        "execution_profile": INSTALLED,
+        "factual_timeline_id": None,
+        "failure": None,
+        "generation": 2,
+        "id": "{preview}",
+        "inputs": references,
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "proposals": "inert",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "recommendation": {
+            "margin_micro": weight,
+            "option_key": "coast",
+            "scores": [
+                {"match_score_micro": weight, "option_key": "coast"},
+                {"match_score_micro": 0, "option_key": "city"},
+            ],
+            "status": "computed",
+            "toss_up": False,
+        },
+        "schema_id": "urn:pigloros:gateway:v1:schema:decision-preview",
+        "state": "committed",
+        "uncertainty": {"status": "unavailable"},
+    }
+    receipt = keyed_receipt("keyed-preview", "preview", "decision-previews", bound)
+    return [
+        keyed_post(PREVIEWS_PATH, request, receipt, "preview", "keyed-preview"),
+        keyed_get(f"{PREVIEWS_PATH}/{{preview}}", committed, ("/state", "committed")),
+    ]
+
+
+def keyed_action() -> Exchange:
+    """One simulated action opens the preview's factual Timeline."""
+    body = {
+        "entity_id": ACTOR,
+        "event_type": "world.action.v1",
+        "capability": "world.action.v1.submit",
+        "payload": world_action([0.5, 0.25]),
+        "observed_seq": 0,
+    }
+    receipt = committed_receipt(1, "world.action.v1", "<cursor>")
+    return keyed_post(
+        f"{PREVIEWS_PATH}/{{preview}}/actions",
+        body,
+        observed(201, json_body(receipt)),
+        "action",
+        "keyed-action",
+    )
+
+
+def keyed_intervention(value: int) -> dict:
+    return {**intervention(value), "effective_tick": 2}
+
+
+def keyed_cut(**members) -> dict:
+    return {
+        "parent_cut": {"timeline_id": "{factual}", "seq": 1},
+        "horizon_ticks": KEYED_HORIZON,
+        "profile_id": "deterministic-local-v1",
+        **members,
+    }
+
+
+def keyed_resource(schema: str, slot: str, generation: int) -> dict:
+    """The members an ended Fork and an ended Ensemble share."""
+    return {
+        "availability": AVAILABLE,
+        "execution_profile": INSTALLED,
+        "generation": generation,
+        "horizon_ticks": KEYED_HORIZON,
+        "id": f"{{{slot}}}",
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "parent_cut": {"timeline_id": "<ulid>", "seq": 1},
+        "people_after_cut": "absent",
+        "preview_id": "{preview}",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "replay_claim": "exact",
+        "schema_id": f"urn:pigloros:gateway:v1:schema:{schema}",
+        "tier": "strict",
+    }
+
+
+def keyed_member(label: str) -> dict:
+    """One completed Fork: the action is Tick 1, so it recomputes Ticks 2 to 4."""
+    return {
+        "counterfactual_claim": "profile-recomputation",
+        "failure": None,
+        "fork_generation": 1,
+        "label": label,
+        "recomputed_through_tick": 1 + KEYED_HORIZON,
+        "state": "complete",
+        "timeline_id": "<ulid>",
+    }
+
+
+def keyed_counterfactuals() -> list[Exchange]:
+    """One Fork, then an ordinary and an adversarial Ensemble, each read until it completes."""
+    bound = {"preview": "<hash>", "request": "<hash>", "execution_profile": "<hash>"}
+    fork_request = keyed_cut(label="Ordinary", interventions=[keyed_intervention(250000)])
+    fork = {
+        **keyed_resource("fork", "fork", 2),
+        **keyed_member("Ordinary"),
+        "correlation_id": "<correlation>",
+    }
+    conditions = (("Ordinary", "ordinary", 250000), ("Adversarial", "adversarial", -750000))
+    ensemble_request = keyed_cut(
+        conditions=[
+            {"label": label, "condition": name, "interventions": [keyed_intervention(value)]}
+            for label, name, value in conditions
+        ],
+        measures=[],
+    )
+    ensemble = {
+        **keyed_resource("ensemble", "ensemble", 3),
+        "counterfactual_claim": "profile-recomputation",
+        "forks": [
+            {
+                **keyed_member(label),
+                "condition": name,
+                "condition_index": index,
+                "control_check": False,
+                "ordinal": index,
+                "replicate_index": 0,
+            }
+            for index, (label, name, _) in enumerate(conditions)
+        ],
+        "state": "complete",
+    }
+    complete = ("/state", "complete")
+    return [
+        keyed_post(
+            f"{PREVIEWS_PATH}/{{preview}}/forks",
+            fork_request,
+            keyed_receipt("keyed-fork", "fork", "forks", bound),
+            "fork",
+            "keyed-fork",
+        ),
+        keyed_get("/v1/forks/{fork}", fork, complete),
+        keyed_post(
+            f"{PREVIEWS_PATH}/{{preview}}/ensembles",
+            ensemble_request,
+            keyed_receipt("keyed-ensemble", "ensemble", "ensembles", bound),
+            "ensemble",
+            "keyed-ensemble",
+        ),
+        keyed_get("/v1/ensembles/{ensemble}", ensemble, complete),
+    ]
+
+
+def keyed_exchanges() -> list[Exchange]:
+    """The decision path of a host with person keys and installed execution profiles."""
+    listed = [{"consent_ref": "{consent}", "export_permitted": False, "state": "granted"}]
+    body = session_body("gateway-mode-local-v1", "local", "denied", KEYED_GRANTS, 3, listed)
+    return [
+        session(observed(200, json_body(body)), capture="consent"),
+        keyed_room(),
+        *keyed_revisions(),
+        *keyed_preview(),
+        keyed_action(),
+        *keyed_counterfactuals(),
+    ]
+
+
 def positive_subcases() -> list[SubCase]:
     page = {"events": [signal_view("alice", 1)], "next_cursor": None, "next_from_seq": None}
     return [
@@ -1450,6 +1817,13 @@ def positive_subcases() -> list[SubCase]:
             "committed Events are read one page at a time until the Timeline is exhausted",
             "open",
             paging_exchanges(),
+        ),
+        SubCase(
+            "pos.16",
+            "a Preference and OptionSpec give a committed preview, an action, a Fork and an "
+            "Ensemble",
+            "authorized-keyed",
+            keyed_exchanges(),
         ),
     ]
 
@@ -2287,7 +2661,14 @@ def family_schema(family: str) -> dict:
             "path": {"type": "string", "pattern": "^/[!-~]{0,255}$"},
             "actor": {"const": True},
             "body": {},
-            "capture": {"enum": ["timeline", "consent", "room", "erasure", "export"]},
+            "capture": {"enum": list(CAPTURE_SLOTS)},
+            "until": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["pointer", "value"],
+                "properties": {"pointer": {"type": "string"}, "value": {"type": "string"}},
+            },
+            "key": {"type": "string", "pattern": "^[!-~]{1,64}$"},
             "expect": {"$ref": "#/$defs/observation"},
         },
     }
@@ -2309,6 +2690,7 @@ def family_schema(family: str) -> dict:
                     "authorized-erasure-held",
                     "authorized-erasure-expired",
                     "authorized-erasure-closed",
+                    "authorized-keyed",
                 ]
             },
             "exchanges": {
@@ -2485,6 +2867,20 @@ MASKED_DIGESTS = (
     ("urn:pigloros:gateway:v1:schema:erasure", "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:projection", "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", "trust"),
+    ("urn:pigloros:gateway:v1:schema:preference-revision", "provenance", "digest"),
+    ("urn:pigloros:gateway:v1:schema:option-spec-revision", "provenance", "digest"),
+    *(
+        (f"urn:pigloros:gateway:v1:schema:{schema}", member, field_name)
+        for schema in ("decision-preview", "fork", "ensemble")
+        for member, field_name in (
+            ("provenance", "digest"),
+            ("execution_profile", "profile_digest"),
+        )
+    ),
+    *(
+        ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", field_name)
+        for field_name in ("execution_profile", "preview", "request")
+    ),
 )
 # `n` lowercase hex digits, not all zero (the contract's hash and correlation ID patterns).
 NONZERO_HEX = "(?!0+$)[0-9a-f]{{{}}}"
@@ -2529,7 +2925,7 @@ def normalize(value: object, key: str | None = None) -> object:
             )
         if key == "correlation_id" and re.fullmatch(NONZERO_HEX.format(32), value):
             return "<correlation>"
-        if key == "descriptor_hash" and re.fullmatch(NONZERO_HEX.format(64), value):
+        if key in ("blind", "descriptor_hash") and re.fullmatch(NONZERO_HEX.format(64), value):
             return "<hash>"
     return value
 
@@ -2690,26 +3086,18 @@ def check_routes_and_usage() -> None:
         needed: set[str] = set()
         steps = events = 0
         for sub in SUBCASES[family]():
-            captured = consent_captured = room_captured = erasure_captured = export_captured = False
+            captured: set[str] = set()
             for exchange in sub.exchanges:
                 route = route_of(exchange.path)
                 if route is None:
                     raise SystemExit(f"{sub.id}: {exchange.path} is no Gateway route")
-                if "{timeline}" in exchange.path and not captured:
-                    raise SystemExit(f"{sub.id}: a Timeline is used before it is captured")
-                if "{consent}" in json.dumps(exchange.body) and not consent_captured:
-                    raise SystemExit(f"{sub.id}: a consent is used before it is captured")
-                if "{room}" in exchange.path and not room_captured:
-                    raise SystemExit(f"{sub.id}: a room is used before it is captured")
-                if "{erasure}" in exchange.path and not erasure_captured:
-                    raise SystemExit(f"{sub.id}: an erasure is used before it is captured")
-                if "{export}" in exchange.path and not export_captured:
-                    raise SystemExit(f"{sub.id}: an export is used before it is captured")
-                export_captured = export_captured or exchange.capture == "export"
-                erasure_captured = erasure_captured or exchange.capture == "erasure"
-                captured = captured or exchange.capture == "timeline"
-                room_captured = room_captured or exchange.capture == "room"
-                consent_captured = consent_captured or exchange.capture == "consent"
+                text = exchange.path + json.dumps(exchange.body)
+                for slot in {slot for slots in CAPTURE_SLOTS.values() for slot in slots}:
+                    if slot in text and slot not in captured:
+                        raise SystemExit(f"{sub.id}: {slot} is used before it is captured")
+                if exchange.until is not None and exchange.method != "GET":
+                    raise SystemExit(f"{sub.id}: only a GET waits")
+                captured.update(CAPTURE_SLOTS.get(exchange.capture, ()))
                 if exchange.expect == REFUSED:
                     continue
                 needed.add(ROUTE_CAPABILITY[route])

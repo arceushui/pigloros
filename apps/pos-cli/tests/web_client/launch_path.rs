@@ -41,7 +41,11 @@ use piglor_gateway::{
         ResidentHostV1, ResidentStoppedCommandV1, RESIDENT_STATE_DIRECTORY,
     },
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
-    test_composition::{local_gateway_with_test_profiles, verified_closure_for_test},
+    test_composition::{
+        local_gateway_with_test_profiles,
+        profiles::{provision_test_profiles, TestProfiles},
+        verified_closure_for_test,
+    },
     Gateway,
 };
 use pos_conformance::DeploymentScopeV1;
@@ -63,7 +67,6 @@ use super::{
     cdp::Browser,
     clean_room::{export_consent, Cli, ServedHost},
     committed_client, gateway_app, open_host,
-    profile_fixture::{provision_test_profiles, TestProfiles},
     signing::{
         bundle_root, credential_directory, signed, signer, Deployment, BUNDLE_ROOT, SIGNER_OWNER,
         SIGNER_SEED,

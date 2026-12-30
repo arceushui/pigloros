@@ -1,4 +1,4 @@
-//! The fixture execution profiles of a client test host.
+//! The fixture execution profiles of a test host.
 //!
 //! One EPF1 record for each row of one deployment scope, the trust state that admits them and the
 //! table that names them. None of them is a release record.
@@ -28,21 +28,21 @@ const KEY_ID: &str = "pigloros.fixture.conformance-authority";
 const OPERATOR_SEED: [u8; 32] = [41; 32];
 
 /// The verified bundle closure of an Air-Gapped host: its manifest and member digests.
-pub(super) type Closure = ([u8; 32], Vec<[u8; 32]>);
+pub type Closure = ([u8; 32], Vec<[u8; 32]>);
 
 /// The fixture profiles of one host, provisioned in a directory.
-pub(super) struct TestProfiles {
+pub struct TestProfiles {
     /// The release table of the scope's rows.
-    pub(super) table: Vec<ReleaseTupleV1<'static>>,
+    pub table: Vec<ReleaseTupleV1<'static>>,
     /// The trust state store that admits them.
-    pub(super) trust_state: PathBuf,
+    pub trust_state: PathBuf,
     scope: DeploymentScopeV1,
     live: Vec<u8>,
 }
 
 impl TestProfiles {
     /// Put the live profile of the scope in the host table of the calling thread.
-    pub(super) fn install_live(&self) {
+    pub fn install_live(&self) {
         pos_runtime::install_test_host_execution_profile_v1(
             live_row(self.scope).profile_id(),
             self.scope,
@@ -138,7 +138,10 @@ fn genesis() -> Option<(TrustPolicySnapshotV1, Vec<u8>)> {
 }
 
 /// Provision the fixture trust state of `scope` in `directory` and give the profiles it admits.
-pub(super) fn provision_test_profiles(
+///
+/// `None` when the fixture cannot be built or written.
+#[must_use]
+pub fn provision_test_profiles(
     directory: &Path,
     scope: DeploymentScopeV1,
     closure: Option<&Closure>,

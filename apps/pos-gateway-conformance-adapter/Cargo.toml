@@ -29,6 +29,10 @@ required-features = ["test-support"]
 test-support = [
   "pos-core/test-support",
   "pos-store/test-support",
+  # The keyed composition installs test execution profiles and keeps its resident keys in a
+  # directory of its own.
+  "piglor-gateway/test-support",
+  "pos-runtime/test-support",
   # The fixture builds its own credential directory in process.
   "pos-local-erasure-loader/hand-built-credentials",
 ]

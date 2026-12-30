@@ -5,7 +5,10 @@
 //! JSON HTTP envelope; CBOR payloads into [`pos_core::store::EventStore`]. The production serve
 //! composition ([`local_principal::local_gateway`]) requires host-bound Principal authorization
 //! ([`GatewayAuthorization`]) for every protected operation.
-#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+#![cfg_attr(
+    all(coverage_nightly, any(test, feature = "test-support")),
+    feature(coverage_attribute)
+)]
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

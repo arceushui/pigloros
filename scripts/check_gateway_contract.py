@@ -175,6 +175,16 @@ PLACEHOLDERS = {
     "{room}": SAMPLE_ULID,
     "{erasure}": SAMPLE_ULID,
     "{export}": SAMPLE_ULID,
+    # The resources of the keyed decision path, and the digests of its captured revisions.
+    "{preference}": SAMPLE_ULID,
+    "{option_spec}": SAMPLE_ULID,
+    "{preview}": SAMPLE_ULID,
+    "{factual}": SAMPLE_ULID,
+    "{fork}": SAMPLE_ULID,
+    "{ensemble}": SAMPLE_ULID,
+    "{room_digest}": "ab" * 32,
+    "{preference_digest}": "ab" * 32,
+    "{option_spec_digest}": "ab" * 32,
 }
 
 

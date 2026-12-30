@@ -79,10 +79,10 @@ composition is the production serve composition with a fixture Local Principal
 document; no production authority is sourced from it.
 
 For the gateway-client-conformance layer: the normative surface is the served
-operations of the Gateway v1 contract, and not every one is exercised: no case
-commits a Decision Preview, runs an action on one, or runs a Fork or an
-Ensemble, stores a Preference or an OptionSpec, or calls the ledger prediction
-or OwnTracks operations. Replay is Unavailable. Timeline and Event IDs, cursors
+operations of the Gateway v1 contract, and not every one is exercised: the
+decision path, from a Preference to an Ensemble, is one Local sub-case over
+fixture execution profiles and resident keys, and no case calls the ledger
+prediction or OwnTracks operations. Replay is Unavailable. Timeline and Event IDs, cursors
 and error messages are normalized away.
 
 For the gateway-client-conformance layer: deletion-redaction is redaction from
