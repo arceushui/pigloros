@@ -115,7 +115,7 @@ impl ReplayExportV1 {
     }
 
     /// The digest of the current mode binding.
-    pub(crate) fn mode_digest(&self, host: &mut ErasureExecutionHostV1) -> ExportResult<[u8; 32]> {
+    pub(crate) fn mode_digest(host: &mut ErasureExecutionHostV1) -> ExportResult<[u8; 32]> {
         export_binding_digest(host.gateway_mode_binding())
     }
 
@@ -203,7 +203,7 @@ impl ReplayExportV1 {
 }
 
 /// Whether `error` says an erasure reached what was read.
-pub(crate) const fn is_erased_history(error: &ExportReadErrorV1) -> bool {
+pub(crate) const fn is_erased_history(error: ExportReadErrorV1) -> bool {
     matches!(
         error,
         ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen) | ExportReadErrorV1::Incomplete
@@ -236,7 +236,7 @@ mod tests {
             ConsentSnapshotReadErrorV1::Host(frozen),
             ConsentSnapshotReadErrorV1::Read(frozen),
         ] {
-            assert!(is_erased_history(&ancestry_error(error)));
+            assert!(is_erased_history(ancestry_error(error)));
         }
         let refusal = ConsentAuthorityErrorV1::Quarantined;
         assert!(matches!(

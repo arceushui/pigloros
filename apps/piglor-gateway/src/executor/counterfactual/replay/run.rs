@@ -136,10 +136,10 @@ fn export_failure(failure: &SubjectExportFailureV1) -> Verdict {
 }
 
 /// What a history that was not read means for the claim.
-fn history_failure(error: &ExportReadErrorV1) -> Verdict {
+fn history_failure(error: ExportReadErrorV1) -> Verdict {
     match error {
         ExportReadErrorV1::ReadBytesExceeded => Ok(internal()),
-        ExportReadErrorV1::Host(error) => Err(host_step(*error)),
+        ExportReadErrorV1::Host(error) => Err(host_step(error)),
         _ => Err(ReplayStepV1::Retry),
     }
 }
@@ -421,8 +421,8 @@ fn fold(
     };
     let history = match export.history(host, inputs.timeline, &mut budget) {
         Ok(history) => Some(history),
-        Err(error) if is_erased_history(&error) => None,
-        Err(error) => return history_failure(&error),
+        Err(error) if is_erased_history(error) => None,
+        Err(error) => return history_failure(error),
     };
     let Ok(evaluation) = member_evaluation(inputs.record.member_digest) else {
         return Ok(internal());

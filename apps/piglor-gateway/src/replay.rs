@@ -215,7 +215,7 @@ fn admit_replay(
             .consent_ref
             .inner(),
         profile_digest: admit.profile_digest,
-        mode_profile_digest: export.mode_digest(host).map_err(source_failure)?,
+        mode_profile_digest: ReplayExportV1::mode_digest(host).map_err(source_failure)?,
         replay_claim,
     };
     commit_replay(host, ledger, &admit.limits, &admit.commit, binding)
@@ -366,7 +366,8 @@ impl Gateway {
         let admitted = self.telemetry.commit(admitting).await;
         // Released before any denial is recorded.
         drop(slot);
-        match admitted? {
+        let admitted = admitted?;
+        match admitted {
             AdmittedV1::Fresh(committed) => {
                 self.counterfactual.wake_worker();
                 Ok((permit, committed))

@@ -94,9 +94,9 @@ impl GatewayReplayHandlerV1 {
             .gateway
             .store
             .run_on_host(move |host| run_replay(host, &run));
-        let step = command.await.ok().flatten();
+        let outcome = command.await.ok().flatten();
         drop(fence);
-        step.unwrap_or(ReplayStepV1::Retry)
+        outcome.unwrap_or(ReplayStepV1::Retry)
     }
 
     /// Record that the steps kept failing.
@@ -111,8 +111,9 @@ impl GatewayReplayHandlerV1 {
 
     async fn mark(&self, claim_event_id: Ulid, end: ClaimEndV1) -> ClaimOutcomeV1 {
         let marker = terminal_marker(claim_event_id, end);
-        let mut ports = GatewayClaimStoreV1::corrupt(&self.gateway);
-        let appended = ports.append_marker(&marker).await;
+        let appended = GatewayClaimStoreV1::corrupt(&self.gateway)
+            .append_marker(&marker)
+            .await;
         match appended {
             Ok(()) => ClaimOutcomeV1::Marked,
             Err(WriteRefusalV1::Stale) => ClaimOutcomeV1::StaleStopped,
