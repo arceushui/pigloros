@@ -150,13 +150,13 @@ fn a_sealed_export_lists_a_record_for_each_timeline_and_signs_them() {
 
     let unsigned = export_ok(sign_export_page(&mut host, page.clone(), None)).must();
     assert_eq!(unsigned.signature, None);
-    let signer = serve_export_signer(&mut host, true, None)
+    let host_key = serve_export_signer(&mut host, true, None)
         .must()
         .ok_or("no export key")
         .must();
-    let signed = export_ok(sign_export_page(&mut host, page.clone(), Some(&signer))).must();
+    let signed = export_ok(sign_export_page(&mut host, page.clone(), Some(&host_key))).must();
     let signature = signed.signature.ok_or("not signed").must();
-    assert_eq!(signature.identity, signer.identity());
+    assert_eq!(signature.identity, host_key.identity());
     let message = [
         b"pigloros/role-signature/v1".as_slice(),
         &14_u32.to_be_bytes(),
@@ -174,7 +174,7 @@ fn a_sealed_export_lists_a_record_for_each_timeline_and_signs_them() {
         )
         .must();
     // A store whose registry does not hold the key refuses to sign with it.
-    let refused = sign_export_page(&mut export_host(), page, Some(&signer));
+    let refused = sign_export_page(&mut export_host(), page, Some(&host_key));
     assert_eq!(refusal_text(refused), "Internal");
 }
 

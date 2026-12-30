@@ -695,4 +695,5 @@ async fn a_replayable_export_is_sealed_and_its_pages_are_signed() {
     assert_eq!(page.member_count, 3);
     assert!(page.signature.is_some());
     gateway.shutdown().await.must();
+    drop(gateway);
 }

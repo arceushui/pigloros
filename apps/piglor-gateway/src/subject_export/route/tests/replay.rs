@@ -172,14 +172,15 @@ async fn a_replay_of_an_own_export_is_admitted_run_and_read() {
     assert_eq!(done["timeline_id"], json!(scene.timeline));
     assert_eq!(done["export_id"], json!(export.0));
     finish(&scene.served).await;
+    drop(scene);
 }
 
-#[tokio::test]
-async fn a_replay_the_export_cannot_serve_is_refused() {
-    let directory = tempfile::tempdir().must();
-    let deployment = Deployment::provisioned(LOCAL).must();
-    let scene = scene(&directory).await;
-    // Made without a Replay profile, so the export holds no record.
+/// An export made without a Replay profile holds no record. Its Replay is refused, and the
+/// profile is then installed.
+async fn installed_after_a_refusal(
+    scene: Scene,
+    deployment: &Deployment,
+) -> (Scene, (String, String)) {
     let unrecorded = exported(&scene.served.app, "e-0").await;
     let early = replay(
         &scene.served.app,
@@ -191,7 +192,15 @@ async fn a_replay_the_export_cannot_serve_is_refused() {
         answer(&early),
         (StatusCode::CONFLICT, json!("incompatible-profile"))
     );
-    let scene = installed(scene, &deployment);
+    (installed(scene, deployment), unrecorded)
+}
+
+#[tokio::test]
+async fn a_replay_the_export_cannot_serve_is_refused() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let (scene, unrecorded) =
+        installed_after_a_refusal(scene(&directory).await, &deployment).await;
     let (app, gateway) = (&scene.served.app, &scene.served.gateway);
     let export = exported(app, "e-1").await;
     let body = replay_of(&export, &scene.timeline);
@@ -266,6 +275,7 @@ async fn a_replay_the_export_cannot_serve_is_refused() {
         (StatusCode::BAD_REQUEST, json!("invalid-request"))
     );
     finish(&scene.served).await;
+    drop(scene);
 }
 
 #[tokio::test]
@@ -294,6 +304,7 @@ async fn a_revoked_consent_stops_the_replay_and_its_reads() {
     assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
     assert_eq!(answer(&read(app, &id).await), denied);
     finish(&scene.served).await;
+    drop(scene);
 }
 
 /// A step that can't take the authority fence is repeated, then the Replay
@@ -310,6 +321,7 @@ async fn a_replay_whose_steps_keep_failing_ends_as_unavailable() {
     let mut unguarded = gateway.clone();
     unguarded.authorization = None;
     assert_eq!(handle(&unguarded, &id).await, ClaimOutcomeV1::Marked);
+    drop(unguarded);
     let failed = read(app, &id).await.json();
     assert_eq!(
         (&failed["state"], &failed["failure"]),
@@ -319,6 +331,7 @@ async fn a_replay_whose_steps_keep_failing_ends_as_unavailable() {
         )
     );
     finish(&scene.served).await;
+    drop(scene);
 }
 
 /// A claim that does not decode gets its marker alone and reads as damage.
@@ -364,4 +377,5 @@ async fn an_undecodable_claim_is_marked_and_read_as_damage() {
     finish(&scene.served).await;
     // A closed store reads nothing.
     assert_eq!(handle(gateway, &damaged).await, ClaimOutcomeV1::Unread);
+    drop(scene);
 }
