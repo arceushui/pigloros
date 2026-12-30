@@ -122,7 +122,11 @@ fn a_session_hands_each_form_the_coordinates_it_was_given() -> TestResult {
         PersonColumnV1::Artifact(timeline()),
         Column::Artifact(timeline()),
     );
-    for (value, (of, form)) in (6..).zip([node, node, artifact, artifact, node]) {
+    // The same group of another Timeline is another column.
+    let elsewhere = TimelineId::from_ulid(Ulid::from_bytes([0x23; 16]));
+    let other_node = (PersonColumnV1::Node(elsewhere), Column::Node(elsewhere));
+    let order = [node, node, artifact, artifact, node, other_node, node];
+    for (value, (of, form)) in (6..).zip(order) {
         let sealed = session.seal_column(of, &[value; 32])?;
         assert_eq!(sealed, seal_person_column(key, form, &[value; 32])?);
     }

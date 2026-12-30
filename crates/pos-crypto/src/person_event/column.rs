@@ -58,7 +58,8 @@ impl PersonColumnV1 {
 /// What encrypts the values of one column under one person key. Making it
 /// derives the column's key, so one serves every value that a command seals.
 pub struct PersonColumnSealerV1 {
-    derived: ContentKey,
+    /// Boxed, so that moving the sealer copies no key that zeroizing misses.
+    derived: Box<ContentKey>,
     nonce: [u8; 12],
     associated_data: Vec<u8>,
 }
@@ -74,7 +75,7 @@ impl PersonColumnSealerV1 {
         let associated_data = column_fields(key, column);
         let nonce = column_nonce(&associated_data);
         column_key(key, column, &associated_data).map(|derived| Self {
-            derived,
+            derived: Box::new(derived),
             nonce,
             associated_data,
         })
