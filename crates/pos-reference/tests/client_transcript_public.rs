@@ -1,7 +1,6 @@
 //! The transcript checker through its public functions and its command.
 
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
@@ -47,10 +46,11 @@ fn rules_value() -> Value {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .concat()
 }
 
 fn answer(status: u16, body: &Value) -> Value {
