@@ -12,6 +12,7 @@ use ulid::Ulid;
 
 use super::*;
 use crate::{
+    counterfactual_service::pass_once,
     executor::{
         counterfactual::{
             claim_ports::store::GatewayClaimStoreV1,
@@ -32,7 +33,6 @@ use crate::{
     installed_profiles::tests::{
         revoke_digest, Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE,
     },
-    counterfactual_service::pass_once,
     replay::worker::GatewayReplayHandlerV1,
 };
 

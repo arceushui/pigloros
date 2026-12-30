@@ -1933,7 +1933,10 @@ fn export_manifest_inputs(
     host: &mut ErasureExecutionHostV1,
     stored: &StoredExportV1,
     members: &[BuiltExportMemberV1],
-) -> ExportResult<(Vec<GatewayModeBindingRecordV1>, Option<ExportBuiltRecordsV1>)> {
+) -> ExportResult<(
+    Vec<GatewayModeBindingRecordV1>,
+    Option<ExportBuiltRecordsV1>,
+)> {
     let produced_under = export_produced_under(
         host.gateway_mode_binding(),
         &stored.claim.produced_under_epochs,
