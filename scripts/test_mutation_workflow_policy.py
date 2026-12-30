@@ -108,12 +108,12 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "e9df9dc1f5de5ea6e9ab569dbc830d66f1e61a7bf2194a250f2b2ef2165ed7fb"
+PLANNER_SHA256 = "9fc4fdea45e1f98355146c6b59234a4c5a608db0c1b14726baf1d809eba3045e"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
 MUTATION_RUN_SHA256 = (
-    "4eb44da077ab158c886c0262b5b6cb453553cf893e254027e2c5d1e230dc2dc4"
+    "d156587fcb71bf558236d9eb28e30c2bffc3ce938eb86fb53fcfc91bb6945093"
 )
 SHARED_HARNESS_ARGS = [
     "--workspace", "--all-features", "--no-shuffle", "--baseline", "run",
@@ -239,7 +239,7 @@ def shared_harness_arguments(arguments: list[str]) -> list[str]:
 
 def selection_arguments(arguments: list[str]) -> list[str]:
     """Drop the options that only say how to run the selected mutants."""
-    run_options = {"--shard", "--output", "--baseline", "--jobs", "--timeout",
+    run_options = {"--shard", "--sharding", "--output", "--baseline", "--jobs", "--timeout",
                    "--build-timeout", "--cap-lints"}
     selected: list[str] = []
     index = 0
@@ -534,7 +534,8 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     required = (
         'timeout --foreground "${remaining}s" cargo mutants --package "$package" '
         '--all-features --in-diff "${{ runner.temp }}/changes.diff" --no-shuffle '
-        '--shard "${slice}/${slices}" --output "$report" --baseline run --jobs 1 '
+        '--shard "${slice}/${slices}" --sharding round-robin --output "$report" '
+        "--baseline run --jobs 1 "
         "--timeout 240 --build-timeout 600 --cap-lints true --cargo-arg=--locked "
         "-- -- -Zunstable-options --fail-fast --include-ignored --test-threads=4 "
         "mutation_status=$? set -e"
@@ -961,6 +962,7 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
     def test_rejects_worker_harness_and_deadline_drift(self) -> None:
         for before, after in (
             ('--shard "${slice}/${slices}"', '--shard "0/1"'),
+            ("--sharding round-robin", "--sharding slice"),
             ("--baseline run", "--baseline skip"),
             ("--jobs 1", "--jobs 0"),
             ("--jobs 1", "--jobs 2"),
@@ -1315,9 +1317,8 @@ class ShardPlannerTests(unittest.TestCase):
         for runs in shards:
             self.assertTrue(runs)
             for package, index, of in runs:
-                chunk = -(-counts[package] // of)
-                # cargo-mutants' slice sharding of the package's own listing.
-                cut = list(range(counts[package]))[index * chunk:(index + 1) * chunk]
+                # cargo-mutants' round-robin sharding of the package's own listing.
+                cut = list(range(counts[package]))[index::of]
                 self.assertTrue(cut, (package, index, of))
                 covered.setdefault(package, []).extend(cut)
         self.assertEqual(
@@ -1330,10 +1331,7 @@ class ShardPlannerTests(unittest.TestCase):
     def load(runs: list[tuple[str, int, int]], counts: dict[str, int]) -> int:
         """A shard's weight: six mutants per run, plus its mutants."""
         return sum(
-            6 + len(range(counts[package])[
-                index * -(-counts[package] // of):
-                (index + 1) * -(-counts[package] // of)
-            ])
+            6 + len(range(counts[package])[index::of])
             for package, index, of in runs
         )
 
