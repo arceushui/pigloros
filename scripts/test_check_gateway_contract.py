@@ -2107,6 +2107,20 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "declares a schema, not content"):
             checker.check_description(contract(document=document))
 
+    def test_a_replay_names_its_minimum_claims_and_its_read_failures(self) -> None:
+        request = DOCUMENT["components"]["schemas"]["CreateReplayRequest"]
+        self.assertEqual(
+            request["properties"]["minimum_replay_claim"]["enum"],
+            [
+                "exact",
+                "exact-authoritative-with-redacted-views",
+                "structural-only",
+                "unverifiable-artifacts-missing",
+            ],
+        )
+        responses = DOCUMENT["paths"][f"{REPLAYS}/{{replay_id}}"]["get"]["responses"]
+        self.assertLessEqual({"500", "504"}, set(responses))
+
     def test_the_normalization_is_undone_with_valid_samples(self) -> None:
         restored = checker.restore(
             {"id": "<ulid>", "next_cursor": "<cursor>", "detail": "<message>",

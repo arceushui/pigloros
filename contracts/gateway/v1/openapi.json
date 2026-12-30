@@ -4757,8 +4757,38 @@
               }
             }
           },
+          "500": {
+            "description": "`internal-safe-failure`: a record of the Replay is corrupt or lost.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or read its store.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable` (retryable): the store's deadline passed.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -9433,8 +9463,13 @@
             "$ref": "urn:pigloros:gateway:v1:schema:execution-profile-id"
           },
           "minimum_replay_claim": {
-            "$ref": "urn:pigloros:gateway:v1:schema:replay-claim",
-            "description": "The weakest claim the request accepts. `incompatible-profile` is not one and is `400`."
+            "enum": [
+              "exact",
+              "exact-authoritative-with-redacted-views",
+              "structural-only",
+              "unverifiable-artifacts-missing"
+            ],
+            "description": "The weakest claim the request accepts, in the strength order of ReplayClaim. `incompatible-profile` is not one and is `400`."
           }
         }
       },

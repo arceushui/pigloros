@@ -861,10 +861,13 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   to check it, under the export build slot: a running build is a retryable `429`, and a rebuild
   past its time limit a retryable `504`. A Timeline without a Replay record is
   `409 artifact-missing`, an export of another release `409 incompatible-profile`, and a record
-  weaker than `minimum_replay_claim` `409 replay-claim-insufficient`. If the subject erased a source Timeline before the Replay runs it ends `failed` with
-  `input-deleted`, and if the manifest changed for another reason, `input-changed`. A Replay of an
-  unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and
-  executes nothing.
+  weaker than `minimum_replay_claim` `409 replay-claim-insufficient`. If the subject's own erasure
+  reaches the Replay before it runs it ends `failed` with `input-deleted`, and if the manifest
+  changed for another reason, another owner's erasure included, `input-changed`. A Replay of an
+  unsigned human-subject manifest, and one whose inputs the current trust policy revokes, completes
+  with `verification_outcome: invalid-manifest` and executes nothing; one whose release was replaced
+  completes with `incompatible-profile`. A trust state that can't be read is a retryable `503` at
+  admission, and for an admitted Replay is retried and then ends `temporarily-unavailable`.
 - **The Fork Timeline.** `listEvents` and `getProjection` also serve the caller's own
   counterfactual Fork Timeline, after the authority decision, the ownership of the claim
   (`404`), erasure (`403 deleted`) and both stored consents (`403 revoked` or
