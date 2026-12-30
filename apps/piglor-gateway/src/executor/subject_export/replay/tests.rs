@@ -530,13 +530,11 @@ fn seal_of(count: u64) -> (ExportSealV1, Vec<ExportReplayMemberV1>) {
     (seal, members)
 }
 
-fn kept_of(seal: Option<ExportSealV1>) -> Option<Vec<TimelineId>> {
-    seal.map(|seal| {
-        seal.results
-            .iter()
-            .map(|result| result.timeline_id)
-            .collect()
-    })
+fn kept_of(seal: &ExportSealV1) -> Vec<TimelineId> {
+    seal.results
+        .iter()
+        .map(|result| result.timeline_id)
+        .collect()
 }
 
 fn size_of(seal: &ExportSealV1, members: &[ExportReplayMemberV1]) -> usize {
@@ -558,10 +556,15 @@ fn a_record_that_does_not_fit_is_skipped_and_a_later_smaller_one_is_kept() {
             .collect::<Vec<_>>()
     });
     assert_eq!(skipped, Some(vec![ids[1]]));
-    assert_eq!(kept_of(fitted), Some(vec![ids[0], ids[2]]));
+    assert_eq!(
+        fitted.as_ref().map(kept_of),
+        Some(vec![ids[0], ids[2]])
+    );
     // One byte less leaves no room for the third record.
     assert_eq!(
-        kept_of(fit_export_seal(seal, &members, limit - 1)),
+        fit_export_seal(seal, &members, limit - 1)
+            .as_ref()
+            .map(kept_of),
         Some(vec![ids[0]])
     );
 }
@@ -587,7 +590,9 @@ fn the_fit_is_exact_where_the_list_heads_change_size() {
                 }
             }
             assert_eq!(
-                kept_of(fit_export_seal(seal.clone(), &members, limit)),
+                fit_export_seal(seal.clone(), &members, limit)
+                    .as_ref()
+                    .map(kept_of),
                 Some(expected.into_iter().collect())
             );
         }
