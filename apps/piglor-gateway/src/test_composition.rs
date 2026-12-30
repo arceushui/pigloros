@@ -53,7 +53,6 @@ mod tests {
     use std::{
         collections::BTreeSet,
         net::{Ipv4Addr, SocketAddr},
-        path::Path,
     };
 
     use pos_runtime::ErasureCoordinatorCompositionV1;
