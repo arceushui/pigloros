@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Each QEMU evidence lane triggers on every file that its guest names.
+"""Each QEMU evidence lane is in scope for every file that its guest names.
 
 Files named by a relative path must also be in the lane's provenance list.
 """
@@ -16,9 +16,9 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LANES = {
-    "non-interference": ("non-interference-qemu.yml", "qemu-non-interference.sh"),
-    "plugin-conformance": ("plugin-conformance-qemu.yml", "qemu-plugin-conformance.sh"),
-    "qemu-evidence": ("qemu-closure-evidence.yml", "qemu-closure-evidence.sh"),
+    "non-interference": ("non_interference_qemu", "qemu-non-interference.sh"),
+    "plugin-conformance": ("plugin_conformance_qemu", "qemu-plugin-conformance.sh"),
+    "qemu-evidence": ("qemu_closure", "qemu-closure-evidence.sh"),
 }
 RELATIVE_FILE = re.compile(r"(?<![\w/}.])\.\.?/[\w./-]*\w\.\w+")
 REPOSITORY_FILE = re.compile(r'repository \+ "/([^"]+\.\w+)"')
@@ -51,8 +51,13 @@ def recorded_files(script: str) -> set[str]:
     return set(re.sub(r"(?m)(^|\s)#.*$", "", match.group(1)).split())
 
 
-def pull_request_paths(workflow: str) -> list[str]:
-    return yaml.load(workflow, Loader=yaml.BaseLoader)["on"]["pull_request"]["paths"]
+def scope_paths(scope_filter: str, key: str) -> list[str]:
+    return yaml.load(scope_filter, Loader=yaml.BaseLoader)[key]
+
+
+def lane_paths(lane: str) -> list[str]:
+    scope_filter = (ROOT / ".github/rust-scope.yml").read_text(encoding="utf-8")
+    return scope_paths(scope_filter, LANES[lane][0])
 
 
 def glob(pattern: str) -> re.Pattern[str]:
@@ -75,14 +80,12 @@ def untriggered(sources: set[str], patterns: list[str]) -> set[str]:
 
 
 class QemuGuestSources(unittest.TestCase):
-    def test_every_lane_triggers_on_and_records_its_guest_sources(self) -> None:
-        for lane, (workflow, producer) in LANES.items():
+    def test_every_lane_is_in_scope_for_and_records_its_guest_sources(self) -> None:
+        for lane, (_, producer) in LANES.items():
             with self.subTest(lane=lane):
                 sources, named = guest_sources(ROOT, f"deploy/nixos/{lane}/guest.nix")
                 self.assertIn("deploy/nixos/rust-programs.nix", sources)
-                patterns = pull_request_paths(
-                    (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
-                )
+                patterns = lane_paths(lane)
                 self.assertEqual(untriggered(sources | named, patterns), set())
                 script = (ROOT / "scripts" / producer).read_text(encoding="utf-8")
                 self.assertEqual(sources - recorded_files(script), set())
@@ -114,7 +117,7 @@ class QemuGuestSources(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             recorded_files("files=()\n")
-        patterns = pull_request_paths("on:\n  pull_request:\n    paths: [a/**, c.nix]\n")
+        patterns = scope_paths("lane: [a/**, c.nix]\n", "lane")
         self.assertEqual(untriggered({"a/b/x.nix", "b.nix"}, patterns), {"b.nix"})
         self.assertEqual(untriggered({"a/x.nix", "a/b/x.nix"}, ["a/*"]), {"a/b/x.nix"})
         self.assertEqual(untriggered({"a/x.nix"}, ["a/**", "!a/x.nix"]), {"a/x.nix"})

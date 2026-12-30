@@ -46,12 +46,15 @@
 # merge-queue test already passed on the same tree. Such a run keeps coverage,
 # the two owner lanes, cargo-crap (the trusted baseline), CodeQL and ci-gate.
 #
+# A pull request calls each QEMU guest lane whose rust-scope.yml paths it
+# changes, whether or not it changes Rust, and ci-gate requires its success.
+#
 # A draft pull request runs only the quick checks: coverage, CodeQL, the ASan
-# build, mutation testing and the two owner lanes skip, and every job that waits
-# for one of them skips too. The gate and the two reporters run under draft-*
-# names, so ci-gate, diff mutation testing and CodeQL (Rust) stay pending on that
-# commit; marking it ready starts the full run. Trunk's trunk-merge/* drafts and
-# every other event run in full.
+# build, mutation testing, the two owner lanes and the QEMU evidence jobs skip,
+# and every job that waits for one of them skips too. The gate and the two
+# reporters run under draft-* names, so ci-gate, diff mutation testing and CodeQL
+# (Rust) stay pending on that commit; marking it ready starts the full run.
+# Trunk's trunk-merge/* drafts and every other event run in full.
 
 name: ci
 
@@ -85,7 +88,8 @@ env:
 # ── Quality gates ────────────────────────────────────────────────────────────
 #
 # Fail fast in bounded stages. Pull-request diff and policy checks run before
-# any Cargo-heavy work. The core jobs then run together; the complete core set
+# any Cargo-heavy work, except in the QEMU guest lanes, which start right after
+# the scope job. The core jobs then run together; the complete core set
 # releases at most six heavy standard jobs. The lightweight cargo-crap
 # analysis starts as soon as hosted coverage (and the native lane, when in
 # scope) succeeds, so main publishes its trusted baseline without waiting for
@@ -138,6 +142,9 @@ jobs:
       rust: ${{ steps.fallback.outputs.rust || steps.scope.outputs.rust || steps.full.outputs.rust }}
       owner_windows: ${{ steps.owner_windows.outputs.owner_windows }}
       owner_uhid: ${{ steps.owner_uhid.outputs.owner_uhid }}
+      plugin_conformance_qemu: ${{ steps.qemu_scope.outputs.plugin_conformance_qemu }}
+      non_interference_qemu: ${{ steps.qemu_scope.outputs.non_interference_qemu }}
+      qemu_closure: ${{ steps.qemu_scope.outputs.qemu_closure }}
       rust_packages: ${{ steps.rust_packages.outputs.rust_packages }}
       rust_doc_packages: ${{ steps.rust_packages.outputs.rust_doc_packages }}
       conformance: ${{ steps.rust_packages.outputs.conformance }}
@@ -246,6 +253,34 @@ jobs:
           else
             printf 'conformance=false\n' >> "$GITHUB_OUTPUT"
           fi
+      # One resolver for the three QEMU guest lanes, as careful as the owner
+      # lanes: only an explicit 'false' from successful detection skips a lane,
+      # and a possibly truncated file list skips none. A rename needs no rule of
+      # its own: the filter reports the old name deleted and the new one added.
+      - name: Resolve the QEMU guest lane scopes
+        id: qemu_scope
+        env:
+          PLUGIN_CONFORMANCE: ${{ github.event_name == 'pull_request' && steps.scope.outcome == 'success' && steps.scope.outputs.plugin_conformance_qemu || '' }}
+          NON_INTERFERENCE: ${{ github.event_name == 'pull_request' && steps.scope.outcome == 'success' && steps.scope.outputs.non_interference_qemu || '' }}
+          CLOSURE: ${{ github.event_name == 'pull_request' && steps.scope.outcome == 'success' && steps.scope.outputs.qemu_closure || '' }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          may_skip=false
+          if [[ "${PLUGIN_CONFORMANCE}" = false || "${NON_INTERFERENCE}" = false || "${CLOSURE}" = false ]]; then
+            if [[ ! "${CHANGED_FILES}" =~ ^[0-9]+$ ]] || (( 10#${CHANGED_FILES} >= 3000 )); then
+              echo '::warning::The changed-file list may be truncated; running every QEMU guest lane.'
+            else
+              may_skip=true
+            fi
+          fi
+          resolve() {
+            local scope=true
+            if [[ "${may_skip}" = true && "$2" = false ]]; then scope=false; fi
+            printf '%s=%s\n' "$1" "${scope}" >> "$GITHUB_OUTPUT"
+          }
+          resolve plugin_conformance_qemu "${PLUGIN_CONFORMANCE}"
+          resolve non_interference_qemu "${NON_INTERFERENCE}"
+          resolve qemu_closure "${CLOSURE}"
       - name: Resolve the owner U-tier scope
         id: owner_uhid
         env:
@@ -1049,6 +1084,41 @@ jobs:
       !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
       !startsWith(github.head_ref, 'trunk-merge/')) }}
     uses: ./.github/workflows/owner-ctap-uhid.yml
+    permissions:
+      contents: read
+
+  # The QEMU guest lanes start right after the scope job, before the preflight
+  # checks, and ci-gate needs them, so a failed guest run stops a merge. Only a
+  # pull request runs them here; each lane keeps its own triggers for the other
+  # events. A draft runs their policy jobs, and each called workflow leaves the
+  # evidence out itself.
+  plugin-conformance-qemu:
+    name: plugin-conformance-qemu
+    needs: [ci_change_scope]
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      needs.ci_change_scope.outputs.plugin_conformance_qemu != 'false' }}
+    uses: ./.github/workflows/plugin-conformance-qemu.yml
+    permissions:
+      contents: read
+
+  non-interference-qemu:
+    name: non-interference-qemu
+    needs: [ci_change_scope]
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      needs.ci_change_scope.outputs.non_interference_qemu != 'false' }}
+    uses: ./.github/workflows/non-interference-qemu.yml
+    permissions:
+      contents: read
+
+  qemu-closure-evidence:
+    name: qemu-closure-evidence
+    needs: [ci_change_scope]
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      needs.ci_change_scope.outputs.qemu_closure != 'false' }}
+    uses: ./.github/workflows/qemu-closure-evidence.yml
     permissions:
       contents: read
 
@@ -2660,6 +2730,9 @@ jobs:
       - owner-bridge-windows
       - owner-ctap-uhid
       - credential-custody
+      - plugin-conformance-qemu
+      - non-interference-qemu
+      - qemu-closure-evidence
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -2706,6 +2779,12 @@ jobs:
                  then ["owner-bridge-windows"] else [] end)
               + (if $pr and ($scope.rust != "true" or $scope.owner_uhid == "false")
                  then ["owner-ctap-uhid"] else [] end)
+              + (if $pr and $scope.plugin_conformance_qemu != "false"
+                 then [] else ["plugin-conformance-qemu"] end)
+              + (if $pr and $scope.non_interference_qemu != "false"
+                 then [] else ["non-interference-qemu"] end)
+              + (if $pr and $scope.qemu_closure != "false"
+                 then [] else ["qemu-closure-evidence"] end)
               + (if $quick then [
                   "coverage", "rustdoc", "reference-evaluator-release",
                   "materialize-conformance-bundles", "audit", "docker-build",
