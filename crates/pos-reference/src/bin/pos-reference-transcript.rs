@@ -41,8 +41,12 @@ fn run(arguments: &[OsString]) -> Result<(u8, String), &'static str> {
         .map_err(TranscriptSetupErrorV1::code)?;
     let rules = ClientFixtureRulesV1::parse(&read(rules, MAX_RULES_BYTES)?)
         .map_err(TranscriptSetupErrorV1::code)?;
-    // One byte over the limit still reaches the check, which names the limit.
-    let Ok(transcript) = read(transcript, MAX_TRANSCRIPT_BYTES as u64 + 1) else {
+    let maximum = MAX_TRANSCRIPT_BYTES as u64;
+    // The bounded read refuses a large file without saying why.
+    if fs::metadata(transcript).is_ok_and(|found| found.len() > maximum) {
+        return Ok((2, "unavailable transcript-over-limit".to_owned()));
+    }
+    let Ok(transcript) = read(transcript, maximum) else {
         return Ok((2, "unavailable transcript-unreadable".to_owned()));
     };
     match check_client_transcript_v1(&contract, &rules, &transcript) {

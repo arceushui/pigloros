@@ -137,12 +137,23 @@ fn exchange(client: &TcpStream, gateway: SocketAddr, record: &Mutex<Record>) -> 
     }
     let request = read_message(&mut reader, false);
     let request = request.inspect_err(|_| locked(record).truncated = true)?;
+    refuse_when_full(record)?;
     let mut words = request.start.split(' ');
     let method = words.next().unwrap_or_default();
     let target = words.next().unwrap_or_default();
     let answer = forward(gateway, &request);
     let returned = keep(record, method, target, &request, answer)?;
     returned.map_or(Ok(()), |answer| write_answer(client, &answer))
+}
+
+/// A request that could not be recorded is not forwarded.
+fn refuse_when_full(record: &Mutex<Record>) -> io::Result<()> {
+    let mut record = locked(record);
+    if record.exchanges.len() < MAX_EXCHANGES {
+        return Ok(());
+    }
+    record.truncated = true;
+    Err(invalid("too many exchanges"))
 }
 
 /// Record one exchange, and give the answer the client is to get.
@@ -158,11 +169,7 @@ fn keep(
     let unrecorded = answer
         .as_ref()
         .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData);
-    let full = record.exchanges.len() == MAX_EXCHANGES;
-    record.truncated |= unrecorded || full;
-    if full {
-        return Err(invalid("too many exchanges"));
-    }
+    record.truncated |= unrecorded;
     let answer = answer.ok();
     let asked = (method.to_owned(), target.to_owned());
     let dropped = answer.is_some() && record.drop_next.as_ref() == Some(&asked);
@@ -170,7 +177,8 @@ fn keep(
         record.drop_next = None;
     }
     let returned = answer.filter(|_| !dropped);
-    let recorded = returned.as_ref().map(recorded_answer).transpose()?;
+    let recorded = returned.as_ref().map(recorded_answer).transpose();
+    let recorded = recorded.inspect_err(|_| record.truncated = true)?;
     let n = record.exchanges.len() + 1;
     record.exchanges.push(json!({
         "n": n,
@@ -212,10 +220,11 @@ fn write_answer(mut client: &TcpStream, answer: &Message) -> io::Result<()> {
 /// came without a length gets one when `framed`.
 fn written(message: &Message, framed: bool) -> Vec<u8> {
     let mut head = vec![message.start.clone()];
-    for (name, value) in end_to_end(&message.headers) {
+    let headers = end_to_end(&message.headers);
+    for (name, value) in &headers {
         head.push(format!("{name}: {value}"));
     }
-    if framed && header(&message.headers, "content-length").is_none() {
+    if framed && header(&headers, "content-length").is_none() {
         head.push(format!("content-length: {}", message.body.len()));
     }
     head.push("connection: close\r\n\r\n".to_owned());
@@ -231,13 +240,16 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-/// The headers without those of one connection, those a `Connection` header names included.
+/// The headers without those of one connection, those a `Connection` header names included,
+/// and without a length that a transfer encoding overrides.
 fn end_to_end(headers: &[(String, String)]) -> Vec<(String, String)> {
-    let named: Vec<&str> = headers
+    let encoded = header(headers, "transfer-encoding").is_some();
+    let mut named: Vec<&str> = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
         .flat_map(|(_, value)| value.split(',').map(str::trim))
         .collect();
+    named.extend(encoded.then_some("content-length"));
     headers
         .iter()
         .filter(|(name, _)| {
@@ -316,8 +328,9 @@ fn read_body(
 }
 
 fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>) -> io::Result<()> {
-    let mut left = MAX_HEAD_BYTES;
     loop {
+        // Each chunk has its own bound; the body's bounds their number.
+        let mut left = MAX_HEAD_BYTES;
         let size = line(reader, &mut left)?;
         let size = size.split(';').next().unwrap_or_default().trim();
         let parsed = u64::from_str_radix(size, 16);
@@ -329,6 +342,7 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>) -> io::Result<()> 
         line(reader, &mut left)?;
     }
     // Trailers are not passed on.
+    let mut left = MAX_HEAD_BYTES;
     while !line(reader, &mut left)?.is_empty() {}
     Ok(())
 }
@@ -504,5 +518,65 @@ fn the_transcript_proxy_sits_between_pos_web_and_a_real_gateway() -> TestResult 
     assert_eq!(transcript["peer"], "real-gateway");
     assert_eq!(transcript["exchanges"][0]["target"], "/health");
     assert_eq!(transcript["exchanges"][0]["answer"]["status"], 200);
+    Ok(())
+}
+
+#[test]
+fn the_transcript_proxy_forwards_one_length_and_any_number_of_chunks() -> TestResult {
+    let stub = Stub::start()?;
+    stub.on("POST /chunks", [Reply::Answer(200, json!({}))]);
+    let proxy = Proxy::start(stub.address, Peer::StandIn)?;
+    let chunked = format!(
+        "POST /chunks HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n\
+         {}0\r\n\r\n",
+        "1\r\na\r\n".repeat(40_000)
+    );
+    let named = b"POST /chunks HTTP/1.1\r\nConnection: content-length\r\n\
+        Content-Length: 2\r\n\r\nhi";
+
+    for request in [chunked.as_bytes(), named] {
+        let answer = call(proxy.address, request)?;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    }
+    let seen = stub.seen("POST /chunks");
+    assert_eq!(seen[0].body, "a".repeat(40_000));
+    assert_eq!(seen[1].body, "hi");
+    let transcript = proxy.transcript();
+    assert_eq!(transcript["truncated"], false);
+    assert_eq!(transcript["exchanges"][0]["headers"], json!([]));
+    assert_eq!(transcript["exchanges"][1]["headers"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn the_transcript_proxy_marks_an_answer_without_a_status() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let upstream = listener.local_addr()?;
+    let serving = thread::spawn(move || -> io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut part = [0; 1024];
+        let read = stream.read(&mut part)?;
+        assert!(read > 0);
+        stream.write_all(b"HTTP/1.1 none\r\n\r\n")
+    });
+    let proxy = Proxy::start(upstream, Peer::StandIn)?;
+
+    let request = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert_eq!(call(proxy.address, request)?, "");
+    serving.join().map_err(|_| "the upstream thread")??;
+    assert_eq!(proxy.transcript()["truncated"], true);
+    Ok(())
+}
+
+#[test]
+fn the_transcript_proxy_forwards_nothing_once_it_is_full() -> TestResult {
+    let stub = Stub::start()?;
+    let proxy = Proxy::start(stub.address, Peer::StandIn)?;
+    locked(&proxy.record).exchanges = vec![Value::Null; MAX_EXCHANGES];
+
+    let request = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert_eq!(call(proxy.address, request)?, "");
+    assert_eq!(proxy.transcript()["truncated"], true);
+    assert_eq!(stub.seen("GET /health").len(), 0);
     Ok(())
 }

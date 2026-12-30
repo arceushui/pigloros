@@ -32,7 +32,11 @@
 //! # How exchanges are read
 //!
 //! A request is valid when its method, path, declared parameters and body pass the schemas
-//! of one served operation; an undeclared or repeated query parameter is refused. The
+//! of one served operation; an undeclared or repeated query parameter is refused, and so is
+//! a second `Authorization`, `Content-Type`, `Idempotency-Key` or `x-piglor-actor-entity`
+//! header. Targets are compared as the operation, its decoded path values and its decoded
+//! query pairs, whatever their spelling or order. A number with a fraction or an exponent
+//! is an `integer` only below 2^52, where its `f64` form still tells whole from not. The
 //! actor is the `x-piglor-actor-entity` header. An `Idempotency-Key` keeps the exact bytes
 //! of its body, while the other rules compare a body as its JSON value. A key retries a
 //! request only where the operation declares it. Page cursors come from the `next_cursor`
@@ -57,14 +61,15 @@
 //! # Request limits
 //!
 //! Of the runtime limits in `x-pigloros-limits`, those a request shows by itself are
-//! applied: `request_body_bytes`, `label_bytes` (as UTF-8 bytes of a `Label`) and, for the
-//! `payload` of `submitAction`, `event_payload_bytes`. The limits that the contract states
-//! as schema keywords apply with the schemas. The others depend on what the Gateway stores,
-//! on its own encodings or on time, and are not checked: `proposed_action_payload_bytes`,
-//! `room_descriptor_bytes`, `counterfactual_request_content_bytes`, `fork_depth`,
-//! `projection_fold_bytes`, `export_read_bytes`, `export_bytes`, `evidence_declared_inputs`,
-//! `action_idempotency_window`, the erasure limits and every count and rate per principal,
-//! Timeline or store.
+//! applied: `request_body_bytes`, `label_bytes` (as UTF-8 bytes of a `Label` or a
+//! `DisplayLabel`) and, for the `payload` of `submitAction`, `event_payload_bytes`. The
+//! limits that the contract states as schema keywords apply with the schemas. The others
+//! depend on what the Gateway stores, on its own encodings or on time, and are not
+//! checked: `proposed_action_payload_bytes`, `room_descriptor_bytes`,
+//! `counterfactual_request_content_bytes`, `fork_depth`, `projection_fold_bytes`,
+//! `export_read_bytes`, `export_bytes`, `evidence_declared_inputs`,
+//! `action_idempotency_window`, the erasure limits, the stored payload of `appendSignal`
+//! and every count and rate per principal, Timeline or store.
 //!
 //! # Canonical outcome
 //!
@@ -117,7 +122,19 @@ const TRANSCRIPT_FORMAT: &str = "pigloros.client-transcript.v1";
 const RULES_FORMAT: &str = "pigloros.client-fixture-rules.v1";
 const OUTCOME_FORMAT: &str = "pigloros.client-outcome.v1";
 const BODY_SCHEMA: &str = "/requestBody/content/application~1json/schema";
-const LABEL_SCHEMA: &str = "urn:pigloros:gateway:v1:schema:label";
+const LABEL_SCHEMAS: [&str; 2] = [
+    "urn:pigloros:gateway:v1:schema:label",
+    "urn:pigloros:gateway:v1:schema:display-label",
+];
+/// Headers that a message may carry once.
+const SINGLE_HEADERS: [&str; 4] = [
+    "authorization",
+    "content-type",
+    "idempotency-key",
+    "x-piglor-actor-entity",
+];
+/// From here on an `f64` no longer tells a whole number from one with a fraction.
+const EXACT_FLOATS: f64 = 4_503_599_627_370_496.0;
 
 /// Who the recorder talked to.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -330,9 +347,7 @@ impl GatewayContractV1 {
             .pointer("/components/schemas")?
             .as_object()?
             .values()
-            .filter_map(|schema| {
-                Some((schema.get("$id")?.as_str()?.to_owned(), schema.clone()))
-            })
+            .filter_map(named_schema)
             .collect();
         let mut contract = Self {
             schemas,
@@ -459,13 +474,18 @@ impl GatewayContractV1 {
     fn supported(&self, schema: &Value, seen: &mut BTreeSet<String>) -> bool {
         match schema {
             Value::Bool(_) => true,
-            Value::Object(keywords) => keywords
-                .iter()
-                .all(|(keyword, rule)| {
-                    self.keyword_supported(keyword, rule, seen)
-                }),
+            Value::Object(keywords) => self.keywords_supported(keywords, seen),
             _ => false,
         }
+    }
+
+    fn keywords_supported(
+        &self,
+        keywords: &Map<String, Value>,
+        seen: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut all = keywords.iter();
+        all.all(|(k, v)| self.keyword_supported(k, v, seen))
     }
 
     fn keyword_supported(&self, keyword: &str, rule: &Value, seen: &mut BTreeSet<String>) -> bool {
@@ -493,7 +513,37 @@ impl GatewayContractV1 {
 
     fn reference_supported(&self, reference: &str, seen: &mut BTreeSet<String>) -> bool {
         let target = self.resolve(reference);
-        target.is_some_and(|schema| self.supported(schema, seen))
+        let mut open = vec![reference.to_owned()];
+        let ends = target.is_some_and(|schema| self.acyclic(schema, &mut open));
+        ends && target.is_some_and(|schema| self.supported(schema, seen))
+    }
+
+    /// Whether no reference leads back to an open one without going into the value.
+    fn acyclic(&self, schema: &Value, open: &mut Vec<String>) -> bool {
+        let single = ["not", "if", "then", "else"]
+            .into_iter()
+            .filter_map(|keyword| schema.get(keyword));
+        let listed = ["allOf", "anyOf", "oneOf"]
+            .into_iter()
+            .filter_map(|keyword| schema.get(keyword))
+            .flat_map(list);
+        let mut applied = single.chain(listed);
+        applied.all(|each| self.acyclic(each, open)) && self.acyclic_reference(schema, open)
+    }
+
+    fn acyclic_reference(&self, schema: &Value, open: &mut Vec<String>) -> bool {
+        let reference = schema.get("$ref").and_then(Value::as_str);
+        reference.is_none_or(|reference| {
+            !open.iter().any(|each| each == reference) && self.target_acyclic(reference, open)
+        })
+    }
+
+    fn target_acyclic(&self, reference: &str, open: &mut Vec<String>) -> bool {
+        let target = self.resolve(reference);
+        open.push(reference.to_owned());
+        let ends = target.is_none_or(|schema| self.acyclic(schema, open));
+        open.pop();
+        ends
     }
 
     fn reference_holds(&self, reference: &Value, value: &Value) -> bool {
@@ -502,7 +552,8 @@ impl GatewayContractV1 {
     }
 
     fn label_fits(&self, reference: &Value, value: &Value) -> bool {
-        reference != LABEL_SCHEMA
+        let name = reference.as_str().unwrap_or_default();
+        !LABEL_SCHEMAS.contains(&name)
             || value
                 .as_str()
                 .is_none_or(|text| self.within_limit("label_bytes", text.len()))
@@ -649,7 +700,7 @@ impl GatewayContractV1 {
                     || elements
                         .iter()
                         .enumerate()
-                        .all(|(index, element)| !elements[..index].contains(element))
+                        .all(|(index, element)| !includes(&elements[..index], element))
             }
             "prefixItems" => rule.as_array().is_some_and(|schemas| {
                 schemas
@@ -679,25 +730,29 @@ impl GatewayContractV1 {
     fn judge(&self, request: &Recorded) -> Result<Judged<'_>, TranscriptRuleV1> {
         let (path, query) = split_target(&request.target);
         let route = self.operation(&request.method, path);
-        let (operation, bound) = route.ok_or(TranscriptRuleV1::OperationNotServed)?;
+        let (operation, raw) = route.ok_or(TranscriptRuleV1::OperationNotServed)?;
+        let bound = decoded(raw).ok_or(TranscriptRuleV1::InvalidRequest)?;
+        let mut query = query_pairs(query).ok_or(TranscriptRuleV1::InvalidRequest)?;
         let body = serde_json::from_slice::<Value>(&request.body).ok();
-        let query = query_pairs(query);
-        let valid = query.as_ref().is_some_and(|query| {
-            self.parameters_valid(operation, request, &bound, query)
-                && self.body_valid(operation, request, body.as_ref())
-        });
+        let valid = single_valued(&request.headers)
+            && self.parameters_valid(operation, request, &bound, &query)
+            && self.body_valid(operation, request, body.as_ref());
         if !valid {
             return Err(TranscriptRuleV1::InvalidRequest);
         }
         let header = |name: &str| request.header(name).map(str::to_owned);
         let declares_key = operation.declares("header", "Idempotency-Key");
         let key = header("idempotency-key");
+        let resource: Vec<String> = bound.into_iter().map(|(_, value)| value).collect();
+        query.sort();
         Ok(Judged {
             operation,
             retry_key: key.clone().filter(|_| declares_key),
             key,
             actor: header("x-piglor-actor-entity"),
-            query: query.unwrap_or_default(),
+            target: format!("{:?}", (&operation.id, &resource, &query)),
+            resource,
+            query,
             body,
         })
     }
@@ -748,7 +803,7 @@ impl GatewayContractV1 {
             .and_then(|reference| self.resolve(reference))
             .unwrap_or(schema);
         let value = if target.get("type") == Some(&json!("integer")) {
-            text.parse::<i64>().ok().map(Value::from)
+            integer_value(text)
         } else {
             Some(Value::from(text))
         };
@@ -811,7 +866,8 @@ impl GatewayContractV1 {
             let values: Vec<&str> = headers_named(&answer.headers, &header.name).collect();
             self.carries(header, &values)
         });
-        media.eq_ignore_ascii_case(&response.media)
+        single_valued(&answer.headers)
+            && media.eq_ignore_ascii_case(&response.media)
             && headers
             && self.content_valid(response, &answer.body)
     }
@@ -871,7 +927,7 @@ impl Operation {
                 .and_then(|name| name.strip_suffix('}'))
             {
                 Some(name) if !segment.is_empty() => {
-                    bound.push((name.to_owned(), percent_decode(segment)?));
+                    bound.push((name.to_owned(), (*segment).to_owned()));
                 }
                 _ if expected == segment => {}
                 _ => return None,
@@ -879,6 +935,64 @@ impl Operation {
         }
         Some(bound)
     }
+}
+
+/// A component schema under its `$id`.
+fn named_schema(schema: &Value) -> Option<(String, Value)> {
+    let id = schema.get("$id")?.as_str()?;
+    Some((id.to_owned(), schema.clone()))
+}
+
+/// The path parameters with their percent escapes resolved.
+fn decoded(raw: Bound) -> Option<Bound> {
+    raw.into_iter()
+        .map(|(name, value)| Some((name, percent_decode(&value)?)))
+        .collect()
+}
+
+fn single_valued(headers: &[(String, String)]) -> bool {
+    SINGLE_HEADERS
+        .iter()
+        .all(|name| headers_named(headers, name).nth(1).is_none())
+}
+
+/// Equality as JSON Schema has it, where `1` and `1.0` are one number.
+fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => same_number(left, right),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same(l, r))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len() && left.iter().all(|(name, l)| member_is(right, name, l))
+        }
+        _ => left == right,
+    }
+}
+
+fn member_is(object: &Map<String, Value>, name: &str, value: &Value) -> bool {
+    object.get(name).is_some_and(|member| same(member, value))
+}
+
+fn same_number(left: &Number, right: &Number) -> bool {
+    let floating = left.is_f64() || right.is_f64();
+    left == right || (floating && left.as_f64() == right.as_f64())
+}
+
+fn includes(all: &[Value], value: &Value) -> bool {
+    all.iter().any(|each| same(each, value))
+}
+
+/// The number a parameter of type `integer` states; no plus sign.
+fn integer_value(text: &str) -> Option<Value> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let parsed = text.parse::<i64>().ok().filter(|_| number(digits));
+    parsed.map(Value::from)
+}
+
+fn whole(number: &Number) -> bool {
+    let exact = |float: f64| float.fract() == 0.0 && float.abs() < EXACT_FLOATS;
+    number.is_i64() || number.is_u64() || number.as_f64().is_some_and(exact)
 }
 
 /// The elements of a list, none for anything else.
@@ -889,8 +1003,8 @@ fn list(value: &Value) -> &[Value] {
 fn scalar_holds(keyword: &str, rule: &Value, value: &Value) -> bool {
     match keyword {
         "type" => type_holds(rule, value),
-        "const" => rule == value,
-        "enum" => rule.as_array().is_some_and(|all| all.contains(value)),
+        "const" => same(rule, value),
+        "enum" => includes(list(rule), value),
         "minimum" => value
             .as_f64()
             .is_none_or(|number| rule.as_f64().is_some_and(|least| number >= least)),
@@ -940,7 +1054,7 @@ fn has_type(name: &Value, value: &Value) -> bool {
         Some("array") => value.is_array(),
         Some("string") => value.is_string(),
         Some("number") => value.is_number(),
-        Some("integer") => value.as_f64().is_some_and(|number| number.fract() == 0.0),
+        Some("integer") => value.as_number().is_some_and(whole),
         Some("boolean") => value.is_boolean(),
         Some("null") => value.is_null(),
         _ => false,
@@ -1071,11 +1185,13 @@ fn short_word(text: &str) -> bool {
 }
 
 fn mode_name(text: &str) -> bool {
-    let name = text.strip_prefix("gateway-mode-");
-    name.and_then(|name| name.rsplit_once("-v"))
-        .is_some_and(|(name, version)| {
-            positive_number(version) && name.split('-').all(slug_word)
-        })
+    let rest = text.strip_prefix("gateway-mode-");
+    let parts = rest.and_then(|rest| rest.rsplit_once("-v"));
+    parts.is_some_and(versioned_name)
+}
+
+fn versioned_name((name, version): (&str, &str)) -> bool {
+    positive_number(version) && name.split('-').all(slug_word)
 }
 
 /// Whether there is a text, not empty, of allowed bytes only.
@@ -1289,6 +1405,10 @@ struct Judged<'a> {
     actor: Option<String>,
     query: Vec<(String, String)>,
     body: Option<Value>,
+    /// The decoded path parameters.
+    resource: Vec<String>,
+    /// The target as compared between requests.
+    target: String,
 }
 
 /// Method, target, actor and body.
@@ -1318,7 +1438,7 @@ struct Run {
     retries: BTreeMap<(Identity, String), usize>,
     items: Vec<Item>,
     events: BTreeMap<String, Event>,
-    claims: BTreeMap<String, (String, String, Option<String>)>,
+    claims: BTreeMap<(String, Vec<String>), (String, Option<String>)>,
     refused: BTreeSet<Refusal>,
     waiting: Vec<WaitingRead>,
 }
@@ -1377,7 +1497,7 @@ impl Run {
     ) -> Result<(), TranscriptRuleV1> {
         let identity = (
             request.method.clone(),
-            request.target.clone(),
+            judged.target.clone(),
             judged.actor.clone(),
             comparable(request, judged),
         );
@@ -1436,8 +1556,8 @@ impl Run {
         if identity.0 == "GET" || answered.is_some_and(Answered::settles) {
             self.unsettled.remove(identity);
         } else {
-            self.unsettled
-                .insert(identity.clone(), judged.retry_key.clone());
+            let key = judged.retry_key.clone();
+            self.unsettled.insert(identity.clone(), key);
         }
         if answered.and_then(Answered::code) == Some("unsupported-version") {
             let sent = (identity.0.clone(), identity.1.clone(), identity.3.clone());
@@ -1456,7 +1576,7 @@ impl Run {
         match answered {
             Some(answered) if answered.succeeded() => {
                 self.waiting.retain(|read| read.request != *identity);
-                self.claim(request, judged, answered);
+                self.claim(judged, answered);
                 Ok(())
             }
             Some(answered) if answered.settles() => self.refuse(rules, refusal(judged, answered)),
@@ -1499,13 +1619,12 @@ impl Run {
         Ok(())
     }
 
-    fn claim(&mut self, request: &Recorded, judged: &Judged<'_>, answered: &Answered) {
+    fn claim(&mut self, judged: &Judged<'_>, answered: &Answered) {
         let body = answered.body.as_ref();
         if let Some(state) = member_text(body, "state") {
-            let path = split_target(&request.target).0.to_owned();
             let replay_claim = member_text(body, "replay_claim");
-            let claim = (judged.operation.id.clone(), state, replay_claim);
-            self.claims.insert(path, claim);
+            let read = (judged.operation.id.clone(), judged.resource.clone());
+            self.claims.insert(read, (state, replay_claim));
         }
     }
 
@@ -1676,16 +1795,13 @@ fn canonical(value: &Value) -> Cbor {
             let mut members: Vec<_> = members.iter().collect();
             // A shorter text key has the smaller encoded bytes.
             members.sort_by_key(|&(name, _)| (name.len(), name));
-            Cbor::Map(
-                members
-                    .into_iter()
-                    .map(|(name, member)| {
-                        (Cbor::Text(name.clone()), canonical(member))
-                    })
-                    .collect(),
-            )
+            Cbor::Map(members.into_iter().map(canonical_member).collect())
         }
     }
+}
+
+fn canonical_member((name, member): (&String, &Value)) -> (Cbor, Cbor) {
+    (Cbor::Text(name.clone()), canonical(member))
 }
 
 fn canonical_bytes(value: &Value) -> Vec<u8> {
@@ -1731,15 +1847,19 @@ fn operation_entry(item: &Item, rules: &ClientFixtureRulesV1, rename: &mut Renam
 }
 
 impl Run {
+    /// The index of the first operation whose answer names `id`.
+    fn answered_with(&self, id: &str) -> Option<usize> {
+        let id = id.as_bytes();
+        let names = |item: &Item| item.answer.windows(id.len()).any(|w| w == id);
+        self.items.iter().position(names)
+    }
+
     fn claim_entries(&self) -> Vec<Value> {
         let mut entries: Vec<(usize, Vec<u8>, Value)> = self
             .claims
             .iter()
-            .map(|(path, (operation, state, replay_claim))| {
-                let id = path.rsplit('/').next().unwrap_or_default().as_bytes();
-                let of = self.items.iter().position(|item| {
-                    item.answer.windows(id.len()).any(|window| window == id)
-                });
+            .map(|((operation, resource), (state, replay_claim))| {
+                let of = resource.last().and_then(|id| self.answered_with(id));
                 let mut entry = Map::new();
                 entry.insert("operation".to_owned(), json!(operation));
                 entry.insert("of".to_owned(), json!(of));
@@ -1782,9 +1902,7 @@ impl Run {
                 (event.sequence, canonical_bytes(&masked), id, event)
             })
             .collect();
-        ordered.sort_by(|left, right| {
-            (left.0, &left.1, left.2).cmp(&(right.0, &right.1, right.2))
-        });
+        ordered.sort_by_cached_key(|entry| (entry.0, entry.1.clone(), entry.2));
         let events: Vec<Value> = ordered
             .into_iter()
             .map(|entry| event_entry(entry.3, rules, &mut name_value))

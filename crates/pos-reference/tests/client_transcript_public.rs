@@ -397,11 +397,6 @@ fn a_request_must_name_a_served_operation() -> TestResult {
         ("GET", "/health/"),
         ("GET", "/v1/replays/01JC0GATEWAYW9T1ME11NE0001"),
         ("GET", "/v1/timelines//events"),
-        ("GET", "/v1/timelines/%/events"),
-        ("GET", "/v1/timelines/%4/events"),
-        ("GET", "/v1/timelines/%z0/events"),
-        ("GET", "/v1/timelines/%0z/events"),
-        ("GET", "/v1/timelines/%ff/events"),
     ] {
         let one = exchange(method, target, None, "", ok());
         assert_eq!(verdict(vec![health(), one])?, (NOT_SERVED, 2), "{target}");
@@ -436,8 +431,12 @@ fn a_request_must_be_valid_under_the_contract() -> TestResult {
     // A percent escape in a path, in either case.
     let encoded = TIMELINE.replacen('J', "%4A", 1).replacen('1', "%31", 1);
     assert_passes(vec![get(&format!("/v1/timelines/{encoded}/events"), ok())])?;
-    let wrong = get("/v1/timelines/short/events", ok());
-    assert_eq!(verdict(vec![wrong])?, (INVALID, 1));
+    // A plus sign makes no integer.
+    assert_eq!(verdict(vec![events("?limit=%2B5", ok())])?, (INVALID, 1));
+    for id in ["short", "%", "%4", "%z0", "%0z", "%ff"] {
+        let wrong = get(&format!("/v1/timelines/{id}/events"), ok());
+        assert_eq!(verdict(vec![wrong])?, (INVALID, 1), "{id}");
+    }
 
     let with_header = |name: &str, value: &str| {
         let mut one = events("", ok());
@@ -492,6 +491,73 @@ fn a_request_body_must_be_sent_as_the_contract_asks() -> TestResult {
         let one = owntracks(location, authorization);
         assert_eq!(verdict(vec![one])?, (INVALID, 1));
     }
+    Ok(())
+}
+
+#[test]
+fn a_header_that_states_one_thing_is_sent_once() -> TestResult {
+    let twice = |mut one: Value, name: &str, value: &str| {
+        let mut headers = one["headers"].as_array().cloned().unwrap_or_default();
+        headers.push(json!([name, value]));
+        headers.push(json!([name.to_uppercase(), value]));
+        one["headers"] = json!(headers);
+        one
+    };
+    let unkeyed = timeline("mine", created());
+    for one in [
+        twice(unkeyed.clone(), "idempotency-key", "k"),
+        twice(unkeyed, "content-type", "application/json"),
+        twice(health(), "authorization", "Basic eA=="),
+        twice(health(), "x-piglor-actor-entity", ACTOR),
+    ] {
+        let headers = one["headers"].clone();
+        assert_eq!(verdict(vec![one])?, (INVALID, 1), "{headers}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_target_is_the_same_however_it_is_spelled() -> TestResult {
+    let encoded = TIMELINE.replacen('J', "%4A", 1);
+    let signal = json!({"entity_id": OTHER, "dimension": "trust", "value": 1}).to_string();
+    let append = |id: &str, reply| {
+        let target = format!("/v1/timelines/{id}/signals");
+        exchange("POST", &target, None, &signal, reply)
+    };
+    assert_eq!(
+        verdict(vec![append(TIMELINE, lost()), append(&encoded, lost())])?,
+        (RESENT, 2)
+    );
+    // A read that fails is made good by the same read in another spelling.
+    let first = events("?limit=1&from_seq=0", lost());
+    let again = get(
+        &format!("/v1/timelines/{encoded}/events?from_seq=0&limit=%31"),
+        page(&[]),
+    );
+    assert_passes(vec![first, again])
+}
+
+#[test]
+fn an_action_answer_holds_its_event() -> TestResult {
+    let mut action = synthetic(&json!(true));
+    action["paths"]["/x"]["post"]["operationId"] = json!("submitAction");
+    let loaded = GatewayContractV1::parse(action.to_string().as_bytes())
+        .map_err(|error| error.code())?;
+    let send = |reply: Value| -> TestResult<Result<Vec<u8>, TranscriptRejectionV1>> {
+        let one = exchange("POST", "/x", None, "{}", reply);
+        let bytes = transcript_value(vec![one]).to_string().into_bytes();
+        check_bytes(&loaded, &rules_value(), &bytes)
+    };
+    let empty = send(answer(201, &json!({})))?;
+    assert_eq!(verdict_of(&empty), ("invalid-answer", 1));
+    let held = send(answer(201, &event("e", 1, &json!({}))))?;
+    let bytes = held.map_err(|rejection| rejection.code())?;
+    let decoded: ciborium::value::Value = ciborium::from_reader(bytes.as_slice())?;
+    let decoded: Value = decoded.deserialized()?;
+    assert_eq!(
+        decoded["events"],
+        json!([{"event_type": "society.signal", "payload": {}}])
+    );
     Ok(())
 }
 
@@ -841,9 +907,15 @@ fn a_stand_in_answer_outside_the_contract_fails() -> TestResult {
         ]))),
         health(bare(headers_of("text/plain"))),
         health(replied(200, &headers_of("application/json"), b"{")),
+        health(bare(json!([
+            ["Content-Type", "application/json"],
+            ["content-type", "text/plain"],
+            ["Cache-Control", "no-store"]
+        ]))),
         get("/v1/session", given(200, &session)),
         export("k", given(403, &problem_part)),
         export("k", retry_after("0")),
+        export("k", retry_after("+1")),
     ];
     for one in refused {
         let reply = one["answer"].clone();
@@ -878,13 +950,15 @@ fn a_request_over_a_limit_of_the_contract_is_invalid() -> TestResult {
         assert_eq!(accepts_under(&action, body)?, expected, "{body}");
     }
 
-    let label = "urn:pigloros:gateway:v1:schema:label";
-    let mut labelled = synthetic(&json!({"$ref": label}));
-    labelled["components"]["schemas"]["label"] = json!({"$id": label});
-    assert!(accepts_under(&labelled, "\"ééé\"")?);
-    labelled["x-pigloros-limits"] = json!({"label_bytes": {"value": 4}});
-    for (body, expected) in [("\"éé\"", true), ("\"ééé\"", false), ("12345", true)] {
-        assert_eq!(accepts_under(&labelled, body)?, expected, "{body}");
+    for label in ["label", "display-label"] {
+        let id = format!("urn:pigloros:gateway:v1:schema:{label}");
+        let mut labelled = synthetic(&json!({"$ref": id}));
+        labelled["components"]["schemas"]["label"] = json!({"$id": id});
+        assert!(accepts_under(&labelled, "\"ééé\"")?);
+        labelled["x-pigloros-limits"] = json!({"label_bytes": {"value": 4}});
+        for (body, expected) in [("\"éé\"", true), ("\"ééé\"", false), ("12345", true)] {
+            assert_eq!(accepts_under(&labelled, body)?, expected, "{label} {body}");
+        }
     }
     Ok(())
 }
@@ -1076,6 +1150,11 @@ fn a_claim_is_the_last_state_of_each_resource() -> TestResult {
             state(&export_target, json!({"state": "admitted"})),
             state(&format!("{export_target}?"), json!({"state": "exported"})),
             state(&fork_target, json!({"other": "member"})),
+            // Another spelling of the same resource.
+            state(
+                &export_target.replacen("01J", "%301J", 1),
+                json!({"state": "exported"}),
+            ),
         ],
     )?;
     assert_eq!(
@@ -1249,6 +1328,36 @@ fn each_schema_keyword_is_applied() -> TestResult {
         &json!({"$ref": "urn:tree"}),
         &["{\"next\":{\"next\":1}}"],
         &[],
+    )
+}
+
+#[test]
+fn numbers_are_compared_by_value_and_integers_are_exact() -> TestResult {
+    assert_schema(&json!({"const": 1}), &["1.0"], &["1.5", "\"1\""])?;
+    assert_schema(
+        &json!({"enum": [[1, {"a": 2}]]}),
+        &["[1.0,{\"a\":2.0}]"],
+        &[],
+    )?;
+    assert_schema(
+        &json!({"const": [1, {"a": 2}]}),
+        &[],
+        &[
+            "[1]",
+            "[1,{\"b\":2}]",
+            "[1,{\"a\":2,\"b\":2}]",
+            "[1,{\"a\":3}]",
+        ],
+    )?;
+    assert_schema(
+        &json!({"uniqueItems": true}),
+        &["[9007199254740992,9007199254740993]"],
+        &["[1,1.0]", "[[{\"a\":1}],[{\"a\":1.0}]]"],
+    )?;
+    assert_schema(
+        &json!({"type": "integer"}),
+        &["-3", "18446744073709551615", "4503599627370495.0"],
+        &["9007199254740991.4", "4503599627370496.0", "1e20"],
     )
 }
 
@@ -1601,6 +1710,17 @@ fn a_contract_the_checker_cannot_apply_is_refused() -> TestResult {
 
 #[test]
 fn an_answer_description_the_checker_cannot_apply_is_refused() {
+    // A reference that leads back to itself without going into the value never ends.
+    for looped in [
+        json!({"$id": "urn:loop", "$ref": "urn:loop"}),
+        json!({"$id": "urn:loop", "allOf": [{"$ref": "urn:loop"}]}),
+        json!({"$id": "urn:loop", "if": {"not": {"$ref": "urn:loop"}}}),
+        json!({"$id": "urn:loop", "anyOf": [{"$ref": "urn:absent"}]}),
+    ] {
+        let mut contract = synthetic(&json!({"$ref": "urn:loop"}));
+        contract["components"]["schemas"]["loop"] = looped;
+        refused(&contract);
+    }
     let responses = |response: Value| {
         let mut contract = synthetic(&json!(true));
         contract["paths"]["/x"]["post"]["responses"] = json!({"200": response});
@@ -1661,7 +1781,18 @@ fn the_command_names_its_verdict_by_its_exit_code() -> TestResult {
     );
     assert_eq!(fs::read(&written)?, OUTCOME);
 
-    let cases: [(&[&str], i32, &str); 8] = [
+    let large = file("large.json", b"")?;
+    fs::File::options()
+        .write(true)
+        .open(&large)?
+        .set_len(MAX_TRANSCRIPT_BYTES as u64 + 2)?;
+
+    let cases: [(&[&str], i32, &str); 9] = [
+        (
+            &[&contract_file, &rules_file, &large, &written],
+            2,
+            "unavailable transcript-over-limit",
+        ),
         (&[], 3, "error arguments-invalid"),
         (
             &[&absent, &rules_file, &passing, &written],
