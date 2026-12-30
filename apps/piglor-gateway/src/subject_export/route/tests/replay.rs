@@ -96,7 +96,15 @@ fn with(mut body: Value, member: &str, value: &str) -> Value {
 }
 
 async fn replay(app: &Router, key: &str, body: &Value) -> Reply {
-    call(app, "POST", REPLAYS, Some(key), Some(body.to_string()), true).await
+    call(
+        app,
+        "POST",
+        REPLAYS,
+        Some(key),
+        Some(body.to_string()),
+        true,
+    )
+    .await
 }
 
 async fn read(app: &Router, id: &str) -> Reply {
@@ -243,7 +251,10 @@ async fn a_replay_the_export_cannot_serve_is_refused() {
     let busy = replay(app, "r-busy", &body).await;
     assert_eq!(
         answer(&busy),
-        (StatusCode::TOO_MANY_REQUESTS, json!("resource-limit-exceeded"))
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("resource-limit-exceeded")
+        )
     );
     assert_eq!(busy.headers.get(header::RETRY_AFTER), None);
     drop(slot);

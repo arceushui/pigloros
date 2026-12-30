@@ -273,9 +273,7 @@ impl Gateway {
     /// Run one Replay store operation on the store worker.
     async fn replay_command<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, ReplayErrorV1>
-            + Send
-            + 'static,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, ReplayErrorV1> + Send + 'static,
     ) -> Result<T, ReplayErrorV1> {
         self.store
             .run_on_host(operation)
@@ -373,9 +371,7 @@ impl Gateway {
                 self.counterfactual.wake_worker();
                 Ok((permit, committed))
             }
-            AdmittedV1::Retried(committed) => {
-                self.retried_replay(permit, acting, committed).await
-            }
+            AdmittedV1::Retried(committed) => self.retried_replay(permit, acting, committed).await,
             AdmittedV1::Stopped(stop) => Err(self.refuse_stopped(permit, stop).await.into()),
         }
     }
@@ -422,8 +418,7 @@ impl Gateway {
         let permit = self.unstopped(permit, stop).await?;
         let view = self
             .replay_command(move |host| {
-                read_replay(host, query)
-                    .map_err(|error| CounterfactualErrorV1::from(error).into())
+                read_replay(host, query).map_err(|error| CounterfactualErrorV1::from(error).into())
             })
             .await?;
         drop(permit);
