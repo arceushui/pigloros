@@ -710,6 +710,13 @@ fn routers(gateway: &Gateway) -> (Router, Router) {
     (router(state.clone()), spectator_router(state))
 }
 
+/// Stop the workers of a Gateway that has any.
+async fn stop_workers(workers: Option<Workers>) {
+    if let Some(workers) = workers {
+        workers.stop().await;
+    }
+}
+
 /// Send every exchange of a sub-case in order and record its observations.
 async fn exchange_all(
     (gateway, workers): (Gateway, Option<Workers>),
@@ -765,9 +772,7 @@ async fn exchange_all(
         run.matched &= observation == exchange.expect;
         observations.push(observation);
     }
-    if let Some(workers) = workers {
-        workers.stop().await;
-    }
+    stop_workers(workers).await;
     drop(gateway.shutdown().await);
     let mut record = Map::new();
     record.insert("id".to_owned(), Value::from(subcase.id.as_str()));
@@ -789,7 +794,7 @@ async fn exchange_all(
 mod tests {
     use super::{
         answer, bind_mode, compose, entity, fixture_principal, keyed_gateway, provision_phase,
-        settled, store_host, AnswerV2, ScratchStore, Slots, WAIT_LIMIT,
+        settled, stop_workers, store_host, AnswerV2, ScratchStore, Slots, WAIT_LIMIT,
     };
     use crate::subject::keyed_fixture::KeyedGatewayV1;
     use crate::subject::payload::{CaptureV2, CompositionV2, ExchangeV2};
@@ -916,7 +921,7 @@ mod tests {
             runtime,
         } = keyed_gateway().ok_or("the keyed composition is unavailable")?;
         let running = runtime.metrics().num_alive_tasks();
-        runtime.block_on(workers.stop());
+        runtime.block_on(stop_workers(Some(workers)));
         // Both workers end. A task leaves the count just after its handle resolves.
         let patience = Instant::now() + Duration::from_secs(10);
         while runtime.metrics().num_alive_tasks() + 2 > running

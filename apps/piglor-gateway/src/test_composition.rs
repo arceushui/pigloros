@@ -29,7 +29,6 @@ use crate::{
 };
 
 #[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub mod profiles;
 
 /// The resident key places of a test host, all in `directory`.
@@ -114,7 +113,11 @@ pub fn local_gateway_with_test_profiles(
 mod tests {
     use std::path::Path;
 
-    use super::{resident_paths_in, serve_with_test_resident_keys};
+    use pos_conformance::DeploymentScopeV1;
+
+    use super::{
+        profiles::provision_test_profiles, resident_paths_in, serve_with_test_resident_keys,
+    };
     use crate::local_erasure_composition::LocalErasureServeV1;
 
     #[test]
@@ -132,5 +135,12 @@ mod tests {
         let directory = Path::new("/nonexistent/test-host");
         let serve = serve_with_test_resident_keys(LocalErasureServeV1::closed(), directory);
         assert!(!serve.holds_resident_source());
+    }
+
+    #[test]
+    fn a_test_host_without_its_directory_gets_no_profiles() {
+        let directory = Path::new("/nonexistent/test-host");
+        let profiles = provision_test_profiles(directory, DeploymentScopeV1::Local, None);
+        assert!(profiles.is_none());
     }
 }
