@@ -400,12 +400,24 @@ fn a_request_must_name_a_served_operation() -> TestResult {
         ("GET", "/v1/nothing"),
         ("PUT", "/health"),
         ("GET", "/health/"),
-        ("GET", "/v1/replays/01JC0GATEWAYW9T1ME11NE0001"),
+        ("GET", "/v1/replays"),
         ("GET", "/v1/timelines//events"),
     ] {
         let one = exchange(method, target, None, "", ok());
         assert_eq!(verdict(vec![health(), one])?, (NOT_SERVED, 2), "{target}");
     }
+
+    // A draft operation is in the contract and is not served.
+    let draft = json!({
+        "components": {"schemas": {}},
+        "paths": {"/x": {"post": {"operationId": "x", "x-pigloros-status": "draft"}}},
+    });
+    let loaded = GatewayContractV1::parse(draft.to_string().as_bytes())
+        .map_err(TranscriptSetupErrorV1::code)?;
+    let one = exchange("POST", "/x", None, "{}", ok());
+    let bytes = transcript_value(vec![one]).to_string().into_bytes();
+    let result = check_bytes(&loaded, &rules_value(), &bytes)?;
+    assert_eq!(verdict_of(&result), (NOT_SERVED, 1));
     Ok(())
 }
 
