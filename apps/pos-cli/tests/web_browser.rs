@@ -423,6 +423,10 @@ fn bind(
             ledger_source: None,
             network_grants: BTreeSet::new(),
             listed_hosts: BTreeSet::new(),
+            bundle: (mode == GatewayModeProfileIdV1::AirGapped).then(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../piglor-gateway/tests/data/air_gapped_closure")
+            }),
         },
         host,
     )?)

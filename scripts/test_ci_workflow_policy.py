@@ -467,6 +467,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_package_web.py",
         },
         {
+            "name": "Test the Gateway package script",
+            "run": "python scripts/test_package_gateway.py",
+        },
+        {
             "name": "Test the clean-room command-line client",
             "run": (
                 'docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \\\n'

@@ -123,6 +123,7 @@ MODE_PROFILE_ROTATION_CHAINS = {
     "gateway-mode-air-gapped-v1": (
         "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5",
         "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb",
+        "09d0fc3872c49eb16de3260541d298292504b484b7e9dde442d8a31643957bd1",
     ),
     "gateway-mode-local-v1": (
         "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
