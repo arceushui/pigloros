@@ -235,9 +235,7 @@ fn in_private_state(test: &str, role: &str, isolated: bool, setup: &Path) -> Tes
         .args(["/bin/sh", "-c", PRIVATE_STATE, "sh"])
         .args([owner.uid().to_string(), owner.gid().to_string()]);
     if isolated {
-        command.arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh"),
-        );
+        command.arg(super::air_gapped_runner());
     }
     command
         .arg(std::env::current_exe()?)
