@@ -1,5 +1,6 @@
-//! The clean-room command-line client, run unchanged as its own process against the
-//! in-process Gateway in Local and in Air-Gapped mode.
+//! The clean-room command-line client against the in-process Gateway.
+//!
+//! It runs unchanged as its own process, in Local and in Air-Gapped mode.
 //!
 //! The client is code this project did not write. The Gateway runs in a child of the test,
 //! in a network namespace that holds only loopback. Each client command joins that
@@ -420,6 +421,9 @@ fn walkthrough(cli: &Cli) -> TestResult {
 ///
 /// # Errors
 /// The client could not be run or printed no such consent.
+///
+/// # Panics
+/// The host's health or mode is not the expected one.
 pub fn export_consent(cli: &Cli, mode: GatewayModeProfileIdV1) -> TestResult<String> {
     assert_eq!(cli.data(&["host", "health"])?["ok"], true);
     let session = cli.data(&["session", "show"])?;
