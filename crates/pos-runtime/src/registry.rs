@@ -82,6 +82,7 @@ mod fallback_swap;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod fallback_swap_tests;
+mod fold_catalogue;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod fold_tests;
@@ -119,6 +120,7 @@ pub use catalogue::{
     NoActionApproverV1, PluginRunInputsV1, EMPTY_CONFIGURATION_DETAILS_V1,
 };
 pub use fallback_swap::FallbackSwapRefusalV1;
+pub use fold_catalogue::HostFoldEntryV1;
 pub use human_admission::{
     HumanActionAdmissionErrorV1, HumanActionAdmissionV1, HumanActionReceiptV1,
 };
