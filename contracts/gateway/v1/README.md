@@ -666,10 +666,8 @@ cut.
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
 (`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
 `GET /v1/ensembles/{ensemble_id}` (`getEnsemble`) and `GET /v1/ensembles/{ensemble_id}/result`
-(`getEnsembleResult`) are served. `POST /v1/replays` (`createReplay`) and
-`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas
-are `x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of
-theirs authorizes anything yet. Each operation has its own grant, `fork.create` and `fork.read`,
+(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and `GET /v1/replays/{replay_id}`
+(`getReplay`) are served. Each operation has its own grant, `fork.create` and `fork.read`,
 `ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
 `replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation
 never authorizes another. Every operation is loopback-only. The acting entity is named in
@@ -798,9 +796,10 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   (one `404 not-found-or-unavailable`), the Intervention checks (`422 admission-rejected`), the
   consents (`403 consent-invalid` or `revoked`) and the commit under the quotas (`429`). An exact
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
-  no erasure-composition check and no Intervention check. The `bound_inputs` of a Fork or
-  ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
-  stored request, and `execution_profile`.
+  no erasure-composition check and no Intervention check; it checks the one consent of its source
+  export, and its receipt's `bound_inputs` are `manifest` and `execution_profile`. The
+  `bound_inputs` of a Fork or ensemble receipt are `preview`, the preview's `provenance.digest`,
+  `request`, the digest of the stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
   an installed EPF1 (strict tier). The recorded tier of the mode's recording profile is not served
   yet, `replay-v1` folds committed history only and every `live-*` profile is refused, all with
@@ -808,9 +807,9 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   registration and a composed World catalogue, and one read of the current trust policy must
   accept both its profile and the mode's live profile; anything else is
   `409 incompatible-profile`. The plan binds the EPF1 values and the trust policy of that read.
-  An exact retry depends on none of this. A Replay pairs `recorded-replay` with
-  `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
-  `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
+  An exact retry depends on none of this. A Replay is served only as `recorded-replay` with an
+  installed `replay-v1`; `profile-recomputation`, `cross-profile-conformance` and every other
+  pairing are `409 incompatible-profile`.
 - **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
   exists. A request lists them in `(effective_tick, ordinal)` order, and `ordinal` is contiguous
   from 0 within its effective Tick. `rationale` is optional and defaults to `gateway-intervention`.
@@ -856,9 +855,13 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   named model, artifacts and ExecutionProfile". An `incomplete` Fork's claim is weakened by the
   engine, a `degraded` resource never claims `exact`, and an ensemble's claim is
   `incompatible-profile` if any Fork's is and otherwise the weakest Fork claim.
-- **Replay.** `createReplay` names an export of the acting entity (`export_id`) and its current
-  manifest digest (`expected_manifest_digest`); an unknown or foreign export, or another digest,
-  is `404`. If the subject erased a source Timeline before the Replay runs it ends `failed` with
+- **Replay.** `createReplay` names an export of the acting entity (`export_id`), its current
+  manifest digest (`expected_manifest_digest`) and one `events` member (`timeline_id`); an unknown
+  or foreign export, another Timeline or another digest is `404`. The Gateway rebuilds the export
+  to check it, under the export build slot: a running build is a retryable `429`, and a rebuild
+  past its time limit a retryable `504`. A Timeline without a Replay record is
+  `409 artifact-missing`, an export of another release `409 incompatible-profile`, and a record
+  weaker than `minimum_replay_claim` `409 replay-claim-insufficient`. If the subject erased a source Timeline before the Replay runs it ends `failed` with
   `input-deleted`, and if the manifest changed for another reason, `input-changed`. A Replay of an
   unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and
   executes nothing.
@@ -1228,7 +1231,7 @@ Not every registered code is the `code` of an HTTP answer. `artifact-missing`,
 `artifact-untrusted` and `dependency-graph-incomplete` reach a client only as the `failure.code`
 of a Fork or an ensemble member (see the `fork-failed-artifact-missing`,
 `fork-failed-artifact-untrusted` and `ensemble-dependency-graph-incomplete` examples) or of a
-Draft Replay. The `evidence-mixed-fork-generation` and `erasure-repeat-required` examples show
+Replay. The `evidence-mixed-fork-generation` and `erasure-repeat-required` examples show
 those two problems.
 
 Every route of the loopback listener, unrouted paths included, first checks what the request
@@ -1419,7 +1422,7 @@ URL, and the description's revision label is not part of the wire contract. The 
 `unsupported-version-api-major`, `not-found-unrouted-path`, `unknown-required-schema-event-type`,
 `unsupported-version-legacy-event-type`, `scenario-room-unsupported-schema-version`,
 `decision-preview-incompatible-profile`, `decision-preview-profile-not-installed`,
-`draft-replay-incompatible-profile`, `preference-unsupported-schema-version`,
+`replay-incompatible-profile`, `preference-unsupported-schema-version`,
 `simulated-action-incompatible-profile`, `simulated-action-unsupported-version`,
 `action-live-profile-refused`, `simulated-action-live-profile-refused` and
 `compatible-unknown-optional-member-ignored` are the negotiation and unknown-member cases.

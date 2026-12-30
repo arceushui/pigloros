@@ -5680,6 +5680,407 @@
           }
         }
       }
+    },
+    "/v1/replays": {
+      "post": {
+        "operationId": "createReplay",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "replay"
+        ],
+        "description": "Admit a Replay of one Timeline of one export under the `replay.create` grant. Admission follows the order of `createFork` except that the erasure-composition check does not apply and there is no Intervention check. The export must be the acting entity's, `timeline_id` must be one of its `events` members and its current manifest digest must be `expected_manifest_digest`. A Replay of an unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and executes nothing.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateReplayRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Admitted for execution: the claim is recorded and a worker runs the rest. The receipt never claims that an Event committed. The original admission of an exact retry is answered with the same bytes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdmissionReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` (including a missing `Idempotency-Key`) or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: the export's consent is missing or revoked, also for an exact retry. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: an unknown or foreign export, a `timeline_id` that is not an `events` member of it, or an export whose current manifest digest differs from `expected_manifest_digest`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency-conflict`; `incompatible-profile` (the reproducibility class is not served, no EPF1 of `profile_id` is installed, the export was made by another release, or the host holds no key file); `artifact-missing` (the export holds no Replay record for the Timeline); or `replay-claim-insufficient`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: an exact retry of a request whose content its subject erased.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`invalid-request`: the request body is not `application/json`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: another export build holds the store-wide build slot (`export_builds_in_flight`), the store executor is saturated, the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds its maximum number of root Timelines.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent, in which case nothing is appended or recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, or the actor's key cannot be used now.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable` (retryable): rebuilding the export took longer than its time limit, or the store's deadline passed.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/replays/{replay_id}": {
+      "get": {
+        "operationId": "getReplay",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "replay"
+        ],
+        "description": "Observe a Replay under the `replay.read` grant, in the read order of `getFork`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReplayId"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Replay.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replay"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: identical for a missing resource and one that belongs to another Principal or actor; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the caller or the host reached its denial-record bound; retryable.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or read its store.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -11440,6 +11841,242 @@
           }
         },
         "unevaluatedProperties": false
+      },
+      "CreateReplayRequest": {
+        "$id": "urn:pigloros:gateway:v1:schema:create-replay-request",
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Replays one Timeline of one export of the acting entity. `export_id` names the export, `expected_manifest_digest` must equal that export's current `repro_manifest.digest` and `timeline_id` must be one of its `events` members; an unknown or foreign export, another Timeline or a different digest is `404 not-found-or-unavailable`. A Timeline whose record has a weaker ReplayClaim than `minimum_replay_claim` is `replay-claim-insufficient`. Only `recorded-replay` with `replay-v1` is served; `profile-recomputation` and `cross-profile-conformance` are `409 incompatible-profile`.",
+        "required": [
+          "export_id",
+          "expected_manifest_digest",
+          "timeline_id",
+          "reproducibility_class",
+          "profile_id",
+          "minimum_replay_claim"
+        ],
+        "properties": {
+          "export_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "expected_manifest_digest": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest"
+          },
+          "timeline_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "The `events` member of the export to replay."
+          },
+          "reproducibility_class": {
+            "enum": [
+              "recorded-replay",
+              "profile-recomputation",
+              "cross-profile-conformance"
+            ]
+          },
+          "profile_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:execution-profile-id"
+          },
+          "minimum_replay_claim": {
+            "$ref": "urn:pigloros:gateway:v1:schema:replay-claim",
+            "description": "The weakest claim the request accepts. `incompatible-profile` is not one and is `400`."
+          }
+        }
+      },
+      "Replay": {
+        "$id": "urn:pigloros:gateway:v1:schema:replay",
+        "type": "object",
+        "description": "One Replay: the execution-profile class and outcome with its ReplayClaim, an independent tuple. `admitted` is a running Replay; `complete` means a verification record was sealed, whatever its `verification_outcome`; `failed` means none could be sealed and `failure` names why. `verification_outcome` and `result_digest` are null unless the Replay is `complete` or `degraded`. A computational match never strengthens the claim. `verified-exact` with `exact-authoritative-with-redacted-views` is coherent (the authoritative outputs matched; views are redacted), but `verified-exact` is impossible once only structural or no artifact evidence remains or the profile is incompatible. A `degraded` Replay never claims `exact`. `replay_claim` is the claim of the Timeline's record while `admitted` or `failed`, and the verification record's once `complete`. A Replay whose source export's Timelines or request content the subject erased is `410 deleted`.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "degraded"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "replay_claim": {
+                  "not": {
+                    "const": "exact"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "replay_claim": {
+                  "enum": [
+                    "structural-only",
+                    "unverifiable-artifacts-missing",
+                    "incompatible-profile"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "verification_outcome": {
+                  "not": {
+                    "const": "verified-exact"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "admitted",
+                    "failed"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "verification_outcome": {
+                  "const": null
+                },
+                "result_digest": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "failure": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "failure": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "state",
+          "manifest_digest",
+          "reproducibility_class",
+          "verification_outcome",
+          "replay_claim",
+          "divergence_report_digest",
+          "result_digest",
+          "failure",
+          "export_id",
+          "timeline_id"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:replay"
+          },
+          "state": {
+            "allOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:lifecycle-state"
+              }
+            ],
+            "enum": [
+              "admitted",
+              "complete",
+              "failed",
+              "degraded"
+            ]
+          },
+          "manifest_digest": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "The digest of the source manifest the Replay was admitted against."
+          },
+          "reproducibility_class": {
+            "enum": [
+              "recorded-replay",
+              "profile-recomputation",
+              "cross-profile-conformance"
+            ]
+          },
+          "verification_outcome": {
+            "enum": [
+              null,
+              "verified-exact",
+              "diverged",
+              "invalid-manifest",
+              "unverifiable-artifacts-missing",
+              "incompatible-profile",
+              "resource-limit-exceeded"
+            ]
+          },
+          "replay_claim": {
+            "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+          },
+          "divergence_report_digest": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result_digest": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "export_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "The source export."
+          },
+          "timeline_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "The replayed Timeline of the export."
+          }
+        },
+        "unevaluatedProperties": false
       }
     },
     "parameters": {
@@ -11547,6 +12184,14 @@
       },
       "ForkId": {
         "name": "fork_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Ulid"
+        }
+      },
+      "ReplayId": {
+        "name": "replay_id",
         "in": "path",
         "required": true,
         "schema": {

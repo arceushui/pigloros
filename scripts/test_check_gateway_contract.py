@@ -80,6 +80,17 @@ def demoted(*operation_ids: str) -> dict:
     return document
 
 
+def drafted_replay() -> dict:
+    """The document with the Replay operations and schemas back to Draft."""
+    document = demoted("createReplay", "getReplay")
+    for path, method in ((REPLAYS, "post"), (f"{REPLAYS}/{{replay_id}}", "get")):
+        operation = document["paths"][path][method]
+        operation["description"] = f"Draft: {operation['description']}"
+    for name in ("CreateReplayRequest", "Replay"):
+        document["components"]["schemas"][name]["x-pigloros-maturity"] = "draft"
+    return document
+
+
 def drafted_evidence() -> dict:
     """The document with the preview evidence read back to Draft, its schema and limits too."""
     document = demoted("getPreviewEvidence")
@@ -280,8 +291,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         operation = self.operation(subject, "GET", f"/v1/timelines/{checker.SAMPLE_ULID}/events")
         self.assertTrue(checker.parameter_errors(operation, subject, "query", {"page": 1}))
 
-    def test_the_checked_in_contract_has_draft_families_and_limits(self) -> None:
-        subject = contract()
+    def test_a_draft_document_has_draft_operations_and_limits(self) -> None:
+        subject = contract(document=drafted_replay())
+        checker.check_description(subject)
         drafts = [
             op for op in subject.operations().values() if op["x-pigloros-status"] == "draft"
         ]
@@ -291,7 +303,7 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_a_served_exchange_cannot_reach_a_draft_operation(self) -> None:
         replay = f"/v1/replays/{checker.SAMPLE_ULID}"
         with self.assertRaisesRegex(checker.ContractError, "Draft operation getReplay"):
-            contract().operation_for("GET", replay)
+            contract(document=drafted_replay()).operation_for("GET", replay)
         exchange = {
             "router": "loopback",
             "method": "GET",
@@ -302,7 +314,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "draft.json").write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaisesRegex(checker.ContractError, "Draft operation"):
-                checker.check_fixtures(contract(), Path(directory))
+                checker.check_fixtures(contract(document=drafted_replay()), Path(directory))
 
     def test_a_draft_operation_without_an_example_is_rejected(self) -> None:
         examples = [
@@ -311,7 +323,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             if item["operation_id"] != "getReplay"
         ]
         with self.assertRaisesRegex(checker.ContractError, "getReplay has no golden example"):
-            checker.check_examples(contract(), examples)
+            checker.check_examples(contract(document=drafted_replay()), examples)
 
     def test_a_draft_family_without_a_fail_closed_example_is_rejected(self) -> None:
         examples = [
@@ -321,10 +333,10 @@ class CheckGatewayContractTest(unittest.TestCase):
             or item["response"]["status"] < 400
         ]
         with self.assertRaisesRegex(checker.ContractError, "family replay"):
-            checker.check_examples(contract(), examples)
+            checker.check_examples(contract(document=drafted_replay()), examples)
 
     def test_a_draft_mutation_without_an_idempotency_key_is_rejected(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         document["paths"][REPLAYS]["post"]["parameters"] = []
         with self.assertRaisesRegex(checker.ContractError, "requires Idempotency-Key"):
             checker.check_description(contract(document=document))
@@ -337,15 +349,15 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_description(contract(document=document))
 
     def test_a_draft_operation_must_be_structurally_draft(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         document["paths"][REPLAYS]["post"]["x-pigloros-owner"] = "internal-ticket"
         with self.assertRaisesRegex(checker.ContractError, "exposes internal ticket ownership"):
             checker.check_description(contract(document=document))
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         document["paths"][REPLAYS]["post"]["description"] = "Admit a Replay."
         with self.assertRaisesRegex(checker.ContractError, "does not start with Draft"):
             checker.check_description(contract(document=document))
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         document["paths"][REPLAYS]["post"]["tags"] = []
         with self.assertRaisesRegex(checker.ContractError, "one family tag"):
             checker.check_description(contract(document=document))
@@ -357,7 +369,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_description(contract(document=document))
 
     def test_a_draft_read_answers_an_enveloped_resource(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
         answer = replay["responses"]["200"]["content"]
         answer["application/json"]["schema"] = {
@@ -367,7 +379,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_description(contract(document=document))
 
     def test_a_served_operation_reaching_a_draft_schema_is_rejected(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         answer = document["paths"]["/health"]["get"]["responses"]["200"]["content"]
         answer["application/json"]["schema"] = {
             "$ref": "#/components/schemas/Replay"
@@ -376,7 +388,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_description(contract(document=document))
 
     def test_a_draft_operation_reaching_an_unmarked_schema_is_rejected(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         del document["components"]["schemas"]["CreateReplayRequest"]["x-pigloros-maturity"]
         with self.assertRaisesRegex(checker.ContractError, "neither Draft nor served"):
             checker.check_description(contract(document=document))
@@ -433,7 +445,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         ]
         with self.assertRaisesRegex(checker.ContractError, "unbounded string"):
             checker.check_description(contract(document=document))
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         schemas = document["components"]["schemas"]
         schemas["Replay"]["properties"]["labels"] = {
             "type": "object",
@@ -785,7 +797,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         subject = contract()
         for name, schema_name in (
             ("ensemble-complete", "Ensemble"),
-            ("draft-replay-degraded", "Replay"),
+            ("replay-degraded", "Replay"),
             ("export-exported", "Export"),
         ):
             body = example(name)["response"]["body"]
@@ -798,7 +810,7 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_a_replay_without_full_evidence_is_never_verified_exact(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/Replay"}
-        replay = example("draft-replay-degraded")["response"]["body"]
+        replay = example("replay-degraded")["response"]["body"]
         self.assertEqual(subject.schema_errors(replay, schema), [])
         for claim in ("structural-only", "unverifiable-artifacts-missing", "incompatible-profile"):
             self.assertTrue(subject.schema_errors({**replay, "replay_claim": claim}, schema))
@@ -1258,7 +1270,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         del reactions["items"]["properties"]["seq"]["maximum"]
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
         replay["parameters"].append(
             {
@@ -1294,7 +1306,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         )
 
     def test_a_draft_creation_answers_a_closed_or_enveloped_body(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = drafted_replay()
         document["paths"][REPLAYS]["post"]["responses"]["201"] = {
             "description": "A synthetic creation answer: no Draft operation answers 201.",
             "content": {
@@ -1713,21 +1725,24 @@ class CheckGatewayContractTest(unittest.TestCase):
                 item["response"]["body"]["head"] = -1
         with self.assertRaisesRegex(checker.ContractError, "response invalid"):
             checker.check_compatibility(contract(), frozen=broken)
-        drafted = frozen + [("draft.json", example("draft-replay-degraded"))]
+        unserved = {**example("replay-degraded"), "operation_id": "describeReplay"}
+        drafted = frozen + [("draft.json", unserved)]
         with self.assertRaisesRegex(checker.ContractError, "no served operation"):
             checker.check_compatibility(contract(), frozen=drafted)
         with self.assertRaisesRegex(checker.ContractError, "no frozen compatibility examples"):
             checker.check_compatibility(contract(), frozen=[])
 
     def test_a_promoted_operation_must_be_frozen_and_freezing_only_appends(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
-        replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
-        replay["x-pigloros-status"] = "served"
-        self.assert_breaking(
-            document, "GET /v1/replays/{replay_id}: a served operation is not frozen"
-        )
-        promoted = contract(document=document)
-        baseline = checker.load(checker.BASELINE)
+        promoted = contract()
+        current = checker.load(checker.BASELINE)
+        baseline = copy.deepcopy(current)
+        del baseline["paths"]["/v1/replays/{replay_id}"]
+        del baseline["components"]["schemas"]["Replay"]
+        with self.assertRaisesRegex(
+            checker.ContractError,
+            "GET /v1/replays/{replay_id}: a served operation is not frozen".replace("{", r"\{"),
+        ):
+            checker.check_compatibility(promoted, baseline=baseline)
         frozen = checker.freeze(promoted, baseline)
         self.assertEqual(frozen["paths"]["/v1/replays/{replay_id}"]["get"]["operationId"],
                          "getReplay")
@@ -1741,9 +1756,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         fresh = self.with_the_frozen_export_include(checker.freeze(contract(), None))
         self.assertEqual(
             without_nonsemantic_contract_metadata(fresh),
-            without_nonsemantic_contract_metadata(baseline),
+            without_nonsemantic_contract_metadata(current),
         )
-        self.assertEqual(checker.freeze(contract(), baseline), baseline)
+        self.assertEqual(checker.freeze(contract(), current), current)
 
     def test_freezing_merges_optional_additions_into_frozen_entries(self) -> None:
         document = copy.deepcopy(DOCUMENT)
@@ -2049,7 +2064,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         dropped["page_items"]["enforced_by"]["schema"].remove(served_path)
         with self.assertRaisesRegex(checker.ContractError, "keyword was dropped"):
             checker.check_frozen_limits(frozen, dropped, prefixes)
-        draft_path = "/components/schemas/Replay/properties/state/maxItems"
+        draft_path = "/components/schemas/Unserved/properties/state/maxItems"
         was_draft = copy.deepcopy(frozen)
         was_draft["page_items"]["enforced_by"]["schema"].append(draft_path)
         checker.check_frozen_limits(was_draft, current, prefixes)

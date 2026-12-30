@@ -22,6 +22,8 @@
     "export.create",
     "export.read",
     "export.member.read",
+    "replay.create",
+    "replay.read",
     "consent.revoke",
     "erasure.request",
     "erasure.read"
