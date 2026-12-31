@@ -88,9 +88,9 @@ const SEED: &str = "040404040404040404040404040404040404040404040404040404040404
 /// The society of the command-line client's Scenario Room.
 const SOCIETY: &str = "01JC0GATEWAYW90S0C1ETY0001";
 /// Starts the line on which a child says where its Gateway is.
-pub const SERVING: &str = "launch path gateway: ";
+pub(super) const SERVING: &str = "launch path gateway: ";
 /// Starts the line on which a child gives its transcript.
-pub const TRANSCRIPT: &str = "launch path transcript: ";
+pub(super) const TRANSCRIPT: &str = "launch path transcript: ";
 /// The seed of the key that signs the consent grants.
 const GRANT_SIGNER_SEED: [u8; 32] = [0x66; 32];
 /// The key under which the resident key file is written.
@@ -398,7 +398,7 @@ fn in_private_state(test: &str, role: &str, isolated: bool, setup: &Path) -> Tes
 }
 
 /// The value on the next line of `output` that `marker` starts.
-pub fn announced(output: &mut impl BufRead, marker: &str) -> TestResult<Value> {
+pub(super) fn announced(output: &mut impl BufRead, marker: &str) -> TestResult<Value> {
     // What a child that fails says on its standard output ends up in the error.
     let mut read = String::new();
     loop {
@@ -412,7 +412,7 @@ pub fn announced(output: &mut impl BufRead, marker: &str) -> TestResult<Value> {
     }
 }
 
-pub fn announce(marker: &str, value: &Value) -> TestResult {
+pub(super) fn announce(marker: &str, value: &Value) -> TestResult {
     let mut output = std::io::stdout();
     writeln!(output, "\n{marker}{value}")?;
     output.flush()?;
@@ -420,7 +420,7 @@ pub fn announce(marker: &str, value: &Value) -> TestResult {
 }
 
 /// A child of the test that runs the host of one client, and what it says.
-pub struct Running {
+pub(super) struct Running {
     child: Child,
     pub(super) output: BufReader<ChildStdout>,
 }
@@ -482,7 +482,7 @@ fn text(value: &Value) -> TestResult<&str> {
 }
 
 /// `ID:REVISION:DIGEST` of a revision the client just made.
-pub fn reference(made: &Value, digest: &Value) -> TestResult<String> {
+pub(super) fn reference(made: &Value, digest: &Value) -> TestResult<String> {
     let id = text(&made["id"])?;
     Ok(format!("{id}:{}:{}", made["revision"], text(digest)?))
 }
@@ -503,7 +503,7 @@ fn drive_the_command_line(mode: GatewayModeProfileIdV1, host: &ServedHost) -> Te
 }
 
 /// The profile both clients ask for.
-pub const fn profile(mode: GatewayModeProfileIdV1) -> &'static str {
+pub(super) const fn profile(mode: GatewayModeProfileIdV1) -> &'static str {
     match mode {
         GatewayModeProfileIdV1::Local => "deterministic-local-v1",
         GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",

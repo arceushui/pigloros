@@ -20,7 +20,7 @@ pub mod cdp;
 #[path = "web_client/clean_room.rs"]
 pub mod clean_room;
 #[path = "web_client/comparison.rs"]
-mod comparison;
+pub mod comparison;
 #[path = "web_client/failures.rs"]
 mod failures;
 #[path = "web_client/journey.rs"]
@@ -28,7 +28,7 @@ mod journey;
 #[path = "web_client/late.rs"]
 mod late;
 #[path = "web_client/launch_path.rs"]
-mod launch_path;
+pub mod launch_path;
 #[path = "web_client/rules.rs"]
 pub mod rules;
 #[path = "web_client/sources.rs"]
