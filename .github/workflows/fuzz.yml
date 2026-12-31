@@ -12,6 +12,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/fuzz.yml
+      - scripts/install-pinned-tool.sh
   schedule:
     - cron: 31 2 * * *
   workflow_dispatch:
@@ -21,7 +22,6 @@ permissions:
 
 env:
   RUSTUP_AUTO_INSTALL: "0"
-  CARGO_FUZZ_VERSION: 0.13.2
 
 concurrency:
   group: fuzz-${{ github.workflow }}-${{ github.ref }}
@@ -42,9 +42,11 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny
+          fallback: none
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-shear
+          fallback: none
       - name: Validate isolated fuzz workspace
         working-directory: fuzz
         run: |
@@ -78,9 +80,7 @@ jobs:
           toolchain: nightly-2026-07-01
           components: rust-src
       - name: Install pinned cargo-fuzz
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-fuzz@${{ env.CARGO_FUZZ_VERSION }}
+        run: bash scripts/install-pinned-tool.sh cargo-fuzz
       - name: Run ${{ matrix.target }}
         working-directory: fuzz
         run: |
