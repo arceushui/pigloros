@@ -329,9 +329,7 @@ fn restore_quota(
         });
         Ok::<_, Infallible>(ended.unwrap_or_default())
     });
-    for claim_event_id in written {
-        quota.result_written(claim_event_id);
-    }
+    quota.results_written(&written);
 }
 
 /// Whether the claim wrote its Ensemble result; not when it does not read, so

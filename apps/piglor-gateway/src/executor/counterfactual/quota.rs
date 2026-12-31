@@ -271,6 +271,13 @@ impl CounterfactualQuotaV1 {
         }
     }
 
+    /// [`Self::result_written`] for each of the claims.
+    pub(crate) fn results_written(&mut self, claim_event_ids: &[Ulid]) {
+        for claim_event_id in claim_event_ids {
+            self.result_written(*claim_event_id);
+        }
+    }
+
     /// Record that a claim got its terminal marker.
     pub fn claim_ended(&mut self, claim_event_id: Ulid) {
         if let Some(claim) = self.claims.get_mut(&claim_event_id) {
