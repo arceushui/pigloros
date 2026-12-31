@@ -2292,7 +2292,7 @@ struct SealedPort {
 }
 
 impl SealedPort {
-    fn generation_only(scope: DependencyReadScopeV1) -> Result<(), StoreError> {
+    const fn generation_only(scope: DependencyReadScopeV1) -> Result<(), StoreError> {
         match scope {
             DependencyReadScopeV1::ParentPrefix { .. } => Err(StoreError::CorruptState),
             DependencyReadScopeV1::ForkGeneration(_) => Ok(()),

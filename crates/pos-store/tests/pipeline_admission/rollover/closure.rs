@@ -41,7 +41,12 @@ fn sealed<B: Segmented>(
     ok(store.read_sealed_prefix(timeline, through_tick, digests))
 }
 
-fn entry(timeline: TimelineId, cut_tick: u64, seal: Hash, chain: Hash) -> PrefixCommitmentEntryV1 {
+const fn entry(
+    timeline: TimelineId,
+    cut_tick: u64,
+    seal: Hash,
+    chain: Hash,
+) -> PrefixCommitmentEntryV1 {
     PrefixCommitmentEntryV1 {
         timeline_id: timeline,
         cut_tick,
@@ -62,7 +67,7 @@ fn root(
     }
 }
 
-fn digest_of(node: &DependencyNodeRecordV1) -> Hash {
+const fn digest_of(node: &DependencyNodeRecordV1) -> Hash {
     node.coordinate().artifact_digest()
 }
 
