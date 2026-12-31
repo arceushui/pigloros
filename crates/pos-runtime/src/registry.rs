@@ -8407,43 +8407,43 @@ mod tests {
         ));
     }
 
+    struct SubscribedEventDriver {
+        subscriptions: Vec<Kind>,
+        observed: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Driver for SubscribedEventDriver {
+        fn name(&self) -> &'static str {
+            "event-filter"
+        }
+
+        fn event_subscriptions(&self) -> &[Kind] {
+            &self.subscriptions
+        }
+
+        fn step(
+            &mut self,
+            _: TimelineId,
+            observations: ObservationView<'_>,
+        ) -> Result<StepOutput, RuntimeError> {
+            self.observed.lock().test_ok().extend(
+                observations
+                    .events()
+                    .iter()
+                    .map(|event| event.event_type.as_str().to_owned()),
+            );
+            Ok(StepOutput::empty())
+        }
+
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
+    }
+
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn selected_driver_never_receives_gateway_owned_consent_events() {
-        struct EventDriver {
-            subscriptions: Vec<Kind>,
-            observed: Arc<Mutex<Vec<String>>>,
-        }
-
-        impl Driver for EventDriver {
-            fn name(&self) -> &'static str {
-                "event-filter"
-            }
-
-            fn event_subscriptions(&self) -> &[Kind] {
-                &self.subscriptions
-            }
-
-            fn step(
-                &mut self,
-                _: TimelineId,
-                observations: ObservationView<'_>,
-            ) -> Result<StepOutput, RuntimeError> {
-                self.observed.lock().test_ok().extend(
-                    observations
-                        .events()
-                        .iter()
-                        .map(|event| event.event_type.as_str().to_owned()),
-                );
-                Ok(StepOutput::empty())
-            }
-
-            #[cfg_attr(coverage_nightly, coverage(off))]
-            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
-                None
-            }
-        }
-
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut registry = gated_registry();
         let plugin_id = PluginId::new();
@@ -8463,7 +8463,7 @@ mod tests {
                 version: "0.1.0".to_owned(),
                 owned_event_types: Vec::new(),
                 from_plugin: false,
-                driver: Some(Box::new(EventDriver {
+                driver: Some(Box::new(SubscribedEventDriver {
                     subscriptions: subscriptions.clone(),
                     observed: Arc::clone(&observed),
                 })),
