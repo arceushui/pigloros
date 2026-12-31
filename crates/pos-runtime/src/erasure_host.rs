@@ -7936,13 +7936,6 @@ mod tests {
             pos_core::FactualPrefixReadPortV1::last_step_node(&self.inner, timeline, owner)
         }
 
-        fn factual_set_counts(
-            &self,
-            timeline: TimelineId,
-        ) -> Result<pos_core::RecordedSetCountsV1, CoreError> {
-            pos_core::FactualPrefixReadPortV1::factual_set_counts(&self.inner, timeline)
-        }
-
         fn next_factual_segment(
             &self,
             timeline: TimelineId,
@@ -10769,7 +10762,7 @@ mod tests {
         assert!(bound[1].is_none());
         let owner = FactualOwnerIdV1::new(owner_name);
         assert_eq!(store.last_step_node(timeline, &owner)?, Some(step));
-        let counts = store.factual_set_counts(timeline)?;
+        let counts = store.next_factual_segment(timeline)?.open_counts;
         assert_eq!(counts.nodes, 1);
         Ok(())
     }

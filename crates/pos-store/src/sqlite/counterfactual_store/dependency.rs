@@ -3108,19 +3108,6 @@ impl SqliteStore {
     ) -> Result<FactualFoldWindowV1, CoreError> {
         self.read_factual(timeline, |read, path| fold_window_at(read, path, range))
     }
-
-    /// The stored counts of the open segment of the Timeline's own prefix
-    /// set. It needs the
-    /// visibility and the authorization of the whole ancestry, but not the
-    /// segments, which the counts ignore.
-    fn read_prefix_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.read_fenced(timeline, |held| {
-            let chain = held.factual_chain(timeline);
-            chain
-                .and_then(|_| require_schema(&held.conn))
-                .and_then(|()| prefix_counts(&held.conn, timeline))
-        })
-    }
 }
 
 impl FactualPrefixReadPortV1 for SqliteStore {
@@ -3157,10 +3144,6 @@ impl FactualPrefixReadPortV1 for SqliteStore {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         self.read_factual(timeline, |read, path| last_step(read, path, owner))
-    }
-
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.read_prefix_counts(timeline)
     }
 
     fn next_factual_segment(

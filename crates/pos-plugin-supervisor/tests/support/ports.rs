@@ -81,13 +81,6 @@ impl FactualPrefixReadPortV1 for LostPort<'_> {
         self.0.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
-    }
-
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -178,13 +171,6 @@ impl FactualPrefixReadPortV1 for FailingPort<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, pos_core::CoreError> {
         self.0.last_step_node(timeline, owner)
-    }
-
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
     }
 
     fn next_factual_segment(
@@ -301,13 +287,6 @@ impl FactualPrefixReadPortV1 for StampedPort<'_> {
         self.db.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.db.factual_set_counts(timeline)
-    }
-
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -422,13 +401,6 @@ impl FactualPrefixReadPortV1 for RefusingPort<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, pos_core::CoreError> {
         self.db.last_step_node(timeline, owner)
-    }
-
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.db.factual_set_counts(timeline)
     }
 
     fn next_factual_segment(

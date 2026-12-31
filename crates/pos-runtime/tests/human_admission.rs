@@ -485,14 +485,6 @@ impl pos_core::FactualPrefixReadPortV1 for LostOutcomePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -607,14 +599,6 @@ impl pos_core::FactualPrefixReadPortV1 for ForgetfulLookupPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.store.factual_set_counts(timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -719,14 +703,6 @@ impl pos_core::FactualPrefixReadPortV1 for UnavailablePort {
         _: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, pos_core::CoreError> {
         Ok(None)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        _: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        Ok(pos_core::RecordedSetCountsV1::default())
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -998,11 +974,6 @@ impl pos_core::FactualPrefixReadPortV1 for SetCountsPort<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, CoreError> {
         self.inner.last_step_node(timeline, owner)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.counts)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]

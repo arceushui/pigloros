@@ -474,13 +474,6 @@ impl pos_core::FactualPrefixReadPortV1 for LostOutcomePort<'_> {
         self.0.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
-    }
-
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -574,13 +567,6 @@ impl pos_core::FactualPrefixReadPortV1 for FailingWritePort<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, pos_core::CoreError> {
         self.0.last_step_node(timeline, owner)
-    }
-
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
     }
 
     fn next_factual_segment(
@@ -683,13 +669,6 @@ impl pos_core::FactualPrefixReadPortV1 for RecordingPort {
         _: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, pos_core::CoreError> {
         Ok(None)
-    }
-
-    fn factual_set_counts(
-        &self,
-        _: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        Ok(pos_core::RecordedSetCountsV1::default())
     }
 
     fn next_factual_segment(

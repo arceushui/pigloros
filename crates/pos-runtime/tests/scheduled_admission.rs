@@ -822,14 +822,6 @@ impl FactualPrefixReadPortV1 for LostOutcomePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.inner.factual_set_counts(timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -1372,14 +1364,6 @@ impl FactualPrefixReadPortV1 for FenceRejectingPorts<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        FactualPrefixReadPortV1::factual_set_counts(&*self.inner, timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -1916,14 +1900,6 @@ impl FactualPrefixReadPortV1 for DigestRecordingPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.inner.factual_set_counts(timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -2434,11 +2410,6 @@ impl FactualPrefixReadPortV1 for CountsPorts<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, CoreError> {
         self.inner.last_step_node(timeline, owner)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.counts)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -4491,7 +4462,7 @@ fn forwarded_events_are_recorded_once_as_ingress_nodes_on_both_adapters() {
 
         // The snapshot, three ingress nodes, the step node, the one output, and
         // the fold checkpoint node over the three Events (ADR-064 R4.2).
-        let counts = ok(store.factual_set_counts(host.timeline));
+        let counts = ok(store.next_factual_segment(host.timeline)).open_counts;
         assert_eq!(counts.nodes, declared_nodes(&basis).len(), "{name}");
         assert_eq!(counts.nodes, 7, "{name}");
         let seqs = [1, 2, 3, 4].map(Seq::from_u64);
@@ -4511,7 +4482,7 @@ fn forwarded_events_are_recorded_once_as_ingress_nodes_on_both_adapters() {
         let cut = all_at(5, &latest);
         let next = pass_basis(&host, &mut registry, store.as_mut(), &cut, 2);
         assert_eq!(bound_seqs(&next), [5], "{name}");
-        let after = ok(store.factual_set_counts(host.timeline));
+        let after = ok(store.next_factual_segment(host.timeline)).open_counts;
         assert_eq!(
             after.nodes,
             counts.nodes + declared_nodes(&next).len(),
@@ -4545,7 +4516,7 @@ fn a_restored_history_node_is_recorded_once_on_both_adapters() {
         let cut = due_at(4, &latest, BOTH_DUE_NS);
         let later = pass_basis(&host, &mut registry, store.as_mut(), &cut, 3);
         assert_eq!(count_owned_by(&later, HISTORY), 0, "{name}");
-        let recorded = ok(store.factual_set_counts(host.timeline));
+        let recorded = ok(store.next_factual_segment(host.timeline)).open_counts;
         let declared = declared_nodes(&basis).len() + declared_nodes(&later).len();
         assert_eq!(recorded.nodes, declared, "{name}");
     }
@@ -4746,11 +4717,6 @@ impl FactualPrefixReadPortV1 for FoldProbePort<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         self.inner.last_step_node(timeline, owner)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.inner.factual_set_counts(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -5428,9 +5394,9 @@ fn each_restart_adds_one_history_node_and_one_edge_to_the_store_on_both_adapters
         let host = Host::prepare(store.as_mut(), 1_000);
         let (mut nodes, mut edges) = (0, 0);
         for restart in 1..=RESTARTS {
-            let before = ok(store.factual_set_counts(host.timeline));
+            let before = ok(store.next_factual_segment(host.timeline)).open_counts;
             let basis = restart_and_step(&host, store.as_mut(), restart);
-            let after = ok(store.factual_set_counts(host.timeline));
+            let after = ok(store.next_factual_segment(host.timeline)).open_counts;
             assert_eq!(basis.dependencies().tick(), u64::from(restart), "{name}");
             let declared = basis.dependencies().record();
             assert_eq!(after.nodes, before.nodes + declared.nodes().len(), "{name}");
@@ -5494,10 +5460,10 @@ fn a_typical_tick_costs_17_nodes_and_61_edges_one_edge_more_than_the_r4_baseline
         for key in 1..=4_u8 {
             let events = committed_events(store.as_ref(), host.timeline);
             let through = ok(u64::try_from(events.len()));
-            let before = ok(store.factual_set_counts(host.timeline));
+            let before = ok(store.next_factual_segment(host.timeline)).open_counts;
             let cut = all_at(through, &events);
             let basis = pass_basis(&host, &mut registry, store.as_mut(), &cut, key);
-            let after = ok(store.factual_set_counts(host.timeline));
+            let after = ok(store.next_factual_segment(host.timeline)).open_counts;
             costs.push((after.nodes - before.nodes, after.edges - before.edges));
             assert_eq!(count_owned_by(&basis, PREFIX), 1, "{name}");
             assert_eq!(edges_into(&basis, PREFIX), 1, "{name}");

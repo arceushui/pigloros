@@ -78,14 +78,6 @@ macro_rules! forward_factual_prefix_reads {
                 reads.last_step_node(timeline, owner)
             }
 
-            fn factual_set_counts(
-                &self,
-                timeline: pos_core::TimelineId,
-            ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-                let reads = crate::FactualReadsV1::factual_reads(&self.$field);
-                reads.factual_set_counts(timeline)
-            }
-
             fn next_factual_segment(
                 &self,
                 timeline: pos_core::TimelineId,
@@ -358,14 +350,6 @@ impl pos_core::FactualPrefixReadPortV1 for HostedExperimentStore {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, CoreError> {
         self.with_admission(|store| store.last_step_node(timeline, owner))
-            .and_then(std::convert::identity)
-    }
-
-    fn factual_set_counts(
-        &self,
-        timeline: TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, CoreError> {
-        self.with_admission(|store| store.factual_set_counts(timeline))
             .and_then(std::convert::identity)
     }
 
@@ -1114,7 +1098,7 @@ mod host_store_tests {
         let owner = FactualOwnerIdV1::new("driver.absent".to_owned());
         assert!(store.last_step_node(timeline, &owner)?.is_none());
         assert_eq!(
-            store.factual_set_counts(timeline)?,
+            store.next_factual_segment(timeline)?.open_counts,
             pos_core::RecordedSetCountsV1::default()
         );
         assert!(store.fold_cursor(timeline)?.is_none());

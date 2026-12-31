@@ -111,8 +111,8 @@ impl LocalScheduledAdmissionHostV1 {
     /// It also refuses every pass on a Timeline whose recorded dependency set
     /// cannot take one more worst-case Tick and cannot open another segment,
     /// before any Driver steps and whether or not the pass would stage a
-    /// draft (ADR-064 Revision 3, R3.10). Nothing is staged then, so the
-    /// session stays healthy. A Timeline that can roll over is not refused.
+    /// draft. Nothing is staged then, so the session stays healthy. A Timeline
+    /// that can roll over is not refused.
     ///
     /// # Errors
     /// Returns [`RuntimeError::DependencyDeclaration`] at the reserve threshold

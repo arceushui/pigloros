@@ -809,7 +809,7 @@ mod tests {
             assert!(ok(store.read(timeline, SeqRange::all())).is_empty());
             assert_eq!(ok(store.pipeline_admission_fence(timeline)), Some(fence));
             assert!(store.pipeline_admission_receipts.is_empty());
-            assert_eq!(ok(store.factual_set_counts(timeline)), full);
+            assert_eq!(ok(store.next_factual_segment(timeline)).open_counts, full);
         }
     }
 }

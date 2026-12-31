@@ -2463,14 +2463,6 @@ pub trait FactualPrefixReadPortV1 {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
 
-    /// Return the recorded counts the Timeline's next Tick is taken against:
-    /// its open segment's, or, on a Timeline a community profile binds, those
-    /// of every segment and of the inherited prefix.
-    ///
-    /// # Errors
-    /// Returns the store's error.
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError>;
-
     /// Return the segment the Timeline's next committing Tick declares, with
     /// the counts it is taken against, at one read point.
     ///

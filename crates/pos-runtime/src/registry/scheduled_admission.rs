@@ -198,8 +198,7 @@ impl PluginRegistry {
     /// Build the basis of a prepared pass, or `None` for an empty pass.
     ///
     /// The segment read is the builder's first port read and is skipped for
-    /// an empty pass, which builds no record and makes no store call (ADR-064
-    /// R3.8.1).
+    /// an empty pass, which builds no record and makes no store call.
     fn scheduled_basis(
         &self,
         port: &dyn FactualAdmissionPortV1,

@@ -1286,10 +1286,6 @@ impl FactualPrefixReadPortV1 for FakeStore {
         Ok(self.steps.get(owner.as_str()).cloned())
     }
 
-    fn factual_set_counts(&self, _timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.counts)
-    }
-
     fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
         Ok(FactualNextSegmentV1 {
             open_counts: self.counts,
@@ -1458,7 +1454,7 @@ fn the_reference_store_resolves_nodes_in_request_order() {
     assert_eq!(step.map(|node| node.coordinate().output_ordinal()), Some(0));
     let unknown = FactualOwnerIdV1::new(OWNER_B.to_owned());
     assert!(ok(store.last_step_node(timeline(), &unknown)).is_none());
-    let counts = ok(store.factual_set_counts(timeline()));
+    let counts = ok(store.next_factual_segment(timeline())).open_counts;
     assert_eq!(counts.nodes, 9);
     assert_eq!(ensure_factual_set_headroom(counts), Ok(()));
 }

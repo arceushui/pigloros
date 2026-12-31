@@ -372,9 +372,18 @@ fn f7_set_counts_cover_only_the_timelines_own_set() {
         inputs: 0,
     };
 
-    assert_eq!(ok(store.factual_set_counts(lineage.root)), counts(10));
-    assert_eq!(ok(store.factual_set_counts(lineage.mid)), counts(2));
-    assert_eq!(ok(store.factual_set_counts(lineage.deep)), counts(0));
+    assert_eq!(
+        ok(store.next_factual_segment(lineage.root)).open_counts,
+        counts(10)
+    );
+    assert_eq!(
+        ok(store.next_factual_segment(lineage.mid)).open_counts,
+        counts(2)
+    );
+    assert_eq!(
+        ok(store.next_factual_segment(lineage.deep)).open_counts,
+        counts(0)
+    );
 }
 
 /// Seeded Ticks write no fold-head row (only a pipeline commit of a scheduled
@@ -607,7 +616,7 @@ fn f9_missing_and_deleted_timelines_are_not_found() {
     assert_ok(store.delete_timeline(deep));
     assert_ok(store.delete_timeline(mid));
     assert!(matches!(
-        err(store.factual_set_counts(mid)),
+        err(store.next_factual_segment(mid)),
         CoreError::TimelineNotFound(_)
     ));
     assert_eq!(head_of(store, root), head(3, 8));
@@ -635,7 +644,7 @@ fn f9_factual_reads_fail_closed_without_a_gate_or_past_a_blocked_ancestor() {
         assert!(store.last_committed_factual_tick(timeline).is_err());
         assert!(store.nodes_for_committed_events(timeline, &seqs).is_err());
         assert!(store.last_step_node(timeline, &step).is_err());
-        assert!(store.factual_set_counts(timeline).is_err());
+        assert!(store.next_factual_segment(timeline).is_err());
         assert!(store.fold_cursor(timeline).is_err());
         assert!(store.fold_window(timeline, Seq::ZERO, seqs[0]).is_err());
     }
@@ -648,7 +657,7 @@ fn f9_factual_reads_fail_closed_without_a_gate_or_past_a_blocked_ancestor() {
         CoreError::ErasureContainmentUnavailable
     ));
     assert!(matches!(
-        err(ungated.factual_set_counts(root)),
+        err(ungated.next_factual_segment(root)),
         CoreError::ErasureContainmentUnavailable
     ));
 }

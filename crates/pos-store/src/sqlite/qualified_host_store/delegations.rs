@@ -33,9 +33,8 @@ use pos_core::{
     KeyIdentityV1, KeyRegistryStateV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1,
     PipelineAdmissionBasisV1, PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1,
     PipelineOutcomeV1, PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
-    PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, RecordedSetCountsV1, Seq, SeqRange,
-    Signature, StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta,
-    WallTime,
+    PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, Seq, SeqRange, Signature,
+    StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta, WallTime,
 };
 
 use pos_conformance::PluginTrustPolicyAnchorV1;
@@ -390,7 +389,6 @@ delegate! {
         shared nodes_for_committed_events(timeline: TimelineId, seqs: &[Seq]) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError>;
         shared nodes_by_digest(timeline: TimelineId, digests: &[Hash]) -> Result<Vec<Option<pos_core::factual_dependency::BoundFactualNodeV1>>, CoreError>;
         shared last_step_node(timeline: TimelineId, owner: &FactualOwnerIdV1) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
-        shared factual_set_counts(timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError>;
         shared next_factual_segment(timeline: TimelineId) -> Result<FactualNextSegmentV1, CoreError>;
         shared fold_cursor(timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError>;
         shared fold_window(timeline: TimelineId, after: Seq, through: Seq) -> Result<FactualFoldWindowV1, CoreError>;

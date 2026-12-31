@@ -2,7 +2,8 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use pos_core::{
     fork_ancestry, AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1,
-    EventDraft, EventStore, Kind, MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
+    EventDraft, EventStore, Kind, RecordedSetCountsV1, MAX_RECORDED_DEPENDENCY_NODES_V1,
+    MAX_TICK_DEPENDENCY_NODES_V1,
 };
 use pos_runtime::{
     LocalScheduledAdmissionHostV1, PluginRegistry, ScheduledAdmissionPortsV1,
@@ -240,7 +241,7 @@ fn assert_uncaptured<S: RecordingStore>(history: &History<S>) {
         snapshot.last_step_node(root, &owner).map(drop),
         snapshot.last_committed_factual_tick(fork).map(drop),
         snapshot.cut_tick_at(root, cut).map(drop),
-        snapshot.factual_set_counts(fork).map(drop),
+        snapshot.next_factual_segment(fork).map(drop),
         snapshot.fold_cursor(fork).map(drop),
         snapshot.fold_window(fork, Seq::ZERO, cut).map(drop),
     ];
@@ -352,6 +353,64 @@ fn a_snapshot_of_a_sealed_prefix_gives_the_dry_run_of_its_store() {
         must(store.fill_factual_set_for_test(root, full_set()));
     });
     assert_sealed_snapshot(&sqlite);
+}
+
+/// A sealed prefix is captured whole although it holds more nodes than the
+/// bounds take, and no page of it is kept.
+#[test]
+fn a_capture_of_a_sealed_prefix_keeps_the_roots_and_no_page() {
+    let history = history_with(MemoryStore::new(), |store, root| {
+        store.fill_factual_set_for_test(root, full_set());
+    });
+    let (root, cut, fork) = (history.root, history.plan.parent_cut_tick, history.fork);
+    let request = first_page(scope(&history), MAX_DEPENDENCY_PAGE_ROWS_V1);
+    let page = must(history.store.read_dependency_nodes(&request));
+    let digests: Vec<Hash> = page
+        .items()
+        .iter()
+        .map(|node| node.coordinate().artifact_digest())
+        .collect();
+    assert!(digests.len() > 1);
+
+    let bounds = DependencyGraphBoundsV1 {
+        max_nodes: 1,
+        max_edges: 0,
+    };
+    let captured = must(DryRunSnapshotV1::capture_paged(
+        &history.store,
+        &history.plan,
+        fork,
+        bounds,
+        EPOCH,
+        history.values.clone(),
+        1,
+    ));
+    assert!(captured.node_pages.is_empty());
+    assert!(captured.edge_pages.is_empty());
+    let stored = must(history.store.read_sealed_prefix(root, cut, &digests));
+    assert_eq!(
+        must(captured.read_sealed_prefix(root, cut, &digests)),
+        stored
+    );
+    assert_eq!(
+        must(captured.nodes_by_digest(fork, &digests)),
+        must(history.store.nodes_by_digest(fork, &digests))
+    );
+    for node in page.items() {
+        let owner = FactualOwnerIdV1::new(node.coordinate().owner_id().to_owned());
+        assert_eq!(
+            must(captured.last_step_node(fork, &owner)),
+            must(history.store.last_step_node(fork, &owner))
+        );
+    }
+
+    let port = Faulty {
+        store: &history.store,
+        fails: "node pages",
+    };
+    let values = history.values.clone();
+    let failed = DryRunSnapshotV1::capture(&port, &history.plan, fork, BOUNDS, EPOCH, values);
+    assert_eq!(failed.map(drop), Err(retried_read()));
 }
 
 #[test]
@@ -516,10 +575,6 @@ impl FactualPrefixReadPortV1 for Faulty<'_> {
             .and_then(|()| self.store.last_step_node(timeline, owner))
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.store.factual_set_counts(timeline)
-    }
-
     fn next_factual_segment(
         &self,
         timeline: TimelineId,
@@ -579,15 +634,20 @@ impl CounterfactualDependencyReadPortV1 for Faulty<'_> {
     }
 }
 
-#[test]
-fn a_failed_read_fails_the_capture_with_its_cause() {
-    let history = history(MemoryStore::new());
-    let retried = StepFailureV1::Retry {
+/// The step failure of a dependency read the store failed.
+const fn retried_read() -> StepFailureV1 {
+    StepFailureV1::Retry {
         then: FailureAnswerV1::Code {
             code: FailureCodeV1::TemporarilyUnavailable,
             retryable: true,
         },
-    };
+    }
+}
+
+#[test]
+fn a_failed_read_fails_the_capture_with_its_cause() {
+    let history = history(MemoryStore::new());
+    let retried = retried_read();
     let core = |read: &str| StepFailureV1::from(CoreError::Storage(read.to_owned()));
     let cases = [
         ("timeline", core("timeline")),

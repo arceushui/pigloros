@@ -193,10 +193,6 @@ impl FactualPrefixReadPortV1 for FakePrefix {
         Ok(self.chains.get(owner.as_str()).cloned())
     }
 
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(RecordedSetCountsV1::default())
-    }
-
     fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
         Ok(FactualNextSegmentV1 {
             open_counts: RecordedSetCountsV1::default(),
@@ -1257,10 +1253,6 @@ impl FactualPrefixReadPortV1 for RecordingPort {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         self.prefix.last_step_node(timeline, owner)
-    }
-
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.prefix.factual_set_counts(timeline)
     }
 
     fn next_factual_segment(

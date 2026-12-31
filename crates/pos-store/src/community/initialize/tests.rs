@@ -397,7 +397,7 @@ fn a_rolled_over_history_past_the_caps_is_refused() -> TestResult {
         };
         store.fill_factual_set_for_test(target(), sealed);
         store.restart_segment_counts(target());
-        let open = store.factual_set_counts(target())?;
+        let open = store.next_factual_segment(target())?.open_counts;
         assert_eq!(open, RecordedSetCountsV1::default());
 
         assert_eq!(case.initialize(&profile, OPERATION)?.err(), refused);

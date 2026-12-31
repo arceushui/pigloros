@@ -139,13 +139,6 @@ impl pos_core::FactualPrefixReadPortV1 for AckPort<'_> {
         self.store.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.store.factual_set_counts(timeline)
-    }
-
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,

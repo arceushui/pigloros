@@ -54,10 +54,10 @@ use pos_core::{
     ForkEventClassificationV1, ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1,
     Hash, InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
     Kind, PipelineContractErrorV1, PipelineDraftBatchV1, Plugin, PluginId,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1,
-    TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
-    MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1,
+    Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
@@ -701,10 +701,6 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
             StoreFault::StepNodeRead => Err(injected_read_failure()),
             _ => self.inner.last_step_node(timeline, owner),
         }
-    }
-
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.inner.factual_set_counts(timeline)
     }
 
     fn next_factual_segment(

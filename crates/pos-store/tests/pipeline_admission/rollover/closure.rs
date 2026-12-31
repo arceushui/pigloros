@@ -377,7 +377,7 @@ fn forked_history<B: Segmented>(rollover: bool) -> Vec<String> {
     for seq in [3, 4, 5] {
         let fork = ok(backend.store().fork(timeline, Seq::from_u64(seq), "fork")).id();
         assert_eq!(
-            ok(backend.store().factual_set_counts(fork)),
+            ok(backend.store().next_factual_segment(fork)).open_counts,
             RecordedSetCountsV1::default()
         );
         let digests: Vec<Hash> = nodes

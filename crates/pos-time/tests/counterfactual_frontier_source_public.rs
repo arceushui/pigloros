@@ -33,7 +33,7 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
     EventReadBounds, EventStore, FactualCutV1, FactualHeadV1, FactualNextSegmentV1,
     FactualOwnerIdV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, PipelineDraftBatchV1,
-    PrefixCommitmentEntryV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
+    PrefixCommitmentEntryV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
     ReferencedRootProofV1, ReferencedRootV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
     ReplayClaimEvaluatorV1, SealedPrefixV1, Seq, SeqRange, TickDependencyRecordV1, Timeline,
     TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
@@ -1562,10 +1562,6 @@ impl<B: FactualPrefixReadPortV1> FactualPrefixReadPortV1 for Shared<B> {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         self.lock().last_step_node(timeline, owner)
-    }
-
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.lock().factual_set_counts(timeline)
     }
 
     fn next_factual_segment(

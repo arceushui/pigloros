@@ -14,8 +14,8 @@ use pos_core::{
     DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1, DependencyReadScopeV1, Event,
     EventReadBounds, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1,
     FactualNextSegmentV1, FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, PrefixCommitmentEntryV1,
-    RecordedSetCountsV1, ReferencedRootV1, SealedPrefixV1, Seq, SeqRange, Timeline, TimelineId,
-    TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    ReferencedRootV1, SealedPrefixV1, Seq, SeqRange, Timeline, TimelineId, TimelineMeta,
+    MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualEventReadPortV1};
 use pos_time::counterfactual::dependency_graph::{
@@ -65,6 +65,26 @@ fn row_caps(bounds: DependencyGraphBoundsV1) -> (usize, usize) {
     )
 }
 
+/// Read the pages of one row kind of `scope`, `limit` rows each, giving each to
+/// `keep`, through the last page or the first one after which `keep` stops.
+fn walk_pages<T: DependencyPagedRowV1>(
+    scope: DependencyReadScopeV1,
+    limit: usize,
+    read: impl Fn(&DependencyPageRequestV1) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1>,
+    mut keep: impl FnMut(DependencyPageRequestV1, DependencyPageV1<T>) -> bool,
+) -> Result<(), CounterfactualStoreErrorV1> {
+    let mut after = None;
+    loop {
+        let (request, page) = DependencyPageRequestV1::try_new(scope, after, limit)
+            .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
+            .and_then(|request| read(&request).map(|page| (request, page)))?;
+        after = page.next().cloned();
+        if !keep(request, page) || after.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 /// The pages of one row kind of `scope`, `limit` rows each, through the last
 /// page or the first that passes `cap` rows. The frontier derivation refuses
 /// more than `cap` rows, so it asks for no page after that one.
@@ -75,19 +95,13 @@ fn scope_pages<T: DependencyPagedRowV1>(
     read: impl Fn(&DependencyPageRequestV1) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1>,
 ) -> Result<Pages<T>, CounterfactualStoreErrorV1> {
     let mut pages = Vec::new();
-    let mut after = None;
     let mut rows = 0_usize;
-    loop {
-        let (request, page) = DependencyPageRequestV1::try_new(scope, after, limit)
-            .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
-            .and_then(|request| read(&request).map(|page| (request, page)))?;
+    walk_pages(scope, limit, read, |request, page| {
         rows = rows.saturating_add(page.items().len());
-        after = page.next().cloned();
         pages.push((request, page));
-        if after.is_none() || rows > cap {
-            return Ok(pages);
-        }
-    }
+        rows <= cap
+    })?;
+    Ok(pages)
 }
 
 /// The page captured for `request`.
@@ -102,43 +116,106 @@ fn page_of<T: Clone>(
         .ok_or(CounterfactualStoreErrorV1::StorageFailure)
 }
 
-/// The sealed state of the parent prefix with the node of each of `digests`,
-/// read `limit` of them at a time, or `None` when the prefix is not sealed.
+/// The digest and owner of each node read from the parent prefix.
+#[derive(Debug, Default)]
+struct NodeKeysV1 {
+    digests: Vec<Hash>,
+    owners: BTreeSet<FactualOwnerIdV1>,
+}
+
+impl NodeKeysV1 {
+    fn add(&mut self, page: &DependencyPageV1<DependencyNodeRecordV1>) {
+        for node in page.items() {
+            let coordinate = node.coordinate();
+            self.digests.push(coordinate.artifact_digest());
+            let owner = FactualOwnerIdV1::new(coordinate.owner_id().to_owned());
+            self.owners.insert(owner);
+        }
+    }
+}
+
+/// What a capture keeps of the parent prefix through its cut. The frontier
+/// derivation reads the pages of an unsealed prefix, and of a sealed one only
+/// the roots its edges name, so no page of a sealed prefix is kept.
+struct PrefixCaptureV1 {
+    sealed: Option<SealedCaptureV1>,
+    node_pages: Pages<DependencyNodeRecordV1>,
+    edge_pages: Pages<DependencyEdgeRecordV1>,
+    keys: NodeKeysV1,
+}
+
+/// The node and edge pages of an unsealed prefix, up to the row caps.
+fn unsealed_capture<P: DeclarationReadPortsV1 + ?Sized>(
+    ports: &P,
+    scope: DependencyReadScopeV1,
+    bounds: DependencyGraphBoundsV1,
+    limit: usize,
+) -> Result<PrefixCaptureV1, CounterfactualStoreErrorV1> {
+    let (max_nodes, max_edges) = row_caps(bounds);
+    let node_pages = scope_pages(scope, limit, max_nodes, |request| {
+        ports.read_dependency_nodes(request)
+    })?;
+    let edge_pages = scope_pages(scope, limit, max_edges, |request| {
+        ports.read_dependency_edges(request)
+    })?;
+    let mut keys = NodeKeysV1::default();
+    for (_, page) in &node_pages {
+        keys.add(page);
+    }
+    Ok(PrefixCaptureV1 {
+        sealed: None,
+        node_pages,
+        edge_pages,
+        keys,
+    })
+}
+
+/// The root of every node of a sealed prefix, read `limit` of them at a time.
+/// Every node page is read, and no edge page.
 fn sealed_capture<P: DeclarationReadPortsV1 + ?Sized>(
     ports: &P,
-    parent: TimelineId,
-    cut_tick: u64,
-    digests: &[Hash],
+    (parent, cut_tick): (TimelineId, u64),
+    scope: DependencyReadScopeV1,
+    commitment: Vec<PrefixCommitmentEntryV1>,
     limit: usize,
-) -> Result<Option<SealedCaptureV1>, CounterfactualStoreErrorV1> {
-    let Some(state) = ports.read_sealed_prefix(parent, cut_tick, &[])? else {
-        return Ok(None);
-    };
+) -> Result<PrefixCaptureV1, CounterfactualStoreErrorV1> {
+    let mut keys = NodeKeysV1::default();
+    let read = |request: &DependencyPageRequestV1| ports.read_dependency_nodes(request);
+    walk_pages(scope, limit, read, |_, page| {
+        keys.add(&page);
+        true
+    })?;
     let mut roots = BTreeMap::new();
-    for chunk in digests.chunks(limit) {
+    for chunk in keys.digests.chunks(limit) {
         let found = ports.read_sealed_prefix(parent, cut_tick, chunk)?;
         let found = found.into_iter().flat_map(|prefix| prefix.roots);
         roots.extend(found.map(|root| (root.node.coordinate().artifact_digest(), root)));
     }
-    Ok(Some(SealedCaptureV1 {
-        commitment: state.commitment,
-        roots,
-    }))
+    Ok(PrefixCaptureV1 {
+        sealed: Some(SealedCaptureV1 { commitment, roots }),
+        node_pages: Vec::new(),
+        edge_pages: Vec::new(),
+        keys,
+    })
 }
 
-/// The nodes of the captured digests on `fork`, and the sealed state of the
-/// parent prefix they were captured from.
-fn digest_capture<P: DeclarationReadPortsV1 + ?Sized>(
+/// The capture of the parent prefix of `plan`, sealed or not.
+fn prefix_capture<P: DeclarationReadPortsV1 + ?Sized>(
     ports: &P,
     plan: &CounterfactualPlanV1,
-    fork: TimelineId,
-    digests: Vec<Hash>,
+    bounds: DependencyGraphBoundsV1,
     limit: usize,
-) -> Result<(Option<SealedCaptureV1>, BTreeMap<Hash, BoundFactualNodeV1>), StepFailureV1> {
+) -> Result<PrefixCaptureV1, CounterfactualStoreErrorV1> {
     let parent = TimelineId::from_ulid(Ulid::from_bytes(plan.parent_timeline_id));
-    let sealed = sealed_capture(ports, parent, plan.parent_cut_tick, &digests, limit)?;
-    let answers = ports.nodes_by_digest(fork, &digests)?;
-    Ok((sealed, found(digests, answers)))
+    let cut_tick = plan.parent_cut_tick;
+    let scope = DependencyReadScopeV1::ParentPrefix {
+        timeline: parent,
+        through_tick: cut_tick,
+    };
+    let Some(state) = ports.read_sealed_prefix(parent, cut_tick, &[])? else {
+        return unsealed_capture(ports, scope, bounds, limit);
+    };
+    sealed_capture(ports, (parent, cut_tick), scope, state.commitment, limit)
 }
 
 fn not_captured() -> CoreError {
@@ -158,7 +235,8 @@ impl DryRunSnapshotV1 {
     /// the `values` loaded for it.
     ///
     /// Nodes are asked for by each parent Event, by each artifact digest and
-    /// for the last step of each owner of the parent prefix.
+    /// for the last step of each owner of the parent prefix. Of a sealed
+    /// prefix every node is asked for and its root kept, and no page is.
     ///
     /// # Errors
     /// The step failure of the first read that fails.
@@ -187,32 +265,20 @@ impl DryRunSnapshotV1 {
         let parent = TimelineId::from_ulid(Ulid::from_bytes(plan.parent_timeline_id));
         let ancestry = fork_ancestry_over(ports, fork)?;
         let prefix = read_prefix(ports, plan, PREFIX_READ_BOUNDS)?;
-        let scope = DependencyReadScopeV1::ParentPrefix {
-            timeline: parent,
-            through_tick: plan.parent_cut_tick,
-        };
-        let (max_nodes, max_edges) = row_caps(bounds);
-        let node_pages = scope_pages(scope, limit, max_nodes, |request| {
-            ports.read_dependency_nodes(request)
-        })?;
-        let edge_pages = scope_pages(scope, limit, max_edges, |request| {
-            ports.read_dependency_edges(request)
-        })?;
+        let PrefixCaptureV1 {
+            sealed,
+            node_pages,
+            edge_pages,
+            keys: NodeKeysV1 { digests, owners },
+        } = prefix_capture(ports, plan, bounds, limit)?;
 
         let seqs: Vec<Seq> = prefix.iter().map(|event| event.seq).collect();
         let event_answers = ports.nodes_for_committed_events(fork, &seqs)?;
         let event_nodes = found(seqs.iter().copied(), event_answers);
 
-        let nodes = node_pages.iter().flat_map(|(_, page)| page.items());
-        let digests: Vec<Hash> = nodes
-            .clone()
-            .map(|node| node.coordinate().artifact_digest())
-            .collect();
-        let (sealed, digest_nodes) = digest_capture(ports, plan, fork, digests, limit)?;
+        let digest_answers = ports.nodes_by_digest(fork, &digests)?;
+        let digest_nodes = found(digests, digest_answers);
 
-        let owners: BTreeSet<FactualOwnerIdV1> = nodes
-            .map(|node| FactualOwnerIdV1::new(node.coordinate().owner_id().to_owned()))
-            .collect();
         let step_answers = owners
             .iter()
             .map(|owner| ports.last_step_node(fork, owner))
@@ -317,10 +383,6 @@ impl FactualPrefixReadPortV1 for DryRunSnapshotV1 {
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         self.of_fork(timeline)?;
         Ok(self.step_nodes.get(owner).cloned())
-    }
-
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Err(not_captured())
     }
 
     fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {

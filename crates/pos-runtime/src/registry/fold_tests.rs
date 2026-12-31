@@ -20,8 +20,8 @@ use pos_core::{
     FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
     FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, Kind, PipelineAdmissionBasisV1,
     PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineEvidenceRefV1, PipelineOutcomeV1,
-    PipelineReceiptLookupV1, PipelineSecurityRevisionsV1, RecordedSetCountsV1, Seq, TimelineId,
-    TimelineMeta, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    PipelineReceiptLookupV1, PipelineSecurityRevisionsV1, Seq, TimelineId, TimelineMeta,
+    HOST_CONSENT_CLOSED_EVENT_TYPE,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
@@ -127,10 +127,6 @@ impl FactualPrefixReadPortV1 for CountingPort<'_> {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
         self.inner.last_step_node(timeline, owner)
-    }
-
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.inner.factual_set_counts(timeline)
     }
 
     fn next_factual_segment(

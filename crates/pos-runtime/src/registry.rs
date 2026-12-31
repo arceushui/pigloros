@@ -369,9 +369,9 @@ fn forwarded_event_rows(subscribed: &[Event], forwarded: &[ForwardedPair]) -> Ve
 ///
 /// A full segment is closed by the Tick itself, so a Timeline is refused only
 /// when it cannot open another: the recorded dependency set then reserves one
-/// full record (ADR-064 Revision 3, R3.10). The scheduled and authorized
-/// admission paths, the human path and the local host's `observe` all read
-/// the segment through this one check.
+/// full record. The scheduled and authorized admission paths, the human path
+/// and the local host's `observe` all read the segment through this one
+/// check.
 ///
 /// # Errors
 /// Returns the store's error, mapped by `store`, when the segment cannot be

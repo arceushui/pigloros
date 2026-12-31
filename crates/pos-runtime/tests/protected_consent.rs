@@ -2254,14 +2254,6 @@ impl pos_core::FactualPrefixReadPortV1 for LostOutcomePorts<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        pos_core::FactualPrefixReadPortV1::factual_set_counts(&*self.0, timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,

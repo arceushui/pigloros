@@ -1976,15 +1976,6 @@ impl FactualPrefixReadPortV1 for MemoryStore {
         })
     }
 
-    /// The counts of the open segment of the Timeline's own set: the set
-    /// caps are per segment, so neither a sealed segment's rows nor an
-    /// ancestor's count. On a Timeline that a community profile binds they are
-    /// the counts of every segment and of the inherited prefix. The `SQLite`
-    /// adapter reads the same.
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.read_factual(timeline, |_, sets| Ok(admission_counts(sets)))
-    }
-
     fn next_factual_segment(
         &self,
         timeline: TimelineId,
@@ -2200,7 +2191,7 @@ impl MemoryStore {
     /// its segment: what a community profile's counters start from.
     ///
     /// # Errors
-    /// Returns what [`FactualPrefixReadPortV1::factual_set_counts`] returns.
+    /// Returns what [`FactualPrefixReadPortV1::next_factual_segment`] returns.
     pub(crate) fn factual_history_counts(
         &self,
         timeline: TimelineId,

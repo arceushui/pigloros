@@ -1116,7 +1116,10 @@ mod tests {
             edges: 0,
             inputs: 0,
         };
-        assert_eq!(ok(reopened.factual_set_counts(timeline)), no_rows);
+        assert_eq!(
+            ok(reopened.next_factual_segment(timeline)).open_counts,
+            no_rows
+        );
 
         let retried = ok(commit_in_transaction(&reopened, timeline, &basis, 0));
         let PipelineOutcomeV1::Committed(receipt) = retried else {

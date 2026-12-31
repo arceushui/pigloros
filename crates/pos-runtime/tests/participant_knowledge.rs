@@ -1069,14 +1069,6 @@ impl pos_core::FactualPrefixReadPortV1 for RecordingPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.inner.factual_set_counts(timeline)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
@@ -1183,24 +1175,18 @@ impl pos_core::FactualPrefixReadPortV1 for ExhaustedPort {
         unreached()
     }
 
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         _: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
         // One node past the preflight threshold of 1,000,000 - 65,536 = 934,464.
-        Ok(pos_core::RecordedSetCountsV1 {
+        let open_counts = pos_core::RecordedSetCountsV1 {
             nodes: 934_465,
             edges: 0,
             inputs: 0,
-        })
-    }
-
-    fn next_factual_segment(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        };
         Ok(pos_core::FactualNextSegmentV1 {
-            open_counts: self.factual_set_counts(timeline)?,
+            open_counts,
             binding: pos_core::FactualSegmentBindingV1::FIRST,
             opens: false,
         })
@@ -2630,14 +2616,6 @@ impl pos_core::FactualPrefixReadPortV1 for AckPort<'_> {
         owner: &pos_core::FactualOwnerIdV1,
     ) -> Result<Option<pos_core::DependencyNodeRecordV1>, pos_core::CoreError> {
         self.inner.last_step_node(timeline, owner)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
-        &self,
-        timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.inner.factual_set_counts(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]

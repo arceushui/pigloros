@@ -2529,10 +2529,6 @@ mod tests {
             Ok(self.answered(None))
         }
 
-        fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-            Self::unused()
-        }
-
         fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
             Self::unused()
         }
