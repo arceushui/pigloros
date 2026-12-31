@@ -188,21 +188,23 @@ fn reset_peak() {
     drop(std::fs::write("/proc/self/clear_refs", "5"));
 }
 
-const PROBES: [(&str, &AtomicU64); 13] = [
-    ("claim_scan", &probe::SCAN),
-    ("pins_cut_listing", &probe::PINS),
-    ("read_and_open", &probe::READ),
-    ("cipher", &CIPHER_NANOS),
-    ("key_lend", &LEND_NANOS),
-    ("encode_rows_member_digest", &probe::MEMBER),
-    ("epoch_lookups", &probe::EPOCH),
-    ("seal_and_fold", &probe::SEAL),
-    ("fold_loop", &EXPORT_FOLD_LOOP_NANOS),
-    ("fold_end", &EXPORT_FOLD_FINAL_NANOS),
-    ("claim_append", &probe::APPEND),
-    ("replay_records", &probe::RECORDS),
-    ("manifest", &probe::MANIFEST),
-];
+fn probes() -> [(&'static str, &'static AtomicU64); 13] {
+    [
+        ("claim_scan", &probe::SCAN),
+        ("pins_cut_listing", &probe::PINS),
+        ("read_and_open", &probe::READ),
+        ("cipher", &CIPHER_NANOS),
+        ("key_lend", &LEND_NANOS),
+        ("encode_rows_member_digest", &probe::MEMBER),
+        ("epoch_lookups", &probe::EPOCH),
+        ("seal_and_fold", &probe::SEAL),
+        ("fold_loop", &EXPORT_FOLD_LOOP_NANOS),
+        ("fold_end", &EXPORT_FOLD_FINAL_NANOS),
+        ("claim_append", &probe::APPEND),
+        ("replay_records", &probe::RECORDS),
+        ("manifest", &probe::MANIFEST),
+    ]
+}
 
 /// The values of each named part over the runs of one operation.
 #[derive(Default)]
@@ -237,7 +239,7 @@ fn measured<T>(case: &str, operation: &str, mut work: impl FnMut(usize) -> T) ->
     let mut spent = Duration::ZERO;
     let mut run = 0;
     loop {
-        for (_, slot) in PROBES {
+        for (_, slot) in probes() {
             slot.store(0, Ordering::Relaxed);
         }
         CIPHER_CALLS.store(0, Ordering::Relaxed);
@@ -248,7 +250,7 @@ fn measured<T>(case: &str, operation: &str, mut work: impl FnMut(usize) -> T) ->
         let wall = started.elapsed();
         let peak = status_mib("VmHWM");
         series.add("wall", millis(wall));
-        for (name, slot) in PROBES {
+        for (name, slot) in probes() {
             let value = slot.load(Ordering::Relaxed);
             if value != 0 {
                 series.add(name, millis(Duration::from_nanos(value)));
