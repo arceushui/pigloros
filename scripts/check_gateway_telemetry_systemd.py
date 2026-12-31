@@ -5,17 +5,21 @@ Usage: check_gateway_telemetry_systemd.py <piglor-gateway>
 
 For the Local and the Air-Gapped unit, without a drop-in and with the Fork
 drop-in: a line arrives in the Gateway's own journal and not in the normal one,
-and the metrics file appears. It installs the program, a user and credentials
+and the metrics file appears. A process inside the Local unit reaches the
+Gateway and no other address. It installs the program, a user and credentials
 and removes them again, so it runs only on a throwaway CI runner with
 passwordless sudo.
 """
 
+import contextlib
+import http.server
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from check_resident_keys_systemd import CLOSURE_HOME, install_closure
@@ -137,7 +141,45 @@ def journal(invocation: str, *namespace: str) -> str:
     return output("journalctl", *namespace, "--no-pager", "--output=cat", match)
 
 
-def serve_and_check(what: str, fork: bool) -> None:
+@contextlib.contextmanager
+def listening_everywhere():
+    """The port of an HTTP server on every IPv4 address of the runner."""
+    handler = http.server.BaseHTTPRequestHandler
+    with http.server.ThreadingHTTPServer(("0.0.0.0", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+
+
+def answers(url: str, group: str | None = None) -> bool:
+    """Whether the URL gives any HTTP answer, asked from inside a control group if named."""
+    join = f"echo $$ > /sys/fs/cgroup{group}/cgroup.procs && " if group else ""
+    # The runner's own addresses must not go through a proxy.
+    curl = "exec curl --silent --noproxy '*' --max-time 5 --output /dev/null"
+    command = ["sudo", "sh", "-ec", f'{join}{curl} "$1"', "sh", url]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT)
+    # Anything but curl's "can't connect" and "timed out" is a broken check.
+    check(done.returncode in (0, 7, 28), f"curl {url}: {done.returncode} {done.stderr}")
+    return done.returncode == 0
+
+
+def check_connections() -> None:
+    """The unit's processes reach the Gateway and none of the runner's other addresses."""
+    group = output("systemctl", "show", "--value", "--property=ControlGroup", UNIT).strip()
+    check(group.endswith(f"/{UNIT}"), f"the unit's control group is {group!r}")
+    check(answers(f"{ADDRESS}/health", group), "the unit can't reach its own Gateway")
+    others = [address for address in output("hostname", "-I").split() if "." in address]
+    check(bool(others), "the runner has no IPv4 address")
+    with listening_everywhere() as port:
+        for address in (others[0], "127.0.0.2"):
+            url = f"http://{address}:{port}/"
+            check(answers(url), f"{address} doesn't answer outside the unit")
+            check(not answers(url, group), f"the unit reaches {address}")
+
+
+def serve_and_check(what: str, fork: bool, local: bool) -> None:
     root("systemctl", "start", UNIT)
     show = ("systemctl", "show", "--value", UNIT)
     pid = output(*show, "--property=MainPID").strip()
@@ -148,6 +190,8 @@ def serve_and_check(what: str, fork: bool) -> None:
     root(*curl, "--fail", *retry, f"{ADDRESS}/health", stdout=subprocess.DEVNULL)
     # The Fork socket is there exactly when the drop-in's command line runs.
     check(exists(FORK_SOCKET) == fork, f"{what}: the Fork socket is wrong")
+    if local:
+        check_connections()
     status = ("--output", "/dev/null", "--write-out", "%{http_code}")
     check(output(*curl, *status, f"{ADDRESS}/v1/nowhere") == "404", "no 404")
 
@@ -172,7 +216,8 @@ def serve_both_ways(mode: str, unit: str, profile: str, bundle: str, work: str) 
     root("rm", "-rf", STATE)
     root("install", "-m", "0644", str(SYSTEMD / unit), f"{UNITS}/{UNIT}")
     root("systemctl", "daemon-reload")
-    serve_and_check(mode, fork=False)
+    local = mode == "Local"
+    serve_and_check(mode, fork=False, local=local)
 
     root("systemctl", "start", PROVISION)
     shipped = (SYSTEMD / "drop-ins/local-fork-admission.conf").read_text(encoding="utf-8")
@@ -183,7 +228,7 @@ def serve_both_ways(mode: str, unit: str, profile: str, bundle: str, work: str) 
     drop_in.write_text(served, encoding="utf-8")
     root("install", "-D", "-m", "0644", str(drop_in), DROP_IN)
     root("systemctl", "daemon-reload")
-    serve_and_check(f"{mode} with the Fork drop-in", fork=True)
+    serve_and_check(f"{mode} with the Fork drop-in", fork=True, local=local)
     root("rm", DROP_IN)
 
 
