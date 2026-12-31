@@ -1174,15 +1174,18 @@ def create_fork(expect: dict, actor: bool = True, **extra) -> Exchange:
     return Exchange("loopback", "POST", path, expect, actor=actor, body=body, has_body=True)
 
 
-def create_ensemble(expect: dict, measures: int = 0, replicates: int | None = None) -> Exchange:
-    """`createEnsemble` on an unknown preview, naming the same measure `measures` times."""
+def create_ensemble(
+    expect: dict, measures: int = 0, replicates: int | None = None, field: str = "pos_x"
+) -> Exchange:
+    """`createEnsemble` on an unknown preview, naming the same measure of `field` `measures`
+    times."""
     conditions = [
         {"label": name, "condition": name, "interventions": [intervention(value)]}
         for name, value in (("ordinary", 250000), ("adversarial", -750000))
     ]
     if replicates is not None:
         conditions[0]["replicates"] = replicates
-    measure = {"state_schema_id": "world.body.v1", "entity_id": BODY, "field": "pos_x"}
+    measure = {"state_schema_id": "world.body.v1", "entity_id": BODY, "field": field}
     body = counterfactual_request(conditions=conditions, measures=[measure] * measures)
     path = f"{PREVIEWS_PATH}/{UNKNOWN_PREVIEW}/ensembles"
     return Exchange("loopback", "POST", path, expect, actor=True, body=body, has_body=True)
@@ -2585,11 +2588,13 @@ def downgrade_subcases() -> list[SubCase]:
         ),
         SubCase(
             "dgr.6",
-            "an Ensemble asking for measures or replicates is refused with no fallback",
+            "an Ensemble asking for an unmeasured quantity or replicates is refused with no fallback",
             "authorized-rooms",
             [
                 create_ensemble(
-                    problem(422, "admission-rejected", ENSEMBLES_INSTANCE), measures=1
+                    problem(422, "admission-rejected", ENSEMBLES_INSTANCE),
+                    measures=1,
+                    field="mood",
                 ),
                 create_ensemble(
                     problem(422, "admission-rejected", ENSEMBLES_INSTANCE), replicates=1

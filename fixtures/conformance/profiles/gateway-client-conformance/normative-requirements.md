@@ -382,7 +382,8 @@ are 0.
   `world.action.v1.submit`, a simulated action of a host with no installed World catalogue is
   the `409` `incompatible-profile` problem and one of `event_type` `world.action.v2` the `400`
   `unsupported-version` problem, with no fallback and nothing committed (#306); on
-  `authorized-rooms` an Ensemble request naming a measure, and one declaring `replicates`, are
+  `authorized-rooms` an Ensemble request naming a measure of a quantity that is not measured, and
+  one declaring `replicates`, are
   each the `422` `admission-rejected` problem, refused before the authority decision. On
   `authorized-keyed`, a Preference and an OptionSpec are each created and read back; a Decision
   Preview over them and the room is admitted and read until `committed`, recommending the only
