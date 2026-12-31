@@ -2720,9 +2720,11 @@ const OPEN_COUNTS_SQL: &str = "SELECT COALESCE(SUM(node_count), 0), COALESCE(SUM
           WHERE timeline_id = ?1), 0)";
 
 /// The latest frontier of a Timeline that opens at or before a Tick (`?2`).
+/// It is ordered by opening Tick, which rises with the segment index, so the
+/// index that bounds it also serves the order and one row is read.
 const FRONTIER_AT_SQL: &str = "SELECT segment_index, sealed, key_person, key_epoch
      FROM counterfactual_dependency_segment_frontiers
-     WHERE timeline_id = ?1 AND opening_tick <= ?2 ORDER BY segment_index DESC LIMIT 1";
+     WHERE timeline_id = ?1 AND opening_tick <= ?2 ORDER BY opening_tick DESC LIMIT 1";
 
 /// The latest chain row from one Tick (`?2`) through another (`?3`).
 const CHAIN_IN_SQL: &str = "SELECT tick, sealed, key_person, key_epoch

@@ -245,6 +245,57 @@ fn read_steps(sealed: u8) -> [u64; 7] {
     ]
 }
 
+/// The steps of the reads that find a frontier, over `sealed` segments of one
+/// Tick each and an open segment of one Tick.
+fn frontier_read_steps(sealed: u8) -> [u64; 6] {
+    let clock = TestClock::at(1_000);
+    let mut backend = SqliteBackend::new(&clock);
+    let fixture = prepare_fixed(backend.store());
+    let timeline = fixture.timeline;
+    let mut previous = scheduled_start(&fixture);
+    commit_step(&mut backend, &previous, IDLE);
+    for key in 2..=sealed + 1 {
+        fill(&mut backend, timeline, 0);
+        previous = step(&mut backend, &previous, key, BUSY).0;
+    }
+    assert_eq!(backend.kept(timeline)[1], usize::from(sealed));
+    let fork = fork_at_head(&mut backend, &fixture);
+    let last = u64::from(sealed) + 1;
+
+    let next_segment = steps_of(&mut backend, |store| {
+        ok(store.next_factual_segment(timeline))
+    });
+    let last_cut = steps_of(&mut backend, |store| {
+        ok(store.read_sealed_prefix(timeline, last, &[]))
+    });
+    let first_cut = steps_of(&mut backend, |store| {
+        ok(store.read_sealed_prefix(timeline, 1, &[]))
+    });
+    let fork_cut = steps_of(&mut backend, |store| {
+        ok(store.read_sealed_prefix(fork, last, &[]))
+    });
+    let fork_segment = steps_of(&mut backend, |store| ok(store.next_factual_segment(fork)));
+    fill(&mut backend, timeline, 0);
+    let boundary = steps_of(&mut backend, |store| {
+        ok(store.next_factual_segment(timeline))
+    });
+    [
+        next_segment,
+        last_cut,
+        first_cut,
+        fork_cut,
+        fork_segment,
+        boundary,
+    ]
+}
+
+#[test]
+fn the_reads_of_a_frontier_do_not_grow_with_the_segments() {
+    let few = frontier_read_steps(2);
+    assert!(few.iter().all(|&steps| steps > 0), "{few:?}");
+    assert_eq!(frontier_read_steps(12), few);
+}
+
 #[test]
 fn the_reads_of_a_tick_do_not_grow_with_a_sealed_segment() {
     let small = read_steps(2);

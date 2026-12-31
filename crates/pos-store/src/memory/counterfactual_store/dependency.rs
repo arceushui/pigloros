@@ -256,9 +256,9 @@ pub(in crate::memory) struct DependencyRowsV1 {
 struct SegmentRowsV1 {
     /// The sealed `SGS1` bytes of each sealed segment, by segment index.
     seals: BTreeMap<u64, SealedValuesV1>,
-    /// The sealed `SGF1` bytes and digest of each segment after the first, by
-    /// segment index.
-    frontiers: BTreeMap<u64, SealedValuesV1>,
+    /// The segment index and the sealed `SGF1` bytes and digest of each
+    /// segment after the first, by the Tick it opens at.
+    frontiers: BTreeMap<u64, (u64, SealedValuesV1)>,
     /// The sealed declaration and chain digests of each chained Tick, by Tick.
     chain: BTreeMap<u64, SealedValuesV1>,
 }
@@ -290,7 +290,8 @@ impl SegmentRowsV1 {
         sealed.and_then(|seal_row| {
             opened.map(|frontier_row| {
                 self.seals.insert(index, seal_row);
-                self.frontiers.insert(next, frontier_row);
+                let opening = frontier.opening_tick;
+                self.frontiers.insert(opening, (next, frontier_row));
             })
         })
     }
@@ -620,16 +621,16 @@ impl DependencyRowsV1 {
         owner: TimelineId,
         tick: u64,
     ) -> Result<Option<SegmentFrontierV1>, CoreError> {
-        let newest = self.segments.frontiers.iter().rev();
-        let mut opened = newest.map(|(index, sealed)| {
-            let row = opened_row::<2>(store, owner, FRONTIERS_TABLE_NAME, *index, sealed);
-            let frontier = then_staged(row, |[bytes, _]| {
-                Ok(SegmentFrontierV1::decode(&bytes).or(Err(StoreError::CorruptState)))
-            });
-            settle_factual(frontier)
-        });
-        let held = opened.find(|found| !found.as_ref().is_ok_and(|held| held.opening_tick > tick));
-        held.transpose()
+        let newest = self.segments.frontiers.range(..=tick).next_back();
+        newest
+            .map(|(_, (index, sealed))| {
+                let row = opened_row::<2>(store, owner, FRONTIERS_TABLE_NAME, *index, sealed);
+                let frontier = then_staged(row, |[bytes, _]| {
+                    Ok(SegmentFrontierV1::decode(&bytes).or(Err(StoreError::CorruptState)))
+                });
+                settle_factual(frontier)
+            })
+            .transpose()
     }
 
     /// The chain rows of the segment that opens at `opening`, if it has one.
@@ -2308,7 +2309,7 @@ impl MemoryStore {
                 let seal = settle_factual(seal)?;
                 held.seals.push((seal, seal.digest()));
             }
-            for (index, sealed) in &rows.frontiers {
+            for (index, sealed) in rows.frontiers.values() {
                 let table = FRONTIERS_TABLE_NAME;
                 let opened = opened_row::<2>(store, timeline, table, *index, sealed);
                 let row = then_staged(opened, |[bytes, digest]| {

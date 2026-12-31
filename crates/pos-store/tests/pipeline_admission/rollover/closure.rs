@@ -353,10 +353,12 @@ fn fork_reads<B: Segmented>(
     let by_digest = ok(store.nodes_by_digest(timeline, digests));
     let by_event = ok(store.nodes_for_committed_events(timeline, &seqs));
     let fold = ok(store.fold_cursor(timeline));
+    let window = ok(store.fold_window(timeline, Seq::ZERO, Seq::from_u64(10)));
     assert!(steps.iter().any(Option::is_some));
     assert!(by_digest.iter().all(Option::is_some));
     assert!(fold.is_some());
-    format!("{steps:?} {by_digest:?} {by_event:?} {fold:?}")
+    assert!(!window.events.is_empty());
+    format!("{steps:?} {by_digest:?} {by_event:?} {fold:?} {window:?}")
 }
 
 /// Six scheduled Ticks, then Forks at the last Tick of segment 1, the first of
