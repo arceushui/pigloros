@@ -934,10 +934,10 @@ def read_export(
     return Exchange("loopback", "GET", path, expect, actor=actor)
 
 
-# The length of the `EXM1` of an `events` export without a data member: its fields are the
-# magic, the version, three 16-byte IDs, one include code, no binding, the signature text, the
-# claim code and no member.
-EMPTY_MANIFEST_BYTES = 72
+# The length of the `EXM2` of an `events` export without a data member: its fields are the
+# magic, the version, three 16-byte IDs, one include code, no binding, the claim code and no
+# member.
+EMPTY_MANIFEST_BYTES = 63
 
 
 def export_receipt(key: str) -> dict:

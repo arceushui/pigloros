@@ -1091,9 +1091,6 @@ fn pattern(source: &str) -> Option<Matcher> {
         r"^gateway-mode-" => |text| text.starts_with("gateway-mode-"),
         r"^[a-z][a-z0-9]*(-[a-z0-9]+)*-v[1-9][0-9]*$" => versioned_slug,
         r"^[0-9]+\.[0-9]+\.[0-9]+$" => semantic_version,
-        r"^[0-9a-f]{64}$" => digest_hex,
-        r"^(?!0{32})[0-9a-f]{32}$" => nonzero_hex,
-        r"^([0-9a-f]{2})*$" => even_hex,
         r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$" => plain_version,
         r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$" => slug,
         r"^[a-z][a-z0-9-]*$" => |text| starts_lower(text, b"-"),
@@ -1104,6 +1101,18 @@ fn pattern(source: &str) -> Option<Matcher> {
         r"^urn:pigloros:gateway:v1:problem:[a-z-]+$" => problem_urn,
         r"^/" => |text| text.starts_with('/'),
         r"^/v1/" => |text| text.starts_with("/v1/"),
+        _ => return hex_pattern(source),
+    };
+    Some(matcher)
+}
+
+/// The matcher of one hexadecimal pattern of the contract.
+fn hex_pattern(source: &str) -> Option<Matcher> {
+    let matcher: Matcher = match source {
+        r"^[0-9a-f]{64}$" => digest_hex,
+        r"^[0-9a-f]{128}$" => |text| text.len() == 128 && all_hex(text),
+        r"^(?!0{32})[0-9a-f]{32}$" => nonzero_hex,
+        r"^([0-9a-f]{2})*$" => even_hex,
         _ => return None,
     };
     Some(matcher)

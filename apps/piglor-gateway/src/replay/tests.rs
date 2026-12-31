@@ -1,0 +1,1148 @@
+use std::{
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+
+use pos_conformance::{
+    verification_execution::recorded_replay_closure_digest_v1, ReplayClaimV1, ReproManifestV1,
+    SafeErrorCodeV1, TrustPolicySnapshotV1, VerificationResultV1,
+};
+use pos_core::{
+    store::{EventReadBounds, SeqRange},
+    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, EventId,
+    ExportSealErasureHostV1, Seq, TimelineId,
+};
+use pos_runtime::{
+    decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReadBudgetV1,
+    ExportReplayReleaseV1,
+};
+use pos_store::StoreConfig;
+use ulid::Ulid;
+
+use super::{
+    worker::{end_of, marked, step_end},
+    *,
+};
+use crate::{
+    decision_preview::{tests::store_path, InstalledProfilesV1, ReplayReleaseV1, ReplayTrustV1},
+    executor::{
+        counterfactual::{
+            claim_records::RESULT_EVENT_TYPE,
+            claim_run::{ClaimOutcomeV1, WriteRefusalV1},
+            host::scan_requests,
+            quota::{CounterfactualQuotaV1, QuotaLimitsV1},
+            read_models::CounterfactualReadErrorV1,
+            rebuild::HostClassificationV1,
+            records::{
+                replay::{ReplayOutcomeV1, ReplayResultRecordV1},
+                MemberStateV1,
+            },
+            replay::{
+                append_replay_result, replay_content, replay_records,
+                run::{
+                    give_up_replay, replay_failed, run_replay, verify, ReplayRunV1, ReplayStepV1,
+                },
+                StoredReplayV1,
+            },
+            timelines::CounterfactualTimelinesV1,
+            worker::ClaimEndV1,
+        },
+        subject_export::{
+            commit_subject_export, is_erased_history, is_export_results_root,
+            rebuild_replay_export,
+            tests::{
+                append_export_event, export_admission_of, exports_events, fresh_export_commit,
+                member_bytes_of, owned_root, read_export_page, MustV1, EVENTS, PRINCIPAL,
+            },
+            ExportAdmissionV1, ReplayExportRecordV1,
+        },
+    },
+    export_signer::{serve_export_signer, ExportSignerV1},
+    host_timelines::{HostTimelinesV1, ResultsRootsV1},
+    installed_profiles::{
+        tests::{replace_signing_root, revoke_digest, revoke_signing_key, Deployment, Row, LOCAL},
+        DeploymentProfilesV1,
+    },
+    mode_profile::{
+        attach_offline_writer_v1, migrate_gateway_mode_v1, test_bound_host, GatewayModeProfileIdV1,
+    },
+};
+
+const CLAIMS: [RequestedClaimV1; 2] = [
+    RequestedClaimV1::Exact,
+    RequestedClaimV1::ExactAuthoritativeWithRedactedViews,
+];
+
+#[test]
+fn a_record_weaker_than_the_minimum_is_insufficient() {
+    let [exact, redacted] = CLAIMS;
+    assert!(matches!(
+        require_claim(exact, redacted),
+        Err(ReplayErrorV1::ClaimInsufficient)
+    ));
+    for (minimum, record) in [(exact, exact), (redacted, exact), (redacted, redacted)] {
+        assert!(require_claim(minimum, record).is_ok());
+    }
+}
+
+/// A manifest that does not decode states no claim.
+#[test]
+fn an_undecodable_manifest_states_no_claim() {
+    assert_eq!(record_claim(b"no"), None);
+}
+
+#[test]
+fn the_marker_of_a_failure_follows_its_code() {
+    let stopped = |cause| ClaimEndV1::ConsentStopped {
+        cause,
+        committed: false,
+    };
+    for (code, end) in [
+        ("revoked", stopped(ConsentStopV1::Revoked)),
+        ("consent-invalid", stopped(ConsentStopV1::NotFound)),
+        ("input-changed", ClaimEndV1::Settled(MemberStateV1::Failed)),
+    ] {
+        assert_eq!(end_of(&replay_failed(code, false)), end);
+    }
+}
+
+/// A bound host with one export of a keyed actor's Timeline.
+struct Lab {
+    host: ErasureExecutionHostV1,
+    actor: EntityId,
+    release: ReplayReleaseV1,
+    signer: Option<Arc<ExportSignerV1>>,
+    quota: Mutex<CounterfactualQuotaV1>,
+    timelines: RwLock<CounterfactualTimelinesV1>,
+    deployment: Deployment,
+}
+
+/// The Memory store and a `SQLite` store in `directory`.
+fn stores(directory: &tempfile::TempDir) -> [StoreConfig; 2] {
+    let path = store_path(directory).must();
+    [StoreConfig::Memory, StoreConfig::Sqlite { path }]
+}
+
+/// Every Event of `timeline`.
+fn events_of(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Vec<Event> {
+    let bounds = EventReadBounds::new(1 << 20, 256, 0, 256);
+    host.read_fenced(|reads| reads.read_bounded(timeline, SeqRange::all(), bounds))
+        .must()
+}
+
+/// The profiles a Gateway that starts now composes from `deployment`.
+fn composed(deployment: &Deployment) -> DeploymentProfilesV1 {
+    let tuples = deployment.tuples(&Row::ALL);
+    let (profiles, _) = DeploymentProfilesV1::compose(&tuples, &deployment.path(), LOCAL, None);
+    profiles.ok_or("nothing was composed").must()
+}
+
+fn release_of(deployment: &Deployment) -> ReplayReleaseV1 {
+    match composed(deployment).replay_trust() {
+        Some(ReplayTrustV1::Installed(installed)) => Some(installed),
+        _ => None,
+    }
+    .ok_or("no Replay profile")
+    .must()
+}
+
+impl Lab {
+    fn new(config: StoreConfig) -> Self {
+        let mut host = ErasureExecutionHostV1::open_verified_empty(
+            config,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .must();
+        drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
+        let actor = EntityId::new();
+        host.assign_test_person_key(actor).must();
+        let signer = serve_export_signer(&mut host, true, None)
+            .must()
+            .map(Arc::new);
+        let deployment = Deployment::provisioned(LOCAL).must();
+        Self {
+            host,
+            actor,
+            release: release_of(&deployment),
+            signer,
+            quota: Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED)),
+            timelines: RwLock::default(),
+            deployment,
+        }
+    }
+
+    /// Export the actor's Timelines and give the request to replay
+    /// `timeline` of it.
+    fn exported(&mut self, timeline: TimelineId) -> ReplayRequestV1 {
+        let commit = fresh_export_commit(self.actor, "e-1", EVENTS);
+        let admission = ExportAdmissionV1 {
+            release: Some(self.release.release.clone()),
+            ..export_admission_of(ExportLimitsV1::SERVED)
+        };
+        let export =
+            commit_subject_export(&mut self.host, &commit, &admission, Instant::now()).must();
+        let page = read_export_page(&mut self.host, self.actor, export.export_id, None).must();
+        ReplayRequestV1 {
+            export_id: export.export_id.inner(),
+            expected_manifest_digest: page.manifest.digest,
+            timeline_id: timeline.inner(),
+            profile_id: "replay-v1".to_owned(),
+            minimum_replay_claim: RequestedClaimV1::Exact,
+        }
+    }
+
+    /// Admit `request` under `release`.
+    fn admit(
+        &mut self,
+        request: ReplayRequestV1,
+        release: ExportReplayReleaseV1,
+    ) -> Result<Ulid, ReplayErrorV1> {
+        self.admit_as(b"r-1", request, release)
+    }
+
+    /// Admit `request` under `release` and the idempotency key `key`.
+    fn admit_as(
+        &mut self,
+        key: &[u8],
+        request: ReplayRequestV1,
+        release: ExportReplayReleaseV1,
+    ) -> Result<Ulid, ReplayErrorV1> {
+        let query = ReplayExportQueryV1 {
+            export_id: EventId::from_ulid(request.export_id),
+            principal_id: PRINCIPAL,
+            actor: self.actor,
+        };
+        let commit = ReplayCommitV1 {
+            principal_id: PRINCIPAL,
+            actor: self.actor.inner(),
+            entity: replay_entity(PRINCIPAL, self.actor.inner(), key),
+            request_digest: request.request_digest().must(),
+            request,
+            now: Instant::now(),
+        };
+        let profile_digest = installed_profile_digest(&release, "replay-v1")
+            .ok_or("no profile digest")
+            .must();
+        let admit = AdmitReplayV1 {
+            query,
+            commit,
+            release,
+            profile_digest,
+            stop: None,
+            export_limits: ExportLimitsV1::SERVED,
+            limits: CommitLimitsV1 {
+                max_roots: 64,
+                host_roots: HostTimelinesV1::of_host(&mut self.host).must().roots(),
+                actor_root_events: 64,
+                requests_events: 64,
+            },
+        };
+        let ledger = CommitStateV1 {
+            quota: &self.quota,
+            timelines: &self.timelines,
+        };
+        admit_replay(&mut self.host, &ledger, &admit).map(|admitted| match admitted {
+            AdmittedV1::Fresh(committed) | AdmittedV1::Retried(committed) => {
+                committed.claim_event_id
+            }
+            AdmittedV1::Stopped(_) => Ulid::nil(),
+        })
+    }
+
+    /// The run step of the claim `id`.
+    fn run_of(&mut self, id: Ulid) -> ReplayRunV1 {
+        let replay = scan_requests(&mut self.host)
+            .must()
+            .events
+            .iter()
+            .find(|event| event.id.inner() == id)
+            .and_then(StoredReplayV1::of)
+            .ok_or("no stored claim")
+            .must();
+        ReplayRunV1 {
+            replay: Arc::new(replay),
+            trust: Some(ReplayTrustV1::Installed(self.release.clone())),
+            signer: self.signer.clone(),
+            stop: None,
+            limits: ExportLimitsV1::SERVED,
+            max_events: 64,
+        }
+    }
+
+    /// Admit a Replay of a Timeline with one Event.
+    fn admitted(&mut self) -> Ulid {
+        let timeline = owned_root(&mut self.host, self.actor, 1);
+        let request = self.exported(timeline);
+        let release = self.release.release.clone();
+        self.admit(request, release).must()
+    }
+
+    /// Fork `parent` at its logical sequence `at`.
+    fn fork(&mut self, parent: TimelineId, at: u64) -> TimelineId {
+        self.host
+            .command_sender()
+            .must()
+            .fork_timeline(parent, Seq::from_u64(at), "f")
+            .must()
+            .id()
+    }
+
+    /// The run step of an admitted Replay of a Fork, which gives no result but
+    /// `internal-safe-failure` if it reads the history.
+    fn admitted_fork(&mut self) -> (ReplayRunV1, ReplayRequestV1) {
+        let root = owned_root(&mut self.host, self.actor, 1);
+        let fork = self.fork(root, 1);
+        let request = self.exported(fork);
+        let release = self.release.release.clone();
+        let id = self.admit(request.clone(), release).must();
+        let mut run = self.run_of(id);
+        run.limits.replay_read_bytes = 0;
+        (run, request)
+    }
+
+    /// The export record `request` names.
+    fn record_of(&mut self, request: &ReplayRequestV1) -> ReplayExportRecordV1 {
+        let query = ReplayExportQueryV1 {
+            export_id: EventId::from_ulid(request.export_id),
+            principal_id: PRINCIPAL,
+            actor: self.actor,
+        };
+        rebuild_replay_export(
+            &mut self.host,
+            query,
+            &ExportLimitsV1::SERVED,
+            Instant::now(),
+        )
+        .must()
+        .record(TimelineId::from_ulid(request.timeline_id))
+        .ok_or("no record")
+        .must()
+    }
+
+    fn view(&mut self, id: Ulid) -> Result<ReplayViewV1, CounterfactualReadErrorV1> {
+        let query = CounterfactualReadQueryV1 {
+            claim_event_id: id,
+            principal_id: Ulid::from_bytes(PRINCIPAL),
+            actor: self.actor.inner(),
+        };
+        read_replay(&mut self.host, query)
+    }
+}
+
+/// The outcome of the `VRR1` a step recorded, or its failure code.
+fn recorded(step: &ReplayStepV1) -> String {
+    match step {
+        ReplayStepV1::Recorded(ReplayOutcomeV1::Failed(failure)) => failure.code.clone(),
+        ReplayStepV1::Recorded(ReplayOutcomeV1::Complete { vrr1, .. }) => {
+            let result = pos_conformance::VerificationResultV1::from_canonical_cbor(vrr1).must();
+            format!("{:?}", result.verification_outcome)
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_replay_is_created_run_and_read_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        assert_eq!(lab.view(id).must().generation, 1);
+        let run = lab.run_of(id);
+        let step = run_replay(&mut lab.host, &run);
+        assert_eq!(recorded(&step), "VerifiedExact");
+        // A claim with a result keeps it.
+        assert_eq!(run_replay(&mut lab.host, &run), step);
+        assert_eq!(give_up_replay(&mut lab.host, &run), step);
+        let view = lab.view(id).must();
+        assert_eq!((view.generation, view.replay_claim.as_str()), (2, "exact"));
+    }
+}
+
+/// A claim with a second result is corrupt.
+#[test]
+fn a_second_result_is_damage_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        for _ in 0..2 {
+            let outcome = replay_failed("input-changed", false);
+            assert_eq!(
+                append_replay_result(&mut lab.host, &run.replay, outcome, 64),
+                Ok(())
+            );
+        }
+        assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
+        assert_eq!(give_up_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
+        assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
+    }
+}
+
+/// A result of the claim's entity that the claim did not cause does not bind
+/// it.
+#[test]
+fn a_result_the_claim_did_not_cause_is_damage_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let record = ReplayResultRecordV1 {
+            claim_event_id: run.replay.claim_event_id,
+            outcome: replay_failed("input-changed", false),
+        };
+        append_export_event(
+            &mut lab.host,
+            TimelineId::from_ulid(run.replay.claim.request_content_ref.timeline_id),
+            run.replay.entity,
+            RESULT_EVENT_TYPE,
+            record.to_payload().must(),
+        );
+        assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
+        assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
+    }
+}
+
+/// The unsigned export runs no fold; the signed one is stopped in it, and so
+/// is a rebuild without time.
+#[test]
+fn a_run_without_a_signature_or_time_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let mut run = lab.run_of(id);
+        run.limits.build_budget = Duration::ZERO;
+        assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Retry);
+        run.limits = ExportLimitsV1::SERVED;
+        run.limits.replay_time = Duration::ZERO;
+        assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Retry);
+        run.signer = None;
+        assert_eq!(
+            recorded(&run_replay(&mut lab.host, &run)),
+            "InvalidManifest"
+        );
+    }
+}
+
+/// A Fork past the inherited read limit is never read again.
+#[test]
+fn a_fork_past_the_read_limit_fails_for_good_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let root = owned_root(&mut lab.host, lab.actor, 1);
+        let fork = lab
+            .host
+            .command_sender()
+            .must()
+            .fork_timeline(root, Seq::from_u64(1), "f")
+            .must()
+            .id();
+        let request = lab.exported(fork);
+        let release = lab.release.release.clone();
+        let id = lab.admit(request, release).must();
+        let mut run = lab.run_of(id);
+        run.limits.replay_read_bytes = 0;
+        assert_eq!(
+            recorded(&run_replay(&mut lab.host, &run)),
+            "internal-safe-failure"
+        );
+    }
+}
+
+/// An erased seal changes the manifest after admission.
+#[test]
+fn an_export_that_changed_is_input_changed_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let events = exports_events(&mut lab.host).must();
+        let seal_id = decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
+            .must()
+            .seal_id
+            .ok_or("no seal")
+            .must();
+        let permit = ExportSealErasureHostV1::new().authorize_erasure(seal_id);
+        lab.host
+            .command_sender()
+            .must()
+            .with_export_seals(|port| port.erase_subject_content(Vec::new(), vec![permit]))
+            .must()
+            .must();
+        let run = lab.run_of(id);
+        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "input-changed");
+    }
+}
+
+/// A source Timeline another owner's erasure froze changes the manifest; only
+/// the acting subject's erasure, which freezes the results root, is `Erased`.
+#[test]
+fn only_the_acting_subjects_erasure_is_deleted_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let before = owned_root(&mut lab.host, lab.actor, 1);
+        let later = owned_root(&mut lab.host, lab.actor, 1);
+        lab.host.freeze_timeline_for_test(before);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        lab.host.freeze_timeline_for_test(later);
+        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "input-changed");
+        assert_eq!(lab.view(id).must().generation, 2);
+        let root = ResultsRootsV1::of_host(&mut lab.host)
+            .must()
+            .current(lab.actor);
+        lab.host.freeze_timeline_for_test(root);
+        assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Erased);
+        assert_eq!(give_up_replay(&mut lab.host, &run), ReplayStepV1::Erased);
+        assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Deleted));
+    }
+}
+
+#[test]
+fn an_export_sealed_by_another_evaluator_is_refused_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let timeline = owned_root(&mut lab.host, lab.actor, 1);
+        append_export_event(&mut lab.host, timeline, lab.actor, "note", vec![2]);
+        let request = lab.exported(timeline);
+        let mut release = lab.release.release.clone();
+        release.evaluator_digest = [0; 32];
+        assert!(matches!(
+            lab.admit(request, release),
+            Err(ReplayErrorV1::OtherRelease)
+        ));
+    }
+}
+
+/// A host whose mode binding moved on writes nothing.
+#[test]
+fn a_stale_mode_binding_writes_nothing() {
+    let directory = tempfile::tempdir().must();
+    let path = store_path(&directory).must();
+    let mut lab = Lab::new(StoreConfig::Sqlite { path: path.clone() });
+    let id = lab.admitted();
+    let mut run = lab.run_of(id);
+    run.stop = Some(ConsentStopV1::Revoked);
+    migrate_gateway_mode_v1(
+        &path,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    )
+    .must();
+    assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Stale);
+    assert_eq!(give_up_replay(&mut lab.host, &run), ReplayStepV1::Stale);
+}
+
+#[test]
+fn a_failed_read_of_the_source_export_keeps_its_cause() {
+    let cause = |failure| format!("{:?}", source_failure(failure));
+    let frozen = SubjectExportFailureV1::Store(CoreError::ErasureAccessFrozen);
+    assert_eq!(cause(frozen), "Counterfactual(Deleted)");
+    assert_eq!(cause(SubjectExportFailureV1::BuildBusy), "BuildBusy");
+    assert_eq!(
+        cause(SubjectExportFailureV1::NotFound),
+        "Counterfactual(NotFound)"
+    );
+    assert_eq!(
+        cause(SubjectExportFailureV1::Internal),
+        "Counterfactual(Internal)"
+    );
+    let store = SubjectExportFailureV1::Store(CoreError::ModeBindingStale);
+    assert_eq!(
+        cause(store),
+        "Counterfactual(Gateway(Store(ModeBindingStale)))"
+    );
+    let gateway = SubjectExportFailureV1::Gateway(GatewayError::AuthorizationUnavailable);
+    assert_eq!(
+        cause(gateway),
+        "Counterfactual(Gateway(AuthorizationUnavailable))"
+    );
+}
+
+/// The outcome and the first error of the `VRR1` a step recorded.
+fn refused(step: &ReplayStepV1) -> (String, Option<SafeErrorCodeV1>) {
+    let code = match step {
+        ReplayStepV1::Recorded(ReplayOutcomeV1::Complete { vrr1, .. }) => {
+            VerificationResultV1::from_canonical_cbor(vrr1)
+                .must()
+                .first_error
+                .map(|error| error.code)
+        }
+        _ => None,
+    };
+    (recorded(step), code)
+}
+
+/// The installed trust with its release changed by `change`.
+fn other_release(
+    installed: &ReplayReleaseV1,
+    change: fn(&mut ExportReplayReleaseV1),
+) -> ReplayTrustV1 {
+    let mut installed = installed.clone();
+    change(&mut installed.release);
+    ReplayTrustV1::Installed(installed)
+}
+
+/// The trust state after a change, from the installed one.
+type TrustChange = fn(&ReplayReleaseV1) -> Option<ReplayTrustV1>;
+
+/// A release changed after admission refuses the Replay without reading
+/// history; an unreadable trust state is repeated.
+#[test]
+fn a_changed_release_refuses_a_waiting_replay_without_reading_on_both_stores() {
+    let unsupported = || {
+        (
+            "IncompatibleProfile".to_owned(),
+            Some(SafeErrorCodeV1::ProfileUnsupported),
+        )
+    };
+    let cases: [(TrustChange, (String, Option<SafeErrorCodeV1>)); 4] = [
+        (
+            |installed| {
+                Some(other_release(installed, |release| {
+                    release.evaluator_digest = [0; 32];
+                }))
+            },
+            unsupported(),
+        ),
+        (
+            |installed| Some(other_release(installed, |release| release.epf1.push(0))),
+            unsupported(),
+        ),
+        (|_| Some(ReplayTrustV1::NotInstalled(None)), unsupported()),
+        (
+            |_| Some(ReplayTrustV1::Revoked),
+            (
+                "InvalidManifest".to_owned(),
+                Some(SafeErrorCodeV1::ArtifactRevoked),
+            ),
+        ),
+    ];
+    for (change, expected) in cases {
+        let directory = tempfile::tempdir().must();
+        for config in stores(&directory) {
+            let mut lab = Lab::new(config);
+            let (mut run, _) = lab.admitted_fork();
+            run.trust = None;
+            assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Retry);
+            run.trust = change(&lab.release);
+            assert_eq!(refused(&run_replay(&mut lab.host, &run)), expected);
+        }
+    }
+}
+
+/// What the deployment's current policy says after `change`, for a waiting
+/// Replay; `change` also gets the digests the Replay names.
+///
+/// The Gateway that runs it started before the change, or after it when
+/// `restarted`.
+fn under_a_successor(
+    digest: usize,
+    change: fn(&mut TrustPolicySnapshotV1, [u8; 32]),
+    restarted: bool,
+) -> (String, Option<SafeErrorCodeV1>) {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (mut run, request) = lab.admitted_fork();
+    let record = lab.record_of(&request);
+    let manifest: ReproManifestV1 =
+        pos_crypto::canonical::decode(&CanonicalBytes::from_vec(record.manifest.clone())).must();
+    let named = [
+        export_record_digest_v1(&record.manifest),
+        *blake3::hash(&record.shared.epf1).as_bytes(),
+        *blake3::hash(&record.shared.tps1).as_bytes(),
+        manifest.artifact_closure_digest,
+        manifest.evaluator_digest,
+        record.member_digest,
+        recorded_replay_closure_digest_v1(record.member_digest, &record.shared.licence),
+    ];
+    let running = composed(&lab.deployment);
+    lab.deployment
+        .advance(|successor| change(successor, named[digest]))
+        .must();
+    let profiles = if restarted {
+        composed(&lab.deployment)
+    } else {
+        running
+    };
+    run.trust = profiles.replay_trust();
+    refused(&run_replay(&mut lab.host, &run))
+}
+
+/// A successor that revokes any digest the Replay names, or the profile's
+/// signing key, stops it; one that replaces the signing root no longer
+/// supports the profile.
+#[test]
+fn a_successor_policy_stops_a_waiting_replay_without_reading() {
+    let revoked = (
+        "InvalidManifest".to_owned(),
+        Some(SafeErrorCodeV1::ArtifactRevoked),
+    );
+    let unsupported = (
+        "IncompatibleProfile".to_owned(),
+        Some(SafeErrorCodeV1::ProfileUnsupported),
+    );
+    for restarted in [false, true] {
+        for digest in 0..7 {
+            assert_eq!(
+                under_a_successor(digest, revoke_digest, restarted),
+                revoked,
+                "{digest} {restarted}"
+            );
+        }
+        assert_eq!(
+            under_a_successor(0, revoke_signing_key, restarted),
+            revoked,
+            "{restarted}"
+        );
+        assert_eq!(
+            under_a_successor(0, replace_signing_root, restarted),
+            unsupported,
+            "{restarted}"
+        );
+    }
+}
+
+/// The signature is made and checked by the key of the serve that runs.
+#[test]
+fn a_replaced_export_key_still_verifies_a_waiting_replay_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (mut run, request) = lab.admitted_fork();
+        run.limits = ExportLimitsV1::SERVED;
+        let manifest = lab.record_of(&request).manifest;
+        run.signer = serve_export_signer(&mut lab.host, true, None)
+            .must()
+            .map(Arc::new);
+        assert_eq!(lab.record_of(&request).manifest, manifest);
+        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+    }
+}
+
+/// A Timeline's claim is redacted when it or an ancestor withholds an Event.
+#[test]
+fn a_fork_chain_replays_verified_exact_with_its_claim_on_both_stores() {
+    let [exact, redacted] = CLAIMS;
+    // The level of the chain that has a withheld Event, if any.
+    for hidden in [None, Some(0), Some(1), Some(2)] {
+        let directory = tempfile::tempdir().must();
+        for config in stores(&directory) {
+            let mut lab = Lab::new(config);
+            let mut chain = vec![owned_root(&mut lab.host, lab.actor, 1)];
+            let mut head = 1;
+            for level in 0..3 {
+                if level > 0 {
+                    let fork = lab.fork(chain[level - 1], head);
+                    append_export_event(&mut lab.host, fork, lab.actor, "note", vec![1]);
+                    head += 1;
+                    chain.push(fork);
+                }
+                if hidden == Some(level) {
+                    let other = EntityId::new();
+                    append_export_event(&mut lab.host, chain[level], other, "note", vec![2]);
+                    head += 1;
+                }
+            }
+            let request = lab.exported(chain[0]);
+            for (level, timeline) in chain.into_iter().enumerate() {
+                let claim = if hidden.is_some_and(|hidden| hidden <= level) {
+                    redacted
+                } else {
+                    exact
+                };
+                let mut request = ReplayRequestV1 {
+                    timeline_id: timeline.inner(),
+                    ..request.clone()
+                };
+                lab.quota = Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED));
+                let release = lab.release.release.clone();
+                let key = [b'k', u8::try_from(level).must()];
+                if claim == redacted {
+                    assert!(matches!(
+                        lab.admit_as(&key, request.clone(), release.clone()),
+                        Err(ReplayErrorV1::ClaimInsufficient)
+                    ));
+                }
+                request.minimum_replay_claim = claim;
+                let id = lab.admit_as(&key, request, release).must();
+                let run = lab.run_of(id);
+                assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+                assert_eq!(lab.view(id).must().replay_claim, claim.as_str());
+            }
+        }
+    }
+}
+
+/// The unsealed `wall_time` of a withheld Event is in no member, only in the
+/// history digest.
+///
+/// A running host reads nothing more once its store was written from outside,
+/// so the change is found after a restart.
+#[test]
+fn a_tampered_withheld_event_is_an_invalid_manifest() {
+    let directory = tempfile::tempdir().must();
+    let path = store_path(&directory).must();
+    let mut lab = Lab::new(StoreConfig::Sqlite { path: path.clone() });
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let hidden = append_export_event(&mut lab.host, timeline, EntityId::new(), "note", vec![2]);
+    let mut request = lab.exported(timeline);
+    request.minimum_replay_claim = CLAIMS[1];
+    let release = lab.release.release.clone();
+    let id = lab.admit(request, release).must();
+    let run = lab.run_of(id);
+    let changed = rusqlite::Connection::open(&path)
+        .must()
+        .execute(
+            "UPDATE events SET wall_time = wall_time + 1 WHERE event_id = ?1",
+            [hidden.id.to_string()],
+        )
+        .must();
+    assert_eq!(changed, 1);
+    assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Retry);
+    drop(lab.host);
+    lab.host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    // As a serve does, or every write is refused as stale.
+    attach_offline_writer_v1(lab.host.gateway_mode_binding()).must();
+    lab.host.assign_test_person_key(lab.actor).must();
+    assert_eq!(
+        refused(&run_replay(&mut lab.host, &run)),
+        (
+            "InvalidManifest".to_owned(),
+            Some(SafeErrorCodeV1::DigestMismatch)
+        )
+    );
+}
+
+/// The history digests of the seal are in no member, record or view.
+#[test]
+fn the_history_digest_is_never_disclosed() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let id = lab.admitted();
+    let run = lab.run_of(id);
+    let step = run_replay(&mut lab.host, &run);
+    assert_eq!(recorded(&step), "VerifiedExact");
+    let export_id = EventId::from_ulid(run.replay.claim.export_id);
+    let query = ReplayExportQueryV1 {
+        export_id,
+        principal_id: PRINCIPAL,
+        actor: lab.actor,
+    };
+    let seal = rebuild_replay_export(
+        &mut lab.host,
+        query,
+        &ExportLimitsV1::SERVED,
+        Instant::now(),
+    )
+    .must()
+    .seal(&mut lab.host)
+    .must()
+    .ok_or("no seal")
+    .must();
+    let page = read_export_page(&mut lab.host, lab.actor, export_id, None).must();
+    let root = ResultsRootsV1::of_host(&mut lab.host)
+        .must()
+        .current(lab.actor);
+    let mut disclosed: Vec<_> = events_of(&mut lab.host, root)
+        .iter()
+        .map(|event| event.payload.as_slice().to_vec())
+        .collect();
+    disclosed.push(format!("{:?}", lab.view(id).must()).into_bytes());
+    for index in 0..page.member_count {
+        disclosed.push(member_bytes_of(&mut lab.host, lab.actor, export_id, index).must());
+    }
+    for result in &seal.results {
+        let digest = result.history_digest;
+        let hex = blake3::Hash::from_bytes(digest).to_hex();
+        let listed = format!("{digest:?}");
+        let listed = listed.trim_matches(['[', ']']);
+        for bytes in &disclosed {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!bytes.windows(32).any(|window| window == digest));
+            assert!(!text.contains(hex.as_str()) && !text.contains(listed));
+        }
+    }
+}
+
+/// One deterministic CBOR text item of at most 255 bytes.
+fn text_item(text: &str) -> Vec<u8> {
+    let length = u8::try_from(text.len()).must();
+    let mut item = if length < 24 {
+        vec![0x60 + length]
+    } else {
+        vec![0x78, length]
+    };
+    item.extend_from_slice(text.as_bytes());
+    item
+}
+
+/// The text item of a digest in lowercase hex.
+fn hex_item(digest: &[u8; 32]) -> Vec<u8> {
+    text_item(blake3::Hash::from_bytes(*digest).to_hex().as_str())
+}
+
+/// The provenance digest of a Replay, built byte by byte from its stored
+/// claim, its request and the digest of the result it has.
+fn hand_built_provenance(
+    run: &ReplayRunV1,
+    request: &ReplayRequestV1,
+    result: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let claim = &run.replay.claim;
+    let mut bytes = b"PiglorOS.GatewayForkProvenance.v1\0".to_vec();
+    bytes.push(0x8b);
+    bytes.extend(text_item("host-derived"));
+    bytes.extend(text_item("replay"));
+    bytes.extend(text_item(&Ulid::from_bytes(PRINCIPAL).to_string()));
+    bytes.extend(text_item(&claim.actor_entity_id.to_string()));
+    bytes.extend(text_item(&run.replay.claim_event_id.to_string()));
+    bytes.extend(hex_item(blake3::hash(&run.replay.payload).as_bytes()));
+    bytes.extend(hex_item(&request.request_digest().must()));
+    bytes.push(0x81);
+    bytes.extend(result.map_or_else(|| vec![0xf6], |result| hex_item(&result)));
+    bytes.extend(text_item("gateway-mode-local-v1"));
+    bytes.extend(hex_item(&claim.mode_profile_digest));
+    bytes.push(1);
+    *blake3::hash(&bytes).as_bytes()
+}
+
+/// The digest covers the claim, the request and, once there is one, the stored
+/// result.
+#[test]
+fn the_provenance_digest_of_a_replay_matches_a_hand_built_one_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (mut run, request) = lab.admitted_fork();
+        run.limits = ExportLimitsV1::SERVED;
+        let id = run.replay.claim_event_id;
+        assert_eq!(
+            lab.view(id).must().provenance_digest,
+            hand_built_provenance(&run, &request, None)
+        );
+        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+        let root = ResultsRootsV1::of_host(&mut lab.host)
+            .must()
+            .current(lab.actor);
+        let result = events_of(&mut lab.host, root)
+            .pop()
+            .ok_or("no result")
+            .must();
+        let digest = *blake3::hash(result.payload.as_slice()).as_bytes();
+        assert_eq!(
+            lab.view(id).must().provenance_digest,
+            hand_built_provenance(&run, &request, Some(digest))
+        );
+    }
+}
+
+/// A stored Replay claim counts against the running quota of a restarted
+/// Gateway.
+#[test]
+fn a_waiting_replay_holds_its_running_slot_after_a_restart_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (_, request) = lab.admitted_fork();
+        let mut restored = CounterfactualQuotaV1::new(QuotaLimitsV1 {
+            running: 1,
+            ..QuotaLimitsV1::SERVED
+        });
+        let events = scan_requests(&mut lab.host).must().events;
+        HostClassificationV1::of(&events)
+            .restore(&mut restored, |_, _| Ok::<_, ()>(Vec::new()))
+            .ok()
+            .ok_or("not restored")
+            .must();
+        lab.quota = Mutex::new(restored);
+        let release = lab.release.release.clone();
+        let refusal = lab.admit_as(b"r-2", request, release);
+        assert!(
+            format!("{refusal:?}").contains("Quota(Running)"),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// A retry counts a stored claim the ledger missed.
+#[test]
+fn a_retried_replay_counts_the_claim_the_ledger_missed_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (run, request) = lab.admitted_fork();
+        lab.quota = Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1 {
+            running: 1,
+            ..QuotaLimitsV1::SERVED
+        }));
+        let release = lab.release.release.clone();
+        let retried = lab.admit(request.clone(), release.clone()).must();
+        assert_eq!(retried, run.replay.claim_event_id);
+        let refusal = lab.admit_as(b"r-2", request, release);
+        assert!(
+            format!("{refusal:?}").contains("Quota(Running)"),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// Only the content Event the claim names is its content.
+#[test]
+fn another_content_event_of_the_claim_is_not_its_content() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let claim = &run.replay.claim;
+        let root = TimelineId::from_ulid(claim.request_content_ref.timeline_id);
+        let named = events_of(&mut lab.host, root)
+            .into_iter()
+            .find(|event| event.id.inner() == claim.request_content_ref.event_id)
+            .ok_or("no content")
+            .must();
+        let mut other = named.clone();
+        other.id = EventId::new();
+        other.payload = CanonicalBytes::from_vec(vec![0]);
+        assert!(replay_content(&[other, named], run.replay.entity, claim).is_some());
+    }
+}
+
+#[test]
+fn a_marker_append_tells_how_the_claim_is_left() {
+    for (appended, outcome) in [
+        (Ok(()), ClaimOutcomeV1::Marked),
+        (Err(WriteRefusalV1::Stale), ClaimOutcomeV1::StaleStopped),
+        (Err(WriteRefusalV1::Refused), ClaimOutcomeV1::Unwritten),
+    ] {
+        assert_eq!(marked(appended), outcome);
+    }
+}
+
+#[test]
+fn the_last_step_decides_the_marker() {
+    let failed = replay_failed("input-changed", false);
+    for (step, end) in [
+        (
+            ReplayStepV1::Recorded(failed),
+            Ok(ClaimEndV1::Settled(MemberStateV1::Failed)),
+        ),
+        (ReplayStepV1::Erased, Ok(ClaimEndV1::InputDeleted)),
+        (ReplayStepV1::Corrupt, Ok(ClaimEndV1::Corrupt)),
+        (ReplayStepV1::Retry, Err(ClaimOutcomeV1::Unwritten)),
+        (ReplayStepV1::Stale, Err(ClaimOutcomeV1::StaleStopped)),
+    ] {
+        assert_eq!(step_end(&step), end);
+    }
+}
+
+/// Only the two exact claims of a manifest are served.
+#[test]
+fn a_manifest_of_a_weaker_claim_states_no_claim() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, request) = lab.admitted_fork();
+    let bytes = CanonicalBytes::from_vec(lab.record_of(&request).manifest);
+    let mut manifest: ReproManifestV1 = pos_crypto::canonical::decode(&bytes).must();
+    manifest.replay_claim = ReplayClaimV1::StructuralOnly;
+    let weaker = pos_crypto::canonical::encode(&manifest).must();
+    assert_eq!(record_claim(weaker.as_slice()), None);
+}
+
+/// A rebuild that fails and a Timeline without a record end as internal
+/// failures.
+#[test]
+fn a_run_without_an_export_or_record_fails_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let content = replay_records(&mut lab.host, &run.replay).must().content;
+        let mut unowned = (*run.replay).clone();
+        unowned.claim.principal_id = Ulid::generate();
+        let mut unrecorded = (*run.replay).clone();
+        unrecorded.claim.timeline_id = Ulid::generate();
+        for replay in [unowned, unrecorded] {
+            let other = ReplayRunV1 {
+                replay: Arc::new(replay),
+                ..run.clone()
+            };
+            assert_eq!(
+                verify(&mut lab.host, &other, &content),
+                Ok(replay_failed("internal-safe-failure", false))
+            );
+        }
+    }
+}
+
+/// A Timeline without a readable member has no history, and a frozen one is
+/// erased.
+#[test]
+fn an_unreadable_history_is_told_apart_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let timeline = owned_root(&mut lab.host, lab.actor, 1);
+        let request = lab.exported(timeline);
+        let query = ReplayExportQueryV1 {
+            export_id: EventId::from_ulid(request.export_id),
+            principal_id: PRINCIPAL,
+            actor: lab.actor,
+        };
+        let export = rebuild_replay_export(
+            &mut lab.host,
+            query,
+            &ExportLimitsV1::SERVED,
+            Instant::now(),
+        )
+        .must();
+        let unknown = TimelineId::new();
+        assert!(export.record(unknown).is_none());
+        let mut budget = ExportReadBudgetV1 {
+            deadline: Instant::now() + ExportLimitsV1::SERVED.replay_time,
+            remaining_read_bytes: ExportLimitsV1::SERVED.replay_read_bytes,
+        };
+        let missing = export.history(&mut lab.host, unknown, &mut budget);
+        assert!(missing.is_err_and(is_erased_history));
+        lab.host.freeze_timeline_for_test(timeline);
+        let frozen = export.history(&mut lab.host, timeline, &mut budget);
+        assert!(frozen.is_err_and(is_erased_history));
+    }
+}
+
+/// The admitting command looks the key up and rebuilds the export again.
+#[test]
+fn the_admitting_command_refuses_a_reused_key_and_an_unknown_export() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, request) = lab.admitted_fork();
+    let release = lab.release.release.clone();
+    let mut other = request.clone();
+    other.minimum_replay_claim = CLAIMS[1];
+    let refusal = lab.admit(other, release.clone());
+    assert!(
+        format!("{refusal:?}").contains("IdempotencyConflict"),
+        "{refusal:?}"
+    );
+    let mut unknown = request;
+    unknown.export_id = Ulid::generate();
+    let refusal = lab.admit_as(b"r-2", unknown, release);
+    assert!(format!("{refusal:?}").contains("NotFound"), "{refusal:?}");
+}
+
+#[test]
+fn a_frozen_requests_timeline_reads_no_replay() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let id = lab.admitted();
+    lab.host
+        .freeze_timeline_for_test(pos_core::counterfactual_requests_timeline());
+    assert!(lab.view(id).is_err());
+}

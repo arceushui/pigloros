@@ -36,9 +36,7 @@ use crate::{
             GatewayClaimRunV1, StoredClaimV1,
         },
         claim_records::{marker_refusal, read_member_results, ClaimRefV1, ParentCheckV1},
-        claim_run::{
-            ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, ReplayHandlerV1, WriteRefusalV1,
-        },
+        claim_run::{ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, WriteRefusalV1},
         commit::CommitStateV1,
         host::{scan_requests, RequestsErrorV1, REQUEST_EVENT_TYPE},
         member_run::BackoffV1,
@@ -49,6 +47,7 @@ use crate::{
     host_timelines::ResultsRootsV1,
     local_erasure_composition::{LocalErasureDriverTaskV1, LocalErasureStartV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
+    replay::worker::GatewayReplayHandlerV1,
     telemetry::{TaskStateV1, TaskV1, TelemetryV1},
     Gateway, GatewayAuthorization,
 };
@@ -371,15 +370,6 @@ impl BackoffV1 for DoublingBackoffV1 {
     }
 }
 
-/// Leaves a Replay claim as it is: no handler is installed.
-struct UnhandledReplayV1;
-
-impl ReplayHandlerV1 for UnhandledReplayV1 {
-    async fn handle(&mut self, _: Ulid, _: &[u8]) -> ClaimOutcomeV1 {
-        ClaimOutcomeV1::Unhandled
-    }
-}
-
 /// One claim of the host requests Timeline that has no marker.
 enum OpenClaimV1 {
     Counterfactual(Arc<StoredClaimV1>),
@@ -396,7 +386,7 @@ fn open_claim(claim: ClassifiedClaimV1, event: &Event) -> OpenClaimV1 {
             record: *record,
         })),
         HostClaimV1::Corrupt => OpenClaimV1::Corrupt(claim_event_id),
-        HostClaimV1::Replay => {
+        HostClaimV1::Replay(_) => {
             OpenClaimV1::Replay(claim_event_id, event.payload.as_slice().to_vec())
         }
     }
@@ -410,6 +400,12 @@ fn open_claims(events: &[Event]) -> Vec<OpenClaimV1> {
         .filter(|(claim, _)| claim.marker.is_none())
         .map(|(claim, event)| open_claim(claim, event))
         .collect()
+}
+
+/// Whether `claim` is left to the spawned worker: a Replay is not ended at
+/// startup.
+const fn ends_at_startup(claim: &OpenClaimV1) -> bool {
+    !matches!(claim, OpenClaimV1::Replay(..))
 }
 
 /// How one pass over the open claims ended.
@@ -469,7 +465,7 @@ struct WorkerV1 {
     local: bool,
     stale: Arc<GatewayModeStaleSignalV1>,
     setup: Arc<MemberRunSetupV1>,
-    dispatcher: ClaimDispatcherV1<UnhandledReplayV1>,
+    dispatcher: ClaimDispatcherV1<GatewayReplayHandlerV1>,
     backoff: DoublingBackoffV1,
 }
 
@@ -481,7 +477,7 @@ impl WorkerV1 {
             local,
             stale,
             setup: Arc::new(setup),
-            dispatcher: ClaimDispatcherV1::new(Some(UnhandledReplayV1)),
+            dispatcher: ClaimDispatcherV1::new(Some(GatewayReplayHandlerV1::new(gateway))),
             backoff: DoublingBackoffV1,
         }
     }
@@ -698,7 +694,9 @@ async fn prepare(
     let claims = rebuild(gateway).await?;
     let mut worker = WorkerV1::new(gateway, local, stale);
     if !local {
-        worker.end_at_startup(claims).await?;
+        worker
+            .end_at_startup(claims.into_iter().filter(ends_at_startup).collect())
+            .await?;
     }
     Ok(RebuiltCounterfactualV1 { worker })
 }

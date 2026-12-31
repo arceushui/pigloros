@@ -65,8 +65,8 @@ class Save(StubCase):
     def test_exact_bytes_under_the_member_index(self):
         result = self.save()
         self.assertEqual(result.code, 0, result.err)
-        self.assertEqual((self.read("0.cbor"), self.read("1.cbor")), (MANIFEST, DATA))
-        self.assertEqual(os.stat(os.path.join(self.dir, "0.cbor")).st_mode & 0o777, 0o600)
+        self.assertEqual((self.read("members/0.cbor"), self.read("members/1.cbor")), (MANIFEST, DATA))
+        self.assertEqual(os.stat(os.path.join(self.dir, "members", "0.cbor")).st_mode & 0o777, 0o600)
         self.assertEqual([r.operation for r in self.stub.requests if r.operation != "getSession"],
                          ["getExport", "getExportMember", "getExportMember"])
         self.assertTrue(self.stub.sent("getExportMember")[-1].target.endswith("/members/0"))
@@ -90,7 +90,7 @@ class Save(StubCase):
         self.assertEqual(result.code, 9, result.err)
         self.assertEqual(result.doc["data"]["missing"], [1])
         self.assertIn("INCOMPLETE", " ".join(result.doc["notes"]))
-        self.assertEqual(os.listdir(self.dir), ["0.cbor"])
+        self.assertEqual(os.listdir(os.path.join(self.dir, "members")), ["0.cbor"])
 
     def test_nothing_is_overwritten(self):
         os.makedirs(self.dir)

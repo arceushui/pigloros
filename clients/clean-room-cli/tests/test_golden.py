@@ -193,7 +193,7 @@ class GoldenPath(StubCase):
         directory = os.path.join(self.tmp, "export")
         result = self.run_cli(*ARGS, "--save-export", directory)
         self.assertEqual(result.code, 0, result.err)
-        self.assertEqual(sorted(os.listdir(directory)), ["0.cbor", "1.cbor", "2.cbor"])
+        self.assertEqual(sorted(os.listdir(os.path.join(directory, "members"))), ["0.cbor", "1.cbor", "2.cbor"])
         # The same directory again is refused before anything is sent.
         self.stub.requests.clear()
         self.assertEqual(self.run_cli(*ARGS, "--save-export", directory).code, 2)

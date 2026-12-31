@@ -130,6 +130,22 @@ fn a_grantee_who_is_not_the_subject_finds_no_consent() {
     assert_eq!(stop(1, [false, false, false], (ROOM, GRANT)), not_found);
 }
 
+#[test]
+fn a_replay_grantee_who_is_not_the_subject_finds_no_consent() {
+    let actor = EntityId::from_ulid(Ulid::from(ACTOR));
+    let named = EventId::from_ulid(Ulid::from(ROOM));
+    for (subject, stopped) in [(ACTOR, None), (1, Some(ConsentStopV1::NotFound))] {
+        let consents = GatewayConsentsV1::new(
+            TimelineId::new(),
+            Seq::from_u64(4),
+            EntityId::from_ulid(Ulid::from(subject)),
+            Vec::new(),
+            vec![consent(ROOM, false)],
+        );
+        assert_eq!(replay_stop_of(&consents, actor, named), stopped);
+    }
+}
+
 async fn refusal(
     authorization: Option<GatewayAuthorization>,
 ) -> Result<Option<ConsentStopV1>, WriteRefusalV1> {

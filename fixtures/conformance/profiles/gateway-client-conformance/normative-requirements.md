@@ -12,7 +12,7 @@ resident keys. A successful preview evidence read has no case: its body names co
 an `authorization` member, a name the conformance secret check refuses in a published bundle, so
 only the evidence refusals are pinned. `getEnsembleResult` has no success case: this Gateway
 holds no Ensemble result, so the sub-case pins its refusal. No case covers the ledger
-prediction or OwnTracks operations. Replay is `Unavailable`: `createReplay` and `getReplay` are Draft operations, so the
+prediction or OwnTracks operations. No case calls `createReplay` or `getReplay`, so the
 profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
 service or on the Gateway implementation as its oracle: every expected exchange is written by
 `scripts/generate_gateway_conformance_fixtures.py` from this text.
@@ -296,7 +296,7 @@ are 0.
   no driver committed a client-cache redaction generation (#1449, #1407); on `authorized-rooms`
   a subject export is admitted with the `202` admission receipt, an exact retry answers the same
   receipt, and the export reads back `exported` with the `exact` claim and, as the actor owns no
-  Timeline, its manifest of 72 bytes as its one member. No member read is a `200` case: its
+  Timeline, its manifest of 63 bytes as its one member. No member read is a `200` case: its
   CBOR body is not JSON. The
   authoring context of the `authorized` and `authorized-air-gapped` compositions discloses no
   governance record and no world body, generation 2, the admitted Plugins with the release
