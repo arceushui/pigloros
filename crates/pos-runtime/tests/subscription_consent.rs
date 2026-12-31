@@ -120,6 +120,10 @@ impl Driver for RecordingDriver {
             .collect();
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A Plugin with a Driver and one owned type, for the generated path.

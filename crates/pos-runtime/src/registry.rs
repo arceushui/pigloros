@@ -42,11 +42,11 @@ use crate::output_admission::OutputPolicySourceV1;
 use crate::{
     composition::{
         AdmittedCompositionV1, AdmittedManifestPolicySourceV1, DomainImplementationKindV1,
-        ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1, PluginAvailabilityV1,
-        PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1, PluginIsolationV1,
-        PluginPinFieldV1, PluginPinV1, PluginRegistrationV1, RegisteredEventSchema,
-        RegisteredPlugin, RequiredPluginCompositionV1, RequiredPluginV1,
-        ResolvedPluginCompositionV1, ResolvedPluginV1,
+        ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1, ModelClosureV1,
+        PluginAvailabilityV1, PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1,
+        PluginIsolationV1, PluginPinFieldV1, PluginPinV1, PluginRegistrationV1,
+        RegisteredEventSchema, RegisteredModel, RegisteredPlugin, RequiredPluginCompositionV1,
+        RequiredPluginV1, ResolvedPluginCompositionV1, ResolvedPluginV1,
     },
     counterfactual::declared_observation::DeclaredDriverObservationV1,
     driver::{
@@ -479,6 +479,11 @@ mod coverage_paths {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     struct RestoreFailureDriver {
@@ -520,6 +525,11 @@ mod coverage_paths {
                     )
                 }));
             Ok(())
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -599,6 +609,11 @@ mod coverage_paths {
                 .aborts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -819,6 +834,11 @@ mod coverage_entrypoints {
         fn name(&self) -> &'static str {
             "coverage-registry-driver"
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     struct CommitTrackingDriver {
@@ -843,6 +863,11 @@ mod coverage_entrypoints {
                 .committed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -1016,6 +1041,11 @@ mod coverage_entrypoints {
                             .map(|event| event.header().event_type().as_str().to_owned()),
                     );
                 Ok(())
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
     }
@@ -1395,15 +1425,16 @@ impl PassState {
 /// One Driver's Event-observation declarations, captured once at
 /// registration (ADR-021 Revision 4 Decision 1).
 ///
-/// The host reads only this snapshot for Event delivery, consent filtering
-/// and the Event cursor rule. A later change in the Driver's answers has no
-/// effect and never fails a pass. An entry without a Driver holds the empty
-/// default.
+/// The host reads only this snapshot for Event delivery, consent filtering,
+/// the Event cursor rule and, for its model closure, the composition's models.
+/// A later change in the Driver's answers has no effect and never fails a pass.
+/// An entry without a Driver holds the empty default.
 #[derive(Default)]
 struct DriverEventObservation {
     event_subscriptions: Vec<Kind>,
     verified_prefix_required: bool,
     intervention_targets: Vec<InterventionTargetV1>,
+    model_closure: Option<ModelClosureV1>,
 }
 
 impl DriverEventObservation {
@@ -1422,6 +1453,7 @@ impl DriverEventObservation {
             event_subscriptions: driver.event_subscriptions().to_vec(),
             verified_prefix_required: driver.requires_verified_event_prefix(),
             intervention_targets: driver.intervention_targets(),
+            model_closure: driver.model_closure(),
         };
         observation
             .cursor_subscription_to_consent_sensitive_type()
@@ -2220,7 +2252,23 @@ impl PluginRegistry {
             .collect();
         schemas.sort_unstable_by(|left, right| left.event_type.cmp(&right.event_type));
 
-        PluginComposition { plugins, schemas }
+        let models = self
+            .plugins
+            .iter()
+            .filter_map(|(id, entry)| {
+                let closure = entry.event_observation.model_closure;
+                closure.map(|closure| RegisteredModel {
+                    plugin_id: *id,
+                    closure,
+                })
+            })
+            .collect();
+
+        PluginComposition {
+            plugins,
+            schemas,
+            models,
+        }
     }
 
     /// The `EPF1` digest of each Plugin, in Plugin order.
@@ -5085,6 +5133,11 @@ mod tests {
         ) -> Result<StepOutput, RuntimeError> {
             Ok(StepOutput::empty())
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     #[test]
@@ -5153,6 +5206,11 @@ mod tests {
                     Kind::new("missing.output"),
                     CanonicalBytes::from_static(b"payload"),
                 )]))
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -5672,6 +5730,11 @@ mod tests {
 
         fn commit_fork_timeline(&mut self, _: &CommittedForkHandoff) {
             std::panic::resume_unwind(Box::new("fork handoff fault"));
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -7127,6 +7190,11 @@ mod tests {
         ) -> Result<crate::driver::StepOutput, RuntimeError> {
             Ok(crate::driver::StepOutput::empty())
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     struct PanickingDriver;
@@ -7141,6 +7209,11 @@ mod tests {
             _: ObservationView<'_>,
         ) -> Result<crate::driver::StepOutput, RuntimeError> {
             std::panic::resume_unwind(Box::new("test driver panic"));
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -7160,6 +7233,11 @@ mod tests {
 
         fn abort_step(&mut self) {
             std::panic::resume_unwind(Box::new("test abort panic"));
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -7233,6 +7311,11 @@ mod tests {
             self.state.lock().test_ok().restores += 1;
             Ok(())
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     #[derive(Default)]
@@ -7281,6 +7364,11 @@ mod tests {
                 state.staged = false;
                 state.aborts += 1;
             }
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -7414,6 +7502,11 @@ mod tests {
 
             fn abort_step(&mut self) {
                 *self.aborted.lock().test_ok() = true;
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -7571,6 +7664,11 @@ mod tests {
             fn commit_restore_from_history(&mut self) {
                 std::panic::resume_unwind(Box::new("restore commit panic"));
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let timeline = TimelineId::new();
@@ -7601,6 +7699,11 @@ mod tests {
 
             fn commit_step(&mut self) {
                 std::panic::resume_unwind(Box::new("step commit panic"));
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -7672,6 +7775,11 @@ mod tests {
                     state.staged = false;
                     state.aborts += 1;
                 }
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -8151,6 +8259,11 @@ mod tests {
                 );
                 Ok(StepOutput::new(vec![draft]))
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let mut store = gated_store();
@@ -8242,6 +8355,11 @@ mod tests {
             ) -> Result<StepOutput, RuntimeError> {
                 Ok(StepOutput::empty())
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let mut store = gated_store();
@@ -8289,38 +8407,43 @@ mod tests {
         ));
     }
 
+    struct SubscribedEventDriver {
+        subscriptions: Vec<Kind>,
+        observed: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Driver for SubscribedEventDriver {
+        fn name(&self) -> &'static str {
+            "event-filter"
+        }
+
+        fn event_subscriptions(&self) -> &[Kind] {
+            &self.subscriptions
+        }
+
+        fn step(
+            &mut self,
+            _: TimelineId,
+            observations: ObservationView<'_>,
+        ) -> Result<StepOutput, RuntimeError> {
+            self.observed.lock().test_ok().extend(
+                observations
+                    .events()
+                    .iter()
+                    .map(|event| event.event_type.as_str().to_owned()),
+            );
+            Ok(StepOutput::empty())
+        }
+
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
+    }
+
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn selected_driver_never_receives_gateway_owned_consent_events() {
-        struct EventDriver {
-            subscriptions: Vec<Kind>,
-            observed: Arc<Mutex<Vec<String>>>,
-        }
-
-        impl Driver for EventDriver {
-            fn name(&self) -> &'static str {
-                "event-filter"
-            }
-
-            fn event_subscriptions(&self) -> &[Kind] {
-                &self.subscriptions
-            }
-
-            fn step(
-                &mut self,
-                _: TimelineId,
-                observations: ObservationView<'_>,
-            ) -> Result<StepOutput, RuntimeError> {
-                self.observed.lock().test_ok().extend(
-                    observations
-                        .events()
-                        .iter()
-                        .map(|event| event.event_type.as_str().to_owned()),
-                );
-                Ok(StepOutput::empty())
-            }
-        }
-
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut registry = gated_registry();
         let plugin_id = PluginId::new();
@@ -8340,7 +8463,7 @@ mod tests {
                 version: "0.1.0".to_owned(),
                 owned_event_types: Vec::new(),
                 from_plugin: false,
-                driver: Some(Box::new(EventDriver {
+                driver: Some(Box::new(SubscribedEventDriver {
                     subscriptions: subscriptions.clone(),
                     observed: Arc::clone(&observed),
                 })),
@@ -8354,6 +8477,7 @@ mod tests {
                     event_subscriptions: subscriptions,
                     verified_prefix_required: false,
                     intervention_targets: Vec::new(),
+                    model_closure: None,
                 },
                 pass_state: PassState::new(owner_id),
                 chain: StepChainV1::Lookup,
@@ -8510,6 +8634,11 @@ mod tests {
                     name: "failing".to_owned(),
                 })
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let mut store = gated_store();
@@ -8566,6 +8695,11 @@ mod tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let mut store = gated_store();
@@ -8617,6 +8751,11 @@ mod tests {
                     CanonicalBytes::from_vec(Vec::new()),
                 )]))
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let mut store = gated_store();
@@ -8653,6 +8792,11 @@ mod tests {
                     CanonicalBytes::from_vec(Vec::new()),
                 )]))
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         struct AllowedDriver;
@@ -8671,6 +8815,11 @@ mod tests {
                     Kind::new("driver.allowed.v1"),
                     CanonicalBytes::from_vec(Vec::new()),
                 )]))
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -8742,6 +8891,11 @@ mod tests {
                 .into_iter()
                 .collect();
             Ok(crate::driver::StepOutput::new(drafts))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
@@ -8862,6 +9016,11 @@ mod tests {
                 _: ObservationView<'_>,
             ) -> Result<StepOutput, RuntimeError> {
                 Ok(StepOutput::empty())
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -9023,6 +9182,11 @@ mod tests {
                     CanonicalBytes::from_static(b"sensitive"),
                 )]))
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let timeline = TimelineId::new();
@@ -9088,6 +9252,11 @@ mod tests {
 
             fn tick_interval(&self) -> Duration {
                 self.interval
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -9178,6 +9347,11 @@ mod tests {
             fn tick_interval(&self) -> Duration {
                 self.interval
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
+            }
         }
 
         let mut registry = gated_registry();
@@ -9233,6 +9407,11 @@ mod tests {
                     CanonicalBytes::from_vec(vec![]),
                 );
                 Ok(StepOutput::new(vec![event]))
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -9293,6 +9472,11 @@ mod tests {
             ) -> Result<StepOutput, RuntimeError> {
                 self.observed.lock().test_ok().push(observations.len());
                 Ok(StepOutput::empty())
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+                None
             }
         }
 
@@ -9986,6 +10170,11 @@ mod coverage_public_error_paths {
         ) -> Result<StepOutput, RuntimeError> {
             Ok(StepOutput::empty())
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     struct MismatchedSensitiveDriver {
@@ -10007,6 +10196,11 @@ mod coverage_public_error_paths {
                 Kind::new("retention.extend.v1"),
                 CanonicalBytes::from_static(b"coverage"),
             )]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 

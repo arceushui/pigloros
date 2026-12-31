@@ -410,6 +410,11 @@ impl Driver for ScriptedDriver {
     fn abort_step(&mut self) {
         record(&self.log, format!("{}:abort", self.name));
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct TestPlugin {
@@ -1636,6 +1641,11 @@ impl Driver for ProbingDriver {
             Kind::new(self.event_type),
             CanonicalBytes::from_static(b"probed"),
         )]))
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -2921,6 +2931,11 @@ impl Driver for BasisDriver {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn abort_step(&mut self) {
         record(&self.log, format!("{}:abort", self.name));
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

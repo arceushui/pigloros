@@ -45,6 +45,10 @@ impl Driver for CountingDriver {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn draft() -> EventDraft {
