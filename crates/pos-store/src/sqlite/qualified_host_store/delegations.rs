@@ -138,7 +138,10 @@ delegate! {
         exclusive fork(parent: TimelineId, at_seq: Seq, name: &str) -> Result<Timeline, CoreError>;
         exclusive fork_for_host_transition_with_meta(permit: &ErasureTopologyTransitionPermitV1, parent: TimelineId, at_seq: Seq, meta: TimelineMeta) -> Result<Timeline, CoreError>;
         shared list_timelines() -> Result<Vec<Timeline>, CoreError>;
-        shared list_subject_timeline_scope_for_host(permit: &pos_core::HostTimelineReadPermitV1, owner: pos_core::EntityId, excluded: &[TimelineId], maximum: usize) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError>;
+        shared list_subject_timeline_scope_for_host(permit: &pos_core::HostTimelineReadPermitV1, owner: pos_core::EntityId, excluded: &[TimelineId], from: Option<TimelineId>, maximum: usize) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError>;
+        shared read_export_claim_by_entity(timeline: TimelineId, entity: pos_core::EntityId) -> Result<Option<Event>, CoreError>;
+        shared read_export_claim_by_correlation(timeline: TimelineId, correlation: pos_core::CorrelationId) -> Result<Option<Event>, CoreError>;
+        shared count_export_requests(timeline: TimelineId, maximum: usize) -> Result<usize, CoreError>;
         shared root_timeline_count_bounded(maximum: usize) -> Result<usize, CoreError>;
         shared get_timeline(id: TimelineId) -> Result<Option<Timeline>, CoreError>;
         shared get_timeline_for_host_transition(permit: &ErasureTopologyTransitionPermitV1, id: TimelineId) -> Result<Option<Timeline>, CoreError>;

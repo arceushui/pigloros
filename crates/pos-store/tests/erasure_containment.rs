@@ -136,6 +136,7 @@ fn assert_unbound_fails_closed<S: EventStore>(
                 &ErasureContainmentGateV1::new_test_open().host_timeline_read_permit(),
                 EntityId::new(),
                 &[],
+                None,
                 1,
             )
             .err()
@@ -288,7 +289,7 @@ fn subject_scope_list<S: EventStore>(
     maximum: usize,
 ) -> Result<Vec<HostTimelineScopeRowV1>, pos_core::CoreError> {
     let permit = gate.host_timeline_read_permit();
-    store.list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
+    store.list_subject_timeline_scope_for_host(&permit, owner, excluded, None, maximum)
 }
 
 fn subject_scope_row(

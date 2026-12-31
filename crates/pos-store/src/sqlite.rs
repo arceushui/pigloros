@@ -2936,6 +2936,15 @@ impl SqliteStore {
                  state_cbor BLOB NOT NULL
              );
              CREATE UNIQUE INDEX IF NOT EXISTS idx_events_event_id ON events(event_id);
+             CREATE INDEX IF NOT EXISTS idx_events_export_claim
+             ON events(timeline_id, entity_id)
+             WHERE event_type IN ('export.request.v1', 'export.volume.v1');
+             CREATE INDEX IF NOT EXISTS idx_events_export_successor
+             ON events(timeline_id, correlation_id)
+             WHERE event_type = 'export.volume.v1';
+             CREATE INDEX IF NOT EXISTS idx_events_export_series
+             ON events(timeline_id)
+             WHERE event_type = 'export.request.v1';
              CREATE TABLE IF NOT EXISTS append_identities (
                  dedup_key BLOB PRIMARY KEY CHECK (length(dedup_key) = 32),
                  scope_key BLOB NOT NULL CHECK (length(scope_key) = 32),
@@ -7015,6 +7024,45 @@ impl SqliteStore {
     }
 }
 
+/// The reads of export claims name their index, so that a change of schema
+/// or statement fails instead of scanning.
+const EXPORT_CLAIM_BY_ENTITY: &str = "SELECT event_id FROM events \
+     INDEXED BY idx_events_export_claim \
+     WHERE timeline_id = ?1 AND entity_id = ?2 \
+     AND event_type IN ('export.request.v1', 'export.volume.v1') LIMIT 1";
+const EXPORT_CLAIM_BY_CORRELATION: &str = "SELECT event_id FROM events \
+     INDEXED BY idx_events_export_successor \
+     WHERE timeline_id = ?1 AND correlation_id = ?2 \
+     AND event_type = 'export.volume.v1' LIMIT 1";
+const EXPORT_REQUEST_COUNT: &str = "SELECT COUNT(*) FROM (SELECT 1 FROM events \
+     INDEXED BY idx_events_export_series \
+     WHERE timeline_id = ?1 AND event_type = 'export.request.v1' LIMIT ?2)";
+
+impl SqliteStore {
+    /// The claim Event that `statement` locates for `value` on `timeline`.
+    fn read_located_export_claim(
+        &self,
+        timeline: TimelineId,
+        statement: &str,
+        value: &str,
+    ) -> Result<Option<Event>, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            store
+                .conn
+                .query_row(statement, params![timeline.to_string(), value], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(|error| CoreError::Storage(error.to_string()))
+        })
+        .and_then(|located| {
+            located.map_or(Ok(None), |id| {
+                parse_event_id(&id).and_then(|id| self.read_event_by_id(timeline, id))
+            })
+        })
+    }
+}
+
 impl EventStore for SqliteStore {
     fn commit_artifact_registration_batch(
         &mut self,
@@ -7770,6 +7818,7 @@ impl EventStore for SqliteStore {
         permit: &pos_core::HostTimelineReadPermitV1,
         owner: pos_core::EntityId,
         excluded: &[TimelineId],
+        from: Option<TimelineId>,
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
@@ -7785,7 +7834,7 @@ impl EventStore for SqliteStore {
                 withheld: false,
             })
             .collect();
-        pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum)
+        pos_core::select_subject_timeline_scope(rows, owner, excluded, from, maximum)
             .into_iter()
             .map(|row| {
                 let fence = self.with_erasure_read_filter(
@@ -7797,6 +7846,45 @@ impl EventStore for SqliteStore {
                 crate::subject_scope_row_with_flags(row, fence, geographic)
             })
             .collect()
+    }
+
+    fn read_export_claim_by_entity(
+        &self,
+        timeline: TimelineId,
+        entity: pos_core::EntityId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(timeline, EXPORT_CLAIM_BY_ENTITY, &entity.to_string())
+    }
+
+    fn read_export_claim_by_correlation(
+        &self,
+        timeline: TimelineId,
+        correlation: pos_core::CorrelationId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(
+            timeline,
+            EXPORT_CLAIM_BY_CORRELATION,
+            &correlation.to_string(),
+        )
+    }
+
+    fn count_export_requests(
+        &self,
+        timeline: TimelineId,
+        maximum: usize,
+    ) -> Result<usize, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            let limit = i64::try_from(maximum.saturating_add(1)).unwrap_or(i64::MAX);
+            store
+                .conn
+                .query_row(
+                    EXPORT_REQUEST_COUNT,
+                    params![timeline.to_string(), limit],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| CoreError::Storage(error.to_string()))
+                .map(|count| usize::try_from(count).unwrap_or(0))
+        })
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {
@@ -23906,7 +23994,7 @@ mod tests {
         gate.freeze_timeline_for_test(both);
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let flags = rows
             .iter()
@@ -23941,7 +24029,7 @@ mod tests {
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let withheld = rows
             .iter()
@@ -23961,7 +24049,7 @@ mod tests {
             .clone()
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
-        let result = store.list_subject_timeline_scope_for_host(&permit, EntityId::new(), &[], 1);
+        let result = store.list_subject_timeline_scope_for_host(&permit, EntityId::new(), &[], None, 1);
         FAIL_ROWS_NEXT.with(|f| f.set(false));
         assert_storage_err(result.map(|_| ()));
     }

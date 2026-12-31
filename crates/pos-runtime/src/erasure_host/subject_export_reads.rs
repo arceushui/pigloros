@@ -19,15 +19,14 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use pos_core::{
-    EntityId, ErasureHostErrorV1, ErasureProtectedOperationV1, Event, EventReadBounds, Hash,
+    CorrelationId, EntityId, ErasureHostErrorV1, ErasureProtectedOperationV1, Event, EventReadBounds, Hash,
     HostTimelineScopeRowV1, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 
 use super::{map_erasure_error, ErasureReadSenderV1, MapStoreErrorV1};
 use crate::community_plugin_host::cbor;
 use crate::subject_export::{
-    ExportReadBudgetV1, ExportReadErrorV1, EXPORT_READ_CALL_BYTES_V1, EXPORT_READ_CHUNK_EVENTS_V1,
-    EXPORT_READ_EVENT_OVERHEAD_V1,
+    export_event_read_cost_v1, ExportReadBudgetV1, ExportReadErrorV1, EXPORT_READ_CALL_BYTES_V1, EXPORT_READ_CHUNK_EVENTS_V1,
 };
 
 /// The local sequences one chunk spans after its first.
@@ -98,7 +97,8 @@ impl ErasureReadSenderV1<'_> {
     /// erasure fence and the geographic rule otherwise hide from
     /// [`Self::timelines`].
     ///
-    /// At most `maximum + 1` rows come back, so a longer answer than
+    /// The Timelines before `from` are left out after the lineage is
+    /// followed. At most `maximum + 1` rows come back, so a longer answer than
     /// `maximum` tells the caller the scope is over its bound. Only the output
     /// is bounded, and a row is fixed-size metadata: the cost is that of
     /// scanning every Timeline of the store, so `maximum` is no bound on work;
@@ -114,6 +114,7 @@ impl ErasureReadSenderV1<'_> {
         &mut self,
         owner: EntityId,
         excluded: &[TimelineId],
+        from: Option<TimelineId>,
         maximum: usize,
     ) -> Result<Vec<HostTimelineScopeRowV1>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
@@ -121,7 +122,59 @@ impl ErasureReadSenderV1<'_> {
         self.host
             .store
             .host_store()
-            .list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
+            .list_subject_timeline_scope_for_host(&permit, owner, excluded, from, maximum)
+            .map_store_error()
+    }
+
+    /// The export claim of `entity` on the `exports` Timeline, if any.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn export_claim_by_entity(
+        &mut self,
+        timeline: TimelineId,
+        entity: EntityId,
+    ) -> Result<Option<Event>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        self.host
+            .store
+            .host_store()
+            .read_export_claim_by_entity(timeline, entity)
+            .map_store_error()
+    }
+
+    /// The follow-on claim of one correlation on the `exports` Timeline.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn export_claim_by_correlation(
+        &mut self,
+        timeline: TimelineId,
+        correlation: CorrelationId,
+    ) -> Result<Option<Event>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        self.host
+            .store
+            .host_store()
+            .read_export_claim_by_correlation(timeline, correlation)
+            .map_store_error()
+    }
+
+    /// The number of first-volume claims on the `exports` Timeline, at most
+    /// `maximum + 1`.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn export_request_count(
+        &mut self,
+        timeline: TimelineId,
+        maximum: usize,
+    ) -> Result<usize, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        self.host
+            .store
+            .host_store()
+            .count_export_requests(timeline, maximum)
             .map_store_error()
     }
 
@@ -325,7 +378,7 @@ fn charge_export_call(
 ) -> Result<(), ExportReadErrorV1> {
     let cost = events
         .iter()
-        .map(export_read_cost)
+        .map(export_event_read_cost_v1)
         .fold(0, u64::saturating_add);
     let answered =
         cbor::length(events.len()) == expected || cost >= cbor::length(EXPORT_READ_CALL_BYTES_V1);
@@ -338,12 +391,6 @@ fn charge_export_call(
             check_export_deadline(budget)
         }
     }
-}
-
-/// The read bytes of one Event: its stored payload and type, plus 64.
-fn export_read_cost(event: &Event) -> u64 {
-    cbor::length(event.payload.len() + event.event_type.as_str().len())
-        .saturating_add(EXPORT_READ_EVENT_OVERHEAD_V1)
 }
 
 fn check_export_deadline(budget: &ExportReadBudgetV1) -> Result<(), ExportReadErrorV1> {

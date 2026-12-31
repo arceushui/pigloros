@@ -351,7 +351,7 @@ fn subject_scope_read(
     maximum: usize,
 ) -> Vec<HostTimelineScopeRowV1> {
     let mut sender = ok(host.read_sender());
-    ok(sender.export_subject_timeline_scope(owner, host_roots, maximum))
+    ok(sender.export_subject_timeline_scope(owner, host_roots, None, maximum))
 }
 
 fn subject_scope_ids(rows: &[HostTimelineScopeRowV1]) -> Vec<TimelineId> {
@@ -450,7 +450,7 @@ fn a_stale_sender_reads_no_subject_scope() {
         generation: ErasureReferenceV1::from_digest([129; 32]),
     };
     assert_eq!(
-        stale.export_subject_timeline_scope(EntityId::new(), &[], 1),
+        stale.export_subject_timeline_scope(EntityId::new(), &[], None, 1),
         Err(ErasureHostErrorV1::StaleGeneration)
     );
 }
