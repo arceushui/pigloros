@@ -226,6 +226,8 @@ impl ExportBuildV1 {
     /// The retryable store failure once a pinned row changed or a key step
     /// asked the build to stop, and else the refusal of the build.
     pub(crate) fn step(&mut self, host: &mut ErasureExecutionHostV1) -> ExportResult<bool> {
+        #[cfg(test)]
+        let _timer = super::measure::Timer::new("build");
         require_unstopped(&self.stop)?;
         match self.work_share(host) {
             Ok(done) => Ok(done),

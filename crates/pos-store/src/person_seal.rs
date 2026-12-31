@@ -318,16 +318,18 @@ impl PersonSealerV1 {
         };
         let service = self.required_service()?;
         let row = row(at)?;
-        service
-            .person_key(at.person, Some(at.epoch), row.as_ref())
-            .and_then(|key| service.lend(&key))
-            .map(|session| PersonStoreKeyV1 {
-                held: Some(HeldKeyV1 {
-                    at,
-                    session: Rc::from(session),
-                }),
-            })
-            .map_err(person_seal_error)
+        crate::measure_probe::timed(&crate::measure_probe::LEND_NANOS, || {
+            service
+                .person_key(at.person, Some(at.epoch), row.as_ref())
+                .and_then(|key| service.lend(&key))
+        })
+        .map(|session| PersonStoreKeyV1 {
+            held: Some(HeldKeyV1 {
+                at,
+                session: Rc::from(session),
+            }),
+        })
+        .map_err(person_seal_error)
     }
 }
 
@@ -429,7 +431,11 @@ impl PersonStoreKeyV1 {
         sealed: impl FnOnce(&dyn PersonSealSessionV1) -> Result<T, PersonSealErrorV1>,
     ) -> Result<T, CoreError> {
         self.held.as_ref().map_or_else(clear, |held| {
-            sealed(held.session.as_ref()).map_err(person_seal_error)
+            crate::measure_probe::CIPHER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::measure_probe::timed(&crate::measure_probe::CIPHER_NANOS, || {
+                sealed(held.session.as_ref())
+            })
+            .map_err(person_seal_error)
         })
     }
 

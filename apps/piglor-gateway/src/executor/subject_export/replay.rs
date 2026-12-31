@@ -105,6 +105,8 @@ pub(super) struct ExportFoldV1 {
 /// # Errors
 /// The internal-failure arm when the World Reducers are not installed.
 pub(super) fn plan_export_fold(build: &mut ExportBuildV1) -> ExportResult<ExportFoldV1> {
+    #[cfg(test)]
+    let _timer = super::measure::Timer::new("plan");
     let pins = build.pins();
     let mut members = build.take_members();
     let own: BTreeMap<TimelineId, OpenedEventsV1> = members
@@ -240,6 +242,8 @@ impl ExportFoldEndingV1 {
     /// # Errors
     /// The internal-failure arm.
     pub(super) fn end(self) -> ExportResult<ExportFoldEndedV1> {
+        #[cfg(test)]
+        let _timer = super::measure::Timer::new("ending");
         let started = Instant::now();
         let Self {
             actor,
@@ -284,6 +288,8 @@ pub(super) fn export_fold_step(
     fold: &mut TimelineFoldV1,
     context: &ExportFoldContextV1,
 ) -> ExportResult<ExportFoldStepV1> {
+    #[cfg(test)]
+    let _timer = super::measure::Timer::new("fold");
     require_unstopped(&context.stop)?;
     let started = Instant::now();
     let deadline = context.part_deadline(started);

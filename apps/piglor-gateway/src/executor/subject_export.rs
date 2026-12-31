@@ -606,6 +606,8 @@ pub(crate) fn pin_new_export(
     admission: &ExportAdmissionV1,
     now: Instant,
 ) -> ExportResult<ExportPinV1> {
+    #[cfg(test)]
+    let _timer = measure::Timer::new("pin");
     let scan = scan_subject_exports(host)?;
     let roots = export_roots(host)?;
     if let Some(admitted) = find_export_claim(&scan.events, commit, &roots)? {
@@ -789,6 +791,8 @@ pub(crate) fn finish_new_export(
     mut new: NewExportV1,
     now: Instant,
 ) -> ExportResult<AdmittedExportV1> {
+    #[cfg(test)]
+    let _timer = measure::Timer::new("final");
     let scan = scan_subject_exports(host)?;
     let roots = export_roots(host)?;
     if let Some(admitted) = find_export_claim(&scan.events, commit, &roots)? {
@@ -2304,6 +2308,9 @@ pub mod drivers;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
+
+#[cfg(test)]
+pub(crate) mod measure;
 
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
