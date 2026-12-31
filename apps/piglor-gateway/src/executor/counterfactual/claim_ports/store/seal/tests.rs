@@ -9,12 +9,14 @@ use super::{
     *,
 };
 use crate::{
+    counterfactual_service::tests::{actor_root_takes_one, recount},
     executor::counterfactual::{
         claim_ports::StoredClaimV1,
         claim_records::ParentCheckV1,
         claim_run::ClaimStorePortsV1,
         commit::{ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE},
         host::{open_requests_timeline, REQUEST_EVENT_TYPE},
+        quota::QuotaRefusalV1,
         records::{
             replicate_ensemble_id, ConditionV1, CounterfactualKindV1, EnsembleContentV1,
             EnsembleForkRequestV1, EnsembleRequestV1, EnsembleResultRecordV1, EventRefV1,
@@ -230,6 +232,27 @@ async fn only_an_ensemble_whose_members_ended_is_sealed_once() -> TestResult {
     assert_eq!(stored(&sealing).await, record);
     drop(sealing);
     gateway.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unwritten_result_keeps_room_in_the_actor_root() -> TestResult {
+    let (mut gateway, claim) = ensemble(false)?;
+    append(&gateway, &claim, [failed(&claim, 0), failed(&claim, 1)]).await;
+    let full = Err(QuotaRefusalV1::ActorRoot);
+    // One slot for the claim, one for its member and one for the result.
+    recount(&mut gateway).await;
+    assert_eq!(actor_root_takes_one(&gateway, &claim, 2), full);
+    assert_eq!(actor_root_takes_one(&gateway, &claim, 3), Ok(()));
+    let step = ports(&gateway, &claim).write_ensemble_result().await;
+    assert_eq!(step, ResultStepV1::Written);
+    assert_eq!(actor_root_takes_one(&gateway, &claim, 2), Ok(()));
+    assert_eq!(actor_root_takes_one(&gateway, &claim, 1), full);
+    // A restart finds the stored result.
+    recount(&mut gateway).await;
+    assert_eq!(actor_root_takes_one(&gateway, &claim, 2), Ok(()));
+    gateway.shutdown().await?;
+    drop(gateway);
     Ok(())
 }
 

@@ -267,6 +267,40 @@ fn round_trips(record: &EnsembleResultRecordV1) -> bool {
 }
 
 #[test]
+fn every_result_name_is_its_served_text() {
+    use MeasureStatusV1::{Computed, InsufficientMembers};
+    use StopReasonV1::{ParticipantIsPerson, PopulationMemberIsPerson};
+    assert_eq!(
+        [Computed, InsufficientMembers].map(MeasureStatusV1::as_str),
+        ["computed", "insufficient-members"]
+    );
+    assert_eq!(
+        [UnavailableV1::OutOfRange, UnavailableV1::EntityAbsent].map(UnavailableV1::as_str),
+        ["out-of-range", "entity-absent"]
+    );
+    assert_eq!(
+        [PopulationMemberIsPerson, ParticipantIsPerson].map(StopReasonV1::as_str),
+        ["population-member-is-person", "participant-is-person"]
+    );
+    assert_eq!(
+        [ReplayTierV1::Strict, ReplayTierV1::Recorded].map(ReplayTierV1::as_str),
+        ["strict", "recorded"]
+    );
+    assert_eq!(
+        [PeopleAfterCutV1::Absent, PeopleAfterCutV1::HeldFixed].map(PeopleAfterCutV1::as_str),
+        ["absent", "held-fixed"]
+    );
+    assert_eq!(
+        [
+            CounterfactualClaimV1::ProfileRecomputation,
+            CounterfactualClaimV1::RecordedCounterfactual,
+        ]
+        .map(CounterfactualClaimV1::as_str),
+        ["profile-recomputation", "recorded-counterfactual"]
+    );
+}
+
+#[test]
 fn the_launch_results_match_their_vectors() {
     for (record, vector) in [
         (plain(), V1_PLAIN),

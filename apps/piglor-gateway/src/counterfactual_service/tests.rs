@@ -56,6 +56,30 @@ fn room_for_sixteen(gateway: &Gateway, claim: &StoredClaimV1) -> Result<(), Quot
     )
 }
 
+/// Whether the claim's actor root, holding at most `free_slots` more Events,
+/// still takes a claim of one member.
+pub fn actor_root_takes_one(
+    gateway: &Gateway,
+    claim: &StoredClaimV1,
+    free_slots: u64,
+) -> Result<(), QuotaRefusalV1> {
+    let quota = gateway.counterfactual.quota.lock();
+    quota.unwrap_or_else(PoisonError::into_inner).check_commit(
+        claim.record.principal_id,
+        claim.record.actor_entity_id,
+        1,
+        free_slots,
+        std::time::Instant::now(),
+        || true,
+    )
+}
+
+/// Count the open claims again from the store, as after a restart.
+pub async fn recount(gateway: &mut Gateway) {
+    gateway.counterfactual = CounterfactualStateV1::default();
+    drop(must(rebuild(gateway).await));
+}
+
 async fn marked_claims(gateway: &Gateway) -> Vec<Ulid> {
     let command = |host: &mut ErasureExecutionHostV1| {
         scan_requests(host).map(|scan| HostClassificationV1::of(&scan.events))
