@@ -121,6 +121,7 @@
  ],
  "limitations": [
   "The stand-in answers are the contract's examples, some with a failure code, a state or the mode identity of the case changed. They prove nothing about the Gateway.",
+  "The stand-in's Air-Gapped authoring context is the contract's example with a governance record id put in: the example names none, and a Scenario Room without one is not a valid request.",
   "A stand-in case blocks no network route of a client, so it says nothing about Air-Gapped network use.",
   "A transcript does not show what a client displays; each client's own tests cover that."
  ]

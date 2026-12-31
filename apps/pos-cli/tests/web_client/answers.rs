@@ -242,9 +242,12 @@ pub(super) fn set_session_routes(stub: &Stub, mode: &str) -> TestResult {
         { "consent_ref": "01JC0GATEWAYW90C0NSENT0002", "state": "granted", "export_permitted": true },
     ]);
     stub.on("GET /v1/session", [Reply::Answer(status, session)]);
+    let (status, mut context) = response(&format!("authoring-context-{mode}"))?;
+    // The Air-Gapped example names no record, and a room without one is not a valid request.
+    context["governance_record_id"] = json!("01JC0GATEWAYW90G0VERNANCE1");
     stub.on(
         "GET /v1/authoring-context",
-        [example(&format!("authoring-context-{mode}"))?],
+        [Reply::Answer(status, context)],
     );
     Ok(())
 }
