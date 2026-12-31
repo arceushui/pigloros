@@ -450,14 +450,14 @@ impl Gateway {
             .take_slot(Ulid::from_bytes(acting.principal_id))
             .map_err(CounterfactualErrorV1::Quota)?;
         self.require_person_counterfactuals()?;
-        let (permit, committed) = self
-            .claimed_or_admitted(
-                self.measures_covered(permit, &request).await?,
-                &acting,
-                idempotency_key,
-                request,
-            )
-            .await?;
+        // Boxed: held inline, admission makes every caller's future too large.
+        let (permit, committed) = Box::pin(self.claimed_or_admitted(
+            self.measures_covered(permit, &request).await?,
+            &acting,
+            idempotency_key,
+            request,
+        ))
+        .await?;
         let preview_id = committed.claim.preview_id;
         let (principal_id, actor) = (acting.principal_id, acting.actor);
         let preview_digest = self
