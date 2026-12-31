@@ -236,8 +236,10 @@ async fn served_bound(
     prepare(&path);
     let binding = test_binding(mode, []);
     let host = test_attach_host(host(kind).must(), &binding);
-    let gateway =
+    let mut gateway =
         local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();
+    // These tests test no executor deadline, so a slow runner must not fail them.
+    gateway.store.lift_deadlines_for_test();
     served_of(gateway).await
 }
 

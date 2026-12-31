@@ -43,8 +43,9 @@ async fn erasing() -> Erasing {
         ErasureExecutionHostV1::open_with_authority(store, erasure.composition(), limits).must();
     let mut host = test_attach_host(opened, &binding);
     let started = erasure.start(&mut host);
-    let gateway =
+    let mut gateway =
         local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();
+    gateway.store.lift_deadlines_for_test();
     // The tick is far off, so only the startup run and an admission wake it.
     let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, Duration::from_hours(1));
     let scene = scene_over(served_of(gateway).await, true).await;

@@ -1,0 +1,209 @@
+{
+  "name": "replay",
+  "poll_interval_ms": 100,
+  "timeout_ms": 120000,
+  "rows": {
+    "3": {
+      "drop_ins": [
+        "deploy/systemd/drop-ins/local-erasure.conf",
+        "scripts/epf1_budgets/drop-ins/positive-registration.conf"
+      ],
+      "epf1": "replay-local",
+      "variables": {
+        "profile": "replay-v1"
+      }
+    },
+    "4": {
+      "drop_ins": [
+        "deploy/systemd/drop-ins/air-gapped-local-erasure.conf",
+        "scripts/epf1_budgets/drop-ins/air-gapped-positive-registration.conf"
+      ],
+      "epf1": "replay-air-gapped",
+      "variables": {
+        "profile": "replay-v1"
+      }
+    }
+  },
+  "variables": {
+    "actor": "01JC0GATEWAYF1XTVREACT0R00",
+    "body": "01JC0GATEWAYF1XTVREB0DY000"
+  },
+  "steps": [
+    {
+      "id": "timeline",
+      "method": "POST",
+      "path": "/v1/timelines",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "body": {
+        "name": "parity"
+      },
+      "status": 201,
+      "capture": {
+        "timeline": "/id"
+      }
+    },
+    {
+      "id": "action-1",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/actions",
+      "headers": {
+        "Idempotency-Key": "parity-action-1"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "capability": "world.action.v1.submit",
+        "payload": {
+          "actor_entity_id": "${actor}",
+          "body_entity_id": "${body}",
+          "action_kind": "impulse",
+          "params": [
+            0.5,
+            0.25
+          ],
+          "action_scope": 0,
+          "catalogue_version": 1,
+          "tick": 1
+        }
+      },
+      "status": 201
+    },
+    {
+      "id": "action-2",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/actions",
+      "headers": {
+        "Idempotency-Key": "parity-action-2"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "capability": "world.action.v1.submit",
+        "payload": {
+          "actor_entity_id": "${actor}",
+          "body_entity_id": "${body}",
+          "action_kind": "target_velocity",
+          "params": [
+            0.25,
+            0.5
+          ],
+          "action_scope": 0,
+          "catalogue_version": 1,
+          "tick": 2
+        }
+      },
+      "status": 201
+    },
+    {
+      "id": "signal-1",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/signals",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "dimension": "trust",
+        "value": 0.5
+      },
+      "status": 201
+    },
+    {
+      "id": "signal-2",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/signals",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "dimension": "opinion",
+        "value": -0.25
+      },
+      "status": 201
+    },
+    {
+      "id": "export",
+      "method": "POST",
+      "path": "/v1/me/exports",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-export"
+      },
+      "body": {
+        "schema_version": 1,
+        "include": [
+          "events"
+        ],
+        "external_copy_acknowledged": true
+      },
+      "status": 202,
+      "capture": {
+        "export": "/operation_id"
+      }
+    },
+    {
+      "id": "export-page",
+      "method": "GET",
+      "path": "/v1/me/exports/${export}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "expect": {
+        "/state": "exported",
+        "/next_cursor": null,
+        "/repro_manifest/signature": "signed"
+      },
+      "capture": {
+        "member_count": "/member_count",
+        "manifest_digest": "/repro_manifest/digest"
+      }
+    },
+    {
+      "id": "replay",
+      "method": "POST",
+      "path": "/v1/replays",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-replay"
+      },
+      "body": {
+        "export_id": "${export}",
+        "expected_manifest_digest": "${manifest_digest}",
+        "timeline_id": "${timeline}",
+        "reproducibility_class": "recorded-replay",
+        "profile_id": "replay-v1",
+        "minimum_replay_claim": "exact"
+      },
+      "status": 202,
+      "capture": {
+        "replay": "/operation_id"
+      }
+    },
+    {
+      "id": "replay-finished",
+      "method": "GET",
+      "path": "/v1/replays/${replay}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "until": {
+        "pointer": "/state",
+        "terminal": [
+          "complete",
+          "failed",
+          "degraded"
+        ]
+      },
+      "expect": {
+        "/state": "complete",
+        "/verification_outcome": "verified-exact",
+        "/replay_claim": "exact",
+        "/timeline_id": "${timeline}"
+      },
+      "epf1": true
+    }
+  ]
+}

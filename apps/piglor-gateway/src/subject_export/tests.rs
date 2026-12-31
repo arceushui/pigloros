@@ -126,13 +126,14 @@ async fn served_export(directory: &tempfile::TempDir, export_permitted: bool) ->
     seed_gateway_grants(&path, &provision).must();
     provision_on_host(&mut host().must(), &provision).must();
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(
+    let mut gateway = local_gateway(
         test_attach_host(host().must(), &binding),
         None,
         &binding,
         crate::PositiveRegistrationV1::Refused,
     )
     .must();
+    gateway.store.lift_deadlines_for_test();
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),

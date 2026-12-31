@@ -90,12 +90,9 @@ fn compose_with(path: &str, keyed: &[&str]) -> TestResult<Gateway> {
     for subject in keyed {
         host.assign_test_person_key(entity(subject)?)?;
     }
-    Ok(local_gateway(
-        host,
-        None,
-        &binding,
-        crate::PositiveRegistrationV1::Refused,
-    )?)
+    let mut gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
+    gateway.store.lift_deadlines_for_test();
+    Ok(gateway)
 }
 
 fn compose(path: &str) -> TestResult<Gateway> {
