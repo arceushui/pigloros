@@ -10,7 +10,10 @@ smoke_root="/run/plugin-conformance-smoke-root"
 _active_work=""
 _active_stage_pid=""
 _active_selector_pid=""
+_active_mode=""
+_active_since=""
 _collector_done=0
+runtime_units='pigloros-provider-runtime-*.service'
 
 stop_active_runtime() {
   if [[ -n ${_active_selector_pid} ]]; then
@@ -32,7 +35,48 @@ stop_active_runtime() {
   rm -rf -- "${smoke_root}" "${smoke_img}" || true
 }
 
+# Records why a hosted mode failed, before the cleanup stops the units.
+record_failure_diagnostics() {
+  [[ -n ${_active_since} ]] || return 0
+  {
+    printf 'mode %s\n' "${_active_mode}"
+    systemctl show "${runtime_units}" --all \
+      --property=Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus || true
+    journalctl --sync || true
+    journalctl --boot --since="@${_active_since}" --no-pager --output=short-monotonic _PID=1 \
+      | { grep -F 'pigloros-provider-' || true; } | tail -n 20
+    journalctl --boot --since="@${_active_since}" --no-pager --output=short-monotonic \
+      --unit="${runtime_units}" | tail -n 60
+    tail -n 20 "${out}/selector-${_active_mode}.stderr" || true
+  } >"${out}/failure-diagnostics" 2>&1
+}
+
+# Waits for the runtime's reconciliation outcome. It fails as soon as the runtime reports a
+# failure or is gone; the host's VM timeout bounds a runtime that does neither.
+wait_for_reconciliation() {
+  local active log
+  while true; do
+    # Liveness is read first, so a line written just before an exit is still seen.
+    active="$(systemctl list-units --type=service --state=active --no-legend --plain "${runtime_units}")"
+    log="$(journalctl --boot --since="@${_active_since}" --no-pager --output=cat \
+      --unit="${runtime_units}" 2>/dev/null || true)"
+    if grep -q '^pos-sandboxd: restart reconciliation finished' <<<"${log}"; then
+      return 0
+    fi
+    if grep -Eq '^pos-sandboxd: restart reconciliation (failed|could not start)' <<<"${log}"; then
+      return 1
+    fi
+    if [[ -z ${active} ]] || ! kill -0 "${_active_selector_pid}" 2>/dev/null; then
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
 on_exit() {
+  if [[ ${_collector_done} -ne 1 ]]; then
+    record_failure_diagnostics || true
+  fi
   stop_active_runtime
   if [[ ${_collector_done} -ne 1 ]]; then
     printf 'failed\n' >"${out}/status" || true
@@ -102,7 +146,8 @@ fi
 
 run_hosted_mode() {
   local mode_name="$1" mode_code="$2"
-  local fifo exports since start_ms end_ms wall_ms eval_status=0 waited=0 first_line=""
+  local fifo exports start_ms end_ms wall_ms eval_status=0 first_line=""
+  _active_mode="${mode_name}"
   _active_work="$(mktemp -d)"
   fifo="${_active_work}/stage.fifo"
   exports="${_active_work}/exports"
@@ -133,10 +178,8 @@ run_hosted_mode() {
   _active_stage_pid=$!
   exec {stage_fd}>"${fifo}"
 
-  waited=0
-  while [[ ! -s "${_active_work}/stage.out" ]] && kill -0 "${_active_stage_pid}" 2>/dev/null && ((waited < 60)); do
+  while [[ ! -s "${_active_work}/stage.out" ]] && kill -0 "${_active_stage_pid}" 2>/dev/null; do
     sleep 0.5
-    waited=$((waited + 1))
   done
   first_line="$(head -n 1 "${_active_work}/stage.out" 2>/dev/null || true)"
   if [[ ${first_line} != staged$'\t'* ]]; then
@@ -145,14 +188,12 @@ run_hosted_mode() {
     return 1
   fi
 
-  since="$(date +%s.%6N)"
+  _active_since="$(date +%s.%6N)"
   "${PIGLOR_ROOT_SELECTOR}" >"${out}/selector-${mode_name}.stdout" 2>"${out}/selector-${mode_name}.stderr" &
   _active_selector_pid=$!
 
-  waited=0
-  while [[ ! -S /run/pigloros/sandbox-provider.sock ]] && kill -0 "${_active_selector_pid}" 2>/dev/null && ((waited < 120)); do
+  while [[ ! -S /run/pigloros/sandbox-provider.sock ]] && kill -0 "${_active_selector_pid}" 2>/dev/null; do
     sleep 0.5
-    waited=$((waited + 1))
   done
   if [[ ! -S /run/pigloros/sandbox-provider.sock ]]; then
     printf 'pos-root-selector socket did not appear for %s\n' "${mode_name}" >&2
@@ -161,15 +202,7 @@ run_hosted_mode() {
   fi
 
   # Wait for pos-sandboxd restart reconciliation to transition Starting -> Open.
-  waited=0
-  while kill -0 "${_active_selector_pid}" 2>/dev/null && ((waited < 120)); do
-    if journalctl --boot --since="@${since}" --no-pager 2>/dev/null | grep -F 'pos-sandboxd: restart reconciliation finished' >/dev/null; then
-      break
-    fi
-    sleep 0.5
-    waited=$((waited + 1))
-  done
-  if ! journalctl --boot --since="@${since}" --no-pager 2>/dev/null | grep -F 'pos-sandboxd: restart reconciliation finished' >/dev/null; then
+  if ! wait_for_reconciliation; then
     printf 'pos-sandboxd did not finish reconciliation for %s\n' "${mode_name}" >&2
     exec {stage_fd}>&-
     return 1
