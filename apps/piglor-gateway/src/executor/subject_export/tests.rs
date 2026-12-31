@@ -1070,7 +1070,7 @@ fn a_member_over_eight_mebibytes_is_refused_as_too_large() {
     // No time bound either: a slow runner must not answer for the size bound.
     let limits = ExportLimitsV1 {
         read_bytes: u64::MAX,
-        build_budget: Duration::from_secs(3600),
+        build_budget: Duration::from_hours(1),
         ..ExportLimitsV1::SERVED
     };
     assert_eq!(
