@@ -2427,7 +2427,9 @@ pub trait FactualPrefixReadPortV1 {
     /// Locate the cut a Fork at `seq` makes in the Timeline's factual Ticks.
     ///
     /// # Errors
-    /// Returns the store's error.
+    /// Returns `ArtifactUnavailable` for a Timeline a community profile binds,
+    /// from whose cuts no counterfactual work is served, and the store's
+    /// error.
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError>;
 
     /// Resolve committed Events to their recorded nodes, one entry per `seq`.
@@ -2461,7 +2463,9 @@ pub trait FactualPrefixReadPortV1 {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
 
-    /// Return the row counts of the Timeline's own recorded set.
+    /// Return the recorded counts the Timeline's next Tick is taken against:
+    /// its open segment's, or, on a Timeline a community profile binds, those
+    /// of every segment and of the inherited prefix.
     ///
     /// # Errors
     /// Returns the store's error.

@@ -41,7 +41,7 @@ use pos_core::community_lifecycle::{
     CommunityMetadataAnchorV1, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
     CommunityMetadataScopeV1, CommunityRecordKindsV1, CommunityScopeMembersV1,
     CommunitySelectionInputV1, CommunitySelectionV1, CommunitySharedCountsV1,
-    CommunityTimelineFloorV1, CommunityTimelineFloorsV1,
+    CommunityTimelineFloorV1, CommunityTimelineFloorsV1, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1,
 };
 use pos_core::store::EventStore;
 use pos_core::{
@@ -657,7 +657,10 @@ impl MemoryCommunityDomainV1 {
                             sealed.iter().map(|record| record.address).collect();
                         self.history_counts(operation.timeline())
                             .and_then(|history| {
-                                self.check_initialize_budget(operation.timeline(), roster)
+                                check_history_capacity(history, roster)
+                                    .and_then(|()| {
+                                        self.check_initialize_budget(operation.timeline(), roster)
+                                    })
                                     .map(|()| history)
                             })
                             .and_then(|history| {
@@ -1018,6 +1021,24 @@ impl MemoryCommunityDomainV1 {
             .insert(staged.key.0, staged.selected_view);
         self.initializations.insert(staged.key, staged.committed);
         Ok(staged.receipt)
+    }
+}
+
+/// Refuse a Timeline whose cumulative counts leave no room for the
+/// initialization's own two nodes and two edges per member.
+///
+/// Without this a Timeline past the caps would be bound, could open no other
+/// segment and would be refused every later Tick.
+fn check_history_capacity(history: CommunitySharedCountsV1, members: u64) -> Result<(), Error> {
+    let [nodes, edges, inputs] = COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1;
+    let added = 2 * members;
+    let fits = history.nodes.saturating_add(added) <= nodes
+        && history.edges.saturating_add(added) <= edges
+        && history.declared_inputs <= inputs;
+    if fits {
+        Ok(())
+    } else {
+        Err(Error::CapacityExhausted)
     }
 }
 

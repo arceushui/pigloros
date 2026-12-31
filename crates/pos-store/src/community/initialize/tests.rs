@@ -14,10 +14,10 @@ use pos_core::community_lifecycle::{
     COMMUNITY_ERASURE_TARGET_LINE_V1,
 };
 use pos_core::store::EventStore;
-use pos_core::RecordedSetCountsV1;
 use pos_core::{
     ArtifactDataClassV1, AuthorityTrustRootSealV1, EntityId, Hash, Seq, TimelineId, TimelineMeta,
 };
+use pos_core::{FactualPrefixReadPortV1, RecordedSetCountsV1};
 use std::collections::{BTreeMap, BTreeSet};
 
 use zeroize::Zeroizing;
@@ -369,6 +369,51 @@ fn the_commit_binds_the_timeline_from_the_tick_after_its_head() -> TestResult {
 
     let store = &case.domain.world.domain.store;
     assert_eq!(store.community_binding_for_test(target()), Some(0));
+    Ok(())
+}
+
+/// The cumulative caps count every segment: a Timeline whose sealed segments
+/// leave no room for the initialization's two nodes and edges per member is
+/// refused, and binds nothing, although its open segment is empty.
+#[test]
+fn a_rolled_over_history_past_the_caps_is_refused() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let over = Some(Error::CapacityExhausted);
+    // Two members add four nodes and four edges.
+    for (nodes, edges, inputs, refused) in [
+        (999_996, 3_999_996, 4_000_000, None),
+        (999_997, 0, 0, over),
+        (0, 3_999_997, 0, over),
+        (0, 0, 4_000_001, over),
+    ] {
+        let mut case = Case::new(&roster, true)?;
+        let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+        let store = &mut case.domain.world.domain.store;
+        let sealed = RecordedSetCountsV1 {
+            nodes,
+            edges,
+            inputs,
+        };
+        store.fill_factual_set_for_test(target(), sealed);
+        store.restart_segment_counts(target());
+        let open = store.factual_set_counts(target())?;
+        assert_eq!(open, RecordedSetCountsV1::default());
+
+        assert_eq!(case.initialize(&profile, OPERATION)?.err(), refused);
+
+        let bound = case
+            .domain
+            .world
+            .domain
+            .store
+            .community_binding_for_test(target());
+        assert_eq!(
+            bound.is_some(),
+            refused.is_none(),
+            "{nodes} {edges} {inputs}"
+        );
+    }
     Ok(())
 }
 
