@@ -16,6 +16,9 @@ concurrency:
 env:
   RUSTUP_AUTO_INSTALL: "0"
   RUSTFLAGS: --cap-lints=warn
+  # The test fixtures refuse to build without debug assertions.
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
 
 jobs:
   measure:
