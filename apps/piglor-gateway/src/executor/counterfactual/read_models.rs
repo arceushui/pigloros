@@ -950,7 +950,7 @@ fn read_resource(
             provenance_digest,
         },
         members,
-        marked,
+        marked: marker.is_some(),
     })
 }
 

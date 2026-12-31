@@ -98,7 +98,7 @@ impl MemberResultV1 {
             self.fork_provenance.as_ref(),
             put_disclosed_provenance,
         );
-        put_member_labels(&mut out, &self.labels);
+        put_member_labels(&mut out, self.labels);
         put_opt(&mut out, self.ensemble.as_ref(), |out, ensemble| {
             ensemble.write(out);
         });
