@@ -9,8 +9,8 @@ use pos_conformance::{
 };
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, EventId,
-    ExportSealErasureHostV1, Seq, TimelineId,
+    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, EventDraft, EventId,
+    ExportSealErasureHostV1, Kind, Seq, TimelineId,
 };
 use pos_runtime::{
     decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReadBudgetV1,
@@ -415,6 +415,34 @@ fn a_result_the_claim_did_not_cause_is_damage_on_both_stores() {
             record.to_payload().must(),
         );
         assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
+        assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
+    }
+}
+
+/// A result whose `VRR1` does not decode is corrupt, also before the claim's
+/// marker.
+#[test]
+fn an_unmarked_undecodable_verification_result_is_damage_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let mut payload = vec![0x87];
+        payload.extend(text_item("RRS1"));
+        payload.push(0x01);
+        payload.extend(text_item(&run.replay.claim_event_id.to_string()));
+        payload.extend(text_item("complete"));
+        payload.extend([0x41, 0x00, 0xf6, 0xf6]);
+        let mut draft = EventDraft::new(
+            run.replay.entity,
+            Kind::new(RESULT_EVENT_TYPE),
+            CanonicalBytes::from_vec(payload),
+        );
+        draft.causation_id = Some(EventId::from_ulid(run.replay.claim_event_id));
+        let root = TimelineId::from_ulid(run.replay.claim.request_content_ref.timeline_id);
+        let appended = lab.host.command_sender().must().append(root, &[draft]);
+        assert_eq!(appended.must().len(), 1);
         assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
     }
 }

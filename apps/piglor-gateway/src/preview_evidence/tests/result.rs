@@ -49,6 +49,11 @@ async fn an_ensemble_that_ran_serves_its_result() -> TestResult {
     );
     assert_eq!(result["id"], json!(lab.ensemble_id.to_string()));
     assert_eq!(result["preview_id"], json!(lab.preview_id.to_string()));
+    let ensemble = lab
+        .read(&format!("/v1/ensembles/{}", lab.ensemble_id))
+        .await?;
+    assert_eq!(result["generation"], ensemble["generation"]);
+    assert_eq!(result["provenance"], ensemble["provenance"]);
     assert_eq!(result["availability"]["state"], "available");
     assert_eq!(result["tier"], "strict");
     assert_eq!(result["control_check_recorded"], false);

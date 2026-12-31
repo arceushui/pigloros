@@ -1335,19 +1335,25 @@ fn a_recorded_fork_that_does_not_exist_is_corrupt() {
 
 #[test]
 fn a_result_that_names_another_fork_is_corrupt() {
-    let mut fixture = Fixture::fork();
-    fixture.start(0);
     let other = TimelineId::from_ulid(Ulid::from(99_u128));
-    let result = fixture.complete(0, other);
-    fixture.write(&result);
-    fixture.mark(MemberStateV1::Complete, None);
-    assert_corrupt(fixture);
+    for marked in [false, true] {
+        let mut fixture = Fixture::fork();
+        fixture.start(0);
+        let result = fixture.complete(0, other);
+        fixture.write(&result);
+        if marked {
+            fixture.mark(MemberStateV1::Complete, None);
+        }
+        assert_corrupt(fixture);
 
-    let mut fixture = Fixture::fork();
-    let result = fixture.incomplete(0, other, "append-conflict");
-    fixture.write(&result);
-    fixture.mark(MemberStateV1::Incomplete, None);
-    assert_corrupt(fixture);
+        let mut fixture = Fixture::fork();
+        let result = fixture.incomplete(0, other, "append-conflict");
+        fixture.write(&result);
+        if marked {
+            fixture.mark(MemberStateV1::Incomplete, None);
+        }
+        assert_corrupt(fixture);
+    }
 }
 
 #[test]

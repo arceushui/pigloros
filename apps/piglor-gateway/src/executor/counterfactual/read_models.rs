@@ -771,19 +771,19 @@ fn open_member(
     })
 }
 
-/// A member with a result, which names no Fork Timeline but its own.
-fn recorded_member(
-    requested: RequestedClaimV1,
-    content: ContentMemberV1,
-    result: MemberResultV1,
-    child: Option<TimelineId>,
-) -> Result<MemberV1, CounterfactualReadErrorV1> {
-    let known = child.map(|child| child.inner());
-    let named = result.timeline_id;
-    if named.is_some_and(|named| known != Some(named)) {
-        return Err(CounterfactualReadErrorV1::Corrupt);
-    }
-    Ok(ended_member(requested, content, result))
+/// No result names a Fork Timeline other than its own member's.
+fn check_named_forks(
+    timelines: &CounterfactualTimelinesV1,
+    claim_event_id: Ulid,
+    results: &BTreeMap<u8, MemberResultV1>,
+) -> Result<(), CounterfactualReadErrorV1> {
+    let own = results.iter().all(|(member, result)| {
+        let known = timelines.member(claim_event_id, *member);
+        result
+            .timeline_id
+            .is_none_or(|named| known.map(|child| child.inner()) == Some(named))
+    });
+    own.then_some(()).ok_or(CounterfactualReadErrorV1::Corrupt)
 }
 
 /// The kind as the provenance digest names it.
@@ -910,6 +910,8 @@ fn read_resource(
     }
     let content = intact_content(content, located.entity, &record)?;
     let mode_profile = mode_profile(host, located.seq, record.mode_profile_digest)?;
+    // Every stored result is checked, also one that is not reported yet.
+    check_named_forks(timelines, query.claim_event_id, &results)?;
     let mut results = reported_results(kind, marker.is_some(), results);
     let requested = content.requested;
     let members = content
@@ -917,10 +919,10 @@ fn read_resource(
         .into_iter()
         .zip(0..)
         .map(|(content, member)| {
-            let child = timelines.member(query.claim_event_id, member);
             if let Some(result) = results.remove(&member) {
-                recorded_member(requested, content, result, child)
+                Ok(ended_member(requested, content, result))
             } else {
+                let child = timelines.member(query.claim_event_id, member);
                 open_member(host, requested, content, child)
             }
         })
