@@ -49,10 +49,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use ciborium::value::Value;
 use pos_core::{
-    CoreError, ErasureReferenceV1, Event, ReplayClaimEvaluationV1, TimelineExport, TimelineId,
-    TimelineMeta,
+    CoreError, ErasureReferenceV1, Event, ReplayClaimEvaluationV1, StateRegistry, TimelineExport,
+    TimelineId, TimelineMeta,
 };
-use pos_state::{ProjectionRegistry, StateRegistry};
+use pos_state::ProjectionRegistry;
 
 use crate::authoritative_comparison::AuthoritativeStreamV1;
 use crate::recorded_replay::{admit_recorded_replay, in_timeline_order, RecordedReplayClosureV1};
