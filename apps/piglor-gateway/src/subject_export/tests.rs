@@ -793,22 +793,20 @@ async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
     }
 }
 
-/// A grant revoked between two commands is a recorded denial that appends and
-/// sends nothing.
+/// The root grant revoked between two commands of a read is a recorded denial
+/// that sends nothing. `getExport` and `getExportMember` are decided on that
+/// grant; `createExport` is decided on the grant of its consent, which ends
+/// with the consent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
     for member in [false, true] {
         let directory = tempfile::tempdir().must();
         let ServedExport { gateway, .. } = served_export(&directory, true).await;
         owned_export_root(&gateway).await;
-        let export_id = if member {
-            let admitted = gateway
-                .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
-                .await;
-            Some(admitted_export(admitted).must().export_id)
-        } else {
-            None
-        };
+        let admitted = gateway
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .await;
+        let export_id = admitted_export(admitted).must().export_id;
         let authorization = gateway
             .authorization
             .clone()
@@ -825,15 +823,16 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
                     tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
                 }
             }));
-        let refused = match export_id {
-            Some(export_id) => paused
-                .read_subject_export_member(rooted(&paused).await, export_id, 1)
+        let refused = if member {
+            paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 0)
                 .await
-                .map(drop),
-            None => paused
-                .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+                .map(drop)
+        } else {
+            paused
+                .read_subject_export(rooted(&paused).await, export_id, None)
                 .await
-                .map(drop),
+                .map(drop)
         };
         assert!(
             matches!(
@@ -844,7 +843,6 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
             ),
             "{member}: {refused:?}"
         );
-        assert_eq!(exports_recorded(&gateway).await, member);
         drop(paused);
         gateway.shutdown().await.must();
         drop(gateway);

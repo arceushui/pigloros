@@ -594,6 +594,15 @@ impl ExportBuildV1 {
         &self.members
     }
 
+    /// Change one pinned row to one the pin step found unreadable.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn freeze_pinned_row(&mut self, id: ExportRowIdV1) {
+        if let Some(pins) = Arc::get_mut(&mut self.pins) {
+            pins.freeze_for_test(id);
+        }
+    }
+
     /// Pass the build deadline now.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
