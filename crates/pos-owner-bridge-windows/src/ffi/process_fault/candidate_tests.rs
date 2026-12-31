@@ -8,7 +8,7 @@ use pos_owner_bridge::ProcessIdentity;
 use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
-    browser_candidate_from_observations, check_pre_close_identity, open_until, page_loaded,
+    browser_candidate_from_observations, check_pre_close_identity, frame_hosted, open_until,
     renderer_presence_from_observations, required_state, select, verified_exit_observation,
     without_frameless_renderers, write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
@@ -220,6 +220,20 @@ fn modeled_renderer_presence_refuses_ambiguous_absent_or_foreign_renderer() {
         assert_eq!(result, Err(()));
         assert_eq!(calls, ["snapshot", "browser", "renderer"]);
     }
+}
+
+#[test]
+fn modeled_renderer_listed_only_by_the_second_snapshot_is_not_yet_present() {
+    let browser = process_image();
+    let (result, calls) = modeled_presence(
+        vec![
+            Ok(vec![browser_entry()]),
+            Ok(vec![browser_entry(), renderer_entry()]),
+        ],
+        vec![(11, Ok(Some(browser.clone()))), (11, Ok(Some(browser)))],
+    );
+    assert_eq!(result, Ok(crate::RendererPresence::Absent));
+    assert_eq!(calls, ["snapshot", "browser", "snapshot", "browser"]);
 }
 
 #[test]
@@ -477,19 +491,19 @@ fn candidate_refuses_failed_absent_or_changed_second_identity_and_image() {
 }
 
 #[test]
-fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
+fn modeled_frame_hosts_are_read_only_with_an_owned_view() {
     use crate::ProcessFaultLifecycle as Lifecycle;
     for lifecycle in [
-        Lifecycle::BeforeRecord,
-        Lifecycle::AwaitingLoad,
         Lifecycle::Navigating,
         Lifecycle::AwaitingExitSuccess,
         Lifecycle::RecordlessOpening,
         Lifecycle::PendingOpening,
     ] {
-        assert!(!page_loaded(lifecycle));
+        assert!(!frame_hosted(lifecycle));
     }
     for lifecycle in [
+        Lifecycle::BeforeRecord,
+        Lifecycle::AwaitingLoad,
         Lifecycle::Quarantined,
         Lifecycle::PostedReceipt,
         Lifecycle::PostedEmpty,
@@ -499,7 +513,7 @@ fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
         Lifecycle::PostedRetry(crate::RetryPoint::Second),
         Lifecycle::ReleasingSuccess,
     ] {
-        assert!(page_loaded(lifecycle));
+        assert!(frame_hosted(lifecycle));
     }
 }
 

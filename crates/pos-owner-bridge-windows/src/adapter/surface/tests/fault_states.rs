@@ -192,6 +192,7 @@ fn modeled_fault_identity_validation_refuses_changed_and_unavailable_observation
 
 #[test]
 fn modeled_early_renderer_snapshot_rechecks_identity_and_retains_the_owner() -> TestResult {
+    let now = std::time::Instant::now();
     for change_after in [0, 1] {
         let mut fixture = Fixture::new(Creation::Ready)?;
         fixture.factory.preload_owners.set(true);
@@ -203,18 +204,45 @@ fn modeled_early_renderer_snapshot_rechecks_identity_and_retains_the_owner() -> 
             .open(&spec(40))
             .map_err(pos_owner_bridge::SurfaceError::error)?;
         assert_eq!(
-            fixture.surface.early_renderer_presence(),
+            fixture.surface.early_renderer_presence(now),
             Ok(crate::RendererPresence::Absent)
         );
         change_identity(&mut fixture, change_after);
-        assert!(fixture.surface.early_renderer_presence().is_err());
+        assert!(fixture.surface.early_renderer_presence(now).is_err());
         assert!(!fixture.surface.idle());
         assert!(fixture.store.records_now().is_empty());
         fixture.surface.runtime = Arc::new(Runtime(fixture.root.clone()));
         fixture.factory.failure.set(Some("preload-owner"));
-        assert!(fixture.surface.early_renderer_presence().is_err());
+        assert!(fixture.surface.early_renderer_presence(now).is_err());
         fixture.factory.failure.set(Some("early_renderer_presence"));
-        assert!(fixture.surface.early_renderer_presence().is_err());
+        assert!(fixture.surface.early_renderer_presence(now).is_err());
+        fixture.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn modeled_early_renderer_presence_counts_only_frame_hosting_renderers() -> TestResult {
+    use crate::RendererPresence::{Absent, Unique};
+    for (listed, hosting, expected, queried) in [
+        (Some(Absent), Some(Unique), Ok(Absent), false),
+        (Some(Unique), Some(Absent), Ok(Absent), true),
+        (None, Some(Unique), Ok(Unique), true),
+        (Some(Unique), None, Err(()), true),
+    ] {
+        let mut fixture = Fixture::new(Creation::Ready)?;
+        fixture.factory.preload_owners.set(true);
+        fixture.factory.renderer_presence.set(listed);
+        fixture.factory.loaded_presence.set(hosting);
+        fixture
+            .open(&spec(40))
+            .map_err(pos_owner_bridge::SurfaceError::error)?;
+        let deadline = std::time::Instant::now();
+        assert_eq!(fixture.surface.early_renderer_presence(deadline), expected);
+        assert_eq!(
+            fixture.factory.presence_deadline.get(),
+            queried.then_some(deadline)
+        );
         fixture.finish()?;
     }
     Ok(())
@@ -284,6 +312,7 @@ fn modeled_before_record_snapshot_requires_readable_empty_store_and_admitted_env
 
 #[test]
 fn modeled_early_callback_invalidates_pre_record_and_renderer_observations() -> TestResult {
+    let now = std::time::Instant::now();
     for event in [NativeEvent::Frame, NativeEvent::NewWindow] {
         let mut fixture = Fixture::new(Creation::Ready)?;
         fixture.factory.preload_owners.set(true);
@@ -296,7 +325,7 @@ fn modeled_early_callback_invalidates_pre_record_and_renderer_observations() -> 
             .map_err(pos_owner_bridge::SurfaceError::error)?;
         assert!(fixture.surface.before_record_fault_state().is_ok());
         assert_eq!(
-            fixture.surface.early_renderer_presence(),
+            fixture.surface.early_renderer_presence(now),
             Ok(crate::RendererPresence::Absent)
         );
         let sink = fixture
@@ -307,7 +336,7 @@ fn modeled_early_callback_invalidates_pre_record_and_renderer_observations() -> 
             .ok_or("missing sink")?;
         let _action = sink.event(event);
         assert!(fixture.surface.before_record_fault_state().is_err());
-        assert!(fixture.surface.early_renderer_presence().is_err());
+        assert!(fixture.surface.early_renderer_presence(now).is_err());
         assert!(matches!(
             fixture.surface.navigate(),
             std::task::Poll::Ready(Err(_))
@@ -345,8 +374,9 @@ fn modeled_pre_record_observation_refuses_activation_failure_and_later_phases() 
     assert!(navigated.surface.before_record_fault_state().is_err());
     assert_eq!(*navigated.factory.calls.borrow(), calls);
     create_buffers(&mut navigated, 1)?;
+    let now = std::time::Instant::now();
     assert!(navigated.surface.before_record_fault_state().is_err());
-    assert!(navigated.surface.early_renderer_presence().is_err());
+    assert!(navigated.surface.early_renderer_presence(now).is_err());
     assert!(navigated.store.records_now().is_empty());
     assert!(!navigated.surface.idle());
     navigated.finish()
