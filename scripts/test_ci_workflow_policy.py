@@ -436,6 +436,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_epf1_budget_tool.py",
         },
         {
+            "name": "Test the scheduled EPF1 budget run scripts",
+            "run": "python scripts/test_epf1_budgets_ci.py",
+        },
+        {
             "name": "Check current community Plugin adapter documentation",
             "run": (
                 "python scripts/check_plugin_adapter_docs.py\n"

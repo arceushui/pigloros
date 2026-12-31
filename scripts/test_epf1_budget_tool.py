@@ -161,9 +161,13 @@ def exp1_member() -> tuple[bytes, dict[str, int]]:
     raise AssertionError("no EXP1 vector has a record")
 
 
-def drop_in(row: int) -> Path:
+def drop_ins(row: int) -> list[Path]:
+    """The drop-ins of the row's mode: Local erasure, then positive registration."""
     prefix = "air-gapped-" if row % 2 == 0 else ""
-    return ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf"
+    return [
+        ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf",
+        LISTS / f"drop-ins/{prefix}positive-registration.conf",
+    ]
 
 
 class FakeHost(tool.Host):
@@ -191,7 +195,9 @@ class FakeHost(tool.Host):
         self.unit = units / tool.SERVICE
         shutil.copyfile(tool.AIR_GAPPED_UNIT if row % 2 == 0 else tool.LOCAL_UNIT, self.unit)
         self.drop_in = units / f"{tool.SERVICE}.d" / "local-erasure.conf"
-        shutil.copyfile(drop_in(row), self.drop_in)
+        registration = self.drop_in.with_name("positive-registration.conf")
+        for source, target in zip(drop_ins(row), (self.drop_in, registration)):
+            shutil.copyfile(source, target)
         self.gateway = FakeGateway(self.store)
         self.state = {
             "ActiveState": "inactive",
@@ -203,7 +209,7 @@ class FakeHost(tool.Host):
             "ExecMainStatus": "0",
             "FragmentPath": str(self.unit),
             "NeedDaemonReload": "no",
-            "DropInPaths": str(self.drop_in),
+            "DropInPaths": f"{self.drop_in} {registration}",
         }
         self.calls: list[str] = []
         self.namespaces: set[int | None] = set()
@@ -216,6 +222,8 @@ class FakeHost(tool.Host):
         self.answered = 0
         self.has_peak = True
         self.stop_fails = False
+        self.held = False
+        self.holds = True
 
     def write_status(self, peak_kib: int) -> None:
         (self.proc / str(PID) / "status").write_text(f"Name:\tg\nVmHWM:\t    {peak_kib} kB\n")
@@ -223,7 +231,17 @@ class FakeHost(tool.Host):
     def advance(self, seconds: float) -> None:
         self.clock += seconds
 
+    def systemd_run(self, *arguments: str) -> None:
+        self.calls.append("hold")
+        self.held = self.holds
+
     def systemctl(self, *arguments: str) -> str:
+        if arguments == ("stop", tool.HOLDER):
+            if not self.held:
+                raise subprocess.CalledProcessError(5, "systemctl stop")
+            self.calls.append("release")
+            self.held = False
+            return ""
         self.calls.append(arguments[0])
         if arguments[0] == "start":
             self.state.update(ActiveState="active", MainPID=str(PID))
@@ -234,7 +252,10 @@ class FakeHost(tool.Host):
                 self.shut_down()
             self.state.update(ActiveState="inactive", MainPID="0")
         names = arguments[-1].removeprefix("--property=").split(",")
-        return "".join(f"{name}={self.state[name]}\n" for name in names if name in self.state)
+        # systemd forgets the exit of a unit that nothing keeps loaded.
+        forgotten = {} if self.held else {"ExecMainCode": "0", "ExecMainStatus": "0"}
+        state = {**self.state, **forgotten}
+        return "".join(f"{name}={state[name]}\n" for name in names if name in state)
 
     def shut_down(self) -> None:
         """A stopping Gateway still writes, and its process status goes away."""
@@ -305,6 +326,10 @@ class RunTests(Fixture):
                 self.assertEqual(ticks * 100 * 1_000_000, values["simulation_time_ns"])
                 self.assertEqual(0, values["host_calls"])
                 self.assertEqual(1, host.calls.count("start"))
+                # The holder is up from before the start until the exit has been read.
+                order = [c for c in host.calls if c in ("hold", "start", "stop", "show", "release")]
+                self.assertEqual(["hold", "start"], order[order.index("hold") :][:2])
+                self.assertEqual(["stop", "show", "release"], order[-3:])
                 self.assertEqual(301 if ticks else 5, values["largest_timeline_events"])
                 self.assertEqual({PID if row % 2 == 0 else None}, host.namespaces)
                 self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
@@ -379,7 +404,7 @@ class RunTests(Fixture):
         host.state["DropInPaths"] += f" {distribution / '10-default.conf'}"
         record = self.run_row(host, 1)
         self.assertEqual("passed", record["status"], record["failure"])
-        self.assertEqual(2, len(record["identity"]["drop_in_sha256"]))
+        self.assertEqual(3, len(record["identity"]["drop_in_sha256"]))
 
     def assert_failed(self, message: str, change, row: int = 1) -> dict:
         shutil.rmtree(self.base, ignore_errors=True)
@@ -390,6 +415,7 @@ class RunTests(Fixture):
         self.assertEqual("failed", record["status"])
         self.assertRegex(record["failure"], message)
         self.assertIsNone(record["values"]["host_calls"])
+        self.assertFalse(host.held, "the holder was left running")
         # Rows 1 and 2 define simulation_time_ns as 0; nothing else may stand for unread.
         measured = {**record["values"], "simulation_time_ns": None}
         self.assertNotIn(0, measured.values())
@@ -434,6 +460,37 @@ class RunTests(Fixture):
         }.items():
             with self.subTest(message):
                 self.assert_failed(message, change)
+
+    def test_a_forgotten_exit_fails(self) -> None:
+        record = self.assert_failed("did not stop cleanly", lambda h: setattr(h, "holds", False))
+        self.assertIn("'ExecMainCode': '0'", record["failure"])
+
+    def test_a_holder_left_by_an_interrupted_run_is_replaced(self) -> None:
+        host = self.host(1)
+        host.held = True
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+        holder_calls = [c for c in host.calls if c in ("hold", "release")]
+        self.assertEqual(["release", "hold", "release"], holder_calls)
+
+    def test_the_holder_is_released_when_the_run_is_interrupted(self) -> None:
+        def interrupt(method, path):
+            raise KeyboardInterrupt
+
+        host = self.host(1)
+        host.hook = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_row(host, 1)
+        self.assertFalse(host.held)
+
+    def test_the_holder_is_a_unit_ordered_after_the_service(self) -> None:
+        with mock.patch.object(tool.subprocess, "run") as run, tool.held(tool.Host()):
+            pass
+        commands = [call.args[0] for call in run.call_args_list]
+        release = ["systemctl", "stop", "epf1-budget-holder.service"]
+        hold = ["systemd-run", "--quiet", "--collect", "--unit=epf1-budget-holder.service"]
+        hold += ["--property=After=piglor-gateway.service", "sleep", "infinity"]
+        self.assertEqual([release, hold, release], commands)
 
     def test_the_service_is_checked_again_after_the_last_response(self) -> None:
         original = tool.Service.peak_memory
@@ -775,11 +832,24 @@ class ListTests(unittest.TestCase):
                     mode = "air-gapped" if tool.air_gapped(int(row)) else "local"
                     unit = tool.AIR_GAPPED_UNIT if mode == "air-gapped" else tool.LOCAL_UNIT
                     paths = [ROOT / path for path in chosen["drop_ins"]]
-                    self.assertEqual([drop_in(int(row))], paths)
-                    for text in (unit.read_text(), paths[0].read_text()):
+                    self.assertEqual(drop_ins(int(row)), paths)
+                    erasure, registration = (path.read_text() for path in paths)
+                    for text in (unit.read_text(), erasure, registration):
                         self.assertIn(f"--profile gateway-mode-{mode}-v1 ", text)
                         self.assertNotIn("fork-", text)
-                    self.assertIn("--require-local-erasure", paths[0].read_text())
+                    self.assertIn("--require-local-erasure", erasure)
+                    # Registration is the one change to the shipped drop-in's command.
+                    (command,) = [
+                        line for line in erasure.splitlines() if line.startswith("ExecStart=/")
+                    ]
+                    self.assertEqual(
+                        ["[Service]", "ExecStart=", f"{command} --allow-positive-registration"],
+                        [
+                            line
+                            for line in registration.splitlines()
+                            if line and not line.startswith("#")
+                        ],
+                    )
 
     def test_hard_caps_match_the_source(self) -> None:
         source = (ROOT / "crates/pos-conformance/src/shared_primitives.rs").read_text()

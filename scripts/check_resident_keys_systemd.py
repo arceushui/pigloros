@@ -225,12 +225,9 @@ def credential(name: str, source: str) -> None:
     root("systemd-creds", "encrypt", f"--name={name}", "--with-key=host", source, target)
 
 
-def set_up_local_erasure(
-    signer_tool: str, work: str, *, mode: str = "local", principal: str = LOCAL_PRINCIPAL
-) -> None:
-    """Gives the database an erasure identity as an operator does, with the
-    shipped units, and leaves the credentials that serving under it needs.
-    ``mode`` is the deployment scope of the host: ``local`` or ``air-gapped``.
+def make_trust(signer_tool: str, work: str, mode: str) -> dict:
+    """The operator key, erasure bundle key, genesis TPS1 and release anchor of
+    one run, for one deployment scope: ``local`` or ``air-gapped``.
     """
     root_id = {"local": "erasure-bundle/local", "air-gapped": "erasure-bundle/airgap"}[mode]
 
@@ -256,38 +253,67 @@ def set_up_local_erasure(
         *("--policy-id", "pigloros-local", "--epoch", "1"),
         *("--valid-through", valid_through, "--out", genesis),
     )
+    operator_public_key = tool("public-key", "--key", operator_seed)
     anchor = (
         'policy_id = "pigloros-local"\n'
-        f'operator_public_key = "{tool("public-key", "--key", operator_seed)}"\n'
+        f'operator_public_key = "{operator_public_key}"\n'
         f'genesis_digest = "{genesis_digest}"\n'
         f'deployment_scope = "{mode}"\n'
     )
     if mode == "air-gapped":
         # The one value an Air-Gapped anchor may hold.
         anchor += "drift_margin_seconds = 86400\n"
-    root("mkdir", "-p", "-m", "0700", CREDENTIALS)
-    for name, content in (
-        ("pigloros.release-trust", anchor.encode()),
+    return {
+        "root_id": root_id,
+        "bundle_key": bundle_key,
+        "genesis": genesis,
+        "genesis_digest": genesis_digest,
+        "policy_id": "pigloros-local",
+        "operator_public_key": operator_public_key,
+        "anchor": anchor,
+    }
+
+
+def set_up_local_erasure(
+    signer_tool: str,
+    work: str,
+    *,
+    mode: str = "local",
+    principal: str | None = LOCAL_PRINCIPAL,
+    trust: dict | None = None,
+) -> None:
+    """Gives the database an erasure identity as an operator does, with the
+    shipped units, and leaves the credentials that serving under it needs.
+    ``mode`` is the deployment scope of the host: ``local`` or ``air-gapped``.
+    ``principal`` is ``None`` on a host whose Local Principal is provisioned
+    already, and ``trust`` holds what ``make_trust`` made before this call.
+    """
+    trust = trust or make_trust(signer_tool, work, mode)
+    credentials = [
+        ("pigloros.release-trust", trust["anchor"].encode()),
         ("pigloros.local-erasure-signer", os.urandom(32)),
         ("pigloros.gateway-export-signer", os.urandom(32)),
-        ("pigloros.local-principal", principal.encode()),
-    ):
+    ]
+    steps = ["trust-state", "local-erasure", "export-signer"]
+    if principal is not None:
+        credentials.append(("pigloros.local-principal", principal.encode()))
+        steps.insert(1, "local-principal")
+    root("mkdir", "-p", "-m", "0700", CREDENTIALS)
+    for name, content in credentials:
         source = pathlib.Path(work, name)
         source.write_bytes(content)
         credential(name, str(source))
 
     state_file = f"{STATE}/trust-policy-genesis.tps1"
+    genesis = trust["genesis"]
     root("install", "-m", "0600", "-o", "pigloros", "-g", "pigloros", genesis, state_file)
-    provisioning = [
-        f"piglor-gateway-{step}-provision.service"
-        for step in ("trust-state", "local-principal", "local-erasure", "export-signer")
-    ]
+    provisioning = [f"piglor-gateway-{step}-provision.service" for step in steps]
     for unit in provisioning:
         root("install", "-m", "0644", str(ROOT / "deploy/systemd" / unit), f"{UNITS}/{unit}")
     if mode == "air-gapped":
         drop_in = f"{UNITS}/piglor-gateway-local-erasure-provision.service.d"
         source = pathlib.Path(work, "erasure-root.conf")
-        source.write_text(f"[Service]\nEnvironment=PIGLOR_ERASURE_ROOT={root_id}\n")
+        source.write_text(f"[Service]\nEnvironment=PIGLOR_ERASURE_ROOT={trust['root_id']}\n")
         root("mkdir", "-p", drop_in)
         root("install", "-m", "0644", str(source), f"{drop_in}/erasure-root.conf")
     root("systemctl", "daemon-reload")
@@ -301,7 +327,7 @@ def set_up_local_erasure(
         [
             signer_tool,
             "sign-erasure-bundle",
-            *("--bundle", bundle, "--key", bundle_key, "--out", signature),
+            *("--bundle", bundle, "--key", trust["bundle_key"], "--out", signature),
         ],
         [("Passphrase: ", passphrase)],
     )
