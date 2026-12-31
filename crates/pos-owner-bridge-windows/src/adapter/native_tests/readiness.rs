@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step, StepEnv};
 use pos_owner_bridge::ceremony::plan::{CeremonyPlan, StoredGet, Verified};
+use pos_owner_bridge::ceremony::timing::RELEASE_WINDOW;
 use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::fake::signer::FIXTURE_COSE_KEY;
 use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, MonotonicClock, SystemClock};
@@ -370,7 +371,8 @@ pub(super) fn cancel_driver(
     loopback: &mut SharedLoopback,
     store: &mut WindowsCleanupStore,
 ) -> Result<Verified, BridgeError> {
-    cancel_on(driver, surface, loopback, store, &SystemClock, system_waits)
+    // System time moves while the driver waits, so nothing else has to.
+    cancel_on(driver, surface, loopback, store, &SystemClock, || {})
 }
 
 /// Cancels a driver on its own clock. `waited` runs after each pump, so a
@@ -396,16 +398,30 @@ pub(super) fn cancel_on(
     }
 }
 
-/// System time moves while a cancelled driver waits, so nothing has to.
-const fn system_waits() {}
-
-/// Moves a stepped clock by the system time that passes between waits.
-pub(super) fn keep_pace(clock: &FakeClock) -> impl FnMut() + '_ {
-    let mut last = Instant::now();
+/// The wait hook for cancelling a driver on a stepped clock. Only its window
+/// releases a silent page, so the clock follows `system` time until that window
+/// has passed and then holds: the browser's exit ends the exit wait, however slow
+/// it is. From `guard` on it moves again, so a stuck cancel ends in the driver's
+/// own quarantine. The release must start by the first wait, as `cancel_on`
+/// starts it in its first step.
+pub(super) fn release_then_hold<'a>(
+    clock: &'a FakeClock,
+    guard: Instant,
+    mut system: impl FnMut() -> Instant + 'a,
+) -> impl FnMut() + 'a {
+    let mut last = system();
+    let mut release = RELEASE_WINDOW;
     move || {
-        let now = Instant::now();
-        clock.advance(now.saturating_duration_since(last));
+        let now = system();
+        let passed = now.saturating_duration_since(last);
         last = now;
+        let step = if now < guard {
+            passed.min(release)
+        } else {
+            passed
+        };
+        release = release.saturating_sub(step);
+        clock.advance(step);
     }
 }
 
@@ -442,19 +458,20 @@ pub(super) fn pump_retaining(surface: &Surface) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Write as _;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Instant;
 
+    use pos_owner_bridge::ceremony::timing::{EXIT_WINDOW, RELEASE_WINDOW};
     use pos_owner_bridge::fake::clock::FakeClock;
     use pos_owner_bridge::listener::FixtureProfile;
     use pos_owner_bridge::{CleanupStore, MonotonicClock, SystemClock};
     use pos_owner_bridge_codec::CeremonyId;
 
     use super::{
-        keep_pace, run_ceremony, system_waits, Foreground, SharedLoopback, Surface,
-        WindowsCleanupStore,
+        release_then_hold, run_ceremony, Foreground, SharedLoopback, Surface, WindowsCleanupStore,
     };
     use crate::adapter::native_tests::FixtureRoot;
     use crate::adapter::surface::tests::native::{Creation, Factory};
@@ -489,15 +506,28 @@ mod tests {
     }
 
     #[test]
-    fn a_stepped_cancel_clock_keeps_pace_with_system_time() {
+    fn a_cancel_clock_holds_after_the_release_window_until_the_hang_guard() {
         let clock = FakeClock::start();
         let started = clock.now();
-        let pause = std::time::Duration::from_millis(5);
-        let mut waited = keep_pace(&clock);
-        std::thread::sleep(pause);
-        waited();
-        system_waits();
-        assert!(clock.now() >= started + pause);
+        let start = Instant::now();
+        let guard = start + std::time::Duration::from_mins(5);
+        let system = Cell::new(start);
+        let mut waited = release_then_hold(&clock, guard, || system.get());
+        let half = RELEASE_WINDOW / 2;
+        let held = RELEASE_WINDOW + std::time::Duration::from_mins(4);
+        for (read, moved) in [
+            (start + half, half),
+            (start + RELEASE_WINDOW * 3, RELEASE_WINDOW),
+            // A minute of system time passes while the clock holds still.
+            (start + std::time::Duration::from_mins(1), RELEASE_WINDOW),
+            // From the guard on the clock follows system time again.
+            (guard, held),
+            (guard + EXIT_WINDOW, held + EXIT_WINDOW),
+        ] {
+            system.set(read);
+            waited();
+            assert_eq!(clock.now(), started + moved);
+        }
     }
 
     #[test]

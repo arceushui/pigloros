@@ -859,8 +859,8 @@ impl Fixture {
         (self.cancel(driver), Some(failure))
     }
 
-    /// Cancels on the case's clock, which keeps pace with system time while the
-    /// cancelled driver waits, so its release and exit windows still end.
+    /// Cancels on the case's clock, which moves only to end the release window,
+    /// until the case's hang guard passes.
     fn cancel(&mut self, driver: &mut CeremonyDriver) -> CeremonyResult {
         readiness::cancel_on(
             driver,
@@ -868,7 +868,7 @@ impl Fixture {
             &mut self.loopback,
             &mut self.store,
             &self.clock,
-            readiness::keep_pace(&self.clock),
+            readiness::release_then_hold(&self.clock, self.deadline, Instant::now),
         )
     }
 
@@ -1450,6 +1450,42 @@ fn native_interaction_cutpoints_outlive_fixture_readiness_ceiling() -> TestResul
         assert!(observed, "case {number}: interaction evidence missing");
     }
     removed
+}
+
+#[test]
+fn native_cancelled_posted_ceremony_ends_on_a_stepped_clock() -> TestResult {
+    let _port = crate::Native::fixed_port_fixture();
+    let runtime = pass(
+        std::env::var_os("OWNER_BRIDGE_TEST_RUNTIME")
+            .ok_or("canonical retained runtime is required by process qualification"),
+    );
+    let root = pass(FixtureRoot::new());
+    crate::Native::reset_process_failure_observations();
+    // Delivery is withheld, so the page never answers the release request.
+    let mut fixture = Fixture::new_stepped(
+        Path::new(&runtime),
+        &root.0,
+        0x90,
+        FixtureProfile::WithheldDelivery,
+    );
+    let mut driver = readiness::new_driver(CeremonyId::from_bytes([0x90; 16]), fixture.now());
+    loop {
+        assert!(step_pending(&fixture.case_step(&mut driver)));
+        if driver.posts() > 0 {
+            break;
+        }
+        fixture.case_wait(&driver);
+    }
+    let cancelled_at = fixture.now();
+    let result = fixture.cancel(&mut driver);
+    let lost = BridgeError::Lifecycle(pos_owner_bridge::LifecycleCode::ControllerLost);
+    assert_eq!(result.as_ref().err(), Some(&lost));
+    // Only the cancel's waits move this clock: far enough to end the release, and
+    // no further, so the browser's own exit ended the exit wait.
+    assert_eq!(fixture.now(), cancelled_at + RELEASE_WINDOW);
+    fixture.retire(driver, result, None);
+    pass(check_final_process_failures(None));
+    root.remove()
 }
 
 impl Fixture {
@@ -3025,10 +3061,9 @@ impl Fixture {
                 if state == ControlState::Writing as u32 {
                     writing_seen = true;
                     // The driver itself must have read WRITING before the fault.
+                    // The wait that sees the reply change makes that poll due.
                     if self.driver_read == Some(state) && self.ceiling_outlived() {
                         self.at_posted_writing(driver, target, inject);
-                    } else {
-                        self.advance_poll(driver);
                     }
                 } else {
                     assert!(
