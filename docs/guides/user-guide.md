@@ -1,10 +1,8 @@
 # Use guide
 
-This guide takes you through PiglorOS in your web browser: a room, your preferences, some
-options, a preview, a simulated action, an export, taking back consent and erasure.
-
-> **The screens described here are not released yet.** They are the PiglorOS Workbench, which is
-> still being reviewed. A host built from the current version shows only a test page.
+This guide takes you through PiglorOS in your web browser, in the page titled **PiglorOS
+Workbench**: a room, your preferences, some options, a preview, a simulated action, two Forks and
+their evidence, an export, taking back consent and erasure.
 
 ## Simulated
 
@@ -16,25 +14,19 @@ not advice, and nothing has measured how good it is.
 
 You need:
 
-- the browser on the computer that runs PiglorOS;
+- the **PiglorOS** icon on the desktop of the computer that runs it;
 - your **id**, 26 letters and digits, from the person who set the computer up.
 
-What this version cannot do:
+**Replay** (running a saved simulation again to check it) is not there yet: the **Finish** view says
+"Not available yet".
 
-- **Forks** (two versions of the simulation side by side). The **Compare** view says "Not available
-  yet".
-- **Evidence** (why a result came out, and what each participant knew). The **Inspect** view says
-  "Not available yet".
-- **Replay** (running a saved simulation again to check it). The **Finish** view says "Not
-  available yet".
-
-A Decision Preview and a simulated action work only if the computer was set up for them. A normal
-setup is not. If you are refused with "This Gateway is not set up to do this.", skip to
-[Export](#6-export-your-data).
+A Decision Preview, a simulated action, Forks and their evidence work only if the computer was set
+up for them. A normal setup is not, and an Air-Gapped computer can't be yet. If you are refused with
+"This Gateway is not set up to do this.", skip to [Export](#8-export-your-data).
 
 ## 1. Sign in
 
-Open `http://localhost:8081/`. Type your id in **Your id** and choose **Sign in**. Tick
+Open the **PiglorOS** icon. It shows the page in a browser. Type your id in **Your id** and choose **Sign in**. Tick
 **Remember me on this computer** only if nobody else uses it.
 
 The top of the page shows the mode: **Local mode** or **Air-Gapped mode** (no network). If it lists
@@ -49,7 +41,12 @@ that cannot be rebuilt.
 A Scenario Room describes the situation to simulate. Open **Author**, then **Scenario Room**.
 
 Most fields are filled in already. You can leave them. Under **Consent the room names**, keep the
-one marked "no export". Choose **Save Scenario Room**.
+one marked "no export". To compare Forks later, press **Add a society with a trust value** once: a
+Fork needs exactly one society. Choose **Save Scenario Room**.
+
+You can also start from an example. Choose one under **Curated starter worlds** and **Load starter
+world**. It only fills the forms: nothing is saved until you save each one. An example room already
+has its one society, so don't add another. It is an example, not a prediction about the real world.
 
 Each save makes a new **revision**. An earlier revision never changes. To change something, pick the
 old one under **Start from**, edit it and save.
@@ -100,10 +97,31 @@ of what was recorded, in order.
 page". A Projection is the state worked out from the Timeline, and at first launch nothing works
 out an outcome from your action. This is expected, not a fault.
 
-The **World stage** shows three areas with no value. Values come with comparing Forks, which is not
-there yet.
+The **World stage** shows three areas with no value: the Factual Timeline has none. Comparing Forks
+shows values.
 
-## 6. Export your data
+## 6. Compare two Forks
+
+A **Fork** is a copy of the simulation that goes on differently. Open **Compare**. You need a
+Decision Preview with at least one simulated action, from a room with exactly one society.
+
+Under **Compare two Forks**, choose your preview and the **Number of Ticks**. You get an
+**Ordinary** and an **Adversarial** Fork. Each has a name and a value for **Area A**, **Area B** and
+**Area C**; set at least one value of each Fork. An empty value is left to the area. Choose
+**Compare the Forks**, then use **Read comparison again** until the comparison says **Complete**.
+
+You see the area values of each Fork for every Tick, in a table and on a stage, with a slider for
+the Tick. The Gateway makes no statistics over the Forks yet. The Forks change nothing in the Factual
+Timeline.
+
+## 7. Look at the evidence
+
+Open **Inspect**. Choose a **Decision Preview**, and under **Forks of** your comparison if you want
+its Forks too, then **Read evidence**. It shows the Replay claim, the profile, your consent, what
+each simulation rule read in the Forks (**Reactions**), what each area knew, and the Plugins. It is
+what the simulation recorded, not proof that one thing caused another.
+
+## 8. Export your data
 
 Do this **before** you take back consent or erase.
 
@@ -111,48 +129,50 @@ Do this **before** you take back consent or erase.
 > no later erasure and no withdrawn consent removes it.
 
 Open **Finish**, then **Export your data**. Keep **Events of your Timelines** and **Preference and
-OptionSpec revisions** ticked. Tick **I understand that copies I save cannot be recalled** and
+OptionSpec revisions** ticked. Tick **Requests and results of your Forks** too if you compared Forks.
+Tick **I understand that copies I save cannot be recalled** and
 choose **Make the export**.
 
 Then use each **Download member** button. The files are in a machine format (CBOR), not for
-reading in a text editor. An export is not a complete copy of everything on the computer: for
+reading in a text editor. On an Air-Gapped computer they are in the browser's own folder: ask your
+operator to copy them to you. An export is not a complete copy of everything on the computer: for
 example, Scenario Rooms and previews are not in it. It is **unsigned**: nothing proves who made it.
 
-## 7. Take back consent
+## 9. Take back consent
 
 Under **Your consents**, each consent says whether it "allows export". The page cannot tell you
 what else a consent covers. On a standard setup:
 
-- the one that **does not allow export** covers saving rooms, preferences and options, and asking
-  for previews. Without it, your previews can no longer be read and no simulated action is taken;
+- the one that **does not allow export** covers saving rooms, preferences and options, asking for
+  previews and comparing Forks. Without it, your previews can no longer be read and no simulated
+  action is taken;
 - the one that **allows export** covers making an export and downloading its files.
 
 Choose **Take back consent**, tick the box and choose **Take it back**. **This cannot be undone.**
 From then on, what the consent covered is refused. Taking back consent stops future use. It
 **deletes nothing**.
 
-## 8. Erase your data
+## 10. Erase your data
 
 Under **Erase your data**, choose what to erase, tick **I understand what will be lost** and choose
 **Request erasure**. **This cannot be undone**, and you have one active request at a time.
 Requesting an erasure also **throws away your other unsettled requests**.
 
-Either choice covers the Timelines you made, including those of your simulated actions: they can
-no longer be used. What is destroyed depends on the choice:
+Either choice covers your Scenario Rooms and the other Timelines you made, including those of your
+simulated actions: they can no longer be used. What is destroyed depends on the choice:
 
-- **Your private data**: your Preferences and OptionSpecs, and the key that protects them and your
-  consent purposes. What is recorded in those Timelines is **not** destroyed: the Gateway refuses to
-  read it, but it stays in the database and in earlier copies of the database.
+- **Your private data**: your Preferences and OptionSpecs, and the key that protects them, your
+  consent purposes, your rooms and what is recorded in your Timelines. Without the key, none of that
+  can be read again, in the database or in earlier copies of the database.
 - **Data you shared by consent**: only what is recorded as shared by consent, including who your
   exports were shared with. It does **not** destroy your private Timeline records, your
   Preferences, your OptionSpecs or your key.
 
 What stays:
 
-- your **Scenario Rooms**;
 - the record of your consents, and the bare structure of the audit record;
 - public records and combined statistics;
-- every copy outside this computer, such as exports and backups.
+- every copy outside this computer, such as export files you saved.
 
 Use **Check erasure status**. The request passes through states until it ends. An end of **Partial
 failure** is normal: the computer says it erased what it can prove, and that it cannot prove that
