@@ -292,7 +292,8 @@ impl Gateway {
         );
         let mut repeats = 0;
         loop {
-            match self.store.read_page(timeline, range, bounds, None).await {
+            let read = self.store.read_page(timeline, range, bounds, None).await;
+            match read {
                 Ok(page) => return Ok(page.events),
                 Err(error) => self.repeats_read(fault_of(&error), &mut repeats).await?,
             }

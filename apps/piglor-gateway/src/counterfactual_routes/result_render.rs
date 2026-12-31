@@ -115,7 +115,7 @@ fn condition_measure_json(served: &[String], measure: &ConditionMeasureV1) -> Va
     })
 }
 
-fn condition_json(served: &[String], condition: &ResultConditionV1) -> Value {
+fn condition_json(condition: &ResultConditionV1) -> Value {
     json!({
         "condition_index": condition.condition_index,
         "label": condition.label,
@@ -192,7 +192,7 @@ fn outcome_json(outcome: &MeasuresOutcomeV1) -> Value {
 fn measured_json(record: &EnsembleResultRecordV1, shown: bool) -> (Vec<Value>, Vec<Value>) {
     let served = &record.served_models;
     let conditions = record.conditions.iter().map(|condition| {
-        let base = condition_json(served, condition);
+        let base = condition_json(condition);
         if !shown {
             return base;
         }
