@@ -304,8 +304,7 @@ fn weakened(
     let ran = cli.expect(0, &["preview", "evidence", preview])?;
     let evidence = &ran.documents.last().ok_or("the evidence")?["data"];
     assert_eq!(
-        evidence["claims"]["replay_claim"],
-        WEAKENED,
+        evidence["claims"]["replay_claim"], WEAKENED,
         "{}",
         ran.report
     );

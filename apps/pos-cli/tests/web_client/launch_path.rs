@@ -996,8 +996,7 @@ fn listen_with_profiles(
     let gateway = {
         let _context = runtime.enter();
         let installed = (profiles.table.as_slice(), profiles.trust_state.as_path());
-        local_gateway_with_test_profiles(host, binding, installed)?
-            .with_export_signer(signer)
+        local_gateway_with_test_profiles(host, binding, installed)?.with_export_signer(signer)
     };
     let app = {
         let _context = runtime.enter();
