@@ -88,6 +88,7 @@ use pos_core::{
     GEOGRAPHIC_EVENT_TYPE,
 };
 
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
     begin_initialize, begin_open, finalize_initialize, finalize_open, fork_commitment_with_context,
@@ -304,10 +305,7 @@ pub struct MemoryStore {
     /// Last generation of each deleted generic Fork, so a re-created id never resumes lower.
     counterfactual_generation_floors: HashMap<TimelineId, u64>,
     /// ADR-064 committed dependency prefix of each parent Timeline.
-    dependency_prefixes: HashMap<TimelineId, counterfactual_store::DependencyRowsV1>,
-    /// Whether a full segment is closed by the next Tick; on unless the host
-    /// turned it off.
-    segment_rollover: bool,
+    dependency_prefixes: counterfactual_store::DependencyPrefixesV1,
     /// Retained ADR-021 admitted-batch receipts keyed by opaque idempotency key.
     pipeline_admission_receipts:
         HashMap<AppendDedupKey, pipeline_admission::PipelineReceiptRecordV1>,
@@ -1149,8 +1147,7 @@ impl MemoryStore {
             pipeline_admission_fences: HashMap::new(),
             counterfactual_forks: HashMap::new(),
             counterfactual_generation_floors: HashMap::new(),
-            dependency_prefixes: HashMap::new(),
-            segment_rollover: true,
+            dependency_prefixes: counterfactual_store::DependencyPrefixesV1::default(),
             pipeline_admission_receipts: HashMap::new(),
             authority_persistence_binding: None,
             fork_admission_authority: ForkAdmissionAuthorityStateV1::default(),
@@ -1236,7 +1233,7 @@ impl MemoryStore {
     /// a rollover fault. Stored segments are still never counted together.
     #[must_use]
     pub const fn without_segment_rollover(mut self) -> Self {
-        self.segment_rollover = false;
+        self.dependency_prefixes.rollover = SegmentRolloverV1::Off;
         self
     }
 
@@ -18094,7 +18091,7 @@ mod admitted_fork_deletion {
             store.pipeline_admission_receipts.len(),
             store.counterfactual_forks.len(),
             store.counterfactual_generation_floors.len(),
-            store.dependency_prefixes.len(),
+            store.dependency_prefixes.sets.len(),
             store.fork_admissions.len(),
             store.fork_admission_operations.len(),
             store.fork_classifier_sources.len(),

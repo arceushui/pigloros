@@ -118,6 +118,7 @@ use crate::person_seal::{
 };
 use counterfactual_store::sealed_row::key_columns;
 
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
     begin_initialize, begin_open, finalize_initialize, finalize_open, fork_commitment_with_context,
@@ -421,7 +422,7 @@ pub struct SqliteStore {
     serving: ServingV1,
     /// Whether a full segment is closed by the next Tick; on unless the host
     /// turned it off.
-    segment_rollover: bool,
+    segment_rollover: SegmentRolloverV1,
 }
 
 /// Why a served host refuses a signed Event: a signature over clear bytes
@@ -2694,7 +2695,7 @@ impl SqliteStore {
             mode_binding_epoch: None,
             person_keys: crate::initial_person_keys(),
             serving: ServingV1::Unserved,
-            segment_rollover: true,
+            segment_rollover: SegmentRolloverV1::Active,
         }
     }
 
@@ -2823,7 +2824,7 @@ impl SqliteStore {
     /// a rollover fault. Stored segments are still never counted together.
     #[must_use]
     pub const fn without_segment_rollover(mut self) -> Self {
-        self.segment_rollover = false;
+        self.segment_rollover = SegmentRolloverV1::Off;
         self
     }
 

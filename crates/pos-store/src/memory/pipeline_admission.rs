@@ -639,7 +639,7 @@ mod tests {
         assert!(ok(store.read(timeline, SeqRange::all())).is_empty());
         assert_eq!(ok(store.pipeline_admission_fence(timeline)), Some(fence));
         assert!(store.pipeline_admission_receipts.is_empty());
-        assert!(store.dependency_prefixes.is_empty());
+        assert!(store.dependency_prefixes.sets.is_empty());
         assert_eq!(
             ok(store.last_committed_factual_tick(timeline)),
             FactualHeadV1 {

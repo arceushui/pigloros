@@ -99,7 +99,7 @@
 //!   re-validation reads back as `CorruptState`; a request cursor of the other
 //!   row kind is the caller's `BindingMismatch`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 
 use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1};
@@ -133,6 +133,7 @@ use crate::edge_blocks::{
 };
 use crate::factual_segment_plan::{
     FoldHeadRowV1, OpenSegmentV1, SegmentBoundaryV1, SegmentChainV1, SegmentInstallV1,
+    SegmentRolloverV1,
 };
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
@@ -197,6 +198,14 @@ struct SealedNodeV1 {
     place: u64,
     /// Where the node's edges are in its record.
     edges: EdgeSpanV1,
+}
+
+/// The committed dependency prefix of each parent Timeline, and whether
+/// their segments roll over.
+#[derive(Default)]
+pub(in crate::memory) struct DependencyPrefixesV1 {
+    pub(in crate::memory) sets: HashMap<TimelineId, DependencyRowsV1>,
+    pub(in crate::memory) rollover: SegmentRolloverV1,
 }
 
 /// The nodes and edges of one recorded set, sealed, with the factual indexes
@@ -1507,7 +1516,10 @@ impl MemoryStore {
 
     /// The stored committed prefix rows of a Timeline, if any.
     fn prefix_rows(&self, timeline: TimelineId) -> &DependencyRowsV1 {
-        self.dependency_prefixes.get(&timeline).unwrap_or(&NO_ROWS)
+        self.dependency_prefixes
+            .sets
+            .get(&timeline)
+            .unwrap_or(&NO_ROWS)
     }
 
     /// The Timeline's own committed prefix set and each ancestor's, root
@@ -1844,7 +1856,8 @@ impl TickPrefixV1 for MemoryPrefixV1<'_> {
     }
 
     fn rollover_unavailable(&self) -> Result<bool, CoreError> {
-        Ok(!self.read.store.segment_rollover || community_bound(&self.sets))
+        let rollover = self.read.store.dependency_prefixes.rollover;
+        Ok(rollover == SegmentRolloverV1::Off || community_bound(&self.sets))
     }
 
     fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError> {
@@ -1920,7 +1933,7 @@ impl MemoryStore {
         timeline: TimelineId,
         sealed: DependencyRowsV1,
     ) {
-        let rows = self.dependency_prefixes.entry(timeline).or_default();
+        let rows = self.dependency_prefixes.sets.entry(timeline).or_default();
         rows.absorb(sealed);
     }
 
@@ -1932,7 +1945,7 @@ impl MemoryStore {
             held.filter(|from| *from <= self.head_tick_through(parent, cut.as_u64()))
         });
         if let Some(tick) = inherited {
-            let rows = self.dependency_prefixes.entry(fork.id()).or_default();
+            let rows = self.dependency_prefixes.sets.entry(fork.id()).or_default();
             rows.bound_from = Some(tick);
         }
     }
@@ -1957,7 +1970,7 @@ impl MemoryStore {
     /// it rolls over no more and is counted as a whole. The first binding
     /// stays.
     pub(crate) fn bind_community_profile(&mut self, timeline: TimelineId) {
-        let rows = self.dependency_prefixes.entry(timeline).or_default();
+        let rows = self.dependency_prefixes.sets.entry(timeline).or_default();
         let head = rows.commit_ranges.values().next_back();
         let tick = head.map_or(0, |range| range.tick);
         rows.bound_from.get_or_insert(tick);
@@ -1981,7 +1994,7 @@ impl MemoryStore {
     /// Count the Timeline's open segment from zero, as the Tick that opens a
     /// segment does; the Ticks already counted stay.
     pub(crate) fn restart_segment_counts(&mut self, timeline: TimelineId) {
-        let rows = self.dependency_prefixes.entry(timeline).or_default();
+        let rows = self.dependency_prefixes.sets.entry(timeline).or_default();
         rows.counts = RecordedSetCountsV1::default();
     }
 
@@ -2008,7 +2021,7 @@ impl MemoryStore {
     #[doc(hidden)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn fill_factual_set_for_test(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
-        let rows = self.dependency_prefixes.entry(timeline).or_default();
+        let rows = self.dependency_prefixes.sets.entry(timeline).or_default();
         rows.counts = summed(rows.counts, counts);
         let head = rows.commit_ranges.values().next_back();
         let tally = rows.tallies.entry(head.map_or(0, |range| range.tick));
@@ -2578,7 +2591,11 @@ mod tests {
 
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn prefix_of(store: &mut MemoryStore, root: TimelineId) -> &mut DependencyRowsV1 {
-        ok(store.dependency_prefixes.get_mut(&root).ok_or("no prefix"))
+        ok(store
+            .dependency_prefixes
+            .sets
+            .get_mut(&root)
+            .ok_or("no prefix"))
     }
 
     /// The sources of the edges after the position of `consumer` and `source`.
@@ -2764,7 +2781,11 @@ mod tests {
         let root = parent_of(&store, fork);
         ok(store.seed_factual_prefix(root, &[seeded_tick("p", 40)]));
         ok(store.seed_factual_prefix(fork, &[seeded_tick("p", 41)]));
-        let seeded = ok(store.dependency_prefixes.get(&fork).ok_or("not seeded"));
+        let seeded = ok(store
+            .dependency_prefixes
+            .sets
+            .get(&fork)
+            .ok_or("not seeded"));
         assert!(!seeded.commit_ranges.is_empty());
         assert!(!seeded.event_nodes.is_empty());
         assert!(!seeded.digest_rows.is_empty());
@@ -2774,15 +2795,15 @@ mod tests {
 
         // A refused delete (the root still has a Fork) keeps every row.
         assert!(store.delete_timeline(root).is_err());
-        assert!(store.dependency_prefixes.contains_key(&root));
+        assert!(store.dependency_prefixes.sets.contains_key(&root));
         assert!(!dependency_set(&mut store, fork).rows.nodes.is_empty());
 
         ok(store.delete_timeline(fork));
         assert!(!store.counterfactual_forks.contains_key(&fork));
-        assert!(!store.dependency_prefixes.contains_key(&fork));
-        assert!(store.dependency_prefixes.contains_key(&root));
+        assert!(!store.dependency_prefixes.sets.contains_key(&fork));
+        assert!(store.dependency_prefixes.sets.contains_key(&root));
         ok(store.delete_timeline(root));
-        assert!(store.dependency_prefixes.is_empty());
+        assert!(store.dependency_prefixes.sets.is_empty());
     }
 
     // ADR-060, 2026-10-18 amendment: the rows of a Timeline that is never
@@ -2792,7 +2813,7 @@ mod tests {
     /// The rows held for one Timeline.
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn held_rows(store: &MemoryStore, timeline: TimelineId) -> HeldRows {
-        let prefix = store.dependency_prefixes.get(&timeline).cloned();
+        let prefix = store.dependency_prefixes.sets.get(&timeline).cloned();
         let state = store.counterfactual_forks.get(&timeline);
         (prefix, state.and_then(|held| held.dependencies.clone()))
     }
@@ -3004,7 +3025,7 @@ mod tests {
     ) {
         let key = ok(timeline_key(store, timeline));
         let sealed = sealed_fold_head(&key, timeline, tick, (Seq::from_u64(row.0), row.1));
-        let rows = store.dependency_prefixes.entry(timeline).or_default();
+        let rows = store.dependency_prefixes.sets.entry(timeline).or_default();
         rows.fold_heads.insert(tick, ok(sealed));
     }
 
