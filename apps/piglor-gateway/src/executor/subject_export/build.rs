@@ -136,6 +136,12 @@ impl OpenedEventsV1 {
         self.0.events.append(&mut more.0.events);
     }
 
+    /// Take the first `count` Events.
+    fn split_front(&mut self, count: usize) -> Self {
+        let count = count.min(self.0.events.len());
+        Self::new(self.0.events.drain(..count).collect())
+    }
+
     /// The Events, for a caller that holds them opened in turn.
     pub(crate) fn take(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.0.events)
