@@ -11,8 +11,8 @@ use super::tests::{
     admit_export, admit_geography, append_export_event, export_admission_of, export_host,
     export_ok, exports_events, fresh_export_commit, member_bytes_of, memory_geographic_host,
     migrate_export_host, owned_root, pinned_export_timeline, read_export_page, refusal_text,
-    reopened_export_host, rotate_export_binding, sqlite_export_host, sqlite_geographic_host,
-    stored_revision, MustV1, BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
+    reopened_export_host, rotate_export_binding_elsewhere, sqlite_export_host,
+    sqlite_geographic_host, stored_revision, MustV1, BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
 };
 use super::*;
 use crate::executor::decision_preview::tests::erase;
@@ -512,11 +512,12 @@ fn a_mode_migration_between_two_commands_is_the_claims_mode() {
 }
 
 /// The final step appends under the binding this process attached: a rotation
-/// it did not attach to is the retryable failure.
+/// by another connection is the retryable failure.
 #[test]
 fn a_stale_mode_binding_at_the_final_step_appends_nothing() {
     for steps in 0..3 {
-        let mut host = export_host();
+        let directory = tempfile::tempdir().must();
+        let mut host = sqlite_export_host(&directory);
         let actor = EntityId::new();
         let root = owned_root(&mut host, actor, 0);
         append_many(&mut host, root, actor, LARGE);
@@ -525,9 +526,11 @@ fn a_stale_mode_binding_at_the_final_step_appends_nothing() {
         for _ in 0..steps {
             export_ok(new.build.step(&mut host)).must();
         }
-        rotate_export_binding(&mut host);
+        rotate_export_binding_elsewhere(&directory);
         let answer = refusal_text(finish(&mut host, &commit, &served(), new));
         assert_eq!(answer, "Store(ModeBindingStale)", "{steps}");
+        drop(host);
+        let mut host = reopened_export_host(&directory);
         assert!(exports_events(&mut host).must().is_empty());
     }
 }

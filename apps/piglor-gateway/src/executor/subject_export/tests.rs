@@ -1085,13 +1085,18 @@ fn a_member_over_eight_mebibytes_is_refused_as_too_large() {
 
 /// The migration permit from the Local to the Air-Gapped profile.
 pub(super) fn migrate_export_host(mut host: ErasureExecutionHostV1) -> ErasureExecutionHostV1 {
-    rotate_export_binding(&mut host);
+    rotate_export_binding(host.gateway_mode_binding());
     test_attach_host(host, &test_binding(GatewayModeProfileIdV1::AirGapped, []))
 }
 
-/// Rotate the mode binding of `host`'s store without attaching `host` to it,
-/// as another process would.
-pub(super) fn rotate_export_binding(host: &mut ErasureExecutionHostV1) {
+/// Rotate the mode binding of the export store in `directory` from another
+/// connection, as another process would.
+pub(super) fn rotate_export_binding_elsewhere(directory: &tempfile::TempDir) {
+    rotate_export_binding(&mut SqliteStore::open(&export_store_path(directory)).must());
+}
+
+/// Migrate the mode binding of `port` from Local to Air-Gapped.
+fn rotate_export_binding(port: &mut dyn GatewayModeBindingPortV1) {
     let reference = |id: &str, digest: &str| {
         GatewayModeProfileRefV1::try_new(id, export_digest_of(digest)).must()
     };
@@ -1101,7 +1106,7 @@ pub(super) fn rotate_export_binding(host: &mut ErasureExecutionHostV1) {
             reference("gateway-mode-air-gapped-v1", AIR_GAPPED_DIGEST),
         )
         .must();
-    host.gateway_mode_binding().migrate_mode(permit).must();
+    port.migrate_mode(permit).must();
 }
 
 /// Section 6: across a mode rotation the claim stores both epochs, sorted,
