@@ -81,6 +81,7 @@ echo "==> cargo-crap CI policy"
 python3 "$ROOT/scripts/check_cargo_crap_ci_policy.py"
 python3 "$ROOT/scripts/test_check_cargo_crap_ci_policy.py"
 python3 "$ROOT/scripts/test_check_cargo_crap_report.py"
+python3 "$ROOT/scripts/test_coverage_json_to_lcov.py"
 
 echo "==> cargo deny (dependency policy)"
 if command -v cargo-deny >/dev/null 2>&1; then
