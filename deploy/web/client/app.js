@@ -5,7 +5,7 @@ import { call, requests as api } from "./gateway.js";
 import { createRequests, sweepStores, verdict } from "./requests.js";
 import { FEATURES, badge, problemNode, problemWords, stateLine } from "./states.js";
 import { createStore, createThings, storageKey } from "./things.js";
-import { RETRY_PROVES_NOTHING, thingKey, thingText } from "./views/shared.js";
+import { ID_FORM, RETRY_PROVES_NOTHING, thingKey, thingText } from "./views/shared.js";
 import * as author from "./views/author.js";
 import * as compare from "./views/compare.js";
 import * as finish from "./views/finish.js";
@@ -17,7 +17,6 @@ const VIEWS = { author, stage, compare, inspect, finish, repeat };
 const TITLES = { author: "Author", stage: "Stage", compare: "Compare", inspect: "Inspect", finish: "Finish" };
 const ID_KEY = "piglor.id";
 const REMEMBERED_KEY = "piglor.remembered";
-const ID_FORM = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const CONTRACTS = ["1.0.0-draft", "1.0.0"];
 const SWEEP_MS = 60000;
 const NETWORK = {
@@ -33,6 +32,7 @@ const KINDS = {
   ensemble: "Fork comparisons",
   timeline: "Timelines",
   export: "Exports",
+  replay: "Replays",
   erasure: "Erasures",
 };
 
@@ -44,6 +44,7 @@ const THINGS = {
   ensemble: "Fork comparison",
   timeline: "Timeline",
   export: "export",
+  replay: "Replay",
   erasure: "erasure request",
 };
 
@@ -178,6 +179,7 @@ async function settled(record, data) {
     submitSimulatedAction: () => things.add("timeline", data.timeline_id),
     createExport: () => things.add("export", data.request_id),
     requestErasure: () => things.add("erasure", data.request_id),
+    createReplay: () => things.add("replay", api.replayId(data)),
     // The receipt says the consent is gone, whether or not the Session can be read again.
     revokeConsent: async () => {
       const revoked = signed.session.consents.find((each) => each.consent_ref === data.consent_ref);
@@ -314,6 +316,7 @@ const READS = {
   ensemble: ({ id }) => api.ensemble(id),
   timeline: ({ id }) => api.events(id, 0),
   export: ({ id }) => api.export(id),
+  replay: ({ id }) => api.replay(id),
   erasure: ({ id }) => api.erasure(id),
 };
 
