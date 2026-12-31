@@ -76,6 +76,9 @@ CLEAN_TARGET_STEP = {
     "if": "${{ github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}",
     "run": "rm -rf -- target",
 }
+# The one saving job that keeps the inexact restore on main: a cold build there
+# can use nearly the whole time limit.
+INEXACT_RESTORE_JOB = "coverage"
 # These jobs build no debug info, which keeps their cache entries in the shared
 # budget. The environment is part of the cache key, so a report job that
 # restores an entry must carry its writer's.
@@ -1029,6 +1032,13 @@ def assert_saved_cache_entries_start_clean(workflow: dict) -> None:
     for job_name, index in saving_cache_jobs(workflow):
         job = workflow["jobs"][job_name]
         steps = job["steps"]
+        if job_name == INEXACT_RESTORE_JOB:
+            if any(
+                step.get("name") == CLEAN_TARGET_STEP["name"] or step.get("run") == CLEAN_TARGET_STEP["run"]
+                for step in steps
+            ):
+                raise AssertionError(f"{job_name} must keep its inexact restore on main")
+            continue
         target_directories = {
             scope.get("env", {}).get("CARGO_TARGET_DIR", "target")
             for scope in (workflow, job, *steps)
@@ -4175,7 +4185,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             with self.subTest(workflow=workflow_path.name):
                 assert_pull_requests_never_write_caches(load_workflow(workflow_path))
 
-    def test_every_saved_cache_entry_is_built_from_a_clean_target(self) -> None:
+    def test_saved_cache_entries_are_built_from_a_clean_target_except_coverage(self) -> None:
         saving = set()
         for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
             workflow = load_workflow(path)
@@ -4236,6 +4246,8 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for name in ("ci.yml", "memory-store-benchmark.yml"):
             workflow = load_workflow(ROOT / ".github" / "workflows" / name)
             for job_name, index in saving_cache_jobs(workflow):
+                if job_name == INEXACT_RESTORE_JOB:
+                    continue
                 for label, (mutate, message) in cases.items():
                     with self.subTest(job=job_name, case=label):
                         mutated = copy.deepcopy(workflow)
@@ -4244,6 +4256,22 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                         mutated["jobs"][job_name]["steps"] = steps
                         with self.assertRaisesRegex(AssertionError, f"{job_name} .*{message}"):
                             assert_saved_cache_entries_start_clean(mutated)
+
+    def test_clean_cache_contract_rejects_the_step_on_coverage(self) -> None:
+        workflow = load_workflow(CI_WORKFLOW_PATH)
+        index = dict(saving_cache_jobs(workflow))[INEXACT_RESTORE_JOB]
+        cases = {
+            "the reviewed step": CLEAN_TARGET_STEP,
+            "another condition": {**CLEAN_TARGET_STEP, "if": "${{ true }}"},
+            "another name": {"run": CLEAN_TARGET_STEP["run"]},
+            "another command": {**CLEAN_TARGET_STEP, "run": "rm -rf target"},
+        }
+        for label, step in cases.items():
+            with self.subTest(label):
+                mutated = copy.deepcopy(workflow)
+                mutated["jobs"][INEXACT_RESTORE_JOB]["steps"].insert(index + 1, step)
+                with self.assertRaisesRegex(AssertionError, "coverage must keep its inexact restore"):
+                    assert_saved_cache_entries_start_clean(mutated)
 
     def test_check_and_lint_caches_hold_no_debug_info(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)

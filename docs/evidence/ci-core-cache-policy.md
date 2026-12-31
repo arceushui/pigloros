@@ -58,25 +58,32 @@ entry.
 
 ## Clean builds on `main`
 
-Every job that can save a Rust cache has one step right after the restore. On
-`main`, when the restore was not an exact match (`cache-hit` is not `true`), it
-deletes `target`, so the entry saved from `main` comes from one build of an
-empty directory. Pull requests keep the inexact restore, restore-only jobs are
-unchanged, and an exact match restores an entry built this way and saves
-nothing. `~/.cargo/registry` needs no such step: before it saves, `rust-cache`
-removes the crate files and sources the lockfile no longer names, and
-`registry/src` and `registry/cache` had the same sizes in the stored entries and
-in fresh builds. `test_every_saved_cache_entry_is_built_from_a_clean_target`
-rejects a saving job without the step.
+Every job that can save a Rust cache, except `coverage`, has one step right
+after the restore. On `main`, when the restore was not an exact match
+(`cache-hit` is not `true`), it deletes `target`, so the entry saved from
+`main` comes from one build of an empty directory. Pull requests keep the
+inexact restore, restore-only jobs are unchanged, and an exact match restores
+an entry built this way and saves nothing. `~/.cargo/registry` needs no such
+step: before it saves, `rust-cache` removes the crate files and sources the
+lockfile no longer names, and `registry/src` and `registry/cache` had the same
+sizes in the stored entries and in fresh builds.
+`test_saved_cache_entries_are_built_from_a_clean_target_except_coverage`
+rejects a saving job without the step, and the step on `coverage`.
 
-The price is that `main` builds cold after every change of a cache key, and a
-lockfile change is one. Measured 2026-12-31 on hosted runners: the build steps of
-each job run without a cache, and the archive made as above. The job estimate
-adds the other steps of a real run and the cache save.
+`coverage` keeps the inexact restore on `main` as well. On 2026-12-31 its
+stored entry had the size of a clean one, and a cold build there can use nearly
+the whole time limit. Its entry can carry old dependency builds, bounded to
+about a week of builds by the removal described above.
+
+The price is that the jobs with the step build cold on `main` after every
+change of a cache key, and a lockfile change is one. Measured 2026-12-31 on
+hosted runners: the build steps of each job run without a cache, and the
+archive made as above. The job estimate adds the other steps of a real run and
+the cache save.
 
 | Job | Stored entry | Entry built clean | Cold build steps | Cold job, estimated | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `coverage` | 1214 MB | 1214 MB | 1504 to 1576 s | 37 to 44 min | 45 min |
+| `coverage` | 1214 MB | 1214 MB | 1504 to 1576 s | 37 to 44 min, only with no entry to restore | 45 min |
 | `test-shard` | 2227 MB | 1209 MB | 1107 to 1133 s | 20 to 24 min | 30 min |
 | `reference-evaluator-release` | 517 MB | 517 MB | 567 s | 11 to 16 min | 30 min |
 | `feature-matrix` | 1883 MB | 838 MB | 398 s | 8 min | 30 min |
@@ -86,14 +93,17 @@ adds the other steps of a real run and the cache save.
 | `static-launcher` | 732 MB | 419 MB | 267 s | 6 min | 45 min |
 | `conformance-non-linux` | 482 MB | not measured | 187 s | 4 min | 20 min |
 
-With the Trunk and Docker caches (1224 MB together) the clean entries total
-7.5 GB, against 10.5 GB stored before. An entry that `main` saved before this
-step existed stays until its key changes.
+With the Trunk and Docker caches (1224 MB together) these entries total 7.5 GB
+when each is clean, against 10.5 GB stored before. Builds that `coverage`
+carries over come on top. An entry that `main` saved before this step existed
+stays until its key changes.
 
-`coverage` has the least room: the upper estimate joins the slowest cold compile
-seen (890 s) with the slowest remainder of a run, and leaves less than a minute.
-A `main` run that exceeds the limit saves no entry and publishes no `cargo-crap`
-baseline, so the next one is cold again.
+`coverage` builds cold on `main` only when no entry can be restored at all, as
+after a toolchain or environment change or an eviction. A lockfile change still
+restores the previous entry. Cold, its upper estimate joins the slowest cold
+compile seen (890 s) with the slowest remainder of a run and leaves less than a
+minute. A `main` run that exceeds the limit saves no entry and publishes no
+`cargo-crap` baseline, so the next one is cold again.
 
 ## Mechanism
 
