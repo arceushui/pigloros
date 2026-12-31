@@ -658,7 +658,7 @@ fn a_volume_admits_a_member_up_to_each_of_its_bounds() {
         ..ExportLimitsV1::SERVED
     };
     let held = NonZeroU64::MIN;
-    let volume = ExportVolumeV1 {
+    let mut volume = ExportVolumeV1 {
         read: 5,
         ..ExportVolumeV1::default()
     };
