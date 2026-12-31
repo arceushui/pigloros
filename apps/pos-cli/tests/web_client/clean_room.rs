@@ -63,7 +63,11 @@ fn works_against(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
 /// Serve a new host until the parent closes the standard input.
 fn serve(mode: GatewayModeProfileIdV1) -> TestResult {
     let setup = tempfile::tempdir()?;
-    let host = Host::start(mode, &client_that_owns_timelines(setup.path())?)?;
+    // No Fork or evidence operation, and `timeline.create`, so that the actor owns a Timeline
+    // and its export has a data member beside the manifest.
+    let withheld = ["ensemble.create", "ensemble.read", "preview-evidence.read"];
+    let client = client_granting(setup.path(), &withheld, &["timeline.create"])?;
+    let host = Host::start(mode, &client)?;
     let serving = json!({
         "process": std::process::id(),
         "address": host.gateway.address.to_string(),
@@ -93,6 +97,18 @@ pub struct ServedHost {
     pub(super) governance: String,
 }
 
+impl ServedHost {
+    /// The host that the line `serving` of the child that runs it describes.
+    pub(super) fn announced(serving: &Value) -> TestResult<Self> {
+        Ok(Self {
+            process: serving["process"].as_u64().ok_or("a process id")?,
+            address: text(&serving["address"])?,
+            person: text(&serving["person"])?,
+            governance: text(&serving["governance"])?,
+        })
+    }
+}
+
 impl Served {
     fn start(test: &str) -> TestResult<Self> {
         let mut child = again_in_the_namespace(test)?
@@ -110,12 +126,7 @@ impl Served {
                 break serde_json::from_str(serving)?;
             }
         };
-        let host = ServedHost {
-            process: serving["process"].as_u64().ok_or("a process id")?,
-            address: text(&serving["address"])?,
-            person: text(&serving["person"])?,
-            governance: text(&serving["governance"])?,
-        };
+        let host = ServedHost::announced(&serving)?;
         Ok(Self {
             child,
             output,
@@ -147,10 +158,13 @@ fn drive(mode: GatewayModeProfileIdV1, host: &ServedHost) -> TestResult {
     export_and_erasure(&cli, &consent, &timeline)
 }
 
-/// A client folder whose setup grants what the committed client's does, but no Fork or
-/// evidence operation, and `timeline.create`, so that the actor owns a Timeline and its export
-/// has a data member beside the manifest.
-fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
+/// A client folder whose setup grants what the committed client's does, without the operations
+/// `withheld` and with the operations `added`.
+pub(super) fn client_granting(
+    directory: &Path,
+    withheld: &[&str],
+    added: &[&str],
+) -> TestResult<PathBuf> {
     let read = |folder: PathBuf| -> TestResult<Value> {
         Ok(serde_json::from_slice(&fs::read(
             folder.join("manifest.json"),
@@ -162,9 +176,8 @@ fn client_that_owns_timelines(directory: &Path) -> TestResult<PathBuf> {
     let operations = committed["operations"]
         .as_array_mut()
         .ok_or("the operations of the client")?;
-    let withheld = ["ensemble.create", "ensemble.read", "preview-evidence.read"];
     operations.retain(|each| !withheld.iter().any(|name| each == name));
-    operations.push(json!("timeline.create"));
+    operations.extend(added.iter().map(|name| json!(name)));
     for member in ["operations", "consents"] {
         manifest[member] = committed[member].take();
     }

@@ -71,7 +71,7 @@ use super::{
         bundle_root, credential_directory, signed, signer, Deployment, BUNDLE_ROOT, SIGNER_OWNER,
         SIGNER_SEED,
     },
-    transcript_proxy::{Peer, Proxy},
+    transcript_proxy::{keep_for_report, Peer, Proxy},
     Host, RunningGateway, SetupFiles, TestResult, Web, INSIDE,
 };
 
@@ -88,9 +88,9 @@ const SEED: &str = "040404040404040404040404040404040404040404040404040404040404
 /// The society of the command-line client's Scenario Room.
 const SOCIETY: &str = "01JC0GATEWAYW90S0C1ETY0001";
 /// Starts the line on which a child says where its Gateway is.
-const SERVING: &str = "launch path gateway: ";
+pub(super) const SERVING: &str = "launch path gateway: ";
 /// Starts the line on which a child gives its transcript.
-const TRANSCRIPT: &str = "launch path transcript: ";
+pub(super) const TRANSCRIPT: &str = "launch path transcript: ";
 /// The seed of the key that signs the consent grants.
 const GRANT_SIGNER_SEED: [u8; 32] = [0x66; 32];
 /// The key under which the resident key file is written.
@@ -111,28 +111,10 @@ const CONTRACT: &str = concat!(
     "/../../contracts/gateway/v1/openapi.json"
 );
 /// How the two clients' transcripts are judged and what their outcomes keep of the requests.
-const RULES: &str = r#"{
-  "format": "pigloros.client-fixture-rules.v1",
-  "peer": "real-gateway",
-  "request_fields": {
-    "createScenarioRoom": ["/descriptor"],
-    "createPreference": ["/weights"],
-    "createOptionSpec": ["/options"],
-    "createDecisionPreview": ["/profile_id"],
-    "submitSimulatedAction": [
-      "/observed_seq",
-      "/payload/action_kind",
-      "/payload/params",
-      "/payload/catalogue_version",
-      "/payload/tick"
-    ],
-    "createEnsemble": ["/conditions", "/horizon_ticks", "/measures", "/profile_id"],
-    "createExport": ["/include"]
-  },
-  "drop": [],
-  "label": ["entity_id", "governance_ref", "privacy_export_ref", "target_entity_id"],
-  "refused_reads": []
-}"#;
+const RULES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/client-conformance/main-path/rules.json"
+));
 
 #[test]
 fn both_clients_reach_one_outcome_in_local_mode() -> TestResult {
@@ -179,6 +161,15 @@ fn compare(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
     assert_eq!(changes(&command_line), changes_of_the_path);
     assert_eq!(changes(&web), changes_of_the_path);
     let expected = client_outcome_bytes_v1(&expected_outcome(mode, shared)?);
+    let name = match mode {
+        GatewayModeProfileIdV1::Local => "local",
+        GatewayModeProfileIdV1::AirGapped => "air-gapped",
+    };
+    keep_for_report(&format!("{name}.main-path.expected.cbor"), &expected)?;
+    for (client, transcript) in [("command-line", &command_line), ("web", &web)] {
+        let file = format!("{client}.{name}.main-path.transcript.json");
+        keep_for_report(&file, &serde_json::to_vec(transcript)?)?;
+    }
     assert_eq!(judge(&command_line)?, expected, "the command-line client");
     assert_eq!(judge(&web)?, expected, "the web client");
     Ok(())
@@ -407,7 +398,7 @@ fn in_private_state(test: &str, role: &str, isolated: bool, setup: &Path) -> Tes
 }
 
 /// The value on the next line of `output` that `marker` starts.
-fn announced(output: &mut impl BufRead, marker: &str) -> TestResult<Value> {
+pub(super) fn announced(output: &mut impl BufRead, marker: &str) -> TestResult<Value> {
     // What a child that fails says on its standard output ends up in the error.
     let mut read = String::new();
     loop {
@@ -421,7 +412,7 @@ fn announced(output: &mut impl BufRead, marker: &str) -> TestResult<Value> {
     }
 }
 
-fn announce(marker: &str, value: &Value) -> TestResult {
+pub(super) fn announce(marker: &str, value: &Value) -> TestResult {
     let mut output = std::io::stdout();
     writeln!(output, "\n{marker}{value}")?;
     output.flush()?;
@@ -429,13 +420,13 @@ fn announce(marker: &str, value: &Value) -> TestResult {
 }
 
 /// A child of the test that runs the host of one client, and what it says.
-struct Running {
+pub(super) struct Running {
     child: Child,
-    output: BufReader<ChildStdout>,
+    pub(super) output: BufReader<ChildStdout>,
 }
 
 impl Running {
-    fn start(command: &mut Command) -> TestResult<Self> {
+    pub(super) fn start(command: &mut Command) -> TestResult<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -445,7 +436,7 @@ impl Running {
     }
 
     /// Close the child's standard input, then give the transcript it ends with.
-    fn transcript(mut self) -> TestResult<Value> {
+    pub(super) fn transcript(mut self) -> TestResult<Value> {
         drop(self.child.stdin.take());
         let transcript = announced(&mut self.output, TRANSCRIPT)?;
         self.output.read_to_end(&mut Vec::new())?;
@@ -465,18 +456,7 @@ fn command_line_transcript(
     let mut command = in_private_state(test, COMMAND_LINE, true, setup)?;
     let mut running = Running::start(&mut command)?;
     let serving = announced(&mut running.output, SERVING)?;
-    let field = |name: &str| -> TestResult<String> {
-        Ok(serving[name].as_str().ok_or("a string")?.to_owned())
-    };
-    drive_the_command_line(
-        mode,
-        &ServedHost {
-            process: serving["process"].as_u64().ok_or("a process id")?,
-            address: field("address")?,
-            person: field("person")?,
-            governance: field("governance")?,
-        },
-    )?;
+    drive_the_command_line(mode, &ServedHost::announced(&serving)?)?;
     running.transcript()
 }
 
@@ -502,7 +482,7 @@ fn text(value: &Value) -> TestResult<&str> {
 }
 
 /// `ID:REVISION:DIGEST` of a revision the client just made.
-fn reference(made: &Value, digest: &Value) -> TestResult<String> {
+pub(super) fn reference(made: &Value, digest: &Value) -> TestResult<String> {
     let id = text(&made["id"])?;
     Ok(format!("{id}:{}:{}", made["revision"], text(digest)?))
 }
@@ -523,7 +503,7 @@ fn drive_the_command_line(mode: GatewayModeProfileIdV1, host: &ServedHost) -> Te
 }
 
 /// The profile both clients ask for.
-const fn profile(mode: GatewayModeProfileIdV1) -> &'static str {
+pub(super) const fn profile(mode: GatewayModeProfileIdV1) -> &'static str {
     match mode {
         GatewayModeProfileIdV1::Local => "deterministic-local-v1",
         GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",

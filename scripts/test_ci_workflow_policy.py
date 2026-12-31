@@ -477,6 +477,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_package_gateway.py",
         },
         {
+            "name": "Test the guides package script",
+            "run": "python scripts/test_package_guides.py",
+        },
+        {
             "name": "Test the clean-room command-line client",
             "run": (
                 'docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \\\n'
@@ -2179,6 +2183,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(installers, {
             "Install evaluator packaging tools": [prepare + "b3sum jq"],
             "Install fixture verification tools": [prepare + "b3sum jq"] * 2,
+            "Install b3sum for the client reports": [prepare + "b3sum"],
             "Install the musl and aarch64 cross toolchains": [
                 prepare + "--no-install-recommends musl-tools gcc-aarch64-linux-gnu "
                 "libc6-dev-arm64-cross",

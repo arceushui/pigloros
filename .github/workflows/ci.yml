@@ -763,6 +763,12 @@ jobs:
           (cd "${RUNNER_TEMP}/gateway-bundle" \
             && sha256sum --quiet --check "pigloros-gateway-${version}.tar.gz.sha256")
           "${package}/piglor-gateway" verify-bundle "${package}/closure"
+          # The guides lie beside the bundle with digests of their own, outside its closure.
+          guides="${RUNNER_TEMP}/gateway-bundle/pigloros-guides-${version}"
+          python3 scripts/package_guides.py "${guides}"
+          (cd "${guides}" && sha256sum --quiet --check SHA256SUMS)
+          (cd "${RUNNER_TEMP}/gateway-bundle" \
+            && sha256sum --quiet --check "pigloros-guides-${version}.tar.gz.sha256")
       - name: Upload the Gateway release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -820,6 +826,8 @@ jobs:
         run: python3 scripts/generate_erasure_conformance_fixtures.py --check
       - name: Check the gateway conformance fixture generator and its outputs
         run: python3 scripts/generate_gateway_conformance_fixtures.py --check
+      - name: Check the client conformance cases and the client identity digests
+        run: python3 scripts/test_client_conformance.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: 3.12.11
@@ -1449,6 +1457,31 @@ jobs:
           name: coverage-lcov-${{ github.sha }}
           path: ${{ runner.temp }}/coverage.lcov
           retention-days: 1
+          if-no-files-found: error
+      - name: Install b3sum for the client reports
+        run: bash scripts/prepare-ubuntu-package-mirror.sh b3sum
+      # From the transcripts that the client tests of this run kept, one report for each
+      # client and mode, with the results and limitations. No report is issued.
+      - name: Assemble the client conformance reports
+        run: |
+          set -euo pipefail
+          built=target/llvm-cov-target
+          mkdir "${RUNNER_TEMP}/client-reports"
+          for mode in local air-gapped; do
+            for client in command-line web; do
+              pos=()
+              [[ "${client}" == web ]] && pos=(--pos "${built}/debug/pos")
+              python3 scripts/client_report.py "${client}" "${mode}" "${pos[@]}" \
+                --transcripts "${built}/tmp/client-transcripts" \
+                --judge "${built}/debug/pos-reference-transcript" --require-pass \
+                >"${RUNNER_TEMP}/client-reports/${client}.${mode}.json"
+            done
+          done
+      - name: Upload the client conformance reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-conformance-reports-${{ github.sha }}
+          path: ${{ runner.temp }}/client-reports
           if-no-files-found: error
       - *report-free-disk
 
@@ -2437,6 +2470,8 @@ jobs:
         run: python scripts/test_package_web.py
       - name: Test the Gateway package script
         run: python scripts/test_package_gateway.py
+      - name: Test the guides package script
+        run: python scripts/test_package_guides.py
       # The client is code this project did not write, so its own tests run without a
       # network, an environment or anything of the checkout but two read-only folders.
       - name: Test the clean-room command-line client
