@@ -20,13 +20,13 @@ use pos_core::{
     EventDraft, EventNodeBindingV1, EventStore, FactualCutV1, FactualDriverStepV1,
     FactualFoldBindingV1, FactualFoldSourceV1, FactualHeadV1, FactualIngressEventV1,
     FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-    FactualPriorNodeV1, FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
-    FactualTickShapeV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, Hash, Kind, OutputNodeBindingV1, PipelineAdmissionBasisDraftV1,
-    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
-    PipelineAdmissionPortV1, PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1,
-    PipelineCommitReceiptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
-    PipelineObservationAnchorV1, PipelineOutcomeV1, PipelinePreconditionV1,
+    FactualPriorNodeV1, FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualTickDependenciesV1, FactualTickShapeV1, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, Kind, OutputNodeBindingV1,
+    PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1,
+    PipelineAdmissionFenceV1, PipelineAdmissionPortV1, PipelineAttemptDraftV1, PipelineAttemptIdV1,
+    PipelineAttemptV1, PipelineCommitReceiptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1,
+    PipelineIngressV1, PipelineObservationAnchorV1, PipelineOutcomeV1, PipelinePreconditionV1,
     PipelineReceiptLookupV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1,
     PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
     SeqRange, TentativePipelineResultV1, TickDependencyRecordV1, TimelineId, WallTime,
@@ -38,6 +38,9 @@ use pos_core::{
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use tempfile::tempdir;
 use ulid::Ulid;
+
+#[cfg(feature = "test-support")]
+mod rollover;
 
 trait Harness:
     EventStore
@@ -253,6 +256,16 @@ fn prepare(store: &mut dyn Harness) -> Fixture {
     let timeline = ok(store.create_timeline("pipeline-admission")).id();
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     ok(store.bind_erasure_gate(Arc::clone(&gate)));
+    secured(store, timeline, gate)
+}
+
+/// The fixture of an existing Timeline behind `gate`: its authority grant and
+/// admission fence.
+fn secured(
+    store: &mut dyn Harness,
+    timeline: TimelineId,
+    gate: Arc<ErasureContainmentGateV1>,
+) -> Fixture {
     let host = authority_host();
     ok(store.bind_authority_persistence(host.persistence_binding()));
     let root = root_grant();
@@ -347,6 +360,7 @@ fn tick_dependencies(attempt: &Attempt) -> FactualTickDependenciesV1 {
         attempt_id: ok(PipelineAttemptIdV1::try_new([attempt.key; 16])),
         evidence_digest: hash(60),
         authority_grant: hash(1),
+        segment: FactualSegmentBindingV1::FIRST,
     };
     let drafts = &attempt.drafts;
     let shape = match attempt.ingress {
@@ -1545,6 +1559,7 @@ fn declared(
         attempt_id: ok(PipelineAttemptIdV1::try_new([attempt.key; 16])),
         evidence_digest: hash(60),
         authority_grant: grant,
+        segment: FactualSegmentBindingV1::FIRST,
     };
     ok(assemble_factual_tick(&context, shape))
 }
@@ -1578,6 +1593,7 @@ fn with_record(
         declaration.output_bindings().to_vec(),
         declaration.event_nodes().to_vec(),
         declaration.fold().clone(),
+        declaration.segment(),
     )
 }
 
@@ -1767,7 +1783,14 @@ fn rebound(
             node_index: index(binding.node_index),
         })
         .collect();
-    FactualTickDependenciesV1::new(valid.tick(), record, outputs, events, valid.fold().clone())
+    FactualTickDependenciesV1::new(
+        valid.tick(),
+        record,
+        outputs,
+        events,
+        valid.fold().clone(),
+        valid.segment(),
+    )
 }
 
 /// The declaration with `node` added to its record, unbound.
@@ -1791,6 +1814,7 @@ fn redeclared(
         outputs,
         valid.event_nodes().to_vec(),
         valid.fold().clone(),
+        valid.segment(),
     )
 }
 
@@ -1805,6 +1829,7 @@ fn with_events(
         valid.output_bindings().to_vec(),
         events,
         valid.fold().clone(),
+        valid.segment(),
     )
 }
 
@@ -2042,6 +2067,7 @@ fn grant_and_tick_cases(r: &Refusals<'_>) -> Vec<RefusalCase> {
         valid.output_bindings().to_vec(),
         valid.event_nodes().to_vec(),
         valid.fold().clone(),
+        valid.segment(),
     );
     let origin = RecordedNodeOriginV1::Provisional;
     let provisional_record = rebuilt(record, origin, inputs_unchanged, |_| true);
@@ -2522,6 +2548,7 @@ fn the_visible_prefix_alone_refuses_a_folded_declaration() {
             repeated.output_bindings().to_vec(),
             repeated.event_nodes().to_vec(),
             fold,
+            repeated.segment(),
         );
         let case = "node repeated from an earlier Tick";
         assert_refused(name, case, store.as_mut(), &third, repeated, &invalid);
@@ -2636,6 +2663,7 @@ fn with_fold(
             checkpoints,
             history,
         },
+        valid.segment(),
     )
 }
 

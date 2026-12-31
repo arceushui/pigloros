@@ -46,7 +46,7 @@ use pos_core::community_lifecycle::{
 use pos_core::store::EventStore;
 use pos_core::{
     ArtifactRegistrationPersistencePortV1, AuthorityGranteeV1, AuthorityTrustRootSealV1, CoreError,
-    FactualPrefixReadPortV1, Hash, TimelineId,
+    Hash, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -714,10 +714,9 @@ impl MemoryCommunityDomainV1 {
 
     /// T's recorded-set counts, the history seed of its counters (R10.3(6)).
     ///
-    /// The store counts a Timeline's own set only, not a Fork child's
-    /// inherited prefix, which the seed of a Fork child must include. Until
-    /// the Fork slice reads that prefix, a Fork child is refused rather than
-    /// undercounted. Like the graph's logical-head read, every store refusal
+    /// The counts cover every segment of the Timeline's history, not only its
+    /// open one. Until the Fork slice seeds a Fork child's counters from its
+    /// inherited prefix, a Fork child is refused rather than guessed. Like the graph's logical-head read, every store refusal
     /// (an absent or erasure-fenced Timeline, a storage failure) is one
     /// outcome: unavailable evidence.
     ///
@@ -731,7 +730,7 @@ impl MemoryCommunityDomainV1 {
             .and_then(|found| found.ok_or(CoreError::TimelineNotFound(timeline)))
             .and_then(|found| {
                 self.store
-                    .factual_set_counts(timeline)
+                    .factual_history_counts(timeline)
                     .map(|counts| (found.meta.fork_point.is_some(), counts))
             })
             .or(Err(Error::EvidenceUnavailable))
@@ -1001,6 +1000,8 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<CommunityInitializationReceiptV1, Error> {
         self.check_writer(&staged)?;
         self.store.commit_community_artifact_batch(&staged.batch)?;
+        // The admitted generation binds the Timeline, never the request.
+        self.store.bind_community_profile(staged.key.0);
         let [metadata_key, cohort_key] = staged.keys;
         let metadata_id = metadata_key.intent().as_input().protection_operation_id;
         self.keys.insert(metadata_id, metadata_key);

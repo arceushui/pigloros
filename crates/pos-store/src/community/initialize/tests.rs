@@ -355,6 +355,8 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
         cohort.authority_request_digest
     );
     assert_eq!(domain.store.logical_head(target())?, pos_core::Seq::ZERO);
+    // The commit bound T to the profile from the Tick after its head.
+    assert_eq!(domain.store.community_binding_for_test(target()), Some(0));
     Ok(())
 }
 
@@ -552,6 +554,8 @@ fn a_catalogued_row_refuses_the_commit() -> TestResult {
     assert_eq!(domain.inventory_generation, 0);
     assert!(domain.selection.is_none());
     assert!(domain.initializations.is_empty());
+    // An initialization that is not admitted binds nothing.
+    assert_eq!(domain.store.community_binding_for_test(target()), None);
     Ok(())
 }
 

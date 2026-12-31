@@ -14,9 +14,10 @@ use pos_core::{
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId, EventDraft, FactualDriverStepV1,
     FactualFoldCursorV1, FactualFoldEventV1, FactualFoldSourceV1, FactualFoldWindowV1,
     FactualHostOwnerV1, FactualIngressEventV1, FactualInputV1, FactualOutputV1, FactualOwnerIdV1,
-    FactualPriorNodeV1, FactualRuleV1, FactualScheduledTickV1, FactualTickContextV1,
-    FactualTickShapeV1, Hash, Kind, PipelineAttemptIdV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, Seq, TickDependencyRecordV1, TimelineId, FACTUAL_FOLD_SCHEMA_ID_V1,
+    FactualPriorNodeV1, FactualRuleV1, FactualScheduledTickV1, FactualSegmentBindingV1,
+    FactualTickContextV1, FactualTickShapeV1, Hash, Kind, PipelineAttemptIdV1,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, Seq, TickDependencyRecordV1, TimelineId,
+    FACTUAL_FOLD_SCHEMA_ID_V1,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -173,6 +174,7 @@ fn assembled_edges_decode_in_the_conformance_codec_with_registered_rules() -> Te
         attempt_id: PipelineAttemptIdV1::try_new([1; 16])?,
         evidence_digest: Hash::from_bytes([0x0e; 32]),
         authority_grant: Hash::from_bytes(GRANT),
+        segment: FactualSegmentBindingV1::FIRST,
     };
     let assembled =
         assemble_factual_tick(&context, &FactualTickShapeV1::Scheduled(scheduled_tick()?))?;
@@ -221,6 +223,7 @@ fn fold_context() -> TestResult<FactualTickContextV1> {
         attempt_id: PipelineAttemptIdV1::try_new([2; 16])?,
         evidence_digest: Hash::from_bytes([0x0e; 32]),
         authority_grant: Hash::from_bytes(GRANT),
+        segment: FactualSegmentBindingV1::FIRST,
     })
 }
 

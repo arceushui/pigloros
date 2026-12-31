@@ -119,6 +119,30 @@ const SEALED_ROWS: &[SealedRowsV1] = &[
         " OR sealed IS NULL"
     ),
     sealed_rows!(
+        "counterfactual_dependency_segment_seals",
+        "timeline_id = ?1",
+        "NULL",
+        "sealed",
+        "NULL",
+        " OR sealed IS NULL"
+    ),
+    sealed_rows!(
+        "counterfactual_dependency_segment_frontiers",
+        "timeline_id = ?1",
+        "NULL",
+        "sealed",
+        "NULL",
+        " OR sealed IS NULL"
+    ),
+    sealed_rows!(
+        "counterfactual_dependency_record_chain",
+        "timeline_id = ?1",
+        "NULL",
+        "sealed",
+        "NULL",
+        " OR sealed IS NULL"
+    ),
+    sealed_rows!(
         "fork_append_operations",
         "child_id = ?1",
         "NULL",

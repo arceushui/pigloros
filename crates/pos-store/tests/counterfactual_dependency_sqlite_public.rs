@@ -2233,6 +2233,9 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
         ("commit_ranges", "CHECK (last_seq >= first_seq), "),
         ("event_nodes", "UNIQUE (timeline_id, artifact_digest), "),
         ("fold_heads", "CHECK (scanned_through >= 0), "),
+        ("segment_seals", "UNIQUE (timeline_id, last_tick), "),
+        ("segment_frontiers", "CHECK (opening_tick >= 1), "),
+        ("record_chain", "CHECK (tick >= 1), "),
     ] {
         let fixture = fixture();
         let name = format!("counterfactual_dependency_{table}");
@@ -2256,6 +2259,9 @@ fn c14_drifted_dependency_tables_are_rejected_on_every_open() {
         "commit_ranges",
         "event_nodes",
         "fold_heads",
+        "segment_seals",
+        "segment_frontiers",
+        "record_chain",
     ];
     for table in tables {
         let fixture = fixture();
@@ -2281,7 +2287,10 @@ fn c14_a_file_without_the_dependency_tables_fails_closed_read_only() {
          DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
-         DROP TABLE counterfactual_dependency_fold_heads;",
+         DROP TABLE counterfactual_dependency_fold_heads;
+         DROP TABLE counterfactual_dependency_segment_seals;
+         DROP TABLE counterfactual_dependency_segment_frontiers;
+         DROP TABLE counterfactual_dependency_record_chain;",
     ));
     // A read-only open cannot create them, and the storage schema alone is
     // not enough: the file fails the exact validation.
@@ -2314,7 +2323,10 @@ fn c14_a_pre_schema_file_reads_dependencies_as_not_found() {
          DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
-         DROP TABLE counterfactual_dependency_fold_heads;",
+         DROP TABLE counterfactual_dependency_fold_heads;
+         DROP TABLE counterfactual_dependency_segment_seals;
+         DROP TABLE counterfactual_dependency_segment_frontiers;
+         DROP TABLE counterfactual_dependency_record_chain;",
     ));
     let mut read_only = ok(SqliteStore::open_read_only(fixture_path_str(&fixture)));
     assert_ok(read_only.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open())));
