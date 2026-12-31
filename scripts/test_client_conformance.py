@@ -185,6 +185,8 @@ class Reports(unittest.TestCase):
     def test_the_air_gapped_report_is_limited(self) -> None:
         with mock.patch.object(client_identity, "program_digest", return_value=bytes(32)):
             _, report = self.run_report("web", "air-gapped", "--pos", "pos")
+        unmet = [case for case in report["cases"] if case["result"] == "not-met"]
+        self.assertEqual(unmet, [])
         self.assertIn(client_report.AIR_GAPPED, report["limitations"])
 
     def test_every_case_passed_is_accepted(self) -> None:

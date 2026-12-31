@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use super::{
-    answers::{example, response, set_routes, signed_in, Reply, Stub, TIMELINE},
+    answers::{example, release, response, set_routes, signed_in, Reply, Stub, TIMELINE},
     cdp::Browser,
     failures::request,
     rules::EXPORT,
@@ -126,6 +126,62 @@ fn a_replay_is_not_asked_for_without_an_export_to_name() -> TestResult {
         &sees("it cannot be replayed"),
     ])?;
     assert_eq!(stub.seen("POST /v1/replays").len(), 0);
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn a_replay_is_not_asked_for_once_the_view_was_left() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    let export = format!("GET /v1/me/exports/{EXPORT}");
+    let (status, signed) = response("export-signed")?;
+    stub.on(&export, [Reply::Held(status, signed)]);
+    let mut page = signed_in(&stub)?;
+    let browser = &mut page.browser;
+    ask_to_replay(browser, EXPORT, TIMELINE)?;
+    stub.wait_for(&export, 1)?;
+    browser.run(&["t.click('Author')"])?;
+    release(&stub, browser)?;
+    assert_eq!(stub.seen("POST /v1/replays").len(), 0);
+    browser.holds("!t.text().includes('Unsettled requests')")?;
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn a_replay_without_a_settled_answer_is_retried_with_its_key() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    stub.on(
+        &format!("GET /v1/me/exports/{EXPORT}"),
+        [example("export-signed")?],
+    );
+    stub.on(
+        "POST /v1/replays",
+        [
+            Reply::Lost,
+            example("export-build-timeout")?,
+            example("replay-admitted")?,
+        ],
+    );
+    let mut page = signed_in(&stub)?;
+    let browser = &mut page.browser;
+    ask_to_replay(browser, EXPORT, TIMELINE)?;
+    browser.run(&[
+        &sees("Outcome unknown"),
+        "t.click('Retry: Start a Replay')",
+        "t.sees('(code: temporarily-unavailable)')",
+        "t.click('Retry: Start a Replay')",
+        "t.sees('Start a Replay: the Gateway answered.')",
+        "t.sees('Replays')",
+    ])?;
+    let asked = stub.seen("POST /v1/replays");
+    assert_eq!(asked.len(), 3);
+    assert!(!asked[0].key.is_empty());
+    for retry in &asked[1..] {
+        assert_eq!((&retry.key, &retry.body), (&asked[0].key, &asked[0].body));
+    }
     browser.assert_clean(&page.url);
     Ok(())
 }

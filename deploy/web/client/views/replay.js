@@ -47,6 +47,10 @@ export function replays(ctx) {
   const chooser = thingSelect(ctx, "replay", "Choose a Replay");
   const shown = h("div", { class: "replay" });
   const turn = turns(ctx);
+  let left = false;
+  ctx.onLeave(() => {
+    left = true;
+  });
 
   async function show() {
     const current = turn();
@@ -71,16 +75,18 @@ export function replays(ctx) {
     const id = exported.read("Export");
     const timelineId = timeline.read("Timeline");
     replace(status);
-    const read = await readThing(ctx, "export", { id, revision: null }, requests.export(id), status);
-    if (!read) {
+    const spec = requests.export(id);
+    const read = await readThing(ctx, "export", { id, revision: null }, spec, status, () => !left);
+    // A view that was left, or drawn again after an erasure, asks for nothing.
+    if (!read || left) {
       return;
     }
     if (!read.repro_manifest) {
       throw new Error("This export has no list of contents any more, so it cannot be replayed.");
     }
-    const spec = requests.createReplay(id, read.repro_manifest.digest, timelineId, minimum.value);
-    const receipt = await change(ctx, spec, "Start a Replay", status);
-    if (receipt) {
+    const asked = requests.createReplay(id, read.repro_manifest.digest, timelineId, minimum.value);
+    const receipt = await change(ctx, asked, "Start a Replay", status);
+    if (receipt && !left) {
       const replay = requests.replayId(receipt);
       done(status, "admitted", `Replay ${replay} was accepted.`);
       chooser.value = thingKey({ id: replay, revision: null });

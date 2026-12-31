@@ -154,8 +154,8 @@
     },
     {
       "path": "views/replay.js",
-      "size": 4284,
-      "blake3": "5f417bd2de81a4a853d10ab1ab862ed83070d3ccad8de6848e86c374a53b4735"
+      "size": 4484,
+      "blake3": "4773905dc72294a6c4058bce69f332585c423bd5f20afb608481afd43789af82"
     },
     {
       "path": "views/shared.js",
