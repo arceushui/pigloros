@@ -217,14 +217,31 @@ def write_archive(folder: Path, archive: Path) -> None:
                 tar.addfile(entry, data)
 
 
-def assemble(arguments: argparse.Namespace) -> None:
-    """Write the release folder, its archive and the archive's digest."""
-    output: Path = arguments.output
+def fresh_outputs(output: Path) -> tuple[Path, Path]:
+    """The archive and digest paths beside `output`; refuse any of the three that exists."""
     archive = output.with_name(f"{output.name}.tar.gz")
     checksum = output.with_name(f"{archive.name}.sha256")
     for path in (output, archive, checksum):
         if path.exists() or path.is_symlink():
             raise PackageError(f"{path} already exists")
+    return archive, checksum
+
+
+def publish_folder(package: Path, output: Path, archive: Path, checksum: Path) -> None:
+    """List the digests of `package`, move it to `output` and write its archive and digest."""
+    (package / DIGEST_LIST).write_text(digest_list(package), encoding="utf-8")
+    for folder in [package, *(path for path in package.rglob("*") if path.is_dir())]:
+        folder.chmod(0o755)
+    package.rename(output)
+    write_archive(output, archive)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    checksum.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+
+
+def assemble(arguments: argparse.Namespace) -> None:
+    """Write the release folder, its archive and the archive's digest."""
+    output: Path = arguments.output
+    archive, checksum = fresh_outputs(output)
     bill = sbom(json.loads(arguments.metadata.read_text(encoding="utf-8")), PROGRAM)
     version = arguments.bundle_version or bill["metadata"]["component"]["version"]
     if not VERSION.fullmatch(version):
@@ -239,13 +256,7 @@ def assemble(arguments: argparse.Namespace) -> None:
         copy_tree(arguments.root / UNITS, package / "systemd")
         copy_members(arguments.root, arguments.notices, arguments.evaluator, package / CLOSURE)
         write_manifest(package / CLOSURE, version)
-        (package / DIGEST_LIST).write_text(digest_list(package), encoding="utf-8")
-        for folder in [package, *(path for path in package.rglob("*") if path.is_dir())]:
-            folder.chmod(0o755)
-        package.rename(output)
-    write_archive(output, archive)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    checksum.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+        publish_folder(package, output, archive, checksum)
 
 
 def main(argv: list[str]) -> int:
