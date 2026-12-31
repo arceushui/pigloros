@@ -145,6 +145,11 @@ fn other_fork_id() -> TimelineId {
     TimelineId::from_ulid(Ulid::from(0x5300_u128))
 }
 
+/// Sorts below the root, so identity order differs from stitching order.
+fn later_segment_id() -> TimelineId {
+    TimelineId::from_ulid(Ulid::from(0x5000_u128))
+}
+
 fn generation(number: u64) -> ForkGenerationV1 {
     ForkGenerationV1 {
         fork: fork_id(),
@@ -2305,7 +2310,7 @@ impl SealedPort {
 
     fn recorder(&self, node: &DependencyNodeRecordV1) -> TimelineId {
         if self.later == Some(node.coordinate().artifact_digest()) {
-            other_fork_id()
+            later_segment_id()
         } else {
             root_id()
         }
@@ -2319,7 +2324,7 @@ impl SealedPort {
                 commitment()
                     .into_iter()
                     .map(|entry| PrefixCommitmentEntryV1 {
-                        timeline_id: other_fork_id(),
+                        timeline_id: later_segment_id(),
                         ..entry
                     }),
             );
@@ -2539,7 +2544,7 @@ fn a_root_of_a_later_segment_is_digested_after_the_earlier_segment_s() -> TestRe
     let mut port = sealed_port(&graph, &[], &[])?;
     port.later = Some(first);
     let entries = port.stitched();
-    let roots = [(root_id(), second), (other_fork_id(), first)];
+    let roots = [(root_id(), second), (later_segment_id(), first)];
 
     let source = sealed_source(port, MAX_DEPENDENCY_PAGE_ROWS_V1);
 
