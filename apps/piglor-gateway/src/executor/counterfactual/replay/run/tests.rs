@@ -1,6 +1,7 @@
-use pos_core::ConsentAuthorityErrorV1;
+use pos_core::{ConsentAuthorityErrorV1, EntityId, TimelineMeta};
 
 use super::*;
+use crate::executor::subject_export::world_reducers;
 
 #[test]
 fn a_refused_write_or_read_ends_its_step() {
@@ -59,4 +60,32 @@ fn only_an_erasure_leaves_a_replay_without_a_history() {
         folded_history(Err(ExportReadErrorV1::DeadlineExceeded)),
         Err(Err(ReplayStepV1::Retry))
     ));
+}
+
+/// A Snapshot denied to the last step is a change, so the attempt repeats;
+/// only a history a Replay would refuse is answered.
+#[test]
+fn a_refused_fold_repeats_the_attempt_or_answers_the_refusal() {
+    let fold = || {
+        let meta = TimelineMeta::root_owned("r", EntityId::new());
+        let timeline = world_reducers().ok().and_then(|reducers| {
+            TimelineFoldV1::new(vec![meta], OpenedEventsV1::default(), reducers).ok()
+        });
+        timeline.map(|timeline| ReplayFoldV1 {
+            timeline,
+            read_bytes: 0,
+            time_left: Duration::ZERO,
+            deadline: Instant::now(),
+        })
+    };
+    for error in [
+        ExportTimelineResultErrorV1::Stopped,
+        ExportTimelineResultErrorV1::Unavailable,
+    ] {
+        let refused = fold().map(|fold| refused_fold(fold, error));
+        assert!(matches!(refused, Some(Err(Err(ReplayStepV1::Retry)))));
+    }
+    let order = ExportTimelineResultErrorV1::NonCanonicalOrder;
+    let refused = fold().map(|fold| refused_fold(fold, order));
+    assert!(matches!(refused, Some(Ok(ReplayHistoryStateV1::Folded(_)))));
 }

@@ -1223,13 +1223,16 @@ enum PauseV1 {
     Pinned,
     Built,
     Checked,
+    /// The history is folded and its result not yet taken.
+    Finish,
     Folded,
 }
 
-const PAUSES: [PauseV1; 4] = [
+const PAUSES: [PauseV1; 5] = [
     PauseV1::Pinned,
     PauseV1::Built,
     PauseV1::Checked,
+    PauseV1::Finish,
     PauseV1::Folded,
 ];
 
@@ -1264,7 +1267,10 @@ fn paused_attempt(
                         };
                         state
                     }
-                    ReplayHistoryStateV1::Ready(fold) => replay_result(*fold).must(),
+                    ReplayHistoryStateV1::Ready(fold) => {
+                        pause(host, PauseV1::Finish);
+                        replay_result(*fold).must()
+                    }
                     done => break ReplayPendingV1::Open(open, done),
                 };
             }
@@ -1312,6 +1318,54 @@ fn a_freeze_or_a_key_step_between_two_commands_repeats_the_attempt_on_both_store
             assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
         }
         assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+    }
+}
+
+/// A freeze that the fold meets, at its last step for the claim's own
+/// Timeline and at a read for an ancestor, records nothing.
+#[test]
+fn a_freeze_met_by_the_fold_is_never_recorded_on_both_stores() {
+    for inherited in [false, true] {
+        let directory = tempfile::tempdir().must();
+        for config in stores(&directory) {
+            let mut lab = Lab::new(config);
+            let root = owned_root(&mut lab.host, lab.actor, 1);
+            let replayed = if inherited { lab.fork(root, 1) } else { root };
+            let request = lab.exported(replayed);
+            let release = lab.release.release.clone();
+            let id = lab.admit(request, release).must();
+            let run = lab.run_of(id);
+            let trust = ReplayTrustV1::Installed(lab.release.clone());
+            let freeze = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+                if pause == PauseV1::Checked {
+                    host.freeze_timeline_for_test(root);
+                }
+            };
+            let step = paused_attempt(&mut lab.host, &run, trust, freeze);
+            assert_eq!(step, ReplayStepV1::Retry, "{inherited}");
+            lab.host.lift_timeline_freeze_for_test(root);
+            assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+        }
+    }
+}
+
+/// A Timeline created after the last fold step changes the inventory
+/// generation, which fails nothing: the Snapshot is already taken.
+#[test]
+fn a_timeline_created_before_the_result_is_taken_changes_nothing_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (_, run) = admitted_run(&mut lab);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        let actor = lab.actor;
+        let create = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Finish {
+                owned_root(host, actor, 1);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust, create);
+        assert_eq!(recorded(&step), "VerifiedExact");
     }
 }
 
