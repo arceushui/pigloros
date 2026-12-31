@@ -26,7 +26,7 @@ use crate::{
     executor::subject_export::tests::{MustV1, EVENTS},
     local_principal::{
         local_gateway,
-        owner_seed::{record_revocation, seed_gateway_grants},
+        owner_seed::{revoked_view, seed_gateway_grants},
         provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
         LocalPrincipalProvisionV1,
     },
@@ -793,40 +793,46 @@ async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
     }
 }
 
-/// A grant revoked between two commands is a recorded denial that appends and
-/// sends nothing.
-#[tokio::test]
+/// The root grant revoked between two commands of a read is a recorded denial
+/// that sends nothing. `getExport` and `getExportMember` are decided on that
+/// grant; `createExport` is decided on the grant of its consent, which ends
+/// with the consent.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
     for member in [false, true] {
         let directory = tempfile::tempdir().must();
         let ServedExport { gateway, .. } = served_export(&directory, true).await;
         owned_export_root(&gateway).await;
-        let export_id = if member {
-            let admitted = gateway
-                .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
-                .await;
-            Some(admitted_export(admitted).must().export_id)
-        } else {
-            None
-        };
-        let path = store_path(&directory).must();
+        let admitted = gateway
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .await;
+        let export_id = admitted_export(admitted).must().export_id;
+        let authorization = gateway
+            .authorization
+            .clone()
+            .ok_or("a provisioned host has an authorizer")
+            .must();
+        let view = revoked_view(&provision_export(true)).must();
+        let runtime = tokio::runtime::Handle::current();
         let calls = AtomicUsize::new(0);
         let paused = gateway
             .clone()
             .with_between_steps_for_test(Arc::new(move || {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    record_revocation(&path, &provision_export(true)).must();
+                    let replaced = authorization.replace_authority(view.clone());
+                    tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
                 }
             }));
-        let refused = match export_id {
-            Some(export_id) => paused
-                .read_subject_export_member(rooted(&paused).await, export_id, 1)
-                .await
-                .map(drop),
-            None => paused
-                .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
-                .await
-                .map(drop),
+        let refused = if member {
+            let read = paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 0)
+                .await;
+            read.map(drop)
+        } else {
+            let read = paused
+                .read_subject_export(rooted(&paused).await, export_id, None)
+                .await;
+            read.map(drop)
         };
         assert!(
             matches!(
@@ -837,7 +843,6 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
             ),
             "{member}: {refused:?}"
         );
-        assert_eq!(exports_recorded(&gateway).await, member);
         drop(paused);
         gateway.shutdown().await.must();
         drop(gateway);

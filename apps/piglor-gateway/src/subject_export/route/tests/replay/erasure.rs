@@ -175,6 +175,17 @@ async fn never_verified(scene: &Scene, body: &Value, at: usize) {
     );
 }
 
+/// Export `scene`, erase at pause `at` of its Replay, and let the key step
+/// the Replay held up finish.
+async fn erased_replay(mut scene: Scene, path: &str, at: usize) -> Scene {
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    erase_at(&mut scene, path, at);
+    never_verified(&scene, &body, at).await;
+    key_step_finishes(&scene.served.app, path).await;
+    scene
+}
+
 /// An erasure at any pause of a Replay of an export larger than one step,
 /// in `createReplay` or in the worker, is never verified, and the key step it
 /// waited for finishes.
@@ -187,13 +198,8 @@ async fn an_erasure_at_each_pause_of_a_replay_is_never_verified() {
             driver,
             world,
         } = erasing().await;
-        let mut scene = grown(installed(scene, &deployment), 2_050).await;
-        let export = exported(&scene.served.app, "e-1").await;
-        let body = replay_of(&export, &scene.timeline);
         let path = world.fixture.path.clone();
-        erase_at(&mut scene, &path, at);
-        never_verified(&scene, &body, at).await;
-        key_step_finishes(&scene.served.app, &path).await;
-        stop(scene, driver, world).await;
+        let large = grown(installed(scene, &deployment), 2_050);
+        stop(erased_replay(large.await, &path, at).await, driver, world).await;
     }
 }

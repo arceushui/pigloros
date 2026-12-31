@@ -44,9 +44,8 @@ use crate::subject_export::SubjectExportFailureV1;
 pub(super) const EXPORT_STEP_EVENTS: usize = 2_048;
 /// The read bytes after which a step ends.
 const EXPORT_STEP_BYTES: u64 = 2 * 1024 * 1024;
-/// The least share of a step one read call counts as, so that a step holds at
-/// most 64 calls however little each reads.
-const EXPORT_CALL_EVENTS: usize = EXPORT_STEP_EVENTS / 64;
+/// The read calls after which a step ends, however little each reads.
+const EXPORT_STEP_CALLS: usize = 256;
 
 /// One member a build makes, in member order.
 #[derive(Clone, Copy, Debug)]
@@ -132,17 +131,21 @@ impl Drop for OpenedEventsV1 {
 struct ExportStepShareV1 {
     events: usize,
     bytes: u64,
+    calls: usize,
 }
 
 impl ExportStepShareV1 {
     const fn has_room(&self) -> bool {
-        self.events < EXPORT_STEP_EVENTS && self.bytes < EXPORT_STEP_BYTES
+        self.events < EXPORT_STEP_EVENTS
+            && self.bytes < EXPORT_STEP_BYTES
+            && self.calls < EXPORT_STEP_CALLS
     }
 
-    /// Count one read call, at least as [`EXPORT_CALL_EVENTS`] Events.
-    fn add(&mut self, events: usize, bytes: u64) {
-        self.events = self.events.saturating_add(events.max(EXPORT_CALL_EVENTS));
+    /// Count one read call.
+    const fn add(&mut self, events: usize, bytes: u64) {
+        self.events = self.events.saturating_add(events);
         self.bytes = self.bytes.saturating_add(bytes);
+        self.calls = self.calls.saturating_add(1);
     }
 }
 
@@ -594,6 +597,15 @@ impl ExportBuildV1 {
 
     pub(super) const fn members(&self) -> &Vec<BuiltExportMemberV1> {
         &self.members
+    }
+
+    /// Change one pinned row to one the pin step found unreadable.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn freeze_pinned_row(&mut self, id: ExportRowIdV1) {
+        if let Some(pins) = Arc::get_mut(&mut self.pins) {
+            pins.freeze_for_test(id);
+        }
     }
 
     /// Pass the build deadline now.

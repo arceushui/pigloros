@@ -12,7 +12,7 @@ use pos_runtime::{
     encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
     export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
     subject_export_claim_key_v1, ExportClaimV2, ExportExpectedFormV1, ExportReplayRecordsV1,
-    SubjectExportClassV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    SubjectExportClassV1, SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 
 use super::super::tests::{
@@ -21,8 +21,8 @@ use super::super::tests::{
     refusal_text, seeded_export_host, MustV1, EVENTS, PRINCIPAL,
 };
 use super::super::{
-    is_export_results_root, pin_new_export, sign_export_page, AdmittedExportV1, ExportAdmissionV1,
-    ExportPinV1,
+    is_export_results_root, pin_new_export, pins::ExportRowIdV1, sign_export_page,
+    AdmittedExportV1, ExportAdmissionV1, ExportPinV1,
 };
 use super::*;
 use crate::export_signer::serve_export_signer;
@@ -283,10 +283,40 @@ fn a_fork_folds_its_inherited_events() {
     assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
 }
 
-/// The ancestor is another person's root, whose key waits for its destruction
-/// at the pin: the row is found and pinned, and may not be opened.
+/// Fold every Timeline of `build` on this thread.
+fn folded_of(
+    host: &mut ErasureExecutionHostV1,
+    build: &mut ExportBuildV1,
+) -> ExportResult<FoldedExportV1> {
+    let mut fold = plan_export_fold(build)?;
+    loop {
+        let next = fold.next_timeline()?;
+        let Some(mut timeline) = next else { break };
+        loop {
+            let step = export_fold_step(host, &mut timeline, &fold.context())?;
+            fold.count(step);
+            match step.progress {
+                ExportFoldProgressV1::More => {}
+                ExportFoldProgressV1::Folded => {
+                    let ended = fold.ending(timeline).end()?;
+                    fold.add(ended);
+                    break;
+                }
+                ExportFoldProgressV1::Skipped(reason) => {
+                    fold.skip(timeline.timeline(), reason);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(fold.into_folded())
+}
+
+/// The ancestor is another person's root. While its key waits for its
+/// destruction at the pin, the store freezes the Fork with it, so the Fork's
+/// member is not read and has neither a result nor a skip.
 #[test]
-fn a_fork_of_an_unavailable_ancestor_has_no_result() {
+fn a_fork_of_an_ancestor_with_a_pending_key_is_a_frozen_member() {
     for pending in [false, true] {
         let directory = tempfile::tempdir().must();
         let (actor, other) = (EntityId::new(), EntityId::new());
@@ -315,23 +345,54 @@ fn a_fork_of_an_unavailable_ancestor_has_no_result() {
         .ok_or("a fresh request builds")
         .must();
         while !export_ok(build.step(&mut host)).must() {}
-        let folded = export_ok(plan_export_fold(&mut build)).must().into_folded();
+        let folded = export_ok(folded_of(&mut host, &mut build)).must();
+        let frozen = build.members().iter().any(|member| {
+            member.row.source == ExportDataSourceV1::Timeline(fork)
+                && member.row.fact == SubjectExportMemberFactV1::TimelineFrozen
+        });
         let results: Vec<_> = folded
             .results
             .iter()
             .map(|result| (result.timeline_id, result.event_count))
             .collect();
-        let skipped = ExportSkippedTimelineV1 {
-            timeline_id: fork,
-            reason: ExportSkipReasonV1::AncestorUnreadable,
-        };
-        let expected = if pending {
-            (Vec::new(), vec![skipped])
-        } else {
-            (vec![(fork, 1)], Vec::new())
-        };
-        assert_eq!((results, folded.skipped), expected);
+        let expected = if pending { Vec::new() } else { vec![(fork, 1)] };
+        assert_eq!(
+            (frozen, results, folded.skipped),
+            (pending, expected, Vec::new())
+        );
     }
+}
+
+/// A pinned ancestor row that is not readable gives its Fork no result. No
+/// store answers so beside a readable Fork, so the row is changed after the
+/// pin.
+#[test]
+fn a_fork_over_an_unreadable_pinned_ancestor_is_skipped() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let fork = fork_at_head(&mut host, root);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+    let mut build = match export_ok(pinned).must() {
+        ExportPinV1::Build(new) => Some(new.build),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
+    while !export_ok(build.step(&mut host)).must() {}
+    build.freeze_pinned_row(ExportRowIdV1::Timeline(root));
+    let folded = export_ok(folded_of(&mut host, &mut build)).must();
+    let mut expected = [root, fork].map(|timeline_id| ExportSkippedTimelineV1 {
+        timeline_id,
+        reason: ExportSkipReasonV1::AncestorUnreadable,
+    });
+    expected.sort_by_key(|skipped| skipped.timeline_id);
+    assert_eq!(
+        (folded.results.len(), folded.skipped),
+        (0, expected.to_vec())
+    );
 }
 
 /// An erased seal leaves `EXP1` without shared inputs or records.

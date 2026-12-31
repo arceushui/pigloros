@@ -116,9 +116,10 @@ impl TimelineFoldV1 {
         may_continue: &mut dyn FnMut() -> bool,
     ) -> Result<bool, ExportTimelineResultErrorV1> {
         let history = self.history.as_slice();
+        let ancestry = &self.ancestry;
         let projections = &mut self.reducers.projections;
         let folded = self.fold.as_mut().map_or(Ok(false), |fold| {
-            fold.fold(projections, history, room, may_continue)
+            fold.fold(projections, ancestry, history, room, may_continue)
         })?;
         if let Some(fold) = self.fold.take_if(|_| folded) {
             let snapshot = fold.snapshot(projections, &self.ancestry, may_continue)?;
@@ -167,12 +168,8 @@ impl TimelineFoldV1 {
         self.reducers
             .projections
             .bind_erasure_gate(host.containment_gate());
-        ExportTimelineFoldV1::new(
-            &self.reducers.projections,
-            self.meta.id,
-            self.history.as_slice(),
-        )
-        .map(|fold| self.fold = Some(Box::new(fold)))
+        ExportTimelineFoldV1::new(self.meta.id, self.history.as_slice())
+            .map(|fold| self.fold = Some(Box::new(fold)))
     }
 
     /// The history read so far, with the refusal of its fold.

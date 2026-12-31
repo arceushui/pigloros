@@ -173,23 +173,41 @@ fn apply(stage: &mut StageV1, change: ChangeV1) {
     }
 }
 
-/// Each read call counts toward a step's share, so Timelines without Events
-/// do not make one command of many fenced reads.
-#[test]
-fn a_step_holds_at_most_64_read_calls() {
-    let mut stage = stage(false, 1);
-    for _ in 0..129 {
-        owned_root(&mut stage.host, stage.actor, 0);
-    }
-    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+/// The build steps of a fresh export of `include`, and the export.
+fn built_in_steps(stage: &mut StageV1, include: ExportIncludeV1) -> (usize, AdmittedExportV1) {
+    let commit = fresh_export_commit(stage.actor, "k-1", include);
     let mut new = pinned(&mut stage.host, &commit, &served());
     let mut steps = 1;
     while !export_ok(new.build.step(&mut stage.host)).must() {
         steps += 1;
     }
-    assert_eq!(steps, 3);
     let admitted = export_ok(finish(&mut stage.host, &commit, &served(), new)).must();
-    assert_eq!(admitted.claim.timelines.len(), 130);
+    (steps, admitted)
+}
+
+/// Each read call counts toward a step's calls, so Timelines without Events
+/// and revisions do not make one command of many fenced reads.
+#[test]
+fn a_step_holds_at_most_256_read_calls() {
+    let mut timelines = stage(false, 1);
+    for _ in 0..512 {
+        owned_root(&mut timelines.host, timelines.actor, 0);
+    }
+    let (steps, admitted) = built_in_steps(&mut timelines, EVENTS);
+    assert_eq!(steps, 3);
+    assert_eq!(admitted.claim.timelines.len(), 513);
+
+    let mut revisions = stage(false, 1);
+    for _ in 0..256 {
+        stored_revision(
+            &mut revisions.host,
+            GatewayRevisionKindV1::Preference,
+            revisions.actor,
+        );
+    }
+    let (steps, admitted) = built_in_steps(&mut revisions, REVISIONS_ONLY);
+    assert_eq!(steps, 2);
+    assert_eq!(admitted.claim.revisions.len(), 257);
 }
 
 /// The epochs of a Timeline whose commits span a mode migration and more than
@@ -1022,8 +1040,8 @@ mod linux {
         let mut reducers = world_reducers().ok().ok_or("no Reducers").must();
         let projections = &mut reducers.projections;
         projections.bind_erasure_gate(host.containment_gate());
-        let mut fold = ExportTimelineFoldV1::new(projections, timeline, &history).must();
-        fold.fold(projections, &history, usize::MAX, &mut || true)
+        let mut fold = ExportTimelineFoldV1::new(timeline, &history).must();
+        fold.fold(projections, &ancestry, &history, usize::MAX, &mut || true)
             .must();
         let result = fold
             .snapshot(projections, &ancestry, &mut || true)

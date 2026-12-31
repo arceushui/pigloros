@@ -107,6 +107,14 @@ impl ExportPinsV1 {
         })
     }
 
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn freeze_for_test(&mut self, id: ExportRowIdV1) {
+        if let Some(row) = self.rows.get_mut(&id) {
+            row.state = ExportRowStateV1::Frozen;
+        }
+    }
+
     pub(super) fn row(&self, id: ExportRowIdV1) -> Option<&ExportRowV1> {
         self.rows.get(&id)
     }
