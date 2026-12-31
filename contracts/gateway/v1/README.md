@@ -141,8 +141,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `createDecisionPreview` binds as `scenario_room.digest`.
 - `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and its raw EPF1
   `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every Gateway resource
-  reports `unavailable`, except a Decision Preview, a Fork and an ensemble, which report the EPF1
-  they were admitted under; a later revocation or uninstall changes none of them. Preview evidence
+  reports `unavailable`, except a Decision Preview, a Fork, an ensemble and a Replay, which report
+  the EPF1 they were admitted under; a later revocation or uninstall changes none of them. Preview evidence
   reports that of the preview or ensemble only while it is installed. The release composition
   registers the live Gateway action entry and the three society area Plugins only when it was
   started with `--allow-positive-registration` over an installed live profile; otherwise fresh
@@ -871,7 +871,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   changed for another reason, another owner's erasure included, `input-changed`. A Replay of an
   unsigned human-subject manifest, and one whose inputs the current trust policy revokes, completes
   with `verification_outcome: invalid-manifest` and executes nothing; one whose release was replaced
-  completes with `incompatible-profile`. A trust state that can't be read is a retryable `503` at
+  completes with `incompatible-profile`. A trust state that can't be read or is not currently valid is a retryable `503` at
   admission, and for an admitted Replay is retried and then ends `temporarily-unavailable`.
 - **The Fork Timeline.** `listEvents` and `getProjection` also serve the caller's own
   counterfactual Fork Timeline, after the authority decision, the ownership of the claim
