@@ -685,7 +685,10 @@ fn check_request_digests(digests: &Digests) {
         digests.request_digest_events_revisions
     );
     assert_eq!(
-        hex(&subject_export_request_digest_v1(BOTH, Some(event_id(0x51)))),
+        hex(&subject_export_request_digest_v1(
+            BOTH,
+            Some(event_id(0x51))
+        )),
         digests.request_digest_continued
     );
     assert_eq!(

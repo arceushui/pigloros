@@ -428,11 +428,13 @@ impl ExportClaimV3 {
     /// volume, in order. An empty Timeline is one part without rows.
     #[must_use]
     pub fn parts_of(&self, timeline: &ExportClaimTimelineV1) -> Vec<(u64, u64)> {
-        let position = |bound: Option<ExportPositionV1>| match bound {
-            Some(ExportPositionV1::Timeline(part) | ExportPositionV1::Root(part)) => Some(part),
-            _ => None,
-        }
-        .filter(|part| part.timeline_id == timeline.timeline_id);
+        let position = |bound: Option<ExportPositionV1>| {
+            match bound {
+                Some(ExportPositionV1::Timeline(part) | ExportPositionV1::Root(part)) => Some(part),
+                _ => None,
+            }
+            .filter(|part| part.timeline_id == timeline.timeline_id)
+        };
         let first = position(self.series.start).map_or(1, |part| part.first_local_seq);
         let end = position(self.series.next).map_or(timeline.local_head, |part| {
             part.first_local_seq.saturating_sub(1)
@@ -1638,9 +1640,7 @@ fn export_claim_parts_are_valid(claim: &ExportClaimV3, timeline: &ExportClaimTim
         .all(|position| export_position_agrees(position, timeline));
     agrees
         && (later.is_empty() || timeline.available_at_creation)
-        && parts
-            .windows(2)
-            .all(|pair| pair[0].0 < pair[1].0)
+        && parts.windows(2).all(|pair| pair[0].0 < pair[1].0)
         && parts
             .iter()
             .skip(1)

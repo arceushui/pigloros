@@ -564,10 +564,7 @@ fn a_content_refusal_of_a_build_with_a_changed_row_is_the_retryable_failure() {
         bytes: 1,
         ..ExportLimitsV1::SERVED
     });
-    for (change, expected) in [
-        (None, "Internal"),
-        (Some(ChangeV1::EraseRevision), CHANGED),
-    ] {
+    for (change, expected) in [(None, "Internal"), (Some(ChangeV1::EraseRevision), CHANGED)] {
         let mut stage = stage(false, 1);
         let commit = fresh_export_commit(stage.actor, "k-1", BOTH);
         let mut new = pinned(&mut stage.host, &commit, &small);
@@ -671,7 +668,10 @@ fn a_volume_admits_a_member_up_to_each_of_its_bounds() {
     };
     assert!(volume.admits(exact, &limits));
     for past in [
-        ExportAddedV1 { members: 3, ..exact },
+        ExportAddedV1 {
+            members: 3,
+            ..exact
+        },
         ExportAddedV1 { total: 11, ..exact },
         ExportAddedV1 { cost: 16, ..exact },
     ] {

@@ -40,8 +40,7 @@ use super::{
     pins::{ExportPinsV1, ExportRowIdV1, ExportRowStateV1},
     read_revisions, subject_export_bound, subject_export_read_error, unread_export_member,
     volume::{
-        export_epoch_fit, export_item_position, export_part_position, ExportAddedV1,
-        ExportVolumeV1,
+        export_epoch_fit, export_item_position, export_part_position, ExportAddedV1, ExportVolumeV1,
     },
     BuildResult, BuiltExportMemberV1, ExportBuildErrorV1, ExportLimitsV1, ExportResult,
 };
@@ -436,8 +435,9 @@ impl ExportBuildV1 {
             .ok_or(ExportBuildErrorV1::Internal)?;
         let unread = match row.state {
             ExportRowStateV1::Hidden => Some(SubjectExportMemberFactV1::TimelineHidden),
-            _ => (!available || !row.readable())
-                .then_some(SubjectExportMemberFactV1::TimelineFrozen),
+            _ => {
+                (!available || !row.readable()).then_some(SubjectExportMemberFactV1::TimelineFrozen)
+            }
         };
         if let Some(fact) = unread {
             let source = export_timeline_source(id, first, ensemble);
@@ -526,11 +526,7 @@ impl ExportBuildV1 {
         }
     }
 
-    fn rows_of(
-        &self,
-        work: &ExportTimelineWorkV1,
-        events: &[Event],
-    ) -> BuildResult<ExportRowsV1> {
+    fn rows_of(&self, work: &ExportTimelineWorkV1, events: &[Event]) -> BuildResult<ExportRowsV1> {
         if work.ensemble {
             export_ensemble_rows_from_v1(events, work.next, &export_disclosed_record)
                 .map(ExportRowsV1::Ensemble)
@@ -560,9 +556,10 @@ impl ExportBuildV1 {
             let (fit, stop) = self.fit_rows(work, &rows, (start, rest));
             let (taken, stop) = self.fit_epochs(host, work, (fit, stop))?;
             rows.push(&mut work.writer, (start, taken));
-            let cost = rest.iter().take(taken).fold(0, |sum: u64, cost| {
-                sum.saturating_add(*cost)
-            });
+            let cost = rest
+                .iter()
+                .take(taken)
+                .fold(0, |sum: u64, cost| sum.saturating_add(*cost));
             work.part_read = work.part_read.saturating_add(cost);
             if let Some(volume) = self.volume.as_mut() {
                 volume.read = volume.read.saturating_add(cost);
@@ -717,10 +714,7 @@ impl ExportBuildV1 {
     /// parts when it is the first item, and else before it, dropping what was
     /// built of it.
     fn end_in_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
-        let mark = self
-            .volume
-            .as_ref()
-            .map_or(0, |volume| volume.mark.members);
+        let mark = self.volume.as_ref().map_or(0, |volume| volume.mark.members);
         let first_item = mark == 0;
         let next = if first_item {
             export_part_position(work.meta.id, (work.next, work.local_head), work.ensemble)

@@ -183,15 +183,15 @@ fn the_cut_covers_the_start_and_next_positions() {
 /// The position kinds that name a Timeline, with each rule broken once.
 fn broken_positions() -> Vec<ExportPositionV1> {
     [(0, None), (1, Some(4)), (2, None), (5, Some(4))]
-    .into_iter()
-    .flat_map(|(first, head)| {
-        let part = part_at(0x2f, first, head);
-        [
-            ExportPositionV1::Timeline(part),
-            ExportPositionV1::Root(part),
-        ]
-    })
-    .collect()
+        .into_iter()
+        .flat_map(|(first, head)| {
+            let part = part_at(0x2f, first, head);
+            [
+                ExportPositionV1::Timeline(part),
+                ExportPositionV1::Root(part),
+            ]
+        })
+        .collect()
 }
 
 /// Series fields of a follow-on volume that hold what its number forbids.
@@ -247,12 +247,10 @@ fn a_series_field_that_does_not_fit_its_volume_is_refused() {
 
 #[test]
 fn a_next_position_comes_after_the_start() {
-    let timeline_at = |seed, first| {
-        ExportPositionV1::Timeline(part_at(seed, first, (first > 1).then_some(9)))
-    };
-    let root_at = |seed, first| {
-        ExportPositionV1::Root(part_at(seed, first, (first > 1).then_some(9)))
-    };
+    let timeline_at =
+        |seed, first| ExportPositionV1::Timeline(part_at(seed, first, (first > 1).then_some(9)));
+    let root_at =
+        |seed, first| ExportPositionV1::Root(part_at(seed, first, (first > 1).then_some(9)));
     let revision = ExportPositionV1::Revision(preference());
     let later = ExportPositionV1::Revision(option_spec());
     let encode = |start, next| {

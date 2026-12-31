@@ -39,12 +39,7 @@ const ONE_MEMBER: ExportLimitsV1 = ExportLimitsV1 {
 type PartV1 = (TimelineId, u64, u64, usize, usize);
 
 /// A root of `actor` with `events` Events, whose ID is `id`.
-fn root_at(
-    host: &mut ErasureExecutionHostV1,
-    actor: EntityId,
-    id: u128,
-    events: u8,
-) -> TimelineId {
+fn root_at(host: &mut ErasureExecutionHostV1, actor: EntityId, id: u128, events: u8) -> TimelineId {
     let root = host
         .command_sender()
         .must()
@@ -330,7 +325,10 @@ fn a_first_timeline_larger_than_a_volume_is_cut_between_parts() {
         let head = u64::from(events);
         let commit = fresh_export_commit(actor, "k-1", EVENTS);
         let first = admitted(&mut host, &commit, limits);
-        assert_eq!(first.claim.series.next, Some(position(root, cut, Some(head))));
+        assert_eq!(
+            first.claim.series.next,
+            Some(position(root, cut, Some(head)))
+        );
         let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
         let second = admitted(&mut host, &commit, limits);
         assert_eq!(second.claim.series.next, None);
@@ -526,8 +524,10 @@ fn a_follow_on_is_admitted_once_for_a_volume_that_has_more() {
     let again = built(&mut host, &kept, &admission);
     let late_new = built(&mut host, &late, &admission);
     let now = Instant::now();
-    let second =
-        export_ok(finish_new_export(&mut host, &kept, &admission, kept_new, now)).must();
+    let second = export_ok(finish_new_export(
+        &mut host, &kept, &admission, kept_new, now,
+    ))
+    .must();
     assert_eq!(second.claim.timelines, [pinned_export_timeline(b, 1, true)]);
     assert_eq!(
         export_ok(finish_new_export(&mut host, &kept, &admission, again, now)).must(),
@@ -583,9 +583,7 @@ fn a_later_volume_is_not_counted_against_the_quota_or_the_ceiling() {
     let commit = fresh_export_commit(actor, "k-1", EVENTS);
     let first = export_ok(admit_export(&mut host, &commit, &admission)).must();
     let fresh = fresh_export_commit(actor, "k-2", EVENTS);
-    assert!(
-        refusal_text(admit_export(&mut host, &fresh, &admission)).starts_with("QuotaExceeded")
-    );
+    assert!(refusal_text(admit_export(&mut host, &fresh, &admission)).starts_with("QuotaExceeded"));
     let commit = follow_on(actor, "k-3", EVENTS, first.export_id);
     export_ok(admit_export(&mut host, &commit, &admission)).must();
     let full = export_admission_of(limits);
