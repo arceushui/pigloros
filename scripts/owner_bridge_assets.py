@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BRIDGE = ROOT / "crates/pos-owner-bridge"
 ASSETS = BRIDGE / "assets"
 PROFILES = (
-    "pending", "popup", "popup_receipt", "permission", "external", "navigation",
+    "pending", "held_load", "popup", "popup_receipt", "permission", "external", "navigation",
     "download", "authentication", "readonly_write", "readonly_control",
     "duplicate_request", "interleaved_pair", "delayed_delivery", "successful_get",
     "successful_get_release_delay", "successful_get_writing_delay", "withheld_delivery",
@@ -234,6 +234,13 @@ def fixture_bootstrap(profile: str) -> str:
     if profile in ("duplicate_request", "interleaved_pair", "delayed_delivery", "withheld_delivery"):
         prelude = delivery_port(profile)
         native = "deliveryPort"
+    if profile == "held_load":
+        # The script does not return while a case runs, so the navigation commits
+        # and DOMContentLoaded cannot fire. Its time bound only ends a hung case.
+        prelude = (
+            "  var hung = performance.now() + 300000;\n"
+            "  while (performance.now() < hung) { /* declared load hold */ }\n"
+        )
     if profile in ("readonly_write", "readonly_control"):
         # This adversarial profile is never part of normal G3. Keep the real
         # SDK event and ArrayBuffers; after core receipt, attempt exactly one

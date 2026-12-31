@@ -3948,7 +3948,7 @@ impl BeforeRecordStore<'_, '_> {
             let presence = pass(
                 self.surface
                     .borrow()
-                    .early_renderer_presence()
+                    .early_renderer_presence(self.deadline)
                     .map_err(|()| "pre-record renderer snapshot unavailable or ambiguous"),
             );
             let rechecked = pass(
@@ -4263,9 +4263,9 @@ enum EarlyRendererPhase {
 
 const EARLY_SNAPSHOT_REFUSED: &str = "renderer snapshot unavailable or ambiguous";
 
-/// `WebView2` starts the main renderer asynchronously after navigation
-/// commits, so a load-phase snapshot can precede it. Only that transient
-/// absence is resampled; a navigating snapshot is classified as taken.
+/// `WebView2` lists a renderer asynchronously, so a load-phase snapshot can
+/// precede the one that hosts the page. Only that transient absence is
+/// resampled; a navigating snapshot is classified as taken.
 fn renderer_start_pending(phase: EarlyRendererPhase, presence: crate::RendererPresence) -> bool {
     matches!(
         (phase, presence),
@@ -4335,7 +4335,10 @@ impl Fixture {
                     .navigating_fault_state(driver.generation(), driver.posts())
                     .map_err(|()| "renderer navigation state indeterminate"),
             )),
-            EarlyRendererPhase::AwaitingLoad if self.surface.awaiting_load_fault_ready() => {
+            // Only a committed navigation has a renderer that hosts its page.
+            EarlyRendererPhase::AwaitingLoad
+                if self.surface.load_committed() && self.surface.awaiting_load_fault_ready() =>
+            {
                 Some(pass(
                     self.surface
                         .awaiting_load_fault_state(driver.generation(), driver.posts())
@@ -4435,7 +4438,7 @@ impl Fixture {
         loop {
             let presence = self
                 .surface
-                .early_renderer_presence()
+                .early_renderer_presence(self.deadline)
                 .map_err(|()| EARLY_SNAPSHOT_REFUSED)?;
             if !renderer_start_pending(phase, presence) || clock.now() >= self.deadline {
                 return Ok(presence);
@@ -4503,7 +4506,12 @@ fn run_early_renderer(
     inject: bool,
 ) -> (ProcessFaultMark, crate::RendererPresence) {
     crate::Native::reset_process_failure_observations();
-    let mut fixture = Fixture::new_stepped(runtime, root, number, FixtureProfile::Pending);
+    // A load-phase case needs a page that commits and then cannot finish loading.
+    let profile = match phase {
+        EarlyRendererPhase::Navigating => FixtureProfile::Pending,
+        EarlyRendererPhase::AwaitingLoad => FixtureProfile::HeldLoad,
+    };
+    let mut fixture = Fixture::new_stepped(runtime, root, number, profile);
     let mut driver = readiness::new_driver(CeremonyId::from_bytes([number; 16]), fixture.now());
     let attempt = catch_unwind(AssertUnwindSafe(|| {
         fixture.drive_early_renderer(&mut driver, phase, inject)

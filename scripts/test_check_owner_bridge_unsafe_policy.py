@@ -1947,6 +1947,7 @@ def test_fault_profile_bindings() -> None:
     paths = (
         f"{directory}/src/listener/fixtures.rs",
         f"{directory}/src/listener/fixture_assets.rs",
+        f"{directory}/assets/qualification/held_load.html",
         f"{directory}/assets/qualification/pending.html",
         f"{directory}/assets/qualification/delayed_delivery.html",
         f"{directory}/assets/qualification/successful_get_release_delay.html",
@@ -1972,6 +1973,7 @@ def test_fault_profile_bindings() -> None:
         if not errors({path: sources[path] + "<iframe></iframe>"}):
             raise SystemExit(f"changed fault topology was accepted: {path}")
     for variant, constant, filename in (
+        ("HeldLoad", "HELD_LOAD", "held_load"),
         ("Pending", "PENDING", "pending"),
         ("DelayedDelivery", "DELAYED_DELIVERY", "delayed_delivery"),
         ("SuccessfulGetReleaseDelay", "SUCCESSFUL_GET_RELEASE_DELAY", "successful_get_release_delay"),

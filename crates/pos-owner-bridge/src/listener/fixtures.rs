@@ -10,6 +10,9 @@ use super::{assets::Response, fixture_assets};
 pub enum FixtureProfile {
     /// Valid receipt and abort through real SDK buffers, pending credentials.
     Pending,
+    /// Spin in the document script, so the navigation commits and never finishes
+    /// loading. Adversarial fault scheduling; never part of normal G3 delivery.
+    HeldLoad,
     /// Attempt one popup, which the real handler must mark handled.
     Popup,
     /// Attempt a popup only after the shared protocol receives a valid pair.
@@ -56,6 +59,7 @@ impl FixtureProfile {
     pub(super) const fn response(self) -> &'static Response {
         match self {
             Self::Pending => &fixture_assets::PENDING,
+            Self::HeldLoad => &fixture_assets::HELD_LOAD,
             Self::Popup => &fixture_assets::POPUP,
             Self::PopupReceipt => &fixture_assets::POPUP_RECEIPT,
             Self::Permission => &fixture_assets::PERMISSION,

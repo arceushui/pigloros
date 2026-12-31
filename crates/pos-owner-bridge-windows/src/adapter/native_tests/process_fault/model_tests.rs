@@ -914,6 +914,7 @@ fn modeled_load_phase_absence_resamples_until_the_renderer_or_deadline() -> Test
         let (mut fixture, model) = fixture(&root)?;
         model.preload_owners.set(true);
         model.renderer_presence.set(presence);
+        model.loaded_presence.set(presence);
         let selected = fixed_competing_spec(MODEL_CASE);
         assert!(fixture.surface.open(&selected).is_pending());
         assert!(fixture.surface.open(&selected).is_pending());

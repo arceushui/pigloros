@@ -12,6 +12,16 @@ pub(super) const PENDING: Response = Response {
     ],
 };
 
+pub(super) const HELD_LOAD: Response = Response {
+    body: include_bytes!("../../assets/qualification/held_load.html"),
+    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13636\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-d9aw9YCaahPQx/3hXr4iLqU7hAEi30DHNd1Av7rDxSk='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
+    digest: [
+        0x2a, 0xa5, 0x73, 0xd2, 0xc1, 0x34, 0xb0, 0xe3, 0xb8, 0x19, 0x73, 0xdb, 0x64, 0xe2, 0x1e,
+        0xdd, 0x46, 0x6f, 0xe0, 0xca, 0xb8, 0x9d, 0x97, 0x72, 0xe0, 0xf9, 0x65, 0x7b, 0xec, 0xb2,
+        0x29, 0xd7,
+    ],
+};
+
 pub(super) const POPUP: Response = Response {
     body: include_bytes!("../../assets/qualification/popup.html"),
     head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13673\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-2x5K3bmoReFkWK4c9plRvLKQBjdTQhPVNbQybEW3TKY='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",

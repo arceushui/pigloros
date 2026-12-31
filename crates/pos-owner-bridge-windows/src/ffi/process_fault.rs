@@ -246,15 +246,17 @@ fn query_hosting_processes(
     result.take().ok_or(())?
 }
 
-/// Lifecycles reached only after the fixture page loaded. The frame-hosting
-/// snapshot is read for these alone: reading it dispatches messages, which could
-/// let a page that is still loading pass its fault point. What was admitted
-/// before is checked again afterwards.
-const fn page_loaded(lifecycle: crate::ProcessFaultLifecycle) -> bool {
+/// Lifecycles with an owned view, whose renderer target is chosen among the
+/// renderers that host a frame. Reading those dispatches messages, so what was
+/// admitted before is checked again afterwards.
+const fn frame_hosted(lifecycle: crate::ProcessFaultLifecycle) -> bool {
     use crate::ProcessFaultLifecycle as Lifecycle;
     matches!(
         lifecycle,
-        Lifecycle::Quarantined
+        Lifecycle::BeforeRecord
+            | Lifecycle::Navigating
+            | Lifecycle::AwaitingLoad
+            | Lifecycle::Quarantined
             | Lifecycle::PostedReceipt
             | Lifecycle::PostedEmpty
             | Lifecycle::PostedWriting
@@ -282,7 +284,7 @@ fn fault_snapshot(
     authority: &crate::FaultAuthority,
     token: &super::pump::StaToken,
 ) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
-    if authority.target() == ProcessFaultTarget::Renderer && page_loaded(authority.lifecycle()) {
+    if authority.target() == ProcessFaultTarget::Renderer && frame_hosted(authority.lifecycle()) {
         query_hosting_processes(environment, token, &|| authority.valid())
     } else {
         candidates(environment)
@@ -458,7 +460,7 @@ fn open_until(deadline: std::time::Instant) -> impl Fn() -> bool {
     move || std::time::Instant::now() < deadline
 }
 
-/// `renderer_presence` for a loaded page, counting only renderers that host a frame.
+/// `renderer_presence`, counting only renderers that host a frame.
 pub(super) fn loaded_renderer_presence(
     environment: &ICoreWebView2Environment,
     expected: ProcessIdentity,
@@ -788,7 +790,7 @@ pub(super) fn inject(
     )?;
     if changed
         || !authority.valid()
-        || (page_loaded(authority.lifecycle()) && !still_admitted())
+        || (frame_hosted(authority.lifecycle()) && !still_admitted())
         || posted_state_differs(authority, buffers)?
         || pending_controller_succeeded(authority, pending_controller)?
         || retained.exit_code()?.is_some()

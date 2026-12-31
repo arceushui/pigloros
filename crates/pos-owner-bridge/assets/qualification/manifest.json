@@ -6,6 +6,10 @@
       "html_sha256": "592560cb9ec82f5a93945c0b04ec6ed38b5bf78215eca0dad8eb9730c2918479",
       "response_sha256": "c5caef6b8335a12368a09d8dc0d20ea863a4c421ee9ab0ee731461cd5cad2e62"
     },
+    "held_load": {
+      "html_sha256": "ac32be919d463d56d00c150b9492411967c1f377b1e098ca299449632a8d2e03",
+      "response_sha256": "2aa573d2c134b0e3b81973db64e21edd466fe0cab89d9772e0f9657becb229d7"
+    },
     "popup": {
       "html_sha256": "a8a3bfe4a0d39a11435796f6b32989be300ae7c84a3f25cc5339cc2e3e74358b",
       "response_sha256": "a79cd3c5e9f44234f44578251ac16fd0b6153134c9551534e9797fa531806e2d"
