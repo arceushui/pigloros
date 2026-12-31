@@ -44,7 +44,7 @@ const CONNECTION_HEADERS: [&str; 10] = [
 ];
 
 /// Keep the file `name` of a client run for the client reports.
-pub(super) fn keep(name: &str, contents: &[u8]) -> TestResult {
+pub(super) fn keep_for_report(name: &str, contents: &[u8]) -> TestResult {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("client-transcripts");
     fs::create_dir_all(&folder)?;
     fs::write(folder.join(name), contents)?;

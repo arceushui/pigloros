@@ -23,7 +23,7 @@ use super::{
     committed_client,
     comparison::{self, ADVERSARIAL, ENSEMBLE, ORDINARY},
     launch_path::{announce, announced, profile, reference, Running, SERVING, TRANSCRIPT},
-    transcript_proxy::{keep, Peer, Proxy},
+    transcript_proxy::{keep_for_report, Peer, Proxy},
     Host, TestResult,
 };
 
@@ -437,7 +437,7 @@ fn recording(case: &Case, gateway: SocketAddr, peer: Peer) -> TestResult<Proxy> 
 fn judge(case: &Case, client: &str, mode: &Mode, transcript: &Value) -> TestResult {
     let bytes = serde_json::to_vec(transcript)?;
     let name = format!("{client}.{}.{}.transcript.json", mode.name, case.id);
-    keep(&name, &bytes)?;
+    keep_for_report(&name, &bytes)?;
     let folder = Path::new(CASE_FILES).join(case.id);
     let contract =
         GatewayContractV1::parse(&fs::read(CONTRACT)?).map_err(|error| error.code().to_owned())?;

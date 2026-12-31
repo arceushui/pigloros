@@ -71,7 +71,7 @@ use super::{
         bundle_root, credential_directory, signed, signer, Deployment, BUNDLE_ROOT, SIGNER_OWNER,
         SIGNER_SEED,
     },
-    transcript_proxy::{keep, Peer, Proxy},
+    transcript_proxy::{keep_for_report, Peer, Proxy},
     Host, RunningGateway, SetupFiles, TestResult, Web, INSIDE,
 };
 
@@ -165,10 +165,10 @@ fn compare(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
         GatewayModeProfileIdV1::Local => "local",
         GatewayModeProfileIdV1::AirGapped => "air-gapped",
     };
-    keep(&format!("{name}.main-path.expected.cbor"), &expected)?;
+    keep_for_report(&format!("{name}.main-path.expected.cbor"), &expected)?;
     for (client, transcript) in [("command-line", &command_line), ("web", &web)] {
         let file = format!("{client}.{name}.main-path.transcript.json");
-        keep(&file, &serde_json::to_vec(transcript)?)?;
+        keep_for_report(&file, &serde_json::to_vec(transcript)?)?;
     }
     assert_eq!(judge(&command_line)?, expected, "the command-line client");
     assert_eq!(judge(&web)?, expected, "the web client");
