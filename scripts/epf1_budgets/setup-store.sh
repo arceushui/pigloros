@@ -47,6 +47,8 @@ operations = [
   "export.create",
   "export.read",
   "export.member.read",
+  "replay.create",
+  "replay.read",
   "fork.create",
   "fork.read",
   "ensemble.create",

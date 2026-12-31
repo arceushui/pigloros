@@ -4,6 +4,8 @@
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::path::Path;
+
     const LOCAL: &str = include_str!("../../../deploy/systemd/piglor-gateway.service");
     const AIR_GAPPED: &str =
         include_str!("../../../deploy/systemd/air-gapped/piglor-gateway.service");
@@ -17,6 +19,8 @@ mod tests {
         include_str!("../../../deploy/systemd/piglor-gateway-local-principal-provision.service");
     const EXPORT_SIGNER_PROVISION: &str =
         include_str!("../../../deploy/systemd/piglor-gateway-export-signer-provision.service");
+    const RESIDENT_KEYS_SCRIPT: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-resident-keys.sh");
     const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
@@ -131,6 +135,110 @@ mod tests {
             ]
         );
         assert!(starting_with(LOCAL, "PrivateNetwork").is_empty());
+    }
+
+    /// Every file below `deploy/systemd` with its path from there.
+    fn shipped() -> std::io::Result<Vec<(String, String)>> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/systemd");
+        let mut directories = vec![root.clone()];
+        let mut files = Vec::new();
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    directories.push(path);
+                    continue;
+                }
+                let name = path.strip_prefix(&root).unwrap_or(&path);
+                files.push((
+                    name.to_string_lossy().into_owned(),
+                    std::fs::read_to_string(&path)?,
+                ));
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// The settings of the `[Service]` section, as systemd reads them.
+    fn service_settings(unit: &str) -> Vec<&str> {
+        unit.lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "[Service]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .collect()
+    }
+
+    /// The sockets of daemons that would look up a name or connect for a
+    /// process are files, so a private network alone doesn't close them.
+    #[test]
+    fn every_unit_of_the_program_hides_the_same_host_daemons() -> std::io::Result<()> {
+        let hidden = starting_with(AIR_GAPPED, "InaccessiblePaths");
+        assert_eq!(hidden.len(), 3);
+        for path in &hidden {
+            assert!(
+                RESIDENT_KEYS_SCRIPT.contains(&format!("\"{path}\"")),
+                "{path}"
+            );
+        }
+        let mut units = 0;
+        for (name, text) in shipped()? {
+            let settings = service_settings(&text);
+            assert!(!settings.contains(&"InaccessiblePaths="), "{name}");
+            let runs_the_program = settings
+                .iter()
+                .any(|line| line.starts_with("ExecStart=/usr/bin/piglor-gateway "));
+            if runs_the_program && !text.contains("\nExecStart=\n") {
+                let found = settings
+                    .into_iter()
+                    .filter(|line| line.starts_with("InaccessiblePaths"))
+                    .collect::<Vec<_>>();
+                assert_eq!(found, hidden, "{name}");
+                units += 1;
+            }
+        }
+        assert_eq!(units, 14);
+        Ok(())
+    }
+
+    /// No other shipped file, a drop-in included, may touch the address rule.
+    #[test]
+    fn each_local_serve_unit_reaches_no_other_computer() -> std::io::Result<()> {
+        let mut guarded = Vec::new();
+        for (name, text) in shipped()? {
+            let settings = service_settings(&text);
+            let rules = text.lines().filter(|line| line.contains("IPAddress"));
+            let is_local_serve = Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "service")
+                && settings.iter().any(|line| {
+                    line.starts_with("ExecStart=/usr/bin/piglor-gateway serve ")
+                        && line
+                            .split_whitespace()
+                            .any(|word| word == "gateway-mode-local-v1")
+                });
+            if !is_local_serve {
+                assert_eq!(rules.count(), 0, "{name}");
+                continue;
+            }
+            assert_eq!(rules.count(), 2, "{name}");
+            for rule in ["IPAddressDeny=any", "IPAddressAllow=127.0.0.1 ::1"] {
+                assert!(settings.contains(&rule), "{name}: {rule}");
+            }
+            let daemons = starting_with(AIR_GAPPED, "After=");
+            require(&text, &daemons);
+            guarded.push(name);
+        }
+        assert_eq!(
+            guarded,
+            [
+                "owner-store/piglor-gateway-owner-store-bootstrap.service",
+                "owner-store/piglor-gateway.service",
+                "piglor-gateway.service",
+            ]
+        );
+        Ok(())
     }
 
     #[test]

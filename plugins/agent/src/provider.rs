@@ -1,4 +1,5 @@
 use crate::protocol::{AgentDecisionRequestV1, ProviderAttempt};
+use pos_runtime::ModelClosureV1;
 use std::{
     collections::VecDeque,
     sync::{atomic::Ordering, Arc},
@@ -6,6 +7,9 @@ use std::{
 
 pub trait AgentDecisionProvider: Send + Sync {
     fn decide(&mut self, request: &AgentDecisionRequestV1) -> ProviderAttempt;
+
+    /// The model this provider calls, or `None` when it calls none.
+    fn model_closure(&self) -> Option<ModelClosureV1>;
 }
 
 #[derive(Clone, Debug)]
@@ -59,5 +63,9 @@ impl AgentDecisionProvider for FixtureAgentDecisionProvider {
         self.attempts
             .pop_front()
             .unwrap_or(ProviderAttempt::NoResponse)
+    }
+
+    fn model_closure(&self) -> Option<ModelClosureV1> {
+        None
     }
 }

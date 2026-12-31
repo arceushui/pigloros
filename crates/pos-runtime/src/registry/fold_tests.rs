@@ -52,6 +52,10 @@ impl Driver for QuietDriver {
         let draft = EventDraft::new(EntityId::new(), Kind::new(EPHEMERAL), payload);
         Ok(StepOutput::new(vec![draft]))
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 /// Port over a real store that keeps every basis it is offered and logs the

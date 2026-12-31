@@ -2054,6 +2054,10 @@ impl Driver for SiblingProbeDriver {
         self.steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 impl Plugin for FailureProbePlugin {
@@ -2106,6 +2110,10 @@ impl Driver for FailureProbeDriver {
             event_type: "proof.failure.probe".to_owned(),
             reason: self.class.to_owned(),
         })
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -2312,6 +2320,10 @@ impl Driver for ProofAgentDriver {
         draft.causation_id = causation_id;
         Ok(StepOutput::new(vec![draft]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2414,6 +2426,10 @@ impl Driver for ProofSocietyDriver {
 
     fn abort_step(&mut self) {
         self.staged = false;
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

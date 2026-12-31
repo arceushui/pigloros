@@ -1796,6 +1796,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "source-probe"
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     #[test]

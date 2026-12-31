@@ -350,6 +350,10 @@ impl Driver for CommunityDriverV1 {
         self.staged = None;
         self.shared.discard();
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// # Errors

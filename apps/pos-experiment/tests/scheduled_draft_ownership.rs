@@ -74,6 +74,10 @@ impl Driver for EmittingDriver {
             CanonicalBytes::from_static(b"draft"),
         )]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// An experiment whose second Driver emits the first Plugin's Event type.
