@@ -833,7 +833,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   its Forks may already have ended, and a Fork or Replay reads as not yet ended. A Replay is
   `admitted`,
   `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
-  `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
+  `degraded`, which is reserved here too. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
   generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
   `failure` is `{code, retryable}` exactly when a member is `failed` or `incomplete`, and a
   Replay's exactly when it is `failed`. `code` is open within v1; the emitted codes are
@@ -1295,8 +1295,8 @@ routes `POST /v1/scenario-rooms`, `POST /v1/scenario-rooms/{room_id}/revisions`,
 `POST /v1/preferences`, `POST /v1/option-specs`, `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
 `POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews`,
 `POST /v1/decision-previews/{preview_id}/actions`,
-`POST /v1/decision-previews/{preview_id}/forks` and
-`POST /v1/decision-previews/{preview_id}/ensembles` do. A
+`POST /v1/decision-previews/{preview_id}/forks`,
+`POST /v1/decision-previews/{preview_id}/ensembles` and `POST /v1/replays` do. A
 consent revocation is monotonic: revoking a revoked consent returns its original revocation
 (`200`) whatever its key, and the revocation Event records the key (with the Principal and the
 acting entity), so reusing it for another consent is `409 idempotency-conflict`, also after a
