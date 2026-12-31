@@ -1364,8 +1364,13 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
         response_text = responses.read_text()
     except OSError:
         catalogue_code, response_text = "", ""
-    if hashlib.sha256(re.sub(r"\s+", "", catalogue_code).encode()).hexdigest() != "af2c71978fc1a3f5aa93fcfd3894f93fdfac18b4df391b7c8a014064ed5f0f7c":
+    if hashlib.sha256(re.sub(r"\s+", "", catalogue_code).encode()).hexdigest() != "11aa676b6f165bbede2604f53efd344f4fd9c9508208af08ce61752e1cd472b2":
         found.append(f"{catalogue.relative_to(root).as_posix()}: process fault catalogue differs from reviewed sealed response selection")
+    # A variant appended after the table's last row still compiles; require every row.
+    declared = re.search(r"pub\s+enum\s+FixtureProfile\s*\{([^}]*)\}", catalogue_code)
+    variants = re.findall(r"(\w+)\s*,", declared[1]) if declared else []
+    if variants != re.findall(r"\(\s*FixtureProfile\s*::\s*(\w+)\s*,\s*&", catalogue_code):
+        found.append(f"{catalogue.relative_to(root).as_posix()}: process fault catalogue must hold one row per variant in declaration order")
     response_code = scan(response_text).code
     for variant, constant, filename, digest in (
         ("DelayedDelivery", "DELAYED_DELIVERY", "delayed_delivery", "1bf521a4a1ff47ccf652d1ec9859c717b169412fde00e4ab3e743e9f8f31e653"),
@@ -1382,7 +1387,8 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
             asset_digest = ""
         if asset_digest != digest:
             found.append(f"{asset.relative_to(root).as_posix()}: process fault topology requires the reviewed no-frame asset")
-        if not re.search(rf"Self\s*::\s*{variant}\s*=>\s*&\s*fixture_assets\s*::\s*{constant}(?!\w)", catalogue_code):
+        rows = re.findall(rf"\(\s*FixtureProfile\s*::\s*{variant}\s*,\s*&\s*fixture_assets\s*::\s*(\w+)", catalogue_code)
+        if rows != [constant]:
             found.append(f"{catalogue.relative_to(root).as_posix()}: process fault must select the sealed {variant} response")
         declarations = list(re.finditer(rf"(?<!\w)const\s+{constant}\s*:", response_code))
         binding = re.compile(rf'const\s+{constant}\s*:\s*Response\s*=\s*Response\s*\{{\s*body\s*:\s*include_bytes!\(\s*"\.\./\.\./assets/qualification/{filename}\.html"\s*\)')
@@ -1932,7 +1938,7 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge/assets/qualification/external.html': '45c476fa75fd4ac257c62148a1b288eb7f13ab411d371d8b8842eec48a9e96b4',
     'crates/pos-owner-bridge/assets/qualification/manifest.json': '247f4c49ffc53b51c5bddf41b6899184655043e63d6e1d1b876a8ecd55e5e4b9',
     'crates/pos-owner-bridge/src/listener/fixture_assets.rs': '96536828a49a6bc731f2ac731b4d2807b78654f5a9a432c75d7404368f72e3ef',
-    'crates/pos-owner-bridge/src/listener/fixtures.rs': '3859b5b383a7c7c4eb951681d0d914d3124873c162179f76e9dea935eb69728f',
+    'crates/pos-owner-bridge/src/listener/fixtures.rs': '04d1a1bb69ec8dbb72dbaa49777930ea5880c01faaa081800ba9c12e8fd0917b',
 }
 
 

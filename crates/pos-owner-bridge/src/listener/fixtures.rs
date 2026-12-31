@@ -55,27 +55,70 @@ pub enum FixtureProfile {
     WithheldDelivery,
 }
 
+/// Each variant's sealed response, in declaration order.
+const RESPONSES: [(FixtureProfile, &Response); FixtureProfile::WithheldDelivery as usize + 1] = [
+    (FixtureProfile::Pending, &fixture_assets::PENDING),
+    (FixtureProfile::HeldLoad, &fixture_assets::HELD_LOAD),
+    (FixtureProfile::Popup, &fixture_assets::POPUP),
+    (FixtureProfile::PopupReceipt, &fixture_assets::POPUP_RECEIPT),
+    (FixtureProfile::Permission, &fixture_assets::PERMISSION),
+    (FixtureProfile::External, &fixture_assets::EXTERNAL),
+    (FixtureProfile::Navigation, &fixture_assets::NAVIGATION),
+    (FixtureProfile::Download, &fixture_assets::DOWNLOAD),
+    (
+        FixtureProfile::Authentication,
+        &fixture_assets::AUTHENTICATION,
+    ),
+    (
+        FixtureProfile::ReadOnlyWrite,
+        &fixture_assets::READONLY_WRITE,
+    ),
+    (
+        FixtureProfile::ReadOnlyControl,
+        &fixture_assets::READONLY_CONTROL,
+    ),
+    (
+        FixtureProfile::DuplicateRequest,
+        &fixture_assets::DUPLICATE_REQUEST,
+    ),
+    (
+        FixtureProfile::InterleavedPair,
+        &fixture_assets::INTERLEAVED_PAIR,
+    ),
+    (
+        FixtureProfile::DelayedDelivery,
+        &fixture_assets::DELAYED_DELIVERY,
+    ),
+    (
+        FixtureProfile::SuccessfulGet,
+        &fixture_assets::SUCCESSFUL_GET,
+    ),
+    (
+        FixtureProfile::SuccessfulGetReleaseDelay,
+        &fixture_assets::SUCCESSFUL_GET_RELEASE_DELAY,
+    ),
+    (
+        FixtureProfile::SuccessfulGetWritingDelay,
+        &fixture_assets::SUCCESSFUL_GET_WRITING_DELAY,
+    ),
+    (
+        FixtureProfile::WithheldDelivery,
+        &fixture_assets::WITHHELD_DELIVERY,
+    ),
+];
+
+// `response` indexes by variant, so row `i` must hold the variant with
+// discriminant `i`.
+const _: () = {
+    let mut row = 0;
+    while row < RESPONSES.len() {
+        assert!(RESPONSES[row].0 as usize == row);
+        row += 1;
+    }
+};
+
 impl FixtureProfile {
     pub(super) const fn response(self) -> &'static Response {
-        match self {
-            Self::Pending => &fixture_assets::PENDING,
-            Self::HeldLoad => &fixture_assets::HELD_LOAD,
-            Self::Popup => &fixture_assets::POPUP,
-            Self::PopupReceipt => &fixture_assets::POPUP_RECEIPT,
-            Self::Permission => &fixture_assets::PERMISSION,
-            Self::External => &fixture_assets::EXTERNAL,
-            Self::Navigation => &fixture_assets::NAVIGATION,
-            Self::Download => &fixture_assets::DOWNLOAD,
-            Self::Authentication => &fixture_assets::AUTHENTICATION,
-            Self::ReadOnlyWrite => &fixture_assets::READONLY_WRITE,
-            Self::ReadOnlyControl => &fixture_assets::READONLY_CONTROL,
-            Self::DuplicateRequest => &fixture_assets::DUPLICATE_REQUEST,
-            Self::InterleavedPair => &fixture_assets::INTERLEAVED_PAIR,
-            Self::DelayedDelivery => &fixture_assets::DELAYED_DELIVERY,
-            Self::SuccessfulGet => &fixture_assets::SUCCESSFUL_GET,
-            Self::SuccessfulGetReleaseDelay => &fixture_assets::SUCCESSFUL_GET_RELEASE_DELAY,
-            Self::SuccessfulGetWritingDelay => &fixture_assets::SUCCESSFUL_GET_WRITING_DELAY,
-            Self::WithheldDelivery => &fixture_assets::WITHHELD_DELIVERY,
-        }
+        RESPONSES[self as usize].1
     }
 }
