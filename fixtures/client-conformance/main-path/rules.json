@@ -1,0 +1,42 @@
+{
+ "format": "pigloros.client-fixture-rules.v1",
+ "peer": "real-gateway",
+ "request_fields": {
+  "createScenarioRoom": [
+   "/descriptor"
+  ],
+  "createPreference": [
+   "/weights"
+  ],
+  "createOptionSpec": [
+   "/options"
+  ],
+  "createDecisionPreview": [
+   "/profile_id"
+  ],
+  "submitSimulatedAction": [
+   "/observed_seq",
+   "/payload/action_kind",
+   "/payload/params",
+   "/payload/catalogue_version",
+   "/payload/tick"
+  ],
+  "createEnsemble": [
+   "/conditions",
+   "/horizon_ticks",
+   "/measures",
+   "/profile_id"
+  ],
+  "createExport": [
+   "/include"
+  ]
+ },
+ "drop": [],
+ "label": [
+  "entity_id",
+  "governance_ref",
+  "privacy_export_ref",
+  "target_entity_id"
+ ],
+ "refused_reads": []
+}
