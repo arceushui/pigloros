@@ -17,8 +17,8 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/install-pinned-tool.sh"
 PINNED = ("cargo-modules", "cargo-depgraph", "cargo-fuzz")
-# Every tool the pinned install-action version has in its own manifests, with a
-# digest. Add a name here only after finding it in those manifests.
+# The tools CI takes from install-action. Add a name only after finding it, with
+# a digest, in the manifests of the pinned action.
 ACTION_TOOLS = frozenset({
     "cargo-about", "cargo-audit", "cargo-crap", "cargo-deny", "cargo-llvm-cov",
     "cargo-mutants", "cargo-nextest", "cargo-shear", "covgate", "wasm-pack",
@@ -57,6 +57,8 @@ def install_errors(workflow: dict) -> list[str]:
             inputs = step.get("with", {})
             if inputs.get("fallback") != "none":
                 errors.append(f"install-action needs fallback: none: {inputs}")
+            if set(inputs) - {"tool", "fallback"}:
+                errors.append(f"install-action takes only tool and fallback: {inputs}")
             tools = [t for t in re.split(r"[,\s]+", str(inputs.get("tool", ""))) if t]
             if not tools or any(t.partition("@")[0] not in ACTION_TOOLS for t in tools):
                 errors.append(f"install-action may install only listed tools: {inputs}")
@@ -245,6 +247,9 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assert_rejected(install("cargo-binstall", fallback="none"), "listed tools")
         self.assert_rejected(install("cargo-nextest"), "fallback: none")
         self.assert_rejected(install("cargo-nextest", fallback="cargo-binstall"), "fallback: none")
+        self.assert_rejected(
+            install("cargo-nextest", fallback="none", checksum="false"), "only tool and fallback"
+        )
         for tool in ("cargo-outdated", "cargo-deny,cargo-outdated", "${{ env.TOOL }}", ""):
             self.assert_rejected(install(tool, fallback="none"), "listed tools")
 

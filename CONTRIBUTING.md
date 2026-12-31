@@ -590,6 +590,11 @@ these three from a release URL and SHA-256 written in the script. To update one:
    `gh release view TAG --repo OWNER/REPO --json assets --jq '.assets[] | .name + " " + .digest'`.
 3. Change `url` and `sha256` in the script, then run
    `python3 scripts/test_install_pinned_tool.py`.
+4. Try the new pin with
+   `CARGO_HOME="$(mktemp -d)" bash scripts/install-pinned-tool.sh NAME`. It
+   downloads and checks the archive but does not run the program. Pull requests
+   do not run the `cargo-modules` and `cargo-depgraph` jobs, so a wrong pin of
+   these two would otherwise fail only on `main`.
 
 To add another tool to `install-action`, check that the pinned action has a
 manifest for it, then add its name to `ACTION_TOOLS` in that test.
