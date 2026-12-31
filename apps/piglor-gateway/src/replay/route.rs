@@ -226,16 +226,17 @@ pub(crate) async fn create_replay_route(
     // Set when this request is dropped, which ends its build.
     let abandoned = AbandonOnDropV1::default();
     let flag = abandoned.flag();
-    tokio::spawn(async move {
+    let settled = tokio::spawn(async move {
         gateway
             .create_replay_unless(permit, &idempotency_key, request, served, &flag)
             .await
     })
-    .await
-    .unwrap_or_else(|_| Err(CounterfactualErrorV1::Internal.into()))
-    .map_or_else(replay_problem, |receipt| {
-        (StatusCode::ACCEPTED, Json(receipt_json(&receipt))).into_response()
-    })
+    .await;
+    settled
+        .unwrap_or_else(|_| Err(CounterfactualErrorV1::Internal.into()))
+        .map_or_else(replay_problem, |receipt| {
+            (StatusCode::ACCEPTED, Json(receipt_json(&receipt))).into_response()
+        })
 }
 
 /// `GET /v1/replays/{replay_id}`: read one Replay under the permit of its

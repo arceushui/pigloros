@@ -141,8 +141,10 @@ impl GatewayReplayHandlerV1 {
             trust: Some(trust.ok_or(ReplayStepV1::Retry)?),
             ..run
         };
-        self.fenced(last, move |host, run| finish_replay_run(host, run, pending))
-            .await
+        let finished = self
+            .fenced(last, move |host, run| finish_replay_run(host, run, pending))
+            .await;
+        finished
     }
 
     /// Run `operation` under the shared authority fence, with how the claim's

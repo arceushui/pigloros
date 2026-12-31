@@ -517,11 +517,10 @@ where
     F: Future<Output = Result<T, SubjectExportFailureV1>> + Send + 'static,
 {
     let abandoned = AbandonOnDropV1::default();
-    tokio::spawn(work(abandoned.flag()))
-        .await
-        .unwrap_or(Err(SubjectExportFailureV1::Gateway(
-            GatewayError::StoreExecutorUnhealthy,
-        )))
+    let settled = tokio::spawn(work(abandoned.flag())).await;
+    settled.unwrap_or(Err(SubjectExportFailureV1::Gateway(
+        GatewayError::StoreExecutorUnhealthy,
+    )))
 }
 
 /// `POST /v1/me/exports`: admit one export of the acting subject under the

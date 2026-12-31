@@ -507,7 +507,7 @@ impl ExportBuildV1 {
     /// Add the epochs of the commits of one read call, in one range lookup.
     fn note_call_epochs(
         &mut self,
-        host: &ErasureExecutionHostV1,
+        host: &mut ErasureExecutionHostV1,
         timeline: TimelineId,
         (first, next): (u64, u64),
     ) -> BuildResult<()> {
