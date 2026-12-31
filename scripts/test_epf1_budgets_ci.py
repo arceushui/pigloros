@@ -168,9 +168,11 @@ class SetupTests(unittest.TestCase):
         self.base = Path(directory.name)
 
     def test_the_table_names_the_files_of_the_row_writer_and_passes_the_tree_check(self) -> None:
-        writer = ROOT / "crates/pos-conformance/examples/provisional_release_rows.rs"
-        written = re.findall(r'"([a-z-]+)\.epf1"', writer.read_text())
-        self.assertEqual([name for name, _, _ in ci.TABLE_ROWS], written)
+        writer = ROOT / "crates/pos-conformance/examples/release_table_rows.rs"
+        written = re.findall(r'Row::\w+ => "([a-z-]+)",', writer.read_text())
+        names = [name for name, _, _ in ci.release_table.ROWS]
+        self.assertEqual(names, written)
+        self.assertEqual(names, list(ci.provisional_rows()))
 
         path = ci.package_gateway.FAILURE_POLICY
         document = subprocess.run(
@@ -194,6 +196,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual("b" * 64, manifest["air_gapped_anchor"]["operator_public_key"])
         for row in manifest["rows"]:
             text = (self.base / row["dossier"]).read_text()
+            self.assertTrue(text.startswith(ci.PROVISIONAL_DOSSIER))
             self.assertEqual(1, text.count("pigloros-release-row"))
             self.assertEqual(row["profile_id"].startswith("deterministic-"), "failure_policy" in text)
 

@@ -63,6 +63,11 @@ grep -Fq "the signing key ID or root version is not allowed" "${log}" || {
   exit 1
 }
 
+# The generator and the measurement run write tables these build rules take.
+cargo build --locked -p pos-conformance --example release_table_rows
+python3 scripts/release_table_writer_e2e.py \
+  --row-writer "${CARGO_TARGET_DIR:-target}/debug/examples/release_table_rows"
+
 jq '.fixtures[0].claim_layer = "replay-conformance"' "${profile}" >"${replacement}"
 mv -- "${replacement}" "${profile}"
 

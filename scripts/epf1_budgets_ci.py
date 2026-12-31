@@ -20,13 +20,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import epf1_budget_tool as tool
 import package_gateway
+import release_table
 from check_epf1_budget_runs import RUNS
 from check_gateway_restore_systemd import SERVE_UNITS, UNIT, Gateway, logged, reset_host, said
 from check_resident_keys_systemd import (
@@ -49,21 +49,34 @@ from check_resident_keys_systemd import (
 LISTS = ROOT / "scripts/epf1_budgets"
 WORKLOADS = ("live", "replay", "deterministic")
 MODES = ("local", "air-gapped")
-# The file name, profile ID and scope of each release table row, as the row writer names them.
-TABLE_ROWS = (
-    ("live-local", "live-local-v1", "local"),
-    ("live-air-gapped", "live-air-gapped-v1", "air-gapped"),
-    ("replay-local", "replay-v1", "local"),
-    ("replay-air-gapped", "replay-v1", "air-gapped"),
-    ("deterministic-local", "deterministic-local-v1", "local"),
-    ("deterministic-air-gapped", "deterministic-air-gapped-v1", "air-gapped"),
-)
+# The first line of each dossier of the provisional table.
+PROVISIONAL_DOSSIER = "A provisional record of a measurement run. It approves nothing.\n"
 # A label of the throwaway closure, which proves nothing.
 CLOSURE_VERSION = "0.0.0"
 # The tool needs Python 3.12, which is the system's on the runner.
 PYTHON = "/usr/bin/python3"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 RUN_TIMEOUT = 3600
+
+
+def provisional_rows() -> dict:
+    """The stand-in EPF1 fields of each row. Every budget is the compiled hard cap."""
+    fields = {
+        "semantic_version": "1.0.0",
+        "architecture_rules": ["x86_64-linux"],
+        "numeric_rules": ["ieee754-binary64"],
+        "scheduler_driver_order": ["driver-a"],
+        "tick_policy": "fixed-tick",
+        "schemas_and_upcasters": ["schema-v1"],
+        "artifact_rules": [release_table.MEASUREMENT_MARKER],
+        "network_allowed": False,
+        "capability_ids": [],
+        "deterministic_budgets": [tool.HARD_CAPS[name] for name in tool.BUDGETS],
+        "allowed_operational_differences": [],
+        "minimum_evaluator_version": "1.0.0",
+        "maximum_evaluator_version": "1.0.0",
+    }
+    return {name: fields for name, _, _ in release_table.ROWS}
 
 
 def write_table(table: Path, tree: str, blob: str, document: bytes, trust: dict) -> None:
@@ -76,42 +89,34 @@ def write_table(table: Path, tree: str, blob: str, document: bytes, trust: dict)
         }
         for mode in MODES
     }
-    failure_policy = {
+    failure_item = {
         "path": package_gateway.FAILURE_POLICY,
         "git_blob_id": blob,
         "blake3": package_gateway.blake3(document).hex(),
     }
-    rows = []
-    for name, profile_id, scope in TABLE_ROWS:
-        item = {
-            "profile_id": profile_id,
-            "scope": scope,
-            "signing_key_id": "deployment-operator",
-            "signing_root_version": 1,
-            "operator_public_key": anchors[scope]["operator_public_key"],
-        }
-        if profile_id.startswith("deterministic-"):
-            item["failure_policy"] = failure_policy
-        (table / f"{name}.md").write_text(
-            "A provisional record of a measurement run. It approves nothing.\n\n"
-            f"```pigloros-release-row\n{json.dumps(item, indent=2)}\n```\n",
-            encoding="utf-8",
-        )
-        rows.append(
-            {"profile_id": profile_id, "scope": scope, "epf1": f"{name}.epf1", "dossier": f"{name}.md"}
-        )
-    manifest = {
+    texts = {name: PROVISIONAL_DOSSIER for name, _, _ in release_table.ROWS}
+    release_table.write_table(table, tree, anchors, failure_item, document, texts)
+
+
+def write_provisional_table(
+    writer: str,
+    table: Path,
+    closure_manifest: bytes,
+    tree: str,
+    blob: str,
+    document: bytes,
+    trust: dict,
+) -> None:
+    """Write the whole provisional table into ``table`` and check it."""
+    values = {
         "source_tree_id": tree,
-        "local_anchor": anchors["local"],
-        "air_gapped_anchor": anchors["air-gapped"],
-        "failure_policy": {
-            "file": Path(package_gateway.FAILURE_POLICY).name,
-            "path": package_gateway.FAILURE_POLICY,
-            "git_mode": "100644",
-        },
-        "rows": rows,
+        "air_gapped_closure_digest": package_gateway.blake3(closure_manifest).hex(),
+        "failure_policy_digest": package_gateway.blake3(document).hex(),
+        "rows": provisional_rows(),
     }
-    (table / "release-table.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    release_table.write_epf1s(writer, table, values)
+    write_table(table, tree, blob, document, trust)
+    release_table.check_table(writer, table)
 
 
 def git(*arguments: str) -> str:
@@ -142,11 +147,11 @@ def prepare(options: argparse.Namespace) -> None:
     package_gateway.write_manifest(closure, CLOSURE_VERSION)
     table = work / "table"
     table.mkdir()
-    policy = table / Path(package_gateway.FAILURE_POLICY).name
-    shutil.copyfile(ROOT / package_gateway.FAILURE_POLICY, policy)
-    writer = [str(options.row_writer.resolve()), str(table), tree]
-    subprocess.run([*writer, str(closure / "manifest.json"), str(policy)], check=True)
-    write_table(table, tree, blob, policy.read_bytes(), trust)
+    document = (ROOT / package_gateway.FAILURE_POLICY).read_bytes()
+    writer = str(options.row_writer.resolve())
+    write_provisional_table(
+        writer, table, (closure / "manifest.json").read_bytes(), tree, blob, document, trust
+    )
     (work / "trust.json").write_text(json.dumps(trust), encoding="utf-8")
 
 

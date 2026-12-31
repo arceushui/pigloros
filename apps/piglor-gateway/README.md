@@ -1435,6 +1435,52 @@ IDs before a release build:
 python3 scripts/check_release_table_tree.py --input "$PIGLOROS_RELEASE_TABLE_DIR" --commit <reviewed commit>
 ```
 
+### Making the release input
+
+`scripts/make_release_table.py` writes the whole directory. It takes every value from an input, so
+it refuses, by name, any value that is missing or that disagrees with another input or with the
+source tree, and a refused run leaves no directory. The same inputs give the same bytes. All inputs
+are public; it reads no private key.
+
+1. On each host, with the final unit and drop-ins installed, collect its facts. The host may be a
+   VM or a computer that runs Ubuntu directly. The script uses the Python standard library only, so
+   it can be copied to the host alone. It changes nothing; the Air-Gapped Gateway must be running.
+
+   ```bash
+   sudo python3 collect_host_facts.py local >facts-local.json            # on the Local host
+   sudo python3 collect_host_facts.py air-gapped >facts-air-gapped.json  # on the Air-Gapped host
+   ```
+
+   An exit status of 1 names each fact that could not be read. Read both files before use: the
+   dossiers hold them, with the host name and the installed unit and drop-in text.
+
+2. Write the claims file: `python3 scripts/make_release_table.py template >claims.json`, then state
+   every value. A `null` left in it is refused. These values are reviewed with the release; nothing
+   in the repository supplies them.
+3. Generate from a checkout of the reviewed commit:
+
+   ```bash
+   cargo build -p pos-conformance --locked --example release_table_rows
+   python3 scripts/make_release_table.py generate \
+     --claims claims.json \
+     --ceilings ceilings.json \
+     --facts-local facts-local.json \
+     --facts-air-gapped facts-air-gapped.json \
+     --release-trust-local release-trust-local.toml \
+     --release-trust-air-gapped release-trust-airgap.toml \
+     --closure-manifest <closure directory>/manifest.json \
+     --source-tree "$(git rev-parse '<reviewed commit>^{tree}')" \
+     --row-writer target/debug/examples/release_table_rows \
+     --output /var/tmp/release-table
+   ```
+
+`ceilings.json` is what `epf1_budget_tool.py summarize` printed for the preliminary runs
+([EPF1 budgets](../../scripts/epf1_budgets/README.md)). The two `release-trust` files are the
+[release anchors](#local-erasure-authority) the two hosts install, and `manifest.json` is that of the
+release's Air-Gapped closure. Before it writes the output, the script checks the result with the
+rules of the release build and with `check_release_table_tree.py`. It prints the BLAKE3 of each
+file for review. Keep the output out of Git.
+
 ## Architecture
 
 ```

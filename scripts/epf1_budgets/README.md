@@ -90,6 +90,8 @@ and check it in here as `ci-baseline.json`. Until that file exists, a run says t
 checked.
 
 These values set no ceiling and are no release evidence: the official runs are on the release VMs.
+The release table is made by a [separate command](../../apps/piglor-gateway/README.md#making-the-release-input),
+which refuses the artifact rule that marks a provisional record.
 
 ## Ceilings and the pass rule
 

@@ -59,13 +59,13 @@ jobs:
       - name: Build the signer of trust records and the writer of the table rows
         run: >
           cargo build -p pos-conformance --locked
-          --bin sign-conformance-report --example provisional_release_rows
+          --bin sign-conformance-report --example release_table_rows
       - name: Make throwaway keys, the bundle closure and a provisional release table
         run: >
           python3 scripts/epf1_budgets_ci.py prepare
           --work "${RUNNER_TEMP}/epf1"
           --signer target/debug/sign-conformance-report
-          --row-writer target/debug/examples/provisional_release_rows
+          --row-writer target/debug/examples/release_table_rows
           --evaluator "${RUNNER_TEMP}/reference-evaluator"
           --notices "${RUNNER_TEMP}/third-party-notices"
       - name: Check the release table against the source tree
