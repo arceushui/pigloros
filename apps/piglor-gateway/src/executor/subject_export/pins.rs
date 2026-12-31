@@ -115,6 +115,29 @@ impl ExportPinsV1 {
         }
     }
 
+    /// Keep the rows of `timelines` with their ancestors, of `revisions` and
+    /// of the seal.
+    pub(super) fn retain_taken(
+        &mut self,
+        timelines: &BTreeSet<TimelineId>,
+        revisions: &BTreeSet<GatewayRevisionKeyV1>,
+    ) {
+        let mut chained = BTreeSet::new();
+        for timeline in timelines {
+            let mut next = Some(*timeline);
+            while let Some(id) = next.filter(|id| chained.insert(*id)) {
+                next = self
+                    .row(ExportRowIdV1::Timeline(id))
+                    .and_then(|row| parent_of(row.meta.as_ref()));
+            }
+        }
+        self.rows.retain(|id, _| match id {
+            ExportRowIdV1::Timeline(timeline) => chained.contains(timeline),
+            ExportRowIdV1::Revision(key) => revisions.contains(key),
+            ExportRowIdV1::Seal(_) => true,
+        });
+    }
+
     pub(super) fn row(&self, id: ExportRowIdV1) -> Option<&ExportRowV1> {
         self.rows.get(&id)
     }

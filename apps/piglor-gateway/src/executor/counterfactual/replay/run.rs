@@ -613,7 +613,7 @@ impl<'a> Inputs<'a> {
             current
                 .revoked_artifact_digests
                 .iter()
-                .any(|revoked| named.contains(revoked))
+                .any(|revoked| named.contains(revoked) || self.record.part_digests.contains(revoked))
         })
     }
 

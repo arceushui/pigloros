@@ -4,6 +4,9 @@
 //! that the store worker serves other commands between two steps. Every step
 //! reads what the pin step named; a pinned row that stops being readable ends
 //! the build.
+//!
+//! A build that makes a claim splits each Timeline into parts and ends the
+//! volume at its bounds; a read builds the parts the claim pinned.
 
 use std::{
     collections::BTreeSet,
@@ -17,26 +20,30 @@ use std::{
 
 use pos_core::{
     store::zeroize_event_plaintext_staging, CoreError, EntityId, ErasureHostErrorV1, Event,
-    GatewayModeBindingPortV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, Seq, TimelineId,
-    TimelineMeta,
+    GatewayRevisionKeyV1, GatewayRevisionPortV1, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
-    export_ensemble_rows_from_v1, export_event_rows_from_v1, ErasureExecutionHostV1,
-    ExportDataSourceV1, ExportEventsHeadV1, ExportForkPointV1, ExportManifestRowV1,
-    ExportMemberContentV1, ExportMemberWriterV1, ExportReadBudgetV1, ExportReadErrorV1,
-    ExportRevisionMemberV1, OpenedDataHoldV1, MAX_EXPORT_MEMBER_BYTES_V1,
+    export_ensemble_row_len_v1, export_ensemble_rows_from_v1, export_event_read_cost_v1,
+    export_event_row_len_v1, export_event_rows_from_v1, export_member_digest_v1,
+    ErasureExecutionHostV1, ExportDataSourceV1, ExportEnsembleHeadV1, ExportEnsembleRowV1,
+    ExportEventRowV1, ExportEventsHeadV1, ExportForkPointV1, ExportManifestRowV1,
+    ExportMemberContentV1, ExportMemberWriterV1, ExportPositionV1, ExportReadBudgetV1,
+    ExportReadErrorV1, ExportRevisionMemberV1, OpenedDataHoldV1, SubjectExportMemberFactV1,
 };
 
 #[cfg(target_os = "linux")]
 use super::ExportMemberReadBackV1;
 use super::{
-    built_revision_member, charge_export_member, charge_export_revision, export_admission_failure,
-    export_as_ensemble, export_budget, export_deadline_check, export_disclosed_record,
-    export_readable_fact, export_rebuild_failure, frozen_export_member, hidden_export_member,
+    built_revision_member, charge_export_member, export_budget, export_build_failure,
+    export_deadline_check, export_disclosed_record, export_readable_fact, export_revision_cost,
     load_export_revision,
     pins::{ExportPinsV1, ExportRowIdV1, ExportRowStateV1},
-    read_revisions, subject_export_bound, subject_export_read_error, BuildResult,
-    BuiltExportMemberV1, ExportBuildErrorV1, ExportLimitsV1, ExportResult,
+    read_revisions, subject_export_bound, subject_export_read_error, unread_export_member,
+    volume::{
+        export_epoch_fit, export_item_position, export_part_position, ExportAddedV1,
+        ExportVolumeV1,
+    },
+    BuildResult, BuiltExportMemberV1, ExportBuildErrorV1, ExportLimitsV1, ExportResult,
 };
 use crate::subject_export::SubjectExportFailureV1;
 
@@ -47,12 +54,18 @@ const EXPORT_STEP_BYTES: u64 = 2 * 1024 * 1024;
 /// The read calls after which a step ends, however little each reads.
 const EXPORT_STEP_CALLS: usize = 256;
 
-/// One member a build makes, in member order.
+/// One item of a build, in member order: a Timeline, or one pinned part of
+/// it, or a revision.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ExportItemV1 {
     Timeline {
         id: TimelineId,
+        /// The local sequence of its first row.
+        first: u64,
         local_head: u64,
+        /// The last row of a pinned part; `None` for a Timeline that is still
+        /// to be split.
+        last: Option<u64>,
         ensemble: bool,
         /// Whether the member was available at creation; one that was not is
         /// never read.
@@ -106,6 +119,12 @@ impl OpenedEventsV1 {
         self.0.append(&mut more.0);
     }
 
+    /// Take the first `count` Events.
+    fn split_front(&mut self, count: usize) -> Self {
+        let count = count.min(self.0.len());
+        Self(self.0.drain(..count).collect())
+    }
+
     /// The Events, for a caller that holds them opened in turn.
     pub(crate) fn take(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.0)
@@ -149,13 +168,58 @@ impl ExportStepShareV1 {
     }
 }
 
-/// The Timeline member a build is writing.
+/// The rows of the Events of one read call.
+enum ExportRowsV1 {
+    Events(Vec<ExportEventRowV1>),
+    Ensemble(Vec<ExportEnsembleRowV1>),
+}
+
+impl ExportRowsV1 {
+    /// The encoded length of row `index` at local sequence `position`.
+    fn row_len(&self, index: usize, position: u64) -> usize {
+        match self {
+            Self::Events(rows) => rows
+                .get(index)
+                .map_or(0, |row| export_event_row_len_v1(position, row)),
+            Self::Ensemble(rows) => rows
+                .get(index)
+                .map_or(0, |row| export_ensemble_row_len_v1(position, row)),
+        }
+    }
+
+    /// Write `count` rows from `start`.
+    fn push(&self, writer: &mut ExportMemberWriterV1, (start, count): (usize, usize)) {
+        match self {
+            Self::Events(rows) => {
+                writer.push_event_rows(rows.get(start..start + count).unwrap_or_default());
+            }
+            Self::Ensemble(rows) => {
+                writer.push_ensemble_rows(rows.get(start..start + count).unwrap_or_default());
+            }
+        }
+    }
+}
+
+/// Which bound stops a part before a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportStopV1 {
+    Part,
+    Volume,
+}
+
+/// The Timeline a build is writing.
 struct ExportTimelineWorkV1 {
     meta: TimelineMeta,
     local_head: u64,
+    /// The last local sequence to read.
+    end: u64,
     ensemble: bool,
     /// The local sequence of the next Event to read.
     next: u64,
+    /// The first local sequence of the part being written, and the bytes its
+    /// rows were read from.
+    part_first: u64,
+    part_read: u64,
     writer: ExportMemberWriterV1,
     own: OpenedEventsV1,
 }
@@ -169,7 +233,8 @@ pub(super) struct ExportPlanV1 {
     pub(super) keep: ExportKeepV1,
     pub(super) pins: ExportPinsV1,
     pub(super) items: Vec<ExportItemV1>,
-    /// Whether the build makes a claim, which records the epochs read.
+    /// Whether the build makes a claim: it splits Timelines into parts, ends
+    /// the volume at its bounds and records the epochs read.
     pub(super) admits: bool,
 }
 
@@ -181,12 +246,14 @@ pub(crate) struct ExportBuildV1 {
     stop: Arc<AtomicBool>,
     keep: ExportKeepV1,
     pins: Arc<ExportPinsV1>,
-    _holds: Vec<OpenedDataHoldV1>,
+    holds: Vec<OpenedDataHoldV1>,
     items: Vec<ExportItemV1>,
+    /// The item being built.
+    at: usize,
     current: Option<Box<ExportTimelineWorkV1>>,
     members: Vec<BuiltExportMemberV1>,
     total: usize,
-    epochs: Option<BTreeSet<NonZeroU64>>,
+    volume: Option<ExportVolumeV1>,
 }
 
 /// The retryable answer of a build whose pinned rows changed.
@@ -206,19 +273,25 @@ impl ExportBuildV1 {
     pub(super) fn new(host: &ErasureExecutionHostV1, plan: ExportPlanV1) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let holds = plan.pins.holds(host, &stop);
+        let mut budget = export_budget(&plan.limits, plan.started);
+        if plan.admits {
+            // A volume counts the rows it keeps itself.
+            budget.remaining_read_bytes = u64::MAX;
+        }
         Self {
-            budget: export_budget(&plan.limits, plan.started),
+            budget,
             limits: plan.limits,
             actor: plan.actor,
             stop,
             keep: plan.keep,
             pins: Arc::new(plan.pins),
-            _holds: holds,
+            holds,
             items: plan.items,
+            at: 0,
             current: None,
             members: Vec::new(),
             total: 0,
-            epochs: plan.admits.then(BTreeSet::new),
+            volume: plan.admits.then(ExportVolumeV1::default),
         }
     }
 
@@ -260,30 +333,59 @@ impl ExportBuildV1 {
             | ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => Ok(export_changed()),
             ExportBuildErrorV1::DeadlineExceeded
             | ExportBuildErrorV1::Consent(_)
-            | ExportBuildErrorV1::Binding(_) => Ok(self.failure(error)),
-            _ => self.require_unchanged(host).map(|()| self.failure(error)),
+            | ExportBuildErrorV1::Binding(_) => Ok(export_build_failure(error, &self.limits)),
+            _ => self
+                .require_unchanged(host)
+                .map(|()| export_build_failure(error, &self.limits)),
         }
     }
 
-    /// A build refusal as its request answers it.
-    fn failure(&self, error: ExportBuildErrorV1) -> SubjectExportFailureV1 {
-        if self.epochs.is_some() {
-            export_admission_failure(error, &self.limits)
-        } else {
-            export_rebuild_failure(error, &self.limits)
-        }
+    /// Whether every item of the volume is built.
+    fn is_done(&self) -> bool {
+        self.at >= self.items.len() || self.volume.as_ref().is_some_and(|volume| volume.full)
     }
 
     fn work_share(&mut self, host: &mut ErasureExecutionHostV1) -> BuildResult<bool> {
         export_deadline_check(self.budget.deadline, Instant::now())?;
         let mut share = ExportStepShareV1::default();
-        while share.has_room() && self.members.len() < self.items.len() {
+        while share.has_room() && !self.is_done() {
             self.work_next(host, &mut share)?;
         }
-        if self.members.len() < self.items.len() {
+        if !self.is_done() {
             return Ok(false);
         }
-        self.note_member_epochs().map(|()| true)
+        self.drop_untaken(host);
+        Ok(true)
+    }
+
+    /// Drop the items the volume did not take, with their pins and holds.
+    fn drop_untaken(&mut self, host: &ErasureExecutionHostV1) {
+        if self.at >= self.items.len() {
+            return;
+        }
+        self.items.truncate(self.at);
+        let timelines: BTreeSet<TimelineId> = self
+            .members
+            .iter()
+            .filter_map(|member| match member.row.source {
+                ExportDataSourceV1::Timeline(id, _) | ExportDataSourceV1::Ensemble(id, _) => {
+                    Some(id)
+                }
+                ExportDataSourceV1::Revision(_) => None,
+            })
+            .collect();
+        let revisions: BTreeSet<GatewayRevisionKeyV1> = self
+            .members
+            .iter()
+            .filter_map(|member| match member.row.source {
+                ExportDataSourceV1::Revision(key) => Some(key),
+                _ => None,
+            })
+            .collect();
+        if let Some(pins) = Arc::get_mut(&mut self.pins) {
+            pins.retain_taken(&timelines, &revisions);
+        }
+        self.holds = self.pins.holds(host, &self.stop);
     }
 
     /// One read call, or the revisions that follow one another.
@@ -295,69 +397,102 @@ impl ExportBuildV1 {
         if self.current.is_some() {
             return self.timeline_call(host, share);
         }
-        match self.items.get(self.members.len()).copied() {
-            Some(ExportItemV1::Timeline {
-                id,
-                local_head,
-                ensemble,
-                available,
-            }) => self.start_timeline(host, share, (id, local_head, ensemble, available)),
+        match self.items.get(self.at).copied() {
+            Some(item @ ExportItemV1::Timeline { .. }) => self.start_timeline(host, share, item),
             Some(ExportItemV1::Revision { .. }) => self.revision_run(host, share),
             None => Ok(()),
         }
     }
 
-    /// Start the member of one Timeline; one that may not be read has no
-    /// bytes and is never read.
+    /// Start one Timeline item; one that may not be read has no bytes and is
+    /// never read.
     fn start_timeline(
         &mut self,
         host: &mut ErasureExecutionHostV1,
         share: &mut ExportStepShareV1,
-        (id, local_head, ensemble, available): (TimelineId, u64, bool, bool),
+        item: ExportItemV1,
     ) -> BuildResult<()> {
+        let ExportItemV1::Timeline {
+            id,
+            first,
+            local_head,
+            last,
+            ensemble,
+            available,
+        } = item
+        else {
+            return Err(ExportBuildErrorV1::Internal);
+        };
+        if let Some(volume) = self.volume.as_mut() {
+            volume.mark_timeline(self.members.len(), self.total);
+            if self.members.len() >= self.limits.data_members {
+                volume.end(export_item_position(item));
+                return Ok(());
+            }
+        }
         let row = self
             .pins
             .row(ExportRowIdV1::Timeline(id))
             .ok_or(ExportBuildErrorV1::Internal)?;
         let unread = match row.state {
-            ExportRowStateV1::Hidden => Some(hidden_export_member(id)),
-            _ => (!available || !row.readable()).then(|| frozen_export_member(id)),
+            ExportRowStateV1::Hidden => Some(SubjectExportMemberFactV1::TimelineHidden),
+            _ => (!available || !row.readable())
+                .then_some(SubjectExportMemberFactV1::TimelineFrozen),
         };
-        if let Some(member) = unread {
-            let member = if ensemble {
-                export_as_ensemble(member, id)
-            } else {
-                member
-            };
-            return self.push_member(member);
+        if let Some(fact) = unread {
+            let source = export_timeline_source(id, first, ensemble);
+            self.push_member(unread_export_member(source, fact))?;
+            self.at += 1;
+            return Ok(());
         }
         let meta = row.meta.clone().ok_or(ExportBuildErrorV1::Internal)?;
-        let keep_bytes = self.keep == ExportKeepV1::Bytes;
-        let writer = if ensemble {
-            ExportMemberWriterV1::ensemble(id, self.actor, local_head, keep_bytes)
-        } else {
-            let head = ExportEventsHeadV1 {
-                timeline_id: id,
-                actor_owned: meta.owner == Some(self.actor),
-                fork: meta.fork_point.map(|(parent, fork_seq)| ExportForkPointV1 {
-                    parent,
-                    fork_seq: fork_seq.as_u64(),
-                }),
-            };
-            ExportMemberWriterV1::events(head, self.actor, local_head, keep_bytes)
-        };
+        let end = last.unwrap_or(local_head);
+        let rows = last.map(|last| last.saturating_add(1).saturating_sub(first));
+        let writer = self.new_writer(&meta, (ensemble, local_head), (first, rows));
         self.current = Some(Box::new(ExportTimelineWorkV1 {
             meta,
             local_head,
+            end,
             ensemble,
-            next: 1,
+            next: first,
+            part_first: first,
+            part_read: 0,
             writer,
             own: OpenedEventsV1::default(),
         }));
         self.timeline_call(host, share)
     }
 
-    /// Read one call of the Timeline member being written, and write its rows.
+    /// The writer of the part of `meta` that starts at `first`.
+    fn new_writer(
+        &self,
+        meta: &TimelineMeta,
+        (ensemble, local_head): (bool, u64),
+        (first, rows): (u64, Option<u64>),
+    ) -> ExportMemberWriterV1 {
+        let keep_bytes = self.keep == ExportKeepV1::Bytes;
+        if ensemble {
+            let head = ExportEnsembleHeadV1 {
+                timeline_id: meta.id,
+                local_head,
+                first_local_seq: first,
+            };
+            return ExportMemberWriterV1::ensemble(head, self.actor, rows, keep_bytes);
+        }
+        let head = ExportEventsHeadV1 {
+            timeline_id: meta.id,
+            actor_owned: meta.owner == Some(self.actor),
+            fork: meta.fork_point.map(|(parent, fork_seq)| ExportForkPointV1 {
+                parent,
+                fork_seq: fork_seq.as_u64(),
+            }),
+            local_head,
+            first_local_seq: first,
+        };
+        ExportMemberWriterV1::events(head, self.actor, rows, keep_bytes)
+    }
+
+    /// Read one call of the Timeline being written, and write its rows.
     fn timeline_call(
         &mut self,
         host: &mut ErasureExecutionHostV1,
@@ -370,25 +505,20 @@ impl ExportBuildV1 {
             .read_sender()
             .map_err(ExportReadErrorV1::Host)
             .and_then(|mut reads| {
-                reads.read_export_timeline_member(
-                    &work.meta,
-                    first,
-                    work.local_head,
-                    &mut self.budget,
-                )
+                reads.read_export_timeline_member(&work.meta, first, work.end, &mut self.budget)
             })
-            .map_err(|error| subject_export_read_error(error, &self.limits))?;
+            .map_err(subject_export_read_error)?;
         let events = OpenedEventsV1::new(read);
-        let count = events.as_slice().len();
-        share.add(count, before - self.budget.remaining_read_bytes);
-        self.write_rows(&mut work, events.as_slice())?;
-        work.next = first.saturating_add(subject_export_bound(count));
-        self.note_call_epochs(host, work.meta.id, (first, work.next))?;
-        export_size_check(self.total, work.writer.size(), &self.limits)?;
-        if !work.ensemble && self.keep.keeps_events(work.meta.id) {
-            work.own.append(events);
+        share.add(
+            events.as_slice().len(),
+            before - self.budget.remaining_read_bytes,
+        );
+        let rows = self.rows_of(&work, events.as_slice())?;
+        if self.write_call(host, &mut work, (rows, events))? {
+            return self.end_in_timeline(*work);
         }
-        if work.next > work.local_head {
+        export_deadline_check(self.budget.deadline, Instant::now())?;
+        if work.next > work.end {
             self.finish_timeline(*work)
         } else {
             self.current = Some(work);
@@ -396,59 +526,275 @@ impl ExportBuildV1 {
         }
     }
 
-    fn write_rows(&self, work: &mut ExportTimelineWorkV1, events: &[Event]) -> BuildResult<()> {
+    fn rows_of(
+        &self,
+        work: &ExportTimelineWorkV1,
+        events: &[Event],
+    ) -> BuildResult<ExportRowsV1> {
         if work.ensemble {
             export_ensemble_rows_from_v1(events, work.next, &export_disclosed_record)
-                .map(|rows| work.writer.push_ensemble_rows(&rows))
+                .map(ExportRowsV1::Ensemble)
         } else {
-            export_event_rows_from_v1(events, work.next, self.actor)
-                .map(|rows| work.writer.push_event_rows(&rows))
+            export_event_rows_from_v1(events, work.next, self.actor).map(ExportRowsV1::Events)
         }
         .ok()
         .ok_or(ExportBuildErrorV1::Internal)
     }
 
-    /// The member of a Timeline whose rows are all written.
-    ///
-    /// Each call's rows were checked against the size bounds as they were
-    /// written, so a writer refusal here is an internal failure.
-    fn finish_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
-        let ExportTimelineWorkV1 {
-            meta,
-            ensemble,
-            writer,
-            own,
-            ..
-        } = work;
-        let written = writer.finish().ok().ok_or(ExportBuildErrorV1::Internal)?;
-        let source = if ensemble {
-            ExportDataSourceV1::Ensemble(meta.id)
-        } else {
-            ExportDataSourceV1::Timeline(meta.id)
+    /// Write the rows of one read call, ending parts at their bounds; `true`
+    /// once a bound of the volume stops before one of them.
+    fn write_call(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        work: &mut ExportTimelineWorkV1,
+        (rows, mut events): (ExportRowsV1, OpenedEventsV1),
+    ) -> BuildResult<bool> {
+        let costs: Vec<u64> = events
+            .as_slice()
+            .iter()
+            .map(export_event_read_cost_v1)
+            .collect();
+        let mut start = 0;
+        while start < costs.len() {
+            let rest = costs.get(start..).unwrap_or_default();
+            let (fit, stop) = self.fit_rows(work, &rows, (start, rest));
+            let (taken, stop) = self.fit_epochs(host, work, (fit, stop))?;
+            rows.push(&mut work.writer, (start, taken));
+            let cost = rest.iter().take(taken).fold(0, |sum: u64, cost| {
+                sum.saturating_add(*cost)
+            });
+            work.part_read = work.part_read.saturating_add(cost);
+            if let Some(volume) = self.volume.as_mut() {
+                volume.read = volume.read.saturating_add(cost);
+            }
+            work.next = work.next.saturating_add(subject_export_bound(taken));
+            let kept = events.split_front(taken);
+            if !work.ensemble && self.keep.keeps_events(work.meta.id) {
+                work.own.append(kept);
+            }
+            start += taken;
+            match stop {
+                Some(ExportStopV1::Volume) => return Ok(true),
+                Some(ExportStopV1::Part) => {
+                    self.next_part(work)?;
+                    if self.members.len() >= self.limits.data_members {
+                        return Ok(true);
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// How many of the rows from `start` fit the part and the volume, and the
+    /// bound that stops before the next one.
+    fn fit_rows(
+        &self,
+        work: &ExportTimelineWorkV1,
+        rows: &ExportRowsV1,
+        (start, costs): (usize, &[u64]),
+    ) -> (usize, Option<ExportStopV1>) {
+        let Some(volume) = self.volume.as_ref() else {
+            return (costs.len(), None);
         };
+        let (mut bytes, mut read) = (0_usize, 0_u64);
+        for (index, cost) in costs.iter().enumerate() {
+            let position = work.next.saturating_add(subject_export_bound(index));
+            bytes = bytes.saturating_add(rows.row_len(start + index, position));
+            read = read.saturating_add(*cost);
+            let size = work
+                .writer
+                .size_with(subject_export_bound(index + 1), bytes);
+            if self.total.saturating_add(size) > self.limits.bytes
+                || volume.read.saturating_add(read) > self.limits.read_bytes
+            {
+                return (index, Some(ExportStopV1::Volume));
+            }
+            if size > self.limits.part_bytes
+                || work.part_read.saturating_add(read) > self.limits.part_read_bytes
+            {
+                return (index, Some(ExportStopV1::Part));
+            }
+        }
+        (costs.len(), None)
+    }
+
+    /// Cut `fit` rows before the first that would add one epoch too many.
+    fn fit_epochs(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        work: &ExportTimelineWorkV1,
+        (fit, stop): (usize, Option<ExportStopV1>),
+    ) -> BuildResult<(usize, Option<ExportStopV1>)> {
+        let maximum = self.limits.mode_profiles;
+        let Some(volume) = self.volume.as_mut() else {
+            return Ok((fit, stop));
+        };
+        let kept = export_epoch_fit(
+            host.gateway_mode_binding(),
+            work.meta.id,
+            (work.next, subject_export_bound(fit)),
+            (&mut volume.epochs, maximum),
+        )?;
+        let kept = usize::try_from(kept).unwrap_or(fit);
+        Ok(if kept < fit {
+            (kept, Some(ExportStopV1::Volume))
+        } else {
+            (fit, stop)
+        })
+    }
+
+    /// Add the part being written, and start the next one at the next row.
+    fn next_part(&mut self, work: &mut ExportTimelineWorkV1) -> BuildResult<()> {
+        let writer = self.new_writer(
+            &work.meta,
+            (work.ensemble, work.local_head),
+            (work.next, None),
+        );
+        let written = std::mem::replace(&mut work.writer, writer);
+        let part = (work.part_first, std::mem::take(&mut work.own));
+        work.part_first = work.next;
+        work.part_read = 0;
+        self.push_part(&work.meta, work.ensemble, written, part)
+    }
+
+    /// Add one written part to the volume.
+    fn push_part(
+        &mut self,
+        meta: &TimelineMeta,
+        ensemble: bool,
+        writer: ExportMemberWriterV1,
+        (first, own): (u64, OpenedEventsV1),
+    ) -> BuildResult<()> {
+        let written = writer.finish().ok().ok_or(ExportBuildErrorV1::Internal)?;
+        let digest = written.digest.unwrap_or_default();
         let member = BuiltExportMemberV1 {
             row: ExportManifestRowV1 {
-                source,
+                source: export_timeline_source(meta.id, first, ensemble),
                 fact: export_readable_fact(written.withheld),
                 content: Some(ExportMemberContentV1 {
-                    digest: written.digest,
+                    digest,
                     byte_size: written.byte_size,
                 }),
             },
             bytes: written.bytes,
+            unhashed: written.digest.is_none(),
             epoch: None,
             #[cfg(target_os = "linux")]
-            read: Some(ExportMemberReadBackV1 { meta, events: own }),
+            read: Some(ExportMemberReadBackV1 {
+                meta: meta.clone(),
+                events: own,
+            }),
         };
         #[cfg(not(target_os = "linux"))]
         drop(own);
         self.push_member(member)
     }
 
+    /// The last part of a Timeline whose rows are all written. A part without
+    /// rows, of an empty Timeline, may still not fit the volume.
+    fn finish_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
+        let size = work.writer.size_with(0, 0);
+        let past = self.volume.is_some() && self.total.saturating_add(size) > self.limits.bytes;
+        if past {
+            return self.end_in_timeline(work);
+        }
+        let ExportTimelineWorkV1 {
+            meta,
+            ensemble,
+            writer,
+            part_first,
+            own,
+            ..
+        } = work;
+        self.push_part(&meta, ensemble, writer, (part_first, own))?;
+        self.at += 1;
+        Ok(())
+    }
+
+    /// End the volume at a bound met inside a Timeline: between two of its
+    /// parts when it is the first item, and else before it, dropping what was
+    /// built of it.
+    fn end_in_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
+        let mark = self
+            .volume
+            .as_ref()
+            .map_or(0, |volume| volume.mark.members);
+        let first_item = mark == 0;
+        let next = if first_item {
+            export_part_position(work.meta.id, (work.next, work.local_head), work.ensemble)
+        } else {
+            self.items
+                .get(self.at)
+                .copied()
+                .map(export_item_position)
+                .ok_or(ExportBuildErrorV1::Internal)?
+        };
+        if first_item {
+            self.keep_first_item(work)?;
+        } else {
+            self.drop_timeline(mark);
+        }
+        self.end_volume(next)
+    }
+
+    /// Keep the parts of a first item that the volume takes, and at least one.
+    fn keep_first_item(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
+        if work.writer.rows() > 0 {
+            let ExportTimelineWorkV1 {
+                meta,
+                ensemble,
+                writer,
+                part_first,
+                own,
+                ..
+            } = work;
+            self.push_part(&meta, ensemble, writer, (part_first, own))?;
+        }
+        if self.members.is_empty() {
+            return Err(ExportBuildErrorV1::Internal);
+        }
+        self.at += 1;
+        Ok(())
+    }
+
+    /// Restore the volume to what it held before the Timeline being built.
+    fn drop_timeline(&mut self, members: usize) {
+        self.members.truncate(members);
+        if let Some(volume) = self.volume.as_mut() {
+            self.total = volume.mark.total;
+            volume.restore_mark();
+        }
+    }
+
+    fn end_volume(&mut self, next: ExportPositionV1) -> BuildResult<()> {
+        self.volume
+            .as_mut()
+            .map(|volume| volume.end(next))
+            .ok_or(ExportBuildErrorV1::Internal)
+    }
+
     /// Charge `member` to the running total and add it.
     fn push_member(&mut self, member: BuiltExportMemberV1) -> BuildResult<()> {
-        charge_export_member(&mut self.total, member, &self.budget, &self.limits)
+        charge_export_member(&mut self.total, member, &self.budget)
             .map(|member| self.members.push(member))
+    }
+
+    /// Hash the parts whose writer could not, off the store worker.
+    pub(crate) fn hash_parts(&mut self) {
+        let keep_bytes = self.keep == ExportKeepV1::Bytes;
+        for member in self.members.iter_mut().filter(|member| member.unhashed) {
+            if let (Some(bytes), Some(content)) =
+                (member.bytes.as_ref(), member.row.content.as_mut())
+            {
+                content.digest = export_member_digest_v1(bytes);
+            }
+            member.unhashed = false;
+            if !keep_bytes {
+                member.bytes = None;
+            }
+        }
     }
 
     /// Build the revisions that follow one another, on one port, so that
@@ -459,9 +805,8 @@ impl ExportBuildV1 {
         share: &mut ExportStepShareV1,
     ) -> BuildResult<()> {
         read_revisions(host, |port| {
-            while share.has_room() {
-                let Some(&ExportItemV1::Revision { key, available }) =
-                    self.items.get(self.members.len())
+            while share.has_room() && !self.is_done() {
+                let Some(&ExportItemV1::Revision { key, available }) = self.items.get(self.at)
                 else {
                     break;
                 };
@@ -485,20 +830,48 @@ impl ExportBuildV1 {
                 .ok_or(ExportBuildErrorV1::Internal)?
                 .readable();
         let before = self.budget.remaining_read_bytes;
-        let revision = open_revision(
-            port,
-            self.actor,
-            (key, readable),
-            &mut self.budget,
-            &self.limits,
-        )?;
+        let revision = open_revision(port, self.actor, (key, readable), &mut self.budget)?;
         share.add(1, before - self.budget.remaining_read_bytes);
         if readable {
             require_present(&revision)?;
         }
-        built_revision_member(self.actor, &revision)
-            .map(|member| self.without_unasked_bytes(member))
-            .and_then(|member| self.push_member(member))
+        let member = built_revision_member(self.actor, &revision)?;
+        if self.take_revision(&member, export_revision_cost(&revision))? {
+            let member = self.without_unasked_bytes(member);
+            self.push_member(member)?;
+            self.at += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether the volume takes the revision `member`; one it does not take
+    /// ends it.
+    fn take_revision(&mut self, member: &BuiltExportMemberV1, cost: u64) -> BuildResult<bool> {
+        let size = member.row.content.map_or(0, |content| content.byte_size);
+        let added = ExportAddedV1 {
+            members: self.members.len() + 1,
+            total: self
+                .total
+                .saturating_add(usize::try_from(size).unwrap_or(usize::MAX)),
+            cost,
+            epoch: member.epoch,
+        };
+        let Some(volume) = self.volume.as_mut() else {
+            return Ok(true);
+        };
+        if volume.admits(added, &self.limits) {
+            volume.read = volume.read.saturating_add(cost);
+            volume.epochs.extend(member.epoch);
+            return Ok(true);
+        }
+        if self.members.is_empty() {
+            return Err(ExportBuildErrorV1::Internal);
+        }
+        let ExportDataSourceV1::Revision(key) = member.row.source else {
+            return Err(ExportBuildErrorV1::Internal);
+        };
+        volume.end(ExportPositionV1::Revision(key));
+        Ok(false)
     }
 
     /// `member` without its bytes, unless they are asked for.
@@ -509,39 +882,6 @@ impl ExportBuildV1 {
         member
     }
 
-    /// Add the epochs of the commits of one read call, in one range lookup.
-    fn note_call_epochs(
-        &mut self,
-        host: &mut ErasureExecutionHostV1,
-        timeline: TimelineId,
-        (first, next): (u64, u64),
-    ) -> BuildResult<()> {
-        let Some(epochs) = self.epochs.as_mut().filter(|_| next > first) else {
-            return Ok(());
-        };
-        export_call_epochs(
-            host.gateway_mode_binding(),
-            timeline,
-            (first, next - 1),
-            epochs,
-        )
-        .and_then(|()| export_deadline_check(self.budget.deadline, Instant::now()))
-    }
-
-    /// Add the epochs of the revisions, and hold the whole to its bound.
-    fn note_member_epochs(&mut self) -> BuildResult<()> {
-        let Some(epochs) = self.epochs.as_mut() else {
-            return Ok(());
-        };
-        epochs.extend(self.members.iter().filter_map(|member| member.epoch));
-        if epochs.len() > self.limits.mode_profiles {
-            return Err(ExportBuildErrorV1::TooLarge {
-                maximum: subject_export_bound(self.limits.mode_profiles),
-            });
-        }
-        Ok(())
-    }
-
     /// The pinned chain of `timeline`, or `None` when a Timeline of it was
     /// not readable at the pin.
     #[cfg(target_os = "linux")]
@@ -549,15 +889,19 @@ impl ExportBuildV1 {
         self.pins.ancestry(timeline)
     }
 
-    /// The own Events kept for `timeline`, taken from its member.
+    /// The own Events kept for `timeline`, taken from its parts in order.
     #[cfg(target_os = "linux")]
     pub(crate) fn take_own_events(&mut self, timeline: TimelineId) -> OpenedEventsV1 {
-        self.members
+        let mut events = OpenedEventsV1::default();
+        for read in self
+            .members
             .iter_mut()
             .filter_map(|member| member.read.as_mut())
-            .find(|read| read.meta.id == timeline)
-            .map(|read| std::mem::take(&mut read.events))
-            .unwrap_or_default()
+            .filter(|read| read.meta.id == timeline)
+        {
+            events.append(std::mem::take(&mut read.events));
+        }
+        events
     }
 
     /// Refuse once a key step asked the build to stop.
@@ -624,7 +968,15 @@ impl ExportBuildV1 {
 
     /// The distinct epochs of every exported commit, ascending.
     pub(super) fn produced_under_epochs(&self) -> Vec<NonZeroU64> {
-        self.epochs.iter().flatten().copied().collect()
+        self.volume
+            .iter()
+            .flat_map(|volume| volume.epochs.iter().copied())
+            .collect()
+    }
+
+    /// The first item the volume did not take, when a bound ended it.
+    pub(super) fn next_position(&self) -> Option<ExportPositionV1> {
+        self.volume.as_ref().and_then(|volume| volume.next)
     }
 }
 
@@ -635,7 +987,6 @@ pub(super) fn open_revision(
     actor: EntityId,
     (key, readable): (GatewayRevisionKeyV1, bool),
     budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
 ) -> BuildResult<ExportRevisionMemberV1> {
     let revision = if readable {
         load_export_revision(port, key)?
@@ -646,7 +997,11 @@ pub(super) fn open_revision(
             present: None,
         }
     };
-    charge_export_revision(budget, &revision, limits)?;
+    // Pinned content never grows, so passing the total is damage.
+    budget.remaining_read_bytes = budget
+        .remaining_read_bytes
+        .checked_sub(export_revision_cost(&revision))
+        .ok_or(ExportBuildErrorV1::Internal)?;
     export_deadline_check(budget.deadline, Instant::now()).map(|()| revision)
 }
 
@@ -659,37 +1014,15 @@ fn require_present(member: &ExportRevisionMemberV1) -> BuildResult<()> {
         .ok_or(ExportBuildErrorV1::Changed)
 }
 
-/// Refuse a member being written once it passes `export_member_bytes`, or
-/// with the finished `total` passes `export_bytes`.
-pub(super) fn export_size_check(
-    total: usize,
-    size: usize,
-    limits: &ExportLimitsV1,
-) -> BuildResult<()> {
-    let past = |maximum| {
-        Err(ExportBuildErrorV1::TooLarge {
-            maximum: subject_export_bound(maximum),
-        })
-    };
-    if size > MAX_EXPORT_MEMBER_BYTES_V1 {
-        past(MAX_EXPORT_MEMBER_BYTES_V1)
-    } else if total.saturating_add(size) > limits.bytes {
-        past(limits.bytes)
-    } else {
-        Ok(())
-    }
-}
-
-/// Add the commit epochs of the local sequences `first ..= last` of
-/// `timeline` to `epochs`.
-pub(super) fn export_call_epochs(
-    binding: &dyn GatewayModeBindingPortV1,
+/// The source of the part of a Timeline that starts at `first`.
+const fn export_timeline_source(
     timeline: TimelineId,
-    (first, last): (u64, u64),
-    epochs: &mut BTreeSet<NonZeroU64>,
-) -> BuildResult<()> {
-    binding
-        .load_commit_epochs(timeline, Seq::from_u64(first), Seq::from_u64(last))
-        .map(|found| epochs.extend(found))
-        .map_err(ExportBuildErrorV1::Binding)
+    first: u64,
+    ensemble: bool,
+) -> ExportDataSourceV1 {
+    if ensemble {
+        ExportDataSourceV1::Ensemble(timeline, first)
+    } else {
+        ExportDataSourceV1::Timeline(timeline, first)
+    }
 }
