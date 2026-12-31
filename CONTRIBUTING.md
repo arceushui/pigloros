@@ -368,7 +368,9 @@ The core checks and their immediate cargo-crap consumer mean:
 5. `coverage` performs one complete `cargo llvm-cov nextest` run. `covgate`
    checks changed production Rust code first from that report, then the same
    report is checked against the full workspace 99% line and 99% region
-   floor. The resulting LCOV is uploaded for the next gate.
+   floor. `scripts/coverage_json_to_lcov.py` derives the LCOV line records from
+   that same report, instead of exporting the profile data a second time, and
+   uploads them for the next gate.
 6. `cargo-crap` consumes that LCOV and a trusted baseline. Existing function
    scores may not regress, and new functions must score at most 30.
 
