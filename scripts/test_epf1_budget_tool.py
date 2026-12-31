@@ -161,9 +161,13 @@ def exp1_member() -> tuple[bytes, dict[str, int]]:
     raise AssertionError("no EXP1 vector has a record")
 
 
-def drop_in(row: int) -> Path:
+def drop_ins(row: int) -> list[Path]:
+    """The drop-ins of the row's mode: Local erasure, then positive registration."""
     prefix = "air-gapped-" if row % 2 == 0 else ""
-    return ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf"
+    return [
+        ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf",
+        LISTS / f"drop-ins/{prefix}positive-registration.conf",
+    ]
 
 
 class FakeHost(tool.Host):
@@ -191,7 +195,9 @@ class FakeHost(tool.Host):
         self.unit = units / tool.SERVICE
         shutil.copyfile(tool.AIR_GAPPED_UNIT if row % 2 == 0 else tool.LOCAL_UNIT, self.unit)
         self.drop_in = units / f"{tool.SERVICE}.d" / "local-erasure.conf"
-        shutil.copyfile(drop_in(row), self.drop_in)
+        registration = self.drop_in.with_name("positive-registration.conf")
+        for source, target in zip(drop_ins(row), (self.drop_in, registration)):
+            shutil.copyfile(source, target)
         self.gateway = FakeGateway(self.store)
         self.state = {
             "ActiveState": "inactive",
@@ -203,7 +209,7 @@ class FakeHost(tool.Host):
             "ExecMainStatus": "0",
             "FragmentPath": str(self.unit),
             "NeedDaemonReload": "no",
-            "DropInPaths": str(self.drop_in),
+            "DropInPaths": f"{self.drop_in} {registration}",
         }
         self.calls: list[str] = []
         self.namespaces: set[int | None] = set()
@@ -379,7 +385,7 @@ class RunTests(Fixture):
         host.state["DropInPaths"] += f" {distribution / '10-default.conf'}"
         record = self.run_row(host, 1)
         self.assertEqual("passed", record["status"], record["failure"])
-        self.assertEqual(2, len(record["identity"]["drop_in_sha256"]))
+        self.assertEqual(3, len(record["identity"]["drop_in_sha256"]))
 
     def assert_failed(self, message: str, change, row: int = 1) -> dict:
         shutil.rmtree(self.base, ignore_errors=True)
@@ -775,11 +781,17 @@ class ListTests(unittest.TestCase):
                     mode = "air-gapped" if tool.air_gapped(int(row)) else "local"
                     unit = tool.AIR_GAPPED_UNIT if mode == "air-gapped" else tool.LOCAL_UNIT
                     paths = [ROOT / path for path in chosen["drop_ins"]]
-                    self.assertEqual([drop_in(int(row))], paths)
-                    for text in (unit.read_text(), paths[0].read_text()):
+                    self.assertEqual(drop_ins(int(row)), paths)
+                    erasure, registration = (path.read_text() for path in paths)
+                    for text in (unit.read_text(), erasure, registration):
                         self.assertIn(f"--profile gateway-mode-{mode}-v1 ", text)
                         self.assertNotIn("fork-", text)
-                    self.assertIn("--require-local-erasure", paths[0].read_text())
+                    self.assertIn("--require-local-erasure", erasure)
+                    # Registration is the one change to the shipped drop-in's command.
+                    command = [line for line in erasure.splitlines() if line.startswith("ExecStart=/")]
+                    self.assertIn(
+                        f"{command[0]} --allow-positive-registration", registration.splitlines()
+                    )
 
     def test_hard_caps_match_the_source(self) -> None:
         source = (ROOT / "crates/pos-conformance/src/shared_primitives.rs").read_text()

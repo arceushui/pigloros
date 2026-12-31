@@ -33,6 +33,21 @@ the workloads need on top of those steps:
 `live.json` and `deterministic.json` start by reading it from the Session.
 Step 4 switches the resident keys on and step 5 records the consent; a run fails without either.
 
+The serve unit of the runs also needs
+[positive registration](../../apps/piglor-gateway/README.md#positive-registration), which the
+shipped units and drop-ins keep off: without it every workload is refused. Each list names the
+drop-in of its row in `drop-ins/`. Install it beside the erasure drop-in, after `save`, and remove
+it when the runs are done:
+
+```bash
+install -o root -g root -m 0644 scripts/epf1_budgets/drop-ins/positive-registration.conf \
+  /etc/systemd/system/piglor-gateway.service.d/positive-registration.conf
+systemctl daemon-reload
+```
+
+On an Air-Gapped VM the file is `drop-ins/air-gapped-positive-registration.conf`, installed under
+the same name.
+
 Prepare from a new first start: a store that has run a workload holds its writes. The trust state
 store stays, and its README step is skipped when it exists.
 
@@ -40,8 +55,8 @@ store stays, and its README step is skipped when it exists.
 
 - The VM has no swap, no other service load and the other VM is shut down; nothing else runs on
   the physical host. The tool checks swap; the rest is the operator's to keep.
-- The installed serve unit is the shipped one of the row's mode, with exactly the erasure drop-in
-  the list names, and `systemctl daemon-reload` has run since either file changed.
+- The installed serve unit is the shipped one of the row's mode, with exactly the drop-ins the list
+  names, and `systemctl daemon-reload` has run since any of these files changed.
 
 ## Runs
 
