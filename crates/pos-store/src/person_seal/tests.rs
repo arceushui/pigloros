@@ -917,6 +917,43 @@ fn the_sqlite_store_reads_the_recorded_owner() -> TestResult {
     )
 }
 
+/// The key of an owned Timeline is its owner's first one, an unowned Timeline
+/// has none, and another gate's permit reads nothing.
+fn reads_the_timeline_key<S: SealingStoreV1>(
+    store: &mut S,
+    read: impl Fn(&S, &HostTimelineReadPermitV1, TimelineId) -> Result<Option<PersonKeyAtV1>, CoreError>,
+) -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let person = EntityId::new();
+    let (owned, _) = owned_root(store, person)?;
+    let unowned = store.create_timeline("clear")?.id();
+    let permit = gate.host_timeline_read_permit();
+    let key = PersonKeyAtV1 { person, epoch: 1 };
+    assert_eq!(read(store, &permit, owned)?, Some(key));
+    assert_eq!(read(store, &permit, unowned)?, None);
+    let other = ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
+    assert!(matches!(
+        read(store, &other, owned),
+        Err(CoreError::ErasureContainmentUnavailable)
+    ));
+    Ok(())
+}
+
+#[test]
+fn the_memory_store_reads_the_timeline_key() -> TestResult {
+    reads_the_timeline_key(&mut MemoryStore::new(), MemoryStore::timeline_person_key)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_store_reads_the_timeline_key() -> TestResult {
+    reads_the_timeline_key(
+        &mut SqliteStore::open_in_memory()?,
+        SqliteStore::timeline_person_key,
+    )
+}
+
 /// The keyed digest and epoch that the test service's key of `person` and
 /// `epoch` answers for `digest`.
 fn test_key_mac(

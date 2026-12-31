@@ -51,9 +51,9 @@ use crate::{
             worker::ConsentStopV1,
         },
         subject_export::{
-            export_manifest_signed, finish_replay_export, is_erased_history, pin_replay_export,
-            world_reducers, ExportBuildV1, ExportKeepV1, ExportLimitsV1, FoldedTimelineV1,
-            OpenedEventsV1, ReplayExportRecordV1, ReplayExportV1, StoredExportV1,
+            before_deadline, export_manifest_signed, finish_replay_export, is_erased_history,
+            pin_replay_export, world_reducers, ExportBuildV1, ExportKeepV1, ExportLimitsV1,
+            FoldedTimelineV1, OpenedEventsV1, ReplayExportRecordV1, ReplayExportV1, StoredExportV1,
             TimelineFoldErrorV1, TimelineFoldV1,
         },
     },
@@ -345,8 +345,16 @@ pub(crate) fn replay_fold_step(
         deadline,
         remaining_read_bytes: fold.read_bytes,
     };
-    let mut may_continue = || Instant::now() < deadline;
-    let stepped = fold.timeline.step(host, &mut budget, &mut may_continue);
+    let mut may_continue = || before_deadline(deadline);
+    // A fold with no time left runs no step, so one whose steps do not move on
+    // still ends at its limit.
+    let stepped = if may_continue() {
+        fold.timeline.step(host, &mut budget, &mut may_continue)
+    } else {
+        Err(TimelineFoldErrorV1::Fold(
+            ExportTimelineResultErrorV1::Stopped,
+        ))
+    };
     fold.read_bytes = budget.remaining_read_bytes;
     fold.time_left = fold.time_left.saturating_sub(started.elapsed());
     let read = match stepped {
@@ -385,7 +393,7 @@ fn refused_fold(
 /// A retry once the fold has no time left.
 pub(crate) fn replay_result(fold: ReplayFoldV1) -> Result<ReplayHistoryStateV1, ReplayStepV1> {
     let end = fold.deadline.min(Instant::now() + fold.time_left);
-    let folded = fold.timeline.finish(|| Instant::now() < end);
+    let folded = fold.timeline.finish(|| before_deadline(end));
     if matches!(folded.result, Err(ExportTimelineResultErrorV1::Stopped)) {
         return Err(ReplayStepV1::Retry);
     }

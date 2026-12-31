@@ -7,8 +7,9 @@ use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
 use pos_core::{
     counterfactual_requests_timeline,
     store::{EventReadBounds, SeqRange},
-    AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
-    CanonicalBytes, EventDraft, Kind, Seq, MAX_AUTHORIZATION_DENIALS_PER_READ,
+    subject_exports_timeline, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
+    AuthorizationOutcomeV1, CanonicalBytes, EventDraft, Kind, Seq,
+    MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::{decode_export_replay_records_v1, ExportEnsembleRowV1};
 use ulid::Ulid;
@@ -1145,6 +1146,65 @@ async fn a_consent_withdrawn_in_the_last_attempt_is_recorded_as_revoked() {
     drop(limited);
     assert_eq!(pauses.load(Ordering::SeqCst), 8);
     assert_eq!(stored_failure(&scene).await, "revoked");
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// The final command reads the trust state again: a successor that revokes the
+/// profile between two steps of the worker is what the result records.
+#[tokio::test]
+async fn a_trust_change_between_the_steps_of_the_worker_is_recorded() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    let pauses = AtomicUsize::new(0);
+    let advance = move || {
+        if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+            let digest = deployment.digest(Row::ReplayLocal);
+            deployment
+                .advance(|successor| revoke_digest(successor, digest))
+                .must();
+        }
+    };
+    pause_between(&mut scene, Arc::new(advance));
+    let marked = handle(&scene.served.gateway, &id).await;
+    assert_eq!(marked, ClaimOutcomeV1::Marked);
+    let done = read(&scene.served.app, &id).await.json();
+    assert_eq!(
+        (&done["state"], &done["verification_outcome"]),
+        (&json!("complete"), &json!("invalid-manifest"))
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A frozen `exports` Timeline, met by the worker's pin of the export, ends
+/// the Replay as deleted.
+#[tokio::test]
+async fn a_replay_of_an_erased_export_is_marked_and_read_as_deleted() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let export = exported(app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(app, "r-1", &body).await);
+    gateway
+        .store
+        .run_on_host(|host| host.freeze_timeline_for_test(subject_exports_timeline()))
+        .await
+        .must()
+        .ok_or("the host froze the exports")
+        .must();
+    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
+    assert_eq!(
+        answer(&read(app, &id).await),
+        (StatusCode::GONE, json!("deleted"))
+    );
     finish(&scene.served).await;
     drop(scene);
 }

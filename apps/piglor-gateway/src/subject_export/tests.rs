@@ -1078,3 +1078,78 @@ async fn a_build_that_ends_early_leaves_no_claim_slot_or_quota_behind() {
     gateway.shutdown().await.must();
     drop(gateway);
 }
+
+/// `gateway` with `root` frozen at its first pause between two commands of a
+/// build.
+fn freezing(gateway: &Gateway, root: TimelineId) -> Gateway {
+    let inner = gateway.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let pauses = AtomicUsize::new(0);
+    gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+                let frozen = inner.store.subject_export_command(move |host| {
+                    host.freeze_timeline_for_test(root);
+                    Ok(())
+                });
+                tokio::task::block_in_place(|| runtime.block_on(frozen))
+                    .must()
+                    .must();
+            }
+        }))
+}
+
+/// A build step that meets a freeze ends its create, page read or member read
+/// as a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_freeze_met_by_a_build_step_ends_its_request_as_a_change() {
+    for request in 0..3 {
+        let directory = tempfile::tempdir().must();
+        let ServedExport { gateway, .. } = served_export(&directory, true).await;
+        let root = owned_export_root(&gateway).await;
+        let admitted = gateway
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .await;
+        let export_id = admitted_export(admitted).must().export_id;
+        let paused = freezing(&gateway, root);
+        let refused = match request {
+            0 => paused
+                .admit_subject_export(consented(&paused).await, "k-2", EVENTS)
+                .await
+                .map(drop),
+            1 => paused
+                .read_subject_export(rooted(&paused).await, export_id, None)
+                .await
+                .map(drop),
+            _ => paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 0)
+                .await
+                .map(drop),
+        };
+        let refused = refused_text(refused);
+        assert_eq!(refused, "Store(ErasureContainmentUnavailable)", "{request}");
+        drop(paused);
+        gateway.shutdown().await.must();
+        drop(gateway);
+    }
+}
+
+/// A member read whose request is gone ends its build and sends nothing.
+#[tokio::test]
+async fn an_abandoned_member_read_sends_nothing() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let admitted = gateway
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+        .await;
+    let export_id = admitted_export(admitted).must().export_id;
+    let abandoned = AtomicBool::new(true);
+    let read = gateway
+        .read_subject_export_member_unless(rooted(&gateway).await, export_id, 0, &abandoned)
+        .await;
+    assert_eq!(refused_text(read), "Store(ErasureContainmentUnavailable)");
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
