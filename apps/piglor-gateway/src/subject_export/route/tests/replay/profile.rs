@@ -59,7 +59,14 @@ async fn refused_as_incompatible(app: &Router, key: &str, body: &Value) {
     );
 }
 
-/// The refused key holds no claim: the served request is admitted under it.
+/// `body` accepting a weaker claim, which a claim of `body` under the same key
+/// would refuse as a conflict.
+fn weaker(body: Value) -> Value {
+    let claim = "exact-authoritative-with-redacted-views";
+    with(body, "minimum_replay_claim", claim)
+}
+
+/// The refused key holds no claim: another served request is admitted under it.
 async fn admitted_under(app: &Router, key: &str, body: &Value) {
     let admitted = replay(app, key, body).await;
     assert_eq!(admitted.status, StatusCode::ACCEPTED, "{}", admitted.json());
@@ -253,7 +260,7 @@ async fn an_expired_trust_policy_makes_a_new_replay_retryable() {
         .must();
     refused_as_unavailable(app, "r-1", &body).await;
     deployment.restore().must();
-    admitted_under(app, "r-1", &body).await;
+    admitted_under(app, "r-1", &weaker(body)).await;
     finish(&scene.served).await;
     drop(scene);
 }
@@ -291,7 +298,7 @@ async fn an_air_gapped_clock_behind_its_mark_makes_a_new_replay_retryable() {
     let mark = replace_high_water(&deployment, 253_370_764_800);
     refused_as_unavailable(app, "r-1", &body).await;
     replace_high_water(&deployment, mark);
-    admitted_under(app, "r-1", &body).await;
+    admitted_under(app, "r-1", &weaker(body)).await;
     finish(&scene.served).await;
     drop(scene);
 }
