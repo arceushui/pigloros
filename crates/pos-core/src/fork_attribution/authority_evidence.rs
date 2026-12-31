@@ -1,10 +1,3 @@
-//! ADR-105 evidence records carried inside `FAE1`.
-//!
-//! `IKR1`/`IKT1` are verification-only projections of a source key record and
-//! tombstone; they never enter local `KeyRegistryStateV1`. `FEE1` carries one
-//! exact #202 Event, and `FTI1` projects the exact #202 `TimelineExport`
-//! metadata. None of these values is creator or publication authority.
-
 use crate::crypto::{CanonicalEmit, CanonicalSink};
 
 use super::{
@@ -19,19 +12,10 @@ use crate::{
     MAX_TIMELINE_EVENT_PAYLOAD_BYTES_V1,
 };
 
-/// Maximum accepted canonical `IKR1` bytes, as carried by `FAE1` field 14.
 pub const MAX_IMPORTED_KEY_RECORD_BYTES_V1: usize = 512;
-/// Maximum accepted canonical `IKT1` bytes, as carried by `FAE1` field 15.
 pub const MAX_IMPORTED_KEY_TOMBSTONE_BYTES_V1: usize = 512;
-/// Maximum accepted canonical `FTI1` bytes, as carried by `FAE1` field 17.
 pub const MAX_FORK_TIMELINE_IMPORT_BYTES_V1: usize = 1_024;
-/// Maximum exact UTF-8 bytes of the optional `FTI1` Timeline name.
 pub const MAX_FORK_TIMELINE_IMPORT_NAME_BYTES_V1: usize = 256;
-/// Largest canonical `FEE1`, per ADR-105 r6 erratum E6.
-///
-/// The sum is the array head (1), marker (5), version (1), a 512-byte
-/// envelope with its 3-byte head, a 16 MiB payload with its 5-byte head, and
-/// a 64-byte signature with its 2-byte head.
 pub const MAX_FORK_EVENT_EVIDENCE_BYTES_V1: usize = 1
     + 5
     + 1
@@ -42,9 +26,6 @@ pub const MAX_FORK_EVENT_EVIDENCE_BYTES_V1: usize = 1
     + 2
     + 64;
 
-/// Verification-only `IKR1` projection of a source `KeyRecordV1`.
-///
-/// It never registers, activates, or authorizes a local key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ImportedKeyRecordV1 {
     identity: KeyIdentityV1,
@@ -53,10 +34,6 @@ pub struct ImportedKeyRecordV1 {
 }
 
 impl ImportedKeyRecordV1 {
-    /// Construct one source attribution-signing key projection.
-    ///
-    /// A `None` material digest means the source key was destroyed.
-    ///
     /// # Errors
     /// Rejects a role other than `SubjectAttributionSigning`, a zero epoch,
     /// or a zero material digest.
@@ -76,8 +53,6 @@ impl ImportedKeyRecordV1 {
         })
     }
 
-    /// Project the exact retained source `KeyRecordV1`.
-    ///
     /// # Errors
     /// Rejects a record without a retained public verification key, or any
     /// identity or digest that [`Self::new`] rejects.
@@ -88,29 +63,21 @@ impl ImportedKeyRecordV1 {
             .and_then(|key| Self::new(record.identity, record.private_material_digest, key))
     }
 
-    /// `IKR1` fields 2–4: the source owner, role, and epoch.
     #[must_use]
     pub const fn identity(&self) -> KeyIdentityV1 {
         self.identity
     }
 
-    /// `IKR1` field 5: the source material digest; `None` when destroyed.
     #[must_use]
     pub const fn private_material_digest(&self) -> Option<Hash> {
         self.private_material_digest
     }
 
-    /// `IKR1` field 6: the retained public verification key.
     #[must_use]
     pub const fn public_verification_key(&self) -> PublicKey {
         self.public_verification_key
     }
 
-    /// Require the source lifecycle shape: a live key has no tombstone, and a
-    /// destroyed key has exactly one tombstone for the same identity.
-    ///
-    /// # Errors
-    /// Returns `FieldMismatch` for any other combination.
     pub(super) fn validate_tombstone(
         &self,
         tombstone: Option<&ImportedKeyTombstoneV1>,
@@ -127,7 +94,6 @@ impl ImportedKeyRecordV1 {
         }
     }
 
-    /// Encode the exact seven-field deterministic-CBOR `IKR1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
@@ -135,16 +101,12 @@ impl ImportedKeyRecordV1 {
         out
     }
 
-    /// Measure these exact canonical bytes without allocating an encoding buffer.
-    ///
     /// # Errors
     /// Returns `LengthOverflow` if checked arithmetic cannot fit the target's `usize`.
     pub fn canonical_cbor_len(&self) -> Result<usize, crate::CanonicalLengthErrorV1> {
         crate::crypto::measure(self)
     }
 
-    /// Decode exact canonical `IKR1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, or noncanonical bytes.
     pub fn from_canonical_cbor(bytes_in: &[u8]) -> Result<Self, Error> {
@@ -162,7 +124,6 @@ impl ImportedKeyRecordV1 {
     }
 }
 
-/// Verification-only `IKT1` projection of a source `KeyTombstoneV1`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ImportedKeyTombstoneV1 {
     identity: KeyIdentityV1,
@@ -172,8 +133,6 @@ pub struct ImportedKeyTombstoneV1 {
 }
 
 impl ImportedKeyTombstoneV1 {
-    /// Construct one source attribution-signing tombstone projection.
-    ///
     /// # Errors
     /// Rejects a role other than `SubjectAttributionSigning`, a zero epoch,
     /// or any zero digest.
@@ -201,8 +160,6 @@ impl ImportedKeyTombstoneV1 {
         })
     }
 
-    /// Project the exact source `KeyTombstoneV1`.
-    ///
     /// # Errors
     /// Rejects any identity or digest that [`Self::new`] rejects.
     pub fn from_tombstone(tombstone: &KeyTombstoneV1) -> Result<Self, Error> {
@@ -214,31 +171,26 @@ impl ImportedKeyTombstoneV1 {
         )
     }
 
-    /// `IKT1` fields 2–4: the destroyed owner, role, and epoch.
     #[must_use]
     pub const fn identity(&self) -> KeyIdentityV1 {
         self.identity
     }
 
-    /// `IKT1` field 5: the destroyed material digest.
     #[must_use]
     pub const fn destroyed_material_digest(&self) -> Hash {
         self.destroyed_material_digest
     }
 
-    /// `IKT1` field 6: the destruction digest.
     #[must_use]
     pub const fn destruction_digest(&self) -> Hash {
         self.destruction_digest
     }
 
-    /// `IKT1` field 7: the deletion receipt.
     #[must_use]
     pub const fn deletion_receipt(&self) -> Hash {
         self.deletion_receipt
     }
 
-    /// Encode the exact eight-field deterministic-CBOR `IKT1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
@@ -246,16 +198,12 @@ impl ImportedKeyTombstoneV1 {
         out
     }
 
-    /// Measure these exact canonical bytes without allocating an encoding buffer.
-    ///
     /// # Errors
     /// Returns `LengthOverflow` if checked arithmetic cannot fit the target's `usize`.
     pub fn canonical_cbor_len(&self) -> Result<usize, crate::CanonicalLengthErrorV1> {
         crate::crypto::measure(self)
     }
 
-    /// Decode exact canonical `IKT1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, or noncanonical bytes.
     pub fn from_canonical_cbor(bytes_in: &[u8]) -> Result<Self, Error> {
@@ -279,11 +227,6 @@ impl ImportedKeyTombstoneV1 {
     }
 }
 
-/// One `FEE1` evidence carrier for an exact #202 child-segment Event.
-///
-/// It is not a new Event signature format: the envelope, payload, and
-/// `TimelineIntegritySigning` signature are carried exactly. Construction
-/// checks only payload binding, never the signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkEventEvidenceV1 {
     envelope: TimelineEventEnvelopeV1,
@@ -292,13 +235,10 @@ pub struct ForkEventEvidenceV1 {
 }
 
 impl ForkEventEvidenceV1 {
-    /// Bind one exact envelope to its exact payload and signature bytes.
-    ///
     /// # Errors
     /// Returns `FieldOutOfBounds` for an oversized payload and
     /// `FieldMismatch` for a payload-hash mismatch or a schema
-    /// version other than 1, which no V1 Event can carry (ADR-105 r6
-    /// erratum E6).
+    /// version other than 1.
     pub fn new(
         envelope: TimelineEventEnvelopeV1,
         payload: CanonicalBytes,
@@ -321,8 +261,6 @@ impl ForkEventEvidenceV1 {
         })
     }
 
-    /// Project one exported, signed, own-segment Event.
-    ///
     /// # Errors
     /// Returns `FieldMismatch` for an Event without its first-commit
     /// envelope context or signature, or whose payload hash disagrees.
@@ -333,25 +271,21 @@ impl ForkEventEvidenceV1 {
         Self::new(envelope, event.payload.clone(), signature)
     }
 
-    /// `FEE1` field 2: the exact ADR-065 Timeline envelope.
     #[must_use]
     pub const fn envelope(&self) -> &TimelineEventEnvelopeV1 {
         &self.envelope
     }
 
-    /// `FEE1` field 3: the exact Event payload.
     #[must_use]
     pub const fn payload(&self) -> &CanonicalBytes {
         &self.payload
     }
 
-    /// `FEE1` field 4: the carried `TimelineIntegritySigning` signature, unverified here.
     #[must_use]
     pub const fn signature(&self) -> Signature {
         self.signature
     }
 
-    /// Encode the exact five-field deterministic-CBOR `FEE1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.payload.len() + 640);
@@ -359,8 +293,6 @@ impl ForkEventEvidenceV1 {
         out
     }
 
-    /// Decode exact canonical `FEE1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, mismatched, or
     /// noncanonical bytes.
@@ -381,7 +313,6 @@ impl ForkEventEvidenceV1 {
         bytes(out, self.signature.as_bytes());
     }
 
-    /// Read one inline `FEE1`; the caller owns the outer canonical check.
     pub(super) fn read(wire: &mut Reader<'_>) -> Result<Self, Error> {
         wire.array(5)?;
         wire.magic("FEE1")?;
@@ -396,10 +327,6 @@ impl ForkEventEvidenceV1 {
         Self::new(envelope, payload, signature)
     }
 
-    /// Require this Event to sit at `local_seq` of the child segment.
-    ///
-    /// Its origin is the child and its origin logical sequence is exactly
-    /// `parent_cut + local_seq`, without overflow.
     fn check_child_position(
         &self,
         fork: &ForkTimelineImportInputV1,
@@ -415,8 +342,6 @@ impl ForkEventEvidenceV1 {
         }
     }
 
-    /// Reconstruct the exported own-segment Event at one already checked
-    /// child-local sequence.
     fn to_child_event(&self, local_seq: u64) -> Event {
         let input = self.envelope.input();
         Event {
@@ -440,34 +365,21 @@ impl ForkEventEvidenceV1 {
     }
 }
 
-/// Construction fields for one `FTI1` child-segment Timeline projection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkTimelineImportInputV1 {
-    /// `FTI1` field 2: the child Fork Timeline ID.
     pub child_timeline_id: TimelineId,
-    /// `FTI1` field 4: transport metadata only; it grants no authority.
     pub name: Option<String>,
-    /// `FTI1` field 5: must equal the trusted parent owner at import; it
-    /// cannot claim ownership.
     pub owner: Option<EntityId>,
-    /// `FTI1` field 6: the parent Timeline ID.
     pub parent_timeline_id: TimelineId,
-    /// `FTI1` field 7: the parent cut.
     pub parent_cut: u64,
-    /// `FTI1` field 8: the child-segment-local `Timeline.head`.
     pub local_head: u64,
-    /// `FTI1` field 9: the parent chain hash at the cut.
     pub parent_chain_hash: Hash,
 }
 
-/// Strict portable `FTI1` bytes: the exact #202 `TimelineExport` metadata of
-/// one `Historical` child segment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkTimelineImportV1(ForkTimelineImportInputV1);
 
 impl ForkTimelineImportV1 {
-    /// Validate one child-segment projection.
-    ///
     /// # Errors
     /// Rejects an oversized name, equal parent and child IDs, or a final
     /// logical head that overflows.
@@ -484,23 +396,16 @@ impl ForkTimelineImportV1 {
         Ok(Self(input))
     }
 
-    /// Return the validated `FTI1` fields.
     #[must_use]
     pub const fn input(&self) -> &ForkTimelineImportInputV1 {
         &self.0
     }
 
-    /// Return `parent_cut + local_head`, which [`Self::new`] proved cannot overflow.
     #[must_use]
     pub const fn final_logical_head(&self) -> u64 {
         self.0.parent_cut + self.0.local_head
     }
 
-    /// Project an exact own-segment #202 export of one `Historical` child.
-    ///
-    /// The projection is accepted only when [`Self::to_timeline_export`]
-    /// reconstructs exactly the same Timeline and Events.
-    ///
     /// # Errors
     /// Returns `FieldMismatch` for a root, missing parent hash,
     /// non-`Historical` mode, unsigned Event, or any Event or head that the
@@ -530,12 +435,6 @@ impl ForkTimelineImportV1 {
         Ok((projection, evidence))
     }
 
-    /// Reconstruct the exact #202 own-segment `TimelineExport`.
-    ///
-    /// Local Event sequences must be exactly `1..=local_head`, each Event's
-    /// origin must be the child, and its origin logical sequence must equal
-    /// `parent_cut + local_seq`.
-    ///
     /// # Errors
     /// Returns `FieldMismatch` for any count, order, origin, or
     /// sequence mismatch.
@@ -547,10 +446,6 @@ impl ForkTimelineImportV1 {
         Ok(self.segment_export(evidence))
     }
 
-    /// Build the #202 own-segment export of `evidence` without re-checking it.
-    ///
-    /// Callers hold evidence that [`Self::validate_segment`] already accepted:
-    /// every `FAE1` envelope proves it when constructed.
     pub(super) fn segment_export(&self, evidence: &[ForkEventEvidenceV1]) -> TimelineExport {
         let value = &self.0;
         let events = evidence
@@ -574,13 +469,6 @@ impl ForkTimelineImportV1 {
         }
     }
 
-    /// Require `evidence` to be exactly this child segment.
-    ///
-    /// There is one Event per local sequence `1..=local_head`, in order, each
-    /// at origin logical sequence `parent_cut + local_seq` on the child.
-    ///
-    /// This rejects underflow, overflow, a zero or noncontiguous local
-    /// sequence, and any other local head.
     pub(super) fn validate_segment(&self, evidence: &[ForkEventEvidenceV1]) -> Result<(), Error> {
         let value = &self.0;
         if evidence.len() as u64 != value.local_head {
@@ -592,7 +480,6 @@ impl ForkTimelineImportV1 {
             .try_for_each(|(item, local_seq)| item.check_child_position(value, local_seq))
     }
 
-    /// Encode the exact ten-field deterministic-CBOR `FTI1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let value = &self.0;
@@ -614,8 +501,6 @@ impl ForkTimelineImportV1 {
         out
     }
 
-    /// Decode exact canonical `FTI1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, non-`Historical`,
     /// or noncanonical bytes.
@@ -645,7 +530,6 @@ impl ForkTimelineImportV1 {
     }
 }
 
-/// The only V1 `FTI1` mode code, `TimelineMode::Historical`.
 const HISTORICAL_MODE: u64 = 0;
 
 fn read_optional_name(wire: &mut Reader<'_>) -> Result<Option<String>, Error> {
@@ -666,7 +550,6 @@ fn read_optional_owner(wire: &mut Reader<'_>) -> Result<Option<EntityId>, Error>
     }
 }
 
-/// Imported key evidence names only the ADR-065 attribution-signing role.
 fn attribution_identity(identity: KeyIdentityV1) -> Result<(), Error> {
     if identity.role == KeyRoleV1::SubjectAttributionSigning && identity.epoch != 0 {
         Ok(())
