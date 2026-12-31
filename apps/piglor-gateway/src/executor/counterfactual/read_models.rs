@@ -33,9 +33,8 @@ use super::{
     host::{scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     records::{
         is_replay_claim, put_digest, put_opt, put_ulid, ClaimRecordV1, ConditionV1,
-        CounterfactualKindV1, EnsembleRequestV1, EnsembleResultRecordV1, FailureV1,
-        MemberResultV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
-        TerminalMarkerV1,
+        CounterfactualKindV1, EnsembleRequestV1, EnsembleResultRecordV1, FailureV1, MemberResultV1,
+        MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
     },
     timelines::CounterfactualTimelinesV1,
     worker::ensemble_state,
