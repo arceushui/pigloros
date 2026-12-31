@@ -1,11 +1,3 @@
-//! The attempts and receipts `LocalErasureDriverV1` drives (ADR-136 §6;
-//! owner decisions Q10 and Q11 of 2026-11-17 on #1431).
-//!
-//! Each value is a pure function of the bundle, the compiled ELP1, the
-//! host-built view and the request's verified progress. The driver submits
-//! what these functions build, and the signer re-derives the same values
-//! before it signs, so the driver cannot choose any of them.
-
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementProvenanceV1,
@@ -22,15 +14,10 @@ use super::freeze::{data_class, LOCAL_FREEZE_POSITION};
 use super::{LOCAL_ERASURE_AUTO_RETRY_MAX_V1, LOCAL_ERASURE_POLICY_REFERENCE_V1};
 use crate::ErasureAuthorityReadViewV1;
 
-/// A component a driver-built receipt input leaves to core, which fills it
-/// from the committed record before the receipt is previewed or admitted.
 const CORE_FILLED: ErasureReferenceV1 = ErasureReferenceV1::from_digest([0; 32]);
 
-/// The retained disclosure of a row that discloses nothing.
 const NO_DISCLOSURE: ErasureReferenceV1 = ErasureReferenceV1::from_digest([0; 32]);
 
-/// Whether the effective acknowledgement inventory of `progress` holds a
-/// positive acknowledgement of `obligation`.
 fn positively_acknowledged(
     progress: &ErasureRecordedProgressV1,
     obligation: ErasureReferenceV1,
@@ -41,14 +28,6 @@ fn positively_acknowledged(
     })
 }
 
-/// Whether the latest attempt of `progress` has a transient negative owner
-/// result (Q10).
-///
-/// The effective inventory holds every acknowledgement of the latest
-/// attempt and only the positive ones of earlier attempts, so each negative
-/// acknowledgement in it is the latest attempt's. The only transient code
-/// the Local executor emits is `ReplicaTimeout`; every other negative is
-/// permanent and never retried automatically.
 fn has_transient_negative(
     view: &dyn ErasureAuthorityReadViewV1,
     progress: &ErasureRecordedProgressV1,
@@ -68,18 +47,6 @@ fn has_transient_negative(
         })
 }
 
-/// The transition rule each acknowledgement class of the compiled ELP1
-/// registers for its target before erasure, and whether its row carries
-/// `CA(ELD1)` as its retained disclosure, `positive` when the row has a
-/// positive acknowledgement; `None` for a class the compiled ELP1 does not
-/// name.
-///
-/// A destroyed key removes the evidence it encrypted; a redacted artifact
-/// or a committed cache generation redacts its views; a purged local replica
-/// and the classes that are always negative preserve the exact claim. An
-/// erased revision keeps its tombstone, so its row retains the structure.
-/// The backup, host-record, gateway-revision and negative timeline-payload
-/// rows disclose their retained class.
 fn class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRuleV1, bool)> {
     match ack_class {
         "key-registry" => Some((ArtifactTransitionRuleV1::Remove, false)),
@@ -96,9 +63,6 @@ fn class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRule
     }
 }
 
-/// The rule of the `timeline-payload` class, `None` for any other class. With
-/// a positive acknowledgement the content is gone and the structure stays, with
-/// nothing to disclose.
 fn payload_class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransitionRuleV1, bool)> {
     (ack_class == "timeline-payload").then_some(if positive {
         (ArtifactTransitionRuleV1::RetainStructure, false)
@@ -107,34 +71,15 @@ fn payload_class_rule(ack_class: &str, positive: bool) -> Option<(ArtifactTransi
     })
 }
 
-/// The rule of the `gateway-revision` class, `None` for any other class.
 fn revision_class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
     (ack_class == "gateway-revision").then_some((ArtifactTransitionRuleV1::RetainStructure, true))
 }
 
-/// Whether attempt `ordinal` is due (owner decision Q10 on #1431): attempt
-/// 0 always; a retry only after a latest attempt with a `transient`
-/// negative, and only up to `auto_retry_max` retries, ordinals 1 to 3.
 const fn attempt_due(ordinal: u64, transient: bool) -> bool {
     ordinal == 0 || (ordinal <= LOCAL_ERASURE_AUTO_RETRY_MAX_V1 && transient)
 }
 
 impl LocalErasureAuthorityV1 {
-    /// The attempt of `erq1` due after the completed attempts of
-    /// `progress`, which has no active attempt, with the ELB1 it pins.
-    ///
-    /// Attempt 0 is always due. A retry is due only after a partial failure
-    /// whose latest attempt has a transient negative, and only up to
-    /// `auto_retry_max` retries, ordinals 1 to 3 (Q10); a permanent
-    /// negative is never retried automatically, and V1 has no manual retry.
-    /// The attempt carries every obligation without a positive
-    /// acknowledgement, the ADR-136 §6 positions, the request's ERAZ1 and
-    /// ELP1, and the bundle current now, which `admit_attempt` requires to
-    /// be retained.
-    ///
-    /// # Errors
-    /// `PolicyConflict` when the positions overflow; otherwise the closed
-    /// encoding error of the attempt or bundle.
     pub(super) fn next_attempt(
         &self,
         view: &dyn ErasureAuthorityReadViewV1,
@@ -200,29 +145,6 @@ impl LocalErasureAuthorityV1 {
             })
     }
 
-    /// The receipt input that closes the active attempt of `progress` once
-    /// every command of `erq1`'s attempt is acknowledged, and its ELD1
-    /// disclosures.
-    ///
-    /// The attempt is complete when every frozen obligation has a positive
-    /// acknowledgement; its receipt then issues at the position its
-    /// executed obligations reach, otherwise a partial failure issues at
-    /// the attempt's deadline (ADR-136 §6). Every frozen obligation is one
-    /// inventory row whose replay claim the #185 `ReplayClaimEvaluatorV1`
-    /// derives (ADR-136 §7): its target registered as a required artifact
-    /// of the request's data class under its class's transition rule
-    /// (`class_rule`), applied when the obligation has a positive
-    /// acknowledgement and retained otherwise, from `Exact`. A row carries
-    /// its command as reason, its acknowledgement evidence and its own
-    /// address as provenance, and, when its class discloses it
-    /// (`class_rule`), `CA(ELD1)` of its class as its retained disclosure.
-    /// Core fills every other field from the committed record.
-    ///
-    /// # Errors
-    /// `PolicyConflict` without an active attempt, `ScopeInvalid` for an
-    /// obligation whose owner the bundle does not name or whose class the
-    /// compiled ELP1 does not name, otherwise the
-    /// closed evaluation or encoding error of a row.
     pub(super) fn receipt_input(
         &self,
         erq1: &ErasureRequestV1,
@@ -261,8 +183,6 @@ impl LocalErasureAuthorityV1 {
             })
     }
 
-    /// The inventory row of one frozen obligation, and its ELD1 bytes when
-    /// it carries one.
     fn inventory_row(
         &self,
         progress: &ErasureRecordedProgressV1,
@@ -294,8 +214,7 @@ impl LocalErasureAuthorityV1 {
                             target.artifact_class,
                             obligation.reference(),
                             data_class,
-                            // `evaluate` reads no key role; only the
-                            // destruction diagnostic weighs key dependencies.
+                            // `evaluate` ignores key role; only destruction diagnostics inspect key dependencies.
                             None,
                             obligation.owner(),
                             ArtifactOptionalityV1::Required,
@@ -344,8 +263,6 @@ impl LocalErasureAuthorityV1 {
     }
 }
 
-/// The receipt input of `rows`, each with its ELD1 bytes, and the distinct
-/// disclosures to retain.
 fn receipt_of(
     rows: Vec<(ErasureInventoryResultV1, Option<Vec<u8>>)>,
     lifecycle: ErasureLifecycleV1,
@@ -435,7 +352,6 @@ mod tests {
         assert!(attempt_due(0, false));
         for ordinal in 1..=LOCAL_ERASURE_AUTO_RETRY_MAX_V1 {
             assert!(attempt_due(ordinal, true), "{ordinal}");
-            // A permanent negative is never retried automatically.
             assert!(!attempt_due(ordinal, false), "{ordinal}");
         }
         assert_eq!(LOCAL_ERASURE_AUTO_RETRY_MAX_V1, 3);

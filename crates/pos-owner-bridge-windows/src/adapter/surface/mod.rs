@@ -495,9 +495,15 @@ impl Surface {
             && self.native.recordless_fault_owners_retained()
     }
 
+    /// Which renderer, if any, an early fault may target.
+    ///
+    /// A listed renderer counts only if it hosts a frame: ending a frameless one
+    /// raises no process failure. Reading that dispatches messages until
+    /// `deadline`, so ask only in a phase that dispatching cannot end.
     #[cfg(test)]
     pub(in crate::adapter) fn early_renderer_presence(
         &self,
+        deadline: std::time::Instant,
     ) -> std::result::Result<crate::RendererPresence, ()> {
         if self.ownership != Ownership::Controller
             || self.close != CloseState::Idle
@@ -514,12 +520,22 @@ impl Surface {
             .ok_or(())
             .and_then(|browser| {
                 self.verify_fault_identity(browser)
-                    .and_then(|()| self.native.early_renderer_presence())
+                    .and_then(|()| match self.native.early_renderer_presence() {
+                        Ok(absent @ crate::RendererPresence::Absent) => Ok(absent),
+                        // Also reached when the plain list holds two renderers.
+                        _ => self.native.loaded_renderer_presence(deadline),
+                    })
                     .and_then(|presence| self.verify_fault_identity(browser).map(|()| presence))
             })
             .ok()
             .filter(|_| !self.events.invalid() && self.events.exited().is_none())
             .ok_or(())
+    }
+
+    /// Whether the navigation has committed: its document has content.
+    #[cfg(test)]
+    pub(in crate::adapter) fn load_committed(&self) -> bool {
+        self.events.content_seen()
     }
 
     #[cfg(test)]

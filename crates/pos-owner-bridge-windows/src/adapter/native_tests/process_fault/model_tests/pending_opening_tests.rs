@@ -69,7 +69,7 @@ fn retire(root: FixtureRoot, fixture: Fixture, model: &Factory) -> TestResult {
         exit(model)?;
     }
     let id = CeremonyId::from_bytes([MODEL_CASE; 16]);
-    let driver = readiness::new_driver(id, Instant::now());
+    let driver = readiness::new_driver(id, fixture.now());
     fixture.retire(driver, Err(ERROR), Some(id));
     root.remove()
 }
