@@ -116,7 +116,7 @@ fn result_measure(measure: &MeasureRequestV1) -> ResultMeasureV1 {
 fn result_condition(
     condition_index: u8,
     condition: &EnsembleConditionPlanV1,
-    measured: usize,
+    measure_count: usize,
     placed: &[PlacedMemberV1<'_>],
 ) -> ResultConditionV1 {
     let members: Vec<_> = placed
@@ -130,7 +130,7 @@ fn result_condition(
     let complete_members = count_of(complete.len());
     let enough = complete_members >= condition.min_complete;
     let measures = (0..)
-        .zip(0..measured)
+        .zip(0..measure_count)
         .map(|(measure_index, position)| {
             let values: Vec<_> = complete
                 .iter()

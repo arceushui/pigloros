@@ -27,7 +27,7 @@ use crate::executor::counterfactual::{
     records::{
         fork_operation, replicate_ensemble_id, ConsentRefsV1, EnsembleContentV1,
         EnsembleForkRequestV1, EnsemblePlanRecordV1, EnsembleRequestV1, EventRefV1, ForkContentV1,
-        ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, ParentCutV1,
+        ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MemberLabelsV1, ParentCutV1,
     },
     worker::ClaimEndV1,
 };

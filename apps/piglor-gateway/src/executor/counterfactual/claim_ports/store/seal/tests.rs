@@ -268,14 +268,15 @@ async fn an_erased_fork_fails_the_measures() -> TestResult {
     let results = [complete(&claim, 0), failed(&claim, 1)];
     append(&gateway, &claim, results).await;
     let child = fork();
-    gateway
+    let opened = gateway
         .store
         .run_on_host(move |host| {
             host.command_sender()
                 .and_then(|mut commands| commands.open_root_timeline(child, "child"))
                 .is_ok()
         })
-        .await?;
+        .await;
+    assert!(matches!(opened, Ok(true)), "{opened:?}");
     freeze(&gateway, child).await;
     let mut sealing = ports(&gateway, &claim);
     assert_eq!(sealing.write_ensemble_result().await, ResultStepV1::Written);

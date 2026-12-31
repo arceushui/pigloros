@@ -1462,7 +1462,7 @@ impl Reader<'_> {
     }
 }
 
-fn put_member_labels(out: &mut Vec<u8>, labels: &MemberLabelsV1) {
+fn put_member_labels(out: &mut Vec<u8>, labels: MemberLabelsV1) {
     cbor::text(out, labels.counterfactual_claim.name());
     cbor::text(out, labels.tier.name());
     cbor::text(out, labels.people_after_cut.name());
@@ -1597,7 +1597,7 @@ impl Wire for MemberResultV1 {
         put_opt(out, self.fork_provenance.as_ref(), |out, provenance| {
             provenance.write(out);
         });
-        put_member_labels(out, &self.labels);
+        put_member_labels(out, self.labels);
         put_opt(out, self.ensemble.as_ref(), |out, ensemble| {
             ensemble.write(out);
         });

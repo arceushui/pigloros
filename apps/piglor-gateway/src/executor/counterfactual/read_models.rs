@@ -910,8 +910,7 @@ fn read_resource(
     }
     let content = intact_content(content, located.entity, &record)?;
     let mode_profile = mode_profile(host, located.seq, record.mode_profile_digest)?;
-    let marked = marker.is_some();
-    let mut results = reported_results(kind, marked, results);
+    let mut results = reported_results(kind, marker.is_some(), results);
     let requested = content.requested;
     let members = content
         .members

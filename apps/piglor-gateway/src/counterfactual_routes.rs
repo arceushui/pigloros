@@ -451,7 +451,12 @@ impl Gateway {
             .map_err(CounterfactualErrorV1::Quota)?;
         self.require_person_counterfactuals()?;
         let (permit, committed) = self
-            .claimed_or_admitted(permit, &acting, idempotency_key, request)
+            .claimed_or_admitted(
+                self.measures_covered(permit, &request).await?,
+                &acting,
+                idempotency_key,
+                request,
+            )
             .await?;
         let preview_id = committed.claim.preview_id;
         let (principal_id, actor) = (acting.principal_id, acting.actor);
@@ -650,7 +655,6 @@ impl Gateway {
         idempotency_key: &str,
         request: CommitRequestV1,
     ) -> Result<(GatewayOperationPermitV1, CommittedClaimV1), CounterfactualErrorV1> {
-        let permit = self.measures_covered(permit, &request).await?;
         let entity = request_entity(
             request.kind(),
             acting.principal_id,

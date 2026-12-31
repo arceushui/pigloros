@@ -1722,7 +1722,7 @@ fn a_request_with_a_measure_matches_its_vector() {
     });
     let payload = unhex(V11_MEASURE_REQUEST);
     assert_eq!(request.to_bytes(), Ok(payload.clone()));
-    assert_eq!(EnsembleRequestV1::from_payload(&payload), Ok(request));
+    assert_eq!(EnsembleRequestV1::from_bytes(&payload), Ok(request));
 }
 
 #[test]
