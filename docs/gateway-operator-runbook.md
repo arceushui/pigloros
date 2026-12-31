@@ -453,6 +453,17 @@ repository. It also needs the tool that signs your erasure bundle, `sign-conform
 both programs must have [resident keys](resident-keys-operator-guide.md): without them the Gateway
 stores no Preference.
 
+As `<previous program>`, build `piglor-gateway` from the commit on `main` that is chosen for the drill,
+`2040b380fd7b49e29c6fec86d463852c8c3b76a1`. It is for the drill only: never install it to serve.
+
+```bash
+git worktree add ../pigloros-drill-previous 2040b380fd7b49e29c6fec86d463852c8c3b76a1
+(cd ../pigloros-drill-previous && cargo build --locked --release --bin piglor-gateway)
+```
+
+The program is then `../pigloros-drill-previous/target/release/piglor-gateway`. `<new program>` is
+the one that you are about to upgrade to.
+
 ```bash
 python3 scripts/drill_gateway_rollback.py <previous program> <new program> <signer tool>
 ```
