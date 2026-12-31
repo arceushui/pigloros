@@ -9,7 +9,7 @@ use crate::{
         records::{
             ClaimRecordV1, ConditionV1, ConsentRefsV1, CounterfactualClaimV1, CounterfactualKindV1,
             EventRefV1, MeasureStatusV1, MemberStateV1, NonHitV1, ParentCutV1, PeopleAfterCutV1,
-            PeopleWithheldV1, ReplayTierV1, RequestedClaimV1, RoomRevisionRefV1, UnavailableV1,
+            PeopleWithheldV1, ReplayTierV1, RequestedClaimV1, ResultMeasureV1, RoomRevisionRefV1, UnavailableV1,
         },
     },
     mode_profile::GatewayModeProfileIdV1,
@@ -77,6 +77,16 @@ const fn stats() -> StatsV1 {
     }
 }
 
+fn measure() -> ResultMeasureV1 {
+    ResultMeasureV1 {
+        state_schema_id: "world.body.v1".to_owned(),
+        entity_id: Ulid::from(1_u128),
+        field: "pos_x".to_owned(),
+        unit: "micrometre".to_owned(),
+        conversion: "measure-micro-v1".to_owned(),
+    }
+}
+
 /// A record whose every optional item is present, with three served models.
 fn record() -> EnsembleResultRecordV1 {
     let distribution = DistributionV1 {
@@ -115,8 +125,8 @@ fn record() -> EnsembleResultRecordV1 {
         served_models: ["model-a", "model-b", "model-c"]
             .map(str::to_owned)
             .to_vec(),
-        measures: Vec::new(),
-        measures_outcome: MeasuresOutcomeV1::Failed("input-deleted".to_owned()),
+        measures: vec![measure()],
+        measures_outcome: MeasuresOutcomeV1::Complete,
         conditions: vec![ResultConditionV1 {
             condition_index: 0,
             label: "base".to_owned(),
@@ -153,11 +163,11 @@ fn record() -> EnsembleResultRecordV1 {
     }
 }
 
-fn rendered() -> Value {
+fn rendered(record: EnsembleResultRecordV1) -> Value {
     ensemble_result_json(&EnsembleResultViewV1 {
         read: EnsembleResultReadV1 {
             resource: resource(),
-            record: record(),
+            record,
         },
         values_shown: true,
     })
@@ -184,7 +194,7 @@ fn with_stats(block: Value) -> Value {
 
 #[test]
 fn a_model_set_is_served_as_the_names_it_indexes() {
-    let result = rendered();
+    let result = rendered(record());
     let measure = &result["conditions"][0]["measures"][0];
     assert_eq!(
         measure["distributions"],
@@ -213,7 +223,7 @@ fn a_model_set_is_served_as_the_names_it_indexes() {
 
 #[test]
 fn every_optional_item_of_a_result_is_served() {
-    let result = rendered();
+    let result = rendered(record());
     assert_eq!(
         result["control_check"],
         json!({
@@ -227,12 +237,28 @@ fn every_optional_item_of_a_result_is_served() {
         result["people_withheld"],
         json!({"count": 2, "from_tick": 3})
     );
-    assert_eq!(
-        result["measures_outcome"],
-        json!({"state": "failed", "code": "input-deleted", "retryable": false})
-    );
+    assert_eq!(result["measures_outcome"], json!({"state": "complete"}));
     assert_eq!(
         result["members"][0]["measures"],
         json!([{"unavailable": "entity-absent"}])
     );
+}
+
+#[test]
+fn a_failed_measures_outcome_serves_no_value_or_statistic() {
+    let mut failed = record();
+    failed.measures_outcome = MeasuresOutcomeV1::Failed("input-deleted".to_owned());
+    for condition in &mut failed.conditions {
+        condition.measures.clear();
+    }
+    for member in &mut failed.members {
+        member.values.clear();
+    }
+    let result = rendered(failed);
+    assert_eq!(
+        result["measures_outcome"],
+        json!({"state": "failed", "code": "input-deleted", "retryable": false})
+    );
+    assert_eq!(result["conditions"][0]["measures"], json!([]));
+    assert_eq!(result["members"][0]["measures"], json!([]));
 }
