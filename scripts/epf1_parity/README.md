@@ -107,10 +107,10 @@ of the recomputed `society` signals, which `expected.json` states too.
 agree on statuses and checked values (retry counts and each row's profile ID and digest aside) and
 prints the erasure answers of both.
 
-`judge` also prints the origin, `run_id` and `started_at` of each record. It passes only on one passed
-record of each host, of this tree's program, of one binary and one origin, with equal content and
-two different machines. Records of one machine pass only when both have the origin `ci`, and
-`judge` then says that they are no host evidence.
+`judge` also prints the origin, `run_id` and `started_at` of each record. It passes only on one
+passed record of each host, of this tree's program, of one binary and one origin, with equal
+content and two different machines. Records of one machine pass only when both have the origin
+`ci`, and `judge` then says that they are no host evidence.
 
 ## Scheduled CI run
 
