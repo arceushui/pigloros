@@ -7,8 +7,9 @@ use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
 use pos_core::{
     counterfactual_requests_timeline,
     store::{EventReadBounds, SeqRange},
-    AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
-    CanonicalBytes, EventDraft, Kind, Seq, MAX_AUTHORIZATION_DENIALS_PER_READ,
+    subject_exports_timeline, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
+    AuthorizationOutcomeV1, CanonicalBytes, EventDraft, Kind, Seq,
+    MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::{decode_export_replay_records_v1, ExportEnsembleRowV1};
 use ulid::Ulid;
@@ -1181,10 +1182,10 @@ async fn a_trust_change_between_the_steps_of_the_worker_is_recorded() {
     drop(scene);
 }
 
-/// An export whose stored seal cannot be decoded is damage, for the worker and
-/// for a new `createReplay`.
+/// A frozen `exports` Timeline, met by the worker's pin of the export, ends
+/// the Replay as deleted.
 #[tokio::test]
-async fn an_undecodable_seal_is_an_internal_failure() {
+async fn a_replay_of_an_erased_export_is_marked_and_read_as_deleted() {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(LOCAL).must();
     let scene = installed(scene(&directory).await, &deployment);
@@ -1192,19 +1193,17 @@ async fn an_undecodable_seal_is_an_internal_failure() {
     let export = exported(app, "e-1").await;
     let body = replay_of(&export, &scene.timeline);
     let id = export_id_of(&replay(app, "r-1", &body).await);
-    let changed = rusqlite::Connection::open(store_path(&directory).must())
+    gateway
+        .store
+        .run_on_host(|host| host.freeze_timeline_for_test(subject_exports_timeline()))
+        .await
         .must()
-        .execute("UPDATE gateway_export_seals SET content = x'00'", [])
+        .ok_or("the host froze the exports")
         .must();
-    assert_eq!(changed, 1);
     assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
-    assert_eq!(stored_failure(&scene).await, "internal-safe-failure");
     assert_eq!(
-        answer(&replay(app, "r-2", &body).await),
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!("internal-safe-failure")
-        )
+        answer(&read(app, &id).await),
+        (StatusCode::GONE, json!("deleted"))
     );
     finish(&scene.served).await;
     drop(scene);

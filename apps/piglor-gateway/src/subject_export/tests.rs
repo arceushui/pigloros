@@ -1122,10 +1122,9 @@ async fn an_abandoned_member_read_sends_nothing() {
         .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
         .await;
     let export_id = admitted_export(admitted).must().export_id;
-    let permit = rooted(&gateway).await;
     let abandoned = AtomicBool::new(true);
     let read = gateway
-        .read_subject_export_member_unless(permit, export_id, 0, &abandoned)
+        .read_subject_export_member_unless(rooted(&gateway).await, export_id, 0, &abandoned)
         .await;
     assert_eq!(refused_text(read), "Store(ErasureContainmentUnavailable)");
     gateway.shutdown().await.must();

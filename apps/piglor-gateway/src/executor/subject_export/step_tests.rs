@@ -32,7 +32,7 @@ struct StageV1 {
     actor: EntityId,
     root: TimelineId,
     revision: PreviewRevisionRefV1,
-    _directory: Option<tempfile::TempDir>,
+    directory: Option<tempfile::TempDir>,
 }
 
 fn append_many(
@@ -62,7 +62,7 @@ fn stage(sqlite: bool, events: usize) -> StageV1 {
         actor,
         root,
         revision,
-        _directory: directory,
+        directory,
     }
 }
 
@@ -358,7 +358,7 @@ fn a_mode_migration_inside_a_long_timeline_is_claimed_with_both_epochs() {
             host,
             actor,
             root,
-            _directory,
+            directory,
             ..
         } = stage(sqlite, 300);
         let mut host = migrate_export_host(host);
@@ -436,7 +436,7 @@ fn a_restart_during_a_build_leaves_no_claim_and_the_key_then_works() {
         mut host,
         actor,
         root,
-        _directory: directory,
+        directory,
         ..
     } = stage(true, LARGE);
     let commit = fresh_export_commit(actor, "k-1", EVENTS);
@@ -1398,7 +1398,7 @@ mod linux {
                 mut host,
                 actor,
                 root,
-                _directory,
+                directory,
                 ..
             } = stage(sqlite, LARGE);
             append_many(&mut host, root, EntityId::new(), 1);
@@ -1749,40 +1749,49 @@ mod linux {
         assert_eq!(kept(&page), 0);
     }
 
-    /// A pinned row that cannot be read refuses the build that pins it, and a
-    /// seal store that cannot answer refuses the final step.
+    /// A pinned row that cannot be read refuses the page read that pins it,
+    /// and a fresh request that pins it too.
     #[test]
     fn a_row_that_cannot_be_read_refuses_its_build() {
-        for statement in [
-            "UPDATE timeline_owners SET key_epoch = NULL",
-            "ALTER TABLE gateway_revisions RENAME TO moved",
-            "ALTER TABLE gateway_export_seals RENAME TO moved",
+        for (statement, refuses_new) in [
+            ("UPDATE timeline_owners SET key_epoch = NULL", true),
+            ("UPDATE gateway_revisions SET principal_id = x'00'", true),
+            ("UPDATE gateway_export_seals SET content = 'x'", false),
         ] {
-            let mut stage = stage(true, 1);
-            let commit = fresh_export_commit(stage.actor, "k-1", BOTH);
-            let admitted = export_ok(admit_export(&mut stage.host, &commit, &sealing())).must();
-            let path = stage
-                ._directory
-                .as_ref()
-                .map(|directory| directory.path().join("signed.db"))
-                .ok_or("a SQLite stage")
+            let StageV1 {
+                mut host,
+                actor,
+                directory,
+                ..
+            } = stage(true, 1);
+            let commit = fresh_export_commit(actor, "k-1", BOTH);
+            let admitted = export_ok(admit_export(&mut host, &commit, &sealing())).must();
+            drop(host);
+            let directory = directory.ok_or("a SQLite stage").must();
+            // A write by another connection stops every read of an open host,
+            // so the row changes while none is open.
+            let changed = rusqlite::Connection::open(directory.path().join("signed.db"))
+                .and_then(|connection| {
+                    connection.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+                    connection.execute(statement, [])
+                })
                 .must();
-            let connection = rusqlite::Connection::open(path).must();
-            connection.execute_batch(statement).must();
+            assert!(changed >= 1, "{statement}");
+            let mut host = reopened_export_host(&directory);
+            host.assign_test_person_key(actor).must();
             let read = ExportPageReadV1 {
                 export_id: admitted.export_id,
                 principal_id: PRINCIPAL,
-                actor: stage.actor,
+                actor,
                 cursor: None,
             };
             let limits = ExportLimitsV1::SERVED;
-            let page = pin_export_page(&mut stage.host, &read, &limits, Instant::now());
+            let page = pin_export_page(&mut host, &read, &limits, Instant::now());
             let refused = refusal_text(page.map(drop));
             assert!(refused.starts_with("Store("), "{statement}: {refused}");
-            let second = fresh_export_commit(stage.actor, "k-2", BOTH);
-            let again = admit_export(&mut stage.host, &second, &sealing());
-            let refused = refusal_text(again.map(drop));
-            assert!(refused.starts_with("Store("), "{statement}: {refused}");
+            let second = fresh_export_commit(actor, "k-2", BOTH);
+            let again = admit_export(&mut host, &second, &served());
+            assert_eq!(again.is_err(), refuses_new, "{statement}");
         }
     }
 

@@ -1525,7 +1525,7 @@ fn an_unfolded_history_repeats_and_an_unreadable_one_is_recorded() {
         ReplayPendingV1::Open(open, _) => {
             ReplayPendingV1::Open(open, ReplayHistoryStateV1::Unreadable)
         }
-        refused => refused,
+        refused @ ReplayPendingV1::Refused(..) => refused,
     };
     let step = finish_replay_run(&mut lab.host, &run, unreadable);
     assert_eq!(recorded(&step), "UnverifiableArtifactsMissing");
