@@ -8,17 +8,18 @@ use std::sync::{
 use pos_core::{
     ActionApprover, ActionRejected, AppendDedupKey, AppendDedupScope, AppendIdentity,
     CanonicalBytes, Capability, CoreError, EntityId, ErasureContainmentGateV1, EventDraft,
-    FactualDependencyErrorV1, Hash, Kind, PipelineAdmissionBasisV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineContractErrorV1, PipelineEvidenceRefV1,
-    PipelineObservationAnchorV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction, RecordedDependencyClassV1,
-    RecordedSetCountsV1, Seq, SeqRange, TimelineId,
+    FactualDependencyErrorV1, FactualNextSegmentV1, FactualSegmentBindingV1, Hash, Kind,
+    PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1,
+    PipelineContractErrorV1, PipelineEvidenceRefV1, PipelineObservationAnchorV1, PipelineOutcomeV1,
+    PipelineReceiptLookupV1, PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction,
+    RecordedDependencyClassV1, RecordedSetCountsV1, Seq, SeqRange, TimelineId,
 };
 use pos_runtime::{
     ActionRejectionOriginV1, ActionSubmissionError, HumanActionAdmissionErrorV1,
     HumanActionAdmissionV1, HumanActionReceiptV1, LocalScheduledAdmissionHostV1, PluginRegistry,
     ScheduledAdmissionStoreV1,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use ulid::Ulid;
 
@@ -80,9 +81,29 @@ impl ActionApprover for CountingApprover {
     }
 }
 
+/// A store whose open segment a test can fill.
+trait Rolling: ScheduledAdmissionStoreV1 {
+    /// Count `counts` more in the open segment of `timeline`.
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1);
+}
+
+impl Rolling for MemoryStore {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        self.fill_factual_set_for_test(timeline, counts);
+    }
+}
+
+impl Rolling for SqliteStore {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        ok(self.fill_factual_set_for_test(timeline, counts));
+    }
+}
+
 struct Harness {
     name: &'static str,
-    store: Box<dyn ScheduledAdmissionStoreV1>,
+    store: Box<dyn Rolling>,
     registry: PluginRegistry,
     approvals: Arc<AtomicUsize>,
     timeline: TimelineId,
@@ -91,10 +112,14 @@ struct Harness {
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn harnesses() -> Vec<Harness> {
-    let stores: Vec<(&'static str, Box<dyn ScheduledAdmissionStoreV1>)> = vec![
+    harnesses_over(vec![
         ("memory", Box::new(MemoryStore::new())),
         ("sqlite", Box::new(ok(SqliteStore::open(":memory:")))),
-    ];
+    ])
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn harnesses_over(stores: Vec<(&'static str, Box<dyn Rolling>)>) -> Vec<Harness> {
     stores
         .into_iter()
         .map(|(name, mut store)| {
@@ -461,11 +486,11 @@ impl pos_core::FactualPrefixReadPortV1 for LostOutcomePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.0.factual_set_counts(timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.0.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -575,11 +600,11 @@ impl pos_core::FactualPrefixReadPortV1 for ForgetfulLookupPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.store.factual_set_counts(timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.store.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -682,11 +707,15 @@ impl pos_core::FactualPrefixReadPortV1 for UnavailablePort {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         _: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        Ok(pos_core::RecordedSetCountsV1::default())
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        Ok(pos_core::FactualNextSegmentV1 {
+            open_counts: pos_core::RecordedSetCountsV1::default(),
+            binding: pos_core::FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -949,8 +978,12 @@ impl pos_core::FactualPrefixReadPortV1 for SetCountsPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.counts)
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        Ok(FactualNextSegmentV1 {
+            open_counts: self.counts,
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1051,5 +1084,43 @@ fn the_submitted_basis_declares_one_human_ingress_node_per_draft() {
             .collect();
         assert_eq!(bound, [(0, 0)], "{name}");
         assert!(dependencies.event_nodes().is_empty(), "{name}");
+    }
+}
+
+/// A human action at the bound opens the next segment; a store without
+/// rollover refuses it before the approver runs.
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_human_action_at_the_bound_rolls_over_or_is_refused() {
+    let without_memory = MemoryStore::new().with_segment_rollover(SegmentRolloverV1::Off);
+    let without_sqlite =
+        ok(SqliteStore::open(":memory:")).with_segment_rollover(SegmentRolloverV1::Off);
+    let refusing = harnesses_over(vec![
+        ("memory without rollover", Box::new(without_memory)),
+        ("sqlite without rollover", Box::new(without_sqlite)),
+    ]);
+    let rolling = harnesses().into_iter().map(|harness| (harness, true));
+    let all = rolling.chain(refusing.into_iter().map(|harness| (harness, false)));
+    for (mut harness, rolls) in all {
+        let name = harness.name;
+        let actor = EntityId::new();
+        ok(admit_with(&mut harness, &proposal(actor, b"walk"), 1, 1, 0));
+        let timeline = harness.timeline;
+        harness.store.fill(timeline, exhausted_counts()[0]);
+
+        let outcome = admit_with(&mut harness, &proposal(actor, b"walk"), 2, 2, 1);
+
+        assert_eq!(outcome.is_ok(), rolls, "{name}");
+        let exhausted = matches!(
+            outcome,
+            Err(HumanActionAdmissionErrorV1::DependencyDeclaration(
+                FactualDependencyErrorV1::SetExhausted
+            ))
+        );
+        assert_eq!(exhausted, !rolls, "{name}");
+        let next = ok(harness.store.next_factual_segment(timeline));
+        assert_eq!(next.binding.index, u64::from(rolls), "{name}");
+        assert_eq!(approvals(&harness), 1 + usize::from(rolls), "{name}");
+        assert_eq!(events(&harness), 1 + usize::from(rolls), "{name}");
     }
 }

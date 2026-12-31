@@ -2321,8 +2321,8 @@ mod tests {
     use pos_core::factual_dependency::BoundFactualNodeV1;
     use pos_core::{
         CanonicalBytes, CoreError, EntityId, FactualFoldCursorV1, FactualFoldWindowV1,
-        FactualHeadV1, Kind, RecordedSetCountsV1, MAX_RECORDED_DEPENDENCY_NODES_V1,
-        MAX_TICK_DEPENDENCY_NODES_V1,
+        FactualHeadV1, FactualNextSegmentV1, Kind, RecordedSetCountsV1,
+        MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
     };
 
     use super::*;
@@ -2529,7 +2529,7 @@ mod tests {
             Ok(self.answered(None))
         }
 
-        fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+        fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
             Self::unused()
         }
 

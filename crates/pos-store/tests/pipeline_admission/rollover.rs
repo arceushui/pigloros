@@ -18,6 +18,9 @@ use tempfile::TempDir;
 use super::*;
 use crate::failing_keys::{fails_whole, KeyedStoreV1};
 
+mod closure;
+mod steps;
+
 /// The fewest recorded nodes that leave no room for one more Tick.
 const FULL_NODES: usize = MAX_RECORDED_DEPENDENCY_NODES_V1 - MAX_TICK_DEPENDENCY_NODES_V1 + 1;
 
@@ -147,7 +150,9 @@ impl Segmented for SqliteBackend {
 /// Fill the open segment until it has no room for one more Tick, less `short`
 /// nodes.
 fn fill<B: Segmented>(backend: &mut B, timeline: TimelineId, short: usize) {
-    let recorded = ok(backend.store().factual_set_counts(timeline)).nodes;
+    let recorded = ok(backend.store().next_factual_segment(timeline))
+        .open_counts
+        .nodes;
     backend.add_nodes(timeline, FULL_NODES - short - recorded);
 }
 
@@ -424,7 +429,7 @@ fn three_boundaries<B: Segmented>() -> FactualSegmentRowsV1 {
         previous = attempt;
     }
     assert_eq!(
-        ok(backend.store().factual_set_counts(timeline)),
+        ok(backend.store().next_factual_segment(timeline)).open_counts,
         nodes_only(1)
     );
     assert_eq!(head_of(backend.store(), timeline), head(4, 4));
@@ -536,7 +541,7 @@ fn erasure_fences_every_segment<B: Segmented>() {
     let completed = fixture.gate.complete_timeline_erasure_for_test(timeline);
     assert_eq!(completed, Ok(ErasureLifecycleV1::Complete));
     assert!(B::held(backend.store(), timeline).is_err());
-    assert!(backend.store().factual_set_counts(timeline).is_err());
+    assert!(backend.store().next_factual_segment(timeline).is_err());
     for erased in [timeline, child] {
         let found = backend.store().nodes_for_committed_events(erased, &seqs);
         assert!(found.is_err());
@@ -585,7 +590,10 @@ fn a_source_two_segments_back<B: Segmented>() {
         edges: record.edges().len(),
         inputs: inputs.sum(),
     };
-    assert_eq!(ok(backend.store().factual_set_counts(timeline)), counts);
+    assert_eq!(
+        ok(backend.store().next_factual_segment(timeline)).open_counts,
+        counts
+    );
 }
 
 #[test]
@@ -774,7 +782,7 @@ fn a_boundary_after_a_human_tick<B: Segmented>(forked: bool) {
     commit_in(&mut backend, &mut model, &second, declaration);
     let third = next(&second, 2);
     let fold = fold_of(backend.store(), timeline, 1);
-    let recorded = ok(backend.store().factual_set_counts(timeline));
+    let recorded = ok(backend.store().next_factual_segment(timeline)).open_counts;
     fill(&mut backend, timeline, 0);
     let counts = RecordedSetCountsV1 {
         nodes: FULL_NODES,
@@ -822,7 +830,8 @@ fn a_fork_takes_only_a_binding_already_on_its_prefix() {
     let bindings = forks.map(|child| backend.0.community_binding_for_test(child));
     assert_eq!(bindings, [None, None, None, None, Some(2), Some(2)]);
     // A bound Fork is counted with its prefix, an unbound one alone.
-    let counts = [earlier, later].map(|child| ok(backend.0.factual_set_counts(child)));
+    let counts =
+        [earlier, later].map(|child| ok(backend.0.next_factual_segment(child)).open_counts);
     assert_eq!(counts, [nodes_only(0), nodes_only(2)]);
 }
 
@@ -855,7 +864,10 @@ fn a_community_bound_timeline_counts_every_segment_and_never_rolls_over() {
     let third = next(&second, 2);
     roll_over(&mut backend, &mut model, &third);
     let one = nodes_only(1);
-    assert_eq!(ok(backend.0.factual_set_counts(timeline)), one);
+    assert_eq!(
+        ok(backend.0.next_factual_segment(timeline)).open_counts,
+        one
+    );
 
     backend.0.bind_community_profile_for_test(timeline);
 
@@ -865,7 +877,10 @@ fn a_community_bound_timeline_counts_every_segment_and_never_rolls_over() {
         nodes: 2 * FULL_NODES + 1,
         ..one
     };
-    assert_eq!(ok(backend.0.factual_set_counts(timeline)), all);
+    assert_eq!(
+        ok(backend.0.next_factual_segment(timeline)).open_counts,
+        all
+    );
     let attempt = next(&third, 3);
     let exhausted = PipelineOutcomeV1::DependencySetExhausted;
     let declaration = human_in(&attempt, model.binding());
@@ -886,7 +901,7 @@ fn a_community_bound_timeline_counts_every_segment_and_never_rolls_over() {
 
     let child = ok(backend.0.fork(timeline, Seq::from_u64(3), "child")).id();
     ok(backend.0.set_pipeline_admission_fence(child, fixture.fence));
-    assert_eq!(ok(backend.0.factual_set_counts(child)), all);
+    assert_eq!(ok(backend.0.next_factual_segment(child)).open_counts, all);
     let attempt = Attempt {
         timeline: child,
         ..attempt

@@ -1095,7 +1095,10 @@ fn sqlite_faults_roll_back_the_complete_batch_and_receipt() {
         assert_eq!(event_count(&faulted, first.timeline), 0);
         assert_eq!(remaining_budget(&faulted, first.timeline), Some(10));
         assert_eq!(head_of(&faulted, first.timeline), head(0, 0));
-        assert_eq!(ok(faulted.factual_set_counts(first.timeline)), empty);
+        assert_eq!(
+            ok(faulted.next_factual_segment(first.timeline)).open_counts,
+            empty
+        );
         drop(faulted);
         execute(&path, "DROP TRIGGER injected_fault;");
     }
@@ -1421,7 +1424,10 @@ fn sqlite_an_exhausted_dependency_set_refuses_both_ingresses_and_commits_nothing
             edges: 0,
             inputs: 0,
         };
-        assert_eq!(ok(store.factual_set_counts(first.timeline)), full);
+        assert_eq!(
+            ok(store.next_factual_segment(first.timeline)).open_counts,
+            full
+        );
     }
 }
 
@@ -1472,7 +1478,7 @@ fn state_of(
 ) -> (FactualHeadV1, RecordedSetCountsV1, usize, Option<u64>) {
     (
         head_of(store, timeline),
-        ok(store.factual_set_counts(timeline)),
+        ok(store.next_factual_segment(timeline)).open_counts,
         event_count(store, timeline),
         remaining_budget(store, timeline),
     )
@@ -1495,7 +1501,11 @@ fn assert_recorded(
         edges: 0,
         inputs: 0,
     };
-    assert_eq!(ok(store.factual_set_counts(timeline)), counts, "{name}");
+    assert_eq!(
+        ok(store.next_factual_segment(timeline)).open_counts,
+        counts,
+        "{name}"
+    );
     let seqs: Vec<Seq> = bound.iter().copied().map(Seq::from_u64).collect();
     let found = ok(store.nodes_for_committed_events(timeline, &seqs));
     assert!(found.iter().all(Option::is_some), "{name}");
@@ -2281,7 +2291,11 @@ fn a_commit_records_nodes_edges_range_and_bindings_with_its_events() {
             edges: 8,
             inputs: 8,
         };
-        assert_eq!(ok(store.factual_set_counts(timeline)), counts, "{name}");
+        assert_eq!(
+            ok(store.next_factual_segment(timeline)).open_counts,
+            counts,
+            "{name}"
+        );
         assert_eq!(head_of(store.as_ref(), timeline), head(2, 6), "{name}");
         let edges = recorded_edges(store.as_ref(), timeline);
         assert!(
@@ -2341,7 +2355,11 @@ fn the_store_refuses_a_malformed_declaration_and_records_nothing() {
             edges: 10,
             inputs: 10,
         };
-        assert_eq!(ok(store.factual_set_counts(timeline)), counts, "{name}");
+        assert_eq!(
+            ok(store.next_factual_segment(timeline)).open_counts,
+            counts,
+            "{name}"
+        );
         let ingress = ok(store.nodes_for_committed_events(timeline, &[Seq::from_u64(4)]));
         let owner = ingress[0].as_ref().map(|node| node.coordinate().owner_id());
         assert_eq!(owner, Some("host.ingress"), "{name}");

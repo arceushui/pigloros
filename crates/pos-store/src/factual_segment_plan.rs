@@ -6,7 +6,7 @@
 //! Tick's record-chain digest.
 
 use pos_core::{
-    ensure_factual_set_headroom, factual_record_chain_digest_v1, CoreError,
+    ensure_factual_set_headroom, factual_record_chain_digest_v1, CoreError, FactualNextSegmentV1,
     FactualSegmentBindingV1, Hash, RecordedSetCountsV1, SegmentFoldBindingV1, SegmentFrontierV1,
     SegmentSealV1, Seq, TimelineId,
 };
@@ -198,5 +198,20 @@ pub(crate) fn plan_segment<P: TickPrefixV1>(
     prefix.open_segment().and_then(|open| {
         let boundary = due_boundary(prefix, timeline, &open);
         boundary.map(|boundary| SegmentPlanV1 { open, boundary })
+    })
+}
+
+/// What the next committing Tick declares, with the counts its record is
+/// taken against.
+pub(crate) fn next_segment<P: TickPrefixV1>(
+    prefix: &P,
+    timeline: TimelineId,
+) -> Result<FactualNextSegmentV1, CoreError> {
+    plan_segment(prefix, timeline).and_then(|plan| {
+        prefix.counts().map(|open_counts| FactualNextSegmentV1 {
+            open_counts,
+            binding: plan.binding(),
+            opens: plan.opens_segment(),
+        })
     })
 }

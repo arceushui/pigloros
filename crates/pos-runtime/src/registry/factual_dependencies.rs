@@ -746,7 +746,7 @@ impl PluginRegistry {
         &self,
         port: &dyn FactualPrefixReadPortV1,
         pending: &mut PendingStep,
-        admission: &ScheduledPassAdmissionV1,
+        (admission, segment): (&ScheduledPassAdmissionV1, FactualSegmentBindingV1),
         anchor: (Seq, Hash),
     ) -> Result<FactualTickDependenciesV1, RuntimeError> {
         let (through, snapshot_digest) = anchor;
@@ -762,7 +762,7 @@ impl PluginRegistry {
             attempt_id: admission.attempt_id,
             evidence_digest: admission.provider_validation.digest(),
             authority_grant: admission.authority_grant,
-            segment: FactualSegmentBindingV1::FIRST,
+            segment,
         };
         let scheduled = self
             .scheduled_shape(pending, lookups, (through, snapshot_digest), fold)

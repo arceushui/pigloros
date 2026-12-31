@@ -1487,6 +1487,7 @@ fn build_counterfactual_parts(
         classification_bundle_digest: policy_digest,
         provenance_digest: serialized_digest(&dependencies),
         frontier_digest: [0; 32],
+        sealed_prefix: false,
     };
     frontier.frontier_digest = serialized_digest(&frontier);
     CounterfactualParts {

@@ -25,9 +25,9 @@ use pos_core::{
     FactualDependencyErrorV1, FactualDriverStepV1, FactualEventRefV1, FactualFoldBindingV1,
     FactualFoldChunkV1, FactualFoldCursorV1, FactualFoldEventV1, FactualFoldLayoutV1,
     FactualFoldRestV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHeadV1, FactualHostOwnerV1,
-    FactualIngressEventV1, FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1,
-    FactualOwnerSourceV1, FactualPrefixReadPortV1, FactualPriorNodeV1, FactualRuleV1,
-    FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualIngressEventV1, FactualInputV1, FactualNextSegmentV1, FactualNodeKeyV1, FactualOutputV1,
+    FactualOwnerIdV1, FactualOwnerSourceV1, FactualPrefixReadPortV1, FactualPriorNodeV1,
+    FactualRuleV1, FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
     FactualTickDependenciesV1, FactualTickShapeV1, Hash, Kind, OutputNodeBindingV1,
     PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineIngressV1,
     PipelineOutcomeV1, PipelineReceiptLookupV1, PurgeOutcome, RecordedDependencyClassV1,
@@ -1286,8 +1286,12 @@ impl FactualPrefixReadPortV1 for FakeStore {
         Ok(self.steps.get(owner.as_str()).cloned())
     }
 
-    fn factual_set_counts(&self, _timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        Ok(self.counts)
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        Ok(FactualNextSegmentV1 {
+            open_counts: self.counts,
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     fn fold_cursor(
@@ -1450,7 +1454,7 @@ fn the_reference_store_resolves_nodes_in_request_order() {
     assert_eq!(step.map(|node| node.coordinate().output_ordinal()), Some(0));
     let unknown = FactualOwnerIdV1::new(OWNER_B.to_owned());
     assert!(ok(store.last_step_node(timeline(), &unknown)).is_none());
-    let counts = ok(store.factual_set_counts(timeline()));
+    let counts = ok(store.next_factual_segment(timeline())).open_counts;
     assert_eq!(counts.nodes, 9);
     assert_eq!(ensure_factual_set_headroom(counts), Ok(()));
 }

@@ -8017,11 +8017,11 @@ mod tests {
             pos_core::FactualPrefixReadPortV1::last_step_node(&self.inner, timeline, owner)
         }
 
-        fn factual_set_counts(
+        fn next_factual_segment(
             &self,
             timeline: TimelineId,
-        ) -> Result<pos_core::RecordedSetCountsV1, CoreError> {
-            pos_core::FactualPrefixReadPortV1::factual_set_counts(&self.inner, timeline)
+        ) -> Result<pos_core::FactualNextSegmentV1, CoreError> {
+            pos_core::FactualPrefixReadPortV1::next_factual_segment(&self.inner, timeline)
         }
 
         fn fold_cursor(
@@ -8269,6 +8269,21 @@ mod tests {
     }
 
     impl pos_core::CounterfactualDependencyReadPortV1 for FaultStoreV1 {
+        fn read_sealed_prefix(
+            &self,
+            timeline: pos_core::TimelineId,
+            through_tick: u64,
+            digests: &[pos_core::Hash],
+        ) -> Result<Option<pos_core::SealedPrefixV1>, pos_core::CounterfactualStoreErrorV1>
+        {
+            pos_core::CounterfactualDependencyReadPortV1::read_sealed_prefix(
+                &self.inner,
+                timeline,
+                through_tick,
+                digests,
+            )
+        }
+
         fn read_dependency_nodes(
             &self,
             request: &pos_core::DependencyPageRequestV1,
@@ -10832,7 +10847,7 @@ mod tests {
         assert!(bound[1].is_none());
         let owner = FactualOwnerIdV1::new(owner_name);
         assert_eq!(store.last_step_node(timeline, &owner)?, Some(step));
-        let counts = store.factual_set_counts(timeline)?;
+        let counts = store.next_factual_segment(timeline)?.open_counts;
         assert_eq!(counts.nodes, 1);
         Ok(())
     }

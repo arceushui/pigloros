@@ -87,6 +87,7 @@ fn frontier() -> TestResult<RecomputationFrontierV1> {
         classification_bundle_digest: [5; 32],
         provenance_digest: [6; 32],
         frontier_digest: [0; 32],
+        sealed_prefix: false,
     }
     .seal()
     .map_err(Into::into)
