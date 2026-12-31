@@ -13,7 +13,6 @@ import contextlib
 import copy
 import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -34,12 +33,6 @@ import test_check_release_table_tree as tree_tests
 ROOT = make.ROOT
 MODES = make.MODES
 TARGET = "x86_64-unknown-linux-gnu"
-# The files of the made-up parity suite.
-SUITE_FILES = {
-    "suite/cases/fork.rs": b"made-up Fork case\n",
-    "suite/cases/ensemble.rs": b"made-up Ensemble case\n",
-    "suite/expected/ordinary.json": b"{}\n",
-}
 MIB = tool.MIB
 TICK_NANOSECONDS = 100_000_000
 KEYS = {"local": "11" * 32, "air-gapped": "22" * 32}
@@ -47,14 +40,6 @@ KEYS = {"local": "11" * 32, "air-gapped": "22" * 32}
 OPEN_CLAIMS = (
     "air_gapped.clock_source",
     "budgets_page.sha256",
-    "parity_suite.source_path",
-    "parity_suite.expected_path",
-    "parity_suite.replay_cases",
-    *(
-        f"claims.rows.{name}.execution_mode.evidence"
-        for name, _, _ in release_table.ROWS
-        if not name.startswith("live-")
-    ),
 )
 FAKE_WRITER = """#!{python}
 import json, sys
@@ -97,9 +82,13 @@ def blob(path: str) -> bytes:
     return (ROOT / path).read_bytes()
 
 
+def suite_paths() -> list[str]:
+    return [path for paths in make.parity.SUITE.values() for path in paths]
+
+
 def copied_paths() -> list[str]:
     """The files of this repository that the generator reads in the source tree."""
-    found = [package_gateway.FAILURE_POLICY, "plugins/society/src/area.rs"]
+    found = [package_gateway.FAILURE_POLICY, "plugins/society/src/area.rs", *suite_paths()]
     found += [unit.relative_to(ROOT).as_posix() for unit in make.UNITS.values()]
     for name in make.WORKLOADS:
         path = f"{make.LISTS}/{name}.json"
@@ -124,11 +113,6 @@ def checkout(directory: Path) -> Path:
     for path in copied_paths():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, repo / path)
-    for path, content in SUITE_FILES.items():
-        (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_bytes(content)
-    (repo / "suite/linked").mkdir()
-    os.symlink("../cases/fork.rs", repo / "suite/linked/fork.rs")
     git("init", "--quiet", repo=repo)
     commit(repo)
     return repo
@@ -161,8 +145,7 @@ def claims() -> dict:
         *make.AREA_SCHEMAS,
         "no-upcasters",
     ]
-    document["parity_suite"]["source_path"] = "suite/cases"
-    document["parity_suite"]["expected_path"] = "suite/expected"
+    document["parity_suite"] = {part: list(paths) for part, paths in make.parity.SUITE.items()}
     return document
 
 
@@ -434,10 +417,6 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual(not name.startswith("live-"), "## Parity suite" in text)
             self.assertEqual(name.startswith("deterministic-"), "## Failure policy" in text)
             self.assertIn(f"Operator public key: `{KEYS[scope]}`", text)
-            self.assertEqual(
-                not name.startswith("live-"),
-                "The fixture set digest is the BLAKE3 of one line" in text,
-            )
         self.assertIn('"timeline_events": 500', dossiers["deterministic-local"])
         self.assertIn(
             package_gateway.blake3((self.base / "closure-manifest").read_bytes()).hex(),
@@ -463,27 +442,68 @@ class GeneratorTests(unittest.TestCase):
             for row in ("deterministic-local", "deterministic-air-gapped"):
                 digest = package_gateway.blake3((self.output / f"{row}.epf1").read_bytes()).hex()
                 self.assertIn(f"EPF1 BLAKE3 of `{row}`: `{digest}`", dossiers[name])
-        self.assertNotIn("suffix_digest", dossiers["replay-local"])
-        self.assertIn("Pass condition: the `RecordedReplay` cases", dossiers["replay-local"])
+        for name in ("deterministic-local", "deterministic-air-gapped"):
+            self.assertIn(
+                "\n\nPass condition: every list of the release parity program that creates a Fork"
+                " or an ensemble reads content equal to the committed expected content, under row 5"
+                " on the Local host and row 6 on the Air-Gapped host, with the row's EPF1 digest"
+                " and, for an ensemble, `replay_claim` `exact`.\n\n",
+                dossiers[name],
+            )
+        for name in ("replay-local", "replay-air-gapped"):
+            self.assertNotIn("suffix_digest", dossiers[name])
+            self.assertIn(
+                "\n\nPass condition, on each host: a `createReplay` of the Timeline that the"
+                " release parity program's list names ends `complete` and `verified-exact` with"
+                " `replay_claim` `exact` and the digest of the one `replay-v1` EPF1, and the"
+                " erasure list gives the answers that ADR-104 D8 names.\n\n",
+                dossiers[name],
+            )
+
+    def suite_named(self, output: Path) -> dict:
+        """The files and digests of the parity suite, which the four dossiers state alike."""
+        found = []
+        for name, _, _ in release_table.ROWS:
+            text = (output / f"{name}.md").read_text()
+            if not name.startswith("live-"):
+                block = text.split("## Parity suite", 1)[1].split("```json\n", 1)[1]
+                found.append(json.loads(block.split("\n```", 1)[0]))
+        self.assertEqual(4, len(found))
+        self.assertEqual([found[0]] * 4, found)
+        return found[0]
 
     def test_the_suite_digests_are_computed_from_the_source_tree(self) -> None:
         self.assertEqual(0, self.generate()[0])
-        lines = "".join(
-            f"{package_gateway.blake3(SUITE_FILES[path]).hex()}  {path}\n"
-            for path in ("suite/cases/ensemble.rs", "suite/cases/fork.rs")
+        expected = {
+            part: {path: package_gateway.blake3(blob(path)).hex() for path in paths}
+            for part, paths in make.parity.SUITE.items()
+        }
+        self.assertEqual(
+            ["expected_content", "program", "request_lists", "setup_script"], sorted(expected)
         )
-        text = self.dossiers()["replay-local"]
-        digest = package_gateway.blake3(lines.encode()).hex()
-        self.assertIn(f"Fixture set digest `{digest}`", text)
-        expected = package_gateway.blake3(SUITE_FILES["suite/expected/ordinary.json"]).hex()
-        self.assertIn(f'"suite/expected/ordinary.json": "{expected}"', text)
-        # One file names one digest.
-        self.inputs["claims"]["parity_suite"]["source_path"] = "suite/cases/fork.rs"
-        one = self.base / "one"
-        self.assertEqual(0, self.generate(one)[0])
-        line = f"{package_gateway.blake3(SUITE_FILES['suite/cases/fork.rs']).hex()}"
-        digest = package_gateway.blake3(f"{line}  suite/cases/fork.rs\n".encode()).hex()
-        self.assertIn(f"Fixture set digest `{digest}`", (one / "replay-local.md").read_text())
+        self.assertEqual(expected, self.suite_named(self.output))
+        # Another content of one file in the reviewed tree gives another digest.
+        changed = self.base / "repo" / make.parity.EXPECTED
+        changed.write_bytes(b"{}\n")
+        second = self.base / "second"
+        self.assertEqual(0, self.generate(second)[0])
+        self.assertEqual(
+            {make.parity.EXPECTED: package_gateway.blake3(b"{}\n").hex()},
+            self.suite_named(second)["expected_content"],
+        )
+
+    def test_a_suite_that_is_not_the_programs_is_refused(self) -> None:
+        for part, paths in make.parity.SUITE.items():
+            for named in ([*paths, "scripts/release_table.py"], [*paths, paths[0]], ["no/such"]):
+                with self.subTest(part=part, named=named):
+                    self.inputs = documents()
+                    self.inputs["claims"]["parity_suite"][part] = named
+                    self.refused(f"claims.parity_suite.{part} does not name the files")
+
+    def test_a_suite_file_that_the_tree_lacks_is_refused(self) -> None:
+        repo = checkout(self.base)
+        (repo / make.parity.EXPECTED).unlink()
+        self.refused(f"{make.parity.EXPECTED} is no file of the source tree")
 
     def test_a_missing_value_is_refused_by_name(self) -> None:
         cases = (
@@ -494,7 +514,7 @@ class GeneratorTests(unittest.TestCase):
             ("claims", ("profiles", "replay", "numeric_rules"),
              "claims.profiles.replay.numeric_rules"),
             ("claims", ("budgets_page", "sha256"), "claims.budgets_page.sha256"),
-            ("claims", ("parity_suite",), "claims.parity_suite.expected_path"),
+            ("claims", ("parity_suite",), "claims.parity_suite.expected_content"),
             ("ceilings", ("ceilings", "4"), "ceilings file.ceilings.4.memory_bytes"),
             ("ceilings", ("inputs", "1", "unit_sha256"), "ceilings file.inputs.1.unit_sha256"),
             ("ceilings", ("binary_sha256",), "ceilings file.binary_sha256"),
@@ -654,12 +674,6 @@ class GeneratorTests(unittest.TestCase):
             (profile("deterministic", "schemas_and_upcasters"), [*areas, "area_a upcaster v1"],
              "states the upcaster 'area_a upcaster v1'"),
             (state(*workload), release_table.BLOCK, "the claims hold the text"),
-            (state("claims", "parity_suite", "source_path"), "no/such/file",
-             "source_path 'no/such/file' is no file or directory"),
-            (state("claims", "parity_suite", "expected_path"), "suite/linked",
-             "expected_path 'suite/linked' is no file or directory"),
-            (state("claims", "parity_suite", "expected_path"), "suite/expected/",
-             "is no file or directory"),
         )
         for change, value, message in cases:
             with self.subTest(message=message):

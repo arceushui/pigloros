@@ -1452,9 +1452,9 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
    commit; `python3 scripts/make_release_table.py template` prints its shape. Claims that hold for
    all six rows are under `claims.shared`, and each row states the others under `claims.rows`. A
    `null`, a `TBD` or a stand-in value is refused. These values are still `null`, so `generate`
-   names them and writes nothing until a reviewed change states them: `air_gapped.clock_source`,
-   `budgets_page.sha256`, the three `parity_suite` values, and the `execution_mode` evidence of the
-   Replay and deterministic rows, which names the parity suite.
+   names them and writes nothing until a reviewed change states them: `air_gapped.clock_source`
+   and `budgets_page.sha256`. `parity_suite` names the files of the
+   [release parity program](../../scripts/epf1_parity/README.md); others are refused.
 2. On each host, with the final unit and drop-ins installed, collect its facts. The hosts are the
    release VMs; the accepted texts do not approve bare hardware yet, though the script also runs
    there. It uses the Python standard library only, so it can be copied to the host alone. It

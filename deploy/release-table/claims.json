@@ -229,7 +229,7 @@
       "replay-local": {
         "execution_mode": {
           "claim": "Local mode: RecordedReplay under the one replay-v1 record.",
-          "evidence": null,
+          "evidence": "scripts/epf1_parity/replay.json, scripts/epf1_parity/erasure.json",
           "limits": "replay-v1 is not usable for Fork or Decision Preview."
         },
         "workload": {
@@ -266,7 +266,7 @@
       "replay-air-gapped": {
         "execution_mode": {
           "claim": "Air-Gapped mode: RecordedReplay under the one replay-v1 record.",
-          "evidence": null,
+          "evidence": "scripts/epf1_parity/replay.json, scripts/epf1_parity/erasure.json",
           "limits": "replay-v1 is not usable for Fork or Decision Preview."
         },
         "workload": {
@@ -303,7 +303,7 @@
       "deterministic-local": {
         "execution_mode": {
           "claim": "Local mode, row 5, paired with deterministic-air-gapped-v1.",
-          "evidence": null,
+          "evidence": "scripts/epf1_parity/fork.json, scripts/epf1_parity/expected.json",
           "limits": "Equality between the two hosts is a pass condition of the qualification run, not a result in this dossier."
         },
         "workload": {
@@ -340,7 +340,7 @@
       "deterministic-air-gapped": {
         "execution_mode": {
           "claim": "Air-Gapped mode, row 6, paired with deterministic-local-v1.",
-          "evidence": null,
+          "evidence": "scripts/epf1_parity/fork.json, scripts/epf1_parity/expected.json",
           "limits": "Equality between the two hosts is a pass condition of the qualification run, not a result in this dossier."
         },
         "workload": {
@@ -382,9 +382,23 @@
     "client_arrangement": "Clients join the Gateway's network namespace: a client unit with `JoinsNamespaceOf=` and `PrivateNetwork=yes`, or a launch inside the namespace with `nsenter`. A browser in a user session cannot join it."
   },
   "parity_suite": {
-    "source_path": null,
-    "expected_path": null,
-    "replay_cases": null
+    "program": [
+      "scripts/epf1_parity_tool.py",
+      "scripts/epf1_budget_tool.py",
+      "scripts/generate_pmf1_golden_vectors.py"
+    ],
+    "request_lists": [
+      "scripts/epf1_parity/fork.json",
+      "scripts/epf1_parity/replay.json",
+      "scripts/epf1_parity/erasure.json"
+    ],
+    "setup_script": [
+      "scripts/epf1_parity/setup-store.sh",
+      "scripts/epf1_budgets/setup-store.sh"
+    ],
+    "expected_content": [
+      "scripts/epf1_parity/expected.json"
+    ]
   },
   "budgets_page": {
     "wiki_version": 5,

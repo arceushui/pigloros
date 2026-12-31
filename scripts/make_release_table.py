@@ -40,6 +40,7 @@ from pathlib import Path
 import check_release_table_tree as tree_check
 import collect_host_facts as host_facts
 import epf1_budget_tool as tool
+import epf1_parity_tool as parity
 import package_gateway
 import release_table
 
@@ -98,8 +99,10 @@ BUDGET_STATEMENTS = (
     "The Gateway does not refuse larger requests because of these budgets.",
 )
 DETERMINISTIC_COMPARISON = (
-    "Pass condition: every suite fixture gives `VerifiedExact` under row 5 on the Local host and"
-    " under row 6 on the Air-Gapped host, and the two runs' authoritative outputs are equal.\n\n"
+    "Pass condition: every list of the release parity program that creates a Fork or an"
+    " ensemble reads content equal to the committed expected content, under row 5 on the Local"
+    " host and row 6 on the Air-Gapped host, with the row's EPF1 digest and, for an ensemble,"
+    " `replay_claim` `exact`.\n\n"
     "Equal, at equal store epochs: the recomputed Events per Tick (types, schema versions,"
     " entities, order and payload bytes), the member's state, last committed Tick and failure,"
     " and `replay_claim`. `counterfactual.checkpoint` Events are left out.\n\n"
@@ -107,12 +110,10 @@ DETERMINISTIC_COMPARISON = (
     " `suffix_digest` among them. Other IDs, digests and wall times may differ."
 )
 REPLAY_COMPARISON = (
-    "Pass condition: the `RecordedReplay` cases give `VerifiedExact` under the one `replay-v1`"
-    " record on each host."
-)
-FIXTURE_SET_RULE = (
-    "The fixture set digest is the BLAKE3 of one line `<BLAKE3 of the file>  <path>` for each"
-    " file at the source path, sorted by path."
+    "Pass condition, on each host: a `createReplay` of the Timeline that the release parity"
+    " program's list names ends `complete` and `verified-exact` with `replay_claim` `exact` and"
+    " the digest of the one `replay-v1` EPF1, and the erasure list gives the answers that"
+    " ADR-104 D8 names."
 )
 
 # The kinds of an input value, with what each accepts.
@@ -201,7 +202,7 @@ CLAIMS_SCHEMA = {
         },
     },
     "air_gapped": {"clock_source": TEXT, "tps1_renewal": TEXT, "client_arrangement": TEXT},
-    "parity_suite": {"source_path": TEXT, "expected_path": TEXT, "replay_cases": TEXT},
+    "parity_suite": dict.fromkeys(parity.SUITE, NAMES),
     "budgets_page": {"wiki_version": NUMBER, "sha256": DIGEST},
 }
 CEILINGS_SCHEMA = {
@@ -563,24 +564,21 @@ def tree_problems(source: SourceTree, inputs: dict, document: bytes) -> list[str
 
 
 def parity_suite(source: SourceTree, stated: dict) -> dict:
-    """The suite's identity: its paths, and the digests of what the tree holds there."""
-    files = {key: source.files(stated[key]) for key in ("source_path", "expected_path")}
+    """The suite's identity: each file the claims name, with the tree's digest of it."""
+    problems = [
+        f"claims.parity_suite.{part} does not name the files of the release parity program:"
+        f" {', '.join(paths)}"
+        for part, paths in parity.SUITE.items()
+        if sorted(stated[part]) != sorted(paths)
+    ]
+    refuse_any(problems)
+    files = {path: source.files(path) for paths in stated.values() for path in paths}
     refuse_any(
-        [
-            f"claims.parity_suite.{key} {stated[key]!r} is no file or directory of the source tree"
-            for key, found in files.items()
-            if not found
-        ]
-    )
-    lines = "".join(
-        f"{package_gateway.blake3(content).hex()}  {path}\n" for path, content in files["source_path"]
+        [f"{path} is no file of the source tree" for path, found in files.items() if not found]
     )
     return {
-        **stated,
-        "fixture_set_digest": package_gateway.blake3(lines.encode("utf-8")).hex(),
-        "expected_digests": {
-            path: package_gateway.blake3(content).hex() for path, content in files["expected_path"]
-        },
+        part: {path: package_gateway.blake3(files[path][0][1]).hex() for path in paths}
+        for part, paths in stated.items()
     }
 
 
@@ -755,19 +753,14 @@ def evidence_section(context: dict, profile_id: str) -> list[str]:
     ]
     sections = [
         "## Parity suite",
+        "BLAKE3 of each file of the release parity program in the reviewed tree:\n\n"
+        f"{block_json(suite)}",
         bullets(
             (
-                f"Source path `{suite['source_path']}` in the reviewed tree",
-                f"Fixture set digest `{suite['fixture_set_digest']}`",
-                FIXTURE_SET_RULE,
-                f"Expected content path `{suite['expected_path']}` in the reviewed tree",
                 *compared,
-                f"Replay cases: {suite['replay_cases']}",
                 "Run on the final candidate on both hosts; its results are not in this dossier.",
             )
         ),
-        "BLAKE3 of each expected content file:\n\n"
-        f"{block_json(suite['expected_digests'])}",
         DETERMINISTIC_COMPARISON if deterministic else REPLAY_COMPARISON,
     ]
     if deterministic:
