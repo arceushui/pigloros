@@ -107,16 +107,14 @@
    "id": "missing-artifact-replay",
    "peer": "stand-in",
    "clients": [
-    "command-line"
+    "command-line",
+    "web"
    ],
    "modes": [
     "local",
     "air-gapped"
    ],
-   "stand_in_reason": "the client test hosts install no replay-v1 profile, so a real Gateway there refuses the Replay before it looks for any file",
-   "not_met": {
-    "web": "the web client has no Replay view: its Finish view says that Replay is not available yet, so it cannot ask for one"
-   }
+   "stand_in_reason": "the client test hosts install no replay-v1 profile, so a real Gateway there refuses the Replay before it looks for any file"
   }
  ],
  "limitations": [
