@@ -442,8 +442,7 @@ fn sqlite_a_fault_inside_the_boundary_commit_leaves_no_seal_frontier_or_tick() {
         "events",
     ] {
         execute(&backend.path, &insert_fault(table));
-        // A store opened after the fault was installed, with no gate that the
-        // other connection's write would already refuse.
+        // Another connection's write makes an open store refuse every call.
         backend.store = open_file(&backend.path, &clock);
         let basis = basis_declaring(&attempt, declaration.clone());
         let refused = error_text(backend.store.admit_pipeline_batch(&basis));
@@ -456,6 +455,7 @@ fn sqlite_a_fault_inside_the_boundary_commit_leaves_no_seal_frontier_or_tick() {
         execute(&backend.path, "DROP TRIGGER injected_fault;");
     }
 
+    backend.store = open_file(&backend.path, &clock);
     model.open(&boundary.0, boundary.1);
     commit_in(&mut backend, &mut model, &attempt, declaration);
 }

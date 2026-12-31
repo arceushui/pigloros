@@ -355,8 +355,20 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
         cohort.authority_request_digest
     );
     assert_eq!(domain.store.logical_head(target())?, pos_core::Seq::ZERO);
-    // The commit bound T to the profile from the Tick after its head.
-    assert_eq!(domain.store.community_binding_for_test(target()), Some(0));
+    Ok(())
+}
+
+#[test]
+fn the_commit_binds_the_timeline_from_the_tick_after_its_head() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+
+    case.initialize(&profile, OPERATION)??;
+
+    let store = &case.domain.world.domain.store;
+    assert_eq!(store.community_binding_for_test(target()), Some(0));
     Ok(())
 }
 
