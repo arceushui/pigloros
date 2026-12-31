@@ -74,7 +74,7 @@ async function collect(ctx, id, left) {
   // Member 0 is read last, so an erasure between any two reads shows in it.
   for (const index of [...listed.filter((each) => each !== 0), 0]) {
     const answer = await ctx.read(requests.exportMember(id, index));
-    const bytes = answer.ok && !left() ? new Uint8Array(await answer.data.arrayBuffer()) : null;
+    const bytes = answer.ok ? new Uint8Array(await answer.data.arrayBuffer()) : null;
     // The view may have gone while the answer or its bytes were read.
     if (left()) {
       return { left: true };
