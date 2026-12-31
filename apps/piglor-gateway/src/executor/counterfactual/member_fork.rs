@@ -38,6 +38,16 @@ pub struct PreForkInputsV1 {
     pub installed: PluginComposition,
     /// The composition of the registry built for the Fork.
     pub built: PluginComposition,
+    /// Whether the member's execution profile admits every model of `built`.
+    pub models_admitted: bool,
+}
+
+impl PreForkInputsV1 {
+    /// Whether the Fork's composition is the installed one and every model in
+    /// it is admitted.
+    fn unchanged(&self) -> bool {
+        self.installed == self.built && self.models_admitted
+    }
 }
 
 /// A member whose Fork Timeline exists.
@@ -74,8 +84,9 @@ fn create_fork(
 /// no check sees the Fork without it.
 ///
 /// # Errors
-/// The refusal of the plan rebuild, which answers a structural composition
-/// that differs as `incompatible-profile`, then the host's refusal of the Fork
+/// The refusal of the plan rebuild, which answers a composition that differs,
+/// in structure or models, or holds a model the profile does not admit as
+/// `incompatible-profile`, then the host's refusal of the Fork
 /// Timeline. A refused rebuild writes nothing.
 pub fn fork_member(
     host: &mut ErasureExecutionHostV1,
@@ -84,12 +95,9 @@ pub fn fork_member(
     member: u8,
     inputs: PreForkInputsV1,
 ) -> Result<ForkedMemberV1, ForkRefusalV1> {
-    let PreForkInputsV1 {
-        admission,
-        installed,
-        built,
-    } = inputs;
-    let rebuilt = rebuild_member_plan(host, claim, member, admission, installed == built)
+    let unchanged = inputs.unchanged();
+    let PreForkInputsV1 { admission, .. } = inputs;
+    let rebuilt = rebuild_member_plan(host, claim, member, admission, unchanged)
         .map_err(PlanRebuildErrorV1::fork_refusal)?;
     let mut set = timelines.write().unwrap_or_else(PoisonError::into_inner);
     let timeline_id = create_fork(host, claim, member).map_err(ForkRefusalV1::Create)?;
@@ -117,16 +125,12 @@ pub fn resume_fork(
     at: ForkGenerationV1,
     inputs: PreForkInputsV1,
 ) -> Result<ForkedMemberV1, ResumeRefusalV1> {
-    let PreForkInputsV1 {
-        admission,
-        installed,
-        built,
-    } = inputs;
+    let unchanged = inputs.unchanged();
+    let PreForkInputsV1 { admission, .. } = inputs;
     timelines
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert_member(claim.claim_event_id, member, at.fork);
-    let unchanged = installed == built;
     rebuild_committed_member_plan(host, claim, member, at, admission, unchanged).map(|rebuilt| {
         ForkedMemberV1 {
             timeline_id: at.fork,

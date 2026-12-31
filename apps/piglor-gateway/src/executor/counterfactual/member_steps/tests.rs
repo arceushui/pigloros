@@ -113,6 +113,10 @@ impl Driver for TestDriver {
         };
         Ok(StepOutput::declared(delivered, vec![output]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn participant() -> EntityId {
@@ -233,6 +237,7 @@ impl Lab {
             admission,
             installed: composition(None),
             built: composition(None),
+            models_admitted: true,
         };
         let timelines = RwLock::default();
         let host = &mut fixture.sources.host;

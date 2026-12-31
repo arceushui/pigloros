@@ -286,6 +286,11 @@ impl Driver for ProbeDriver {
             CanonicalBytes::from_vec(self.payload.clone()),
         )]))
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// Counts the Events of each entity.
