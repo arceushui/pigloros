@@ -13,11 +13,17 @@ use super::{
     claim_run::{ClaimInputV1, WriteRefusalV1},
     commit::{read_actor_root, GatewayInterventionValuesV1, InterventionValuesErrorV1},
     host::{append_terminal_marker, RequestsErrorV1},
-    records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1},
+    records::{
+        replicate_ensemble_id, ClaimRecordV1, CounterfactualKindV1, EnsembleRefV1,
+        EnsembleResultRecordV1, MemberResultV1, TerminalMarkerV1,
+    },
 };
 
 /// The reserved Event type of a member result record.
 pub const RESULT_EVENT_TYPE: &str = "gateway.counterfactual.result.v1";
+
+/// The reserved Event type of an Ensemble result record.
+pub const ENSEMBLE_RESULT_EVENT_TYPE: &str = "gateway.counterfactual.ensemble-result.v1";
 
 /// One stored claim whose records a run reads and writes.
 #[derive(Clone, Copy, Debug)]
@@ -200,24 +206,48 @@ fn append_result_event(
     result: &MemberResultV1,
     max_events: u64,
 ) -> Result<(), WriteRefusalV1> {
-    let root = root_of(claim);
     result
         .to_payload()
         .map_err(|_| WriteRefusalV1::Refused)
-        .and_then(|payload| {
-            let mut draft = EventDraft::new(
-                claim.entity,
-                Kind::new(RESULT_EVENT_TYPE),
-                CanonicalBytes::from_vec(payload),
-            );
-            draft.causation_id = Some(EventId::from_ulid(claim.claim_event_id));
-            host.command_sender()
-                .and_then(|mut commands| {
-                    commands.append_bounded(root, std::slice::from_ref(&draft), max_events)
-                })
-                .map_err(refusal_of)
+        .and_then(|payload| append_record(host, claim, RESULT_EVENT_TYPE, payload, max_events))
+}
+
+/// Append one record of the claim to its actor root.
+fn append_record(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    event_type: &str,
+    payload: Vec<u8>,
+    max_events: u64,
+) -> Result<(), WriteRefusalV1> {
+    let root = root_of(claim);
+    let mut draft = EventDraft::new(
+        claim.entity,
+        Kind::new(event_type),
+        CanonicalBytes::from_vec(payload),
+    );
+    draft.causation_id = Some(EventId::from_ulid(claim.claim_event_id));
+    host.command_sender()
+        .and_then(|mut commands| {
+            commands.append_bounded(root, std::slice::from_ref(&draft), max_events)
         })
+        .map_err(refusal_of)
         .and_then(|appended| appended.map(drop).ok_or(WriteRefusalV1::Refused))
+}
+
+/// `result` with its member's place in the claim's Ensemble, which a single
+/// Fork has none of. Each condition has one member, whose ordinal is its
+/// condition index.
+fn placed(claim: ClaimRefV1<'_>, result: &MemberResultV1) -> MemberResultV1 {
+    let ensemble = (claim.record.kind == CounterfactualKindV1::Ensemble).then(|| EnsembleRefV1 {
+        replicate_ensemble_id: replicate_ensemble_id(claim.entity.inner()),
+        condition_index: result.member,
+        replicate_index: 0,
+    });
+    MemberResultV1 {
+        ensemble,
+        ..result.clone()
+    }
 }
 
 /// Append a member's result to the actor root unless the member has one.
@@ -238,8 +268,75 @@ pub fn append_member_result(
         if written.iter().any(|other| other.member == result.member) {
             Ok(false)
         } else {
-            append_result_event(host, claim, result, max_events).map(|()| true)
+            append_result_event(host, claim, &placed(claim, result), max_events).map(|()| true)
         }
+    })
+}
+
+/// The result record of the claim's Ensemble among the actor root's Events,
+/// if it has one.
+///
+/// # Errors
+/// [`WriteRefusalV1::Refused`] for a record that is corrupt, is not bound to
+/// the claim or is not the only one.
+pub fn ensemble_result_of(
+    events: &[Event],
+    claim: ClaimRefV1<'_>,
+) -> Result<Option<EnsembleResultRecordV1>, WriteRefusalV1> {
+    let cause = EventId::from_ulid(claim.claim_event_id);
+    let mut found = events.iter().filter(|event| {
+        event.event_type.as_str() == ENSEMBLE_RESULT_EVENT_TYPE
+            && (event.entity == claim.entity || event.causation_id == Some(cause))
+    });
+    match (found.next(), found.next()) {
+        (None, _) => Ok(None),
+        (Some(event), None) => EnsembleResultRecordV1::from_payload(event.payload.as_slice())
+            .ok()
+            .filter(|record| {
+                event.entity == claim.entity
+                    && event.causation_id == Some(cause)
+                    && record.claim_event_id == claim.claim_event_id
+            })
+            .map(Some)
+            .ok_or(WriteRefusalV1::Refused),
+        (Some(_), Some(_)) => Err(WriteRefusalV1::Refused),
+    }
+}
+
+/// The stored result record of the claim's Ensemble, if it has one.
+///
+/// # Errors
+/// The refusal of the read, and those of [`ensemble_result_of`].
+pub fn read_ensemble_result_record(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+) -> Result<Option<EnsembleResultRecordV1>, WriteRefusalV1> {
+    root_events(host, root_of(claim)).and_then(|events| ensemble_result_of(&events, claim))
+}
+
+/// Append the Ensemble's result record unless the claim has one.
+///
+/// `max_events` is the most Events the actor root may hold after the append.
+///
+/// # Errors
+/// The refusal of the read or the append; a corrupt record, a record outside
+/// its bounds and a full actor root are refused.
+pub fn append_ensemble_result(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    record: &EnsembleResultRecordV1,
+    max_events: u64,
+) -> Result<(), WriteRefusalV1> {
+    read_ensemble_result_record(host, claim).and_then(|written| {
+        if written.is_some() {
+            return Ok(());
+        }
+        record
+            .to_payload()
+            .map_err(|_| WriteRefusalV1::Refused)
+            .and_then(|payload| {
+                append_record(host, claim, ENSEMBLE_RESULT_EVENT_TYPE, payload, max_events)
+            })
     })
 }
 

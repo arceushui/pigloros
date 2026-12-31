@@ -9,5 +9,6 @@ mod paging;
 mod plan;
 mod refusals;
 mod resource;
+mod result;
 mod unit;
 mod worst;
