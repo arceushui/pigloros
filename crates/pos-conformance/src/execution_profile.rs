@@ -222,15 +222,9 @@ fn validate_profile_fields(
     {
         return Err(invalid_bounds);
     }
-    let environments: Vec<&String> = profile
-        .architecture_rules
-        .iter()
-        .filter(|rule| rule.starts_with(MODEL_ENVIRONMENT_RULE_PREFIX))
-        .collect();
     if !strictly_ordered(&profile.reproducibility_classes)
-        || !strictly_ordered(&environments)
         || !strictly_ordered(&profile.capabilities_and_network.capability_ids)
-        || !unique_values(&profile.architecture_rules)
+        || !canonical_architecture_rules(&profile.architecture_rules)
         || !unique_values(&profile.numeric_rules)
         || !unique_values(&profile.scheduler_driver_order)
         || !unique_values(&profile.schemas_and_upcasters)
@@ -241,6 +235,15 @@ fn validate_profile_fields(
     } else {
         Ok(())
     }
+}
+
+/// Unique rules, with the model environment rules in ascending order.
+fn canonical_architecture_rules(rules: &[String]) -> bool {
+    let environments: Vec<&String> = rules
+        .iter()
+        .filter(|rule| rule.starts_with(MODEL_ENVIRONMENT_RULE_PREFIX))
+        .collect();
+    unique_values(rules) && strictly_ordered(&environments)
 }
 
 fn valid_identifier_list(values: &[String]) -> bool {

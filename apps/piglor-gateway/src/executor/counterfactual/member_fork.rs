@@ -42,6 +42,14 @@ pub struct PreForkInputsV1 {
     pub models_admitted: bool,
 }
 
+impl PreForkInputsV1 {
+    /// Whether the Fork's composition is the installed one and every model in
+    /// it is admitted.
+    fn unchanged(&self) -> bool {
+        self.installed == self.built && self.models_admitted
+    }
+}
+
 /// A member whose Fork Timeline exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkedMemberV1 {
@@ -87,13 +95,8 @@ pub fn fork_member(
     member: u8,
     inputs: PreForkInputsV1,
 ) -> Result<ForkedMemberV1, ForkRefusalV1> {
-    let PreForkInputsV1 {
-        admission,
-        installed,
-        built,
-        models_admitted,
-    } = inputs;
-    let unchanged = installed == built && models_admitted;
+    let unchanged = inputs.unchanged();
+    let PreForkInputsV1 { admission, .. } = inputs;
     let rebuilt = rebuild_member_plan(host, claim, member, admission, unchanged)
         .map_err(PlanRebuildErrorV1::fork_refusal)?;
     let mut set = timelines.write().unwrap_or_else(PoisonError::into_inner);
@@ -122,17 +125,12 @@ pub fn resume_fork(
     at: ForkGenerationV1,
     inputs: PreForkInputsV1,
 ) -> Result<ForkedMemberV1, ResumeRefusalV1> {
-    let PreForkInputsV1 {
-        admission,
-        installed,
-        built,
-        models_admitted,
-    } = inputs;
+    let unchanged = inputs.unchanged();
+    let PreForkInputsV1 { admission, .. } = inputs;
     timelines
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert_member(claim.claim_event_id, member, at.fork);
-    let unchanged = installed == built && models_admitted;
     rebuild_committed_member_plan(host, claim, member, at, admission, unchanged).map(|rebuilt| {
         ForkedMemberV1 {
             timeline_id: at.fork,
