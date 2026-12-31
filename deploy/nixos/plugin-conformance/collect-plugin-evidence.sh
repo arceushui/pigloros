@@ -46,26 +46,36 @@ record_failure_diagnostics() {
       | { grep -F 'pigloros-provider-' || true; } | tail -n 20
     journalctl --boot --since="@${_active_since}" --no-pager --output=short-monotonic \
       --unit="${runtime_units}" | tail -n 60
-    tail -n 20 "${out}/selector-${_active_mode}.stderr" || true
+    local name
+    for name in stage selector evaluator; do
+      tail -n 20 "${out}/${name}-${_active_mode}.stderr" || true
+    done
   } >"${out}/failure-diagnostics" 2>&1
 }
 
 # Waits for the runtime's reconciliation outcome. It fails as soon as the runtime reports a
 # failure or is gone; the unit's start timeout bounds a runtime that does neither.
 wait_for_reconciliation() {
-  local active log
+  local active log listed
   while true; do
     # Liveness is read first, so a line written just before an exit is still seen.
-    active="$(systemctl list-units --type=service --state=active --no-legend --plain "${runtime_units}")"
-    log="$(journalctl --boot --since="@${_active_since}" --no-pager --output=cat \
-      --unit="${runtime_units}" 2>/dev/null || true)"
-    if grep -q '^pos-sandboxd: restart reconciliation finished' <<<"${log}"; then
-      return 0
+    listed=1
+    active="$(systemctl list-units --type=service --state=active --no-legend --plain "${runtime_units}")" \
+      || listed=0
+    if log="$(journalctl --boot --since="@${_active_since}" --no-pager --output=cat \
+      --unit="${runtime_units}" 2>/dev/null)"; then
+      if grep -q '^pos-sandboxd: restart reconciliation finished' <<<"${log}"; then
+        return 0
+      fi
+      if grep -Eq '^pos-sandboxd: restart reconciliation (failed|could not start)' <<<"${log}"; then
+        return 1
+      fi
+      # A failed listing does not say the runtime is gone.
+      if ((listed)) && [[ -z ${active} ]]; then
+        return 1
+      fi
     fi
-    if grep -Eq '^pos-sandboxd: restart reconciliation (failed|could not start)' <<<"${log}"; then
-      return 1
-    fi
-    if [[ -z ${active} ]] || ! kill -0 "${_active_selector_pid}" 2>/dev/null; then
+    if ! kill -0 "${_active_selector_pid}" 2>/dev/null; then
       return 1
     fi
     sleep 0.5
