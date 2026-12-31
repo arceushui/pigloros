@@ -1212,14 +1212,17 @@ mod linux {
         Ok(steps)
     }
 
-    /// The fold steps of a new export of `stage` under `key`, its Timelines
-    /// with a record and their Event counts, and those skipped. `before` runs
-    /// ahead of each fold step, and with nothing before the final step.
+    /// The fold steps of one export, its Timelines with a record and their
+    /// Event counts, and those skipped.
+    type FoldedRecords = (usize, Vec<(TimelineId, u64)>, Vec<ExportSkippedTimelineV1>);
+
+    /// A new export of `stage` under `key`. `before` runs ahead of each fold
+    /// step, and with nothing before the final step.
     fn folded_with(
         stage: &mut StageV1,
         key: &str,
         before: &mut dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>),
-    ) -> ExportResult<(usize, Vec<(TimelineId, u64)>, Vec<ExportSkippedTimelineV1>)> {
+    ) -> ExportResult<FoldedRecords> {
         let commit = fresh_export_commit(stage.actor, key, EVENTS);
         let admission = ExportAdmissionV1 {
             limits: ExportLimitsV1 {
