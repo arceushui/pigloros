@@ -148,6 +148,15 @@ export const REPLAY_CLAIMS = {
   "incompatible-profile": "incompatible profile",
 };
 
+export const VERIFICATION = {
+  "verified-exact": "reproduced exactly.",
+  diverged: "not reproduced: the Replay gave different results.",
+  "invalid-manifest": "not verified: nothing was run, because the export's manifest was not accepted.",
+  "unverifiable-artifacts-missing": "not verified: parts are missing.",
+  "incompatible-profile": "not verified: the profile is incompatible.",
+  "resource-limit-exceeded": "not verified: a limit was reached.",
+};
+
 export const WITHHELD = {
   unknown: "unknown",
   unauthorized: "you may not see it",

@@ -475,15 +475,26 @@ jobs:
     if: *preflight-stage-if
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Nothing here is debugged, and debug info enlarges the cache entry and
+      # slows the cold build. Panic messages keep their location.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: feature-matrix
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # An inexact restore keeps up to a week of old dependency builds, which
+      # main would save again. PRs keep them; main's entry is built clean.
+      - &build-saved-cache-from-clean-target
+        name: Build the saved cache entry from a clean target directory
+        if: ${{ github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        run: rm -rf -- target
       - name: cargo check (no default features)
         env:
           CARGO_PACKAGES: ${{ github.event_name == 'pull_request' && needs.ci_change_scope.outputs.rust_packages || '--workspace' }}
@@ -621,9 +632,11 @@ jobs:
           tool: cargo-nextest@0.9.146
           fallback: none
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: test-nextest
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install the pinned Chrome of the web client browser test
         id: setup-chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
@@ -710,9 +723,11 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: reference-evaluator-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install evaluator packaging tools
         run: |
           bash scripts/prepare-ubuntu-package-mirror.sh b3sum jq
@@ -891,9 +906,11 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: conformance-materialization
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install fixture verification tools
         run: |
           bash scripts/prepare-ubuntu-package-mirror.sh b3sum jq
@@ -964,9 +981,11 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: conformance-non-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Enforce the Linux-only secure fixture-generation boundary
         run: |
           set +e
@@ -1136,6 +1155,9 @@ jobs:
     if: *preflight-stage-if
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Lints read no debug info; it only enlarges the cache entry.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1146,9 +1168,11 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Reject new lint suppressions
         run: bash scripts/check-no-new-lint-suppressions.sh origin/main
       - name: cargo clippy (workspace lint policy, pedantic, deny warnings)
@@ -1267,9 +1291,11 @@ jobs:
           toolchain: 1.97.1
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: static-launcher
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install the musl and aarch64 cross toolchains
         run: |
           set -euo pipefail
@@ -1448,9 +1474,12 @@ jobs:
           path: ${{ runner.temp }}/coverage.json
           retention-days: 1
           if-no-files-found: ignore
+      # `cargo llvm-cov report --lcov` would repeat the whole export of the
+      # same profile data, so the line records come from the report above.
       - name: Export LCOV for cargo-crap
-        run: cargo llvm-cov report --lcov
-          --output-path "${{ runner.temp }}/coverage.lcov"
+        run: python3 -I scripts/coverage_json_to_lcov.py
+          "${{ runner.temp }}/coverage.json"
+          "${{ runner.temp }}/coverage.lcov"
       - name: Upload LCOV for cargo-crap
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2438,6 +2467,7 @@ jobs:
           python scripts/test_check_cargo_crap_ci_policy.py
           python scripts/test_check_cargo_crap_report.py
           python scripts/test_cargo_crap_test_sources.py
+          python scripts/test_coverage_json_to_lcov.py
       - name: Check test-support feature policy
         run: |
           python scripts/check_test_support_features.py
@@ -2668,6 +2698,9 @@ jobs:
       && needs.cargo-crap.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Part of the cache key: it must equal clippy's to restore its entry.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master

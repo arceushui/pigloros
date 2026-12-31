@@ -1,8 +1,14 @@
-//! The committed client, served by `pos web` against the in-process Gateway in Local and in
-//! Air-Gapped mode: sign-in, authoring, export, taking back consent, an erasure request and
-//! what the browser keeps.
+//! The committed client, served by `pos web` against the in-process Gateway.
+//!
+//! In Local and in Air-Gapped mode: sign-in, authoring, export, taking back consent, an erasure
+//! request and what the browser keeps.
 
-use std::{fs, path::Path, thread, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
 use serde_json::{json, Value};
@@ -123,28 +129,25 @@ fn export(browser: &mut Browser, downloads: &Path) -> TestResult {
         "t.click('Make the export', 'Export your data')",
         "t.sees('was accepted.', 'Export your data')",
         "t.sees('Replay claim:')",
-        "t.click('Download member 0')",
-        "t.sees('Member 0 was saved to your downloads.')",
+        "t.click('Save export')",
+        "t.sees('was saved to your downloads.')",
     ])?;
-    wait_for_download(downloads)
+    wait_for_download(downloads).map(drop)
 }
 
-/// Wait until the browser has written the whole of a downloaded member.
-fn wait_for_download(directory: &Path) -> TestResult {
+/// Wait until the browser has written the whole of a saved export.
+pub(super) fn wait_for_download(directory: &Path) -> TestResult<PathBuf> {
     for _ in 0..600 {
         let done = fs::read_dir(directory)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .any(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "cbor")
-            });
-        if done {
-            return Ok(());
+            .find(|path| path.extension().is_some_and(|extension| extension == "zip"));
+        if let Some(path) = done {
+            return Ok(path);
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err("no member was downloaded".into())
+    Err("no export was downloaded".into())
 }
 
 fn take_back_the_export_consent(browser: &mut Browser) -> TestResult {
