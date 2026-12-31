@@ -97,9 +97,7 @@ use pins::{ExportPinsV1, ExportRowIdV1, ExportRowV1};
 #[cfg(target_os = "linux")]
 pub mod replay;
 #[cfg(target_os = "linux")]
-use replay::{
-    commit_export_fold, export_built_records, export_manifest_signature, FoldedExportV1,
-};
+use replay::{commit_export_fold, export_built_records, export_manifest_signature, FoldedExportV1};
 #[cfg(target_os = "linux")]
 pub mod replayed;
 #[cfg(all(test, target_os = "linux"))]
@@ -593,8 +591,7 @@ fn export_retried_claim(
     };
     let roots = export_roots(host)?;
     let claim = export_claim_of(&event, &roots)?;
-    let stored =
-        subject_export_request_digest_v1(claim.include, claim.series.previous_export_id);
+    let stored = subject_export_request_digest_v1(claim.include, claim.series.previous_export_id);
     (stored == subject_export_request_digest_v1(commit.include, commit.continue_from))
         .then_some(Some(AdmittedExportV1 {
             export_id: event.id,
@@ -729,8 +726,7 @@ pub(crate) fn pin_new_export(
     if commit.continue_from.is_none() {
         require_export_admission(host, admission, commit, now)?;
     }
-    pin_new_cut(host, commit, (admission, series), now)
-        .map(|new| ExportPinV1::Build(Box::new(new)))
+    pin_new_cut(host, commit, (admission, series), now).map(|new| ExportPinV1::Build(Box::new(new)))
 }
 
 /// Whether one more series of `commit` is within its quota and the ceiling.
@@ -750,14 +746,9 @@ fn require_export_admission(
 }
 
 /// The ceiling of P23: one more series must fit `exports_per_store`.
-fn require_export_headroom(
-    host: &mut ErasureExecutionHostV1,
-    maximum: usize,
-) -> ExportResult<()> {
+fn require_export_headroom(host: &mut ErasureExecutionHostV1, maximum: usize) -> ExportResult<()> {
     let count = if export_timeline_recorded(host)? {
-        host.read_fenced(|reads| {
-            reads.export_request_count(subject_exports_timeline(), maximum)
-        })?
+        host.read_fenced(|reads| reads.export_request_count(subject_exports_timeline(), maximum))?
     } else {
         0
     };
@@ -1455,8 +1446,11 @@ fn export_ensemble_pin(
     }
     let current = roots.current(commit.actor);
     let Some(ExportPositionV1::Root(named)) = start else {
-        return export_records(host, current)
-            .and_then(|recorded| recorded.then(|| export_root_entry(host, current)).transpose());
+        return export_records(host, current).and_then(|recorded| {
+            recorded
+                .then(|| export_root_entry(host, current))
+                .transpose()
+        });
     };
     if named.timeline_id != current {
         return Ok(Some(export_continued(

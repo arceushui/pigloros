@@ -577,7 +577,11 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() {
             .await
             .map_err(|error| format!("{error:?}"))
             .must();
-        refused_text(gateway.admit_subject_export(permit, "k-1", EVENTS, None).await)
+        refused_text(
+            gateway
+                .admit_subject_export(permit, "k-1", EVENTS, None)
+                .await,
+        )
     };
     assert_eq!(outcome, "Gateway(StoreExecutorClosed)");
     drop(gateway);

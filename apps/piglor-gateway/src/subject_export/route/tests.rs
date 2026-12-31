@@ -475,7 +475,10 @@ fn a_create_body_is_parsed_by_its_schema() {
             .map_err(|problem| problem.code())
     };
     let volume = EventId::new();
-    assert_eq!(with("continue_from", json!(volume.to_string())), Ok(Some(volume)));
+    assert_eq!(
+        with("continue_from", json!(volume.to_string())),
+        Ok(Some(volume))
+    );
     assert_eq!(
         parse_export_request(&request_of(&json!(["events"])))
             .map(|(_, continue_from)| continue_from)

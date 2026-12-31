@@ -9,9 +9,10 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventReadBounds, EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1,
     GatewayRevisionBlindV1, GatewayRevisionKindV1, GatewayRevisionStateV1,
-    GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
-    PublicKey, SeqRange, Signature, TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, WallTime,
+    GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnTracksEnrollmentRequestV1,
+    OwnTracksEnrollmentStore, PublicKey, SeqRange, Signature, TimelineEventEnvelopeInputV1,
+    TimelineEventEnvelopeV1, WallTime,
 };
 use pos_crypto::{
     key_roles::{
