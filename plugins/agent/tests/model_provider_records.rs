@@ -1066,7 +1066,7 @@ fn longest_request() -> AgentDecisionRequestV2 {
 }
 
 #[test]
-fn a_decision_record_holds_the_longest_request_and_no_longer_one() {
+fn a_decision_record_holds_the_longest_request() {
     let mut request = longest_request();
     let mut bound = input();
     bound.request_v1_digest = request.request.hash().test_ok();

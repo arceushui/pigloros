@@ -13,7 +13,7 @@ use pos_core::ids::EntityId;
 
 const SLOT_LIMIT: usize = 32;
 const INPUT_LIMIT: usize = 512;
-pub(super) const REQUEST_V2_LIMIT: usize = 2048;
+const REQUEST_V2_LIMIT: usize = 2048;
 const CHECK_LIMIT: usize = 448;
 
 const INPUT_MAGIC: [u8; 4] = *b"PIR1";
