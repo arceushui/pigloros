@@ -214,7 +214,9 @@ mod tests {
                 .is_some_and(|extension| extension == "service")
                 && settings.iter().any(|line| {
                     line.starts_with("ExecStart=/usr/bin/piglor-gateway serve ")
-                        && line.contains(" gateway-mode-local-v1 ")
+                        && line
+                            .split_whitespace()
+                            .any(|word| word == "gateway-mode-local-v1")
                 });
             if !is_local_serve {
                 assert_eq!(rules.count(), 0, "{name}");
