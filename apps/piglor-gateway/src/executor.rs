@@ -1606,7 +1606,8 @@ impl StoreExecutor {
     }
 
     /// Raise both deadlines of this executor, which no handle shares yet,
-    /// above what a stalled runner takes. A hang still ends in an error.
+    /// above what a stalled runner takes. A command queued
+    /// behind a hang, or a shutdown, still ends in an error.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn lift_deadlines_for_test(&mut self) {
