@@ -25,6 +25,7 @@ use pos_runtime::{
     PluginRegistry,
 };
 use pos_store::{
+    factual_segment_plan::SegmentRolloverV1,
     owner_store_binding::OwnerStoreContextV1,
     owner_store_composition::{
         open_leased_owner_store_v1, OwnerStoreCompositionErrorV1, OwnerStoreCompositionV1,
@@ -104,6 +105,8 @@ pub struct ProfileServeInputsV1<'a> {
     pub profile: GatewayModeProfileIdV1,
     /// The verified serve composition.
     pub composition: GatewayServeCompositionV1,
+    /// Whether a full dependency segment is closed by the next Tick.
+    pub segment_rollover: SegmentRolloverV1,
 }
 
 /// A started Gateway and the execution mode it is bound to.
@@ -233,7 +236,7 @@ fn recovered_host(
 ) -> Result<RecoveredHostV1, ProfileServeErrorV1> {
     ErasureExecutionHostV1::open_qualified_with_authority(
         view,
-        &ErasureCoordinatorCompositionV1::closed(),
+        &ErasureCoordinatorCompositionV1::closed().with_segment_rollover(inputs.segment_rollover),
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )
     .map_err(ProfileServeErrorV1::Host)

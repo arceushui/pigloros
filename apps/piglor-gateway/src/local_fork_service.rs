@@ -152,6 +152,30 @@ fn managed_credentials_and_erasure(
     Ok((credentials, erasure))
 }
 
+/// Open and recover the one erasure host of the managed serve, with
+/// `erasure`'s composition and the deployment's segment rollover.
+fn open_managed_host(
+    deployment: &ManagedLocalForkAdmissionV1<'_>,
+    erasure: &LocalErasureServeV1,
+) -> Result<ErasureExecutionHostV1, ServeError> {
+    let store = if deployment.owntracks_owner_key.is_some() {
+        GatewayHostStoreV1::OwnTracks
+    } else {
+        GatewayHostStoreV1::Standard
+    };
+    open_recovered_erasure_host(
+        StoreConfig::Sqlite {
+            path: deployment.sqlite_path.to_owned(),
+        },
+        store,
+        &erasure
+            .composition()
+            .clone()
+            .with_segment_rollover(deployment.segment_rollover),
+    )
+    .map_err(ServeError::from)
+}
+
 /// Serve a managed local Fork-admission deployment.
 ///
 /// Decode managed credentials before the database opens, compose the erasure
@@ -167,21 +191,7 @@ pub async fn serve_managed_local_fork_admission(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
     let (credentials, erasure) = managed_credentials_and_erasure(&deployment)?;
-    let store = if deployment.owntracks_owner_key.is_some() {
-        GatewayHostStoreV1::OwnTracks
-    } else {
-        GatewayHostStoreV1::Standard
-    };
-    let mut host = open_recovered_erasure_host(
-        StoreConfig::Sqlite {
-            path: deployment.sqlite_path.to_owned(),
-        },
-        store,
-        &erasure
-            .composition()
-            .clone()
-            .with_segment_rollover(deployment.segment_rollover),
-    )?;
+    let mut host = open_managed_host(&deployment, &erasure)?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
     let (erasure, export_signer, ledger) = erasure
         .hold_resident_keys(&mut host)
@@ -1105,6 +1115,30 @@ pub mod tests {
             .await
         };
         Ok((handle, serving))
+    }
+
+    #[test]
+    fn the_managed_serve_opens_its_store_with_the_chosen_rollover() -> io::Result<()> {
+        let world = unprovisioned_world()?;
+        for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+            let deployment = ManagedLocalForkAdmissionV1 {
+                sqlite_path: world.path()?,
+                credential_directory: world.runtime.path(),
+                profile: GatewayModeProfileIdV1::Local,
+                composition: fork_composition(&world.socket),
+                owntracks_owner_key: None,
+                ledger: LedgerConfig::new(None, false),
+                local_erasure_trust_state: None,
+                registration: PositiveRegistrationV1::Refused,
+                resident_second_place: None,
+                require_export_signer: false,
+                segment_rollover: rollover,
+            };
+            let erasure = LocalErasureServeV1::for_serve(None).map_err(io::Error::other)?;
+            let host = open_managed_host(&deployment, &erasure).map_err(io::Error::other)?;
+            assert_eq!(host.segment_rollover_for_test(), rollover);
+        }
+        Ok(())
     }
 
     fn open_managed_for_test(
