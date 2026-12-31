@@ -47,10 +47,9 @@ pub(super) fn receipt_json(receipt: &CounterfactualReceiptV1) -> Value {
     })
 }
 
-/// The members a Fork and an Ensemble share.
-fn resource_json(schema_id: &str, resource: &CounterfactualResourceV1) -> Value {
+/// The resource envelope and preview of a Fork, an Ensemble or its result.
+pub(super) fn envelope_json(schema_id: &str, resource: &CounterfactualResourceV1) -> Value {
     let mode = &resource.mode_profile;
-    let cut = &resource.claim.parent_cut;
     json!({
         "schema_id": schema_id,
         "id": resource.claim_event_id.to_string(),
@@ -74,15 +73,23 @@ fn resource_json(schema_id: &str, resource: &CounterfactualResourceV1) -> Value 
         },
         "availability": availability_json(&[]),
         "preview_id": resource.claim.preview_id.to_string(),
+    })
+}
+
+/// The members a Fork and an Ensemble share.
+fn resource_json(schema_id: &str, resource: &CounterfactualResourceV1) -> Value {
+    let cut = &resource.claim.parent_cut;
+    let shared = json!({
         "parent_cut": {"timeline_id": cut.timeline_id.to_string(), "seq": cut.seq},
         "horizon_ticks": resource.claim.horizon_ticks,
         "replay_claim": resource.replay_claim.as_str(),
         "tier": resource.tier,
         "people_after_cut": resource.people_after_cut,
-    })
+    });
+    joined(envelope_json(schema_id, resource), shared)
 }
 
-fn failure_json(failure: Option<&FailureV1>) -> Value {
+pub(super) fn failure_json(failure: Option<&FailureV1>) -> Value {
     failure.map_or(
         Value::Null,
         |failure| json!({"code": failure.code, "retryable": failure.retryable}),
@@ -103,7 +110,7 @@ fn member_json(member: &ForkMemberViewV1) -> Value {
 }
 
 /// `base` with every member of the object `added`.
-fn joined(mut base: Value, added: Value) -> Value {
+pub(super) fn joined(mut base: Value, added: Value) -> Value {
     if let (Value::Object(base), Value::Object(added)) = (&mut base, added) {
         base.extend(added);
     }

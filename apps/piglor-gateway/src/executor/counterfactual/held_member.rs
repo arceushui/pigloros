@@ -175,9 +175,11 @@ const fn content_answer(error: CommitErrorV1) -> Result<HeldMemberV1, WriteRefus
 fn stored_plan_digest(content: &StoredContentV1, member: u8) -> Option<[u8; 32]> {
     match content {
         StoredContentV1::Fork(fork) => Some(fork.plan_digest),
-        StoredContentV1::Ensemble(ensemble) => {
-            ensemble.plan_digests.get(usize::from(member)).copied()
-        }
+        StoredContentV1::Ensemble(ensemble) => ensemble
+            .plan
+            .members
+            .get(usize::from(member))
+            .map(|planned| planned.plan_digest),
     }
 }
 

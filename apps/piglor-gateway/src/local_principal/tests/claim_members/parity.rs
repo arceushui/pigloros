@@ -89,6 +89,7 @@ fn ensemble_request(profile_id: &str) -> CommitRequestV1 {
         horizon_ticks: 3,
         profile_id: profile_id.to_owned(),
         forks,
+        measures: Vec::new(),
     })
 }
 

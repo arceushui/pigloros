@@ -17,10 +17,10 @@ use crate::executor::counterfactual::{
     host::{append_terminal_marker, scan_requests},
     quota::QuotaLimitsV1,
     records::{
-        ensemble_plan_digest, plan_id, value_descriptors, ConditionV1, CounterfactualKindV1,
-        EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1,
-        InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
-        TerminalMarkerV1,
+        plan_id, replicate_ensemble_id, value_descriptors, ConditionV1, CounterfactualKindV1,
+        EnsembleContentV1, EnsembleForkRequestV1, EnsemblePlanRecordV1, EnsembleRequestV1,
+        ForkContentV1, ForkRequestV1, InterventionRequestV1, MemberStateV1, ParentCutV1,
+        RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
     },
 };
 use crate::host_timelines::actor_results_root;
@@ -176,6 +176,7 @@ fn ensemble_request() -> EnsembleRequestV1 {
             member(ConditionV1::Ordinary, 1),
             member(ConditionV1::Adversarial, 2),
         ],
+        measures: Vec::new(),
     }
 }
 
@@ -443,14 +444,13 @@ fn an_ensemble_commit_plans_every_member_in_order() {
         expected_plan(entity, (0, "ensemble.create"), 1, digest),
         expected_plan(entity, (1, "ensemble.create"), 2, digest),
     ];
+    let plan =
+        EnsemblePlanRecordV1::launch(&request, replicate_ensemble_id(entity.inner()), &plans);
     let content = EnsembleContentV1 {
         request,
         request_digest: digest,
-        ensemble_plan_digest: ensemble_plan_digest(&[
-            (plans[0], ConditionV1::Ordinary),
-            (plans[1], ConditionV1::Adversarial),
-        ]),
-        plan_digests: plans,
+        ensemble_plan_digest: plan.digest(),
+        plan,
         consent_epoch: 42,
         consent_decision_digest: DECISION,
         replay_claim: RequestedClaimV1::StructuralOnly,

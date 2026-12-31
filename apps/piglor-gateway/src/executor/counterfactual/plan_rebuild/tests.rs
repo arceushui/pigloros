@@ -262,6 +262,7 @@ pub fn ensemble_request() -> CommitRequestV1 {
             member(ConditionV1::Ordinary, 1),
             member(ConditionV1::Adversarial, 2),
         ],
+        measures: Vec::new(),
     })
 }
 
@@ -389,7 +390,7 @@ impl Fixture {
     fn stored_digests(&self) -> Vec<[u8; 32]> {
         match &self.committed.content {
             StoredContentV1::Fork(content) => vec![content.plan_digest],
-            StoredContentV1::Ensemble(content) => content.plan_digests.clone(),
+            StoredContentV1::Ensemble(content) => content.plan.plan_digests(),
         }
     }
 
