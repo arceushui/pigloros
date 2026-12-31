@@ -74,11 +74,13 @@ async function collect(ctx, id, left) {
   // Member 0 is read last, so an erasure between any two reads shows in it.
   for (const index of [...listed.filter((each) => each !== 0), 0]) {
     const answer = await ctx.read(requests.exportMember(id, index));
+    const bytes = answer.ok && !left() ? new Uint8Array(await answer.data.arrayBuffer()) : null;
+    // The view may have gone while the answer or its bytes were read.
     if (left()) {
       return { left: true };
     }
-    if (answer.ok) {
-      files.push([`members/${index}.cbor`, new Uint8Array(await answer.data.arrayBuffer())]);
+    if (bytes) {
+      files.push([`members/${index}.cbor`, bytes]);
     } else if (index !== 0 && GONE.includes(answer.problem?.code)) {
       missing.push(index);
     } else {
