@@ -172,12 +172,21 @@ class Reports(unittest.TestCase):
         self.assertNotIn(client_report.AIR_GAPPED, report["limitations"])
         self.assertEqual(self.run_report("command-line", "local", "--require-pass")[0], 1)
 
-    def test_an_unmet_case_is_named_with_its_reason_and_air_gapped_is_limited(self) -> None:
+    def test_an_unmet_case_is_named_with_its_reason(self) -> None:
+        case = {"id": "one", "peer": "stand-in", "clients": [], "not_met": {"web": "no view"}}
+        path = self.kept / client_report.CASES / "cases.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"cases": [case]}), encoding="utf-8")
+        found = client_report.results("web", "local", self.kept, self.judge, self.kept)
+        self.assertEqual(
+            found, [{"id": "one", "peer": "stand-in", "result": "not-met", "reason": "no view"}]
+        )
+
+    def test_the_air_gapped_report_is_limited(self) -> None:
         with mock.patch.object(client_identity, "program_digest", return_value=bytes(32)):
             _, report = self.run_report("web", "air-gapped", "--pos", "pos")
         unmet = [case for case in report["cases"] if case["result"] == "not-met"]
-        self.assertEqual([case["id"] for case in unmet], ["missing-artifact-replay"])
-        self.assertIn("no Replay view", unmet[0]["reason"])
+        self.assertEqual(unmet, [])
         self.assertIn(client_report.AIR_GAPPED, report["limitations"])
 
     def test_every_case_passed_is_accepted(self) -> None:

@@ -43,11 +43,12 @@
       throw error;
     });
   };
-  // A downloaded file is saved without being read as text.
-  const save = URL.createObjectURL.bind(URL);
-  URL.createObjectURL = (blob) => {
-    answered += 1;
-    return save(blob);
+  // The bytes of an export member are read without being read as text.
+  const readBytes = Blob.prototype.arrayBuffer;
+  Blob.prototype.arrayBuffer = function () {
+    return readBytes.call(this).finally(() => {
+      answered += 1;
+    });
   };
   const readText = Blob.prototype.text;
   Blob.prototype.text = function () {
