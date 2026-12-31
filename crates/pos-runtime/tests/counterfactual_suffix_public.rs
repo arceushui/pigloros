@@ -4451,6 +4451,10 @@ impl Driver for ObservedDriver {
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
         vec![self.target.clone()]
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A registry of one generated Plugin whose Driver declares one `value_micro`
@@ -5981,6 +5985,10 @@ impl Driver for EchoDriver {
 
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
         vec![target(7, "velocity")]
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

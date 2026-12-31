@@ -154,6 +154,10 @@ impl Driver for FixtureDriver {
             std::panic::resume_unwind(Box::new("abort fault"));
         }
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A Driver registered without an output policy, which stages nothing.
@@ -166,6 +170,10 @@ impl Driver for SilentDriver {
 
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -836,6 +844,10 @@ impl Driver for ObservingDriver {
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
         self.targets.clone()
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn observing_driver(verified_prefix: bool, kinds: &[&str]) -> ObservingDriver {
@@ -952,6 +964,10 @@ impl Driver for Subscriber {
 
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

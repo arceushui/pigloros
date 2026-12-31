@@ -397,6 +397,10 @@ impl Driver for PlannedDriver {
     fn abort_step(&mut self) {
         self.aborts.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// One participant Driver composed bound to its view's Participant.

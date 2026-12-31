@@ -306,6 +306,10 @@ impl Driver for E2eDriver {
             Self::declare(drafts, &inputs),
         ))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A Driver whose step always fails.
@@ -320,6 +324,10 @@ impl Driver for FaultyDriver {
         Err(RuntimeError::NoDriver {
             name: FAULTY.name.to_owned(),
         })
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

@@ -91,6 +91,10 @@ impl Driver for WitnessDriver {
             CanonicalBytes::from_static(b"tick"),
         )]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn registry(

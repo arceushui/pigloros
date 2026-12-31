@@ -769,6 +769,10 @@ impl Driver for GPlugDriver {
             })
             .ok_or(refused)
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn g_plug_registry(observation: Vec<u8>) -> Result<PluginRegistry, RuntimeError> {

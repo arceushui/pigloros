@@ -89,6 +89,10 @@ impl Driver for FallbackDriverShellV1 {
     fn subscriptions(&self) -> &[ProjectionKey] {
         &self.settings.subscriptions
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 /// Facts held by a registry for one registered implementation.
