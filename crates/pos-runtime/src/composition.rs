@@ -3,6 +3,8 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+#[cfg(target_os = "linux")]
+use pos_conformance::ExecutionProfileV1;
 use pos_core::{
     executable_budget::ExecutableBudgetErrorV1,
     manifest_owner_link::{ManifestAdmissionCatalogRowV1, ManifestAdmissionCatalogV1},
@@ -629,6 +631,49 @@ pub struct RegisteredPlugin {
     pub pin: Option<PluginPinV1>,
 }
 
+/// The pinned model a provider Driver runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelClosureV1 {
+    /// A local model and the environment it runs on.
+    Local {
+        /// The `MAC1` digest of the model artifact closure.
+        mac1: Hash,
+        /// The `MEE1` digest of the model execution environment.
+        mee1: Hash,
+    },
+    /// A hosted model.
+    Hosted {
+        /// The `HMC1` digest of the hosted model closure.
+        hmc1: Hash,
+    },
+}
+
+impl ModelClosureV1 {
+    /// The `MAC1` or `HMC1` digest, which names the model and not where it runs.
+    #[must_use]
+    pub const fn configuration_digest(self) -> Hash {
+        match self {
+            Self::Local { mac1: digest, .. } | Self::Hosted { hmc1: digest } => digest,
+        }
+    }
+
+    /// The `MEE1` digest, which only a local model has.
+    #[must_use]
+    pub const fn environment_digest(self) -> Option<Hash> {
+        match self {
+            Self::Local { mee1, .. } => Some(mee1),
+            Self::Hosted { .. } => None,
+        }
+    }
+}
+
+/// The model one registered provider Plugin runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegisteredModel {
+    pub plugin_id: PluginId,
+    pub closure: ModelClosureV1,
+}
+
 /// Validation-relevant metadata for one effective event schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredEventSchema {
@@ -648,6 +693,22 @@ pub struct PluginComposition {
     pub plugins: Vec<RegisteredPlugin>,
     /// Effective schemas in lexical event-type order.
     pub schemas: Vec<RegisteredEventSchema>,
+    /// The models of the provider Plugins, in Plugin order.
+    pub models: Vec<RegisteredModel>,
+}
+
+#[cfg(target_os = "linux")]
+impl PluginComposition {
+    /// Whether `profile` admits every model of this composition.
+    ///
+    /// See [`ExecutionProfileV1::admits_model_environment_v1`].
+    #[must_use]
+    pub fn models_admitted_by(&self, profile: &ExecutionProfileV1) -> bool {
+        self.models.iter().all(|model| {
+            let environment = model.closure.environment_digest();
+            profile.admits_model_environment_v1(environment.map(|digest| *digest.as_bytes()))
+        })
+    }
 }
 
 #[cfg(test)]

@@ -361,6 +361,10 @@ impl Driver for ScriptDriver {
             },
         )
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 impl RecomputationSubjectV1 for ScriptV1 {

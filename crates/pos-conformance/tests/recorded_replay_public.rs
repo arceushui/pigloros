@@ -98,6 +98,11 @@ impl Driver for CountingDriver {
     fn name(&self) -> &'static str {
         "counting"
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// The recording host: its store, its live Driver and the exported Timeline.

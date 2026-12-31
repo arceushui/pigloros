@@ -111,6 +111,10 @@ impl Driver for ObserverDriver {
             b"observed",
         )]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// Host admission inputs for a port that never commits.

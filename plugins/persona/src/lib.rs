@@ -291,6 +291,10 @@ impl Driver for PersonaEvalDriver {
         self.tick += 1;
         Ok(StepOutput::new(vec![decision, source]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[cfg(test)]

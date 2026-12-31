@@ -122,6 +122,10 @@ impl Driver for SwapDriver {
     fn abort_restore_from_history(&mut self) {
         self.note("abort");
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 /// A reducer that keeps nothing.
