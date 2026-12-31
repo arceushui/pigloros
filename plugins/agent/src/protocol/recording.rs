@@ -2,6 +2,7 @@
 
 use super::model::{
     AgentDecisionRequestV2, ProviderInputV1, ReplayCheckV1, ReplaySlotV1, RequestKindV1,
+    REQUEST_V2_LIMIT,
 };
 use super::wire::{
     array_of, bytes_of, canonical, domain_hash, record_start, write_list, write_optional,
@@ -282,6 +283,7 @@ impl DecisionRecordFieldsV2 {
                 self.slot.kind == RequestKindV1::Decision
                     && input.slot == self.slot
                     && request.binds(input)
+                    && request.encode().len() <= REQUEST_V2_LIMIT
             }
             ProviderRequestV2::Render { .. } => self.slot.kind == RequestKindV1::Render,
         }

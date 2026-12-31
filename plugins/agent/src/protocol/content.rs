@@ -579,7 +579,7 @@ impl PromptContentSectionsV1 {
 
     fn is_valid(&self, rules: &ContentRulesV1) -> bool {
         self.observations.is_valid(rules, None, PROMPT_UTTERANCES)
-            && memory_is_known(&self.memory, rules)
+            && memory_is_valid(&self.memory, rules)
             && all_differ(&self.state.goals, |held| held.goal)
             && all_differ(&self.state.relationships, |held| held.entity)
             && self.catalogue.windows(2).all(|pair| pair[0] != pair[1])
@@ -783,7 +783,7 @@ impl SpeechRenderSectionsV1 {
         self.observations
             .is_valid(rules, Some(&self.act.act), SPEECH_UTTERANCES)
             && !observed.iter().any(ObservedItemV1::is_silent_act)
-            && memory_is_known(&self.memory, rules)
+            && memory_is_valid(&self.memory, rules)
             && self.catalogue.topic == self.act.topic
             && acts_are_valid([&self.act.act], rules, ranked)
     }
@@ -874,10 +874,15 @@ fn content_digest(bytes: &[u8]) -> [u8; 32] {
     blake3::hash(bytes).into()
 }
 
-fn memory_is_known(memory: &[MemoryEntryV1], rules: &ContentRulesV1) -> bool {
-    memory
-        .iter()
-        .all(|entry| rules.memory_kinds.contains(&entry.kind))
+/// Whether every entry has a known kind and holds only codes, entities and integers.
+fn memory_is_valid(memory: &[MemoryEntryV1], rules: &ContentRulesV1) -> bool {
+    memory.iter().all(|entry| {
+        rules.memory_kinds.contains(&entry.kind)
+            && !entry
+                .values
+                .iter()
+                .any(|value| matches!(value, ContentValueV1::Boolean(_)))
+    })
 }
 
 fn acts_are_valid<'a>(

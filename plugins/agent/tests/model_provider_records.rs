@@ -1065,6 +1065,28 @@ fn longest_request() -> AgentDecisionRequestV2 {
     }
 }
 
+#[test]
+fn a_decision_record_holds_the_longest_request_and_no_longer_one() {
+    let mut request = longest_request();
+    let mut bound = input();
+    bound.request_v1_digest = request.request.hash().test_ok();
+    request.provider_input_digest = bound.digest();
+    assert!(request.encode().len() <= 2048);
+    let mut fields = decision_fields();
+    fields.request = ProviderRequestV2::Decision {
+        request: Box::new(request),
+        input: Box::new(bound),
+    };
+    let kept = record(fields);
+    let bytes = kept.encode();
+    assert_eq!(DecisionRecordV2::decode(&bytes), Ok(kept));
+    // One byte more than the longest provider version the request allows.
+    assert_eq!(
+        DecisionRecordV2::decode(&lengthened(&bytes, &[3, 11])),
+        Err(AgentDecisionError::MalformedWire)
+    );
+}
+
 /// No valid fixed-field record reaches its decoder's limit, so the largest
 /// ones are read.
 #[test]
@@ -1254,6 +1276,18 @@ fn state_and_catalogue_name_each_thing_once() {
         assert!(!accepts(sections));
     }
     assert!(!accepts_render(|sections| sections.catalogue.topic = 9));
+}
+
+#[test]
+fn memory_holds_no_boolean() {
+    let flagged = |kind| {
+        let values = vec![ContentValueV1::Code(1), ContentValueV1::Boolean(true)];
+        vec![memory_entry(kind, values, 0)]
+    };
+    let mut sections = bare_sections();
+    sections.memory = flagged(1);
+    assert!(!accepts(sections));
+    assert!(!accepts_render(|sections| sections.memory = flagged(2)));
 }
 
 fn utterances(count: u64) -> Vec<ObservedItemV1> {
