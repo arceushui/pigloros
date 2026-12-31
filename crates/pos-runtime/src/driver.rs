@@ -811,13 +811,13 @@ pub trait Driver: Send + Sync {
         vec![]
     }
 
-    /// The model this Driver calls, if it is a model provider (default none).
+    /// The model this Driver calls, or `None` when it calls none.
     ///
-    /// The host reads this answer once, at registration, and reports it in
+    /// Every Driver states it, so that a model provider cannot be admitted
+    /// unnamed; a Driver that wraps another answers for the one it wraps. The
+    /// host reads this answer once, at registration, and reports it in
     /// [`crate::PluginComposition::models`].
-    fn model_closure(&self) -> Option<ModelClosureV1> {
-        None
-    }
+    fn model_closure(&self) -> Option<ModelClosureV1>;
 
     /// Projection states this driver observes (default empty).
     fn subscriptions(&self) -> &[ProjectionKey] {
@@ -941,6 +941,11 @@ mod tests {
             );
             Ok(StepOutput::new(vec![draft]))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     struct IdleDriver;
@@ -954,6 +959,11 @@ mod tests {
             _: ObservationView<'_>,
         ) -> Result<StepOutput, RuntimeError> {
             Ok(StepOutput::empty())
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 

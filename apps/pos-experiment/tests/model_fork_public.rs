@@ -111,7 +111,7 @@ fn a_fork_under_another_model_is_incompatible() -> TestResult {
     let changes = [
         (Some(local(1, 2)), Some(local(9, 2))),
         (Some(hosted(3)), Some(hosted(9))),
-        (Some(local(1, 2)), Some(hosted(3))),
+        (Some(local(3, 2)), Some(hosted(3))),
         (Some(local(1, 2)), None),
         (None, Some(local(1, 2))),
     ];

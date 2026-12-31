@@ -86,6 +86,11 @@ impl Driver for PlainDriver {
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn register(registry: &mut PluginRegistry, driver: Box<dyn Driver>) -> TestResult<PluginId> {

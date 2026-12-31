@@ -113,6 +113,10 @@ impl Driver for TestDriver {
         };
         Ok(StepOutput::declared(delivered, vec![output]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn participant() -> EntityId {

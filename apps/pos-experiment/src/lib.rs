@@ -231,21 +231,39 @@ fn hosted_open_error(error: LocalErasureOpenErrorV1) -> ExperimentError {
     }
 }
 
+/// One model as a live fork compares it: its Plugin, closure kind and configuration digest.
+type ForkModelV1 = (
+    pos_core::ids::PluginId,
+    std::mem::Discriminant<pos_runtime::ModelClosureV1>,
+    Hash,
+);
+
+/// What a live fork's registry must share with its parent's.
+#[derive(PartialEq, Eq)]
+struct ForkCompositionV1 {
+    /// The composition without its models.
+    composition: pos_runtime::PluginComposition,
+    execution_profiles: Vec<(pos_core::ids::PluginId, Option<Hash>)>,
+    models: Vec<ForkModelV1>,
+}
+
 // Pins do not cover `EPF1`, so a fork compares the execution profiles too. A live fork only reports
-// where a model runs, so it compares each model's configuration digest and not its environment.
-fn fork_composition(
-    registry: &PluginRegistry,
-) -> (
-    pos_runtime::PluginComposition,
-    Vec<(pos_core::ids::PluginId, Option<Hash>)>,
-    Vec<(pos_core::ids::PluginId, Hash)>,
-) {
+// where a model runs, so it compares each model's kind and configuration digest, not its
+// environment.
+fn fork_composition(registry: &PluginRegistry) -> ForkCompositionV1 {
     let mut composition = registry.composition();
     let models = std::mem::take(&mut composition.models)
         .into_iter()
-        .map(|model| (model.plugin_id, model.closure.configuration_digest()))
+        .map(|model| {
+            let kind = std::mem::discriminant(&model.closure);
+            (model.plugin_id, kind, model.closure.configuration_digest())
+        })
         .collect();
-    (composition, registry.execution_profile_digests(), models)
+    ForkCompositionV1 {
+        composition,
+        execution_profiles: registry.execution_profile_digests(),
+        models,
+    }
 }
 
 fn bind_fork_registry_erasure_gate(
@@ -4317,6 +4335,11 @@ pub mod tests {
                 state.aborts += 1;
             }
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4563,6 +4586,11 @@ pub mod tests {
                 .collect();
             Ok(StepOutput::new(drafts))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct CadencedCountingDriver {
@@ -4596,6 +4624,11 @@ pub mod tests {
                 self.event_type.clone(),
                 CanonicalBytes::from_vec(self.name.as_bytes().to_vec()),
             )]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -4785,6 +4818,11 @@ pub mod tests {
                 CanonicalBytes::from_vec(Vec::new()),
             )]))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct RecordingDriver {
@@ -4823,6 +4861,11 @@ pub mod tests {
                 .unwrap_or(0);
             self.seen_counts.lock().test_ok().push(count);
             Ok(StepOutput::empty())
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -4878,6 +4921,11 @@ pub mod tests {
             );
             ai.wall_time = Some(WallTime::from_micros(100));
             Ok(StepOutput::new(vec![ai]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -4956,6 +5004,11 @@ pub mod tests {
                 _: ObservationView<'_>,
             ) -> Result<StepOutput, RuntimeError> {
                 Ok(StepOutput::empty())
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+                None
             }
         }
 
@@ -5389,6 +5442,11 @@ pub mod tests {
                     CanonicalBytes::from_vec(Vec::new()),
                 )]))
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+                None
+            }
         }
 
         let database = tempfile::NamedTempFile::new().test_ok();
@@ -5763,6 +5821,11 @@ pub mod tests {
             Err(RuntimeError::UnknownEventType(
                 "capture.driver.failure".to_owned(),
             ))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -6199,6 +6262,11 @@ pub mod tests {
                     CanonicalBytes::from_vec(vec![]),
                 );
                 Ok(StepOutput::new(vec![draft]))
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+                None
             }
         }
 
@@ -7182,6 +7250,11 @@ pub mod tests {
             ) -> Result<StepOutput, RuntimeError> {
                 Ok(StepOutput::empty())
             }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+                None
+            }
         }
         let mut store = open_store(StoreConfig::Memory).test_ok();
         let tl = store.create_timeline("idle2-test").test_ok();
@@ -7213,6 +7286,11 @@ pub mod tests {
                     CanonicalBytes::from_vec(vec![]),
                 );
                 Ok(StepOutput::new(vec![draft]))
+            }
+
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+                None
             }
         }
         let mut store = open_store(StoreConfig::Memory).test_ok();
@@ -7951,6 +8029,11 @@ mod coverage_entrypoints {
                 pos_core::CanonicalBytes::from_static(b"unknown"),
             )]))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct OwnedUnknownDraftDriver;
@@ -7970,6 +8053,11 @@ mod coverage_entrypoints {
                 Kind::new("coverage.unknown"),
                 pos_core::CanonicalBytes::from_static(b"unknown"),
             )]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -8055,6 +8143,11 @@ mod coverage_entrypoints {
                 reason: "coverage driver failure",
             })
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct SubjectDriver {
@@ -8076,6 +8169,11 @@ mod coverage_entrypoints {
                 Kind::new("coverage.failure"),
                 pos_core::CanonicalBytes::from_static(b"coverage"),
             )]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -8106,6 +8204,11 @@ mod coverage_entrypoints {
                 reason: "coverage restore failure",
             })
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct BacktestDriver {
@@ -8127,6 +8230,11 @@ mod coverage_entrypoints {
                 Kind::new("coverage.failure"),
                 pos_core::CanonicalBytes::from_static(b"backtest"),
             )]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -9765,6 +9873,11 @@ mod backtest_tests {
             );
             Ok(pos_runtime::StepOutput::new(vec![draft]))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     fn make_registry() -> pos_runtime::PluginRegistry {
@@ -9996,6 +10109,11 @@ mod backtest_tests {
             );
             Ok(pos_runtime::StepOutput::new(vec![draft]))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct GoodBtDriver;
@@ -10009,6 +10127,11 @@ mod backtest_tests {
             _: pos_runtime::ObservationView<'_>,
         ) -> Result<pos_runtime::StepOutput, pos_runtime::RuntimeError> {
             Ok(pos_runtime::StepOutput::empty())
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -10031,6 +10154,11 @@ mod backtest_tests {
                 CanonicalBytes::from_vec(vec![]),
             );
             Ok(pos_runtime::StepOutput::new(vec![draft]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -10336,6 +10464,11 @@ mod fault_injection_tests {
             );
             Ok(StepOutput::new(vec![draft]))
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
+        }
     }
 
     struct BadEmitDriver {
@@ -10356,6 +10489,11 @@ mod fault_injection_tests {
             Err(RuntimeError::UnknownEventType(
                 "driver.step.failed".to_owned(),
             ))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 
@@ -10401,6 +10539,11 @@ mod fault_injection_tests {
                 CanonicalBytes::from_vec(vec![]),
             );
             Ok(StepOutput::new(vec![draft]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+            None
         }
     }
 

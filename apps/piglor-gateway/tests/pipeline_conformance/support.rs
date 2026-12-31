@@ -354,6 +354,10 @@ impl Driver for ScriptedDriver {
     fn abort_step(&mut self) {
         self.aborts.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A Reducer that keeps no state, for registrations that only need one.
