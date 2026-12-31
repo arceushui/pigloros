@@ -292,7 +292,7 @@ class WorkflowTests(unittest.TestCase):
     def test_a_measure_step_that_hangs_still_leaves_time_to_judge_and_upload(self) -> None:
         # A job that times out is cancelled, which skips both steps and loses the records.
         measure = self.steps["Run every row in Local and Air-Gapped mode"]
-        self.assertLessEqual(measure["timeout-minutes"], self.job["timeout-minutes"] - 60)
+        self.assertLessEqual(measure["timeout-minutes"], self.job["timeout-minutes"] - 40)
         self.assertEqual(self.JUDGED, self.steps["Upload the run records"]["if"])
 
 

@@ -222,6 +222,8 @@ class FakeHost(tool.Host):
         self.answered = 0
         self.has_peak = True
         self.stop_fails = False
+        self.held = False
+        self.holds = True
 
     def write_status(self, peak_kib: int) -> None:
         (self.proc / str(PID) / "status").write_text(f"Name:\tg\nVmHWM:\t    {peak_kib} kB\n")
@@ -229,7 +231,17 @@ class FakeHost(tool.Host):
     def advance(self, seconds: float) -> None:
         self.clock += seconds
 
+    def systemd_run(self, *arguments: str) -> None:
+        self.calls.append("hold")
+        self.held = self.holds
+
     def systemctl(self, *arguments: str) -> str:
+        if arguments == ("stop", tool.HOLDER):
+            if not self.held:
+                raise subprocess.CalledProcessError(5, "systemctl stop")
+            self.calls.append("release")
+            self.held = False
+            return ""
         self.calls.append(arguments[0])
         if arguments[0] == "start":
             self.state.update(ActiveState="active", MainPID=str(PID))
@@ -240,7 +252,10 @@ class FakeHost(tool.Host):
                 self.shut_down()
             self.state.update(ActiveState="inactive", MainPID="0")
         names = arguments[-1].removeprefix("--property=").split(",")
-        return "".join(f"{name}={self.state[name]}\n" for name in names if name in self.state)
+        # systemd forgets the exit of a unit that nothing keeps loaded.
+        forgotten = {} if self.held else {"ExecMainCode": "0", "ExecMainStatus": "0"}
+        state = {**self.state, **forgotten}
+        return "".join(f"{name}={state[name]}\n" for name in names if name in state)
 
     def shut_down(self) -> None:
         """A stopping Gateway still writes, and its process status goes away."""
@@ -311,6 +326,10 @@ class RunTests(Fixture):
                 self.assertEqual(ticks * 100 * 1_000_000, values["simulation_time_ns"])
                 self.assertEqual(0, values["host_calls"])
                 self.assertEqual(1, host.calls.count("start"))
+                # The holder is up from before the start until the exit has been read.
+                order = [c for c in host.calls if c in ("hold", "start", "stop", "show", "release")]
+                self.assertEqual(["hold", "start"], order[order.index("hold") :][:2])
+                self.assertEqual(["stop", "show", "release"], order[-3:])
                 self.assertEqual(301 if ticks else 5, values["largest_timeline_events"])
                 self.assertEqual({PID if row % 2 == 0 else None}, host.namespaces)
                 self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
@@ -396,6 +415,7 @@ class RunTests(Fixture):
         self.assertEqual("failed", record["status"])
         self.assertRegex(record["failure"], message)
         self.assertIsNone(record["values"]["host_calls"])
+        self.assertFalse(host.held, "the holder was left running")
         # Rows 1 and 2 define simulation_time_ns as 0; nothing else may stand for unread.
         measured = {**record["values"], "simulation_time_ns": None}
         self.assertNotIn(0, measured.values())
@@ -440,6 +460,37 @@ class RunTests(Fixture):
         }.items():
             with self.subTest(message):
                 self.assert_failed(message, change)
+
+    def test_a_forgotten_exit_fails(self) -> None:
+        record = self.assert_failed("did not stop cleanly", lambda h: setattr(h, "holds", False))
+        self.assertIn("'ExecMainCode': '0'", record["failure"])
+
+    def test_a_holder_left_by_an_interrupted_run_is_replaced(self) -> None:
+        host = self.host(1)
+        host.held = True
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+        holder_calls = [c for c in host.calls if c in ("hold", "release")]
+        self.assertEqual(["release", "hold", "release"], holder_calls)
+
+    def test_the_holder_is_released_when_the_run_is_interrupted(self) -> None:
+        def interrupt(method, path):
+            raise KeyboardInterrupt
+
+        host = self.host(1)
+        host.hook = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_row(host, 1)
+        self.assertFalse(host.held)
+
+    def test_the_holder_is_a_unit_ordered_after_the_service(self) -> None:
+        with mock.patch.object(tool.subprocess, "run") as run, tool.held(tool.Host()):
+            pass
+        commands = [call.args[0] for call in run.call_args_list]
+        release = ["systemctl", "stop", "epf1-budget-holder.service"]
+        hold = ["systemd-run", "--quiet", "--collect", "--unit=epf1-budget-holder.service"]
+        hold += ["--property=After=piglor-gateway.service", "sleep", "infinity"]
+        self.assertEqual([release, hold, release], commands)
 
     def test_the_service_is_checked_again_after_the_last_response(self) -> None:
         original = tool.Service.peak_memory

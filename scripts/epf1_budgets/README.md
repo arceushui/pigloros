@@ -71,6 +71,9 @@ writes one record, failed runs included; keep them all. Exit status: 0 passed, 1
 refused (nothing changed). A failed record keeps every raw value that could still be read; the
 rest are null. A row 3 to 6 run that counts no `execution_steps` fails.
 
+During a run the tool keeps a transient unit, `epf1-budget-holder.service`, ordered after the
+service, because systemd unloads a stopped unit that nothing refers to and forgets how it exited.
+
 ## Scheduled CI runs
 
 The `epf1-budgets` workflow runs every row twice on a hosted runner, weekly and by hand, and is not

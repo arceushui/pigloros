@@ -34,7 +34,7 @@ jobs:
     name: measure
     needs: notices
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +80,7 @@ jobs:
         id: measure
         # Shorter than the job's limit: a job that times out is cancelled, and its
         # records are neither judged nor uploaded.
-        timeout-minutes: 100
+        timeout-minutes: 20
         run: >
           python3 scripts/epf1_budgets_ci.py measure
           --work "${RUNNER_TEMP}/epf1"
