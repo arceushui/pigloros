@@ -22,6 +22,7 @@ import yaml
 import check_epf1_budget_runs as judge
 import check_release_table_tree
 import epf1_budgets_ci as ci
+from test_check_release_table_tree import epf1
 from test_epf1_budget_tool import record
 
 ROOT = ci.ROOT
@@ -191,6 +192,10 @@ class SetupTests(unittest.TestCase):
         tree = ci.git("rev-parse", "HEAD^{tree}")
         ci.write_table(self.base, tree, ci.git("rev-parse", f"HEAD:{path}"), document, trust)
         (self.base / Path(path).name).write_bytes(document)
+        rows = ci.provisional_rows()
+        for name, values in rows.items():
+            record = epf1(values["scheduler_driver_order"])
+            (self.base / f"{name}.epf1").write_bytes(record)
         check_release_table_tree.check(self.base, ROOT, "HEAD")
         manifest = json.loads((self.base / "release-table.json").read_text())
         self.assertEqual("b" * 64, manifest["air_gapped_anchor"]["operator_public_key"])

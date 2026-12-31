@@ -33,12 +33,17 @@ FAKE_WRITER = """#!{python}
 import json, sys
 from pathlib import Path
 
+sys.path.insert(0, {scripts!r})
+from test_check_release_table_tree import epf1
+
 command, directory = sys.argv[1], Path(sys.argv[2])
 if command == "write":
     values = json.loads(Path(sys.argv[3]).read_text())
     rows = values.pop("rows")
     for name, row in rows.items():
-        (directory / f"{{name}}.epf1").write_text(json.dumps([values, row], sort_keys=True))
+        stated = json.dumps([values, row], sort_keys=True)
+        record = epf1(row["scheduler_driver_order"], stated)
+        (directory / f"{{name}}.epf1").write_bytes(record)
 else:
     manifest = json.loads((directory / "release-table.json").read_text())
     if manifest["local_anchor"]["policy_id"] == "refused-by-the-writer":
@@ -182,6 +187,11 @@ def arguments(directory: Path, inputs: dict, writer: Path, output: Path) -> list
     return found
 
 
+def stated(path: Path) -> list:
+    """What the stand-in writer put in one EPF1: the common values and the row's."""
+    return json.loads(tool.cbor_item(path.read_bytes())[0][8])
+
+
 def run(command: list[str]) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -199,7 +209,8 @@ class GeneratorTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.base = Path(directory.name).resolve()
         self.writer = self.base / "writer"
-        self.writer.write_text(FAKE_WRITER.format(python=sys.executable), encoding="utf-8")
+        script = FAKE_WRITER.format(python=sys.executable, scripts=str(ROOT / "scripts"))
+        self.writer.write_text(script, encoding="utf-8")
         self.writer.chmod(0o755)
         self.output = self.base / "table"
         self.inputs = documents()
@@ -244,8 +255,7 @@ class GeneratorTests(unittest.TestCase):
         self.inputs["ceilings"]["ceilings"]["2"]["memory_bytes"] = 222
         self.assertEqual(0, self.generate()[0])
         rows = {
-            name: json.loads((self.output / f"{name}.epf1").read_text())[1]
-            for name, _, _ in release_table.ROWS
+            name: stated(self.output / f"{name}.epf1")[1] for name, _, _ in release_table.ROWS
         }
         self.assertEqual(
             [100, 222, 101, 101, 102, 102],

@@ -521,7 +521,9 @@ does not open the store for profiles.
 
 A tuple that fails installation is left uninstalled and named on standard error, and the other
 tuples stay installed. The Draft `replay-v1` test record passes the row rules; the build refuses it
-in a release table, and installation refuses it again. A trust state that does not open, or a table
+in a release table, and installation refuses it again. A `deterministic-*` profile is also left
+uninstalled unless its EPF1 names the Driver order this build runs, `society-area-a-driver`,
+`society-area-b-driver`, `society-area-c-driver`. A trust state that does not open, or a table
 without one anchor for the scope, leaves every tuple uninstalled. Neither stops `serve`. An
 Air-Gapped profile is also left uninstalled, and named on standard error, unless its EPF1 states the
 digest of the [bundle closure](#release-bundle) that `serve` verified.
@@ -1428,8 +1430,8 @@ fences at the start of a line, and names `pigloros-release-row` nowhere else:
 
 Only the two deterministic dossiers carry `failure_policy`. The build also applies the table rules
 of the profiles, refuses a budget above its compiled hard cap, and refuses an EPF1 record that
-equals one of the repository's Draft test profiles. It does not read Git, so check the tree and blob
-IDs before a release build:
+equals one of the repository's Draft test profiles. It does not read Git, so before a release build
+check the tree and blob IDs, and that each deterministic EPF1 names the reviewed tree's Driver order:
 
 ```bash
 python3 scripts/check_release_table_tree.py --input "$PIGLOROS_RELEASE_TABLE_DIR" --commit <reviewed commit>

@@ -23,6 +23,8 @@ MANIFEST = "release-table.json"
 BLOCK = "pigloros-release-row"
 # The artifact rule that marks a provisional record. A release record never holds it.
 MEASUREMENT_MARKER = "provisional-measurement-only"
+# The Drivers of the launch release, in the order the deterministic rows name them.
+LAUNCH_DRIVERS = ("society-area-a-driver", "society-area-b-driver", "society-area-c-driver")
 # The file name, profile ID and scope of each row, as the row writer names them.
 ROWS = (
     ("live-local", "live-local-v1", "local"),

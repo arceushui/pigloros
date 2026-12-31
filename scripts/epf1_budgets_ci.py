@@ -76,7 +76,12 @@ def provisional_rows() -> dict:
         "minimum_evaluator_version": "1.0.0",
         "maximum_evaluator_version": "1.0.0",
     }
-    return {name: fields for name, _, _ in release_table.ROWS}
+    # A deterministic record is installed only under the Driver order the Gateway runs.
+    drivers = {"scheduler_driver_order": list(release_table.LAUNCH_DRIVERS)}
+    return {
+        name: {**fields, **drivers} if name.startswith("deterministic-") else fields
+        for name, _, _ in release_table.ROWS
+    }
 
 
 def write_table(table: Path, tree: str, blob: str, document: bytes, trust: dict) -> None:

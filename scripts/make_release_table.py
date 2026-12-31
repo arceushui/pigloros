@@ -53,7 +53,7 @@ GROUPS = {
     "deterministic-local": "deterministic",
     "deterministic-air-gapped": "deterministic",
 }
-LAUNCH_DRIVERS = ("society-area-a-driver", "society-area-b-driver", "society-area-c-driver")
+LAUNCH_DRIVERS = release_table.LAUNCH_DRIVERS
 AREA_SCHEMAS = ("society.signal.area_a", "society.signal.area_b", "society.signal.area_c")
 # Fields that an accepted rule settles, so no input states them.
 FIRST_RECORD = {"semantic_version": "1.0.0", "network_allowed": False, "capability_ids": []}

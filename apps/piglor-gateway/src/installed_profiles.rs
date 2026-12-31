@@ -22,6 +22,7 @@ use pos_conformance::{
 use pos_local_erasure_loader::deployment_trust::{
     AIR_GAPPED_DRIFT_MARGIN_SECONDS, DEPLOYMENT_TRUST_STATE_PATH,
 };
+use pos_plugin_society::SOCIETY_AREA_DRIVER_ORDER_V1;
 use pos_runtime::{ExportReplayReleaseV1, ExportTrustContinuityV1};
 use pos_store::trust_policy_registry::{
     CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1, Epf1TrustVerdictV1,
@@ -53,6 +54,9 @@ pub(crate) enum InstallErrorV1 {
     /// The EPF1 is the Draft test record of its profile.
     #[error("{0} is not installed: it is the Draft test record")]
     Draft(&'static str),
+    /// A deterministic EPF1 names another Driver order than this program's.
+    #[error("{0} is not installed: it names another Driver order")]
+    DriverOrder(&'static str),
     /// The Air-Gapped bundle closure is not the one the tuple needs.
     #[error("{0} is not installed: the Air-Gapped bundle closure is not verified for it")]
     Closure(&'static str),
@@ -225,9 +229,19 @@ fn is_draft(profile_id: &str, epf1: &[u8]) -> bool {
     draft_execution_profile_bytes_v1(profile_id).is_ok_and(|draft| draft == epf1)
 }
 
-/// Install one tuple: the rules of its row, no Draft record, its bundle
-/// closure, then every check of the trust policy `current_tps1`, which is
-/// passed unchanged.
+/// Whether `profile` names the Driver order this program runs.
+///
+/// Only a deterministic row runs Drivers.
+fn driver_order_holds(row: ExecutionProfileRowV1, profile: &ExecutionProfileV1) -> bool {
+    !matches!(
+        row,
+        ExecutionProfileRowV1::DeterministicLocal | ExecutionProfileRowV1::DeterministicAirGapped
+    ) || profile.scheduler_driver_order == SOCIETY_AREA_DRIVER_ORDER_V1
+}
+
+/// Install one tuple: the rules of its row, no Draft record, the Driver order
+/// this program runs, its bundle closure, then every check of the trust policy
+/// `current_tps1`, which is passed unchanged.
 fn install(
     registry: &mut DeploymentTrustPolicyRegistryV1,
     current_tps1: &[u8],
@@ -240,8 +254,13 @@ fn install(
         .map_err(|error| InstallErrorV1::Rules(profile_id, error))
         .and_then(|checked| {
             (!is_draft(profile_id, &tuple.epf1))
-                .then(|| ProfilePlanValuesV1::of(&checked))
+                .then_some(checked)
                 .ok_or(InstallErrorV1::Draft(profile_id))
+        })
+        .and_then(|checked| {
+            driver_order_holds(row, &checked.profile)
+                .then(|| ProfilePlanValuesV1::of(&checked))
+                .ok_or(InstallErrorV1::DriverOrder(profile_id))
         })
         .and_then(|values| {
             closure_holds(row, table, closure)

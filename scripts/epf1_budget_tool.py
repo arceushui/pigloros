@@ -399,11 +399,11 @@ def resolve(document, pointer: str):
 
 
 def cbor_item(data: bytes, at: int = 0):
-    """Decode the CBOR item at `at`: the subset an `EXP1` member uses."""
+    """Decode the CBOR item at `at`: the subset an `EXP1` member or an EPF1 record uses."""
     major, info = data[at] >> 5, data[at] & 31
     at += 1
     if info >= 28:
-        raise RunFailed("unsupported CBOR in the EXP1 member")
+        raise RunFailed("unsupported CBOR")
     size = 0 if info < 24 else 1 << (info - 24)
     argument = int.from_bytes(data[at : at + size], "big") if size else info
     at += size
@@ -420,7 +420,7 @@ def cbor_item(data: bytes, at: int = 0):
         return items, at
     if major == 7 and argument in (20, 21, 22):
         return (False, True, None)[argument - 20], at
-    raise RunFailed("unsupported CBOR in the EXP1 member")
+    raise RunFailed("unsupported CBOR")
 
 
 def ulid_text(identifier: bytes) -> str:

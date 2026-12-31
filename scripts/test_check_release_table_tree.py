@@ -12,11 +12,35 @@ import unittest
 from pathlib import Path
 
 import check_release_table_tree as checker
+import release_table
 
 DOCUMENT = b"throwaway failure policy\n"
 DOCUMENT_PATH = "docs/counterfactual-failure-policy.md"
 DOCUMENT_NAME = "failure-policy.md"
 IDENTITY = ("-c", "user.name=test", "-c", "user.email=test@example.invalid")
+DRIVERS = list(release_table.LAUNCH_DRIVERS)
+AREA_SOURCE = Path(__file__).resolve().parent.parent / checker.DRIVER_SOURCE
+
+
+def cbor_head(major: int, size: int) -> bytes:
+    if size < 24:
+        return bytes([major << 5 | size])
+    info, width = next(
+        (info, width) for info, width in ((24, 1), (25, 2), (26, 4)) if size < 1 << 8 * width
+    )
+    return bytes([major << 5 | info]) + size.to_bytes(width, "big")
+
+
+def cbor_text(value: str) -> bytes:
+    encoded = value.encode("utf-8")
+    return cbor_head(3, len(encoded)) + encoded
+
+
+def epf1(drivers: list[str], rest: str = "") -> bytes:
+    """A stand-in EPF1 record: field 7 names ``drivers``, field 8 holds ``rest``."""
+    order = cbor_head(4, len(drivers)) + b"".join(map(cbor_text, drivers))
+    fields = [cbor_head(0, 0)] * checker.DRIVER_ORDER_FIELD + [order, cbor_text(rest)]
+    return cbor_head(4, len(fields)) + b"".join(fields)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -35,6 +59,9 @@ class ReleaseTableTree(unittest.TestCase):
         (self.repo / "docs").mkdir(parents=True)
         git(self.repo, "init", "--quiet")
         (self.repo / DOCUMENT_PATH).write_bytes(DOCUMENT)
+        source = self.repo / checker.DRIVER_SOURCE
+        source.parent.mkdir(parents=True)
+        source.write_bytes(AREA_SOURCE.read_bytes())
         self.commit()
         self.item = {
             "path": DOCUMENT_PATH,
@@ -49,13 +76,18 @@ class ReleaseTableTree(unittest.TestCase):
                 "git_mode": "100644",
             },
             "rows": [
-                {"profile_id": profile_id, "dossier": f"{profile_id}.md"}
+                {
+                    "profile_id": profile_id,
+                    "epf1": f"{profile_id}.epf1",
+                    "dossier": f"{profile_id}.md",
+                }
                 for profile_id in checker.DETERMINISTIC
             ],
         }
         (self.input / DOCUMENT_NAME).write_bytes(DOCUMENT)
         for profile_id in checker.DETERMINISTIC:
             self.write_dossier(profile_id, self.item)
+            (self.input / f"{profile_id}.epf1").write_bytes(epf1(DRIVERS))
 
     def commit(self) -> None:
         git(self.repo, "add", "--all")
@@ -86,6 +118,38 @@ class ReleaseTableTree(unittest.TestCase):
 
     def test_matching_input_passes(self) -> None:
         self.assertEqual(self.run_check()[0], 0)
+
+    def test_another_driver_order_is_rejected_in_either_row(self) -> None:
+        for profile_id in checker.DETERMINISTIC:
+            record = self.input / f"{profile_id}.epf1"
+            for drivers in (DRIVERS[::-1], DRIVERS[:2], [*DRIVERS, "driver-a"], ["driver-a"]):
+                with self.subTest(profile_id=profile_id, drivers=drivers):
+                    record.write_bytes(epf1(drivers))
+                    self.assert_rejected(f"{profile_id}: EPF1 field 7 is not")
+            record.write_bytes(epf1(DRIVERS))
+
+    def test_a_file_that_is_no_epf1_is_rejected(self) -> None:
+        record = self.input / f"{checker.DETERMINISTIC[0]}.epf1"
+        for content in (b"", b"\xa0", b"\x81\x00", b"\x00", epf1(DRIVERS)[:-12]):
+            with self.subTest(content=content):
+                record.write_bytes(content)
+                self.assert_rejected("is not an EPF1 record")
+
+    def test_the_driver_order_is_the_one_the_reviewed_source_states(self) -> None:
+        source = AREA_SOURCE.read_text(encoding="utf-8")
+        self.assertEqual(DRIVERS, checker.driver_order(source))
+        changed = source.replace(
+            "SocietyArea::A.driver_name(),\n    SocietyArea::B.driver_name(),",
+            "SocietyArea::B.driver_name(),\n    SocietyArea::A.driver_name(),",
+        )
+        (self.repo / checker.DRIVER_SOURCE).write_text(changed, encoding="utf-8")
+        self.commit()
+        self.manifest["source_tree_id"] = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.assert_rejected("is not the reviewed tree's Driver order")
+        (self.repo / checker.DRIVER_SOURCE).write_text("// moved\n", encoding="utf-8")
+        self.commit()
+        self.manifest["source_tree_id"] = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.assert_rejected("states no Driver order")
 
     def test_tree_of_another_commit_is_rejected(self) -> None:
         (self.repo / "other").write_text("later\n", encoding="utf-8")
