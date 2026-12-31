@@ -1,0 +1,103 @@
+# Runs the EPF1 budget workloads regularly, to notice a failed workload, unequal
+# values or a large rise early. It is never a required check. Its values choose no
+# ceiling and are no release evidence: the official runs are on the release VMs.
+#
+# The Gateway it builds trusts only keys made in the job. No key, table or build
+# leaves the job; only the run records, a proposed baseline, the log and the summary do.
+name: epf1-budgets
+
+on:
+  schedule:
+    - cron: 37 5 * * 2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: epf1-budgets-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  notices:
+    name: third-party-notices
+    permissions:
+      contents: read
+    uses: ./.github/workflows/third-party-notices.yml
+    with:
+      scope: gateway
+
+  measure:
+    name: measure
+    needs: notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reclaim unused SDK headroom
+        run: |
+          sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet/sdk
+          df -h / "${RUNNER_TEMP}"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+      - name: Install evaluator packaging tools
+        run: |
+          bash scripts/prepare-ubuntu-package-mirror.sh b3sum jq
+      - name: Package the evaluator for the bundle closure
+        run: bash scripts/package-reference-evaluator.sh "${RUNNER_TEMP}/reference-evaluator"
+      - name: Download the notice bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+          path: ${{ runner.temp }}/third-party-notices
+      - name: Build the signer of trust records and the writer of the table rows
+        run: >
+          cargo build -p pos-conformance --locked
+          --bin sign-conformance-report --example provisional_release_rows
+      - name: Make throwaway keys, the bundle closure and a provisional release table
+        run: >
+          python3 scripts/epf1_budgets_ci.py prepare
+          --work "${RUNNER_TEMP}/epf1"
+          --signer target/debug/sign-conformance-report
+          --row-writer target/debug/examples/provisional_release_rows
+          --evaluator "${RUNNER_TEMP}/reference-evaluator"
+          --notices "${RUNNER_TEMP}/third-party-notices"
+      - name: Check the release table against the source tree
+        run: >
+          python3 scripts/check_release_table_tree.py
+          --input "${RUNNER_TEMP}/epf1/table" --commit HEAD
+      - name: Build the Gateway with the provisional release table
+        env:
+          PIGLOROS_RELEASE_TABLE_DIR: ${{ runner.temp }}/epf1/table
+        run: cargo build --locked --release -p piglor-gateway --bin piglor-gateway
+      - name: Run every row in Local and Air-Gapped mode
+        id: measure
+        # Shorter than the job's limit: a job that times out is cancelled, and its
+        # records are neither judged nor uploaded.
+        timeout-minutes: 20
+        run: >
+          python3 scripts/epf1_budgets_ci.py measure
+          --work "${RUNNER_TEMP}/epf1"
+          --gateway target/release/piglor-gateway
+          --signer target/debug/sign-conformance-report
+      - name: Judge the run records
+        if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
+        run: >
+          python3 scripts/check_epf1_budget_runs.py "${RUNNER_TEMP}/epf1/records"
+          --baseline scripts/epf1_budgets/ci-baseline.json
+          --proposed "${RUNNER_TEMP}/epf1/proposed-baseline.json"
+      - name: Upload the run records
+        if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: epf1-budget-records
+          path: |
+            ${{ runner.temp }}/epf1/records
+            ${{ runner.temp }}/epf1/proposed-baseline.json
+          if-no-files-found: warn

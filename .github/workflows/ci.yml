@@ -2448,6 +2448,8 @@ jobs:
         run: python scripts/test_air_gapped_seccomp_exec.py
       - name: Test the EPF1 budget measurement tool
         run: python scripts/test_epf1_budget_tool.py
+      - name: Test the scheduled EPF1 budget run scripts
+        run: python scripts/test_epf1_budgets_ci.py
       - name: Check current community Plugin adapter documentation
         run: |
           python scripts/check_plugin_adapter_docs.py
