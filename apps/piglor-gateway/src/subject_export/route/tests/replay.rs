@@ -38,6 +38,7 @@ use crate::{
     replay::worker::GatewayReplayHandlerV1,
 };
 
+mod erasure;
 mod profile;
 
 const REPLAYS: &str = "/v1/replays";
@@ -66,7 +67,13 @@ async fn scene_in(
     let grants: Vec<_> = EXPORT_GRANTS.into_iter().chain(REPLAY_GRANTS).collect();
     let store: (GatewayHostStoreV1, fn(&str)) = (GatewayHostStoreV1::Standard, |_| ());
     let principal = provision(&["export"], true, &grants);
-    let mut served = served_bound(directory, &principal, store, mode).await;
+    let served = served_bound(directory, &principal, store, mode).await;
+    scene_over(served, with_key).await
+}
+
+/// `served` with a person key of the actor, the export key when `with_key`,
+/// and one owned, empty Timeline.
+async fn scene_over(mut served: ServedRoutes, with_key: bool) -> Scene {
     let actor = actor().must();
     let (signer, timeline) = served
         .gateway

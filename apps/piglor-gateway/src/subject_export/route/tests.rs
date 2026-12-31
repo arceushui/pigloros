@@ -238,6 +238,11 @@ async fn served_bound(
     let host = test_attach_host(host(kind).must(), &binding);
     let gateway =
         local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();
+    served_of(gateway).await
+}
+
+/// `gateway` with its router and the consent its session discloses.
+async fn served_of(gateway: Gateway) -> ServedRoutes {
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
