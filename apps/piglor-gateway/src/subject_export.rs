@@ -521,7 +521,7 @@ impl Gateway {
                     .is_some_and(|consent| consent.export_permitted())
         };
         let new = Box::pin(self.store.build_new_export(new, &wanted)).await?;
-        let (permit, (consent_ref, consent_digest)) = self
+        let (permit, checked) = self
             .export_create_permit(
                 self.authorize_operation(
                     GatewayOperationV1::CREATE_EXPORT,
@@ -534,11 +534,7 @@ impl Gateway {
             )
             .await?;
         let new = new.ok_or_else(export_ended)?;
-        let commit = ExportCommitV1 {
-            consent_ref,
-            consent_digest,
-            ..commit
-        };
+        let commit = commit.under(checked);
         let committing = self.export_command(move |host| {
             finish_new_export(host, &commit, &admission, new, Instant::now())
         });

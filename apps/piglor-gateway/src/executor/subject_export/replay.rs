@@ -34,7 +34,7 @@ use ulid::Ulid;
 use super::{
     build::{export_changed, require_unstopped, ExportBuildV1, OpenedEventsV1},
     export_ran,
-    fold::{TimelineFoldErrorV1, TimelineFoldV1},
+    fold::{before_deadline, TimelineFoldErrorV1, TimelineFoldV1},
     pins::ExportPinsV1,
     BuiltExportMemberV1, ExportBuiltRecordsV1, ExportLimitsV1, ExportResult, NewExportV1,
     StoredExportV1,
@@ -247,7 +247,7 @@ impl ExportFoldEndingV1 {
             end,
             fold,
         } = self;
-        let folded = fold.finish(|| Instant::now() < end);
+        let folded = fold.finish(|| before_deadline(end));
         let timeline_id = folded.meta.id;
         let result = match folded.result {
             Ok(result) => export_history_is_hidden(
@@ -291,8 +291,17 @@ pub(super) fn export_fold_step(
         deadline,
         remaining_read_bytes: context.read_bytes,
     };
-    let mut may_continue = || Instant::now() < deadline;
-    let progress = match fold.step(host, &mut budget, &mut may_continue) {
+    let mut may_continue = || before_deadline(deadline);
+    // A part with no time left runs no step, so a fold whose steps do not move
+    // on still ends at its limit.
+    let stepped = if may_continue() {
+        fold.step(host, &mut budget, &mut may_continue)
+    } else {
+        Err(TimelineFoldErrorV1::Fold(
+            ExportTimelineResultErrorV1::Stopped,
+        ))
+    };
+    let progress = match stepped {
         Ok(false) => ExportFoldProgressV1::More,
         Ok(true) => ExportFoldProgressV1::Folded,
         Err(error) => {

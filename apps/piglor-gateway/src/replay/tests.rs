@@ -215,6 +215,18 @@ impl Lab {
         request: ReplayRequestV1,
         release: ExportReplayReleaseV1,
     ) -> Result<Ulid, ReplayErrorV1> {
+        self.admit_after(key, request, release, |_| {})
+    }
+
+    /// [`Self::admit_as`] with `built` run between the export's build and the
+    /// admission.
+    fn admit_after(
+        &mut self,
+        key: &[u8],
+        request: ReplayRequestV1,
+        release: ExportReplayReleaseV1,
+        built: impl FnOnce(&mut ErasureExecutionHostV1),
+    ) -> Result<Ulid, ReplayErrorV1> {
         let query = ReplayExportQueryV1 {
             export_id: EventId::from_ulid(request.export_id),
             principal_id: PRINCIPAL,
@@ -249,13 +261,14 @@ impl Lab {
             timelines: &self.timelines,
         };
         let limits = (ExportKeepV1::Nothing, &UNHURRIED);
-        let built = pin_replay_export(&mut self.host, query, limits, Instant::now())
+        let export = pin_replay_export(&mut self.host, query, limits, Instant::now())
             .and_then(|(stored, mut build)| {
                 while !build.step(&mut self.host)? {}
                 Ok((stored, build))
             })
             .map_err(source_failure)?;
-        admit_replay(&mut self.host, &ledger, &admit, built).map(|admitted| match admitted {
+        built(&mut self.host);
+        admit_replay(&mut self.host, &ledger, &admit, export).map(|admitted| match admitted {
             AdmittedV1::Fresh(committed) | AdmittedV1::Retried(committed) => {
                 committed.claim_event_id
             }
@@ -1482,4 +1495,70 @@ fn a_revocation_published_during_the_fold_is_never_verified_exact() {
             Some(SafeErrorCodeV1::ArtifactRevoked)
         )
     );
+}
+
+/// The attempt of `run` up to its final command, with nothing folded yet.
+fn checked_attempt(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayPendingV1 {
+    let pinned = pin_replay_run(host, run, Instant::now()).ok();
+    let (stored, mut build) = pinned.ok_or("the export is pinned").must();
+    while !build.step(host).must() {}
+    check_replay(host, run, (stored, build))
+        .ok()
+        .ok_or("the export is checked")
+        .must()
+}
+
+/// A final command that was given a history still to fold repeats the attempt,
+/// and one that was given an unreadable history records that.
+#[test]
+fn an_unfolded_history_repeats_and_an_unreadable_one_is_recorded() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, run) = admitted_run(&mut lab);
+    let folding = checked_attempt(&mut lab.host, &run);
+    assert!(matches!(
+        &folding,
+        ReplayPendingV1::Open(_, ReplayHistoryStateV1::Folding(_))
+    ));
+    let step = finish_replay_run(&mut lab.host, &run, folding);
+    assert_eq!(step, ReplayStepV1::Retry);
+    let unreadable = match checked_attempt(&mut lab.host, &run) {
+        ReplayPendingV1::Open(open, _) => {
+            ReplayPendingV1::Open(open, ReplayHistoryStateV1::Unreadable)
+        }
+        refused => refused,
+    };
+    let step = finish_replay_run(&mut lab.host, &run, unreadable);
+    assert_eq!(recorded(&step), "UnverifiableArtifactsMissing");
+}
+
+/// The check and the final command of an attempt read the claim first and
+/// answer the result it has.
+#[test]
+fn an_attempt_that_meets_a_result_answers_it() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, run) = admitted_run(&mut lab);
+    let pinned = pin_replay_run(&mut lab.host, &run, Instant::now()).ok();
+    let (stored, mut build) = pinned.ok_or("the export is pinned").must();
+    while !build.step(&mut lab.host).must() {}
+    let pending = checked_attempt(&mut lab.host, &run);
+    let first = run_replay(&mut lab.host, &run);
+    assert_eq!(recorded(&first), "VerifiedExact");
+    let checked = check_replay(&mut lab.host, &run, (stored, build));
+    assert_eq!(checked.err(), Some(first.clone()));
+    let finished = finish_replay_run(&mut lab.host, &run, pending);
+    assert_eq!(finished, first);
+}
+
+/// The admission checks the pinned rows again, so a freeze that came after the
+/// build admits nothing.
+#[test]
+fn a_freeze_after_the_build_admits_no_claim() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let refused = lab.admit_after(b"r-1", request, release, |host| {
+        host.freeze_timeline_for_test(timeline);
+    });
+    assert!(refused.is_err());
 }

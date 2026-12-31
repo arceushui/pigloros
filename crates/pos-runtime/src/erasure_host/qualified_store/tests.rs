@@ -526,6 +526,8 @@ fn an_owner_store_view_answers_what_a_person_has() -> TestResult {
         PersonDataStoreV1::recorded_timeline_owner(&view, &permit, owned)?,
         Some(person)
     );
+    let key = PersonDataStoreV1::timeline_person_key(&view, &permit, owned)?;
+    assert_eq!(key.map(|key| (key.person, key.epoch)), Some((person, 1)));
     view.close().map_err(|_| "close")?;
     Ok(())
 }

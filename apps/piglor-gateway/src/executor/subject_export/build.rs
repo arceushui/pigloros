@@ -15,6 +15,8 @@ use std::{
     time::Instant,
 };
 
+use zeroize::{Zeroize, Zeroizing};
+
 use pos_core::{
     store::zeroize_event_plaintext_staging, CoreError, EntityId, ErasureHostErrorV1, Event,
     GatewayModeBindingPortV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, Seq, TimelineId,
@@ -89,40 +91,42 @@ impl ExportKeepV1 {
     }
 }
 
-/// Events a build holds opened, wiped when they are dropped.
-#[derive(Debug, Default)]
-pub(crate) struct OpenedEventsV1(Vec<Event>);
+/// Opened Events, to wipe together.
+#[derive(Default)]
+struct HeldEventsV1 {
+    events: Vec<Event>,
+}
 
-impl OpenedEventsV1 {
-    pub(crate) const fn new(events: Vec<Event>) -> Self {
-        Self(events)
-    }
-
-    pub(crate) fn as_slice(&self) -> &[Event] {
-        &self.0
-    }
-
-    pub(crate) fn append(&mut self, mut more: Self) {
-        self.0.append(&mut more.0);
-    }
-
-    /// The Events, for a caller that holds them opened in turn.
-    pub(crate) fn take(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.0)
-    }
-
+impl Zeroize for HeldEventsV1 {
     /// Wipe every payload that no other copy shares.
-    fn wipe(&mut self) {
-        for event in &mut self.0 {
+    fn zeroize(&mut self) {
+        for event in &mut self.events {
             // A shared payload stays: its other holder still reads it.
             let _scrubbed = zeroize_event_plaintext_staging(std::slice::from_mut(event));
         }
     }
 }
 
-impl Drop for OpenedEventsV1 {
-    fn drop(&mut self) {
-        self.wipe();
+/// Events a build holds opened, wiped when they are dropped.
+#[derive(Debug, Default)]
+pub(crate) struct OpenedEventsV1(Zeroizing<HeldEventsV1>);
+
+impl OpenedEventsV1 {
+    pub(crate) fn new(events: Vec<Event>) -> Self {
+        Self(Zeroizing::new(HeldEventsV1 { events }))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Event] {
+        &self.0.events
+    }
+
+    pub(crate) fn append(&mut self, mut more: Self) {
+        self.0.events.append(&mut more.0.events);
+    }
+
+    /// The Events, for a caller that holds them opened in turn.
+    pub(crate) fn take(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.0.events)
     }
 }
 
@@ -277,8 +281,11 @@ impl ExportBuildV1 {
     fn work_share(&mut self, host: &mut ErasureExecutionHostV1) -> BuildResult<bool> {
         export_deadline_check(self.budget.deadline, Instant::now())?;
         let mut share = ExportStepShareV1::default();
-        while share.has_room() && self.members.len() < self.items.len() {
-            self.work_next(host, &mut share)?;
+        while share.has_room() {
+            let Some(&item) = self.items.get(self.members.len()) else {
+                break;
+            };
+            self.work_next(host, &mut share, item)?;
         }
         if self.members.len() < self.items.len() {
             return Ok(false);
@@ -286,24 +293,25 @@ impl ExportBuildV1 {
         self.note_member_epochs().map(|()| true)
     }
 
-    /// One read call, or the revisions that follow one another.
+    /// One read call of `item`, the next member, or the revisions that follow
+    /// one another from it.
     fn work_next(
         &mut self,
         host: &mut ErasureExecutionHostV1,
         share: &mut ExportStepShareV1,
+        item: ExportItemV1,
     ) -> BuildResult<()> {
-        if self.current.is_some() {
-            return self.timeline_call(host, share);
+        if let Some(work) = self.current.take() {
+            return self.timeline_call(host, share, work);
         }
-        match self.items.get(self.members.len()).copied() {
-            Some(ExportItemV1::Timeline {
+        match item {
+            ExportItemV1::Timeline {
                 id,
                 local_head,
                 ensemble,
                 available,
-            }) => self.start_timeline(host, share, (id, local_head, ensemble, available)),
-            Some(ExportItemV1::Revision { .. }) => self.revision_run(host, share),
-            None => Ok(()),
+            } => self.start_timeline(host, share, (id, local_head, ensemble, available)),
+            ExportItemV1::Revision { .. } => self.revision_run(host, share),
         }
     }
 
@@ -319,19 +327,19 @@ impl ExportBuildV1 {
             .pins
             .row(ExportRowIdV1::Timeline(id))
             .ok_or(ExportBuildErrorV1::Internal)?;
-        let unread = match row.state {
-            ExportRowStateV1::Hidden => Some(hidden_export_member(id)),
-            _ => (!available || !row.readable()).then(|| frozen_export_member(id)),
-        };
-        if let Some(member) = unread {
+        let meta = row.meta.clone().filter(|_| available && row.readable());
+        let Some(meta) = meta else {
+            let member = match row.state {
+                ExportRowStateV1::Hidden => hidden_export_member(id),
+                _ => frozen_export_member(id),
+            };
             let member = if ensemble {
                 export_as_ensemble(member, id)
             } else {
                 member
             };
             return self.push_member(member);
-        }
-        let meta = row.meta.clone().ok_or(ExportBuildErrorV1::Internal)?;
+        };
         let keep_bytes = self.keep == ExportKeepV1::Bytes;
         let writer = if ensemble {
             ExportMemberWriterV1::ensemble(id, self.actor, local_head, keep_bytes)
@@ -346,15 +354,15 @@ impl ExportBuildV1 {
             };
             ExportMemberWriterV1::events(head, self.actor, local_head, keep_bytes)
         };
-        self.current = Some(Box::new(ExportTimelineWorkV1 {
+        let work = ExportTimelineWorkV1 {
             meta,
             local_head,
             ensemble,
             next: 1,
             writer,
             own: OpenedEventsV1::default(),
-        }));
-        self.timeline_call(host, share)
+        };
+        self.timeline_call(host, share, Box::new(work))
     }
 
     /// Read one call of the Timeline member being written, and write its rows.
@@ -362,8 +370,8 @@ impl ExportBuildV1 {
         &mut self,
         host: &mut ErasureExecutionHostV1,
         share: &mut ExportStepShareV1,
+        mut work: Box<ExportTimelineWorkV1>,
     ) -> BuildResult<()> {
-        let mut work = self.current.take().ok_or(ExportBuildErrorV1::Internal)?;
         let first = work.next;
         let before = self.budget.remaining_read_bytes;
         let read = host
@@ -516,7 +524,7 @@ impl ExportBuildV1 {
         timeline: TimelineId,
         (first, next): (u64, u64),
     ) -> BuildResult<()> {
-        let Some(epochs) = self.epochs.as_mut().filter(|_| next > first) else {
+        let Some(epochs) = self.epochs.as_mut() else {
             return Ok(());
         };
         export_call_epochs(
@@ -692,4 +700,82 @@ pub(super) fn export_call_epochs(
         .load_commit_epochs(timeline, Seq::from_u64(first), Seq::from_u64(last))
         .map(|found| epochs.extend(found))
         .map_err(ExportBuildErrorV1::Binding)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use pos_core::{CanonicalBytes, EventId, Hash, Kind, SchemaVersion, WallTime};
+
+    use super::super::{
+        pin_new_export,
+        tests::{
+            export_admission_of, export_host, export_ok, fresh_export_commit, owned_root, MustV1,
+            EVENTS,
+        },
+        ExportPinV1,
+    };
+    use super::*;
+
+    /// A change and a freeze that a step met are answered as a change, whatever
+    /// the pinned rows answer now.
+    #[test]
+    fn a_change_or_a_freeze_met_by_a_step_is_answered_as_a_change() {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        owned_root(&mut host, actor, 1);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = export_admission_of(ExportLimitsV1::SERVED);
+        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+        let new = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => Some(*new),
+            ExportPinV1::Retried(_) => None,
+        };
+        let build = new.ok_or("a fresh request builds").must().build;
+        let frozen = ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen);
+        for error in [ExportBuildErrorV1::Changed, frozen] {
+            let answer = export_ok(build.step_refusal(&mut host, error)).must();
+            assert_eq!(
+                format!("{answer:?}"),
+                "Store(ErasureContainmentUnavailable)"
+            );
+        }
+    }
+
+    /// The wipe that runs when opened Events are dropped empties their payload
+    /// and type, and leaves a payload another copy still reads.
+    #[test]
+    fn a_wipe_empties_every_payload_no_other_copy_reads() {
+        let event = |payload: CanonicalBytes| Event {
+            id: EventId::new(),
+            entity: EntityId::new(),
+            event_type: Kind::new("note"),
+            payload,
+            wall_time: WallTime::from_micros(0),
+            seq: Seq::from_u64(1),
+            causation_id: None,
+            correlation_id: None,
+            schema_version: SchemaVersion::V1,
+            signature: None,
+            signature_identity: None,
+            origin: None,
+            payload_hash: Hash::from_bytes([0; 32]),
+        };
+        let shared = CanonicalBytes::from_vec(vec![2, 3]);
+        let mut held = HeldEventsV1 {
+            events: vec![
+                event(CanonicalBytes::from_vec(vec![1])),
+                event(shared.clone()),
+            ],
+        };
+        held.zeroize();
+        let left: Vec<(&str, &[u8])> = held
+            .events
+            .iter()
+            .map(|event| (event.event_type.as_str(), event.payload.as_slice()))
+            .collect();
+        let untouched: (&str, &[u8]) = ("note", &[2, 3]);
+        assert_eq!(left, [("", &[][..]), untouched]);
+        assert_eq!(shared.as_slice(), [2, 3]);
+    }
 }

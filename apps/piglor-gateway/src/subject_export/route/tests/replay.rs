@@ -1148,3 +1148,64 @@ async fn a_consent_withdrawn_in_the_last_attempt_is_recorded_as_revoked() {
     finish(&scene.served).await;
     drop(scene);
 }
+
+/// The final command reads the trust state again: a successor that revokes the
+/// profile between two steps of the worker is what the result records.
+#[tokio::test]
+async fn a_trust_change_between_the_steps_of_the_worker_is_recorded() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    let pauses = AtomicUsize::new(0);
+    let advance = move || {
+        if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+            let digest = deployment.digest(Row::ReplayLocal);
+            deployment
+                .advance(|successor| revoke_digest(successor, digest))
+                .must();
+        }
+    };
+    pause_between(&mut scene, Arc::new(advance));
+    let marked = handle(&scene.served.gateway, &id).await;
+    assert_eq!(marked, ClaimOutcomeV1::Marked);
+    let done = read(&scene.served.app, &id).await.json();
+    assert_eq!(
+        (&done["state"], &done["verification_outcome"]),
+        (&json!("complete"), &json!("invalid-manifest"))
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// An export whose stored seal cannot be decoded is damage, for the worker and
+/// for a new `createReplay`.
+#[tokio::test]
+async fn an_undecodable_seal_is_an_internal_failure() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let export = exported(app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(app, "r-1", &body).await);
+    let changed = rusqlite::Connection::open(store_path(&directory).must())
+        .must()
+        .execute("UPDATE gateway_export_seals SET content = x'00'", [])
+        .must();
+    assert_eq!(changed, 1);
+    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked);
+    assert_eq!(stored_failure(&scene).await, "internal-safe-failure");
+    assert_eq!(
+        answer(&replay(app, "r-2", &body).await),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("internal-safe-failure")
+        )
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}

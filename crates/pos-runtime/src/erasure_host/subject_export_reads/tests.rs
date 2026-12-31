@@ -76,7 +76,8 @@ fn budget(remaining_read_bytes: u64) -> ExportReadBudgetV1 {
     }
 }
 
-/// Every call of one member read, from local sequence 1 to `local_head`.
+/// Every call of one member read, from local sequence 1 to `local_head`, or
+/// to the first call that answers no Event.
 fn read(
     host: &mut ErasureExecutionHostV1,
     meta: &TimelineMeta,
@@ -87,8 +88,10 @@ fn read(
     loop {
         let first = 1 + ok(u64::try_from(events.len()));
         let mut sender = ok(host.read_sender());
-        events.extend(sender.read_export_timeline_member(meta, first, local_head, budget)?);
-        if ok(u64::try_from(events.len())) >= local_head {
+        let page = sender.read_export_timeline_member(meta, first, local_head, budget)?;
+        let ended = page.is_empty();
+        events.extend(page);
+        if ended || ok(u64::try_from(events.len())) >= local_head {
             return Ok(events);
         }
     }

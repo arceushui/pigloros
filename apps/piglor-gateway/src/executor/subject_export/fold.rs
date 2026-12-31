@@ -5,6 +5,8 @@
 //! most one share per step. The last step reads the Snapshot under the erasure
 //! fence; encoding it is left to a caller that does not hold the store worker.
 
+use std::{num::NonZeroUsize, time::Instant};
+
 use pos_conformance::{
     ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1,
     ExportTimelineSnapshotV1,
@@ -17,9 +19,14 @@ use pos_runtime::{
 
 use super::{
     build::{OpenedEventsV1, EXPORT_STEP_EVENTS},
-    ExportResult,
+    export_deadline_check, ExportResult,
 };
 use crate::subject_export::SubjectExportFailureV1;
+
+/// Whether a part of a fold that must stop at `deadline` may still run.
+pub(crate) fn before_deadline(deadline: Instant) -> bool {
+    export_deadline_check(deadline, Instant::now()).is_ok()
+}
 
 /// Why a step of a fold has no result.
 #[derive(Debug)]
@@ -154,8 +161,10 @@ impl TimelineFoldV1 {
                 .and_then(|mut reads| {
                     reads.read_export_inherited_history(&self.meta, self.next, budget)
                 })?;
-            read += page.len();
-            self.next += u64::try_from(page.len()).unwrap_or(u64::MAX);
+            // An answer without an Event would be asked for again for ever.
+            let count = NonZeroUsize::new(page.len()).ok_or(ExportReadErrorV1::Incomplete)?;
+            read += count.get();
+            self.next += u64::try_from(count.get()).unwrap_or(u64::MAX);
             self.history.append(OpenedEventsV1::new(page));
         }
         Ok(read)

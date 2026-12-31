@@ -223,6 +223,132 @@ fn a_step_holds_at_most_256_read_calls() {
     assert_eq!(admitted.claim.revisions.len(), 257);
 }
 
+/// Append `count` Events that each count 256 KiB toward the read bytes.
+fn append_large(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    entity: EntityId,
+    count: usize,
+) {
+    let payload = vec![0; (1 << 18) - 64 - "note".len()];
+    let draft = EventDraft::new(entity, Kind::new("note"), CanonicalBytes::from_vec(payload));
+    for _ in 0..count {
+        let drafts = std::slice::from_ref(&draft);
+        host.command_sender().must().append(timeline, drafts).must();
+    }
+}
+
+/// A step ends once its reads reach 2 MiB, and not before.
+#[test]
+fn a_step_ends_at_2_mib_of_reads() {
+    // Two Timelines of five such Events: the first leaves the step room.
+    let mut under = stage(false, 0);
+    let second = owned_root(&mut under.host, under.actor, 0);
+    for timeline in [under.root, second] {
+        append_large(&mut under.host, timeline, under.actor, 5);
+    }
+    let (steps, _) = built_in_steps(&mut under, EVENTS);
+    assert_eq!(steps, 1);
+    // Eight are exactly 2 MiB, so the ninth is read by the next step.
+    let mut reached = stage(false, 0);
+    append_large(&mut reached.host, reached.root, reached.actor, 9);
+    let (steps, _) = built_in_steps(&mut reached, EVENTS);
+    assert_eq!(steps, 2);
+}
+
+/// A member whose last Event is alone in a read call has every row.
+#[test]
+fn a_member_one_event_past_a_read_call_has_every_row() {
+    let mut stage = stage(false, 257);
+    let (steps, admitted) = built_in_steps(&mut stage, EVENTS);
+    assert_eq!(steps, 1);
+    let rows = rows_of(&mut stage.host, stage.actor, admitted.export_id, 1);
+    assert_eq!(rows, 257);
+}
+
+/// A commit after the pin is outside the cut, so its mode is not claimed.
+#[test]
+fn a_commit_after_the_pin_adds_no_epoch_to_the_claim() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let new = pinned(&mut host, &commit, &served());
+    let mut host = migrate_export_host(host);
+    append_many(&mut host, root, actor, 1);
+    let admitted = export_ok(finish(&mut host, &commit, &served(), new)).must();
+    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+}
+
+/// A build past its deadline says so, also when a pinned row changed.
+#[test]
+fn a_passed_deadline_is_answered_before_a_changed_row() {
+    let mut stage = stage(false, 1);
+    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let mut new = pinned(&mut stage.host, &commit, &served());
+    stage.host.freeze_timeline_for_test(stage.root);
+    new.build.expire_for_test();
+    assert_eq!(
+        refusal_text(new.build.step(&mut stage.host)),
+        "Gateway(EventReadTimeExceeded { maximum_micros: 8000000 })"
+    );
+}
+
+/// The final step's request is the admitted one under the consent of its own
+/// decision.
+#[test]
+fn a_request_under_a_later_consent_keeps_the_rest_of_itself() {
+    let commit = fresh_export_commit(EntityId::new(), "k-1", EVENTS);
+    let checked = (EventId::new(), [7; 32]);
+    let later = commit.under(checked);
+    assert_eq!((later.consent_ref, later.consent_digest), checked);
+    assert_eq!(
+        (
+            later.principal_id,
+            later.actor,
+            later.include,
+            later.claim_key
+        ),
+        (
+            commit.principal_id,
+            commit.actor,
+            commit.include,
+            commit.claim_key
+        )
+    );
+}
+
+/// Two builds of one request append one claim, which both answer.
+#[test]
+fn two_builds_of_one_request_append_one_claim() {
+    let mut stage = stage(false, 1);
+    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let first = pinned(&mut stage.host, &commit, &served());
+    let second = pinned(&mut stage.host, &commit, &served());
+    let admitted = export_ok(finish(&mut stage.host, &commit, &served(), first)).must();
+    let again = export_ok(finish(&mut stage.host, &commit, &served(), second)).must();
+    assert_eq!(again.export_id, admitted.export_id);
+    assert_eq!(exports_events(&mut stage.host).must().len(), 1);
+}
+
+/// The ceiling is checked again at the final step.
+#[test]
+fn a_claim_past_the_ceiling_at_the_final_step_appends_nothing() {
+    let mut stage = stage(false, 1);
+    let one = export_admission_of(ExportLimitsV1 {
+        exports: 1,
+        ..ExportLimitsV1::SERVED
+    });
+    let first = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let second = fresh_export_commit(stage.actor, "k-2", EVENTS);
+    let admitted = pinned(&mut stage.host, &first, &one);
+    let refused = pinned(&mut stage.host, &second, &one);
+    export_ok(finish(&mut stage.host, &first, &one, admitted)).must();
+    let answer = finish(&mut stage.host, &second, &one, refused);
+    assert_eq!(refusal_text(answer), "StoreFull");
+    assert_eq!(exports_events(&mut stage.host).must().len(), 1);
+}
+
 /// The epochs of a Timeline whose commits span a mode migration and more than
 /// one read call are all claimed.
 #[test]
@@ -1441,32 +1567,292 @@ mod linux {
     /// Event counts, and those skipped.
     type FoldedRecords = (usize, Vec<(TimelineId, u64)>, Vec<ExportSkippedTimelineV1>);
 
-    /// A new export of `stage` under `key`. `before` runs ahead of each fold
-    /// step, and with nothing before the final step.
+    /// A sealing admission with times a slow runner does not meet, whose folds
+    /// read at most `replay_read_bytes` of inherited history.
+    fn sealing_reading(replay_read_bytes: u64) -> ExportAdmissionV1 {
+        ExportAdmissionV1 {
+            limits: ExportLimitsV1 {
+                build_budget: Duration::from_mins(1),
+                replay_time: Duration::from_mins(1),
+                replay_read_bytes,
+                ..ExportLimitsV1::SERVED
+            },
+            ..sealing()
+        }
+    }
+
+    /// [`folded_under`] with the served read limit.
     fn folded_with(
         stage: &mut StageV1,
         key: &str,
         before: &mut BeforeStep<'_>,
     ) -> ExportResult<FoldedRecords> {
+        let admission = sealing_reading(ExportLimitsV1::SERVED.replay_read_bytes);
+        folded_under(stage, key, &admission, before)
+    }
+
+    /// A new export of `stage` under `key` and `admission`. `before` runs ahead
+    /// of each fold step, and with nothing before the final step.
+    fn folded_under(
+        stage: &mut StageV1,
+        key: &str,
+        admission: &ExportAdmissionV1,
+        before: &mut BeforeStep<'_>,
+    ) -> ExportResult<FoldedRecords> {
         let commit = fresh_export_commit(stage.actor, key, EVENTS);
-        let admission = ExportAdmissionV1 {
-            limits: ExportLimitsV1 {
-                build_budget: Duration::from_mins(1),
-                replay_time: Duration::from_mins(1),
-                ..ExportLimitsV1::SERVED
-            },
-            ..sealing()
-        };
-        let mut new = pinned(&mut stage.host, &commit, &admission);
+        let mut new = pinned(&mut stage.host, &commit, admission);
         while !new.build.step(&mut stage.host)? {}
         let mut fold = plan_export_fold(&mut new.build)?;
         let steps = fold_with(&mut stage.host, &mut fold, before)?;
         new.folded = Some(fold.into_folded());
         before(&mut stage.host, None);
         let now = Instant::now();
-        let admitted = finish_new_export(&mut stage.host, &commit, &admission, new, now)?;
+        let admitted = finish_new_export(&mut stage.host, &commit, admission, new, now)?;
         let (entries, skipped) = records_of(&mut stage.host, stage.actor, admitted.export_id)?;
         Ok((steps, entries, skipped))
+    }
+
+    /// Fork the Timeline of `stage` at its logical sequence `at`.
+    fn fork_at(stage: &mut StageV1, at: u64) -> TimelineId {
+        stage
+            .host
+            .command_sender()
+            .must()
+            .fork_timeline(stage.root, Seq::from_u64(at), "f")
+            .must()
+            .id()
+    }
+
+    /// A root of nine Events of 256 KiB counted bytes, and its Fork at the
+    /// head.
+    fn large_fork() -> (StageV1, TimelineId) {
+        let mut stage = stage(false, 0);
+        append_large(&mut stage.host, stage.root, stage.actor, 9);
+        let fork = fork_at(&mut stage, 9);
+        (stage, fork)
+    }
+
+    /// The built members of a new export of `stage` and the plan of their
+    /// fold.
+    fn planned(stage: &mut StageV1, admission: &ExportAdmissionV1) -> (NewExportV1, ExportFoldV1) {
+        let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+        let mut new = pinned(&mut stage.host, &commit, admission);
+        while !export_ok(new.build.step(&mut stage.host)).must() {}
+        let fold = export_ok(plan_export_fold(&mut new.build)).must();
+        (new, fold)
+    }
+
+    /// A fold step reads inherited Events until they reach 2 MiB.
+    #[test]
+    fn a_fold_step_reads_2_mib_of_inherited_events() {
+        let (mut stage, fork) = large_fork();
+        let root = stage.root;
+        let folded = folded_with(&mut stage, "k-1", &mut |_, _| {});
+        let (steps, entries, skipped) = export_ok(folded).must();
+        // One step for the root and two for the Fork.
+        assert_eq!(steps, 3);
+        assert_eq!(skipped, []);
+        let mut expected = [(root, 9), (fork, 9)];
+        expected.sort_unstable();
+        assert_eq!(entries, expected);
+    }
+
+    /// The bytes each fold step reads count against one limit.
+    #[test]
+    fn inherited_bytes_are_counted_across_fold_steps() {
+        let (mut stage, fork) = large_fork();
+        let root = stage.root;
+        // One byte short of the nine inherited Events.
+        let admission = sealing_reading(9 * (1 << 18) - 1);
+        let folded = folded_under(&mut stage, "k-1", &admission, &mut |_, _| {});
+        let (steps, entries, skipped) = export_ok(folded).must();
+        assert_eq!(steps, 3);
+        assert_eq!(entries, [(root, 9)]);
+        assert_eq!(skipped, past_limit(&[fork]));
+    }
+
+    /// A step past a limit is skipped without a look at the pinned rows.
+    #[test]
+    fn a_fold_step_past_the_read_limit_checks_no_row() {
+        let mut stage = stage(false, 1);
+        let other = owned_root(&mut stage.host, stage.actor, 1);
+        let fork = fork_at(&mut stage, 1);
+        let (_new, mut fold) = planned(&mut stage, &sealing_reading(0));
+        stage.host.freeze_timeline_for_test(other);
+        let mut timeline = loop {
+            let next = export_ok(fold.next_timeline()).must();
+            let timeline = next.ok_or("the Fork is folded").must();
+            if timeline.timeline() == fork {
+                break timeline;
+            }
+        };
+        let step = export_fold_step(&mut stage.host, &mut timeline, &fold.context());
+        let skipped = ExportFoldProgressV1::Skipped(ExportSkipReasonV1::PastLimit);
+        assert_eq!(export_ok(step).must().progress, skipped);
+    }
+
+    /// No Timeline is started once the build deadline has passed.
+    #[test]
+    fn a_fold_past_the_build_deadline_starts_no_timeline() {
+        let mut stage = stage(false, 1);
+        let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+        let mut new = pinned(&mut stage.host, &commit, &sealing());
+        while !export_ok(new.build.step(&mut stage.host)).must() {}
+        new.build.expire_for_test();
+        let mut fold = export_ok(plan_export_fold(&mut new.build)).must();
+        assert!(export_ok(fold.next_timeline()).must().is_none());
+    }
+
+    /// A key step between two commands of a fold ends it at the next one.
+    #[test]
+    fn a_key_step_ends_a_fold_before_its_next_step() {
+        let mut stage = stage(false, LARGE);
+        let (actor, root) = (stage.actor, stage.root);
+        let mut calls = Vec::new();
+        let mut stop = |host: &mut ErasureExecutionHostV1, at: Option<(TimelineId, usize)>| {
+            calls.push(at.map(|(_, step)| step));
+            assert!(host.stop_opened_data_for_test(&[root], actor));
+        };
+        let refused = folded_with(&mut stage, "k-1", &mut stop).map(drop);
+        assert_eq!(refusal_text(refused), CHANGED);
+        assert_eq!(calls, [Some(1)]);
+    }
+
+    /// The Events `build` keeps opened.
+    fn kept(build: &ExportBuildV1) -> usize {
+        build
+            .members()
+            .iter()
+            .filter_map(|member| member.read.as_ref())
+            .map(|read| read.events.as_slice().len())
+            .sum()
+    }
+
+    /// A new export with a fold keeps its own Events; a page read keeps none.
+    #[test]
+    fn only_a_build_with_a_fold_keeps_opened_events() {
+        let (mut stage, export_id) = exported_stage();
+        let commit = fresh_export_commit(stage.actor, "k-2", EVENTS);
+        let mut new = pinned(&mut stage.host, &commit, &sealing());
+        while !export_ok(new.build.step(&mut stage.host)).must() {}
+        assert_eq!(kept(&new.build), LARGE);
+        let read = ExportPageReadV1 {
+            export_id,
+            principal_id: PRINCIPAL,
+            actor: stage.actor,
+            cursor: None,
+        };
+        let limits = ExportLimitsV1::SERVED;
+        let pin = pin_export_page(&mut stage.host, &read, &limits, Instant::now());
+        let (_, mut page) = export_ok(pin).must();
+        while !export_ok(page.step(&mut stage.host)).must() {}
+        assert_eq!(kept(&page), 0);
+    }
+
+    /// A pinned row that cannot be read refuses the build that pins it, and a
+    /// seal store that cannot answer refuses the final step.
+    #[test]
+    fn a_row_that_cannot_be_read_refuses_its_build() {
+        for statement in [
+            "UPDATE timeline_owners SET key_epoch = NULL",
+            "ALTER TABLE gateway_revisions RENAME TO moved",
+            "ALTER TABLE gateway_export_seals RENAME TO moved",
+        ] {
+            let mut stage = stage(true, 1);
+            let commit = fresh_export_commit(stage.actor, "k-1", BOTH);
+            let admitted = export_ok(admit_export(&mut stage.host, &commit, &sealing())).must();
+            let path = stage
+                ._directory
+                .as_ref()
+                .map(|directory| directory.path().join("signed.db"))
+                .ok_or("a SQLite stage")
+                .must();
+            let connection = rusqlite::Connection::open(path).must();
+            connection.execute_batch(statement).must();
+            let read = ExportPageReadV1 {
+                export_id: admitted.export_id,
+                principal_id: PRINCIPAL,
+                actor: stage.actor,
+                cursor: None,
+            };
+            let limits = ExportLimitsV1::SERVED;
+            let page = pin_export_page(&mut stage.host, &read, &limits, Instant::now());
+            let refused = refusal_text(page.map(drop));
+            assert!(refused.starts_with("Store("), "{statement}: {refused}");
+            let second = fresh_export_commit(stage.actor, "k-2", BOTH);
+            let again = admit_export(&mut stage.host, &second, &sealing());
+            let refused = refusal_text(again.map(drop));
+            assert!(refused.starts_with("Store("), "{statement}: {refused}");
+        }
+    }
+
+    /// A Timeline of one Event, its Fork at the head and the pinned export of
+    /// both, on a store worker.
+    async fn pinned_on_executor(
+        admission: &Arc<ExportAdmissionV1>,
+    ) -> (StoreExecutor, [TimelineId; 2], ExportCommitV1, NewExportV1) {
+        let mut stage = stage(false, 1);
+        let timelines = [stage.root, fork_at(&mut stage, 1)];
+        let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+        let executor = executor_of(stage.host);
+        let pinning = Arc::clone(admission);
+        let new = executor
+            .subject_export_command(move |host| Ok(pinned(host, &commit, &pinning)))
+            .await
+            .must();
+        (executor, timelines, commit, export_ok(new).must())
+    }
+
+    /// The store worker's fold records a Fork past the read limit as skipped.
+    #[tokio::test]
+    async fn the_store_worker_fold_skips_a_fork_past_the_read_limit() {
+        let admission = Arc::new(sealing_reading(0));
+        let (executor, [root, fork], commit, new) = pinned_on_executor(&admission).await;
+        let new = export_ok(executor.build_new_export(new, &|| true).await)
+            .must()
+            .ok_or("the export is wanted")
+            .must();
+        let done = executor
+            .subject_export_command(move |host| {
+                finish_new_export(host, &commit, &admission, new, Instant::now())
+                    .and_then(|admitted| records_of(host, commit.actor, admitted.export_id))
+            })
+            .await
+            .must();
+        let records = export_ok(done).must();
+        assert_eq!(records, (vec![(root, 1)], past_limit(&[fork])));
+        executor.shutdown().await.must();
+        drop(executor);
+    }
+
+    /// The store worker's fold ends once the export is no longer wanted, and
+    /// with the retryable failure once a key step stopped its build.
+    #[tokio::test]
+    async fn the_store_worker_fold_ends_when_unwanted_or_stopped() {
+        for stopped in [false, true] {
+            let admission = Arc::new(sealing_reading(0));
+            let (executor, _, _, new) = pinned_on_executor(&admission).await;
+            let stop = new.build.stop();
+            let calls = AtomicUsize::new(0);
+            // The first call is before the build step, the second before the
+            // first fold step.
+            let wanted = || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return true;
+                }
+                stop.store(stopped, Ordering::SeqCst);
+                stopped
+            };
+            let answer = export_ok(executor.build_new_export(new, &wanted).await);
+            let expected = if stopped {
+                Err(CHANGED.to_owned())
+            } else {
+                Ok(false)
+            };
+            assert_eq!(answer.map(|new| new.is_some()), expected);
+            executor.shutdown().await.must();
+            drop(executor);
+        }
     }
 
     /// Before every fold step and before the final step a Timeline is created,

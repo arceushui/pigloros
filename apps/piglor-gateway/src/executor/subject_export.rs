@@ -88,7 +88,7 @@ pub(crate) use build::OpenedEventsV1;
 pub(crate) use build::{ExportBuildV1, ExportKeepV1};
 use build::{ExportItemV1, ExportPlanV1};
 #[cfg(target_os = "linux")]
-pub(crate) use fold::{FoldedTimelineV1, TimelineFoldErrorV1, TimelineFoldV1};
+pub(crate) use fold::{before_deadline, FoldedTimelineV1, TimelineFoldErrorV1, TimelineFoldV1};
 use pins::{ExportPinsV1, ExportRowIdV1, ExportRowV1};
 #[cfg(target_os = "linux")]
 pub mod replay;
@@ -258,6 +258,18 @@ pub(crate) struct ExportCommitV1 {
     pub(crate) claim_key: [u8; 32],
     pub(crate) consent_ref: EventId,
     pub(crate) consent_digest: [u8; 32],
+}
+
+impl ExportCommitV1 {
+    /// This request under the consent of the decision taken for its final
+    /// step.
+    pub(crate) const fn under(self, (consent_ref, consent_digest): (EventId, [u8; 32])) -> Self {
+        Self {
+            consent_ref,
+            consent_digest,
+            ..self
+        }
+    }
 }
 
 /// What the commit command admits a fresh claim against.

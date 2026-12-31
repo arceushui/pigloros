@@ -699,3 +699,59 @@ fn a_fold_step_that_did_not_run_is_told_apart_from_one_that_ran() {
     let refused = queued_export_step::<u8>(Ok(Err(SubjectExportFailureV1::Internal)));
     assert_eq!(refusal_text(refused), "Internal");
 }
+
+/// The pin step of a fresh request.
+fn pinned_new(host: &mut ErasureExecutionHostV1, actor: EntityId) -> NewExportV1 {
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let pinned = export_ok(pin_new_export(host, &commit, &admission, Instant::now())).must();
+    let new = match pinned {
+        ExportPinV1::Build(new) => Some(*new),
+        ExportPinV1::Retried(_) => None,
+    };
+    new.ok_or("a fresh request builds").must()
+}
+
+#[test]
+fn an_export_whose_only_timeline_is_frozen_is_not_folded() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    host.freeze_timeline_for_test(root);
+    assert!(pinned_new(&mut host, actor).release.is_none());
+}
+
+/// With no time left a fold runs no step, and a folded Timeline whose result
+/// is taken then is skipped.
+#[test]
+fn a_fold_without_time_left_is_skipped() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let mut new = pinned_new(&mut host, actor);
+    while !export_ok(new.build.step(&mut host)).must() {}
+    let mut fold = export_ok(plan_export_fold(&mut new.build)).must();
+    let next = export_ok(fold.next_timeline()).must();
+    let mut timeline = next.ok_or("a Timeline to fold").must();
+    let step = export_fold_step(&mut host, &mut timeline, &fold.context());
+    let step = export_ok(step).must();
+    assert_eq!(step.progress, ExportFoldProgressV1::Folded);
+    fold.count(ExportFoldStepV1 {
+        elapsed: Duration::MAX,
+        ..step
+    });
+    let again = export_fold_step(&mut host, &mut timeline, &fold.context());
+    let skipped = ExportFoldProgressV1::Skipped(ExportSkipReasonV1::PastLimit);
+    assert_eq!(export_ok(again).must().progress, skipped);
+    let ended = export_ok(fold.ending(timeline).end()).must();
+    fold.add(ended);
+    let folded = fold.into_folded();
+    assert!(folded.results.is_empty());
+    assert_eq!(
+        folded.skipped,
+        [ExportSkippedTimelineV1 {
+            timeline_id: root,
+            reason: ExportSkipReasonV1::PastLimit,
+        }]
+    );
+}
