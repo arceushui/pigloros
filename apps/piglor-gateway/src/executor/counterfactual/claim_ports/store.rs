@@ -18,9 +18,7 @@ use crate::{
             append_claim_marker, append_member_result, read_claim_inputs, read_member_results,
             ClaimRefV1, ParentCheckV1,
         },
-        claim_run::{
-            ClaimInputV1, ClaimStorePortsV1, HeldMemberV1, ResultStepV1, WriteRefusalV1,
-        },
+        claim_run::{ClaimInputV1, ClaimStorePortsV1, HeldMemberV1, ResultStepV1, WriteRefusalV1},
         held_member::read_held_member,
         records::{MemberResultV1, TerminalMarkerV1},
         worker::ConsentStopV1,

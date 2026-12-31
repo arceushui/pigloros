@@ -20,8 +20,8 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use pos_core::{
     counterfactual_requests_timeline, ConsentAuthorityErrorV1, CoreError,
-    CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, GatewayModeBindingErrorV1, Seq,
-    TimelineId,
+    CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, GatewayModeBindingErrorV1,
+    Seq, TimelineId,
 };
 use pos_runtime::{community_plugin_host::cbor, CounterfactualHostPortsV1, ErasureExecutionHostV1};
 use ulid::Ulid;

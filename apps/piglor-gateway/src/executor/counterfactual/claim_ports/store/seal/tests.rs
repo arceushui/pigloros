@@ -17,9 +17,9 @@ use crate::{
         host::{open_requests_timeline, REQUEST_EVENT_TYPE},
         records::{
             replicate_ensemble_id, ConditionV1, CounterfactualKindV1, EnsembleContentV1,
-            EnsembleForkRequestV1, EnsembleRequestV1, EnsembleResultRecordV1, EventRefV1, FailureV1,
-            ForkProvenanceV1, InterventionRequestV1, MeasureRequestV1, MeasuresOutcomeV1,
-            MemberLabelsV1, RequestedClaimV1,
+            EnsembleForkRequestV1, EnsembleRequestV1, EnsembleResultRecordV1, EventRefV1,
+            FailureV1, ForkProvenanceV1, InterventionRequestV1, MeasureRequestV1,
+            MeasuresOutcomeV1, MemberLabelsV1, RequestedClaimV1,
         },
     },
     Gateway,
@@ -69,7 +69,9 @@ fn content(measured: bool) -> Result<EnsembleContentV1, Box<dyn std::error::Erro
         &[[1; 32], [2; 32]],
     );
     Ok(EnsembleContentV1 {
-        request_digest: request.request_digest().map_err(|error| format!("{error:?}"))?,
+        request_digest: request
+            .request_digest()
+            .map_err(|error| format!("{error:?}"))?,
         request,
         ensemble_plan_digest: plan.digest(),
         plan,
@@ -201,7 +203,9 @@ async fn only_an_ensemble_whose_members_ended_is_sealed_once() -> TestResult {
     let mut host = open_host(StoreConfig::Memory);
     let fork_claim = Arc::new(seed(&mut host));
     let fork_gateway = Gateway::unprotected_for_harness(host)?;
-    let step = ports(&fork_gateway, &fork_claim).write_ensemble_result().await;
+    let step = ports(&fork_gateway, &fork_claim)
+        .write_ensemble_result()
+        .await;
     assert_eq!(step, ResultStepV1::Unwritten);
     let step = GatewayClaimStoreV1::corrupt(&fork_gateway)
         .write_ensemble_result()

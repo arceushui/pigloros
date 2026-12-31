@@ -38,7 +38,12 @@ fn event(entity: EntityId, event_type: &str, payload: &[u8], seq: u64) -> Event 
 
 fn observed_at(body: EntityId, pos_x: f32, seq: u64) -> Event {
     let draft = observation_at(body, seq, pos_x);
-    event(body, draft.event_type.as_str(), draft.payload.as_slice(), seq)
+    event(
+        body,
+        draft.event_type.as_str(),
+        draft.payload.as_slice(),
+        seq,
+    )
 }
 
 fn checkpoint(seq: u64) -> Event {

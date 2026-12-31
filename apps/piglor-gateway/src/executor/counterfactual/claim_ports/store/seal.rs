@@ -80,11 +80,9 @@ impl GatewayClaimStoreV1<'_> {
             let record = ensemble_result(claim_event_id, &found.plan, &found.results, &reading)
                 .ok_or(ResultStepV1::Unwritten)?;
             let ceiling = self.gateway.limits.max_events_per_timeline;
-            self.on_claim(move |host, claim| {
-                append_ensemble_result(host, claim, &record, ceiling)
-            })
-            .await
-            .map_err(step_of)?;
+            self.on_claim(move |host, claim| append_ensemble_result(host, claim, &record, ceiling))
+                .await
+                .map_err(step_of)?;
         }
         self.gateway.counterfactual.result_written(claim_event_id);
         Ok(ResultStepV1::Written)
@@ -114,10 +112,7 @@ impl GatewayClaimStoreV1<'_> {
 
     /// What a stopped measure read leads to. An erased Fork input fails the
     /// measures; an erased actor root leaves nothing to write.
-    async fn unread_measures(
-        &self,
-        stop: ReadStopV1,
-    ) -> Result<MeasureReadingV1, ResultStepV1> {
+    async fn unread_measures(&self, stop: ReadStopV1) -> Result<MeasureReadingV1, ResultStepV1> {
         match stop {
             ReadStopV1::Unread => Err(ResultStepV1::Unwritten),
             ReadStopV1::Stale => Err(ResultStepV1::Stale),

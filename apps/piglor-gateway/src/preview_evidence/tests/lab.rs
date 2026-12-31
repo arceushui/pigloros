@@ -50,8 +50,9 @@ use crate::{
             },
             claim_records::{ClaimRefV1, ParentCheckV1},
             claim_run::{
-                ClaimDispatcherV1, ClaimInputV1, ClaimOutcomeV1, ClaimRunPortsV1, ClaimStorePortsV1,
-                HeldMemberV1, HostWorkV1, ReplayHandlerV1, ResultStepV1, WriteRefusalV1,
+                ClaimDispatcherV1, ClaimInputV1, ClaimOutcomeV1, ClaimRunPortsV1,
+                ClaimStorePortsV1, HeldMemberV1, HostWorkV1, ReplayHandlerV1, ResultStepV1,
+                WriteRefusalV1,
             },
             commit::{sources::tests::must, CommitRequestV1},
             host::scan_requests,

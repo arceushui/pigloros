@@ -5,8 +5,8 @@ use pos_runtime::community_plugin_host::cbor;
 use ulid::Ulid;
 
 use super::{
-    decode, digest_of, encode, put_digest, put_header, put_list, put_null, put_opt, put_uint, small,
-    write_bytes, ConditionV1, EnsembleContentV1, EnsembleRequestV1, MeasureRequestV1, Named,
+    decode, digest_of, encode, put_digest, put_header, put_list, put_null, put_opt, put_uint,
+    small, write_bytes, ConditionV1, EnsembleContentV1, EnsembleRequestV1, MeasureRequestV1, Named,
     ParentCutV1, Reader, Record, RecordErrorV1, ReplayTierV1, Wire, MAX_MEMBERS,
 };
 

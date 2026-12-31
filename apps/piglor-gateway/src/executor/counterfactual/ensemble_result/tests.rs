@@ -113,7 +113,10 @@ fn members_keep_their_own_results_and_values() {
     assert_eq!(second.state, Failed);
     assert!(second.values.is_empty());
     assert_eq!(
-        (record.conditions[1].complete_members, record.conditions[1].excluded_members),
+        (
+            record.conditions[1].complete_members,
+            record.conditions[1].excluded_members
+        ),
         (0, 1)
     );
     assert_eq!(

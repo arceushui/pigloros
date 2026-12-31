@@ -322,11 +322,10 @@ impl Reader<'_> {
 
     fn model_set(&mut self) -> Vec<u8> {
         let count = self.array_in(0, u64::from(MAX_MEMBERS));
-        let indices: Vec<u8> = std::iter::repeat_with(|| {
-            small(self.uint_in(0, MAX_SERVED_MODELS - 1))
-        })
-        .take(count)
-        .collect();
+        let indices: Vec<u8> =
+            std::iter::repeat_with(|| small(self.uint_in(0, MAX_SERVED_MODELS - 1)))
+                .take(count)
+                .collect();
         self.require(indices.windows(2).all(|pair| pair[0] < pair[1]));
         indices
     }
@@ -538,11 +537,15 @@ impl Wire for PairedV1 {
     fn write(&self, out: &mut Vec<u8>) {
         cbor::array(out, 6);
         put_text(out, self.label.name());
-        put_opt(out, self.model_sets.as_ref(), |out, (condition, control)| {
-            cbor::array(out, 2);
-            put_indices(out, condition);
-            put_indices(out, control);
-        });
+        put_opt(
+            out,
+            self.model_sets.as_ref(),
+            |out, (condition, control)| {
+                cbor::array(out, 2);
+                put_indices(out, condition);
+                put_indices(out, control);
+            },
+        );
         put_list(out, &self.differences);
         put_uint(out, u64::from(self.count));
         self.excluded.write(out);

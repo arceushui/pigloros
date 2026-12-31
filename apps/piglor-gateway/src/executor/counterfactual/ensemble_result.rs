@@ -136,9 +136,8 @@ fn result_condition(
                 .iter()
                 .filter_map(|member| member.values.get(position))
                 .collect();
-            let block = distribution(&values).filter(|block| {
-                enough && block.count >= condition.min_complete
-            });
+            let block = distribution(&values)
+                .filter(|block| enough && block.count >= condition.min_complete);
             ConditionMeasureV1 {
                 measure_index,
                 status: if block.is_some() {

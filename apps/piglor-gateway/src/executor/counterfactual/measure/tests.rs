@@ -98,7 +98,14 @@ fn each_measured_field_reads_its_own_value() {
         sensor_kind: 0,
         sensor_value: Vec::new(),
     };
-    let fields = ["pos_x", "pos_y", "pos_z", "vel_lin_x", "vel_lin_y", "vel_lin_z"];
+    let fields = [
+        "pos_x",
+        "pos_y",
+        "pos_z",
+        "vel_lin_x",
+        "vel_lin_y",
+        "vel_lin_z",
+    ];
     let values = fields.map(|field| observed_value(&observation, field));
     assert_eq!(values, [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0].map(Some));
     assert_eq!(observed_value(&observation, "tick"), None);

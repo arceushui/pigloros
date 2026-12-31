@@ -36,8 +36,9 @@ use crate::{
         },
         quota::QuotaRefusalV1,
         read_models::{
-            locate_claim, read_ensemble, read_ensemble_result, read_fork, CounterfactualReadErrorV1,
-            CounterfactualReadQueryV1, EnsembleResultReadV1, EnsembleViewV1, ForkViewV1,
+            locate_claim, read_ensemble, read_ensemble_result, read_fork,
+            CounterfactualReadErrorV1, CounterfactualReadQueryV1, EnsembleResultReadV1,
+            EnsembleViewV1, ForkViewV1,
         },
         records::{ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1},
         worker::ConsentStopV1,

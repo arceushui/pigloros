@@ -93,7 +93,10 @@ async fn a_reader_without_world_actions_gets_no_measures() -> TestResult {
             "/members/1/measures",
         ]
     );
-    for entry in list(&result["conditions"]).iter().chain(list(&result["members"])) {
+    for entry in list(&result["conditions"])
+        .iter()
+        .chain(list(&result["members"]))
+    {
         assert!(entry.get("measures").is_none());
     }
     let states: Vec<_> = list(&result["members"])
@@ -108,8 +111,13 @@ async fn a_reader_without_world_actions_gets_no_measures() -> TestResult {
 async fn measuring(lab: &LabV1) -> TestResult<String> {
     let horizon = (PlanV1::default().horizon, PlanV1::default().assignments);
     let profile = profile_of(GatewayModeProfileIdV1::Local);
-    let mut request =
-        ensemble_request(lab.preview_id.inner(), lab.parent, lab.society, profile, horizon);
+    let mut request = ensemble_request(
+        lab.preview_id.inner(),
+        lab.parent,
+        lab.society,
+        profile,
+        horizon,
+    );
     measure_body(&mut request, lab.society);
     let permit = lab
         .gateway
@@ -248,7 +256,11 @@ async fn a_measure_check_over_its_time_is_a_gateway_timeout() -> TestResult {
     })
     .await?;
     let create = format!("/v1/decision-previews/{}/ensembles", lab.preview_id);
-    let slow = app_of(lab.gateway.clone().with_measure_time_for_test(Duration::ZERO));
+    let slow = app_of(
+        lab.gateway
+            .clone()
+            .with_measure_time_for_test(Duration::ZERO),
+    );
     let body = measured_body(&lab);
     let (status, answer) = send(&slow, "POST", &create, Some("late"), Some(&body)).await?;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");

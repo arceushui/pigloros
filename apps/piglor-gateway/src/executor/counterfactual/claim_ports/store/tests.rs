@@ -6,8 +6,8 @@ use std::{
 };
 
 use pos_core::{
-    counterfactual_requests_timeline, CanonicalBytes, EntityId, ErasureRecoveryLimitsV1, EventDraft,
-    EventId, EventReadBounds, Kind, SeqRange, TimelineId,
+    counterfactual_requests_timeline, CanonicalBytes, EntityId, ErasureRecoveryLimitsV1,
+    EventDraft, EventId, EventReadBounds, Kind, SeqRange, TimelineId,
 };
 use pos_store::{memory::MemoryStore, StoreConfig};
 use ulid::Ulid;

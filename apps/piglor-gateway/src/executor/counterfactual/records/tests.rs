@@ -1403,11 +1403,8 @@ fn content_sizes_match_the_size_rule() {
     );
     for members in [2, 16] {
         let request = ensemble_of(members);
-        let plan = EnsemblePlanRecordV1::launch(
-            &request,
-            digest(0x11),
-            &vec![digest(0x88); members],
-        );
+        let plan =
+            EnsemblePlanRecordV1::launch(&request, digest(0x11), &vec![digest(0x88); members]);
         let plan_len = EnsemblePlanRecordV1::admission_len(&request);
         // The record counts the parent tier as `strict`, two bytes longer
         // than `live`.
@@ -1740,15 +1737,9 @@ fn the_launch_plan_record_matches_its_vector_and_digest() {
         replicate_ensemble_id(ulid(CLAIM)).to_vec(),
         unhex(REPLICATE_ENSEMBLE_ID)
     );
-    assert_eq!(
-        plan_record().digest().to_vec(),
-        unhex(ENSEMBLE_PLAN_DIGEST)
-    );
+    assert_eq!(plan_record().digest().to_vec(), unhex(ENSEMBLE_PLAN_DIGEST));
     let preimage = [PLAN_DOMAIN, &payload].concat();
-    assert_eq!(
-        plan_record().digest(),
-        *blake3::hash(&preimage).as_bytes()
-    );
+    assert_eq!(plan_record().digest(), *blake3::hash(&preimage).as_bytes());
     assert_eq!(plan_record().plan_digests(), [digest(0x88), digest(0x99)]);
 }
 

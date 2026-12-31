@@ -22,9 +22,9 @@ use crate::executor::counterfactual::{
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
     records::{
-        ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EnsembleContentV1, EnsemblePlanRecordV1,
-        EnsembleRequestV1, EventRefV1, ForkContentV1, ForkRequestV1, InterventionRequestV1,
-        ParentCutV1, RequestedClaimV1,
+        ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EnsembleContentV1,
+        EnsemblePlanRecordV1, EnsembleRequestV1, EventRefV1, ForkContentV1, ForkRequestV1,
+        InterventionRequestV1, ParentCutV1, RequestedClaimV1,
     },
     timelines::actor_results_root,
 };

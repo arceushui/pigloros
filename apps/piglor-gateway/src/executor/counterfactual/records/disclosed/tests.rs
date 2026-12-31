@@ -127,7 +127,12 @@ fn content_bytes(magic: &str, version: u8, request: Vec<u8>, claim: &str) -> Vec
 #[test]
 fn a_disclosed_fork_content_keeps_the_request_the_epoch_and_the_claim() {
     let content = fork_content();
-    let expected = content_bytes("FRD1", 1, must(content.request.to_bytes()), "structural-only");
+    let expected = content_bytes(
+        "FRD1",
+        1,
+        must(content.request.to_bytes()),
+        "structural-only",
+    );
     assert_eq!(content.disclosed_bytes(), expected);
     let other_plan = ForkContentV1 {
         plan_digest: [0x99; 32],

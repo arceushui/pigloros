@@ -19,9 +19,9 @@ use super::{internal, CommitErrorV1, RequesterV1};
 use crate::executor::counterfactual::host_inputs::authority::PinnedAuthorityV1;
 use crate::executor::counterfactual::records::{
     plan_id, replicate_ensemble_id, truncated, value_descriptors, ConsentRefsV1,
-    CounterfactualKindV1, EnsembleContentV1, EnsemblePlanRecordV1, EnsembleRequestV1, ForkContentV1,
-    ForkRequestV1, InterventionRequestV1, MeasureRequestV1, ParentCutV1, RecordErrorV1,
-    RequestedClaimV1, RoomRevisionRefV1,
+    CounterfactualKindV1, EnsembleContentV1, EnsemblePlanRecordV1, EnsembleRequestV1,
+    ForkContentV1, ForkRequestV1, InterventionRequestV1, MeasureRequestV1, ParentCutV1,
+    RecordErrorV1, RequestedClaimV1, RoomRevisionRefV1,
 };
 use crate::GatewayOperationV1;
 

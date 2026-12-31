@@ -451,7 +451,10 @@ fn a_request_that_does_not_fit_one_record_is_oversized() {
     }
     let length = stored.to_bytes().map(|bytes| bytes.len());
     let plan = EnsemblePlanRecordV1::admission_len(&stored);
-    assert_eq!(length.map(|len| ensemble_request_fits(len, plan)), Ok(false));
+    assert_eq!(
+        length.map(|len| ensemble_request_fits(len, plan)),
+        Ok(false)
+    );
     for explained in [first_refused, 2_048] {
         assert_eq!(
             ensemble_request(PREVIEW, &large(explained)),

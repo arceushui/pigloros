@@ -15,9 +15,7 @@ use pos_runtime::{
     ConsentSnapshotReadErrorV1, CounterfactualInterventionValueReadPortV1, ErasureExecutionHostV1,
 };
 
-use super::{
-    bound_content, content_root, read_content_event, StoredContentV1,
-};
+use super::{bound_content, content_root, read_content_event, StoredContentV1};
 use crate::executor::counterfactual::{
     host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID,
     records::{ClaimRecordV1, InterventionRequestV1},
