@@ -5,6 +5,7 @@
 //! claims less. The host signs its exports, without which a Replay verifies nothing.
 
 use std::{
+    fs,
     io::Read as _,
     path::Path,
     thread,
@@ -49,12 +50,31 @@ fn past_a_preview(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
         return serve(mode);
     }
     let client = tempfile::tempdir()?;
-    let setup = SetupFiles::write(&client_granting(client.path(), &[], &ADDED)?)?;
+    let folder = client_granting(client.path(), &[], &ADDED)?;
+    grant_forks(&folder)?;
+    let setup = SetupFiles::write(&folder)?;
     let shared: &Path = setup.directory.path();
     let mut running = Running::start(&mut in_private_state(test, "client", true, shared)?)?;
     let serving = announced(&mut running.output, SERVING)?;
     drive(mode, &ServedHost::announced(&serving)?)?;
     assert_eq!(running.transcript()?, Value::Null);
+    Ok(())
+}
+
+/// Add the data category of `fork.create` to the consent that permits Forks, which the
+/// committed client does not need: its only Forks are those of an ensemble.
+fn grant_forks(client: &Path) -> TestResult {
+    let path = client.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let categories = manifest["consents"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .find(|consent| consent["fork_permitted"] == true)
+        .and_then(|consent| consent["data_categories"].as_array_mut())
+        .ok_or("a consent that permits Forks")?;
+    categories.push(json!("fork"));
+    fs::write(&path, serde_json::to_vec(&manifest)?)?;
     Ok(())
 }
 
