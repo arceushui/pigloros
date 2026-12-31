@@ -164,7 +164,8 @@ The grantable operations are `consent.revoke`, `session.read`, `timeline.create`
 `export.read`,
 `export.member.read`, `erasure.request`, `erasure.read`, `fork.create`, `fork.read`,
 `ensemble.create`, `ensemble.read`, `ensemble.result.read`, `replay.create` and `replay.read`
-(no route serves the two Replay operations yet, so a grant of either authorizes nothing), plus
+(the two Replay operations are served on Linux, and a fresh `createReplay` needs an installed
+[`replay-v1` profile](#installed-execution-profiles), else `409 incompatible-profile`), plus
 the Principal network capability `gateway.network.v1`, which authorizes no operation in v1
 and only makes the Session report `network: capability-granted` in Local mode.
 
@@ -1043,9 +1044,9 @@ only in the encrypted credential.
 
 The erasure drop-ins pass `--require-export-signer`: `serve` then refuses to start when the
 credential is missing, unreadable or not the store's active export key. `serve` never registers a
-key for a database. Without the flag, exports still work. The Gateway doesn't sign an export yet:
-every export manifest says `unsigned`. A Gateway without a database file makes a key in memory, which
-ends with the process.
+key for a database. Without the flag, `serve` loads no export key for a database: it still serves
+exports, but their manifests say `unsigned` and a Replay of one ends `invalid-manifest`. A Gateway
+without a database file makes a key in memory, which ends with the process.
 
 To replace the key, make a new seed with the command of step 6, start the provision unit again (it
 stops a running Gateway), then start the Gateway. The new key gets the next epoch and prints a new
@@ -1362,7 +1363,8 @@ A release build can compile the six EPF1 release rows into the binary. Set
 `release-table.json`, six EPF1 files, six dossiers and a copy of the failure-policy document.
 Without the variable the table is empty. With it, the build checks the input and stops at the
 first broken rule. `serve` [installs](#installed-execution-profiles) the `replay-v1` and
-`deterministic-*` rows of its scope; no route serves a resource under them yet.
+`deterministic-*` rows of its scope. Replays are admitted only under an installed `replay-v1`
+row, and Forks and ensembles under an installed `deterministic-*` row.
 
 The manifest refuses unknown fields. All hexadecimal values are lower case.
 
