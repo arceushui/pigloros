@@ -114,7 +114,7 @@ export. The third reached the limit while it saved its cache, after that export
 had finished. A `main` run that exceeds the limit saves no entry and publishes
 no `cargo-crap` baseline, so the next one is cold again.
 
-Real cold runs on 2026-12-31 took 635 s for `feature-matrix`, 369 s for
+Real cold runs on 2026-12-31 took up to 635 s for `feature-matrix`, 424 s for
 `clippy` and 658 s for `reference-evaluator-release`. The other jobs' rows rest
 on the measurement alone, whose runner was faster than those of the cold
 `coverage` runs, so they may be low.
