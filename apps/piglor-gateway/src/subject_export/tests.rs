@@ -25,8 +25,10 @@ use crate::{
     executor::decision_preview::tests::{actor, entity, PRINCIPAL},
     executor::subject_export::tests::{MustV1, EVENTS},
     local_principal::{
-        local_gateway, owner_seed::seed_gateway_grants, provision_on_host, LocalConsentDraftV1,
-        LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+        local_gateway,
+        owner_seed::{record_revocation, seed_gateway_grants},
+        provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
+        LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     operation::ACTOR_ENTITY_HEADER,
@@ -764,6 +766,58 @@ async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
             None
         };
         let paused = withdrawing(&gateway, &app, consent);
+        let refused = match export_id {
+            Some(export_id) => paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 1)
+                .await
+                .map(drop),
+            None => paused
+                .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+                .await
+                .map(drop),
+        };
+        assert!(
+            matches!(
+                refused,
+                Err(SubjectExportFailureV1::Gateway(
+                    GatewayError::AuthorizationDenied(_)
+                ))
+            ),
+            "{member}: {refused:?}"
+        );
+        assert_eq!(exports_recorded(&gateway).await, member);
+        drop(paused);
+        gateway.shutdown().await.must();
+        drop(gateway);
+        assert_eq!(denial_outcomes(&directory).len(), 1, "{member}");
+    }
+}
+
+/// A grant revoked between two commands is a recorded denial that appends and
+/// sends nothing.
+#[tokio::test]
+async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
+    for member in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let ServedExport { gateway, .. } = served_export(&directory, true).await;
+        owned_export_root(&gateway).await;
+        let export_id = if member {
+            let admitted = gateway
+                .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+                .await;
+            Some(admitted_export(admitted).must().export_id)
+        } else {
+            None
+        };
+        let path = store_path(&directory).must();
+        let pauses = AtomicUsize::new(0);
+        let paused = gateway
+            .clone()
+            .with_between_steps_for_test(Arc::new(move || {
+                if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+                    record_revocation(&path, &provision_export(true)).must();
+                }
+            }));
         let refused = match export_id {
             Some(export_id) => paused
                 .read_subject_export_member(rooted(&paused).await, export_id, 1)
