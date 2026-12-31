@@ -690,7 +690,7 @@ impl NewExportV1 {
 
 /// Whether a volume of `series` holds the whole of a Timeline it lists: its
 /// start does not continue it and its `next` does not cut it.
-fn export_whole_timelines(series: &ExportSeriesV1) -> impl Fn(TimelineId) -> bool {
+fn export_whole_timelines(series: &ExportSeriesV1) -> impl Fn(TimelineId) -> bool + use<> {
     let cut = [series.start, series.next].map(|position| {
         position.and_then(|position| match position {
             ExportPositionV1::Timeline(part) | ExportPositionV1::Root(part) => {

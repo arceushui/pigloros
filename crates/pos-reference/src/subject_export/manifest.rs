@@ -342,7 +342,9 @@ impl Manifest {
         let record = parts.first().and_then(|row| row.9.as_ref());
         let recorded = parts
             .iter()
-            .all(|row| digest_in(row.9.as_ref()) == digest_in(record));
+            .all(|row| {
+                row.9.as_ref().map(|digest| digest.0) == record.map(|digest| digest.0)
+            });
         let whole = record.is_none()
             || from.is_none() && to.is_none() && parts.iter().all(|row| row.6.is_some());
         starts && ends && recorded && whole && !self.next_at.leaves_out(timeline)
@@ -415,10 +417,6 @@ impl Row {
             _ => None,
         })
     }
-}
-
-fn digest_in(digest: Option<&Fixed<32>>) -> Option<[u8; 32]> {
-    digest.map(|digest| digest.0)
 }
 
 /// The kind, ID and number of a revision.
