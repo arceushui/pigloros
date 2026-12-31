@@ -38,10 +38,7 @@ fn exporting<const N: usize>(stub: &Stub, pages: [Value; N]) -> TestResult {
     stub.on("POST /v1/me/exports", [example("export-admitted")?]);
     stub.on(&route(None), pages.map(|page| Reply::Answer(200, page)));
     for index in 0..3 {
-        stub.on(
-            &route(Some(index)),
-            [Reply::Answer(200, member(index))],
-        );
+        stub.on(&route(Some(index)), [Reply::Answer(200, member(index))]);
     }
     Ok(())
 }

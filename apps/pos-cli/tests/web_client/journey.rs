@@ -140,10 +140,7 @@ pub(super) fn wait_for_download(directory: &Path) -> TestResult<PathBuf> {
         let done = fs::read_dir(directory)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .find(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "zip")
-            });
+            .find(|path| path.extension().is_some_and(|extension| extension == "zip"));
         if let Some(path) = done {
             return Ok(path);
         }
