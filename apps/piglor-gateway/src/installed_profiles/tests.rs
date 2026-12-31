@@ -685,6 +685,50 @@ fn a_trust_state_without_its_records_answers_no_replay_release() -> TestResult {
         deployment.advance(|_| {})?;
         rusqlite::Connection::open(deployment.path())?.execute(tamper, [])?;
         assert_eq!(port.replay_release(), None);
+        assert!(port.replay_trust().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_replay_trust_says_why_there_is_no_replay_profile() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let port = deployment.installed()?;
+    assert!(matches!(
+        port.replay_trust(),
+        Some(ReplayTrustV1::Installed(_))
+    ));
+    let (live, _) = deployment.compose(&deployment.tuples(&[Row::LiveLocal]), None);
+    let current = stored_tps1(&deployment)?;
+    assert!(matches!(
+        live.ok_or("nothing was composed")?.replay_trust(),
+        Some(ReplayTrustV1::NotInstalled(Some(tps1))) if tps1 == current
+    ));
+    let changes: [(Change, bool); 5] = [
+        (revoke_digest, true),
+        (revoke_signing_key, true),
+        (replace_signing_root, false),
+        (remove_minimum, false),
+        (raise_minimum, false),
+    ];
+    for (change, revokes) in changes {
+        let deployment = Deployment::provisioned(LOCAL)?;
+        let port = deployment.installed()?;
+        let digest = deployment.digest(Row::ReplayLocal);
+        deployment.advance(|successor| change(successor, digest))?;
+        let current = stored_tps1(&deployment)?;
+        // The running Gateway, then one composed under the successor.
+        let (restarted, _) = deployment.compose(&deployment.tuples(&Row::ALL), None);
+        for port in [port, restarted.ok_or("nothing was composed")?] {
+            match port.replay_trust() {
+                Some(ReplayTrustV1::Revoked) => assert!(revokes),
+                Some(ReplayTrustV1::NotInstalled(Some(tps1))) => {
+                    assert!(!revokes);
+                    assert_eq!(tps1, current);
+                }
+                other => return Err(format!("{other:?}").into()),
+            }
+        }
     }
     Ok(())
 }
@@ -699,6 +743,12 @@ async fn a_gateway_answers_the_replay_release_of_its_installed_profiles() -> Tes
     let mut without = served.gateway.clone();
     without.decision_previews.installed = Some(Arc::new(LiveRefused));
     assert_eq!(without.export_replay_release(), None);
+    for gateway in [&served.gateway, &without] {
+        assert!(matches!(
+            gateway.replay_trust_now(),
+            Some(ReplayTrustV1::NotInstalled(None))
+        ));
+    }
     drop(without);
     let gateway = served.gateway.clone().with_table_profiles(
         &deployment.tuples(&Row::ALL),
@@ -830,6 +880,52 @@ fn a_successor_committed_during_composition_installs_nothing() -> TestResult {
     Ok(())
 }
 
+/// A Replay tuple startup could not check gives a Replay no answer once the
+/// policy reads as valid; one the policy refused stays not installed.
+#[test]
+fn only_a_refusal_by_the_policy_makes_the_replay_profile_absent() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let tuples = deployment.tuples(&[Row::ReplayLocal]);
+    let (registry, current) = open_trust_state(&tuples, &deployment.path(), LOCAL)?;
+    deployment.advance(|_| {})?;
+    let (stale, _) = DeploymentProfilesV1::install_all(registry, &current, &tuples, LOCAL, None);
+    assert!(stale.installed.is_empty());
+    assert!(stale.replay_trust().is_none());
+
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let digest = deployment.digest(Row::ReplayLocal);
+    deployment.advance(|successor| raise_minimum(successor, digest))?;
+    let (refused, _) = deployment.compose(&deployment.tuples(&[Row::ReplayLocal]), None);
+    let refused = refused.ok_or("nothing was composed")?;
+    deployment.restore()?;
+    let current = stored_tps1(&deployment)?;
+    assert!(matches!(
+        refused.replay_trust(),
+        Some(ReplayTrustV1::NotInstalled(Some(tps1))) if tps1 == current
+    ));
+    Ok(())
+}
+
+/// A policy that admits the tuple right after one that refused the installed
+/// row gives no answer: the next request finds the row admitted.
+#[test]
+fn a_tuple_admitted_right_after_a_refusal_gives_no_answer() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let port = deployment.installed()?;
+    let current = stored_tps1(&deployment)?;
+    let registry = port.registry.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = SystemTime::now();
+    assert!(port
+        .replay_trust_without_row(&registry, true, now)
+        .is_none());
+    assert!(matches!(
+        port.replay_trust_without_row(&registry, false, now),
+        Some(ReplayTrustV1::NotInstalled(Some(tps1))) if tps1 == current
+    ));
+    drop(registry);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
@@ -849,11 +945,32 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
         .clone()
         .with_registration_for_test(true)
         .with_table_profiles(&tuples, &missing, LOCAL, None);
-    assert!(gateway.decision_previews.installed.is_none());
+    // The release's Replay profile is unknown, not absent.
+    assert!(gateway.replay_trust_now().is_none());
+    assert_eq!(gateway.export_replay_release(), None);
+    let port = gateway
+        .decision_previews
+        .installed
+        .as_ref()
+        .ok_or("no port")?;
+    assert!(port.installed_epf1("replay-v1").is_none());
     assert_eq!(
         outcome(&gateway, "k-1", request).await?,
         "IncompatibleProfile"
     );
+    // A release without a Replay tuple, or without any, has none to wait for.
+    for rows in [&[Row::LiveLocal][..], &[]] {
+        let tuples = deployment.tuples(rows);
+        let without = served
+            .gateway
+            .clone()
+            .with_table_profiles(&tuples, &missing, LOCAL, None);
+        assert!(matches!(
+            without.replay_trust_now(),
+            Some(ReplayTrustV1::NotInstalled(None))
+        ));
+        drop(without);
+    }
     drop(gateway);
     served.gateway.shutdown().await?;
     drop(served);

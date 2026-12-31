@@ -143,6 +143,20 @@ impl OperationSpecV1 for ReadEnsembleResultOperation {
     const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_ENSEMBLE_RESULT;
 }
 
+/// `POST /v1/replays`.
+pub struct CreateReplayOperation;
+
+impl OperationSpecV1 for CreateReplayOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::CREATE_REPLAY;
+}
+
+/// `GET /v1/replays/{replay_id}`.
+pub struct ReadReplayOperation;
+
+impl OperationSpecV1 for ReadReplayOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_REPLAY;
+}
+
 /// `GET /v1/decision-previews/{preview_id}`.
 pub struct ReadDecisionPreviewOperation;
 

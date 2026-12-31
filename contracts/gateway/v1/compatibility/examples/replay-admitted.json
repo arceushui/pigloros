@@ -1,0 +1,34 @@
+{
+  "name": "replay-admitted",
+  "operation_id": "createReplay",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-12",
+      "content-type": "application/json"
+    },
+    "body": {
+      "export_id": "01JC0GATEWAYW90EXP0RT00001",
+      "expected_manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
+      "timeline_id": "01JC0GATEWAYF1XTVRET1ME000",
+      "reproducibility_class": "recorded-replay",
+      "profile_id": "replay-v1",
+      "minimum_replay_claim": "exact"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 202,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+      "request_id": "01JC0GATEWAYW90REQVEST0001",
+      "operation_id": "01JC0GATEWAYW90QPERAT10N01",
+      "state": "admitted",
+      "operation_url": "/v1/replays/01JC0GATEWAYW90REP1AY00001",
+      "idempotency_key_digest": "0909090909090909090909090909090909090909090909090909090909090909",
+      "bound_inputs": {
+        "manifest": "1010101010101010101010101010101010101010101010101010101010101010",
+        "execution_profile": "0101010101010101010101010101010101010101010101010101010101010101"
+      }
+    }
+  }
+}

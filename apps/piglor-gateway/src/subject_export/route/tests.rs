@@ -12,12 +12,12 @@ use axum::{
 use piglor_ledger::LedgerView;
 use pos_core::{
     CoreError, EntityId, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    EventStore as _, GatewayModeProfileRefV1, PrincipalRefV1, ResidentFileNoteV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyStorePortV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    TimelineId, WallTime,
+    EventStore as _, GatewayModeProfileRefV1, KeyIdentityV1, KeyRoleV1, OwnerIdV1, PrincipalRefV1,
+    ResidentFileNoteV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStorePortV1,
+    ResidentLoggedErasureV1, ResidentNotedFileV1, TimelineId, WallTime,
 };
 use pos_runtime::{
-    decode_export_ensemble_member_v1, export_manifest_digest_v1, export_member_digest_v1,
+    decode_export_ensemble_member_v1, export_manifest_digest_v2, export_member_digest_v1,
     ErasureCoordinatorCompositionV1, ExportClaimV1, ExportMemberContentV1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -50,6 +50,9 @@ use crate::{
     telemetry::tests::{assert_commits, commits},
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
+
+#[cfg(target_os = "linux")]
+mod replay;
 
 /// The create route.
 const EXPORTS: &str = "/v1/me/exports";
@@ -203,14 +206,21 @@ async fn served_with(
 async fn served_over(
     directory: &tempfile::TempDir,
     provision: &LocalPrincipalProvisionV1,
+    store: (GatewayHostStoreV1, fn(&str)),
+) -> ServedRoutes {
+    let mode = GatewayModeProfileIdV1::Local;
+    served_bound(directory, provision, store, mode).await
+}
+
+/// [`served_over`] on the composition of `mode`.
+async fn served_bound(
+    directory: &tempfile::TempDir,
+    provision: &LocalPrincipalProvisionV1,
     (kind, prepare): (GatewayHostStoreV1, fn(&str)),
+    mode: GatewayModeProfileIdV1,
 ) -> ServedRoutes {
     let path = store_path(directory).must();
-    bind_test_store(
-        &mut SqliteStore::open(&path).must(),
-        GatewayModeProfileIdV1::Local,
-    )
-    .must();
+    bind_test_store(&mut SqliteStore::open(&path).must(), mode).must();
     let host = |kind| {
         open_recovered_erasure_host(
             StoreConfig::Sqlite { path: path.clone() },
@@ -223,7 +233,7 @@ async fn served_over(
     seed_gateway_grants(&path, provision).must();
     provision_on_host(&mut standard().must(), provision).must();
     prepare(&path);
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let binding = test_binding(mode, []);
     let host = test_attach_host(host(kind).must(), &binding);
     let gateway =
         local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();
@@ -763,6 +773,7 @@ fn degraded_page() -> SubjectExportPageV1 {
             generation: 3,
             next_index: 6,
         }),
+        signature: None,
     }
 }
 
@@ -872,6 +883,39 @@ fn a_degraded_page_renders_as_the_export_resource() {
                 "optionality": "required",
             },
         ])
+    );
+}
+
+/// A signed page carries the signature beside its `signed` state.
+#[test]
+fn a_signed_page_renders_its_manifest_signature() {
+    let mut page = degraded_page();
+    page.signature = Some(SubjectExportSignatureV1 {
+        identity: KeyIdentityV1 {
+            owner_id: OwnerIdV1::from_static("piglor-gateway"),
+            role: KeyRoleV1::ExportManifestSigning,
+            epoch: 4,
+        },
+        public_key: [0x0a; 32],
+        signature: [0xf1; 64],
+    });
+    let resource = export_resource(&page).ok_or("the page renders").must();
+    assert_eq!(resource["repro_manifest"]["signature"], "signed");
+    assert_eq!(
+        resource["manifest_signature"],
+        json!({
+            "algorithm": "ed25519",
+            "owner": "piglor-gateway",
+            "role": 11,
+            "epoch": 4,
+            "public_key": "0a".repeat(32),
+            "signature": "f1".repeat(64),
+        })
+    );
+    assert_eq!(
+        export_resource(&degraded_page())
+            .and_then(|unsigned| unsigned.get("manifest_signature").cloned()),
+        None
     );
 }
 
@@ -999,7 +1043,7 @@ async fn an_export_is_admitted_retried_read_and_delivered() {
         assert_eq!(delivered.headers[header::CONTENT_TYPE], "application/cbor");
         assert_eq!(delivered.headers[header::CACHE_CONTROL], "no-store");
         let digest = if index == 0 {
-            export_manifest_digest_v1(&delivered.body)
+            export_manifest_digest_v2(&delivered.body)
         } else {
             export_member_digest_v1(&delivered.body)
         };

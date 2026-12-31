@@ -151,7 +151,7 @@ pub fn stored_claim_of(host: &mut ErasureExecutionHostV1, claim_event_id: Ulid) 
         .find(|classified| classified.claim_event_id == claim_event_id)
         .and_then(|classified| match classified.claim {
             HostClaimV1::Readable(record) => Some(*record),
-            HostClaimV1::Corrupt | HostClaimV1::Replay => None,
+            HostClaimV1::Corrupt | HostClaimV1::Replay(_) => None,
         });
     StoredClaimV1 {
         claim_event_id,

@@ -666,10 +666,8 @@ cut.
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
 (`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
 `GET /v1/ensembles/{ensemble_id}` (`getEnsemble`) and `GET /v1/ensembles/{ensemble_id}/result`
-(`getEnsembleResult`) are served. `POST /v1/replays` (`createReplay`) and
-`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas
-are `x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of
-theirs authorizes anything yet. Each operation has its own grant, `fork.create` and `fork.read`,
+(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and `GET /v1/replays/{replay_id}`
+(`getReplay`) are served. Each operation has its own grant, `fork.create` and `fork.read`,
 `ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
 `replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation
 never authorizes another. Every operation is loopback-only. The acting entity is named in
@@ -798,9 +796,10 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   (one `404 not-found-or-unavailable`), the Intervention checks (`422 admission-rejected`), the
   consents (`403 consent-invalid` or `revoked`) and the commit under the quotas (`429`). An exact
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
-  no erasure-composition check and no Intervention check. The `bound_inputs` of a Fork or
-  ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
-  stored request, and `execution_profile`.
+  no erasure-composition check and no Intervention check; it checks the one consent of its source
+  export, and its receipt's `bound_inputs` are `manifest` and `execution_profile`. The
+  `bound_inputs` of a Fork or ensemble receipt are `preview`, the preview's `provenance.digest`,
+  `request`, the digest of the stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
   an installed EPF1 (strict tier). The recorded tier of the mode's recording profile is not served
   yet, `replay-v1` folds committed history only and every `live-*` profile is refused, all with
@@ -808,9 +807,9 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   registration and a composed World catalogue, and one read of the current trust policy must
   accept both its profile and the mode's live profile; anything else is
   `409 incompatible-profile`. The plan binds the EPF1 values and the trust policy of that read.
-  An exact retry depends on none of this. A Replay pairs `recorded-replay` with
-  `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
-  `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
+  An exact retry depends on none of this. A Replay is served only as `recorded-replay` with an
+  installed `replay-v1`; `profile-recomputation`, `cross-profile-conformance` and every other
+  pairing are `409 incompatible-profile`.
 - **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
   exists. A request lists them in `(effective_tick, ordinal)` order, and `ordinal` is contiguous
   from 0 within its effective Tick. `rationale` is optional and defaults to `gateway-intervention`.
@@ -856,12 +855,19 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   named model, artifacts and ExecutionProfile". An `incomplete` Fork's claim is weakened by the
   engine, a `degraded` resource never claims `exact`, and an ensemble's claim is
   `incompatible-profile` if any Fork's is and otherwise the weakest Fork claim.
-- **Replay.** `createReplay` names an export of the acting entity (`export_id`) and its current
-  manifest digest (`expected_manifest_digest`); an unknown or foreign export, or another digest,
-  is `404`. If the subject erased a source Timeline before the Replay runs it ends `failed` with
-  `input-deleted`, and if the manifest changed for another reason, `input-changed`. A Replay of an
-  unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and
-  executes nothing.
+- **Replay.** `createReplay` names an export of the acting entity (`export_id`), its current
+  manifest digest (`expected_manifest_digest`) and one `events` member (`timeline_id`); an unknown
+  or foreign export, another Timeline or another digest is `404`. The Gateway rebuilds the export
+  to check it, under the export build slot: a running build is a retryable `429`, and a rebuild
+  past its time limit a retryable `504`. A Timeline without a Replay record is
+  `409 artifact-missing`, an export of another release `409 incompatible-profile`, and a record
+  weaker than `minimum_replay_claim` `409 replay-claim-insufficient`. If the subject's own erasure
+  reaches the Replay before it runs it ends `failed` with `input-deleted`, and if the manifest
+  changed for another reason, another owner's erasure included, `input-changed`. A Replay of an
+  unsigned human-subject manifest, and one whose inputs the current trust policy revokes, completes
+  with `verification_outcome: invalid-manifest` and executes nothing; one whose release was replaced
+  completes with `incompatible-profile`. A trust state that can't be read is a retryable `503` at
+  admission, and for an admitted Replay is retried and then ends `temporarily-unavailable`.
 - **The Fork Timeline.** `listEvents` and `getProjection` also serve the caller's own
   counterfactual Fork Timeline, after the authority decision, the ownership of the claim
   (`404`), erasure (`403 deleted`) and both stored consents (`403 revoked` or
@@ -1094,7 +1100,7 @@ to the TRX1 `export_id`.
   cursor then answers `409 append-conflict`. The host Timeline is never reachable by a client
   route and is not in any erasure closure, so an export stays readable after its subject's
   erasure, weakened.
-- **Read.** The `Export` carries the manifest (member 0, class `repro-manifest`, unsigned) and a
+- **Read.** The `Export` carries the manifest (member 0, class `repro-manifest`) and a
   `members` page of at most `page_items`, each with `index`, `class`, `ref` (its stable
   identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
@@ -1107,6 +1113,20 @@ to the TRX1 `export_id`.
   unknown export, another subject's and another Principal's answer the same
   `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
   lookup. A read whose rebuild passes its budget is a retryable `504`.
+- **Signature.** Each read signs the manifest it has just built with the host export key and
+  answers `manifest_signature`, with `repro_manifest.signature` `signed`; a serve that holds no
+  export key answers `unsigned` and no `manifest_signature`.
+- **Replay records.** A new export whose `include` has `events` also gets a last member of class
+  `repro-manifest`: an `EXP1` record with one `ReproManifestV1` for each readable Timeline, so
+  that the records can be checked against the member bytes offline. The results are computed
+  once, when the export is created, and are kept under the subject's person key. The member is
+  listed and fetched as any other; once that key is destroyed it holds no records. While the key
+  cannot be used for a moment, the status read and the reads of members 0 and `EXP1` are a
+  retryable `503`. A Timeline past the replay limits, or with an ancestor that cannot be read, is
+  named in the record without a result, and no replay limit refuses an export. An export has no
+  replay records when no `replay-v1` profile is installed, no Timeline is readable, its data
+  members leave no room in 1,024, the subject already holds 4,096 of them or has no person key,
+  or an erasure of the subject is in progress.
 - **Cursor.** `next_cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`. A cursor of
   another export is `400 invalid-request`, as is one whose `next_index` is at or beyond
   `member_count`; a cursor of an older redaction generation is `409 append-conflict`. Member
@@ -1115,7 +1135,7 @@ to the TRX1 `export_id`.
 - **Members.** `GET .../members/{member_index}` answers `200` with `content-type:
   application/cbor` and the exact bytes; its body is bounded by `export_member_bytes`, not by
   `response_body_bytes`. The `digest` is BLAKE3 of the bytes under the domain
-  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v1`),
+  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v2`),
   each followed by a zero byte and the bytes. A member without evidence is `403 deleted`, or
   `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence, as the
   served reads answer that Timeline. A freeze takes precedence and answers `403 deleted`.
@@ -1149,7 +1169,9 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    writes before any request reaches the router, and a connection the server closes after a
    handler panic, carry no representation and so no header.
 2. **A supported client MUST NOT persist a managed representation.** It may hold one in memory
-   only for as long as it renders or acts on it. RFC 9111 §5.2.2.5 states that `no-store` is
+   only for as long as it renders or acts on it. The one exception is an export the person asked
+   the client to save: its `manifest_signature` as `signature.json` and its member bodies as
+   `members/<index>.cbor`. RFC 9111 §5.2.2.5 states that `no-store` is
    not a reliable or sufficient mechanism for ensuring privacy: it binds caches, not the
    application that already holds the bytes. This client rule, not the header alone, carries the
    guarantee.
@@ -1212,7 +1234,7 @@ Not every registered code is the `code` of an HTTP answer. `artifact-missing`,
 `artifact-untrusted` and `dependency-graph-incomplete` reach a client only as the `failure.code`
 of a Fork or an ensemble member (see the `fork-failed-artifact-missing`,
 `fork-failed-artifact-untrusted` and `ensemble-dependency-graph-incomplete` examples) or of a
-Draft Replay. The `evidence-mixed-fork-generation` and `erasure-repeat-required` examples show
+Replay. The `evidence-mixed-fork-generation` and `erasure-repeat-required` examples show
 those two problems.
 
 Every route of the loopback listener, unrouted paths included, first checks what the request
@@ -1403,7 +1425,7 @@ URL, and the description's revision label is not part of the wire contract. The 
 `unsupported-version-api-major`, `not-found-unrouted-path`, `unknown-required-schema-event-type`,
 `unsupported-version-legacy-event-type`, `scenario-room-unsupported-schema-version`,
 `decision-preview-incompatible-profile`, `decision-preview-profile-not-installed`,
-`draft-replay-incompatible-profile`, `preference-unsupported-schema-version`,
+`replay-incompatible-profile`, `preference-unsupported-schema-version`,
 `simulated-action-incompatible-profile`, `simulated-action-unsupported-version`,
 `action-live-profile-refused`, `simulated-action-live-profile-refused` and
 `compatible-unknown-optional-member-ignored` are the negotiation and unknown-member cases.
