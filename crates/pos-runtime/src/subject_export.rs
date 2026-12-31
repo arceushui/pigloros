@@ -71,6 +71,9 @@ pub const MAX_EXPORT_MANIFEST_BYTES_V1: usize = 256 * 1024;
 pub const MAX_EXPORT_MODE_PROFILES_V1: usize = 64;
 /// The most Events one export read asks the store for at a time.
 pub const EXPORT_READ_CHUNK_EVENTS_V1: usize = 256;
+/// One export read stops after the Event that brings it to this many counted
+/// bytes.
+pub const EXPORT_READ_CALL_BYTES_V1: usize = 2 * 1024 * 1024;
 
 /// The member classes, in ascending class code order.
 pub const EXPORT_CLASSES_V1: [SubjectExportClassV1; 4] = [
@@ -610,13 +613,6 @@ pub enum ExportReadErrorV1 {
     /// The build's deadline passed.
     #[error("the export read passed its deadline")]
     DeadlineExceeded,
-}
-
-/// The own-segment Events of one `events` member.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportTimelineReadV1 {
-    /// The Events from local sequence 1 to the pinned head, renumbered local.
-    pub events: Vec<Event>,
 }
 
 /// The ADR-142 P13 code of a member class.

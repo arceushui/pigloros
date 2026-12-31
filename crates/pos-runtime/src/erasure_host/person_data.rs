@@ -13,6 +13,7 @@ use pos_core::{
     CoreError, EntityId, HostTimelineReadPermitV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
     PersonSealPortV1, ServedPersonKeysPortV1, TimelineId,
 };
+use pos_store::person_seal::PersonKeyAtV1;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_store::sqlite::qualified_host_store::QualifiedHostStoreV1;
 #[cfg(target_os = "linux")]
@@ -83,6 +84,13 @@ pub(super) trait PersonDataStoreV1 {
         timeline: TimelineId,
     ) -> Result<Option<EntityId>, CoreError>;
 
+    /// The person key `timeline` is written under, also for a frozen one.
+    fn timeline_person_key(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError>;
+
     /// The keyed digest that stands for a room request's plain digest, and the
     /// epoch of the key it is made with.
     fn room_request_mac(
@@ -136,6 +144,14 @@ impl PersonDataStoreV1 for SqliteStore {
         self.recorded_timeline_owner(permit, timeline)
     }
 
+    fn timeline_person_key(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        self.timeline_person_key(permit, timeline)
+    }
+
     fn room_request_mac(
         &self,
         person: EntityId,
@@ -187,6 +203,14 @@ impl PersonDataStoreV1 for MemoryStore {
         timeline: TimelineId,
     ) -> Result<Option<EntityId>, CoreError> {
         self.recorded_timeline_owner(permit, timeline)
+    }
+
+    fn timeline_person_key(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        self.timeline_person_key(permit, timeline)
     }
 
     fn room_request_mac(
@@ -248,6 +272,14 @@ impl PersonDataStoreV1 for QualifiedHostStoreV1 {
         self.recorded_timeline_owner(permit, timeline)
     }
 
+    fn timeline_person_key(
+        &self,
+        permit: &HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        self.timeline_person_key(permit, timeline)
+    }
+
     fn room_request_mac(
         &self,
         _person: EntityId,
@@ -261,7 +293,7 @@ impl PersonDataStoreV1 for QualifiedHostStoreV1 {
 }
 
 /// The owner id that the person keys of `person` are registered under.
-fn person_owner(person: EntityId) -> Option<OwnerIdV1> {
+pub(super) fn person_owner(person: EntityId) -> Option<OwnerIdV1> {
     pos_crypto::subject_key::subject_owner_id(person)
         .ok()
         .and_then(|owner| OwnerIdV1::new(owner).ok())
@@ -313,68 +345,88 @@ pub(super) fn person_keys_destroyed(
         })
 }
 
-/// The stop flags of the runs that hold opened data of each Timeline.
-type HeldTimelinesV1 = BTreeMap<TimelineId, Vec<Arc<AtomicBool>>>;
+/// What a run holds opened data of: one Timeline, or what is under one
+/// person's key.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum OpenedDataV1 {
+    Timeline(TimelineId),
+    Person(EntityId),
+}
 
-/// The Timelines whose opened data a run holds in memory.
+/// The stop flags of the runs that hold opened data of each of them.
+type HeldDataV1 = BTreeMap<OpenedDataV1, Vec<Arc<AtomicBool>>>;
+
+/// The Timelines and persons whose opened data a run holds in memory.
 #[derive(Clone, Default)]
-pub(super) struct OpenedDataHoldsV1(Arc<Mutex<HeldTimelinesV1>>);
+pub(super) struct OpenedDataHoldsV1(Arc<Mutex<HeldDataV1>>);
 
 impl OpenedDataHoldsV1 {
-    fn held(&self) -> MutexGuard<'_, HeldTimelinesV1> {
+    fn held(&self) -> MutexGuard<'_, HeldDataV1> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Count one more run that holds opened data of `timeline` and stops
     /// when `stop` is set.
     pub(super) fn hold(&self, timeline: TimelineId, stop: Arc<AtomicBool>) -> OpenedDataHoldV1 {
-        self.held()
-            .entry(timeline)
-            .or_default()
-            .push(Arc::clone(&stop));
+        self.hold_data(OpenedDataV1::Timeline(timeline), stop)
+    }
+
+    /// Count one more run that holds data opened under `person`'s key and
+    /// stops when `stop` is set.
+    pub(super) fn hold_person(&self, person: EntityId, stop: Arc<AtomicBool>) -> OpenedDataHoldV1 {
+        self.hold_data(OpenedDataV1::Person(person), stop)
+    }
+
+    fn hold_data(&self, data: OpenedDataV1, stop: Arc<AtomicBool>) -> OpenedDataHoldV1 {
+        self.held().entry(data).or_default().push(Arc::clone(&stop));
         OpenedDataHoldV1 {
             holds: self.clone(),
-            timeline,
+            data,
             stop,
         }
     }
 
-    /// Tell every run that holds opened data of one of `timelines` to stop.
-    /// Returns whether there is such a run.
+    /// Tell every run that holds opened data of one of `timelines`, or data
+    /// under the key of `owner`, to stop. Returns whether there is such a run.
     #[cfg(target_os = "linux")]
-    pub(super) fn ask_to_stop(&self, timelines: &[TimelineId]) -> bool {
+    pub(super) fn ask_to_stop(&self, timelines: &[TimelineId], owner: OwnerIdV1) -> bool {
         let held = self.held();
-        let runs = timelines.iter().filter_map(|timeline| held.get(timeline));
-        runs.flatten()
+        let taken = held.iter().filter(|(data, _)| match data {
+            OpenedDataV1::Timeline(timeline) => timelines.contains(timeline),
+            OpenedDataV1::Person(person) => person_owner(*person) == Some(owner),
+        });
+        taken
+            .flat_map(|(_, runs)| runs)
             .map(|stop| stop.store(true, Ordering::SeqCst))
             .count()
             > 0
     }
 
-    fn release(&self, timeline: TimelineId, stop: &Arc<AtomicBool>) {
+    fn release(&self, data: OpenedDataV1, stop: &Arc<AtomicBool>) {
         let mut held = self.held();
-        let mut runs = held.remove(&timeline).unwrap_or_default();
+        let mut runs = held.remove(&data).unwrap_or_default();
         let position = runs.iter().position(|run| Arc::ptr_eq(run, stop));
         let released = position.map(|position| runs.swap_remove(position));
         drop(released);
         if !runs.is_empty() {
-            held.insert(timeline, runs);
+            held.insert(data, runs);
         }
     }
 }
 
-/// What a run keeps while it has opened data of one Timeline in memory.
+/// What a run keeps while it has opened data of one Timeline, or under one
+/// person's key, in memory.
 ///
-/// While it lives, an erasure that takes the Timeline records its person key
-/// as pending, leaves the key in its key file and sets the run's stop flag.
-/// Dropping it releases that.
+/// While it lives, an erasure that takes the Timeline, or a key step of the
+/// person, records the person key as pending, leaves the key in its key file
+/// and sets the run's stop flag. Dropping it releases that.
 pub struct OpenedDataHoldV1 {
     holds: OpenedDataHoldsV1,
-    timeline: TimelineId,
+    data: OpenedDataV1,
     stop: Arc<AtomicBool>,
 }
 
-/// The debug form shows no Timeline.
+/// The debug form shows neither a Timeline nor a person.
 impl fmt::Debug for OpenedDataHoldV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -385,7 +437,7 @@ impl fmt::Debug for OpenedDataHoldV1 {
 
 impl Drop for OpenedDataHoldV1 {
     fn drop(&mut self) {
-        self.holds.release(self.timeline, &self.stop);
+        self.holds.release(self.data, &self.stop);
     }
 }
 
@@ -457,24 +509,44 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_timeline_is_held_until_its_last_hold_is_dropped() {
+    fn a_timeline_is_held_until_its_last_hold_is_dropped() -> TestResult {
         let holds = OpenedDataHoldsV1::default();
         let timeline = TimelineId::new();
+        let owner = person_owner(EntityId::new()).ok_or("no owner")?;
         let others = [TimelineId::new()];
         let both = [others[0], timeline];
-        assert!(!holds.ask_to_stop(&both));
+        assert!(!holds.ask_to_stop(&both, owner));
         let stops = [Arc::<AtomicBool>::default(), Arc::default()];
         let first = holds.hold(timeline, Arc::clone(&stops[0]));
         let second = holds.hold(timeline, Arc::clone(&stops[1]));
-        assert!(!holds.ask_to_stop(&others));
+        assert!(!holds.ask_to_stop(&others, owner));
         assert!(!stops[0].load(Ordering::SeqCst));
-        assert!(holds.ask_to_stop(&both));
+        assert!(holds.ask_to_stop(&both, owner));
         assert!(stops.iter().all(|stop| stop.load(Ordering::SeqCst)));
         drop(first);
-        assert!(holds.ask_to_stop(&both));
+        assert!(holds.ask_to_stop(&both, owner));
         assert_eq!(format!("{second:?}"), "OpenedDataHoldV1 { .. }");
         drop(second);
-        assert!(!holds.ask_to_stop(&both));
+        assert!(!holds.ask_to_stop(&both, owner));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_person_is_held_for_their_own_key_step_until_the_hold_is_dropped() -> TestResult {
+        let holds = OpenedDataHoldsV1::default();
+        let person = EntityId::new();
+        let owner = person_owner(person).ok_or("no owner")?;
+        let other = person_owner(EntityId::new()).ok_or("no owner")?;
+        let stop = Arc::<AtomicBool>::default();
+        let hold = holds.hold_person(person, Arc::clone(&stop));
+        assert!(!holds.ask_to_stop(&[TimelineId::new()], other));
+        assert!(!stop.load(Ordering::SeqCst));
+        assert!(holds.ask_to_stop(&[], owner));
+        assert!(stop.load(Ordering::SeqCst));
+        drop(hold);
+        assert!(!holds.ask_to_stop(&[], owner));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

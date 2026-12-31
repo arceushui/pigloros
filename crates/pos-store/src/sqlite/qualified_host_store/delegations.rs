@@ -3,6 +3,8 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+use crate::person_seal::PersonKeyAtV1;
+
 use pos_core::{
     AdapterCallReservationOutcomeV1, AdapterCallReservationV1, AdapterRecordingSessionV1,
     AdapterRecordingStoreErrorV1, AppendDedupKey, AppendDedupScope, AppendIdentity, AppendIntent,
@@ -443,6 +445,18 @@ impl QualifiedHostStoreV1 {
         timeline: TimelineId,
     ) -> Result<Option<pos_core::EntityId>, CoreError> {
         self.call(|store| store.recorded_timeline_owner(permit, timeline))
+    }
+
+    /// [`SqliteStore::timeline_person_key`] in one guarded call.
+    ///
+    /// # Errors
+    /// Returns the error of the read, or of a call refused before it began.
+    pub fn timeline_person_key(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        self.call(|store| store.timeline_person_key(permit, timeline))
     }
 
     /// [`SqliteStore::timeline_ids_with_name_prefix`] in one guarded call.

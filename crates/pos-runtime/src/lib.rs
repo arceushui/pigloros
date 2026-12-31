@@ -90,9 +90,10 @@ pub use erasure_authority_view::{
     ErasureAuthorityReadViewV1, ErasureRecordedScopeV1, ErasureViewListErrorV1,
 };
 pub use erasure_host::{
-    ClosedErasureCoordinatorAuthorityV1, ConsentSnapshotReadErrorV1, ErasureCommandSenderV1,
-    ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
-    ErasureFenceReadyV1, ErasureHostStatusV1, ErasureReadSenderV1, LocalErasureAdmittedV1,
+    export_logical_history_v1, ClosedErasureCoordinatorAuthorityV1, ConsentSnapshotReadErrorV1,
+    ErasureCommandSenderV1, ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1,
+    ErasureExecutionHostV1, ErasureFenceReadyV1, ErasureHostStatusV1, ErasureReadSenderV1,
+    ExportPersonKeyV1, ExportRevisionRowV1, LocalErasureAdmittedV1,
     LocalErasureSubmissionBindingV1, LocalErasureSubmissionV1, LocalErasureSubmitErrorV1,
     LocalFreezePreparationV1, LocationRefusalV1, OpenedDataHoldV1, PersonDataSupportV1,
 };
@@ -210,15 +211,15 @@ pub use subject_export::{
     ExportKeptEventV1, ExportManifestRowV1, ExportManifestV1, ExportMemberContentV1,
     ExportMemberEvaluationV1, ExportMemberWriterV1, ExportProvenanceInputV1, ExportReadBudgetV1,
     ExportReadErrorV1, ExportRevisionContentV1, ExportRevisionMemberV1, ExportSignedContextV1,
-    ExportTimelineReadV1, ExportWithheldReasonV1, ExportWrittenMemberV1, SubjectExportClassV1,
-    SubjectExportErrorV1, SubjectExportLifecycleV1, SubjectExportMemberFactV1,
-    EXPORT_ARTIFACT_CLASSES_V1, EXPORT_ARTIFACT_STATES_V1, EXPORT_CLASSES_V1,
-    EXPORT_MEMBER_FACTS_V1, EXPORT_MEMBER_STATES_V1, EXPORT_OPTIONALITIES_V1,
-    EXPORT_READ_CHUNK_EVENTS_V1, EXPORT_READ_EVENT_OVERHEAD_V1, EXPORT_REPLAY_CLAIMS_V1,
-    EXPORT_TRANSITION_RULES_V1, MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1,
-    MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MANIFEST_BYTES_V1, MAX_EXPORT_MEMBERS_V1,
-    MAX_EXPORT_MEMBER_BYTES_V1, MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1,
-    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1, SUBJECT_EXPORT_REQUEST_SCHEMA_VERSION_V1,
+    ExportWithheldReasonV1, ExportWrittenMemberV1, SubjectExportClassV1, SubjectExportErrorV1,
+    SubjectExportLifecycleV1, SubjectExportMemberFactV1, EXPORT_ARTIFACT_CLASSES_V1,
+    EXPORT_ARTIFACT_STATES_V1, EXPORT_CLASSES_V1, EXPORT_MEMBER_FACTS_V1, EXPORT_MEMBER_STATES_V1,
+    EXPORT_OPTIONALITIES_V1, EXPORT_READ_CHUNK_EVENTS_V1, EXPORT_READ_EVENT_OVERHEAD_V1,
+    EXPORT_REPLAY_CLAIMS_V1, EXPORT_TRANSITION_RULES_V1, MAX_EXPORT_BYTES_V1,
+    MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MANIFEST_BYTES_V1,
+    MAX_EXPORT_MEMBERS_V1, MAX_EXPORT_MEMBER_BYTES_V1, MAX_EXPORT_MODE_PROFILES_V1,
+    MAX_EXPORT_READ_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    SUBJECT_EXPORT_REQUEST_SCHEMA_VERSION_V1,
 };
 pub use trusted_clock::handoff;
 pub use world_profile::HostWorldProfileV1;

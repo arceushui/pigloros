@@ -6277,6 +6277,23 @@ impl SqliteStore {
             .map(|timelines| crate::timeline_ids_named_from(timelines.iter(), prefix))
     }
 
+    /// The person key that `timeline` is written under, also for one that an
+    /// erasure has frozen. No content is read.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for a key that
+    /// can't be read.
+    pub fn timeline_person_key(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        Self::person_key_at_on(&self.conn, timeline)
+    }
+
     /// The owner recorded for `timeline`, also for one that an erasure has
     /// frozen. No content is read.
     ///
