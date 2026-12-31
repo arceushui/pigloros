@@ -1,0 +1,26 @@
+{
+ "format": "pigloros.client-fixture-rules.v1",
+ "peer": "stand-in",
+ "request_fields": {
+  "createPreference": [
+   "/weights"
+  ],
+  "createEnsemble": [
+   "/conditions",
+   "/horizon_ticks",
+   "/measures"
+  ],
+  "createExport": [
+   "/include"
+  ]
+ },
+ "drop": [],
+ "label": [],
+ "refused_reads": [
+  {
+   "operation": "getPreferenceRevision",
+   "status": 410,
+   "code": "deleted"
+  }
+ ]
+}
