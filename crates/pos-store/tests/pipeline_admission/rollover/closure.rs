@@ -182,9 +182,10 @@ where
     ok(backend.store().append(timeline, &drafts(&[b"legacy"])));
     let (tick, edge) = linked_first_tick();
     seed(backend.store(), timeline, tick);
-    let mut model = Model::new(timeline, 1);
     let second = next(&start(&fixture), 1);
-    roll_over(&mut backend, &mut model, &second);
+    fill(&mut backend, timeline, 0);
+    let segment = ok(backend.store().next_factual_segment(timeline)).binding;
+    commit_declared(backend.store(), &second, human_in(&second, segment));
 
     let nodes = recorded_nodes(backend.store(), timeline);
     let found = sealed(&mut backend, timeline, 2, &[digest_of(&nodes[1])]);
@@ -387,12 +388,21 @@ fn forked_history<B: Segmented>(rollover: bool) -> Vec<String> {
         answers.push(fork_reads(&mut backend, fork, &digests, &owners));
     }
 
-    let fork = ok(backend.store().fork(timeline, Seq::from_u64(5), "rolls")).id();
+    // A fixed ID: the digests of the Fork's own nodes bind it.
+    let meta = TimelineMeta {
+        id: timeline_id(901),
+        mode: TimelineMode::Live,
+        name: Some("rolls".to_owned()),
+        owner: None,
+        fork_point: Some((timeline, Seq::from_u64(5))),
+    };
+    let fork = ok(backend.store().create_timeline_with_meta(meta)).id();
     ok(backend
         .store()
         .set_pipeline_admission_fence(fork, fixture.fence));
     let mut previous = Attempt {
         timeline: fork,
+        key: 40,
         ingress: PipelineIngressV1::ScheduledAiDriver,
         ..next(&ticks[4], 5)
     };
