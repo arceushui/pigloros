@@ -88,6 +88,20 @@ class CollectorTests(unittest.TestCase):
         verbs = {command[1] for command in self.host.ran if command[0] == "systemctl"}
         self.assertEqual({"--version", "cat", "show", "is-enabled"}, verbs)
 
+    def test_the_second_place_is_a_fact_that_needs_its_disk_mounted(self) -> None:
+        command = facts.COMMANDS["second_place"]
+        _, mounted, _ = self.collect("local")
+        self.host.answers[command] = (1, "")
+        code, found, err = self.collect("local")
+        self.assertEqual(1, code)
+        self.assertEqual(f"missing fact: second_place: no answer from {' '.join(command)}\n", err)
+        self.assertIn(
+            "the local host facts: second_place is missing", make.fact_problems(found, "local")
+        )
+        self.assertEqual(
+            ["second_place differs"], facts.differences(mounted["facts"], found["facts"])
+        )
+
     def test_a_fact_that_cannot_be_read_is_named(self) -> None:
         self.host.answers[facts.COMMANDS["cpus"]] = (1, "")
         self.host.answers[facts.ANSWERS["tpm2"]] = (127, "")
@@ -276,6 +290,9 @@ class CollectorTests(unittest.TestCase):
                 continue
             if command[0] in managed and command[-1] != "--version" and not booted:
                 continue
+            # This machine has no second place; every machine has something mounted at "/".
+            if name == "second_place":
+                command = tuple("/" if word == "/mnt/keys/gateway" else word for word in command)
             with self.subTest(name):
                 self.assertTrue(host.run(command)[1].strip(), " ".join(command))
 

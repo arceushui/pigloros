@@ -22,6 +22,7 @@ from pathlib import Path
 from signal import SIGHUP, SIGTERM, getsignal, raise_signal
 from unittest import mock
 
+import collect_host_facts
 import epf1_budget_tool as tool
 from check_gateway_contract import OPENAPI, PROBLEM_TYPES, Contract, load, parameter_errors
 
@@ -561,6 +562,22 @@ class SecondPlaceTests(unittest.TestCase):
         script = (LISTS / "setup-store.sh").read_text()
         self.assertIn(f"readonly PLACE={tool.SECOND_PLACE}\n", script)
         self.assertIn(f"${{PLACE}}/{tool.COPY}", script)
+        self.assertIn(str(tool.SECOND_PLACE), collect_host_facts.COMMANDS["second_place"])
+
+    def test_only_a_copy_of_a_noted_key_file_counts_as_written(self) -> None:
+        clock = [0.0]
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        host = tool.Host(self.store)
+        host.place, host.monotonic, host.sleep = self.place, lambda: clock[0], sleep
+        for content in (copy_of(OTHER_KEY_FILE_ID), b"made up"):
+            self.copy.write_bytes(content)
+            with self.assertRaisesRegex(tool.RunFailed, "no copy of the trial's key file"):
+                tool.await_copy(host, self.store, 1)
+        self.copy.write_bytes(copy_of())
+        tool.await_copy(host, self.store, 1)
 
 
 def list_of(row: int) -> str:
@@ -1500,6 +1517,11 @@ class SummaryTests(unittest.TestCase):
         cases = {
             "no records": [],
             "unknown record format": changed(0, ["format"], 1),
+            "made without a copy of the key file": changed(0, ["copy_written"], False),
+            "row 1 run of 0: made without a copy": [
+                {key: value for key, value in item.items() if key != "copy_written"}
+                for item in runs()
+            ],
             "failed: boom": [
                 {**item, "status": "failed", "failure": "boom"} for item in runs()
             ],

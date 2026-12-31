@@ -7,6 +7,7 @@ import contextlib
 import io
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,6 +41,9 @@ class FakeHost(reset.Host):
     root_user = True
     units = ""
     failing: str | None = None
+    attached = True
+    status = "Checking key: made-up\n"
+    status_code = 0
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)
@@ -54,7 +58,12 @@ class FakeHost(reset.Host):
             return 1, "", "made-up failure\n"
         if command[0] == "systemd-creds":
             return 0, Path(command[-2]).read_text(encoding="utf-8"), ""
+        if command == (reset.KEYS, "status"):
+            return self.status_code, self.status, ""
         return 0, self.units if "list-units" in command else "", ""
+
+    def mounted(self, name: str) -> bool:
+        return self.attached
 
     def put(self, name: str, text: str = "x") -> Path:
         path = self.path(name)
@@ -244,6 +253,8 @@ class ResetTests(unittest.TestCase):
                 self.refused("not provably a copy of the trial's key file")
                 self.refused("not provably a copy of the trial's key file", "--fresh-start")
                 self.host.path(name).write_bytes(copy_of())
+        # Without the database, the key file's age alone would refuse first.
+        os.utime(self.host.credential(reset.PRINCIPAL_CREDENTIAL), (1, 1))
         (self.host.path("/var/lib/pigloros") / "gateway.db").unlink()
         self.refused("can't tell whose copy is at")
         self.refused("can't tell whose copy is at", "--fresh-start")
@@ -264,6 +275,39 @@ class ResetTests(unittest.TestCase):
         )
         self.refused("this is not trial state", "--fresh-start")
         self.assertEqual(copy_of(OTHER_KEY_FILE_ID), self.host.path(COPY).read_bytes())
+
+    def test_an_unmounted_second_place_refuses_a_key_file_with_a_backup(self) -> None:
+        self.host.attached = False
+        reason = "mount it at /mnt/keys/gateway"
+        self.refused(reason)
+        self.refused(reason, "--fresh-start")
+        # A status that didn't end well says nothing, whatever it printed.
+        self.host.status = "Backup: none. Set one up with set-up-backup.\n"
+        self.host.status_code = 1
+        self.refused(reason)
+        self.host.status_code = 0
+        self.assertEqual(0, self.trial()[0])
+
+    def test_an_unmounted_second_place_does_not_hold_back_a_store_without_copies(self) -> None:
+        self.host.attached = False
+        self.host.status = "Backup: none. Set one up with set-up-backup.\n"
+        self.assertEqual(0, self.trial()[0])
+        store = self.host.path("/var/lib/pigloros")
+        # A database that notes no key file is not asked about.
+        self.host.status = "Checking key: made-up\n"
+        note_key_files(store)
+        for name in (COPY, f"{COPY}.new"):
+            self.host.path(name).unlink()
+        self.host.ran.clear()
+        self.assertEqual(0, self.trial()[0])
+        self.assertNotIn((reset.KEYS, "status"), self.host.ran)
+        with contextlib.closing(sqlite3.connect(store / "gateway.db")) as database, database:
+            database.execute("DROP TABLE resident_records")
+        self.refused("can't read which key files")
+
+    def test_the_real_host_knows_a_mount_point(self) -> None:
+        self.assertTrue(reset.Host().mounted("/"))
+        self.assertFalse(reset.Host(self.base).mounted("/not-mounted"))
 
     def test_a_run_that_lost_the_database_can_be_run_again(self) -> None:
         store = self.host.path("/var/lib/pigloros")

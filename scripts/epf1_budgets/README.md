@@ -98,7 +98,8 @@ without a resident key file older than that credential. It also refuses a host w
 provisional release table and the trial's own anchor. `--fresh-start --saved-stores` also removes
 the stores that `save` made under `/root`, which hold resident key files. Run records stay. Both
 forms remove the trial copy at the second place first, and refuse a copy there that the database
-doesn't name. Keep the disk mounted: the tool sees nothing of a disk that isn't.
+doesn't name. They also refuse while `/mnt/keys/gateway` isn't a mount point and the key file has,
+or may have, a backup: the trial copy would stay on that disk.
 
 ## Qualification build for the release VMs
 

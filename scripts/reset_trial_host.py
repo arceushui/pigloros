@@ -21,6 +21,8 @@ It refuses, and changes nothing, unless the state is trial state:
   or no database, has no resident key file older than the credential;
 - ``/var/lib/pigloros-owner-store``, if there, is empty;
 - a copy at the second place names, in its clear header, a key file that the database notes;
+- ``/mnt/keys/gateway`` is a mount point, if the database notes a key file and ``status`` does
+  not say that the key file has no backup;
 - for the first form also: the installed Gateway was built with a provisional release table,
   and ``pigloros.release-trust``, if there, is the anchor of the named trial file.
 
@@ -41,20 +43,24 @@ from pathlib import Path
 from epf1_budget_tool import (
     COPIES,
     CREDENTIAL_STORE,
+    DATABASE,
     PRINCIPAL_CREDENTIAL,
     SECOND_PLACE,
     STORE_DIRECTORY,
     TRIAL_ACTORS,
     TRIAL_PRINCIPAL,
     TRUST_FILES,
+    UNREADABLE,
     Refused,
     check_trial_state,
     credential_document,
+    noted_key_files,
     trial_copies,
 )
 from release_table import MEASUREMENT_MARKER
 
 PROGRAM = "/usr/bin/piglor-gateway"
+KEYS = "/usr/local/sbin/piglor-gateway-resident-keys"
 TRUST_CREDENTIAL = "pigloros.release-trust"
 # The credentials of the setup, in the order they are removed. The two that show that the
 # state is trial state go last, so an interrupted run can be run again.
@@ -106,6 +112,9 @@ class Host:
     def run(self, *command: str) -> tuple[int, str, str]:
         done = subprocess.run(command, capture_output=True, text=True, errors="replace")
         return done.returncode, done.stdout, done.stderr
+
+    def mounted(self, name: str) -> bool:
+        return os.path.ismount(self.path(name))
 
     def credential(self, name: str) -> Path:
         return self.path(f"{CREDENTIAL_STORE}/{name}.cred")
@@ -164,6 +173,30 @@ def planned(host: Host, fresh_start: bool, stores: bool) -> list[Path]:
     return found + [path for path in paths if path.exists() or path.is_symlink()]
 
 
+def refuse_unless_attached(host: Host, store: Path) -> None:
+    """Refuse while the disk that may hold a copy of the key file isn't mounted.
+
+    A trial copy left on it would refuse the start of the next store's Gateway.
+    """
+    if host.mounted(str(SECOND_PLACE)) or not (store / DATABASE).exists():
+        return
+    try:
+        noted = noted_key_files(store)
+    except UNREADABLE as error:
+        raise Refused(
+            f"can't read which key files {store} notes: {type(error).__name__}: {error}"
+        ) from error
+    if not noted:
+        return
+    code, out, _ = host.run(KEYS, "status")
+    if code != 0 or "Backup: none." not in out:
+        raise Refused(
+            f"{SECOND_PLACE} is not a mount point, and the key file has, or may have, a backup:"
+            f" attach the disk that holds its copies, mount it at {SECOND_PLACE} and run this"
+            " again"
+        )
+
+
 def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
     """``anchor_file`` is the trial release trust, and ``None`` for a fresh start."""
     owner_store = host.path(OWNER_STORE_DIRECTORY)
@@ -171,6 +204,7 @@ def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
         raise Refused(f"{owner_store} is not empty: a host with an owner store is not a trial host")
     store = host.path(str(STORE_DIRECTORY))
     check_trial_state(host.run, host.credential(PRINCIPAL_CREDENTIAL), store)
+    refuse_unless_attached(host, store)
     trial_copies(host.path(str(SECOND_PLACE)), store)
     if anchor_file is None:
         return
