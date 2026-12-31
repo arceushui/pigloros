@@ -42,7 +42,7 @@ fn node(tick: u64, scheduler_position: u32, owner_id: &str) -> DependencyNodeV1 
 }
 
 /// The frontier of a zero-Intervention control with no Driver step.
-fn control_frontier() -> RecomputationFrontierV2 {
+const fn control_frontier() -> RecomputationFrontierV2 {
     RecomputationFrontierV2 {
         frontier: RecomputationFrontierV1 {
             frontier_id: [1; 16],
