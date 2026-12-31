@@ -1,9 +1,9 @@
+use pos_conformance::counterfactual::claim::CounterfactualClaimV1;
 use pos_core::EntityId;
 
 use super::*;
 use crate::executor::counterfactual::records::{
-    ConditionV1, CounterfactualClaimV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1,
-    MemberLabelsV1, ParentCutV1,
+    ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1, MemberLabelsV1, ParentCutV1,
 };
 
 fn entity() -> Ulid {
@@ -172,6 +172,18 @@ fn a_block_counts_what_it_leaves_out_and_needs_enough_values() {
         block(&plan).map(|measure| measure.status),
         Some(MeasureStatusV1::InsufficientMembers)
     );
+}
+
+#[test]
+fn the_record_and_its_statistics_are_labelled_with_the_tier_of_the_plan() {
+    let reading = MeasureReadingV1::Values(BTreeMap::from([(0, vec![observed(5)])]));
+    let mut plan = plan(1, &["pos_x"]);
+    for tier in [ReplayTierV1::Strict, ReplayTierV1::Recorded] {
+        plan.tier = tier;
+        let labels = build(&plan, &[MemberStateV1::Complete], &reading)
+            .map(|record| (record.tier, blocks(&record, 0)[0].distributions[0].label));
+        assert_eq!(labels, Some((tier, tier)));
+    }
 }
 
 #[test]

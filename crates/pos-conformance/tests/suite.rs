@@ -22,6 +22,7 @@ mod conformance_store_manifest;
 mod conformance_trust_fixtures;
 mod conformance_trust_snapshot_continuity;
 mod counterfactual_checkpoint_public;
+mod counterfactual_claim_public;
 mod counterfactual_dependency_public;
 mod counterfactual_dependency_record_parity_public;
 mod counterfactual_frontier_artifacts_public;

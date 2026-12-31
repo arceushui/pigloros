@@ -139,6 +139,24 @@ fn ensemble_of(replay_claim: RequestedClaimV1) -> StoredContentV1 {
     StoredContentV1::Ensemble(ensemble_content(replay_claim))
 }
 
+const RECORDING_PROFILE: &str = "recorded-local-v1";
+
+fn recorded_fork() -> StoredContentV1 {
+    let mut content = fork_content(RequestedClaimV1::Exact);
+    content.request.profile_id = RECORDING_PROFILE.to_owned();
+    content.request_digest = must(content.request.request_digest());
+    StoredContentV1::Fork(content)
+}
+
+fn recorded_ensemble() -> StoredContentV1 {
+    let mut content = ensemble_content(RequestedClaimV1::Exact);
+    content.request.profile_id = RECORDING_PROFILE.to_owned();
+    content.request_digest = must(content.request.request_digest());
+    content.plan = planned(&content.request);
+    content.ensemble_plan_digest = content.plan.digest();
+    StoredContentV1::Ensemble(content)
+}
+
 /// The digest of the binding the host's store records.
 fn bound_digest(host: &mut ErasureExecutionHostV1) -> [u8; 32] {
     let history = must(host.gateway_mode_binding().load_mode_binding_history());
@@ -634,6 +652,68 @@ impl Fixture {
                 },
             ],
         }
+    }
+}
+
+/// A claim whose record and content name the recording profile.
+fn under_recording_profile(content: &StoredContentV1) -> Fixture {
+    Fixture::edited(StoreConfig::Memory, content, |record| {
+        record.profile_id = RECORDING_PROFILE.to_owned();
+    })
+}
+
+#[test]
+fn a_fork_under_a_recording_profile_reads_as_a_recorded_counterfactual() {
+    let mut fixture = under_recording_profile(&recorded_fork());
+    let view = must(fixture.read_fork());
+    assert_eq!(
+        (view.resource.tier, view.member.counterfactual_claim),
+        ("recorded", "recorded-counterfactual")
+    );
+}
+
+#[test]
+fn an_ensemble_under_a_recording_profile_reads_as_a_recorded_counterfactual() {
+    let mut fixture = under_recording_profile(&recorded_ensemble());
+    let view = must(fixture.read_ensemble());
+    assert_eq!(
+        (view.resource.tier, view.counterfactual_claim),
+        ("recorded", "recorded-counterfactual")
+    );
+    let claims: Vec<_> = view
+        .forks
+        .iter()
+        .map(|fork| fork.member.counterfactual_claim)
+        .collect();
+    assert_eq!(claims, ["recorded-counterfactual"; 2]);
+}
+
+#[test]
+fn an_ensemble_claims_what_its_weakest_fork_claims() {
+    for weaker in [0, 1] {
+        let mut fixture = Fixture::ensemble();
+        for member in [0, 1] {
+            let child = fixture.start(member);
+            let mut result = fixture.complete(member, child);
+            if member == weaker {
+                result.labels.counterfactual_claim = CounterfactualClaimV1::RecordedCounterfactual;
+            }
+            fixture.write(&result);
+        }
+        fixture.mark(MemberStateV1::Complete, None);
+        let view = must(fixture.read_ensemble());
+        assert_eq!(
+            (view.resource.tier, view.counterfactual_claim),
+            ("strict", "recorded-counterfactual")
+        );
+        let claims: Vec<_> = view
+            .forks
+            .iter()
+            .map(|fork| fork.member.counterfactual_claim)
+            .collect();
+        let mut expected = ["profile-recomputation"; 2];
+        expected[usize::from(weaker)] = "recorded-counterfactual";
+        assert_eq!(claims, expected);
     }
 }
 
