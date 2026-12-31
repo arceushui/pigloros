@@ -37,11 +37,11 @@ use crate::{
                 MemberStateV1,
             },
             replay::{
-                append_replay_result, replay_content,
+                append_replay_result, replay_content, replay_records,
                 run::{
-                    check_replay, finish_replay_run, give_up_replay, pin_replay_run, replay_failed,
-                    replay_fold_step, replay_result, run_replay, verify, ReplayHistoryStateV1,
-                    ReplayPendingV1, ReplayRunV1, ReplayStepV1,
+                    check_replay, finish_replay_run, give_up_replay, pin_replay_run,
+                    rebuilt_verdict, replay_failed, replay_fold_step, replay_result, run_replay,
+                    verify, ReplayHistoryStateV1, ReplayPendingV1, ReplayRunV1, ReplayStepV1,
                 },
                 StoredReplayV1,
             },
@@ -1122,6 +1122,7 @@ fn a_run_without_an_export_or_record_fails_on_both_stores() {
         let mut lab = Lab::new(config);
         let id = lab.admitted();
         let run = lab.run_of(id);
+        let content = replay_records(&mut lab.host, &run.replay).must().content;
         let mut unowned = (*run.replay).clone();
         unowned.claim.principal_id = Ulid::generate();
         let mut unrecorded = (*run.replay).clone();
@@ -1132,10 +1133,20 @@ fn a_run_without_an_export_or_record_fails_on_both_stores() {
                 ..run.clone()
             };
             assert_eq!(
-                verify(&mut lab.host, &other),
+                rebuilt_verdict(&mut lab.host, &other, &content),
                 Ok(replay_failed("internal-safe-failure", false))
             );
         }
+        let mut unowned = (*run.replay).clone();
+        unowned.claim.principal_id = Ulid::generate();
+        let unowned = ReplayRunV1 {
+            replay: Arc::new(unowned),
+            ..run
+        };
+        assert_eq!(
+            verify(&mut lab.host, &unowned),
+            Ok(replay_failed("internal-safe-failure", false))
+        );
     }
 }
 
@@ -1209,17 +1220,17 @@ fn a_frozen_requests_timeline_reads_no_replay() {
 /// What happens at one pause between two commands of an attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PauseV1 {
-    AfterPin,
-    AfterBuild,
-    AfterCheck,
-    AfterFold,
+    Pinned,
+    Built,
+    Checked,
+    Folded,
 }
 
 const PAUSES: [PauseV1; 4] = [
-    PauseV1::AfterPin,
-    PauseV1::AfterBuild,
-    PauseV1::AfterCheck,
-    PauseV1::AfterFold,
+    PauseV1::Pinned,
+    PauseV1::Built,
+    PauseV1::Checked,
+    PauseV1::Folded,
 ];
 
 /// The commands of one attempt, with `pause` run between each two of them,
@@ -1236,15 +1247,15 @@ fn paused_attempt(
     };
     let pinned = pin_replay_run(host, run, Instant::now()).ok();
     let (stored, mut build) = pinned.ok_or("the export is pinned").must();
-    pause(host, PauseV1::AfterPin);
+    pause(host, PauseV1::Pinned);
     if build.step(host).is_err() {
         return ReplayStepV1::Retry;
     }
-    pause(host, PauseV1::AfterBuild);
+    pause(host, PauseV1::Built);
     let pending = match check_replay(host, run, (stored, build)) {
         Err(step) => return step,
         Ok(ReplayPendingV1::Open(open, mut history)) => {
-            pause(host, PauseV1::AfterCheck);
+            pause(host, PauseV1::Checked);
             loop {
                 history = match history {
                     ReplayHistoryStateV1::Folding(fold) => {
@@ -1260,7 +1271,7 @@ fn paused_attempt(
         }
         Ok(refused) => refused,
     };
-    pause(host, PauseV1::AfterFold);
+    pause(host, PauseV1::Folded);
     finish_replay_run(host, &last, pending)
 }
 
@@ -1292,12 +1303,12 @@ fn a_freeze_or_a_key_step_between_two_commands_repeats_the_attempt_on_both_store
             assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
             lab.host.lift_timeline_freeze_for_test(timeline);
             let actor = lab.actor;
-            let stop = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            let erase = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
                 if pause == at {
                     assert!(host.stop_opened_data_for_test(&[timeline], actor));
                 }
             };
-            let step = paused_attempt(&mut lab.host, &run, trust.clone(), stop);
+            let step = paused_attempt(&mut lab.host, &run, trust.clone(), erase);
             assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
         }
         assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");

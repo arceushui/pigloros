@@ -824,9 +824,8 @@ async fn a_build_that_ends_early_leaves_no_claim_slot_or_quota_behind() {
     let dropped = one.clone().with_between_steps_for_test(Arc::new(move || {
         abandoning.store(true, Ordering::Release);
     }));
-    let permit = consented(&dropped).await;
     let ended = dropped
-        .admit_subject_export_unless(permit, "k-1", EVENTS, &abandoned)
+        .admit_subject_export_unless(consented(&dropped).await, "k-1", EVENTS, &abandoned)
         .await;
     assert_eq!(refused_text(ended), "Store(ErasureContainmentUnavailable)");
     assert!(!exports_recorded(&gateway).await);

@@ -597,9 +597,9 @@ impl ExportBuildV1 {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn forget_pinned_row(&mut self, id: ExportRowIdV1) {
-        Arc::get_mut(&mut self.pins)
-            .into_iter()
-            .for_each(|pins| pins.forget(id));
+        if let Some(pins) = Arc::get_mut(&mut self.pins) {
+            pins.forget(id);
+        }
     }
 
     /// Pass the build deadline now.

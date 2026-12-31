@@ -822,19 +822,27 @@ async fn grown(mut scene: Scene, count: usize) -> Scene {
             .served
             .gateway
             .with_subject_export_limits_for_test(ExportLimitsV1 {
-                build_budget: Duration::from_secs(60),
-                replay_time: Duration::from_secs(60),
+                build_budget: Duration::from_mins(1),
+                replay_time: Duration::from_mins(1),
                 ..ExportLimitsV1::SERVED
             });
     scene.served.app = router_of(&scene.served.gateway);
     scene
 }
 
-/// The scene with `pause` run between two commands of each build and fold.
-fn paused(mut scene: Scene, pause: Arc<dyn Fn() + Send + Sync>) -> Scene {
-    scene.served.gateway = scene.served.gateway.with_between_steps_for_test(pause);
+/// A scene whose export takes more than one step.
+async fn large_scene(directory: &tempfile::TempDir, deployment: &Deployment) -> Scene {
+    grown(installed(scene(directory).await, deployment), 2_050).await
+}
+
+/// Run `pause` between two commands of each build and fold of `scene`.
+fn pause_between(scene: &mut Scene, pause: Arc<dyn Fn() + Send + Sync>) {
+    scene.served.gateway = scene
+        .served
+        .gateway
+        .clone()
+        .with_between_steps_for_test(pause);
     scene.served.app = router_of(&scene.served.gateway);
-    scene
 }
 
 /// An export of more Events than one step is built, folded and verified one
@@ -844,13 +852,12 @@ fn paused(mut scene: Scene, pause: Arc<dyn Fn() + Send + Sync>) -> Scene {
 async fn a_replay_of_an_export_larger_than_one_step_is_verified_exact() {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(LOCAL).must();
-    let scene = installed(scene(&directory).await, &deployment);
-    let scene = grown(scene, 2_050).await;
+    let mut scene = large_scene(&directory, &deployment).await;
     let export = exported(&scene.served.app, "e-1").await;
     let pauses = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&pauses);
-    let scene = paused(
-        scene,
+    pause_between(
+        &mut scene,
         Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         }),
@@ -881,14 +888,9 @@ async fn withdraw(app: &Router, consent: &str) {
     assert_eq!(revoked.status, StatusCode::CREATED);
 }
 
-/// A scene with a large export whose consent is withdrawn at pause `at`.
-async fn withdrawn_at(
-    directory: &tempfile::TempDir,
-    deployment: &Deployment,
-    at: usize,
-) -> (Scene, Value) {
-    let scene = installed(scene(directory).await, deployment);
-    let scene = grown(scene, 2_050).await;
+/// Export `scene`, then withdraw its consent at pause `at`. Answers the
+/// Replay request of the export.
+async fn withdraw_at(scene: &mut Scene, at: usize) -> Value {
     let export = exported(&scene.served.app, "e-1").await;
     let body = replay_of(&export, &scene.timeline);
     let (app, consent) = (scene.served.app.clone(), scene.served.consent.clone());
@@ -899,14 +901,16 @@ async fn withdrawn_at(
             tokio::task::block_in_place(|| runtime.block_on(withdraw(&app, &consent)));
         }
     };
-    (paused(scene, Arc::new(pause)), body)
+    pause_between(scene, Arc::new(pause));
+    body
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_consent_withdrawn_between_the_steps_of_create_replay_refuses_it() {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(LOCAL).must();
-    let (scene, body) = withdrawn_at(&directory, &deployment, 1).await;
+    let mut scene = large_scene(&directory, &deployment).await;
+    let body = withdraw_at(&mut scene, 1).await;
     let refused = replay(&scene.served.app, "r-1", &body).await;
     assert_eq!(answer(&refused), (StatusCode::FORBIDDEN, json!("revoked")));
     finish(&scene.served).await;
@@ -919,7 +923,8 @@ async fn a_consent_withdrawn_between_the_steps_of_the_worker_stops_the_replay() 
     for at in [3, 5] {
         let directory = tempfile::tempdir().must();
         let deployment = Deployment::provisioned(LOCAL).must();
-        let (scene, body) = withdrawn_at(&directory, &deployment, at).await;
+        let mut scene = large_scene(&directory, &deployment).await;
+        let body = withdraw_at(&mut scene, at).await;
         let admitted = replay(&scene.served.app, "r-1", &body).await;
         assert_eq!(admitted.status, StatusCode::ACCEPTED, "{at}");
         let id = export_id_of(&admitted);

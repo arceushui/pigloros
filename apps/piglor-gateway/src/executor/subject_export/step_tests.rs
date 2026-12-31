@@ -506,7 +506,7 @@ mod linux {
         let executor = StoreExecutor::new_with_harness_host(host, permit).must();
         let commit = fresh_export_commit(actor, "k-1", EVENTS);
         let admission = Arc::new(sealing());
-        let (pinning, committed) = (Arc::clone(&admission), commit.clone());
+        let (pinning, committed) = (Arc::clone(&admission), commit);
         let new = executor
             .subject_export_command(move |host| Ok(pinned(host, &committed, &pinning)))
             .await

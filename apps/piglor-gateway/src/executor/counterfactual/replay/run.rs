@@ -849,6 +849,35 @@ fn attempted(
     }
 }
 
+/// The checks of a rebuilt export of `run` against `content`, which the
+/// final command reads again from the claim.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn rebuilt_verdict(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    content: &ReplayContentV1,
+) -> Verdict {
+    let (stored, mut build) = match pin_replay_run(host, run, Instant::now()) {
+        Ok(pinned) => pinned,
+        Err(verdict) => return verdict,
+    };
+    loop {
+        match build.step(host) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(failure) => return export_failure(&failure),
+        }
+    }
+    let export = match finish_replay_export(host, stored, &mut build) {
+        Ok(export) => export,
+        Err(failure) => return export_failure(&failure),
+    };
+    let unfolded =
+        |_: &Inputs<'_>, _: VerificationPreflightInputV1<'_>, _| Err(ReplayStepV1::Retry);
+    checked_replay(host, run, content, &export, unfolded).unwrap_or_else(|verdict| verdict)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
