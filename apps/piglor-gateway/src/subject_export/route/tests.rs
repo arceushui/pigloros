@@ -467,6 +467,12 @@ fn a_create_body_is_parsed_by_its_schema() {
     ] {
         assert_eq!(ok(include), Err(ProblemCodeV1::InvalidRequest));
     }
+}
+
+/// The other members of a create body: the volume to continue, the
+/// disclosure and the version.
+#[test]
+fn a_create_body_is_parsed_by_its_other_members() {
     let with = |field: &str, value: Value| {
         let mut body = request_of(&json!(["events"]));
         body[field] = value;

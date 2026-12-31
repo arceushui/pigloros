@@ -543,10 +543,10 @@ fn a_follow_on_is_admitted_once_for_a_volume_that_has_more() {
 
     let past = follow_on(actor, "k-4", EVENTS, second.export_id);
     assert_eq!(refused(&mut host, past), "InvalidContinuation");
-    let reused = fresh_export_commit(actor, "k-2", EVENTS);
-    assert_eq!(refused(&mut host, reused), "IdempotencyConflict");
-    let reused = follow_on(actor, "k-1", EVENTS, previous);
-    assert_eq!(refused(&mut host, reused), "IdempotencyConflict");
+    let first_of_series = fresh_export_commit(actor, "k-2", EVENTS);
+    assert_eq!(refused(&mut host, first_of_series), "IdempotencyConflict");
+    let follow_of_first = follow_on(actor, "k-1", EVENTS, previous);
+    assert_eq!(refused(&mut host, follow_of_first), "IdempotencyConflict");
 
     let events = exports_events(&mut host).must();
     let types: Vec<_> = events

@@ -2265,16 +2265,16 @@ fn the_rows_of_a_later_part_start_at_its_first_sequence() {
 fn a_part_stays_within_the_head_of_its_timeline() {
     let events = |first_local_seq, local_head| {
         let part = ExportEventsMemberV1 {
-            first_local_seq,
             local_head,
+            first_local_seq,
             ..root_member_part2()
         };
         encode_export_events_member_v1(&part, actor()).map(|_| ())
     };
     let ensemble = |first_local_seq, local_head| {
         let part = ExportEnsembleMemberV1 {
-            first_local_seq,
             local_head,
+            first_local_seq,
             ..ensemble_member_part2()
         };
         encode_export_ensemble_member_v1(&part, actor()).map(|_| ())
