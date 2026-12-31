@@ -372,4 +372,8 @@ impl Driver for EvalDerivationDriver {
         self.diagnostics
             .publish(self.staged.take().unwrap_or_default());
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }

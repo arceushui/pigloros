@@ -125,6 +125,10 @@ impl Driver for SubscriptionDriver {
         };
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn kinds(event_types: &[&str]) -> Vec<Kind> {

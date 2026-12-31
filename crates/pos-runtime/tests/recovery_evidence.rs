@@ -94,6 +94,10 @@ impl Driver for DefaultRecoveryDriver {
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct CountingRecoveryDriver(Arc<AtomicUsize>);
@@ -113,6 +117,10 @@ impl Driver for CountingRecoveryDriver {
     ) -> Result<(), RuntimeError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -168,6 +176,10 @@ impl Driver for InspectingRecoveryDriver {
         *self.observed.lock().test_ok() = Some((evidence.timeline_segments().to_vec(), payloads));
         Ok(())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct RejectingRecoveryDriver;
@@ -188,6 +200,10 @@ impl Driver for RejectingRecoveryDriver {
         Err(RuntimeError::NoDriver {
             name: "rejected recovery".to_owned(),
         })
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -420,5 +436,9 @@ impl Driver for CadencedDriver {
 
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }

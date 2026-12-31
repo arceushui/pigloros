@@ -6,6 +6,10 @@
       "html_sha256": "592560cb9ec82f5a93945c0b04ec6ed38b5bf78215eca0dad8eb9730c2918479",
       "response_sha256": "c5caef6b8335a12368a09d8dc0d20ea863a4c421ee9ab0ee731461cd5cad2e62"
     },
+    "held_load": {
+      "html_sha256": "ac32be919d463d56d00c150b9492411967c1f377b1e098ca299449632a8d2e03",
+      "response_sha256": "2aa573d2c134b0e3b81973db64e21edd466fe0cab89d9772e0f9657becb229d7"
+    },
     "popup": {
       "html_sha256": "a8a3bfe4a0d39a11435796f6b32989be300ae7c84a3f25cc5339cc2e3e74358b",
       "response_sha256": "a79cd3c5e9f44234f44578251ac16fd0b6153134c9551534e9797fa531806e2d"
@@ -59,12 +63,12 @@
       "response_sha256": "2d6ec8f2525fb96f018a6db3c8e196d2e0de6074b2920213c97877570eb08333"
     },
     "successful_get_release_delay": {
-      "html_sha256": "1d09cd8be58999eaec6b3d602873c0ec52c01db407a82faac424cde1a48076e1",
-      "response_sha256": "813eb44809e9a5b14b78a4e9c3295a717aa0b7e82b22681b04a1753eb4c9a70d"
+      "html_sha256": "7d2c5878be9110995139020b387570aad59a9ad80dd25f53dcf12aa250cf4f3b",
+      "response_sha256": "b7f1c43360a36770736bb90916a015d4fb01ed798bc23a73c03c4afd13cd6f03"
     },
     "successful_get_writing_delay": {
-      "html_sha256": "835d8dcc1fb948e541e4c05bed41ef528adbf6dbc9c48ef09e5f07a5a8f35b65",
-      "response_sha256": "3b4162f9fca0d6a658dd43a56d92d6ad7b8916873491941d530ea2f2b4bc2967"
+      "html_sha256": "3d7a3f41718d1f9d9411f224bb7ae72c7e33c3dd39ab14aab6213eaa6595f978",
+      "response_sha256": "3195a235e2aaf2540b46d30795f1c466201a6af738eb9f8d6c4b01ec2224479e"
     },
     "withheld_delivery": {
       "html_sha256": "cd8dfa06a751630390ab12db964bb347862671a8b75fa31a214e8cd814ea841a",

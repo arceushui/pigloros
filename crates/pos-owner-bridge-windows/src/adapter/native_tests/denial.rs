@@ -67,6 +67,7 @@ impl Fixture {
                 &mut self.surface,
                 &mut self.loopback,
                 &mut self.store,
+                &SystemClock,
             ));
             if self.lose_after_receipt && driver.first_receipt_at().is_some() {
                 self.lose_after_receipt = false;
@@ -88,6 +89,7 @@ impl Fixture {
             &mut self.store,
             driver,
             result,
+            &SystemClock,
             |surface, driver, loopback| {
                 trace.update("denial-quarantine", surface, driver, loopback);
             },

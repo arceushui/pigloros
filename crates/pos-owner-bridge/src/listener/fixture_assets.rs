@@ -12,6 +12,16 @@ pub(super) const PENDING: Response = Response {
     ],
 };
 
+pub(super) const HELD_LOAD: Response = Response {
+    body: include_bytes!("../../assets/qualification/held_load.html"),
+    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13636\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-d9aw9YCaahPQx/3hXr4iLqU7hAEi30DHNd1Av7rDxSk='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
+    digest: [
+        0x2a, 0xa5, 0x73, 0xd2, 0xc1, 0x34, 0xb0, 0xe3, 0xb8, 0x19, 0x73, 0xdb, 0x64, 0xe2, 0x1e,
+        0xdd, 0x46, 0x6f, 0xe0, 0xca, 0xb8, 0x9d, 0x97, 0x72, 0xe0, 0xf9, 0x65, 0x7b, 0xec, 0xb2,
+        0x29, 0xd7,
+    ],
+};
+
 pub(super) const POPUP: Response = Response {
     body: include_bytes!("../../assets/qualification/popup.html"),
     head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13673\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-2x5K3bmoReFkWK4c9plRvLKQBjdTQhPVNbQybEW3TKY='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
@@ -144,21 +154,21 @@ pub(super) const SUCCESSFUL_GET: Response = Response {
 
 pub(super) const SUCCESSFUL_GET_RELEASE_DELAY: Response = Response {
     body: include_bytes!("../../assets/qualification/successful_get_release_delay.html"),
-    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 15619\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-mpE6qDdLEL4DK2Tne3XEc7yxxJaIzy7qmU0D0XNj9R8='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
+    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 16480\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-eVXMMTWnuWEXxLyfBNBu4ywQTJkiz0oHfoRzKrR5Zxs='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
     digest: [
-        0x81, 0x3e, 0xb4, 0x48, 0x09, 0xe9, 0xa5, 0xb1, 0x4b, 0x78, 0xa4, 0xe9, 0xc3, 0x29, 0x5a,
-        0x71, 0x7a, 0xa0, 0xb7, 0xe8, 0x2b, 0x22, 0x68, 0x1b, 0x04, 0xa1, 0x75, 0x3e, 0xb4, 0xc9,
-        0xa7, 0x0d,
+        0xb7, 0xf1, 0xc4, 0x33, 0x60, 0xa3, 0x67, 0x70, 0x73, 0x6b, 0xb9, 0x09, 0x16, 0xa0, 0x15,
+        0xd4, 0xfb, 0x01, 0xed, 0x79, 0x8b, 0xc2, 0x3a, 0x73, 0xc0, 0x3c, 0x4a, 0xfd, 0x13, 0xcd,
+        0x6f, 0x03,
     ],
 };
 
 pub(super) const SUCCESSFUL_GET_WRITING_DELAY: Response = Response {
     body: include_bytes!("../../assets/qualification/successful_get_writing_delay.html"),
-    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 15562\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-dWbBlJuyFJx0Cy8SeM6tGxmdqDoy0kN2d1+QmZgSe80='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
+    head: "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 16185\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=()\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-zarmXVnRpSo5hE9lk6DvdtesWHHfmTPrgjb+NzzY+qE='; style-src 'sha256-Q5v//7IetSl8ReqUsE3bO7kt7fOgIkckocSNwunJJmk='; img-src 'none'; connect-src 'none'\r\n\r\n",
     digest: [
-        0x3b, 0x41, 0x62, 0xf9, 0xfc, 0xa0, 0xd6, 0xa6, 0x58, 0xdd, 0x43, 0xa5, 0x6d, 0x92, 0xd6,
-        0xad, 0x7b, 0x89, 0x16, 0x87, 0x34, 0x91, 0x94, 0x1d, 0x53, 0x0e, 0xa2, 0xf2, 0xb4, 0xbc,
-        0x29, 0x67,
+        0x31, 0x95, 0xa2, 0x35, 0xe2, 0xaa, 0xf2, 0x54, 0x0b, 0x46, 0xd3, 0x07, 0x95, 0xf1, 0xc4,
+        0x66, 0x20, 0x1a, 0x6a, 0xf7, 0x38, 0xeb, 0x9f, 0x8d, 0x6c, 0x4b, 0x01, 0xec, 0x22, 0x24,
+        0x47, 0x9e,
     ],
 };
 
