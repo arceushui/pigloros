@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pathlib
 import hashlib
+import json
 import sys
 
 import yaml
@@ -32,6 +33,78 @@ BASELINE_RESOLVER = "scripts/resolve_cargo_crap_baseline.sh"
 COVERAGE_MERGER = "scripts/merge_owner_bridge_lcov.py"
 COVERAGE_MERGER_SHA256 = '5aded2c2efd208194ac002c902ea86773e95b75dddbd2323c8f5e4303768a99d'
 MERGE_COVERAGE_COMMAND = 'python scripts/merge_owner_bridge_lcov.py --linux "${{ runner.temp }}/coverage.lcov" --native "${{ runner.temp }}/owner-windows-lcov/owner-windows.lcov" --receipt "${{ runner.temp }}/owner-windows-lcov/owner-windows-lcov-receipt.json" --workspace "${{ github.workspace }}" --checkout "${{ github.sha }}" --output "${{ runner.temp }}/cargo-crap-coverage.lcov"\n'
+COVERAGE_CONVERTER = "scripts/coverage_json_to_lcov.py"
+COVERAGE_CONVERTER_SHA256 = '187fbaa722f1419523162bf259fa71cd14f0019d7eb50e0c4e249ead9bb437b0'
+# From the measuring run to the LCOV upload. Only these steps run, so the file
+# cargo-crap reads is derived from the report this run measured.
+MEASURED_LCOV_STEPS = (
+    {
+        "name": "Generate coverage report for changed-code gate",
+        "run": 'cargo llvm-cov nextest --workspace --all-features --locked --json '
+               '--output-path "${{ runner.temp }}/coverage.json" --user-config-file none '
+               '--ignore-default-filter --run-ignored all --no-fail-fast\n',
+    },
+    {
+        "name": "Enforce changed production Rust code coverage first",
+        "run": 'covgate check "${{ runner.temp }}/coverage.json" --base "${{ '
+               "github.event_name == 'pull_request' && github.event.pull_request.base.sha || "
+               "github.event_name == 'push' && github.event.before || 'origin/main' }}\" "
+               "--no-github-summary\n",
+    },
+    {
+        "name": "Upload coverage JSON for region diagnosis",
+        "uses": UPLOAD_ACTION,
+        "with": {
+            "name": "coverage-json-${{ github.sha }}",
+            "path": "${{ runner.temp }}/coverage.json",
+            "retention-days": 1,
+            "if-no-files-found": "error",
+        },
+    },
+    {
+        "name": "Enforce workspace coverage floor",
+        "run": "python3 scripts/check_workspace_coverage_floor.py --fail-under-lines 99 "
+               '--fail-under-regions 99 "${{ runner.temp }}/coverage.json"\n',
+    },
+    {
+        "name": "Preserve failed coverage diagnostics",
+        "if": "${{ failure() }}",
+        "uses": UPLOAD_ACTION,
+        "with": {
+            "name": "coverage-diagnostics-${{ github.sha }}",
+            "path": "${{ runner.temp }}/coverage.json",
+            "retention-days": 1,
+            "if-no-files-found": "ignore",
+        },
+    },
+    {
+        "name": "Export LCOV for cargo-crap",
+        "run": 'python3 -I scripts/coverage_json_to_lcov.py "${{ runner.temp }}/coverage.json" '
+               '"${{ runner.temp }}/coverage.lcov"',
+    },
+    {
+        "name": "Upload LCOV for cargo-crap",
+        "uses": UPLOAD_ACTION,
+        "with": {
+            "name": "coverage-lcov-${{ github.sha }}",
+            "path": "${{ runner.temp }}/coverage.lcov",
+            "retention-days": 1,
+            "if-no-files-found": "error",
+        },
+    },
+)
+LCOV_ARTIFACT_PREFIX = "coverage-lcov-"
+# Either environment could change what the measuring and exporting commands run.
+WORKFLOW_ENV = {"RUSTUP_AUTO_INSTALL": "0", "CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}
+COVERAGE_ENV = {
+    "RUSTC_BOOTSTRAP": "1",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+}
+# Every coverage step before the measuring run, whole except for action
+# commits. Any of them could redirect a later step through GITHUB_ENV or
+# GITHUB_PATH or edit scripts/, so review a change for that, then update this.
+EARLIER_COVERAGE_STEPS_SHA256 = '17ae6a4412e6230dda2772ce1e6cb747e56216d7bb0b6ca5825b5dc72f4b066b'
 SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
@@ -455,13 +528,87 @@ def check_coverage_merger(path: pathlib.Path | None = None) -> None:
     require(digest == COVERAGE_MERGER_SHA256, "native coverage merger differs from its reviewed program")
 
 
+def check_coverage_converter(path: pathlib.Path | None = None) -> None:
+    path = path or pathlib.Path(__file__).with_name("coverage_json_to_lcov.py")
+    try:
+        digest = hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    except (OSError, UnicodeError) as error:
+        raise PolicyError(f"coverage LCOV converter is unavailable: {error}") from error
+    require(digest == COVERAGE_CONVERTER_SHA256, "coverage LCOV converter differs from its reviewed program")
+
+
+def check_measured_lcov(coverage_steps: list) -> None:
+    generate, export, upload = (MEASURED_LCOV_STEPS[index] for index in (0, -2, -1))
+    for expected, message in (
+        (generate, "cargo-crap input must start from this run's complete measured report"),
+        (export, "cargo-crap must reuse the completed hosted LCOV instrumentation"),
+        (upload, "coverage must publish the exact required LCOV artifact"),
+    ):
+        require(named_step(coverage_steps, expected["name"]) == expected, message)
+    start = coverage_steps.index(generate)
+    require(
+        coverage_steps[start : start + len(MEASURED_LCOV_STEPS)] == list(MEASURED_LCOV_STEPS),
+        "only the reviewed steps may run between measuring coverage and publishing its LCOV",
+    )
+
+
+def check_earlier_coverage_steps(coverage_steps: list) -> None:
+    earlier = coverage_steps[: coverage_steps.index(MEASURED_LCOV_STEPS[0])]
+    unpinned = [
+        {**step, "uses": step["uses"].partition("@")[0]} if "uses" in step else step
+        for step in earlier
+    ]
+    digest = hashlib.sha256(json.dumps(unpinned, sort_keys=True).encode("utf-8")).hexdigest()
+    require(
+        digest == EARLIER_COVERAGE_STEPS_SHA256,
+        f"coverage steps before the measuring run differ from the reviewed ones (digest {digest})",
+    )
+
+
+def may_publish_lcov(step: dict) -> bool:
+    """Whether a step could upload an artifact under the LCOV's name."""
+    if not str(step.get("uses", "")).casefold().startswith("actions/upload-"):
+        return False
+    # Action inputs are matched without regard to case.
+    names = [value for key, value in step.get("with", {}).items() if str(key).casefold() == "name"]
+    for name in names or ["artifact"]:
+        literal, expression, _ = str(name).partition("${{")
+        if literal.startswith(LCOV_ARTIFACT_PREFIX) or (
+            expression and LCOV_ARTIFACT_PREFIX.startswith(literal)
+        ):
+            return True
+    return False
+
+
+def lcov_publishers(jobs: dict, root: pathlib.Path) -> list[dict]:
+    """Return every such step of these jobs and of the workflows they call."""
+    publishers = []
+    for job in jobs.values():
+        if "uses" in job:
+            require(str(job["uses"]).startswith("./"), "called workflows must be local files")
+            try:
+                called = yaml.safe_load((root / job["uses"]).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError) as error:
+                raise PolicyError(f"called workflow is unavailable: {error}") from error
+            publishers += lcov_publishers(called["jobs"], root)
+        steps = job.get("steps", [])
+        require(
+            not any(str(step.get("uses", "")).startswith("./") for step in steps),
+            "local actions are not checked for artifact uploads",
+        )
+        publishers += [step for step in steps if may_publish_lcov(step)]
+    return publishers
+
+
 def check_workflow(
     workflow_path: pathlib.Path,
     baseline_resolver_path: pathlib.Path | None = None,
     coverage_merger_path: pathlib.Path | None = None,
+    coverage_converter_path: pathlib.Path | None = None,
 ) -> None:
     check_baseline_resolver(baseline_resolver_path)
     check_coverage_merger(coverage_merger_path)
+    check_coverage_converter(coverage_converter_path)
     with workflow_path.open(encoding="utf-8") as stream:
         workflow = yaml.safe_load(stream)
 
@@ -484,28 +631,23 @@ def check_workflow(
         "coverage must skip documentation-only pull requests",
     )
 
+    require(
+        workflow.get("env") == WORKFLOW_ENV and coverage.get("env") == COVERAGE_ENV,
+        "coverage must be measured and exported in the reviewed environment",
+    )
+    require(
+        "defaults" not in workflow and "defaults" not in coverage,
+        "coverage steps must run in the default shell",
+    )
+
     coverage_steps = coverage.get("steps")
     require(isinstance(coverage_steps, list), "coverage steps must be an array")
-    export = named_step(coverage_steps, "Export LCOV for cargo-crap")
+    check_measured_lcov(coverage_steps)
+    check_earlier_coverage_steps(coverage_steps)
     require(
-        export.get("run")
-        == 'cargo llvm-cov report --lcov --output-path "${{ runner.temp }}/coverage.lcov"',
-        "cargo-crap must reuse the completed hosted LCOV instrumentation",
-    )
-    lcov_upload = named_step(coverage_steps, "Upload LCOV for cargo-crap")
-    require(
-        lcov_upload
-        == {
-            "name": "Upload LCOV for cargo-crap",
-            "uses": UPLOAD_ACTION,
-            "with": {
-                "name": "coverage-lcov-${{ github.sha }}",
-                "path": "${{ runner.temp }}/coverage.lcov",
-                "retention-days": 1,
-                "if-no-files-found": "error",
-            },
-        },
-        "coverage must publish the exact required LCOV artifact",
+        lcov_publishers(jobs, pathlib.Path(__file__).resolve().parents[1])
+        == [MEASURED_LCOV_STEPS[-1]],
+        "only the reviewed coverage step may publish a coverage-lcov-* artifact",
     )
 
     job = jobs.get("cargo-crap")

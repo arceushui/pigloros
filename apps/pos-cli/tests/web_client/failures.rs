@@ -23,6 +23,8 @@ use super::{
     committed_client,
     comparison::{self, ADVERSARIAL, ENSEMBLE, ORDINARY},
     launch_path::{announce, announced, profile, reference, Running, SERVING, TRANSCRIPT},
+    replay::ask_to_replay,
+    rules::EXPORT,
     transcript_proxy::{keep_for_report, Peer, Proxy},
     Host, TestResult,
 };
@@ -192,19 +194,30 @@ const CASES: [Case; 8] = [
     },
     Case {
         id: "missing-artifact-replay",
-        stand_in: Some(|stub, mode| refuse(stub, mode, "replays", "replay-artifact-missing")),
+        stand_in: Some(replay_without_its_artifact),
         withheld: &[],
         dropped: None,
         command_line: Some(|cli, _| {
-            let body = request("replay-artifact-missing")?;
-            let file = cli.file("replay.json", &body)?;
-            cli.refused(
-                3,
-                "artifact-missing",
-                &["replay", "create", "--file", &file],
-            )
+            let export = cli.data(&["export", "get", EXPORT])?;
+            let digest = export["repro_manifest"]["digest"]
+                .as_str()
+                .ok_or("a manifest digest")?;
+            let replay = [
+                "replay",
+                "create",
+                "--export",
+                EXPORT,
+                "--timeline",
+                TIMELINE,
+                "--manifest-digest",
+                digest,
+            ];
+            cli.refused(3, "artifact-missing", &replay)
         }),
-        web: None,
+        web: Some(|browser| {
+            ask_to_replay(browser, EXPORT, TIMELINE)?;
+            browser.run(&["t.sees('(code: artifact-missing)', 'Replay a Timeline')"])
+        }),
     },
 ];
 
@@ -280,10 +293,10 @@ fn a_fork_without_its_artifact_is_recorded_alike_by_both_clients() -> TestResult
 }
 
 #[test]
-fn a_replay_without_its_artifact_is_recorded_by_the_command_line() -> TestResult {
+fn a_replay_without_its_artifact_is_recorded_alike_by_both_clients() -> TestResult {
     run(
         "missing-artifact-replay",
-        "failures::a_replay_without_its_artifact_is_recorded_by_the_command_line",
+        "failures::a_replay_without_its_artifact_is_recorded_alike_by_both_clients",
     )
 }
 
@@ -464,7 +477,7 @@ fn judge(case: &Case, client: &str, mode: &Mode, transcript: &Value) -> TestResu
 }
 
 /// The request body of the contract's example `name`.
-fn request(name: &str) -> TestResult<Value> {
+pub(super) fn request(name: &str) -> TestResult<Value> {
     let text = fs::read(format!("{EXAMPLES}/{name}.json"))?;
     let mut example: Value = serde_json::from_slice(&text)?;
     Ok(example["request"]["body"].take())
@@ -510,16 +523,34 @@ fn refuse(stub: &Stub, mode: &str, path: &str, refusal: &str) -> TestResult {
     Ok(())
 }
 
+/// A host in `mode` with one export, which refuses to replay it for a missing artifact.
+fn replay_without_its_artifact(stub: &Stub, mode: &str) -> TestResult {
+    refuse(stub, mode, "replays", "replay-artifact-missing")?;
+    let (status, mut export) = response("export-signed")?;
+    under_the_mode_of(&mut export, mode)?;
+    stub.on(
+        &format!("GET /v1/me/exports/{EXPORT}"),
+        [Reply::Answer(status, export)],
+    );
+    Ok(())
+}
+
+/// Give `resource` the mode identity of a host in `mode`.
+fn under_the_mode_of(resource: &mut Value, mode: &str) -> TestResult {
+    let (_, session) = response(&format!("session-{mode}"))?;
+    for member in ["mode_profile_id", "mode", "mode_profile_digest"] {
+        resource["mode_profile"][member] = session["mode_profile"][member].clone();
+    }
+    Ok(())
+}
+
 /// A host in `mode` that saves the `Preference`, under its own mode identity, and has erased it
 /// by the time it is read.
 fn erased_preference(stub: &Stub, mode: &str) -> TestResult {
     set_routes(stub)?;
     set_session_routes(stub, mode)?;
     let (status, mut revision) = response("preference-create")?;
-    let (_, session) = response(&format!("session-{mode}"))?;
-    for member in ["mode_profile_id", "mode", "mode_profile_digest"] {
-        revision["mode_profile"][member] = session["mode_profile"][member].clone();
-    }
+    under_the_mode_of(&mut revision, mode)?;
     stub.on("POST /v1/preferences", [Reply::Answer(status, revision)]);
     stub.on(
         &format!("GET /v1/preferences/{PREFERENCE}/revisions/1"),

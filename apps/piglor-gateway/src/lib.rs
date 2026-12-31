@@ -1820,7 +1820,7 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
             registry.bind_erasure_gate(gate);
             Arc::new(registry)
         });
-    let mut gateway = Gateway::from_host_components(
+    Gateway::from_host_components(
         store,
         broadcast::channel(EVENT_BUS_CAPACITY).0,
         GatewayLimits::LOCAL_DEFAULT,
@@ -1828,9 +1828,11 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
         action_registry,
         consent_authority,
         GatewayProtection::Required(Some(Arc::new(test_local_authorization(authorization)))),
-    )?;
-    gateway.store.lift_deadlines_for_test();
-    Ok(gateway)
+    )
+    .map(|mut gateway| {
+        gateway.store.lift_deadlines_for_test();
+        gateway
+    })
 }
 
 #[cfg(test)]

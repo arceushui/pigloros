@@ -135,10 +135,16 @@ TOOLCHAIN_STEP = {
 }
 RUST_CACHE_STEP = {
     "uses": RUST_CACHE_ACTION,
+    "id": "rust-cache",
     "with": {
         "shared-key": "memory-store-benchmark",
         "save-if": "${{ github.ref == 'refs/heads/main' }}",
     },
+}
+CLEAN_TARGET_STEP = {
+    "name": "Build the saved cache entry from a clean target directory",
+    "if": "${{ github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}",
+    "run": "rm -rf -- target",
 }
 METADATA_STEP = {"name": METADATA_STEP_NAME, "run": METADATA_COMMAND}
 MEASUREMENT_STEP = {"name": MEASUREMENT_STEP_NAME, "run": MEASUREMENT_COMMAND}
@@ -187,6 +193,7 @@ EXPECTED_BENCHMARK_JOB = {
         CHECKOUT_STEP,
         TOOLCHAIN_STEP,
         RUST_CACHE_STEP,
+        CLEAN_TARGET_STEP,
         METADATA_STEP,
         MEASUREMENT_STEP,
         WRITE_MANIFEST_STEP,
