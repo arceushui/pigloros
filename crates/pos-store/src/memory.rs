@@ -6369,14 +6369,16 @@ impl MemoryStore {
         timeline: TimelineId,
         matches: impl Fn(&Event) -> bool,
     ) -> Result<Option<Event>, CoreError> {
-        let located = self.timelines.get(&timeline).and_then(|state| {
-            state
-                .events
-                .iter()
-                .find(|event| matches(event))
-                .map(|event| event.id)
-        });
-        located.map_or(Ok(None), |id| self.read_event_by_id(timeline, id))
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            Ok(store.timelines.get(&timeline).and_then(|state| {
+                state
+                    .events
+                    .iter()
+                    .find(|event| matches(event))
+                    .map(|event| event.id)
+            }))
+        })
+        .and_then(|located| located.map_or(Ok(None), |id| self.read_event_by_id(timeline, id)))
     }
 }
 

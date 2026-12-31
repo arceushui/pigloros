@@ -389,6 +389,35 @@ fn assert_subject_scope_fails_on_an_unavailable_fence<S: EventStore>(
     Ok(())
 }
 
+fn assert_subject_scope_starts_from_a_timeline<S: EventStore>(
+    mut store: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = subject_scope_fixture(&mut store)?;
+    let mut expected = vec![fixture.open, fixture.frozen, fixture.child];
+    expected.sort();
+    let permit = fixture.gate.host_timeline_read_permit();
+    let rows = store.list_subject_timeline_scope_for_host(
+        &permit,
+        fixture.owner,
+        &[],
+        Some(expected[1]),
+        10,
+    )?;
+    let listed = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(listed, expected[1..]);
+    Ok(())
+}
+
+#[test]
+fn memory_subject_scope_starts_from_a_timeline() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_starts_from_a_timeline(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_subject_scope_starts_from_a_timeline() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_starts_from_a_timeline(SqliteStore::open_in_memory()?)
+}
+
 fn assert_subject_scope_needs_the_bound_gates_permit<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {

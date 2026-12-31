@@ -24039,6 +24039,80 @@ mod tests {
         assert_eq!(withheld.get(&child), Some(&true));
     }
 
+    fn query_plan(
+        store: &SqliteStore,
+        statement: &str,
+        parameters: &[&dyn rusqlite::ToSql],
+    ) -> String {
+        store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .and_then(|mut statement| {
+                statement
+                    .query_map(parameters, |row| row.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .test_ok()
+            .join("\n")
+    }
+
+    #[test]
+    fn each_export_claim_query_searches_its_own_index() {
+        let store = new_store();
+        for (statement, index) in [
+            (EXPORT_CLAIM_BY_ENTITY, "idx_events_export_claim"),
+            (EXPORT_CLAIM_BY_CORRELATION, "idx_events_export_successor"),
+        ] {
+            let plan = query_plan(&store, statement, params!["timeline", "value"]);
+            assert!(plan.starts_with("SEARCH events USING "), "{plan}");
+            assert!(plan.contains(&format!("INDEX {index} ")), "{plan}");
+        }
+        let plan = query_plan(&store, EXPORT_REQUEST_COUNT, params!["timeline", 2]);
+        assert!(plan.contains("SEARCH events USING "), "{plan}");
+        assert!(plan.contains("INDEX idx_events_export_series "), "{plan}");
+    }
+
+    #[test]
+    fn an_export_claim_read_without_its_index_fails_instead_of_scanning() {
+        let mut store = new_store();
+        let timeline = store.create_timeline("exports").test_ok().id();
+        store
+            .conn
+            .execute_batch(
+                "DROP INDEX idx_events_export_claim;
+                 DROP INDEX idx_events_export_successor;
+                 DROP INDEX idx_events_export_series;",
+            )
+            .test_ok();
+        let by_entity = store.read_export_claim_by_entity(timeline, EntityId::new());
+        assert_storage_err(by_entity);
+        let by_correlation =
+            store.read_export_claim_by_correlation(timeline, pos_core::CorrelationId::new());
+        assert_storage_err(by_correlation);
+        assert_storage_err(store.count_export_requests(timeline, 1));
+    }
+
+    #[test]
+    fn a_claim_row_with_a_malformed_event_id_is_refused() {
+        let mut store = new_store();
+        let timeline = store.create_timeline("exports").test_ok().id();
+        let entity = EntityId::new();
+        let draft = EventDraft::new(
+            entity,
+            Kind::new("export.request.v1"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        store.append(timeline, &[draft]).test_ok();
+        store
+            .conn
+            .execute("UPDATE events SET event_id = 'not-a-ulid'", [])
+            .test_ok();
+        let error = store
+            .read_export_claim_by_entity(timeline, entity)
+            .test_err();
+        assert!(matches!(error, CoreError::Serialization(_)));
+    }
+
     #[test]
     fn subject_scope_listing_fails_when_rows_next_injected() {
         let mut store = new_store();
@@ -24049,7 +24123,8 @@ mod tests {
             .clone()
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
-        let result = store.list_subject_timeline_scope_for_host(&permit, EntityId::new(), &[], None, 1);
+        let owner = EntityId::new();
+        let result = store.list_subject_timeline_scope_for_host(&permit, owner, &[], None, 1);
         FAIL_ROWS_NEXT.with(|f| f.set(false));
         assert_storage_err(result.map(|_| ()));
     }

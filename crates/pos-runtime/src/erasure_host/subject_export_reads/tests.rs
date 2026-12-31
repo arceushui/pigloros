@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use pos_core::{
-    CanonicalBytes, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, PersonSealPortV1, Seq, Timeline,
-    TimelineId, TimelineMeta,
+    CanonicalBytes, CorrelationId, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1,
+    ErasureReferenceV1, Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, PersonSealPortV1,
+    Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_store::person_seal_test_support::TestPersonKeyServiceV1;
 use pos_store::StoreConfig;
@@ -440,6 +440,72 @@ fn the_subject_scope_of_an_empty_store_or_a_stranger_is_empty() {
     assert!(subject_scope_read(&mut host, EntityId::new(), &[], 10).is_empty());
     subject_owned_root(&mut host, EntityId::new());
     assert!(subject_scope_read(&mut host, EntityId::new(), &[], 10).is_empty());
+}
+
+#[test]
+fn the_subject_scope_starts_from_the_named_timeline() {
+    let mut host = host();
+    let owner = EntityId::new();
+    let mut expected = [
+        subject_owned_root(&mut host, owner).id,
+        subject_owned_root(&mut host, owner).id,
+        subject_owned_root(&mut host, owner).id,
+    ];
+    expected.sort();
+    let mut sender = ok(host.read_sender());
+    let rows = ok(sender.export_subject_timeline_scope(owner, &[], Some(expected[1]), 10));
+    assert_eq!(subject_scope_ids(&rows), expected[1..]);
+}
+
+fn claim_draft(entity: EntityId, event_type: &str, correlation: CorrelationId) -> EventDraft {
+    let mut draft = EventDraft::new(
+        entity,
+        Kind::new(event_type),
+        CanonicalBytes::from_vec(vec![1]),
+    );
+    draft.correlation_id = Some(correlation);
+    draft
+}
+
+#[test]
+fn the_export_claim_reads_reach_the_store() {
+    let mut host = host();
+    let entities = [EntityId::new(), EntityId::new()];
+    let correlation = CorrelationId::new();
+    let (exports, committed) = {
+        let mut commands = ok(host.command_sender());
+        let exports = ok(commands.create_timeline("exports")).meta.id;
+        let drafts = [
+            claim_draft(entities[0], "export.request.v1", CorrelationId::new()),
+            claim_draft(entities[1], "export.volume.v1", correlation),
+        ];
+        (exports, ok(commands.append(exports, &drafts)))
+    };
+    let mut sender = ok(host.read_sender());
+    let by_entity = ok(sender.export_claim_by_entity(exports, entities[0]));
+    assert_eq!(by_entity.map(|event| event.id), Some(committed[0].id));
+    let by_correlation = ok(sender.export_claim_by_correlation(exports, correlation));
+    assert_eq!(by_correlation.map(|event| event.id), Some(committed[1].id));
+    assert_eq!(sender.export_request_count(exports, 10), Ok(1));
+}
+
+#[test]
+fn a_stale_sender_reads_no_export_claim() {
+    let mut host = host();
+    let mut stale = ErasureReadSenderV1 {
+        host: &mut host,
+        generation: ErasureReferenceV1::from_digest([129; 32]),
+    };
+    let claims = [
+        stale
+            .export_claim_by_entity(TimelineId::new(), EntityId::new())
+            .map(drop),
+        stale
+            .export_claim_by_correlation(TimelineId::new(), CorrelationId::new())
+            .map(drop),
+        stale.export_request_count(TimelineId::new(), 1).map(drop),
+    ];
+    assert_eq!(claims, [Err(ErasureHostErrorV1::StaleGeneration); 3]);
 }
 
 #[test]

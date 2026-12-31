@@ -1587,9 +1587,29 @@ fn export_claim_series_is_valid(series: &ExportSeriesV1) -> bool {
         series.start.is_some() == follows,
         series.start.is_none_or(export_position_is_valid),
         series.next.is_none_or(export_position_is_valid),
+        series
+            .start
+            .zip(series.next)
+            .is_none_or(export_position_advances),
     ]
     .into_iter()
     .all(std::convert::identity)
+}
+
+/// Whether `next` comes after `start` in the order of a series' items.
+fn export_position_advances((start, next): (ExportPositionV1, ExportPositionV1)) -> bool {
+    use ExportPositionV1::{Revision, Root, Timeline};
+    match (start, next) {
+        (Timeline(start), Timeline(next)) => {
+            (start.timeline_id, start.first_local_seq) < (next.timeline_id, next.first_local_seq)
+        }
+        (Root(start), Root(next)) => {
+            start.timeline_id == next.timeline_id && start.first_local_seq < next.first_local_seq
+        }
+        (Revision(start), Revision(next)) => start < next,
+        (Timeline(_), Revision(_) | Root(_)) | (Revision(_), Root(_)) => true,
+        (Revision(_) | Root(_), Timeline(_)) | (Root(_), Revision(_)) => false,
+    }
 }
 
 /// A position in a Timeline names a head exactly past its first row, and a

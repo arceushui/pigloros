@@ -19,14 +19,15 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use pos_core::{
-    CorrelationId, EntityId, ErasureHostErrorV1, ErasureProtectedOperationV1, Event, EventReadBounds, Hash,
-    HostTimelineScopeRowV1, Seq, SeqRange, TimelineId, TimelineMeta,
+    CorrelationId, EntityId, ErasureHostErrorV1, ErasureProtectedOperationV1, Event,
+    EventReadBounds, Hash, HostTimelineScopeRowV1, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 
 use super::{map_erasure_error, ErasureReadSenderV1, MapStoreErrorV1};
 use crate::community_plugin_host::cbor;
 use crate::subject_export::{
-    export_event_read_cost_v1, ExportReadBudgetV1, ExportReadErrorV1, EXPORT_READ_CALL_BYTES_V1, EXPORT_READ_CHUNK_EVENTS_V1,
+    export_event_read_cost_v1, ExportReadBudgetV1, ExportReadErrorV1, EXPORT_READ_CALL_BYTES_V1,
+    EXPORT_READ_CHUNK_EVENTS_V1,
 };
 
 /// The local sequences one chunk spans after its first.

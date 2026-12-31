@@ -466,6 +466,16 @@ fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> T
         view.get_timeline(TimelineId::new()),
         Err(CoreError::ErasureContainmentUnavailable)
     ));
+    let claims = [
+        view.read_export_claim_by_entity(TimelineId::new(), EntityId::new())
+            .map(drop),
+        view.read_export_claim_by_correlation(TimelineId::new(), pos_core::CorrelationId::new())
+            .map(drop),
+        view.count_export_requests(TimelineId::new(), 1).map(drop),
+    ];
+    for claim in claims {
+        assert!(matches!(claim, Err(CoreError::ErasureContainmentUnavailable)));
+    }
     let quarantined = authority();
     quarantined.quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
     assert_eq!(

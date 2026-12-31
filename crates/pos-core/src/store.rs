@@ -1004,8 +1004,9 @@ pub trait EventStore: Send {
     /// from the Timeline metadata: the Timelines `owner` owns and their Fork
     /// descendants, whatever the owner, without the `excluded` host
     /// Timelines, in ascending Timeline order and at most `maximum + 1` of
-    /// them, those before `from` left out. Only the output is bounded: the cost of the metadata scan is
-    /// that of every Timeline of the store, so `maximum` is no bound on work;
+    /// them, those before `from` left out. Only the output is bounded: the cost
+    /// of the metadata scan is that of every Timeline of the store, so
+    /// `maximum` is no bound on work;
     /// the fence and the geographic rule run only on the selected rows.
     ///
     /// Each row says whether the erasure fence refuses a read of that
@@ -4606,6 +4607,20 @@ mod tests {
         assert!(scope_error
             .to_string()
             .contains("host subject Timeline scope reads"));
+        let claim_errors = [
+            store
+                .read_export_claim_by_entity(TimelineId::new(), crate::EntityId::new())
+                .test_err()?,
+            store
+                .read_export_claim_by_correlation(TimelineId::new(), crate::CorrelationId::new())
+                .test_err()?,
+            store
+                .count_export_requests(TimelineId::new(), 1)
+                .test_err()?,
+        ];
+        for error in claim_errors {
+            assert!(error.to_string().contains("export claim reads"));
+        }
 
         Ok(())
     }

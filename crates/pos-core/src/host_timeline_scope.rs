@@ -246,6 +246,32 @@ mod tests {
         assert_eq!(lengths, [1, 2, 3, 4, 4, 4]);
     }
 
+    fn hts_from(
+        rows: Vec<HostTimelineScopeRowV1>,
+        from: u128,
+        maximum: usize,
+    ) -> Vec<TimelineId> {
+        let from = Some(hts_timeline_id(from));
+        let scope = select_subject_timeline_scope(rows, hts_entity_id(7), &[], from, maximum);
+        hts_row_ids(&scope)
+    }
+
+    #[test]
+    fn rows_before_the_start_are_left_out_after_the_lineage_is_followed() {
+        // Timeline 4 is in the scope only through its parent 1.
+        let rows = vec![
+            hts_row(4, Some(8), Some(1), false),
+            hts_row(1, Some(7), None, false),
+            hts_row(3, Some(7), None, false),
+            hts_row(5, Some(7), None, false),
+            hts_row(2, Some(7), None, false),
+        ];
+        assert_eq!(hts_from(rows.clone(), 3, 10), hts_timeline_ids(&[3, 4, 5]));
+        assert_eq!(hts_from(rows.clone(), 1, 10), hts_timeline_ids(&[1, 2, 3, 4, 5]));
+        assert_eq!(hts_from(rows.clone(), 3, 1), hts_timeline_ids(&[3, 4]));
+        assert!(hts_from(rows, 6, 10).is_empty());
+    }
+
     #[test]
     fn a_lineage_cycle_ends() {
         let rows = vec![
