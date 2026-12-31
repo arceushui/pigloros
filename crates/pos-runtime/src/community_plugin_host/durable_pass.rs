@@ -1,5 +1,3 @@
-//! The durable pass worker over the host's member invocation.
-
 use pos_core::community_lifecycle::CommunityPreparedInvocationInputV1;
 use pos_core::Hash;
 use pos_store::community::{
@@ -13,10 +11,7 @@ use super::{
     InvocationReportV1, MeteringV1, OperationalLogRecord, PluginInvocationV1, PluginOutputV1,
 };
 
-/// Runs one member's invocation inside the host's supervised worker.
 pub trait CommunityMemberInvokerV1 {
-    /// Run `invocation` for the member at `roster_index`.
-    ///
     /// # Errors
     /// The closed host error of the failed launch or invocation.
     fn invoke(
@@ -28,15 +23,11 @@ pub trait CommunityMemberInvokerV1 {
     ) -> Result<InvocationReportV1<PluginOutputV1>, CommunityPluginHostErrorV1>;
 }
 
-/// The pass worker that runs each prepared invocation through a member invoker.
-///
-/// Every copy of the prepared bytes it makes is wiped when the invocation ends.
 pub struct CommunityDurablePassWorkerV1<I> {
     invoker: I,
 }
 
 impl<I: CommunityMemberInvokerV1> CommunityDurablePassWorkerV1<I> {
-    /// A worker over `invoker`.
     #[must_use]
     pub const fn new(invoker: I) -> Self {
         Self { invoker }
@@ -102,7 +93,6 @@ fn settle(
         .and_then(|output| output_of(output, metering, invocation_id))
 }
 
-/// The guest's operational log, wiped when dropped.
 struct WipedLog(Vec<OperationalLogRecord>);
 
 impl Drop for WipedLog {
