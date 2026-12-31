@@ -276,7 +276,7 @@ async fn an_erased_fork_fails_the_measures() -> TestResult {
                 .is_ok()
         })
         .await;
-    assert!(matches!(opened, Ok(true)), "{opened:?}");
+    assert!(matches!(opened, Ok(Some(true))), "{opened:?}");
     freeze(&gateway, child).await;
     let mut sealing = ports(&gateway, &claim);
     assert_eq!(sealing.write_ensemble_result().await, ResultStepV1::Written);
