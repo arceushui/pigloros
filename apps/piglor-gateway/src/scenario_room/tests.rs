@@ -538,6 +538,73 @@ mod served {
         Ok(())
     }
 
+    /// A room declines the key backup with `resident_key_backup: "none"`, its
+    /// record shows that, and every later revision keeps it.
+    #[tokio::test]
+    async fn a_room_keeps_the_key_backup_choice_it_was_created_with() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let served = served(&directory, &provision(&ROOMS, Some(id(GOVERNANCE)?))?).await?;
+        let app = &served.app;
+        let declining = |value: Value| {
+            let mut descriptor = served.descriptor(1);
+            descriptor["resident_key_backup"] = value;
+            descriptor
+        };
+        for (index, value) in [
+            json!("sealed"),
+            Value::Null,
+            json!(1),
+            json!({"none": null}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("backup-{index}");
+            let body = json!({"descriptor": declining(value)});
+            let (status, problem) = post(app, "/v1/scenario-rooms", Some(&key), &body).await?;
+            assert_eq!(
+                (status, &problem["code"]),
+                (StatusCode::BAD_REQUEST, &json!("invalid-request")),
+                "{index}: {problem}"
+            );
+        }
+        let create = json!({"descriptor": declining(json!("none"))});
+        let (status, created) = post(app, "/v1/scenario-rooms", Some("declined"), &create).await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["descriptor"]["resident_key_backup"], "none");
+        let room = created["id"].as_str().ok_or("room id")?;
+        let read = format!("/v1/scenario-rooms/{room}/revisions/1");
+        let (status, body) = send(app, "GET", &read, None, None).await?;
+        assert_eq!((status, &body), (StatusCode::OK, &created));
+        let revisions = format!("/v1/scenario-rooms/{room}/revisions");
+        let left_out = json!({"parent_revision": 1, "descriptor": served.descriptor(2)});
+        let (status, derived) = post(app, &revisions, Some("left-out"), &left_out).await?;
+        assert_eq!(status, StatusCode::CREATED, "{derived}");
+        assert_eq!(derived["descriptor"]["resident_key_backup"], "none");
+        let repeated = json!({"parent_revision": 2, "descriptor": declining(json!("none"))});
+        let (status, again) = post(app, &revisions, Some("repeated"), &repeated).await?;
+        assert_eq!(status, StatusCode::CREATED, "{again}");
+        assert_eq!(again["descriptor"]["resident_key_backup"], "none");
+
+        // A room that didn't decline has no member and can't decline later.
+        let plain = json!({"descriptor": served.descriptor(1)});
+        let (status, created) = post(app, "/v1/scenario-rooms", Some("plain"), &plain).await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert!(created["descriptor"].get("resident_key_backup").is_none());
+        let room = created["id"].as_str().ok_or("room id")?;
+        let changed = json!({"parent_revision": 1, "descriptor": declining(json!("none"))});
+        let revisions = format!("/v1/scenario-rooms/{room}/revisions");
+        let (status, problem) = post(app, &revisions, Some("changed"), &changed).await?;
+        assert_eq!(
+            (status, &problem["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid-request")),
+            "{problem}"
+        );
+        served.gateway.shutdown().await?;
+        drop(served);
+        Ok(())
+    }
+
     /// An uncovered persona is a recorded `403 unauthorized`: its ADN1
     /// denial evidence is in the authority store before the answer.
     #[tokio::test]

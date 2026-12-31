@@ -406,6 +406,7 @@ pub(super) fn room_input(
         initial_conditions: Vec::new(),
         governance_ref: EntityId::new(),
         privacy_export_ref: consent,
+        resident_key_backup: None,
     })
 }
 

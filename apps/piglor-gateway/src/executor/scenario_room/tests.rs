@@ -64,6 +64,7 @@ fn input(value_micro: i64) -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
         initial_conditions: Vec::new(),
         governance_ref: entity(GOVERNANCE)?,
         privacy_export_ref: entity(GOVERNANCE)?,
+        resident_key_backup: None,
     })
 }
 
