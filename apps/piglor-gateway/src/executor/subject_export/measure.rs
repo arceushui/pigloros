@@ -14,7 +14,7 @@ use std::{
 use pos_conformance::draft_execution_profile_bytes_v1;
 use pos_core::{
     subject_exports_timeline, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, EntityId,
-    EventDraft, Kind, TimelineId,
+    EventDraft, GatewayRevisionKindV1, Kind, TimelineId,
 };
 use pos_plugin_world::{SensorKindV1, WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 use pos_runtime::{
@@ -28,7 +28,8 @@ use pos_store::{
 
 use super::tests::{
     append_export_event, export_admission_of, fresh_export_commit, member_bytes_of, owned_root,
-    read_export_page, sqlite_export_host, MustV1, EVENTS, PRINCIPAL,
+    read_export_page, sqlite_export_host, stored_revision, MustV1, EVENTS, PRINCIPAL,
+    REVISIONS_ONLY,
 };
 use super::*;
 use crate::executor::StoreExecutor;
@@ -166,6 +167,7 @@ async fn probe(executor: StoreExecutor, stop: Arc<AtomicBool>) -> Duration {
 
 struct Bench {
     case: String,
+    include: ExportIncludeV1,
     executor: StoreExecutor,
     actor: EntityId,
     _directory: tempfile::TempDir,
@@ -246,7 +248,7 @@ fn admission(limits: ExportLimitsV1) -> ExportAdmissionV1 {
 impl Bench {
     /// One `createExport`, as the route runs it.
     async fn create(&self, key: &str, limits: ExportLimitsV1) -> ExportResult<EventId> {
-        let commit = fresh_export_commit(self.actor, key, EVENTS);
+        let commit = fresh_export_commit(self.actor, key, self.include);
         let admission = Arc::new(admission(limits));
         let (pinning, committed) = (Arc::clone(&admission), commit);
         let pinned = self
@@ -426,6 +428,11 @@ fn bench(case: &str, fill: impl FnOnce(&mut ErasureExecutionHostV1, EntityId)) -
     let permit = authority.serving_append_permit().must();
     Bench {
         case: case.to_owned(),
+        include: if case == "rev1023" {
+            REVISIONS_ONLY
+        } else {
+            EVENTS
+        },
         executor: StoreExecutor::new_with_harness_host(host, permit).must(),
         actor,
         _directory: directory,
@@ -535,6 +542,13 @@ async fn measure_2035() {
         bench.measure("served", false).await;
         bench.fill_claims().await;
         bench.measure("claims-full", false).await;
+    } else if case == "rev1023" {
+        let bench = bench(&case, |host, actor| {
+            for _ in 0..1_023 {
+                stored_revision(host, GatewayRevisionKindV1::Preference, actor);
+            }
+        });
+        bench.measure("served", false).await;
     } else {
         say(&format!("M|unknown case {case}"));
     }

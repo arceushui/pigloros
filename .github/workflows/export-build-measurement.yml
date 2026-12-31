@@ -45,7 +45,7 @@ jobs:
           lscpu | grep -E 'Model name|^CPU\(s\)|Thread|L1d|L2|L3'
           free -m
           failed=0
-          for case in w131072 k131072 w226719 k184320 w131072one w226719one large obs empty1023; do
+          for case in rev1023; do
             echo "== $case"
             if ! M_CASE="$case" timeout 3600 \
               cargo test --release --locked -p piglor-gateway --all-features --lib \
