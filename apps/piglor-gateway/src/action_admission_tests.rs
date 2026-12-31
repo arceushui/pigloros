@@ -935,13 +935,16 @@ fn an_exhausted_dependency_set_is_a_permanent_limit() {
 
 #[test]
 fn any_other_dependency_declaration_fault_is_unavailable() {
-    let error = pos_runtime::HumanActionAdmissionErrorV1::DependencyDeclaration(
+    for fault in [
         pos_core::FactualDependencyErrorV1::UnresolvedInput,
-    );
-    assert!(matches!(
-        crate::action_command_error(executor::ActionCommandError::Admission(error), 7),
-        GatewayError::ActionAdmissionUnavailable
-    ));
+        pos_core::SegmentErrorV1::SegmentBindingMismatch.into(),
+    ] {
+        let error = pos_runtime::HumanActionAdmissionErrorV1::DependencyDeclaration(fault);
+        assert!(matches!(
+            crate::action_command_error(executor::ActionCommandError::Admission(error), 7),
+            GatewayError::ActionAdmissionUnavailable
+        ));
+    }
 }
 
 #[test]

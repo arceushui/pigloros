@@ -3,10 +3,10 @@
 use pos_core::{
     factual_record_chain_digest_v1, generation_graph_digest_v1, prefix_commitment_digest_v1,
     referenced_root_closure_digest_v1, referenced_roots_digest_v1, CounterfactualDependencyErrorV1,
-    FactualSegmentBindingV1, Hash, PrefixCommitmentEntryV1, RecordedSetCountsV1,
-    SegmentFoldBindingV1, SegmentFrontierV1, SegmentSealV1, Seq, TimelineId,
-    MAX_RECORDED_DEPENDENCY_EDGES_V1, MAX_RECORDED_DEPENDENCY_NODES_V1,
-    MAX_SEGMENT_FRONTIER_BYTES_V1, MAX_SEGMENT_SEAL_BYTES_V1,
+    FactualDependencyErrorV1, FactualNextSegmentV1, FactualSegmentBindingV1, Hash,
+    PrefixCommitmentEntryV1, RecordedSetCountsV1, SegmentErrorV1, SegmentFoldBindingV1,
+    SegmentFrontierV1, SegmentSealV1, Seq, TimelineId, MAX_RECORDED_DEPENDENCY_EDGES_V1,
+    MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_SEGMENT_FRONTIER_BYTES_V1, MAX_SEGMENT_SEAL_BYTES_V1,
 };
 use ulid::Ulid;
 
@@ -244,4 +244,44 @@ fn the_record_chain_and_closure_digests_match_their_golden_values() {
     assert_eq!(hex(generation.as_bytes()), GENERATION_DIGEST);
     let closure = referenced_root_closure_digest_v1(prefix, roots, generation);
     assert_eq!(hex(closure.as_bytes()), CLOSURE_DIGEST);
+}
+
+#[test]
+fn a_next_segment_is_declarable_only_when_it_follows_the_rollover_rule() {
+    let binding = FactualSegmentBindingV1 {
+        index: 3,
+        opening_frontier_digest: hash(0x11),
+    };
+    let next = |nodes, opens| FactualNextSegmentV1 {
+        open_counts: RecordedSetCountsV1 {
+            nodes,
+            edges: 0,
+            inputs: 0,
+        },
+        binding,
+        opens,
+    };
+    // 934,464 nodes leave room for one more worst-case Tick.
+    assert_eq!(next(934_464, false).declarable(), Ok(binding));
+    assert_eq!(next(934_465, true).declarable(), Ok(binding));
+    let closed = next(934_465, false).declarable();
+    assert_eq!(closed, Err(SegmentErrorV1::RolloverUnavailable));
+    let early = next(934_464, true).declarable();
+    assert_eq!(early, Err(SegmentErrorV1::SegmentBindingMismatch));
+
+    let unavailable = FactualDependencyErrorV1::from(SegmentErrorV1::RolloverUnavailable);
+    assert_eq!(unavailable, FactualDependencyErrorV1::SetExhausted);
+    let mismatch = SegmentErrorV1::SegmentBindingMismatch;
+    assert_eq!(
+        FactualDependencyErrorV1::from(mismatch),
+        FactualDependencyErrorV1::Segment(mismatch)
+    );
+    assert_eq!(
+        FactualDependencyErrorV1::Segment(mismatch).to_string(),
+        "the next segment disagrees with the open segment's counts"
+    );
+    assert_eq!(
+        SegmentErrorV1::RolloverUnavailable.to_string(),
+        "the Timeline cannot open another segment"
+    );
 }

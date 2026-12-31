@@ -61,6 +61,9 @@ type SeededTick = pos_core::counterfactual_store::test_fixtures::SeededFactualTi
 /// The seeding seam both adapters expose until slices 8 and 9 write rows.
 trait Seed {
     fn seed(&mut self, timeline: TimelineId, ticks: &[SeededTick]);
+
+    /// Count `counts` more in the open segment of `timeline`.
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1);
 }
 
 impl Seed for MemoryStore {
@@ -68,12 +71,22 @@ impl Seed for MemoryStore {
     fn seed(&mut self, timeline: TimelineId, ticks: &[SeededTick]) {
         ok(self.seed_factual_prefix(timeline, ticks));
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        self.fill_factual_set_for_test(timeline, counts);
+    }
 }
 
 impl Seed for SqliteStore {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn seed(&mut self, timeline: TimelineId, ticks: &[SeededTick]) {
         ok(self.seed_factual_prefix(timeline, ticks));
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        ok(self.fill_factual_set_for_test(timeline, counts));
     }
 }
 
@@ -2628,6 +2641,115 @@ fn observe_refuses_an_exhausted_timeline_before_any_driver_steps() {
         let mut port = CountsPorts::new(store.as_mut(), AT_THRESHOLD);
         ok(host.observe(&registry, &mut port, timeline));
         assert!(ok(store.pipeline_admission_fence(timeline)).is_some());
+    }
+}
+
+/// A local-host session over one new Timeline of `store`.
+struct Session {
+    timeline: TimelineId,
+    host: &'static LocalScheduledAdmissionHostV1,
+    registry: PluginRegistry,
+}
+
+impl Session {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn open(store: &mut dyn Harness) -> Self {
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        ok(store.bind_erasure_gate(Arc::clone(&gate)));
+        Self {
+            timeline: ok(store.create_timeline("rollover")).id(),
+            host: ok(LocalScheduledAdmissionHostV1::shared(
+                &pos_core::AuthorityTrustRootSealV1::for_composition_root(),
+            )),
+            registry: PluginRegistry::new().with_erasure_gate(gate),
+        }
+    }
+
+    /// Observe, step every Driver at the head and admit the pass.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn pass(&mut self, store: &mut dyn Harness) -> Result<(), RuntimeError> {
+        let timeline = self.timeline;
+        let observed = self.host.observe(&self.registry, store, timeline);
+        observed.map(|revisions| {
+            let head = ok(store.logical_head(timeline));
+            let ancestry = root_ancestry(timeline);
+            ok(self.registry.step_all_anchored(timeline, &ancestry, head));
+            receipt(
+                self.host
+                    .admit(&mut self.registry, store, revisions, head, 1),
+            );
+        })
+    }
+}
+
+/// Both adapters, with rollover and without it.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn rolling_stores() -> Vec<(&'static str, bool, Box<dyn Harness>)> {
+    let memory = MemoryStore::new().without_segment_rollover();
+    let sqlite = ok(SqliteStore::open(":memory:")).without_segment_rollover();
+    let mut all: Vec<(&'static str, bool, Box<dyn Harness>)> = stores()
+        .into_iter()
+        .map(|(name, store)| (name, true, store))
+        .collect();
+    all.push(("memory without rollover", false, Box::new(memory)));
+    all.push(("sqlite without rollover", false, Box::new(sqlite)));
+    all
+}
+
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_pass_at_the_bound_rolls_over_and_is_refused_without_rollover() {
+    for (name, rolls, mut store) in rolling_stores() {
+        let mut session = Session::open(store.as_mut());
+        let log = Log::default();
+        register(&mut session.registry, driver("first", vec![b"a1"], &log));
+        ok(session.pass(store.as_mut()));
+        store.fill(session.timeline, exhausted_counts()[0]);
+
+        let outcome = session.pass(store.as_mut());
+
+        assert_eq!(outcome.is_ok(), rolls, "{name}");
+        assert_eq!(
+            outcome.err().is_some_and(|error| is_set_exhausted(&error)),
+            !rolls,
+            "{name}"
+        );
+        let next = ok(store.next_factual_segment(session.timeline));
+        assert_eq!(next.binding.index, u64::from(rolls), "{name}");
+        // A refused `observe` steps no Driver.
+        let steps = if rolls { 2 } else { 1 };
+        assert_eq!(count(&log, ":commit"), steps, "{name}");
+    }
+}
+
+/// Residents keep committing across many segments, and a Tick records no more
+/// in a late segment than in an early one.
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_hundred_residents_record_the_same_per_tick_across_eleven_segments() {
+    for (name, mut store) in stores() {
+        let mut session = Session::open(store.as_mut());
+        let log = Log::default();
+        for resident in 0..100 {
+            let mut scripted = driver("observer", vec![b"a1"], &log);
+            scripted.name = format!("resident-{resident}").leak();
+            scripted.event_type = format!("agent.scheduled.resident-{resident}").leak();
+            register(&mut session.registry, scripted);
+        }
+        ok(session.pass(store.as_mut()));
+        let mut per_tick = Vec::new();
+        for segment in 1..=11_u64 {
+            store.fill(session.timeline, exhausted_counts()[0]);
+            ok(session.pass(store.as_mut()));
+            let next = ok(store.next_factual_segment(session.timeline));
+            assert_eq!(next.binding.index, segment, "{name}");
+            per_tick.push(next.open_counts);
+        }
+        // Segment 1 opens with the second Tick ever, so compare the later ones.
+        assert!(
+            per_tick[1..].windows(2).all(|pair| pair[0] == pair[1]),
+            "{name}: {per_tick:?}"
+        );
     }
 }
 

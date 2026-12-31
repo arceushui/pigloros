@@ -80,9 +80,29 @@ impl ActionApprover for CountingApprover {
     }
 }
 
+/// A store whose open segment a test can fill.
+trait Rolling: ScheduledAdmissionStoreV1 {
+    /// Count `counts` more in the open segment of `timeline`.
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1);
+}
+
+impl Rolling for MemoryStore {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        self.fill_factual_set_for_test(timeline, counts);
+    }
+}
+
+impl Rolling for SqliteStore {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        ok(self.fill_factual_set_for_test(timeline, counts));
+    }
+}
+
 struct Harness {
     name: &'static str,
-    store: Box<dyn ScheduledAdmissionStoreV1>,
+    store: Box<dyn Rolling>,
     registry: PluginRegistry,
     approvals: Arc<AtomicUsize>,
     timeline: TimelineId,
@@ -91,10 +111,14 @@ struct Harness {
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn harnesses() -> Vec<Harness> {
-    let stores: Vec<(&'static str, Box<dyn ScheduledAdmissionStoreV1>)> = vec![
+    harnesses_over(vec![
         ("memory", Box::new(MemoryStore::new())),
         ("sqlite", Box::new(ok(SqliteStore::open(":memory:")))),
-    ];
+    ])
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn harnesses_over(stores: Vec<(&'static str, Box<dyn Rolling>)>) -> Vec<Harness> {
     stores
         .into_iter()
         .map(|(name, mut store)| {
@@ -1088,5 +1112,42 @@ fn the_submitted_basis_declares_one_human_ingress_node_per_draft() {
             .collect();
         assert_eq!(bound, [(0, 0)], "{name}");
         assert!(dependencies.event_nodes().is_empty(), "{name}");
+    }
+}
+
+/// A human action at the bound opens the next segment; a store without
+/// rollover refuses it before the approver runs.
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_human_action_at_the_bound_rolls_over_or_is_refused() {
+    let without_memory = MemoryStore::new().without_segment_rollover();
+    let without_sqlite = ok(SqliteStore::open(":memory:")).without_segment_rollover();
+    let refusing = harnesses_over(vec![
+        ("memory without rollover", Box::new(without_memory)),
+        ("sqlite without rollover", Box::new(without_sqlite)),
+    ]);
+    let rolling = harnesses().into_iter().map(|harness| (harness, true));
+    let all = rolling.chain(refusing.into_iter().map(|harness| (harness, false)));
+    for (mut harness, rolls) in all {
+        let name = harness.name;
+        let actor = EntityId::new();
+        ok(admit_with(&mut harness, &proposal(actor, b"walk"), 1, 1, 0));
+        let timeline = harness.timeline;
+        harness.store.fill(timeline, exhausted_counts()[0]);
+
+        let outcome = admit_with(&mut harness, &proposal(actor, b"walk"), 2, 2, 1);
+
+        assert_eq!(outcome.is_ok(), rolls, "{name}");
+        let exhausted = matches!(
+            outcome,
+            Err(HumanActionAdmissionErrorV1::DependencyDeclaration(
+                FactualDependencyErrorV1::SetExhausted
+            ))
+        );
+        assert_eq!(exhausted, !rolls, "{name}");
+        let next = ok(harness.store.next_factual_segment(timeline));
+        assert_eq!(next.binding.index, u64::from(rolls), "{name}");
+        assert_eq!(approvals(&harness), 1 + usize::from(rolls), "{name}");
+        assert_eq!(events(&harness), 1 + usize::from(rolls), "{name}");
     }
 }
