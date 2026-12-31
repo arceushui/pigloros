@@ -1977,16 +1977,18 @@ def test_fault_profile_bindings() -> None:
     last = "    WithheldDelivery,\n}"
     if last not in sources[catalogue]:
         raise SystemExit("the unrowed fault variant mutation has no target")
-    unrowed = sources[catalogue].replace(last, "    WithheldDelivery,\n    Unrowed,\n}", 1)
-    if f"{catalogue}: process fault catalogue must hold one row per variant in declaration order" not in errors({catalogue: unrowed}):
-        raise SystemExit("a fault variant without a row was accepted")
+    one_row_each = f"{catalogue}: process fault catalogue must hold one row per variant in declaration order"
+    for comma in (",", ""):
+        unrowed = sources[catalogue].replace(last, f"    WithheldDelivery,\n    Unrowed{comma}\n}}", 1)
+        if one_row_each not in errors({catalogue: unrowed}):
+            raise SystemExit("a fault variant without a row was accepted")
     first = "(FixtureProfile::Pending, &fixture_assets::PENDING),"
     second = "(FixtureProfile::HeldLoad, &fixture_assets::HELD_LOAD),"
     ordered = f"{first}\n    {second}"
     if ordered not in sources[catalogue]:
         raise SystemExit("the reordered fault catalogue mutation has no target")
     reordered = sources[catalogue].replace(ordered, f"{second}\n    {first}", 1)
-    if f"{catalogue}: process fault catalogue differs from reviewed sealed response selection" not in errors({catalogue: reordered}):
+    if one_row_each not in errors({catalogue: reordered}):
         raise SystemExit("reordered fault catalogue rows were accepted")
     for variant, constant, filename in (
         ("HeldLoad", "HELD_LOAD", "held_load"),

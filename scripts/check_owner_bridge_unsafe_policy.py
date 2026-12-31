@@ -1364,11 +1364,11 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
         response_text = responses.read_text()
     except OSError:
         catalogue_code, response_text = "", ""
-    if hashlib.sha256(re.sub(r"\s+", "", catalogue_code).encode()).hexdigest() != "11aa676b6f165bbede2604f53efd344f4fd9c9508208af08ce61752e1cd472b2":
+    if hashlib.sha256(re.sub(r"\s+", "", catalogue_code).encode()).hexdigest() != "0e649aa233c3f397e78db2b80bb410ef01e71bfffefac256f51196bdcc80446a":
         found.append(f"{catalogue.relative_to(root).as_posix()}: process fault catalogue differs from reviewed sealed response selection")
     # A variant appended after the table's last row still compiles; require every row.
     declared = re.search(r"pub\s+enum\s+FixtureProfile\s*\{([^}]*)\}", catalogue_code)
-    variants = re.findall(r"(\w+)\s*,", declared[1]) if declared else []
+    variants = [name.strip() for name in declared[1].split(",") if name.strip()] if declared else []
     if variants != re.findall(r"\(\s*FixtureProfile\s*::\s*(\w+)\s*,\s*&", catalogue_code):
         found.append(f"{catalogue.relative_to(root).as_posix()}: process fault catalogue must hold one row per variant in declaration order")
     response_code = scan(response_text).code
@@ -1938,7 +1938,7 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge/assets/qualification/external.html': '45c476fa75fd4ac257c62148a1b288eb7f13ab411d371d8b8842eec48a9e96b4',
     'crates/pos-owner-bridge/assets/qualification/manifest.json': '247f4c49ffc53b51c5bddf41b6899184655043e63d6e1d1b876a8ecd55e5e4b9',
     'crates/pos-owner-bridge/src/listener/fixture_assets.rs': '96536828a49a6bc731f2ac731b4d2807b78654f5a9a432c75d7404368f72e3ef',
-    'crates/pos-owner-bridge/src/listener/fixtures.rs': '04d1a1bb69ec8dbb72dbaa49777930ea5880c01faaa081800ba9c12e8fd0917b',
+    'crates/pos-owner-bridge/src/listener/fixtures.rs': '47757ec696062da0452a034b1da53527c1ad3e1e53a3555e5d79a27517fa3343',
 }
 
 

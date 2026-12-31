@@ -110,10 +110,10 @@ const RESPONSES: [(FixtureProfile, &Response); FixtureProfile::WithheldDelivery 
 // `response` indexes by variant, so row `i` must hold the variant with
 // discriminant `i`.
 const _: () = {
-    let mut row = 0;
-    while row < RESPONSES.len() {
-        assert!(RESPONSES[row].0 as usize == row);
-        row += 1;
+    let mut rows: &[(FixtureProfile, &Response)] = &RESPONSES;
+    while let [rest @ .., last] = rows {
+        assert!(last.0 as usize == rest.len());
+        rows = rest;
     }
 };
 
