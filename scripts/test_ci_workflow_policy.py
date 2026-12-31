@@ -372,6 +372,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_agent_edit_guard.py",
         },
         {
+            "name": "Test pinned tool installs",
+            "run": "python scripts/test_install_pinned_tool.py",
+        },
+        {
             "name": "Test the pre-commit lockfile check",
             "run": "python scripts/test_pre_commit_lockfile.py",
         },

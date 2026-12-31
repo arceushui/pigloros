@@ -571,6 +571,28 @@ flowchart LR
 Fuzzing, ThreadSanitizer, and deploy retain their own triggers and policies;
 inspect their workflow files when a change touches those boundaries.
 
+## How CI installs Cargo tools
+
+`taiki-e/install-action` installs the tools listed in its own manifests, which
+carry their digests. Every use sets `fallback: none`, so a tool outside those
+manifests fails instead of being fetched by `cargo-binstall`.
+
+`cargo-modules`, `cargo-depgraph` and `cargo-fuzz` are not in them.
+[`scripts/install-pinned-tool.sh`](scripts/install-pinned-tool.sh) installs
+these three from a release URL and SHA-256 written in the script. To update one:
+
+1. Find the new release: `cargo-fuzz` publishes its own; the other two publish
+   no binaries, so use
+   [QuickInstall](https://github.com/cargo-bins/cargo-quickinstall/releases).
+2. Read the SHA-256 of the x86_64 Linux archive, and compare it with a download
+   of the archive:
+   `gh release view TAG --repo OWNER/REPO --json assets --jq '.assets[] | .name + " " + .digest'`.
+3. Change `url` and `sha256` in the script, then run
+   `python3 scripts/test_install_pinned_tool.py`.
+
+To add another tool to `install-action`, check that the pinned action has a
+manifest for it, then add its name to `ACTION_TOOLS` in that test.
+
 ## Pull request checklist
 
 ```mermaid

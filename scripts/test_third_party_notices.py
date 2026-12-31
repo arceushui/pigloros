@@ -1124,7 +1124,8 @@ class WorkflowContractTests(unittest.TestCase):
             {"name": validate, "run": NOTICE_PROGRAM_SHA256[validate]},
             {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
              "with": {"toolchain": "1.97.1", "components": "rust-src", "targets": "wasm32-unknown-unknown"}},
-            {"name": "Install cargo-about", "uses": TAKI, "with": {"tool": "cargo-about@0.9.2"}},
+            {"name": "Install cargo-about", "uses": TAKI,
+             "with": {"tool": "cargo-about@0.9.2", "fallback": "none"}},
             {"name": verify, "env": {"GITHUB_TOKEN": "${{ github.token }}"}, "run": NOTICE_PROGRAM_SHA256[verify]},
             {"name": generate, "env": {"REPORTS": "${{ runner.temp }}/cargo-about"}, "run": NOTICE_PROGRAM_SHA256[generate]},
             {"name": assemble, "env": {"REPORTS": "${{ runner.temp }}/cargo-about", "BUNDLE": "${{ runner.temp }}/third-party-notices"},
@@ -1141,7 +1142,8 @@ class WorkflowContractTests(unittest.TestCase):
         installs = [step for step in steps if step.get("uses", "").startswith("taiki-e/")]
         self.assertEqual(
             installs,
-            [{"name": "Install cargo-about", "uses": TAKI, "with": {"tool": "cargo-about@0.9.2"}}],
+            [{"name": "Install cargo-about", "uses": TAKI,
+             "with": {"tool": "cargo-about@0.9.2", "fallback": "none"}}],
         )
         script = "\n".join(step.get("run", "") for step in steps)
         for fragment in (
