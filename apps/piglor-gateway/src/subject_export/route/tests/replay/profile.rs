@@ -289,8 +289,11 @@ async fn an_air_gapped_clock_behind_its_mark_makes_a_new_replay_retryable() {
     let directory = tempfile::tempdir().must();
     let deployment = Deployment::provisioned(AIR_GAPPED).must();
     let mode = GatewayModeProfileIdV1::AirGapped;
-    let scene = scene_in(&directory, mode, true).await;
-    let scene = installed_in(scene, &deployment, AIR_GAPPED);
+    let scene = installed_in(
+        scene_in(&directory, mode, true).await,
+        &deployment,
+        AIR_GAPPED,
+    );
     let app = &scene.served.app;
     let export = exported(app, "e-1").await;
     let body = replay_of(&export, &scene.timeline);
