@@ -129,7 +129,8 @@ fn fold_binding(row: Option<FoldHeadRowV1>) -> SegmentFoldBindingV1 {
 
 /// Whether a full segment is closed by the next Tick.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SegmentRolloverV1 {
+pub enum SegmentRolloverV1 {
+    /// The next Tick opens the following segment.
     #[default]
     Active,
     /// The host turned rollover off.

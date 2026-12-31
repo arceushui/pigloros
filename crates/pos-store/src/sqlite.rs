@@ -2819,13 +2819,24 @@ impl SqliteStore {
             .map_err(Self::into_storage_error)
     }
 
-    /// Open no further dependency segment: a Timeline is then refused at its
-    /// open segment's bound. A host applies it to a store while it looks into
-    /// a rollover fault. Stored segments are still never counted together.
+    /// Choose whether a full dependency segment is closed by the next Tick.
+    ///
+    /// A host switches it off while it looks into a rollover fault: a
+    /// Timeline is then refused at its open segment's bound. Stored segments
+    /// are still never counted together.
     #[must_use]
-    pub const fn without_segment_rollover(mut self) -> Self {
-        self.segment_rollover = SegmentRolloverV1::Off;
+    pub const fn with_segment_rollover(mut self, rollover: SegmentRolloverV1) -> Self {
+        self.segment_rollover = rollover;
         self
+    }
+
+    /// The chosen segment rollover, for a test of the host's choice.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub const fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        self.segment_rollover
     }
 
     /// Open a `SQLite` store with a trusted admission clock.

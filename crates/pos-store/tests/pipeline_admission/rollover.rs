@@ -12,6 +12,7 @@ use pos_core::{
     factual_record_chain_digest_v1, ErasureLifecycleV1, SegmentFoldBindingV1, SegmentFrontierV1,
     SegmentSealV1, TimelineMeta, TimelineMode,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use tempfile::TempDir;
 
 use super::*;
@@ -84,7 +85,7 @@ impl Segmented for MemoryBackend {
     }
 
     fn turn_rollover_off(&mut self) {
-        self.0 = std::mem::take(&mut self.0).without_segment_rollover();
+        self.0 = std::mem::take(&mut self.0).with_segment_rollover(SegmentRolloverV1::Off);
     }
 }
 
@@ -139,7 +140,7 @@ impl Segmented for SqliteBackend {
     fn turn_rollover_off(&mut self) {
         let spare = ok(SqliteStore::open_in_memory());
         let store = std::mem::replace(&mut self.store, spare);
-        self.store = store.without_segment_rollover();
+        self.store = store.with_segment_rollover(SegmentRolloverV1::Off);
     }
 }
 
@@ -823,6 +824,22 @@ fn a_fork_takes_only_a_binding_already_on_its_prefix() {
     // A bound Fork is counted with its prefix, an unbound one alone.
     let counts = [earlier, later].map(|child| ok(backend.0.factual_set_counts(child)));
     assert_eq!(counts, [nodes_only(0), nodes_only(2)]);
+}
+
+/// Only the Memory store holds community profiles.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bound_timeline_with_room_for_one_tick_takes_it() {
+    let clock = TestClock::at(1_000);
+    let mut backend = MemoryBackend::new(&clock);
+    let (fixture, first, mut model) = started(&mut backend);
+    let timeline = fixture.timeline;
+    fill(&mut backend, timeline, 1);
+    backend.0.bind_community_profile_for_test(timeline);
+
+    let second = next(&first, 1);
+    let declaration = human_in(&second, model.binding());
+    commit_in(&mut backend, &mut model, &second, declaration);
 }
 
 /// Only the Memory store holds community profiles.

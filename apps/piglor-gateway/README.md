@@ -137,6 +137,21 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   on a `GET`. A Fork-admission listener request answers FARL1 code 8 and stops the process the
   same way.
 
+### Dependency segment rollover
+
+A Timeline records what each Tick depended on in segments of a fixed bound. The store closes a
+full segment and opens the next one with the next Tick. This is on by default. To switch it off,
+for example while looking into a fault, pass `--no-segment-rollover`:
+
+```bash
+piglor-gateway serve --profile gateway-mode-local-v1 \
+  --no-segment-rollover 127.0.0.1:8080 /tmp/piglor-gw.db
+```
+
+With it off, a Timeline whose open segment is full refuses every later Tick and action with
+`507` `resource-limit-exceeded`. Segments already closed stay as they are, and serving without
+the option again lets the Timeline go on. `--owner-store` does not take the option.
+
 ## Local Principal
 
 Loopback reachability is the Local trust boundary and one host-pinned Local Principal acts behind

@@ -41,12 +41,12 @@ use pos_core::community_lifecycle::{
     CommunityMetadataAnchorV1, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
     CommunityMetadataScopeV1, CommunityRecordKindsV1, CommunityScopeMembersV1,
     CommunitySelectionInputV1, CommunitySelectionV1, CommunitySharedCountsV1,
-    CommunityTimelineFloorV1, CommunityTimelineFloorsV1, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1,
+    CommunityTimelineFloorV1, CommunityTimelineFloorsV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{
-    ArtifactRegistrationPersistencePortV1, AuthorityGranteeV1, AuthorityTrustRootSealV1, CoreError,
-    Hash, TimelineId,
+    ensure_factual_set_headroom, ArtifactRegistrationPersistencePortV1, AuthorityGranteeV1,
+    AuthorityTrustRootSealV1, CoreError, Hash, RecordedSetCountsV1, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -1024,25 +1024,20 @@ impl MemoryCommunityDomainV1 {
     }
 }
 
-/// Refuse a Timeline whose cumulative counts leave no room for the
-/// initialization's own two nodes and two edges per member.
+/// Refuse a Timeline whose cumulative counts, with the initialization's own
+/// two nodes and two edges per member, leave no room for one more Tick.
 ///
-/// Without this a Timeline past the caps would be bound, could open no other
-/// segment and would be refused every later Tick.
-const fn check_history_capacity(
-    history: CommunitySharedCountsV1,
-    members: u64,
-) -> Result<(), Error> {
-    let [nodes, edges, inputs] = COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1;
+/// Without this such a Timeline would be bound, could open no other segment
+/// and would be refused every later Tick.
+fn check_history_capacity(history: CommunitySharedCountsV1, members: u64) -> Result<(), Error> {
     let added = 2 * members;
-    let fits = history.nodes.saturating_add(added) <= nodes
-        && history.edges.saturating_add(added) <= edges
-        && history.declared_inputs <= inputs;
-    if fits {
-        Ok(())
-    } else {
-        Err(Error::CapacityExhausted)
-    }
+    let count = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+    ensure_factual_set_headroom(RecordedSetCountsV1 {
+        nodes: count(history.nodes.saturating_add(added)),
+        edges: count(history.edges.saturating_add(added)),
+        inputs: count(history.declared_inputs),
+    })
+    .or(Err(Error::CapacityExhausted))
 }
 
 /// Every metadata record the initialization seals after its CMB1s, in

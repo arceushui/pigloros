@@ -85,6 +85,7 @@ use piglor_ledger::LedgerView;
 #[cfg(target_os = "linux")]
 use pos_core::WallTime;
 use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::StoreConfig;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd as _;
@@ -137,7 +138,7 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>] [--bundle <folder>]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--require-export-signer] [--allow-positive-registration] [--resident-second-place <directory>] [--bundle <folder>] [--no-segment-rollover]|",
     migrate_mode_synopsis!(),
     "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-export-signer <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|verify-bundle <folder>|version>"
 );
@@ -825,6 +826,7 @@ struct ServeArgs {
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
     bundle: Option<PathBuf>,
+    segment_rollover: SegmentRolloverV1,
 }
 
 impl ServeArgs {
@@ -851,6 +853,7 @@ struct ServeFlags {
     registration: PositiveRegistrationV1,
     resident_second_place: Option<PathBuf>,
     bundle: Option<PathBuf>,
+    segment_rollover: SegmentRolloverV1,
 }
 
 impl ServeFlags {
@@ -960,8 +963,8 @@ fn set_serve_flag_once(flag: &mut bool, repeated: &'static str) -> Result<(), Ru
 /// Apply the `serve` option `arg`, which takes no value, to `flags`, and
 /// answer whether `arg` is such an option. It may be given once.
 fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Result<bool, RunError> {
-    if arg == "--allow-positive-registration" {
-        allow_registration_once(&mut flags.registration)?;
+    if let Some(chosen) = choice_serve_option(flags, arg) {
+        chosen?;
         return Ok(true);
     }
     let Some((flag, repeated)) = boolean_serve_flag(flags, arg) else {
@@ -969,6 +972,24 @@ fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Result<bool, Run
     };
     set_serve_flag_once(flag, repeated)?;
     Ok(true)
+}
+
+/// Apply the `serve` option `arg` when it chooses a setting's other value.
+fn choice_serve_option(flags: &mut ServeFlags, arg: &str) -> Option<Result<(), RunError>> {
+    match arg {
+        "--allow-positive-registration" => Some(allow_registration_once(&mut flags.registration)),
+        "--no-segment-rollover" => Some(rollover_off_once(&mut flags.segment_rollover)),
+        _ => None,
+    }
+}
+
+/// Switch segment rollover off, unless its option was already given.
+fn rollover_off_once(rollover: &mut SegmentRolloverV1) -> Result<(), RunError> {
+    if *rollover == SegmentRolloverV1::Off {
+        return Err("Segment rollover option may be specified once".into());
+    }
+    *rollover = SegmentRolloverV1::Off;
+    Ok(())
 }
 
 /// Allow positive registration, unless its option was already given.
@@ -991,6 +1012,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         registration: PositiveRegistrationV1::Refused,
         resident_second_place: None,
         bundle: None,
+        segment_rollover: SegmentRolloverV1::Active,
     };
     let mut index = 0;
     while index < args.len() {
@@ -1070,6 +1092,7 @@ fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static 
         .or_else(|| owner_store_refusal(flags, has_sqlite_path, OWNER_STORE_COMPILED))
         .or_else(|| second_place_refusal(flags))
         .or_else(|| export_signer_refusal(flags))
+        .or_else(|| rollover_refusal(flags))
 }
 
 /// The error of `--require-export-signer` given with the owner store, which
@@ -1077,6 +1100,13 @@ fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static 
 fn export_signer_refusal(flags: &ServeFlags) -> Option<&'static str> {
     (flags.owner_store && flags.require_export_signer.0)
         .then_some("--require-export-signer cannot be combined with --owner-store")
+}
+
+/// The error of `--no-segment-rollover` given with the owner store, whose
+/// serve does not take it.
+fn rollover_refusal(flags: &ServeFlags) -> Option<&'static str> {
+    (flags.owner_store && flags.segment_rollover == SegmentRolloverV1::Off)
+        .then_some("--no-segment-rollover cannot be combined with --owner-store")
 }
 
 /// The error of a second place named for a serve that can't hold resident
@@ -1110,6 +1140,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         registration: flags.registration,
         resident_second_place: flags.resident_second_place,
         bundle: flags.bundle,
+        segment_rollover: flags.segment_rollover,
     })
 }
 
@@ -1450,10 +1481,14 @@ fn open_bound_host(
     ),
     RunError,
 > {
+    let composition_of_store = erasure
+        .composition()
+        .clone()
+        .with_segment_rollover(request.args.segment_rollover);
     let mut host = open_recovered_erasure_host(
         store_config(request.args.sqlite_path.as_deref()),
         host_store(owner_key),
-        erasure.composition(),
+        &composition_of_store,
     )?;
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
     #[cfg(target_os = "linux")]
@@ -1552,6 +1587,7 @@ async fn serve_fork_admission(
             registration: request.args.registration,
             resident_second_place: request.args.resident_second_place.as_deref(),
             require_export_signer: request.args.require_export_signer.0,
+            segment_rollover: request.args.segment_rollover,
         },
         shutdown,
     )
@@ -1870,6 +1906,39 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
+    /// Segment rollover is on unless the serve switches it off, once, and
+    /// the owner store does not take the switch.
+    #[test]
+    fn serve_switches_segment_rollover_off_once(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+            parse_serve_args(&args)
+        };
+        assert_eq!(parse(&[])?.segment_rollover, SegmentRolloverV1::Active);
+        let off = parse(&["--no-segment-rollover"])?;
+        assert_eq!(off.segment_rollover, SegmentRolloverV1::Off);
+        let twice = parse(&["--no-segment-rollover", "--no-segment-rollover"]);
+        assert_eq!(
+            twice.err().map(|error| error.to_string()).as_deref(),
+            Some("Segment rollover option may be specified once")
+        );
+        for (args, refused) in [
+            (
+                &["--owner-store", "--no-segment-rollover"][..],
+                Some("--no-segment-rollover cannot be combined with --owner-store"),
+            ),
+            (&["--owner-store"][..], None),
+            (&["--no-segment-rollover"][..], None),
+        ] {
+            let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+            let flags = parse_serve_flags(&args)?;
+            assert_eq!(rollover_refusal(&flags), refused, "{args:?}");
+        }
+        assert!(USAGE_SYNOPSIS.contains("[--no-segment-rollover]"));
+        Ok(())
+    }
+
     #[test]
     fn serve_takes_one_bundle_folder() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let parse = |args: &[&str]| {
@@ -1920,6 +1989,7 @@ mod tests {
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
             bundle: None,
+            segment_rollover: SegmentRolloverV1::Active,
         };
         assert_eq!(
             owner_store_refusal(&flags, true, false),
@@ -4114,6 +4184,7 @@ fn local_request(
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
             bundle: None,
+            segment_rollover: SegmentRolloverV1::Active,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,
