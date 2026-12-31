@@ -466,8 +466,10 @@ impl Gateway {
             request,
         ))
         .await?;
-        self.admission_receipt(permit, &acting, idempotency_key, committed)
-            .await
+        let receipt = self
+            .admission_receipt(permit, &acting, idempotency_key, committed)
+            .await?;
+        Ok(receipt)
     }
 
     /// The receipt of a stored claim, under the permit that admitted it.
