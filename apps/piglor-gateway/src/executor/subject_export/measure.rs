@@ -21,7 +21,10 @@ use pos_runtime::{
     decode_export_replay_records_v1, export_claim_entity_v1, subject_export_claim_key_v1,
     ErasureExecutionHostV1, ExportReplayReleaseV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
-use pos_store::measure_probe::{CIPHER_CALLS, CIPHER_NANOS};
+use pos_store::{
+    measure_probe::{CIPHER_CALLS, CIPHER_NANOS},
+    person_seal_test_support::TestPersonKeyServiceV1,
+};
 
 use super::tests::{
     append_export_event, export_admission_of, fresh_export_commit, member_bytes_of, owned_root,
@@ -172,6 +175,8 @@ struct Bench {
 fn keyed_host() -> (ErasureExecutionHostV1, EntityId, tempfile::TempDir) {
     let directory = tempfile::tempdir().must();
     let mut host = sqlite_export_host(&directory);
+    host.serve_person_keys(Some(Arc::new(TestPersonKeyServiceV1)))
+        .must();
     let actor = EntityId::new();
     host.assign_test_person_key(actor).must();
     (host, actor, directory)
