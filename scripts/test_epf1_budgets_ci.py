@@ -60,7 +60,7 @@ class JudgeTests(unittest.TestCase):
         return code, output.getvalue()
 
     def set_baseline(self, records: list[dict]) -> None:
-        self.assertEqual(0, self.judged(records)[0])
+        self.judged(records)
         self.proposed.rename(self.baseline)
 
     def assert_fails(self, message: str, records: list[dict]) -> None:
@@ -68,11 +68,9 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(1, code, output)
         self.assertIn(message, output)
 
-    def test_without_a_baseline_a_passing_set_says_that_no_rise_was_checked(self) -> None:
-        code, output = self.judged(passing_set())
-        self.assertEqual(0, code, output)
-        self.assertIn("::warning::No baseline is checked in", output)
-        self.assertIn("rises were NOT checked", self.summary.read_text())
+    def test_a_missing_baseline_fails_and_the_values_are_still_proposed(self) -> None:
+        self.assert_fails("can't be read: FileNotFoundError", passing_set())
+        self.assertIn("FileNotFoundError", self.summary.read_text())
         proposal = json.loads(self.proposed.read_text())
         self.assertEqual({str(row) for row in range(1, 7)}, set(proposal["rows"]))
         self.assertEqual(set(judge.COMPARED), set(proposal["rows"]["1"]))
@@ -86,7 +84,6 @@ class JudgeTests(unittest.TestCase):
             each["values"]["memory_bytes"] = 5_000_000
         code, output = self.judged(records)
         self.assertEqual(0, code, output)
-        self.assertNotIn("NOT checked", output)
 
     def test_a_rise_above_the_baseline_fails(self) -> None:
         records = passing_set()
@@ -156,9 +153,7 @@ class JudgeTests(unittest.TestCase):
         self.assert_fails("can't be read", [{"row": 1}])
 
     def test_the_checked_in_baseline_is_whole(self) -> None:
-        baseline = ROOT / BASELINE
-        if baseline.exists():
-            judge.baseline_rows(baseline)
+        judge.baseline_rows(ROOT / BASELINE)
 
 
 class SetupTests(unittest.TestCase):
