@@ -14,8 +14,13 @@ The release table names the Air-Gapped bundle closure, so a release takes two pa
 ``closure`` writes that closure alone; it needs no build and no table. Its digest goes into the
 table (``make_release_table.py --closure-manifest <output>/manifest.json``). ``build`` then
 checks the table against the commit, builds ``piglor-gateway`` with it by the commands of the
-CI release job, packages it and verifies the bundle. It refuses a bundle whose closure is not
-that of the first pass. ``<output>`` holds the bundle, its archive and ``provenance.json``.
+CI release job, packages it and verifies the bundle. It removes the program of an earlier build
+first and refuses a program that does not hold the table's records, and a bundle whose closure
+is not that of the first pass. ``<output>`` holds the bundle, its archive and
+``provenance.json``, which also holds the output of the table check.
+
+Both passes need a checkout with no changed file and no untracked file that a ``.gitignore``
+of the tree does not name.
 
 ``--measurement`` builds from a provisional table of ``make_provisional_table.py``, whose
 ``closure`` folder is then ``--closure``. Such a build is never approved.
@@ -24,8 +29,10 @@ that of the first pass. ``<output>`` holds the bundle, its archive and ``provena
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import platform
@@ -49,8 +56,11 @@ METADATA_COMMAND = (
 TABLE_VARIABLE = "PIGLOROS_RELEASE_TABLE_DIR"
 # The variables of the caller's shell that change what is built.
 RECORDED_VARIABLES = (
-    "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "RUSTC_WRAPPER", "RUSTFLAGS",
+    "CARGO_BUILD_TARGET", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CC", "CFLAGS",
+    "RUSTC", "RUSTC_WRAPPER", "RUSTFLAGS",
 )
+# Every setting of the release profile is recorded too.
+RECORDED_PREFIX = "CARGO_PROFILE_RELEASE_"
 CLOSURE_ROW = "deterministic-air-gapped-v1"
 
 
@@ -79,6 +89,12 @@ def clean_commit() -> tuple[str, str]:
     commit = git("rev-parse", "HEAD")
     tree = git("rev-parse", "HEAD^{tree}")
     make.refuse_any(make.SourceTree(ROOT, tree).checkout_problems())
+    # An untracked file anywhere can change what is built, also one that only this
+    # computer's own exclude lists hide.
+    untracked = git("ls-files", "--others", "--exclude-per-directory=.gitignore")
+    make.refuse_any(
+        [f"the checkout is not the source tree: {name}" for name in untracked.splitlines()]
+    )
     return commit, tree
 
 
@@ -119,6 +135,28 @@ def refuse_another_closure(table: Path, manifest: bytes) -> None:
         raise make.Refused("the release table does not name this closure")
 
 
+def checked_table(table: Path, commit: str, measurement: bool) -> str:
+    """What ``check_release_table_tree.py`` prints for the table; refused if it rejects it."""
+    arguments = ["--input", str(table), "--repo", str(ROOT), "--commit", commit]
+    arguments += ["--measurement"] if measurement else []
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = tree_check.main(arguments)
+    if code:
+        raise make.Refused(err.getvalue().strip())
+    return out.getvalue().strip()
+
+
+def refuse_another_table(program: Path, table: Path) -> None:
+    """Refuse a program that does not hold every record of the table."""
+    if not program.is_file():
+        raise make.Refused(f"the build left no program at {program}")
+    built = program.read_bytes()
+    missing = [each.name for each in sorted(table.glob("*.epf1")) if each.read_bytes() not in built]
+    if missing:
+        raise make.Refused(f"{program} does not hold {', '.join(missing)} of the table")
+
+
 def provenance(commit: str, tree: str, table: Path, measurement: bool) -> dict:
     """What the build was made from, and by what."""
     return {
@@ -132,7 +170,14 @@ def provenance(commit: str, tree: str, table: Path, measurement: bool) -> dict:
         "cargo": execute(("cargo", "--version")),
         "os_release": Path("/etc/os-release").read_text(encoding="utf-8"),
         "machine": platform.machine(),
-        "environment": {name: os.environ.get(name) for name in RECORDED_VARIABLES},
+        "environment": {
+            **{name: os.environ.get(name) for name in RECORDED_VARIABLES},
+            **{
+                name: value
+                for name, value in os.environ.items()
+                if name.startswith(RECORDED_PREFIX)
+            },
+        },
         "commands": [
             f"{TABLE_VARIABLE}={table} {' '.join(BUILD_COMMAND)}",
             " ".join(METADATA_COMMAND),
@@ -149,12 +194,17 @@ def build(options: argparse.Namespace) -> None:
     table = options.table.resolve()
     stated = (options.closure / package_gateway.MANIFEST).read_bytes()
     version = json.loads(stated)["bundle_version"]
-    tree_check.check(table, ROOT, commit, options.measurement)
+    checked = checked_table(table, commit, options.measurement)
     refuse_another_closure(table, stated)
     record = provenance(commit, tree, table, options.measurement)
-    execute(BUILD_COMMAND, {**os.environ, TABLE_VARIABLE: str(table)})
+    record["tree_check"] = checked
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     program = target / "release" / package_gateway.PROGRAM
+    program.unlink(missing_ok=True)
+    # Named, so that no cargo configuration puts the program elsewhere.
+    environment = {**os.environ, "CARGO_TARGET_DIR": str(target), TABLE_VARIABLE: str(table)}
+    execute(BUILD_COMMAND, environment)
+    refuse_another_table(program, table)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         made = Path(scratch) / "release"
         made.mkdir()
@@ -190,6 +240,7 @@ def build(options: argparse.Namespace) -> None:
         text = json.dumps(record, indent=2, sort_keys=True) + "\n"
         (made / "provenance.json").write_text(text, encoding="utf-8")
         made.rename(output)
+    print(checked)
     print(f"release: {output}")
     print(f"binary SHA-256: {record['binary_sha256']}")
     print(f"bundle SHA-256: {record['bundle_sha256']}")

@@ -58,6 +58,8 @@ class ReleaseBuildTests(unittest.TestCase):
         self.built_with: str | None = None
         self.failing: str | None = None
         self.on_build = lambda: None
+        self.program: bytes | None = None
+        self.build_environment: dict = {}
         for patch in (
             mock.patch.object(release_build, "ROOT", self.root),
             mock.patch.object(release_build, "execute", self.execute),
@@ -75,10 +77,15 @@ class ReleaseBuildTests(unittest.TestCase):
         if self.failing in command:
             raise subprocess.CalledProcessError(1, command)
         if command == release_build.BUILD_COMMAND:
+            self.build_environment = environment
             self.built_with = environment[release_build.TABLE_VARIABLE]
-            program = self.root / "target/release/piglor-gateway"
+            program = Path(environment["CARGO_TARGET_DIR"]) / "release/piglor-gateway"
             program.parent.mkdir(parents=True, exist_ok=True)
-            program.write_text("program", encoding="utf-8")
+            built = self.program
+            if built is None:
+                built = b"program" + (self.table / "row.epf1").read_bytes()
+            if built:
+                program.write_bytes(built)
             self.on_build()
             return ""
         if command == release_build.METADATA_COMMAND:
@@ -144,7 +151,11 @@ class ReleaseBuildTests(unittest.TestCase):
         head = release_build.git("rev-parse", "HEAD")
         self.assertEqual(head, record["commit"])
         self.assertFalse(record["measurement"])
-        self.assertEqual(hashlib.sha256(b"program").hexdigest(), record["binary_sha256"])
+        program = b"program" + (self.table / "row.epf1").read_bytes()
+        self.assertEqual(hashlib.sha256(program).hexdigest(), record["binary_sha256"])
+        self.assertEqual("release table input matches the reviewed tree", record["tree_check"])
+        self.assertIn(f"{record['tree_check']}\n", out)
+        self.assertEqual(str(self.root / "target"), self.build_environment["CARGO_TARGET_DIR"])
         archive = release / f"pigloros-gateway-{VERSION}.tar.gz"
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), record["bundle_sha256"])
         self.assertEqual(["release-table.json", "row.epf1"], sorted(record["table_blake3"]))
@@ -177,6 +188,36 @@ class ReleaseBuildTests(unittest.TestCase):
         self.refused("made-up rejection")
         self.assertNotIn(release_build.BUILD_COMMAND, self.ran)
 
+    def test_the_program_of_an_earlier_build_is_never_packaged(self) -> None:
+        self.make_closure()
+        self.make_table()
+        stale = self.root / "target/release/piglor-gateway"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"program" + (self.table / "row.epf1").read_bytes())
+        self.program = b""
+        self.refused("the build left no program at")
+
+    def test_a_program_without_the_tables_records_is_refused(self) -> None:
+        self.make_closure()
+        self.make_table()
+        self.program = b"built with another table"
+        self.refused("does not hold row.epf1 of the table")
+
+    def test_the_settings_that_change_a_build_are_recorded(self) -> None:
+        self.make_closure()
+        self.make_table()
+        settings = {
+            "CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu",
+            "CARGO_PROFILE_RELEASE_LTO": "true",
+            "RUSTC": "/opt/rustc",
+            "CC": "clang",
+            "CFLAGS": "-O3",
+        }
+        os.environ.update(settings)
+        self.assertEqual(0, self.build()[0])
+        record = json.loads((self.base / "release/provenance.json").read_text())
+        self.assertEqual(settings, {name: record["environment"][name] for name in settings})
+
     def test_another_closure_in_the_bundle_is_refused(self) -> None:
         self.make_closure()
         self.make_table()
@@ -191,6 +232,17 @@ class ReleaseBuildTests(unittest.TestCase):
         code, _, err = self.make_closure(self.base / "another")
         self.assertEqual(1, code)
         self.assertIn("the checkout is not the source tree", err)
+
+    def test_an_untracked_file_outside_the_scripts_is_refused(self) -> None:
+        self.make_closure()
+        self.make_table()
+        added = self.root / "deploy/added.rs"
+        added.write_text("added", encoding="utf-8")
+        self.refused("the checkout is not the source tree: deploy/added.rs")
+        # Hidden from `git status` on this computer only, it still counts.
+        (self.root / ".git/info/exclude").write_text("added.rs\n", encoding="utf-8")
+        self.refused("the checkout is not the source tree: deploy/added.rs")
+        self.assertNotIn(release_build.BUILD_COMMAND, self.ran)
 
     def test_an_output_that_exists_or_is_in_the_source_tree_is_refused(self) -> None:
         for output, reason in (

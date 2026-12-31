@@ -72,7 +72,7 @@ UNIT_PATTERNS = ("piglor-gateway*", "epf1-budget-holder.service")
 
 
 class Refused(Exception):
-    """The state must not be touched; nothing was changed."""
+    """Why a run stopped. Only a failed removal or reload leaves something changed."""
 
 
 class Host:
@@ -107,7 +107,7 @@ def refuse_unless_stopped(host: Host) -> None:
         raise Refused(f"stop these first: {', '.join(running)}")
 
 
-def document(host: Host, name: str, text: str | None = None) -> dict:
+def document(host: Host, name: str) -> dict:
     """The TOML of the credential ``name``."""
     code, out, err = host.run(
         "systemd-creds", "decrypt", f"--name={name}", str(host.credential(name)), "-"
@@ -220,9 +220,13 @@ def reset(host: Host, options: argparse.Namespace) -> None:
         return
     refuse_unless_trial(host, options.trial_release_trust)
     kept = left_in_place(host, found)
-    for path in found:
+    for index, path in enumerate(found):
         if options.remove:
-            remove(path)
+            try:
+                remove(path)
+            except OSError as error:
+                left = ", ".join(str(each) for each in found[index:])
+                raise Refused(f"can't remove {path}: {error}; not removed: {left}") from error
         print(f"{'removed' if options.remove else 'would remove'} {path}")
     for path in kept:
         print(f"left in place {path}")

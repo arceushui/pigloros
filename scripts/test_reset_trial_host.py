@@ -168,9 +168,11 @@ class ResetTests(unittest.TestCase):
 
     def test_another_principal_is_not_trial_state(self) -> None:
         other = PRINCIPAL.replace(reset.TRIAL_ACTORS[0], "01JC0GATEWAYQ0CA1ACT0R0000")
+        other_id = PRINCIPAL.replace(reset.TRIAL_PRINCIPAL, "01JC0GATEWAYEXAMPLE0000000")
         credential = self.host.credential(reset.PRINCIPAL_CREDENTIAL)
         for reason, text in (
             ("this is not trial state", other),
+            ("this is not trial state", other_id),
             ("this is not trial state", ""),
             ("is not TOML", "{"),
         ):
@@ -222,6 +224,35 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(0, self.trial("--remove")[0])
         self.assertTrue((outside / "file").exists())
         self.assertFalse(self.host.path("/var/lib/pigloros/link").is_symlink())
+
+    def test_a_linked_saved_store_is_neither_removed_nor_followed(self) -> None:
+        outside = self.base / "elsewhere"
+        outside.mkdir()
+        (outside / "gateway.db").write_text("x", encoding="utf-8")
+        link = self.host.path("/root/linked-prepared")
+        link.symlink_to(outside)
+        code, out, err = self.trial("--remove")
+        self.assertEqual((0, ""), (code, err))
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((outside / "gateway.db").exists())
+        self.assertNotIn("linked-prepared", out)
+
+    def test_a_failed_removal_says_what_is_left(self) -> None:
+        database = self.host.path("/var/lib/pigloros/gateway.db")
+        removed = reset.remove
+
+        def remove(path: Path) -> None:
+            if path == database:
+                raise OSError("made-up refusal")
+            removed(path)
+
+        with mock.patch.object(reset, "remove", remove):
+            code, _, err = self.trial("--remove")
+        self.assertEqual(2, code)
+        self.assertIn(f"can't remove {database}: made-up refusal; not removed: {database}, ", err)
+        self.assertIn(f"{reset.PRINCIPAL_CREDENTIAL}.cred", err)
+        self.assertTrue(database.exists())
+        self.assertFalse(self.host.path("/root/prepared").exists())
 
     def test_a_host_without_state_has_nothing_to_remove(self) -> None:
         host = FakeHost(self.base / "empty")

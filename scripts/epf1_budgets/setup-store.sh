@@ -25,6 +25,9 @@ encrypt() { # credential-name plaintext-file
 
 principal() {
   [[ -f ${STORE}/gateway.db ]] || die "do the README's first start first"
+  # A person's host must never get the workloads' Principal: it would pass for trial state.
+  [[ ! -e ${CREDSTORE}/pigloros.local-principal.cred ]] ||
+    die "this host already has a Local Principal; this stage is for a new first start"
 
   cat >"${SCRATCH}/local-principal.toml" <<'DOCUMENT'
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
