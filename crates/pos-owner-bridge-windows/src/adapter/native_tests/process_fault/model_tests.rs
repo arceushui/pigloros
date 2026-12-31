@@ -14,7 +14,8 @@ use pos_owner_bridge::ceremony::driver::CeremonyDriver;
 use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::listener::FixtureProfile;
 use pos_owner_bridge::{
-    BridgeError, MonotonicClock, OwnerWebSurface, ProcessIdentity, SystemClock, UnavailableCode,
+    cleanup_record_bytes, BridgeError, CleanupStore, MonotonicClock, OwnerWebSurface,
+    ProcessIdentity, SystemClock, UnavailableCode,
 };
 use pos_owner_bridge_codec::{CeremonyId, ControlState, ImagePathSha256};
 
@@ -25,8 +26,8 @@ use crate::adapter::surface::tests::native::{Creation, Factory};
 use crate::adapter::surface::tests::Runtime;
 use crate::adapter::{loopback::SharedLoopback, store::WindowsCleanupStore, surface::Surface};
 use crate::{
-    NativeEvent, NativeFactory, ProcessFaultHandle, ProcessFaultMark, ProcessFaultPhase,
-    ProcessFaultState, ProcessFaultTarget, ProcessFaultTopology,
+    NativeEvent, NativeFactory, NativeText, ProcessFaultHandle, ProcessFaultMark,
+    ProcessFaultPhase, ProcessFaultState, ProcessFaultTarget, ProcessFaultTopology,
 };
 
 const ERROR: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
@@ -58,6 +59,12 @@ pub(super) fn fixture(
     surface.set_deadline(deadline);
     Ok((
         Fixture {
+            clock: FakeClock::start(),
+            reply_seen: 0,
+            driver_read: None,
+            ceiling: None,
+            pending_past_ceiling: 0,
+            release_expired: false,
             number: MODEL_CASE,
             profile: FixtureProfile::Pending,
             surface,
@@ -94,7 +101,7 @@ fn modeled_attempt_errors_and_panics_cancel_before_preserving_the_original_failu
         let root = FixtureRoot::new()?;
         let (mut fixture, _model) = fixture(&root)?;
         let mut driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         let (result, failure) = fixture.resolve_attempt(&mut driver, attempt);
         assert!(result.is_err());
         assert_eq!(
@@ -115,8 +122,7 @@ fn modeled_completed_attempt_preserves_its_result_without_cancelling() -> TestRe
     let _port = crate::Native::fixed_port_fixture();
     let root = FixtureRoot::new()?;
     let (mut fixture, model) = fixture(&root)?;
-    let mut driver =
-        readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+    let mut driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
     let calls = model.calls.borrow().clone();
     let (result, failure) = fixture.resolve_attempt(&mut driver, Ok(Ok(Err(ERROR))));
     assert_eq!(result, Err(ERROR));
@@ -137,15 +143,10 @@ fn assert_drive_error<T>(result: Result<T, Box<dyn std::error::Error>>, expected
 }
 
 fn cancelled_driver(fixture: &mut Fixture) -> (CeremonyDriver, super::CeremonyResult) {
-    let mut driver =
-        readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
-    let result = readiness::cancel_driver(
-        &mut driver,
-        &mut fixture.surface,
-        &mut fixture.loopback,
-        &mut fixture.store,
-    );
-    assert!(fixture.finished_driver_is_done(&mut driver));
+    let mut driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
+    let result = fixture.cancel(&mut driver);
+    let clock = fixture.clock.clone();
+    assert!(fixture.finished_driver_is_done(&mut driver, &clock));
     (driver, result)
 }
 
@@ -305,13 +306,8 @@ fn modeled_failure_finish_checks_evidence_after_retiring_and_preserves_prior_err
         let root = FixtureRoot::new()?;
         let (mut fixture, _model) = fixture(&root)?;
         let mut driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
-        let result = readiness::cancel_driver(
-            &mut driver,
-            &mut fixture.surface,
-            &mut fixture.loopback,
-            &mut fixture.store,
-        );
+            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
+        let result = fixture.cancel(&mut driver);
         fixture.evidence_complete = complete;
         let outcome = fixture.finish_failed_case(
             driver,
@@ -403,7 +399,7 @@ fn modeled_fault_observer_requires_an_unexpired_deadline() -> TestResult {
             .as_deref(),
         Some("native fault event timed out")
     );
-    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
     fixture.retire(driver, Err(ERROR), None);
     root.remove()
 }
@@ -479,8 +475,7 @@ fn modeled_fault_observer_requires_retained_exit_code_and_ordered_trace() -> Tes
             .finish()
             .map_err(pos_owner_bridge::SurfaceError::error)?;
         drop(sink);
-        let driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         fixture.retire(driver, Err(ERROR), None);
         root.remove()?;
     }
@@ -535,7 +530,7 @@ fn modeled_exit_fault_rejects_duplicate_own_exit_before_querying_handle() -> Tes
         .finish()
         .map_err(pos_owner_bridge::SurfaceError::error)?;
     drop(sink);
-    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
     fixture.retire(driver, Err(ERROR), None);
     root.remove()
 }
@@ -636,8 +631,7 @@ fn modeled_exit_control_requires_unique_callback_zero_status_and_live_deadline()
             .finish()
             .map_err(pos_owner_bridge::SurfaceError::error)?;
         drop(sink);
-        let driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         fixture.retire(driver, Err(ERROR), None);
         root.remove()?;
     }
@@ -754,7 +748,7 @@ fn consuming_or_pre_record_deadline_case(
         .finish()
         .map_err(pos_owner_bridge::SurfaceError::error)?;
     drop(sink);
-    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
     fixture.retire(driver, Err(ERROR), None);
     root.remove()?;
     Ok(())
@@ -820,7 +814,7 @@ fn modeled_short_retry_deadline_precedes_readiness_deadline() -> TestResult {
         .finish()
         .map_err(pos_owner_bridge::SurfaceError::error)?;
     drop(sink);
-    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
     fixture.retire(driver, Err(ERROR), None);
     root.remove()
 }
@@ -899,12 +893,69 @@ fn modeled_early_renderer_observer_enforces_deadline() -> TestResult {
             .map_err(pos_owner_bridge::SurfaceError::error)?;
         drop(sink);
         crate::Native::reset_process_failure_observations();
-        let driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         fixture.retire(driver, Err(ERROR), None);
         root.remove()?;
     }
     Ok(())
+}
+
+#[test]
+fn modeled_early_load_mark_requires_a_committed_navigation() -> TestResult {
+    use super::EarlyRendererPhase::{AwaitingLoad, Navigating};
+    let _port = crate::Native::fixed_port_fixture();
+    crate::Native::reset_process_failure_observations();
+    let root = FixtureRoot::new()?;
+    let (mut fixture, model) = fixture(&root)?;
+    model.preload_owners.set(true);
+    model.navigation_succeeds.set(true);
+    let selected = fixed_competing_spec(MODEL_CASE);
+    assert!(fixture.surface.open(&selected).is_pending());
+    assert!(fixture.surface.open(&selected).is_pending());
+    let Poll::Ready(Ok(browser)) = fixture.surface.open(&selected) else {
+        return Err("missing browser".into());
+    };
+    assert!(fixture.surface.navigate().is_pending());
+    // A navigating page reads no renderer: this model's read would be refused.
+    let presence = fixture.settled_early_presence(Navigating, &SystemClock);
+    assert_eq!(presence.map_err(|error| error.to_string()), Ok(None));
+    let sink = model.sink.borrow().clone().ok_or("missing sink")?;
+    let _action = sink.event(NativeEvent::Navigation {
+        uri: NativeText::fixture(crate::OWNER_URL),
+        id: 7,
+        redirected: false,
+    });
+    let record = cleanup_record_bytes(selected.ceremony_id, &selected.folder_name, &browser)?;
+    fixture.store.write_record(&record)?;
+    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
+    assert!(fixture.surface.awaiting_load_fault_ready());
+    assert_eq!(fixture.early_renderer_state(&driver, AwaitingLoad), None);
+    let _action = sink.event(NativeEvent::Content {
+        id: 7,
+        error_page: false,
+    });
+    assert_eq!(
+        fixture.early_renderer_state(&driver, AwaitingLoad),
+        Some(ProcessFaultMark::AwaitingLoad {
+            generation: 1,
+            record_count: 1,
+        })
+    );
+    fixture.store.delete_record(&record)?;
+    fixture
+        .surface
+        .close_controller()
+        .map_err(pos_owner_bridge::SurfaceError::error)?;
+    sink.event(NativeEvent::BrowserExited {
+        pid: browser.browser_pid,
+    });
+    fixture
+        .surface
+        .finish()
+        .map_err(pos_owner_bridge::SurfaceError::error)?;
+    drop(sink);
+    fixture.retire(driver, Err(ERROR), None);
+    root.remove()
 }
 
 #[test]
@@ -922,6 +973,7 @@ fn modeled_load_phase_absence_resamples_until_the_renderer_or_deadline() -> Test
         let (mut fixture, model) = fixture(&root)?;
         model.preload_owners.set(true);
         model.renderer_presence.set(presence);
+        model.loaded_presence.set(presence);
         let selected = fixed_competing_spec(MODEL_CASE);
         assert!(fixture.surface.open(&selected).is_pending());
         assert!(fixture.surface.open(&selected).is_pending());
@@ -930,12 +982,11 @@ fn modeled_load_phase_absence_resamples_until_the_renderer_or_deadline() -> Test
         };
         let clock = TickingClock(FakeClock::start());
         fixture.deadline = clock.0.now() + Duration::from_secs(seconds);
-        let driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         let result = fixture
             .settled_early_presence(super::EarlyRendererPhase::AwaitingLoad, &clock)
             .map_err(|error| error.to_string());
-        assert_eq!(result, expected.map_err(str::to_owned));
+        assert_eq!(result, expected.map(Some).map_err(str::to_owned));
         fixture
             .surface
             .close_controller()
@@ -993,8 +1044,7 @@ fn modeled_consuming_control_requires_timely_completed_cas() -> TestResult {
             assert_eq!(*port.reached.borrow(), accepted);
         }
         assert_eq!(fixture.trace.borrow().len(), usize::from(accepted));
-        let driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         fixture.retire(driver, Err(ERROR), None);
         root.remove()?;
     }
@@ -1063,8 +1113,7 @@ fn modeled_pre_record_control_rejects_query_crossing_deadline() -> TestResult {
             .surface
             .finish()
             .map_err(pos_owner_bridge::SurfaceError::error)?;
-        let driver =
-            readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+        let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
         fixture.retire(driver, Err(ERROR), None);
         root.remove()?;
     }
@@ -1131,7 +1180,7 @@ fn modeled_control_observation_refuses_a_snapshot_after_the_deadline() -> TestRe
             );
             assert!(!fixture.evidence_complete);
             let driver =
-                readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), Instant::now());
+                readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
             fixture.retire(driver, Err(ERROR), None);
             root.remove()?;
         }

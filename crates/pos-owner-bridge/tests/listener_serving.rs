@@ -53,6 +53,7 @@ fn sealed_qualification_profiles_serve_their_exact_bound_bytes() -> TestResult {
     let core = include_str!("../assets/owner-core.js");
     for profile in [
         FixtureProfile::Pending,
+        FixtureProfile::HeldLoad,
         FixtureProfile::Popup,
         FixtureProfile::PopupReceipt,
         FixtureProfile::Permission,
