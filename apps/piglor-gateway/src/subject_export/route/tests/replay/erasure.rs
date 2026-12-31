@@ -120,39 +120,46 @@ async fn key_step_finishes(app: &Router, path: &str) {
 }
 
 /// The key step of an erasure waits for a member read of a revision, which
-/// drops what it opened and is refused; the key step then finishes.
+/// drops what it opened and is refused; the key step then finishes. The
+/// erasure comes before the revision is opened, and between the build that
+/// holds its content and the final command.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_step_waits_for_a_member_read_of_a_revision() {
-    let Erasing {
-        mut scene,
-        driver,
-        world,
-    } = erasing().await;
-    let app = scene.served.app.clone();
-    let preference = json!({
-        "schema_version": 1,
-        "weights": [{"dimension": "nature", "weight_micro": 5}],
-    });
-    let body = Some(preference.to_string());
-    let created = call(&app, "POST", "/v1/preferences", Some("p-1"), body, true).await;
-    assert_eq!(created.status, StatusCode::CREATED);
-    let export = create(&app, "e-1", &request_of(&json!(["revisions"]))).await;
-    let member = format!("{EXPORTS}/{}/members/1", export_id_of(&export));
-    let path = world.fixture.path.clone();
-    erase_at(&mut scene, &path, 1);
-    let refused = get(&scene.served.app, &member).await;
-    assert_eq!(
-        answer(&refused),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!("temporarily-unavailable")
-        )
-    );
-    key_step_finishes(&scene.served.app, &path).await;
-    stop(scene, driver, world).await;
+    for at in [1, 2] {
+        let Erasing {
+            mut scene,
+            driver,
+            world,
+        } = erasing().await;
+        let app = scene.served.app.clone();
+        let preference = json!({
+            "schema_version": 1,
+            "weights": [{"dimension": "nature", "weight_micro": 5}],
+        });
+        let body = Some(preference.to_string());
+        let created = call(&app, "POST", "/v1/preferences", Some("p-1"), body, true).await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        let export = create(&app, "e-1", &request_of(&json!(["revisions"]))).await;
+        let member = format!("{EXPORTS}/{}/members/1", export_id_of(&export));
+        let path = world.fixture.path.clone();
+        erase_at(&mut scene, &path, at);
+        let refused = get(&scene.served.app, &member).await;
+        assert_eq!(
+            answer(&refused),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("temporarily-unavailable")
+            ),
+            "{at}"
+        );
+        key_step_finishes(&scene.served.app, &path).await;
+        stop(scene, driver, world).await;
+    }
 }
 
-/// The Replay of `body`, with an erasure at pause `at`, is never verified.
+/// The Replay of `body`, with an erasure at pause `at`, is never verified:
+/// `createReplay` is refused, and a claim the worker had is marked and reads
+/// as deleted.
 async fn never_verified(scene: &Scene, body: &Value, at: usize) {
     let (app, gateway) = (&scene.served.app, &scene.served.gateway);
     let admitted = replay(app, "r-1", body).await;
@@ -166,13 +173,9 @@ async fn never_verified(scene: &Scene, body: &Value, at: usize) {
     }
     assert_eq!(admitted.status, StatusCode::ACCEPTED, "{at}");
     let id = export_id_of(&admitted);
-    handle(gateway, &id).await;
-    let done = read(app, &id).await.json();
-    assert_ne!(
-        done["verification_outcome"],
-        json!("verified-exact"),
-        "{at}"
-    );
+    assert_eq!(handle(gateway, &id).await, ClaimOutcomeV1::Marked, "{at}");
+    let deleted = (StatusCode::GONE, json!("deleted"));
+    assert_eq!(answer(&read(app, &id).await), deleted, "{at}");
 }
 
 /// Export `scene`, erase at pause `at` of its Replay, and let the key step

@@ -35,6 +35,16 @@ const COMMITTED: ExportResultDisclosureV1<'static> = ExportResultDisclosureV1::C
     export_id: EXPORT_ID,
 };
 
+// BLAKE3 values of the digests and of the two `VRR1` encodings.
+const PINNED_RESULT_DIGEST: &str =
+    "8be650c1187c789507d3b4381e331d85d5d165bfb76574ef69adef782c0a6429";
+const PINNED_HISTORY_DIGEST: &str =
+    "76ab138310b6165b3417e3c7f79e0e1f23dc55920dcebe6c9a7521ea34a4e465";
+const PINNED_VERIFIED_BYTES: &str =
+    "c70c68f557aa2e4de2ee7439f11d5a2cb6a601acdb7988abaa21befca4778b06";
+const PINNED_DIVERGED_BYTES: &str =
+    "8184ce5108782a03cf412f26ac599624628685dc846c7df8d2f16c1603f2b70d";
+
 /// Keeps the last payload per entity.
 struct LastPayload;
 
@@ -1142,5 +1152,101 @@ fn a_later_part_of_a_fold_behind_a_blocked_ancestor_is_unavailable() -> TestResu
         refused,
         Err(ExportTimelineResultErrorV1::Unavailable)
     ));
+    Ok(())
+}
+
+/// A Fork at Event 2 of a root, with one Event of its own; every identity and
+/// time is fixed, so the sealed results of its Replay are too.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn pinned_history() -> TestResult<History> {
+    let fixed = |last: &str| serde_json::json!(format!("{last:0>26}"));
+    let parent: TimelineId = serde_json::from_value(fixed("1"))?;
+    let child: TimelineId = serde_json::from_value(fixed("2"))?;
+    let entity: EntityId = serde_json::from_value(fixed("3"))?;
+    let mut events = Vec::new();
+    for seq in 1..=3_u8 {
+        let payload = CanonicalBytes::from_vec(vec![seq]);
+        events.push(Event {
+            id: serde_json::from_value(fixed(&format!("1{seq}")))?,
+            entity,
+            event_type: Kind::new("replay.tick"),
+            wall_time: WallTime::from_micros(u64::from(seq)),
+            seq: Seq::from_u64(u64::from(seq)),
+            causation_id: None,
+            correlation_id: None,
+            schema_version: SchemaVersion::V1,
+            signature: None,
+            signature_identity: None,
+            origin: None,
+            payload_hash: Hash::from_bytes(*blake3::hash(payload.as_slice()).as_bytes()),
+            payload,
+        });
+    }
+    let meta = TimelineMeta {
+        id: child,
+        ..TimelineMeta::forked_from(parent, Seq::from_u64(2), "pinned-fork")
+    };
+    let root = TimelineMeta {
+        id: parent,
+        ..TimelineMeta::root("pinned-root")
+    };
+    Ok(History {
+        export: TimelineExport {
+            timeline: pos_core::Timeline {
+                meta: meta.clone(),
+                head: Seq::from_u64(3),
+            },
+            events,
+            parent_fork_hash: None,
+        },
+        ancestry: vec![meta, root],
+    })
+}
+
+/// The fold of `history`, one Event a part.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn stepped_result(
+    history: &History,
+    timeline: TimelineId,
+    events: &[Event],
+) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+    let ancestry = &history.ancestry;
+    let mut projections = projections();
+    let mut fold = ExportTimelineFoldV1::new(timeline, events)?;
+    while !fold.fold(&mut projections, ancestry, events, 1, &mut || true)? {}
+    fold.snapshot(&mut projections, ancestry, &mut || true)?
+        .result(events, &mut || true)
+}
+
+/// The digests and result bytes of a Replay folded in parts are those that the
+/// one-call Replay wrote for this history before it was built in steps.
+#[test]
+fn a_stepped_replay_writes_the_pinned_result_bytes() -> TestResult {
+    let history = pinned_history()?;
+    let result = stepped_result(&history, history.id(), &history.export.events)?;
+    let hex = |digest: [u8; 32]| blake3::Hash::from_bytes(digest).to_hex().to_string();
+    assert_eq!(hex(result.result_digest), PINNED_RESULT_DIGEST);
+    assert_eq!(hex(result.history_digest), PINNED_HISTORY_DIGEST);
+    let verdicts = [
+        (result.result_digest, PINNED_VERIFIED_BYTES),
+        ([0x0d; 32], PINNED_DIVERGED_BYTES),
+    ];
+    for (expected, pinned) in verdicts {
+        let fixture = record(&history, ReplayClaimV1::Exact)?;
+        let evaluation = evaluation_exact()?;
+        let input = ExportReplayInputV1 {
+            preflight: fixture.preflight(),
+            closure: closure(&history),
+            replay_claim_evaluation: &evaluation,
+            disclosure: ExportResultDisclosureV1::Plain,
+            expected,
+            expected_history: result.history_digest,
+        };
+        let outcome = seal_export_replay_v1(input, |export| {
+            stepped_result(&history, export.timeline.id(), &export.events)
+        })?;
+        let bytes = outcome.result.to_canonical_cbor()?;
+        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), pinned);
+    }
     Ok(())
 }

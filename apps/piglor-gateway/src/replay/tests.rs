@@ -1411,6 +1411,43 @@ fn a_freeze_between_two_fold_steps_is_met_or_changes_nothing_on_both_stores() {
     }
 }
 
+/// A Timeline created and frozen between every two fold steps, which the
+/// Replay does not read, lets the fold go on: it ends after the same steps
+/// with the result of one command.
+#[test]
+fn what_is_added_between_the_fold_steps_never_restarts_them_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let root = owned_root(&mut lab.host, lab.actor, 0);
+        let payload = CanonicalBytes::from_vec(vec![1]);
+        let draft = EventDraft::new(lab.actor, Kind::new("note"), payload);
+        for chunk in vec![draft; 4_100].chunks(512) {
+            let mut commands = lab.host.command_sender().must();
+            commands.append(root, chunk).must();
+        }
+        let request = lab.exported(root);
+        let release = lab.release.release.clone();
+        let id = lab.admit(request, release).must();
+        let mut run = lab.run_of(id);
+        run.limits = UNHURRIED;
+        let one_command = verify(&mut lab.host, &run);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        let mut between = 0;
+        let added = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Between {
+                between += 1;
+                let unread = owned_root(host, EntityId::new(), 1);
+                host.freeze_timeline_for_test(unread);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust, added);
+        assert_eq!(between, 2);
+        assert_eq!(recorded(&step), "VerifiedExact");
+        assert_eq!(one_command.map(ReplayStepV1::Recorded), Ok(step));
+    }
+}
+
 /// A Timeline created after the last fold step changes the inventory
 /// generation, which fails nothing: the Snapshot is already taken.
 #[test]

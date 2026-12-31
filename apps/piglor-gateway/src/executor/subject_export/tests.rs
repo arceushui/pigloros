@@ -1084,7 +1084,14 @@ fn a_member_over_eight_mebibytes_is_refused_as_too_large() {
 }
 
 /// The migration permit from the Local to the Air-Gapped profile.
-pub(super) fn migrate_export_host(host: ErasureExecutionHostV1) -> ErasureExecutionHostV1 {
+pub(super) fn migrate_export_host(mut host: ErasureExecutionHostV1) -> ErasureExecutionHostV1 {
+    rotate_export_binding(&mut host);
+    test_attach_host(host, &test_binding(GatewayModeProfileIdV1::AirGapped, []))
+}
+
+/// Rotate the mode binding of `host`'s store without attaching `host` to it,
+/// as another process would.
+pub(super) fn rotate_export_binding(host: &mut ErasureExecutionHostV1) {
     let reference = |id: &str, digest: &str| {
         GatewayModeProfileRefV1::try_new(id, export_digest_of(digest)).must()
     };
@@ -1094,9 +1101,7 @@ pub(super) fn migrate_export_host(host: ErasureExecutionHostV1) -> ErasureExecut
             reference("gateway-mode-air-gapped-v1", AIR_GAPPED_DIGEST),
         )
         .must();
-    let mut host = host;
     host.gateway_mode_binding().migrate_mode(permit).must();
-    test_attach_host(host, &test_binding(GatewayModeProfileIdV1::AirGapped, []))
 }
 
 /// Section 6: across a mode rotation the claim stores both epochs, sorted,

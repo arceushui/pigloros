@@ -1802,18 +1802,20 @@ pub mod owner_seed {
     pub(crate) fn revoked_view(
         provision: &LocalPrincipalProvisionV1,
     ) -> SeedResult<AuthorityViewV1> {
-        let host = AuthorityPersistenceHostV1::new(&provision.registry);
+        revoked_grant_view(&provision.registry, &provision.grant)
+    }
+
+    /// The authority view of `grant`, attested by `registry`, once revoked.
+    pub(crate) fn revoked_grant_view(
+        registry: &AuthorityRegistrySnapshotV1,
+        grant: &CapabilityGrantV1,
+    ) -> SeedResult<AuthorityViewV1> {
+        let host = AuthorityPersistenceHostV1::new(registry);
         let mut state = AuthorityPersistenceStateV1::new();
-        state.issue_grant(
-            host.authorize_grant(&provision.grant)?,
-            provision.grant.clone(),
-        )?;
-        let revocation = revocation(&provision.grant)?;
-        state.revoke_grant(
-            host.authorize_revocation(&provision.grant, &revocation)?,
-            revocation,
-        )?;
-        Ok(state.view(provision.grant.grant_id())?)
+        state.issue_grant(host.authorize_grant(grant)?, grant.clone())?;
+        let revocation = revocation(grant)?;
+        state.revoke_grant(host.authorize_revocation(grant, &revocation)?, revocation)?;
+        Ok(state.view(grant.grant_id())?)
     }
 
     /// The owner's grant of the consent `expected` at position `index`.

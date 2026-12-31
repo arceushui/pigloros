@@ -35,6 +35,7 @@ use crate::{
     installed_profiles::tests::{
         revoke_digest, Deployment, Row, AIR_GAPPED, LOCAL, VERIFIED_CLOSURE,
     },
+    local_principal::owner_seed::revoked_view,
     replay::worker::GatewayReplayHandlerV1,
 };
 
@@ -1007,6 +1008,42 @@ async fn a_consent_withdrawn_between_the_steps_of_create_replay_refuses_it() {
         let deployment = Deployment::provisioned(LOCAL).must();
         let mut scene = large_scene(&directory, &deployment).await;
         let body = withdraw_at(&mut scene, at).await;
+        let refused = replay(&scene.served.app, "r-1", &body).await;
+        let denied = (StatusCode::FORBIDDEN, json!("revoked"));
+        assert_eq!(answer(&refused), denied, "{at}");
+        finish(&scene.served).await;
+        drop(scene);
+    }
+}
+
+/// The grant `createReplay` is decided on, revoked between two of its steps,
+/// refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_revoked_between_the_steps_of_create_replay_refuses_it() {
+    for at in [1, 2] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let mut scene = large_scene(&directory, &deployment).await;
+        let export = exported(&scene.served.app, "e-1").await;
+        let body = replay_of(&export, &scene.timeline);
+        let grants: Vec<_> = EXPORT_GRANTS.into_iter().chain(REPLAY_GRANTS).collect();
+        let view = revoked_view(&provision(&["export"], true, &grants)).must();
+        let authorization = scene
+            .served
+            .gateway
+            .authorization
+            .clone()
+            .ok_or("a provisioned host has an authorizer")
+            .must();
+        let runtime = tokio::runtime::Handle::current();
+        let pauses = AtomicUsize::new(0);
+        let pause = move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) + 1 == at {
+                let replaced = authorization.replace_authority(view.clone());
+                tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
+            }
+        };
+        pause_between(&mut scene, Arc::new(pause));
         let refused = replay(&scene.served.app, "r-1", &body).await;
         let denied = (StatusCode::FORBIDDEN, json!("revoked"));
         assert_eq!(answer(&refused), denied, "{at}");

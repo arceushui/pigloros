@@ -26,7 +26,7 @@ use crate::{
     executor::subject_export::tests::{MustV1, EVENTS},
     local_principal::{
         local_gateway,
-        owner_seed::{revoked_view, seed_gateway_grants},
+        owner_seed::{revoked_grant_view, revoked_view, seed_gateway_grants},
         provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
         LocalPrincipalProvisionV1,
     },
@@ -848,6 +848,55 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
         drop(gateway);
         assert_eq!(denial_outcomes(&directory).len(), 1, "{member}");
     }
+}
+
+/// `createExport` is decided on the grant of its consent: revoked between two
+/// commands of the build, it is a recorded denial that appends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let authorization = gateway
+        .authorization
+        .clone()
+        .ok_or("a provisioned host has an authorizer")
+        .must();
+    let runtime = tokio::runtime::Handle::current();
+    let calls = AtomicUsize::new(0);
+    let paused = gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let record = authorization
+                    .consented_record_for_test(|registry, grant| {
+                        let view = revoked_grant_view(registry, grant).must();
+                        Some(view.authority().clone())
+                    })
+                    .ok_or("the Principal's consent is pinned")
+                    .must();
+                let refreshed = authorization.refresh(Ok(record));
+                tokio::task::block_in_place(|| runtime.block_on(refreshed)).must();
+            }
+        }));
+    let refused = paused
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .await;
+    let refused = refused.map(drop);
+    assert!(
+        matches!(
+            refused,
+            Err(SubjectExportFailureV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(!exports_recorded(&gateway).await);
+    drop(paused);
+    gateway.shutdown().await.must();
+    drop(gateway);
+    assert_eq!(denial_outcomes(&directory).len(), 1);
 }
 
 /// A createExport request that goes away ends its build before the next step

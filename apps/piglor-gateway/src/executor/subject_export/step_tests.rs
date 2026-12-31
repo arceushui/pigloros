@@ -11,8 +11,8 @@ use super::tests::{
     admit_export, admit_geography, append_export_event, export_admission_of, export_host,
     export_ok, exports_events, fresh_export_commit, member_bytes_of, memory_geographic_host,
     migrate_export_host, owned_root, pinned_export_timeline, read_export_page, refusal_text,
-    reopened_export_host, sqlite_export_host, sqlite_geographic_host, stored_revision, MustV1,
-    BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
+    reopened_export_host, rotate_export_binding, sqlite_export_host, sqlite_geographic_host,
+    stored_revision, MustV1, BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
 };
 use super::*;
 use crate::executor::decision_preview::tests::erase;
@@ -132,14 +132,20 @@ fn what_is_added_between_two_commands_is_not_in_the_export() {
         let mut stage = stage(sqlite, LARGE);
         let commit = fresh_export_commit(stage.actor, "k-1", BOTH);
         let mut new = pinned(&mut stage.host, &commit, &served());
-        assert!(!export_ok(new.build.step(&mut stage.host)).must());
-        append_many(&mut stage.host, stage.root, stage.actor, 1);
-        owned_root(&mut stage.host, stage.actor, 1);
-        stored_revision(
-            &mut stage.host,
-            GatewayRevisionKindV1::OptionSpec,
-            stage.actor,
-        );
+        let mut steps = 0;
+        let mut done = false;
+        while !done {
+            done = export_ok(new.build.step(&mut stage.host)).must();
+            steps += 1;
+            append_many(&mut stage.host, stage.root, stage.actor, 1);
+            owned_root(&mut stage.host, stage.actor, 1);
+            stored_revision(
+                &mut stage.host,
+                GatewayRevisionKindV1::OptionSpec,
+                stage.actor,
+            );
+        }
+        assert_eq!(steps, 2);
         let admitted = export_ok(finish(&mut stage.host, &commit, &served(), new)).must();
         assert_eq!(
             admitted.claim.timelines,
@@ -405,22 +411,25 @@ fn a_pinned_row_that_changes_between_two_commands_ends_the_build() {
 
 #[test]
 fn geographic_evidence_between_two_commands_ends_the_build() {
-    let directory = tempfile::tempdir().must();
     let actor = EntityId::new();
-    let hosts = [
-        memory_geographic_host(actor),
-        sqlite_geographic_host(&directory, actor),
-    ];
-    for (mut host, root) in hosts {
-        append_many(&mut host, root, actor, 1);
-        let commit = fresh_export_commit(actor, "k-1", EVENTS);
-        let new = pinned(&mut host, &commit, &served());
-        admit_geography(&mut host, root, actor);
-        assert_eq!(
-            refusal_text(finish(&mut host, &commit, &served(), new)),
-            CHANGED
-        );
-        assert!(exports_events(&mut host).must().is_empty());
+    for steps in 0..3 {
+        let directory = tempfile::tempdir().must();
+        let hosts = [
+            memory_geographic_host(actor),
+            sqlite_geographic_host(&directory, actor),
+        ];
+        for (mut host, root) in hosts {
+            append_many(&mut host, root, actor, LARGE);
+            let commit = fresh_export_commit(actor, "k-1", EVENTS);
+            let mut new = pinned(&mut host, &commit, &served());
+            for _ in 0..steps {
+                export_ok(new.build.step(&mut host)).must();
+            }
+            admit_geography(&mut host, root, actor);
+            let answer = refusal_text(finish(&mut host, &commit, &served(), new));
+            assert_eq!(answer, CHANGED, "{steps}");
+            assert!(exports_events(&mut host).must().is_empty());
+        }
     }
 }
 
@@ -465,31 +474,62 @@ fn a_freeze_that_a_step_met_and_that_was_lifted_ends_the_build() {
 
 #[test]
 fn a_row_that_becomes_readable_after_the_pin_ends_the_build() {
-    let mut stage = stage(false, 1);
-    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
-    stage.host.freeze_timeline_for_test(stage.root);
-    let new = pinned(&mut stage.host, &commit, &served());
-    stage.host.lift_timeline_freeze_for_test(stage.root);
-    assert_eq!(
-        refusal_text(finish(&mut stage.host, &commit, &served(), new)),
-        CHANGED
-    );
-    assert!(exports_events(&mut stage.host).must().is_empty());
+    for steps in 0..3 {
+        let mut stage = stage(false, LARGE);
+        let frozen = owned_root(&mut stage.host, stage.actor, 1);
+        let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+        stage.host.freeze_timeline_for_test(frozen);
+        let mut new = pinned(&mut stage.host, &commit, &served());
+        for _ in 0..steps {
+            export_ok(new.build.step(&mut stage.host)).must();
+        }
+        stage.host.lift_timeline_freeze_for_test(frozen);
+        let answer = refusal_text(finish(&mut stage.host, &commit, &served(), new));
+        assert_eq!(answer, CHANGED, "{steps}");
+        assert!(exports_events(&mut stage.host).must().is_empty());
+    }
 }
 
 /// The final step reads the mode binding that is current then.
 #[test]
 fn a_mode_migration_between_two_commands_is_the_claims_mode() {
-    let mut host = export_host();
-    let actor = EntityId::new();
-    owned_root(&mut host, actor, 1);
-    let commit = fresh_export_commit(actor, "k-1", EVENTS);
-    let new = pinned(&mut host, &commit, &served());
-    let mut host = migrate_export_host(host);
-    let admitted = export_ok(finish(&mut host, &commit, &served(), new)).must();
-    let current = export_ok(export_binding_digest(host.gateway_mode_binding())).must();
-    assert_eq!(admitted.claim.mode_profile_digest, current);
-    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    for steps in 0..3 {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        let root = owned_root(&mut host, actor, 0);
+        append_many(&mut host, root, actor, LARGE);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let mut new = pinned(&mut host, &commit, &served());
+        for _ in 0..steps {
+            export_ok(new.build.step(&mut host)).must();
+        }
+        let mut host = migrate_export_host(host);
+        let admitted = export_ok(finish(&mut host, &commit, &served(), new)).must();
+        let current = export_ok(export_binding_digest(host.gateway_mode_binding())).must();
+        assert_eq!(admitted.claim.mode_profile_digest, current, "{steps}");
+        assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    }
+}
+
+/// The final step appends under the binding this process attached: a rotation
+/// it did not attach to is the retryable failure.
+#[test]
+fn a_stale_mode_binding_at_the_final_step_appends_nothing() {
+    for steps in 0..3 {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        let root = owned_root(&mut host, actor, 0);
+        append_many(&mut host, root, actor, LARGE);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let mut new = pinned(&mut host, &commit, &served());
+        for _ in 0..steps {
+            export_ok(new.build.step(&mut host)).must();
+        }
+        rotate_export_binding(&mut host);
+        let answer = refusal_text(finish(&mut host, &commit, &served(), new));
+        assert_eq!(answer, "Store(ModeBindingStale)", "{steps}");
+        assert!(exports_events(&mut host).must().is_empty());
+    }
 }
 
 /// A refusal that comes from content is answered only for rows that did not
@@ -617,12 +657,14 @@ mod linux {
     use pos_conformance::{draft_execution_profile_bytes_v1, ExportTimelineFoldV1};
     use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1, Seq, TimelineMeta};
     use pos_runtime::{
-        decode_export_claim_v2, decode_export_replay_records_v1, decode_export_revision_member_v1,
-        encode_export_ensemble_member_v1, encode_export_events_member_v1,
-        encode_export_revision_member_v1, export_ensemble_rows_from_v1, export_event_rows_v1,
-        export_logical_history_v1, export_member_digest_v1, export_member_ref_v1,
-        ExportEnsembleMemberV1, ExportEventsMemberV1, ExportForkPointV1, ExportReadBudgetV1,
-        ExportReplayReleaseV1, ExportSealResultV1, ExportSkipReasonV1, ExportSkippedTimelineV1,
+        decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
+        decode_export_revision_member_v1, encode_export_ensemble_member_v1,
+        encode_export_events_member_v1, encode_export_revision_member_v1,
+        export_ensemble_rows_from_v1, export_event_rows_v1, export_logical_history_v1,
+        export_manifest_digest_v2, export_member_digest_v1, export_member_ref_v1,
+        ExportEnsembleMemberV1, ExportEventsMemberV1, ExportForkPointV1, ExportMemberContentV1,
+        ExportReadBudgetV1, ExportReplayReleaseV1, ExportSealResultV1, ExportSkipReasonV1,
+        ExportSkippedTimelineV1,
     };
 
     use super::super::drivers::folded_new;
@@ -1172,30 +1214,103 @@ mod linux {
             let export_id = export.export_id;
             let page = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
             let listed = (export_id, &page);
+            let local_head = u64::try_from(LARGE).must() + 3;
+            let cut = [(root, head), (fork, head - 1), (results, local_head)];
+            require_claim(&mut host, &commit, &export.claim, cut);
 
             let mut expected = Vec::new();
+            let mut members = Vec::new();
             for (timeline, local_head) in [(root, head), (fork, head - 1)] {
                 let source = ExportDataSourceV1::Timeline(timeline);
                 let stepped = member_of(&mut host, actor, listed, source);
                 let (bytes, sealed) = whole_timeline(&mut host, actor, (timeline, local_head));
                 assert_eq!(stepped, bytes);
                 expected.push(sealed);
+                members.push((source, content_of(&bytes)));
             }
             expected.sort_by_key(|result| result.timeline_id);
             assert_eq!(sealed_results(&mut host, actor), expected);
 
             let source = ExportDataSourceV1::Ensemble(results);
             let stepped = member_of(&mut host, actor, listed, source);
-            let local_head = u64::try_from(LARGE).must() + 3;
             let whole = whole_ensemble(&mut host, actor, (results, local_head));
             assert_eq!(stepped, whole);
+            members.push((source, content_of(&whole)));
 
             assert_eq!(export.claim.revisions.len(), 2);
             for revision in &export.claim.revisions {
                 let source = ExportDataSourceV1::Revision(revision.key);
                 let stepped = member_of(&mut host, actor, listed, source);
-                assert_eq!(stepped, whole_revision(&mut host, actor, &stepped));
+                let whole = whole_revision(&mut host, actor, &stepped);
+                assert_eq!(stepped, whole);
+                members.push((source, content_of(&whole)));
             }
+
+            require_manifest(&mut host, &page, &members);
+        }
+    }
+
+    /// The claim of `commit` over the Timelines of `cut` and their heads.
+    fn require_claim(
+        host: &mut ErasureExecutionHostV1,
+        commit: &ExportCommitV1,
+        claim: &ExportClaimV1,
+        cut: [(TimelineId, u64); 3],
+    ) {
+        let current = export_ok(export_binding_digest(host.gateway_mode_binding())).must();
+        assert_eq!(claim.actor_entity_id, commit.actor);
+        assert_eq!(claim.include, EVERY_CLASS);
+        assert_eq!(claim.consent_ref, commit.consent_ref);
+        assert_eq!(claim.consent_digest, commit.consent_digest);
+        assert_eq!(claim.mode_profile_digest, current);
+        assert_eq!(claim.produced_under_epochs, [NonZeroU64::MIN]);
+        let mut timelines =
+            cut.map(|(timeline, head)| pinned_export_timeline(timeline, head, true));
+        timelines.sort_by_key(|pinned| pinned.timeline_id);
+        assert_eq!(claim.timelines, timelines);
+    }
+
+    /// The manifest of `page` lists each of `members` with the content of the
+    /// bytes read whole, and the records member it names.
+    fn require_manifest(
+        host: &mut ErasureExecutionHostV1,
+        page: &SubjectExportPageV1,
+        members: &[(ExportDataSourceV1, ExportMemberContentV1)],
+    ) {
+        let (actor, export_id) = (page.claim.actor_entity_id, page.export_id);
+        let bytes = export_ok(member_bytes_of(host, actor, export_id, 0)).must();
+        assert_eq!(page.manifest.digest, export_manifest_digest_v2(&bytes));
+        let manifest = decode_export_manifest_v2(&bytes)
+            .map_err(|error| error.to_string())
+            .must();
+        assert_eq!(manifest.export_id, export_id);
+        assert_eq!(manifest.actor_entity_id, actor);
+        assert_eq!(manifest.include, EVERY_CLASS);
+        assert_eq!(manifest.produced_under, page.produced_under);
+        assert_eq!(manifest.members.len(), members.len());
+        for (source, content) in members {
+            let listed = manifest
+                .members
+                .iter()
+                .find(|member| member.row.source == *source)
+                .ok_or("the manifest lists the member")
+                .must();
+            assert_eq!(listed.row.content, Some(*content), "{source:?}");
+        }
+        let records = export_ok(member_bytes_of(
+            host,
+            actor,
+            export_id,
+            page.member_count - 1,
+        ));
+        assert_eq!(manifest.replay_records, Some(content_of(&records.must())));
+    }
+
+    /// The content address and size of member `bytes`.
+    fn content_of(bytes: &[u8]) -> ExportMemberContentV1 {
+        ExportMemberContentV1 {
+            digest: export_member_digest_v1(bytes),
+            byte_size: u64::try_from(bytes.len()).must(),
         }
     }
 
@@ -1278,27 +1393,121 @@ mod linux {
         Ok((steps, entries, records.skipped))
     }
 
-    /// A new Timeline between two fold steps folds the history again, and one
-    /// before the final step changes nothing.
+    /// Before every fold step and before the final step a Timeline is created,
+    /// an unpinned Timeline is frozen and, once, an unpinned revision erased:
+    /// the folds go on and end after the same steps with the same records.
     #[test]
-    fn what_is_added_during_the_fold_changes_no_record() {
+    fn what_is_added_or_erased_beside_the_fold_never_restarts_it() {
         for sqlite in [false, true] {
-            for added in [false, true] {
-                let mut stage = stage(sqlite, LARGE);
+            for changed in [false, true] {
+                let mut stage = stage(sqlite, 2 * LARGE);
                 let (actor, root) = (stage.actor, stage.root);
-                let mut add = |host: &mut ErasureExecutionHostV1,
-                               at: Option<(TimelineId, usize)>| {
-                    if added && at.is_none_or(|(_, step)| step == 2) {
-                        append_many(host, root, actor, 1);
-                        owned_root(host, actor, 0);
-                    }
-                };
-                let folded = folded_with(&mut stage, "k-1", &mut add);
+                let head = u64::try_from(2 * LARGE).must();
+                let fork = stage
+                    .host
+                    .command_sender()
+                    .must()
+                    .fork_timeline(root, Seq::from_u64(head), "f")
+                    .must()
+                    .id();
+                let stranger = EntityId::new();
+                stage.host.assign_test_person_key(stranger).must();
+                let kind = GatewayRevisionKindV1::Preference;
+                let revision = stored_revision(&mut stage.host, kind, stranger);
+                let mut erased = false;
+                let mut disturb =
+                    |host: &mut ErasureExecutionHostV1, _: Option<(TimelineId, usize)>| {
+                        if changed {
+                            let unpinned = owned_root(host, stranger, 1);
+                            append_many(host, root, actor, 1);
+                            host.freeze_timeline_for_test(unpinned);
+                            if !erased {
+                                erase(host, kind, &revision).must();
+                                erased = true;
+                            }
+                        }
+                    };
+                let folded = folded_with(&mut stage, "k-1", &mut disturb);
                 let (steps, entries, skipped) = export_ok(folded).must();
-                assert_eq!(steps, if added { 3 } else { 2 });
-                assert_eq!(entries, [(root, 2_050)]);
+                assert_eq!(steps, 8, "{changed}");
                 assert_eq!(skipped, []);
+                let mut expected = [(root, head), (fork, head)];
+                expected.sort_unstable();
+                assert_eq!(entries, expected);
             }
+        }
+    }
+
+    /// A build step that passes its command deadline is the deadline failure;
+    /// a fold step that does skips its Timeline and the export succeeds.
+    #[tokio::test]
+    async fn a_step_past_its_command_deadline_ends_the_build_or_skips_the_fold() {
+        let StageV1 {
+            host, actor, root, ..
+        } = stage(false, 1);
+        let executor = executor_of(host);
+        let expiring = executor.with_command_deadline_for_test(Duration::ZERO);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = Arc::new(sealing());
+        let pin = |commit: ExportCommitV1| {
+            let pinning = Arc::clone(&admission);
+            executor.subject_export_command(move |host| Ok(pinned(host, &commit, &pinning)))
+        };
+        let other = fresh_export_commit(actor, "k-0", EVENTS);
+        let late = export_ok(pin(other).await.must()).must();
+        let refused = expiring.run_export_build(late.build, &|| true).await;
+        assert_eq!(
+            refusal_text(refused.map(drop)),
+            "Gateway(StoreExecutorDeadlineExceeded)"
+        );
+
+        let mut new = export_ok(pin(commit).await.must()).must();
+        let built = executor.run_export_build(new.build, &|| true).await;
+        new.build = export_ok(built).must().ok_or("the export is wanted").must();
+        let new = export_ok(expiring.fold_new_export(new, &|| true).await)
+            .must()
+            .ok_or("the export is wanted")
+            .must();
+        drop(expiring);
+        let done = executor
+            .subject_export_command(move |host| {
+                finish_new_export(host, &commit, &admission, new, Instant::now())
+                    .map(|admitted| skipped(host, actor, admitted.export_id))
+            })
+            .await
+            .must();
+        assert_eq!(
+            export_ok(done).must(),
+            [ExportSkippedTimelineV1 {
+                timeline_id: root,
+                reason: ExportSkipReasonV1::PastLimit,
+            }]
+        );
+        executor.shutdown().await.must();
+        drop(executor);
+    }
+
+    /// A freeze or a key step after the last fold step ends the export.
+    #[test]
+    fn a_change_between_the_last_fold_step_and_the_final_step_ends_the_export() {
+        for pend in [false, true] {
+            let mut stage = stage(false, LARGE);
+            let (actor, root) = (stage.actor, stage.root);
+            let mut steps = 0;
+            let mut change = |host: &mut ErasureExecutionHostV1,
+                              at: Option<(TimelineId, usize)>| {
+                if at.is_some() {
+                    steps += 1;
+                } else if pend {
+                    host.pend_test_person_key(actor).must();
+                } else {
+                    host.freeze_timeline_for_test(root);
+                }
+            };
+            let refused = folded_with(&mut stage, "k-1", &mut change).map(drop);
+            assert_eq!(refusal_text(refused), CHANGED, "{pend}");
+            assert_eq!(steps, 2);
+            assert!(exports_events(&mut stage.host).must().is_empty());
         }
     }
 

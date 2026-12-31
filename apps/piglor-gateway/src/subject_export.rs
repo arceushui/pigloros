@@ -457,6 +457,9 @@ impl Gateway {
                 && self.standing_consent(actor, consent_ref).is_some()
         };
         let build = Box::pin(self.store.run_export_build(build, &wanted)).await?;
+        // The member's bytes are held from here to the final command.
+        #[cfg(test)]
+        self.pause_between_steps();
         let permit = self
             .authorize_operation(
                 GatewayOperationV1::READ_EXPORT_MEMBER,
