@@ -5,6 +5,7 @@ Usage:
   epf1_budgets_ci.py prepare --work D --signer F --row-writer F --evaluator D --notices D
   epf1_budgets_ci.py measure --work D --gateway F --signer F
   epf1_budgets_ci.py parity --work D --gateway F --signer F
+  epf1_budgets_ci.py acceptance --work D --gateway F --signer F
 
 ``prepare`` runs before the Gateway is built: it makes throwaway keys and trust
 records, the Air-Gapped bundle closure and a provisional release table in
@@ -14,6 +15,11 @@ lists with ``epf1_budget_tool.py``; the records go to ``<work>/records``.
 ``parity`` installs it again in each mode, prepares the store with
 ``epf1_parity/setup-store.sh``, runs ``epf1_parity_tool.py`` and judges the two
 records in ``<work>/parity-records``; any failure fails the command.
+``acceptance`` installs it again in each mode, prepares the store with
+``epf1_acceptance/setup-store.sh``, sees ``epf1_acceptance_tool.py`` accept the
+host against its own description and refuse an added drop-in, signs throwaway
+successor TPS1 files and runs the tool's negative cases and clean-room client;
+the records go to ``<work>/acceptance-records``.
 
 It installs programs, units and credentials, so it runs only on a throwaway CI
 runner with passwordless sudo. Its values are no release evidence.
@@ -25,15 +31,19 @@ import argparse
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+import epf1_acceptance_tool as acceptance_tool
 import epf1_budget_tool as tool
 import epf1_parity_tool as parity_tool
 import package_gateway
 import release_table
 from check_epf1_budget_runs import RUNS
+from generate_pmf1_golden_vectors import blake3
 from check_gateway_restore_systemd import SERVE_UNITS, UNIT, Gateway, logged, reset_host, said
 from check_resident_keys_systemd import (
     BINARY,
@@ -54,6 +64,9 @@ from check_resident_keys_systemd import (
 
 LISTS = ROOT / "scripts/epf1_budgets"
 PARITY_PROGRAM = ROOT / "scripts/epf1_parity_tool.py"
+ACCEPTANCE_PROGRAM = ROOT / "scripts/epf1_acceptance_tool.py"
+# How long the short successor lives, past the margin of the host's mode.
+EXPIRY_SECONDS = 90
 WORKLOADS = ("live", "replay", "deterministic")
 MODES = ("local", "air-gapped")
 # The first line of each dossier of the provisional table.
@@ -364,6 +377,106 @@ def parity(options: argparse.Namespace) -> None:
     check(not any(statuses) and judged.returncode == 0, "the release parity program did not pass")
 
 
+def check_approval(host: Gateway, records: Path) -> None:
+    """The host is accepted against its own description, and an added drop-in refused."""
+    approved = records / f"approved-{host.mode}.json"
+    program = ["sudo", PYTHON, str(ACCEPTANCE_PROGRAM)]
+    # The Air-Gapped network facts are read from inside the running service.
+    host.start()
+    command = [*program, "describe", "--mode", host.mode, "--out", str(approved)]
+    subprocess.run(command, check=True, timeout=RUN_TIMEOUT)
+    command = [*program, "check", "--approved", str(approved)]
+    check(
+        subprocess.run(command, timeout=RUN_TIMEOUT).returncode == 0,
+        "the host was not accepted against its own description",
+    )
+    added = f"{UNITS}/{UNIT}.d/zz-unapproved.conf"
+    source = records.parent / f"unapproved-{host.mode}.conf"
+    source.write_text("[Service]\nNice=5\n", encoding="ascii")
+    root("install", "-m", "0644", str(source), added)
+    root("systemctl", "daemon-reload")
+    done = subprocess.run(command, capture_output=True, text=True, timeout=RUN_TIMEOUT)
+    print(done.stdout, end="", flush=True)
+    root("rm", added)
+    root("systemctl", "daemon-reload")
+    check(
+        done.returncode == 1 and f"unit file {added}: on this host" in done.stdout,
+        "an added drop-in was not refused by its name",
+    )
+    host.stop()
+
+
+def sign_successors(signer: str, keys_of: Path, table: Path, mode: str, directory: Path) -> Path:
+    """Throwaway successors of the genesis TPS1, signed with the job's operator key.
+
+    Returns the inputs file of the acceptance tool. A release host is given
+    successors that were signed elsewhere.
+    """
+    live = blake3((table / f"live-{mode}.epf1").read_bytes()).hex()
+    margin = acceptance_tool.DRIFT_MARGIN[mode]
+
+    def sign(name: str, seconds: int, *revoked: str) -> str:
+        valid = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds))
+        command = [signer, "trust-snapshot", "--operator-key", str(keys_of / "operator.seed")]
+        command += ["--policy-id", "pigloros-local", "--epoch", "2"]
+        command += ["--previous", str(keys_of / "genesis.tps1"), "--valid-through", valid]
+        command += [*revoked, "--out", str(directory / f"{name}.tps1")]
+        subprocess.run(command, check=True, timeout=RUN_TIMEOUT)
+        return valid
+
+    sign("revoked", 30 * 86400, "--revoked-artifact", live)
+    sign("stale", 30 * 86400)
+    valid_through = sign("expired", margin + EXPIRY_SECONDS)
+    inputs = {name: {"file": f"{name}.tps1"} for name in ("revoked", "stale", "expired")}
+    inputs["expired"]["valid_through"] = valid_through
+    target = directory / "successors.json"
+    target.write_text(
+        json.dumps({"format": acceptance_tool.FORMAT, **inputs}), encoding="utf-8"
+    )
+    return target
+
+
+def other_closure(closure: Path, target: Path) -> Path:
+    """A whole closure with another manifest than the one the table's records name."""
+    shutil.copytree(closure, target)
+    (target / package_gateway.MANIFEST).unlink()
+    (target / package_gateway.CLOSURE_SBOM).unlink()
+    package_gateway.write_manifest(target, "0.0.1")
+    return target
+
+
+def acceptance(options: argparse.Namespace) -> None:
+    with installed_builds(options, "acceptance-records", "acceptance-shim") as built:
+        work, signer, trust, records, shim, hosts = built
+        statuses = []
+        for host in hosts:
+            directory = work / f"acceptance-{host.mode}"
+            directory.mkdir()
+            prepared = prepare_store(
+                host, signer, directory, shim, trust,
+                ROOT / "scripts/epf1_acceptance/setup-store.sh",
+                Path(f"/root/acceptance-prepared-{host.mode}"),
+            )
+            plan, row = parity_tool.plans_of(host.mode)["replay"]
+            start_registered(host, plan["rows"][str(row)]["drop_ins"])
+            check_approval(host, records)
+            command = ["sudo", PYTHON, str(ACCEPTANCE_PROGRAM), "run", "--mode", host.mode]
+            command += ["--prepared", str(prepared), "--records", str(records)]
+            command += ["--replace-store", "--origin", "ci"]
+            if host.mode == "air-gapped":
+                other = other_closure(work / "closure", directory / "closure-other")
+                command += ["--closure-other", str(other)]
+            # Signed last: the short successor's time is already running.
+            successors = sign_successors(
+                signer, work / host.mode, work / "table", host.mode, directory
+            )
+            command += ["--successors", str(successors)]
+            done = subprocess.run(command, timeout=RUN_TIMEOUT)
+            print(f"acceptance {host.mode}: exit {done.returncode}", flush=True)
+            statuses.append(done.returncode)
+    check(not any(statuses), "the release acceptance cases did not pass")
+
+
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -373,6 +486,7 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     for command, purpose in (
         ("measure", "install the build and run every row"),
         ("parity", "install the build and run the release parity program"),
+        ("acceptance", "install the build and run the release acceptance cases"),
     ):
         after = commands.add_parser(command, help=purpose)
         for name in ("--work", "--gateway", "--signer"):
@@ -386,8 +500,10 @@ def main(arguments: list[str]) -> None:
         prepare(options)
     elif options.command == "measure":
         measure(options)
-    else:
+    elif options.command == "parity":
         parity(options)
+    else:
+        acceptance(options)
 
 
 if __name__ == "__main__":

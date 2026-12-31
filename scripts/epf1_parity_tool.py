@@ -417,7 +417,10 @@ class ListRun:
             raise tool.RunFailed(f"{step['id']}: the Timeline holds no payload to erase")
 
     def check_export(self, step: dict) -> None:
-        """Before the erasure the export holds what is later searched for."""
+        """A check of the export members that the steps before have read."""
+        if step["check"] == "exported-names-plugin":
+            self.check_plugin(step)
+            return
         if step["check"] != "exported-holds-erased":
             raise tool.RunFailed(f"{step['id']}: unknown check")
         missing = sum(
@@ -426,6 +429,18 @@ class ListRun:
         if not self.erased or missing:
             raise tool.RunFailed(
                 f"{step['id']}: no member of the export holds {missing} of the payloads"
+            )
+
+    def check_plugin(self, step: dict) -> None:
+        """Every record that a Replay reads lists Plugins, the step's one among them."""
+        versions = [
+            tool.cbor_item(entry[2], maps=True)[0].get("plugin_versions")
+            for member in self.exported
+            for entry in tool.exp1_entries(member)
+        ]
+        if not versions or not all(step["plugin"] in (each or {}) for each in versions):
+            raise tool.RunFailed(
+                f"{step['id']}: the export's records do not all name the Plugin {step['plugin']!r}"
             )
 
 

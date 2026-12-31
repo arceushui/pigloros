@@ -422,8 +422,11 @@ def resolve(document, pointer: str):
     return value
 
 
-def cbor_item(data: bytes, at: int = 0):
-    """Decode the CBOR item at `at`: the subset an `EXP1` member or an EPF1 record uses."""
+def cbor_item(data: bytes, at: int = 0, *, maps: bool = False):
+    """Decode the CBOR item at `at`: the subset an `EXP1` member or an EPF1 record uses.
+
+    With ``maps``, also maps: a `ReproManifestV1` is one.
+    """
     major, info = data[at] >> 5, data[at] & 31
     at += 1
     if info >= 28:
@@ -439,9 +442,15 @@ def cbor_item(data: bytes, at: int = 0):
     if major == 4:
         items = []
         for _ in range(argument):
-            item, at = cbor_item(data, at)
+            item, at = cbor_item(data, at, maps=maps)
             items.append(item)
         return items, at
+    if major == 5 and maps:
+        pairs = {}
+        for _ in range(argument):
+            key, at = cbor_item(data, at, maps=maps)
+            pairs[key], at = cbor_item(data, at, maps=maps)
+        return pairs, at
     if major == 7 and argument in (20, 21, 22):
         return (False, True, None)[argument - 20], at
     raise RunFailed("unsupported CBOR")
@@ -453,12 +462,17 @@ def ulid_text(identifier: bytes) -> str:
     return "".join(alphabet[number >> shift & 31] for shift in range(125, -1, -5))
 
 
+def exp1_entries(member: bytes) -> list:
+    """The Timeline entries of an `EXP1` member; none for any other member."""
+    if not member.startswith(b"\x86\x64EXP1"):
+        return []
+    record, _ = cbor_item(member)
+    return record[4]
+
+
 def replay_records(member: bytes) -> dict[str, int]:
     """The `event_count` of each Timeline, if `member` is an `EXP1` member."""
-    if not member.startswith(b"\x86\x64EXP1"):
-        return {}
-    record, _ = cbor_item(member)
-    return {ulid_text(entry[0]): entry[1] for entry in record[4]}
+    return {ulid_text(entry[0]): entry[1] for entry in exp1_entries(member)}
 
 
 def complete_ticks(kind: str, document: dict) -> int:

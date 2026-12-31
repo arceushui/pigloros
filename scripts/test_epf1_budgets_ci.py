@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -316,6 +317,172 @@ class SetupTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "did not pass"):
                     self.parity(exits=exits, judged=judged)
 
+    def acceptance(self, *, exits=(0, 0)) -> list[list]:
+        """Run the ``acceptance`` command with every host action stubbed; return its programs."""
+        work = self.base / "work"
+        work.mkdir()
+        (work / "trust.json").write_text(json.dumps(dict.fromkeys(ci.MODES, {})))
+        commands: list[list] = []
+        self.order: list[str] = []
+        self.signed: list[tuple] = []
+
+        def run(command, **_):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, exits[len(commands) - 1])
+
+        def sign(signer, keys_of, table, mode, directory):
+            self.order.append(f"sign {mode}")
+            self.signed.append((keys_of, table, directory))
+            return directory / "successors.json"
+
+        arguments = ["acceptance", "--work", str(work), "--gateway", "g", "--signer", "s"]
+        with (
+            mock.patch.dict(os.environ, {"CI": "true"}),
+            mock.patch.object(ci, "install"),
+            mock.patch.object(ci, "root"),
+            mock.patch.object(ci, "prepare_store", lambda *each: each[-1]),
+            mock.patch.object(
+                ci, "start_registered", lambda host, _: self.order.append(f"register {host.mode}")
+            ),
+            mock.patch.object(
+                ci, "check_approval", lambda host, _: self.order.append(f"approve {host.mode}")
+            ),
+            mock.patch.object(ci, "other_closure", lambda _, target: target),
+            mock.patch.object(ci, "sign_successors", sign),
+            mock.patch.object(ci, "Gateway", lambda mode, actor: mock.Mock(mode=mode)),
+            mock.patch.object(ci.subprocess, "run", run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ci.main(arguments)
+        return commands
+
+    def test_the_acceptance_cases_run_in_both_modes(self) -> None:
+        local, air_gapped = self.acceptance()
+        program = str(ROOT / "scripts/epf1_acceptance_tool.py")
+        work = (self.base / "work").resolve()
+        for mode, command in zip(ci.MODES, (local, air_gapped)):
+            self.assertEqual(["sudo", ci.PYTHON, program, "run", "--mode", mode], command[:6])
+            self.assertEqual(
+                f"/root/acceptance-prepared-{mode}", command[command.index("--prepared") + 1]
+            )
+            self.assertEqual("ci", command[command.index("--origin") + 1])
+            self.assertEqual(
+                str(work / f"acceptance-{mode}/successors.json"),
+                command[command.index("--successors") + 1],
+            )
+        self.assertNotIn("--closure-other", local)
+        self.assertEqual(
+            str(work / "acceptance-air-gapped/closure-other"),
+            air_gapped[air_gapped.index("--closure-other") + 1],
+        )
+        self.assertEqual(
+            [f"{step} {mode}" for mode in ci.MODES for step in ("register", "approve", "sign")],
+            self.order,
+        )
+        self.assertEqual((work / "local", work / "table"), self.signed[0][:2])
+
+    def test_any_acceptance_failure_fails_the_command(self) -> None:
+        for exits in ((1, 0), (0, 2)):
+            with self.subTest(exits):
+                shutil.rmtree(self.base / "work", ignore_errors=True)
+                with self.assertRaisesRegex(AssertionError, "did not pass"):
+                    self.acceptance(exits=exits)
+
+    def approval(self, *, described=0, accepted=0, refused=1, named=True) -> list[tuple]:
+        commands: list[tuple] = []
+        records = self.base / "records"
+        records.mkdir(exist_ok=True)
+        added = f"{ci.UNITS}/{ci.UNIT}.d/zz-unapproved.conf"
+        codes = [described, accepted, refused]
+
+        def run(command, check=False, **_):
+            commands.append(("run", *command))
+            code = codes.pop(0)
+            if check and code:
+                raise subprocess.CalledProcessError(code, command)
+            line = f"unit file {added}: on this host, not in the approved record\n"
+            return subprocess.CompletedProcess(command, code, line if named else "other\n", "")
+
+        host = mock.Mock(mode="local")
+        with (
+            mock.patch.object(ci, "root", lambda *each: commands.append(each)),
+            mock.patch.object(ci.subprocess, "run", run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ci.check_approval(host, records)
+        host.start.assert_called_once_with()
+        host.stop.assert_called_once_with()
+        return commands
+
+    def test_the_host_is_described_accepted_and_refused_with_an_added_drop_in(self) -> None:
+        commands = self.approval()
+        words = [each[4] if each[0] == "run" else each[0] for each in commands]
+        self.assertEqual(
+            ["describe", "check", "install", "systemctl", "check", "rm", "systemctl"], words
+        )
+        self.assertEqual(commands[2][-1], commands[5][-1])
+
+    def test_a_host_that_is_not_accepted_or_not_refused_fails(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.approval(described=1)
+        with self.assertRaisesRegex(AssertionError, "was not accepted"):
+            self.approval(accepted=1)
+        for changes in ({"refused": 0}, {"refused": 2}, {"named": False}):
+            with self.subTest(changes):
+                with self.assertRaisesRegex(AssertionError, "was not refused by its name"):
+                    self.approval(**changes)
+
+    def test_the_successors_revoke_the_live_record_of_the_mode(self) -> None:
+        table = self.base / "table"
+        table.mkdir()
+        signer = self.base / "signer"
+        signer.write_text(
+            "#!/usr/bin/env bash\n"
+            'out=${!#}\nprintf "%s\\n" "$@" >"${out}"\n'
+        )
+        signer.chmod(0o755)
+        for mode, margin in (("local", 0), ("air-gapped", 86400)):
+            (table / f"live-{mode}.epf1").write_bytes(mode.encode())
+            directory = self.base / mode
+            directory.mkdir()
+            before = time.time()
+            path = ci.sign_successors(str(signer), self.base / "keys", table, mode, directory)
+            found = ci.acceptance_tool.read_successors(path)
+            signed = {
+                name: found[name].read_text().splitlines()
+                for name in ("revoked", "stale", "expired")
+            }
+            with self.subTest(mode):
+                for name, arguments in signed.items():
+                    self.assertEqual("trust-snapshot", arguments[0])
+                    self.assertEqual("2", arguments[arguments.index("--epoch") + 1])
+                    self.assertEqual(
+                        str(self.base / "keys/genesis.tps1"),
+                        arguments[arguments.index("--previous") + 1],
+                    )
+                    self.assertEqual(name == "revoked", "--revoked-artifact" in arguments)
+                revoked = signed["revoked"]
+                self.assertEqual(
+                    ci.blake3(mode.encode()).hex(),
+                    revoked[revoked.index("--revoked-artifact") + 1],
+                )
+                left = found["valid_through"] - margin - before
+                self.assertTrue(ci.EXPIRY_SECONDS - 2 <= left <= ci.EXPIRY_SECONDS + 10, left)
+
+    def test_the_other_closure_is_whole_and_has_another_manifest(self) -> None:
+        closure = self.base / "closure"
+        (closure / "policy").mkdir(parents=True)
+        (closure / "policy/one.md").write_text("one")
+        ci.package_gateway.write_manifest(closure, ci.CLOSURE_VERSION)
+        other = ci.other_closure(closure, self.base / "other")
+        manifests = [
+            json.loads((folder / "manifest.json").read_text()) for folder in (closure, other)
+        ]
+        self.assertNotEqual(manifests[0]["bundle_version"], manifests[1]["bundle_version"])
+        self.assertEqual(
+            *[[each["path"] for each in manifest["files"]] for manifest in manifests]
+        )
+
     def test_it_runs_only_on_a_ci_runner_and_outside_the_source_tree(self) -> None:
         arguments = ["prepare", "--work", str(ROOT / "work"), "--signer", "s"]
         arguments += ["--row-writer", "w", "--evaluator", "e", "--notices", "n"]
@@ -380,11 +547,30 @@ class WorkflowTests(unittest.TestCase):
             for name in ci.parity_tool.LISTS
         )
         self.assertGreater(parity["timeout-minutes"] * 60, longest / 1000)
-        # Both steps at their limits leave the job its builds, so it is not cancelled.
-        measure = self.steps["Run every row in Local and Air-Gapped mode"]
-        spent = measure["timeout-minutes"] + parity["timeout-minutes"]
+
+    def test_the_acceptance_cases_run_after_a_failed_measurement_and_are_uploaded(self) -> None:
+        acceptance = self.steps["Run the release acceptance cases in Local and Air-Gapped mode"]
+        self.assertEqual(self.JUDGED, acceptance["if"])
+        self.assertEqual(
+            ["python3", "scripts/epf1_budgets_ci.py", "acceptance", "--work",
+             "${RUNNER_TEMP}/epf1"],
+            shlex.split(acceptance["run"])[:5],
+        )
+        uploaded = self.steps["Upload the run records"]["with"]["path"].split()
+        self.assertIn("acceptance-records", " ".join(uploaded))
+        # The step outlasts the short successor of both modes.
+        self.assertGreater(acceptance["timeout-minutes"] * 60, 2 * ci.EXPIRY_SECONDS)
+
+    def test_the_steps_at_their_limits_leave_the_job_its_builds(self) -> None:
+        # So that it is not cancelled, which would lose the records.
+        names = (
+            "Run every row in Local and Air-Gapped mode",
+            "Run the release parity program in Local and Air-Gapped mode",
+            "Run the release acceptance cases in Local and Air-Gapped mode",
+        )
+        spent = sum(self.steps[name]["timeout-minutes"] for name in names)
         self.assertEqual(60, self.job["timeout-minutes"])
-        self.assertLessEqual(spent, self.job["timeout-minutes"] - 25)
+        self.assertLessEqual(spent, self.job["timeout-minutes"] - 15)
 
     def test_a_measure_step_that_hangs_still_leaves_time_to_judge_and_upload(self) -> None:
         # A job that times out is cancelled, which skips both steps and loses the records.

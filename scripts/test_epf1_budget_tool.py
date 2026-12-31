@@ -711,6 +711,11 @@ class ReplayTests(Fixture):
             with self.subTest(data), self.assertRaisesRegex(tool.RunFailed, "CBOR"):
                 tool.cbor_item(data)
         self.assertEqual(([None, True, 300], 6), tool.cbor_item(b"\x83\xf6\xf5\x19\x01\x2c"))
+        # A map is decoded only where one is asked for, at any depth.
+        nested = b"\x81\xa1\x61a\xa0"
+        self.assertEqual(([{"a": {}}], 5), tool.cbor_item(nested, maps=True))
+        with self.assertRaisesRegex(tool.RunFailed, "CBOR"):
+            tool.cbor_item(nested)
 
 
 class ListTests(unittest.TestCase):

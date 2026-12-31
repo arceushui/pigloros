@@ -161,6 +161,22 @@
       }
     },
     {
+      "id": "export-members",
+      "method": "GET",
+      "path": "/v1/me/exports/${export}/members/${index}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "for_each_index": "member_count",
+      "collect": "exported"
+    },
+    {
+      "id": "export-names-world-plugin",
+      "check": "exported-names-plugin",
+      "plugin": "world"
+    },
+    {
       "id": "replay",
       "method": "POST",
       "path": "/v1/replays",

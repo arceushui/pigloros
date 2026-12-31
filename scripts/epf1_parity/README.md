@@ -9,7 +9,7 @@ and is not part of the release binary.
 | List | Rows | What it does and requires |
 | --- | --- | --- |
 | `fork.json` | 5, 6 | One Fork and one ensemble with an adversarial condition, 3 Ticks each. Their content must equal `expected.json`. |
-| `replay.json` | 3, 4 | One export and one `replay-v1` Replay that ends `complete`, `verified-exact` and `exact`. |
+| `replay.json` | 3, 4 | One export whose records name the World Plugin, and one `replay-v1` Replay of it that ends `complete`, `verified-exact` and `exact`. |
 | `erasure.json` | 3, 4 | An export and a finished Replay, then the erasure of the person's data. |
 
 Each Fork, ensemble and Replay must report the digest of the row's EPF1.
@@ -23,6 +23,11 @@ state, last committed Tick and failure, and `replay_claim`. Equal content is rec
 `complete` fails its step and records no verdict. A Tick is one group of the three area Events in list
 order. The schema versions are read from a copy of the store after the stop, because
 `listEvents` does not state them. The program attests no trust, revocation or closure.
+
+**Replay.** Every member of the export is read, and every record in its `EXP1` member must have a
+`plugin_versions` list that names the World Plugin, `world`: ADR-142 Amendment 2 section 12 asks
+that "an export made by the deployed binary has a `plugin_versions` list that isn't empty and
+names the World Plugin, and its Replay is `verified-exact`".
 
 **Erasure.** In this order, and any other answer fails:
 

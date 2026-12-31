@@ -51,6 +51,37 @@ def text(value: str) -> bytes:
     return bytes([0x60 + len(value)]) + value.encode()
 
 
+def cbor(value: object) -> bytes:
+    """The CBOR of an export member: the items that the program decodes."""
+
+    def head(major: int, argument: int) -> bytes:
+        if argument < 24:
+            return bytes([major << 5 | argument])
+        return bytes([major << 5 | 25]) + argument.to_bytes(2, "big")
+
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, int):
+        return head(0, value)
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, dict):
+        pairs = b"".join(cbor(key) + cbor(each) for key, each in value.items())
+        return head(5, len(value)) + pairs
+    return head(4, len(value)) + b"".join(map(cbor, value))
+
+
+def replay_inputs(*plugins: dict) -> bytes:
+    """An `EXP1` member with one record for each of these `plugin_versions`."""
+    records = [
+        {"format_version": 1, "input_digest": [7, 300], "plugin_versions": each} for each in plugins
+    ]
+    entries = [[bytes(16), 3, cbor(record), 0, bytes(32)] for record in records]
+    return cbor(["EXP1", 1, bytes(16), None, entries, []])
+
+
 def signal(dimension: str, value: float) -> bytes:
     """The canonical CBOR of one area Event: every value here fits a half float."""
     half = struct.pack(">e", value)
@@ -256,7 +287,7 @@ class ParityGateway:
         if parts[-2] == "members":
             name = "member-after" if self.erased else "member"
             if parts[-1] == "0":
-                return name, 200, b"manifest"
+                return name, 200, replay_inputs({"world": "1.0.0"})
             if self.erased:
                 return name, *problem(403, "deleted")
             return name, 200, b"".join(bytes.fromhex(e["payload_hex"]) for e in self.factual)
@@ -963,6 +994,19 @@ class ContentTests(Fixture):
                 with self.subTest(route=route, key=key):
                     change = replace(execution_profile={**served, key: value})
                     self.assert_fails(name, "the execution profile is", {route: change})
+
+    def test_an_export_whose_records_do_not_all_name_the_world_plugin(self) -> None:
+        world = {"world": "1.0.0"}
+        for member in (
+            replay_inputs({}),
+            replay_inputs({"society": "1.0.0"}),
+            replay_inputs(world, {}),
+            replay_inputs(),
+            b"no records",
+        ):
+            with self.subTest(member):
+                message = "export-names-world-plugin: the export's records do not all name"
+                self.assert_fails("replay", message, {"member": answer(200, member)})
 
     def test_a_replay_that_is_not_verified_exact(self) -> None:
         for pointer, values in (
