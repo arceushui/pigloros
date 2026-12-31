@@ -581,9 +581,10 @@ manifests fails instead of being fetched by `cargo-binstall`.
 [`scripts/install-pinned-tool.sh`](scripts/install-pinned-tool.sh) installs
 these three from a release URL and SHA-256 written in the script. To update one:
 
-1. Find the new release: `cargo-fuzz` publishes its own; the other two publish
-   no binaries, so use
-   [QuickInstall](https://github.com/cargo-bins/cargo-quickinstall/releases).
+1. Find the new release. `cargo-fuzz` publishes its own binaries. The other two
+   come from
+   [QuickInstall](https://github.com/cargo-bins/cargo-quickinstall/releases);
+   prefer an upstream binary if one is published.
 2. Read the SHA-256 of the x86_64 Linux archive, and compare it with a download
    of the archive:
    `gh release view TAG --repo OWNER/REPO --json assets --jq '.assets[] | .name + " " + .digest'`.
