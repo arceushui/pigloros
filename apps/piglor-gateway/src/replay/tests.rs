@@ -118,6 +118,13 @@ struct Lab {
     deployment: Deployment,
 }
 
+/// The served limits, with times that a slow runner does not meet.
+const UNHURRIED: ExportLimitsV1 = ExportLimitsV1 {
+    build_budget: Duration::from_mins(1),
+    replay_time: Duration::from_mins(1),
+    ..ExportLimitsV1::SERVED
+};
+
 /// The Memory store and a `SQLite` store in `directory`.
 fn stores(directory: &tempfile::TempDir) -> [StoreConfig; 2] {
     let path = store_path(directory).must();
@@ -178,7 +185,7 @@ impl Lab {
         let commit = fresh_export_commit(self.actor, "e-1", EVENTS);
         let admission = ExportAdmissionV1 {
             release: Some(self.release.release.clone()),
-            ..export_admission_of(ExportLimitsV1::SERVED)
+            ..export_admission_of(UNHURRIED)
         };
         let export =
             commit_subject_export(&mut self.host, &commit, &admission, Instant::now()).must();
@@ -241,7 +248,7 @@ impl Lab {
             quota: &self.quota,
             timelines: &self.timelines,
         };
-        let limits = (ExportKeepV1::Nothing, &ExportLimitsV1::SERVED);
+        let limits = (ExportKeepV1::Nothing, &UNHURRIED);
         let built = pin_replay_export(&mut self.host, query, limits, Instant::now())
             .and_then(|(stored, mut build)| {
                 while !build.step(&mut self.host)? {}
@@ -1223,6 +1230,8 @@ enum PauseV1 {
     Pinned,
     Built,
     Checked,
+    /// A fold step left more to fold.
+    Between,
     /// The history is folded and its result not yet taken.
     Finish,
     Folded,
@@ -1251,8 +1260,12 @@ fn paused_attempt(
     let pinned = pin_replay_run(host, run, Instant::now()).ok();
     let (stored, mut build) = pinned.ok_or("the export is pinned").must();
     pause(host, PauseV1::Pinned);
-    if build.step(host).is_err() {
-        return ReplayStepV1::Retry;
+    loop {
+        match build.step(host) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => return ReplayStepV1::Retry,
+        }
     }
     pause(host, PauseV1::Built);
     let pending = match check_replay(host, run, (stored, build)) {
@@ -1265,6 +1278,9 @@ fn paused_attempt(
                         let Ok(state) = replay_fold_step(host, &open, fold) else {
                             return ReplayStepV1::Retry;
                         };
+                        if matches!(state, ReplayHistoryStateV1::Folding(_)) {
+                            pause(host, PauseV1::Between);
+                        }
                         state
                     }
                     ReplayHistoryStateV1::Ready(fold) => {
@@ -1346,6 +1362,49 @@ fn a_freeze_met_by_the_fold_is_never_recorded_on_both_stores() {
             lab.host.lift_timeline_freeze_for_test(root);
             assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
         }
+    }
+}
+
+/// Section 6: a freeze of an ancestor met by a later fold step records
+/// nothing; one lifted before that step changes nothing, and the stepped
+/// result is the one of one command.
+#[test]
+fn a_freeze_between_two_fold_steps_is_met_or_changes_nothing_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let root = owned_root(&mut lab.host, lab.actor, 1);
+        let payload = CanonicalBytes::from_vec(vec![1]);
+        let draft = EventDraft::new(lab.actor, Kind::new("note"), payload);
+        for chunk in vec![draft; 2_049].chunks(512) {
+            let mut commands = lab.host.command_sender().must();
+            commands.append(root, chunk).must();
+        }
+        let fork = lab.fork(root, 2_050);
+        let request = lab.exported(fork);
+        let release = lab.release.release.clone();
+        let id = lab.admit(request, release).must();
+        let mut run = lab.run_of(id);
+        run.limits = UNHURRIED;
+        let one_command = verify(&mut lab.host, &run);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        let met = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Between {
+                host.freeze_timeline_for_test(root);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust.clone(), met);
+        assert_eq!(step, ReplayStepV1::Retry);
+        lab.host.lift_timeline_freeze_for_test(root);
+        let unmet = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+            if pause == PauseV1::Between {
+                host.freeze_timeline_for_test(root);
+                host.lift_timeline_freeze_for_test(root);
+            }
+        };
+        let step = paused_attempt(&mut lab.host, &run, trust, unmet);
+        assert_eq!(recorded(&step), "VerifiedExact");
+        assert_eq!(one_command.map(ReplayStepV1::Recorded), Ok(step));
     }
 }
 

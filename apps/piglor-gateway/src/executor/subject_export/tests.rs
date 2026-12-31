@@ -3175,7 +3175,7 @@ const ENSEMBLE_ONLY: ExportIncludeV1 = ExportIncludeV1 {
     revisions: false,
     ensemble: true,
 };
-const EVERY_CLASS: ExportIncludeV1 = ExportIncludeV1 {
+pub(super) const EVERY_CLASS: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: true,
     ensemble: true,

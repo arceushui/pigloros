@@ -172,6 +172,112 @@ fn apply(stage: &mut StageV1, change: ChangeV1) {
     }
 }
 
+/// Each read call counts toward a step's share, so Timelines without Events
+/// do not make one command of many fenced reads.
+#[test]
+fn a_step_holds_at_most_64_read_calls() {
+    let mut stage = stage(false, 1);
+    for _ in 0..129 {
+        owned_root(&mut stage.host, stage.actor, 0);
+    }
+    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let mut new = pinned(&mut stage.host, &commit, &served());
+    let mut steps = 1;
+    while !export_ok(new.build.step(&mut stage.host)).must() {
+        steps += 1;
+    }
+    assert_eq!(steps, 3);
+    let admitted = export_ok(finish(&mut stage.host, &commit, &served(), new)).must();
+    assert_eq!(admitted.claim.timelines.len(), 130);
+}
+
+/// The epochs of a Timeline whose commits span a mode migration and more than
+/// one read call are all claimed.
+#[test]
+fn a_mode_migration_inside_a_long_timeline_is_claimed_with_both_epochs() {
+    for sqlite in [false, true] {
+        let StageV1 {
+            host,
+            actor,
+            root,
+            _directory,
+            ..
+        } = stage(sqlite, 300);
+        let mut host = migrate_export_host(host);
+        append_many(&mut host, root, actor, 300);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admitted = export_ok(admit_export(&mut host, &commit, &served())).must();
+        let epochs: Vec<u64> = admitted
+            .claim
+            .produced_under_epochs
+            .iter()
+            .map(|epoch| epoch.get())
+            .collect();
+        assert_eq!(epochs, [1, 2]);
+    }
+}
+
+/// A page of `export_id`, with `change` made after `steps` of its build steps.
+fn page_read(
+    stage: &mut StageV1,
+    export_id: EventId,
+    steps: usize,
+    change: impl FnOnce(&mut StageV1),
+) -> ExportResult<SubjectExportPageV1> {
+    let read = ExportPageReadV1 {
+        export_id,
+        principal_id: PRINCIPAL,
+        actor: stage.actor,
+        cursor: None,
+    };
+    let limits = ExportLimitsV1::SERVED;
+    let pin = pin_export_page(&mut stage.host, &read, &limits, Instant::now());
+    let (stored, mut build) = export_ok(pin).must();
+    for _ in 0..steps {
+        export_ok(build.step(&mut stage.host)).must();
+    }
+    change(stage);
+    while !build.step(&mut stage.host)? {}
+    finish_export_page(&mut stage.host, &read, &stored, build)
+}
+
+/// A stage with an export of its Timeline and revision.
+fn exported_stage() -> (StageV1, EventId) {
+    let mut stage = stage(false, LARGE);
+    let commit = fresh_export_commit(stage.actor, "k-1", BOTH);
+    let admitted = export_ok(admit_export(&mut stage.host, &commit, &served())).must();
+    (stage, admitted.export_id)
+}
+
+#[test]
+fn what_is_added_between_the_commands_of_a_read_changes_no_page() {
+    let (mut stage, export_id) = exported_stage();
+    let before = export_ok(page_read(&mut stage, export_id, 0, |_| {})).must();
+    for steps in 0..3 {
+        let page = page_read(&mut stage, export_id, steps, |stage| {
+            append_many(&mut stage.host, stage.root, stage.actor, 1);
+            owned_root(&mut stage.host, stage.actor, 1);
+            stored_revision(
+                &mut stage.host,
+                GatewayRevisionKindV1::OptionSpec,
+                stage.actor,
+            );
+        });
+        assert_eq!(export_ok(page).must(), before, "{steps}");
+    }
+}
+
+#[test]
+fn a_pinned_row_that_changes_between_the_commands_of_a_read_ends_it() {
+    for change in [ChangeV1::Freeze, ChangeV1::EraseRevision, ChangeV1::PendKey] {
+        for steps in 0..3 {
+            let (mut stage, export_id) = exported_stage();
+            let page = page_read(&mut stage, export_id, steps, |stage| apply(stage, change));
+            assert_eq!(refusal_text(page), CHANGED, "{change:?} {steps}");
+        }
+    }
+}
+
 /// The answer of a build that `change` reaches after `steps` of its build
 /// steps, and that nothing was appended.
 fn check_a_change(sqlite: bool, change: ChangeV1, steps: usize) {
@@ -408,15 +514,28 @@ mod linux {
         Arc, Mutex,
     };
 
-    use pos_conformance::draft_execution_profile_bytes_v1;
-    use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1, Seq};
+    use std::{future::Future, pin::Pin, task::Poll, time::Duration};
+
+    use pos_conformance::{draft_execution_profile_bytes_v1, ExportTimelineFoldV1};
+    use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1, Seq, TimelineMeta};
     use pos_runtime::{
-        decode_export_replay_records_v1, ExportReplayReleaseV1, ExportSkipReasonV1,
-        ExportSkippedTimelineV1,
+        decode_export_claim_v2, decode_export_replay_records_v1, decode_export_revision_member_v1,
+        encode_export_ensemble_member_v1, encode_export_events_member_v1,
+        encode_export_revision_member_v1, export_ensemble_rows_from_v1, export_event_rows_v1,
+        export_logical_history_v1, export_member_digest_v1, export_member_ref_v1,
+        ExportEnsembleMemberV1, ExportEventsMemberV1, ExportForkPointV1, ExportReadBudgetV1,
+        ExportReplayReleaseV1, ExportSealResultV1, ExportSkipReasonV1, ExportSkippedTimelineV1,
     };
 
     use super::super::drivers::folded_new;
+    use super::super::replay::{
+        export_fold_step, export_loaded_seal, plan_export_fold, world_reducers,
+        ExportFoldProgressV1, ExportFoldV1,
+    };
     use super::*;
+    use crate::executor::subject_export::tests::{
+        recorded_results_root, seed_records, EVERY_CLASS,
+    };
     use crate::executor::{StoreExecutor, READ_CAPACITY};
 
     /// An admission whose export has a seal and Replay records.
@@ -662,5 +781,415 @@ mod linux {
             .map(|entry| (entry.timeline_id, entry.event_count))
             .collect();
         assert_eq!(folded, [(stage.root, 2_050)]);
+    }
+
+    /// An executor over `host`.
+    fn executor_of(host: ErasureExecutionHostV1) -> StoreExecutor {
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        let permit = authority.serving_append_permit().must();
+        StoreExecutor::new_with_harness_host(host, permit).must()
+    }
+
+    /// Poll `future` once, which submits its command: whether it still waits.
+    async fn pending<F: Future>(future: &mut Pin<Box<F>>) -> bool {
+        std::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending()))
+            .await
+    }
+
+    /// A command queued behind a build step is answered before the build
+    /// ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_command_is_answered_between_two_steps_of_a_build() {
+        let StageV1 { host, actor, .. } = stage(false, LARGE);
+        let executor = executor_of(host);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let new = executor
+            .subject_export_command(move |host| Ok(pinned(host, &commit, &served())))
+            .await
+            .must();
+        let new = export_ok(new).must();
+        let steps = AtomicUsize::new(0);
+        let wanted = || {
+            steps.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        // The worker waits at a gate while the commands queue behind it.
+        let (open_first, first_gate) = std::sync::mpsc::channel::<()>();
+        let (open_second, second_gate) = std::sync::mpsc::channel::<()>();
+        let mut first = Box::pin(executor.run_read_step(move |_| first_gate.recv().is_ok()));
+        assert!(pending(&mut first).await);
+        let mut building = Box::pin(executor.run_export_build(new.build, &wanted));
+        assert!(pending(&mut building).await);
+        let mut other = Box::pin(executor.run_read_step(|_| ()));
+        assert!(pending(&mut other).await);
+        let mut second = Box::pin(executor.run_read_step(move |_| second_gate.recv().is_ok()));
+        assert!(pending(&mut second).await);
+        open_first.send(()).must();
+        assert_eq!(first.await, Some(true));
+        assert_eq!(other.await, Some(()));
+        // The second step queues behind the second gate: the build has not
+        // ended.
+        assert!(pending(&mut building).await);
+        open_second.send(()).must();
+        assert_eq!(second.await, Some(true));
+        assert!(export_ok(building.await).must().is_some());
+        assert_eq!(steps.load(Ordering::SeqCst), 2);
+        executor.shutdown().await.must();
+        drop(executor);
+    }
+
+    /// The inherited and own Events of `meta`, each read whole, as a build
+    /// that reads a Timeline twice takes them.
+    fn read_twice(
+        host: &mut ErasureExecutionHostV1,
+        meta: &TimelineMeta,
+        local_head: u64,
+    ) -> (Vec<Event>, Vec<Event>) {
+        let mut budget = ExportReadBudgetV1 {
+            deadline: Instant::now() + Duration::from_mins(1),
+            remaining_read_bytes: u64::MAX,
+        };
+        let fork_seq = meta.fork_point.map_or(0, |(_, seq)| seq.as_u64());
+        let (mut inherited, mut own) = (Vec::new(), Vec::new());
+        while u64::try_from(inherited.len()).must() < fork_seq {
+            let first = u64::try_from(inherited.len()).must() + 1;
+            let mut reads = host.read_sender().must();
+            let page = reads.read_export_inherited_history(meta, first, &mut budget);
+            inherited.extend(page.must());
+        }
+        while u64::try_from(own.len()).must() < local_head {
+            let first = u64::try_from(own.len()).must() + 1;
+            let mut reads = host.read_sender().must();
+            let page = reads.read_export_timeline_member(meta, first, local_head, &mut budget);
+            own.extend(page.must());
+        }
+        (inherited, own)
+    }
+
+    fn meta_of(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> TimelineMeta {
+        host.read_fenced(|reads| reads.timeline(timeline))
+            .must()
+            .ok_or("a stored Timeline")
+            .must()
+            .meta
+    }
+
+    /// The one-call member bytes and seal result of the `events` member of
+    /// `timeline`.
+    fn whole_timeline(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        (timeline, local_head): (TimelineId, u64),
+    ) -> (Vec<u8>, ExportSealResultV1) {
+        let meta = meta_of(host, timeline);
+        let mut ancestry = vec![meta.clone()];
+        if let Some((parent, _)) = meta.fork_point {
+            ancestry.push(meta_of(host, parent));
+        }
+        let (inherited, own) = read_twice(host, &meta, local_head);
+        let member = ExportEventsMemberV1 {
+            timeline_id: timeline,
+            actor_owned: meta.owner == Some(actor),
+            fork: meta.fork_point.map(|(parent, fork_seq)| ExportForkPointV1 {
+                parent,
+                fork_seq: fork_seq.as_u64(),
+            }),
+            rows: export_event_rows_v1(&own, local_head, actor).must(),
+        };
+        let bytes = encode_export_events_member_v1(&member, actor).must();
+        let history = export_logical_history_v1(&meta, inherited, own);
+        let mut reducers = world_reducers().ok().ok_or("no Reducers").must();
+        let projections = &mut reducers.projections;
+        projections.bind_erasure_gate(host.containment_gate());
+        let mut fold = ExportTimelineFoldV1::new(projections, timeline, &history).must();
+        fold.fold(projections, &history, usize::MAX, &mut || true)
+            .must();
+        let result = fold
+            .snapshot(projections, &ancestry, &mut || true)
+            .must()
+            .result(&history, &mut || true)
+            .must();
+        let hidden = export_event_rows_v1(&history, result.event_count, actor)
+            .must()
+            .iter()
+            .any(|row| matches!(row, pos_runtime::ExportEventRowV1::Withheld(_)));
+        let sealed = ExportSealResultV1 {
+            timeline_id: timeline,
+            event_count: result.event_count,
+            hidden,
+            result_digest: result.result_digest,
+            history_digest: result.history_digest,
+        };
+        (bytes, sealed)
+    }
+
+    /// The one-call bytes of the `ensemble` member of the results root `root`.
+    fn whole_ensemble(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        (root, local_head): (TimelineId, u64),
+    ) -> Vec<u8> {
+        let meta = meta_of(host, root);
+        let (_, own) = read_twice(host, &meta, local_head);
+        let rows = export_ensemble_rows_from_v1(&own, 1, &export_disclosed_record).must();
+        let member = ExportEnsembleMemberV1 {
+            timeline_id: root,
+            rows,
+        };
+        encode_export_ensemble_member_v1(&member, actor).must()
+    }
+
+    /// The one-call bytes of the revision member whose stepped bytes are
+    /// `stepped`.
+    fn whole_revision(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        stepped: &[u8],
+    ) -> Vec<u8> {
+        let key = decode_export_revision_member_v1(stepped, actor).must().key;
+        let loaded = read_revisions(host, |port| load_export_revision(port, key));
+        encode_export_revision_member_v1(&loaded.must(), actor).must()
+    }
+
+    /// The bytes of the member of `source`, which the page also addresses.
+    fn member_of(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        (export_id, page): (EventId, &SubjectExportPageV1),
+        source: ExportDataSourceV1,
+    ) -> Vec<u8> {
+        let member_ref = export_member_ref_v1(source);
+        let item = page
+            .members
+            .iter()
+            .find(|item| item.member_ref == member_ref)
+            .ok_or("a member of the source")
+            .must();
+        let bytes = export_ok(member_bytes_of(host, actor, export_id, item.index)).must();
+        let digest = item.content.map(|content| content.digest);
+        assert_eq!(digest, Some(export_member_digest_v1(&bytes)));
+        bytes
+    }
+
+    /// The results the seal of the one export keeps.
+    fn sealed_results(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+    ) -> Vec<ExportSealResultV1> {
+        let claim = exports_events(host).must();
+        let seal_id = decode_export_claim_v2(claim[0].payload.as_slice(), &is_export_results_root)
+            .must()
+            .seal_id
+            .ok_or("a sealed export")
+            .must();
+        let loaded = host
+            .command_sender()
+            .must()
+            .with_export_seals(|port| port.load_export_seal_of(seal_id, actor))
+            .must();
+        export_ok(export_loaded_seal(loaded))
+            .must()
+            .ok_or("a present seal")
+            .must()
+            .results
+    }
+
+    /// Every member of an export built in several steps has the bytes of the
+    /// whole read at once, and every result has the digests of a build that
+    /// reads its Timeline twice.
+    #[test]
+    fn a_stepped_export_has_the_bytes_and_digests_of_a_one_call_build() {
+        for sqlite in [false, true] {
+            let StageV1 {
+                mut host,
+                actor,
+                root,
+                _directory,
+                ..
+            } = stage(sqlite, LARGE);
+            append_many(&mut host, root, EntityId::new(), 1);
+            let head = u64::try_from(LARGE).must() + 1;
+            let fork = host
+                .command_sender()
+                .must()
+                .fork_timeline(root, Seq::from_u64(head), "f")
+                .must()
+                .id();
+            append_many(&mut host, fork, actor, LARGE);
+            let results = recorded_results_root(&mut host, actor);
+            seed_records(&mut host, results);
+            append_many(&mut host, results, actor, LARGE);
+            stored_revision(&mut host, GatewayRevisionKindV1::OptionSpec, actor);
+            let admission = ExportAdmissionV1 {
+                limits: ExportLimitsV1 {
+                    build_budget: Duration::from_mins(1),
+                    replay_time: Duration::from_mins(1),
+                    ..ExportLimitsV1::SERVED
+                },
+                ..sealing()
+            };
+            let commit = fresh_export_commit(actor, "k-1", EVERY_CLASS);
+            let export = export_ok(admit_export(&mut host, &commit, &admission)).must();
+            let export_id = export.export_id;
+            let page = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
+            let listed = (export_id, &page);
+
+            let mut expected = Vec::new();
+            for (timeline, local_head) in [(root, head), (fork, head - 1)] {
+                let source = ExportDataSourceV1::Timeline(timeline);
+                let stepped = member_of(&mut host, actor, listed, source);
+                let (bytes, sealed) = whole_timeline(&mut host, actor, (timeline, local_head));
+                assert_eq!(stepped, bytes);
+                expected.push(sealed);
+            }
+            expected.sort_by_key(|result| result.timeline_id);
+            assert_eq!(sealed_results(&mut host, actor), expected);
+
+            let source = ExportDataSourceV1::Ensemble(results);
+            let stepped = member_of(&mut host, actor, listed, source);
+            let local_head = u64::try_from(LARGE).must() + 3;
+            let whole = whole_ensemble(&mut host, actor, (results, local_head));
+            assert_eq!(stepped, whole);
+
+            assert_eq!(export.claim.revisions.len(), 2);
+            for revision in &export.claim.revisions {
+                let source = ExportDataSourceV1::Revision(revision.key);
+                let stepped = member_of(&mut host, actor, listed, source);
+                assert_eq!(stepped, whole_revision(&mut host, actor, &stepped));
+            }
+        }
+    }
+
+    /// Fold every Timeline of `fold`, running `before` ahead of each step with
+    /// the Timeline and the number of that step of its fold; the steps made.
+    fn fold_with(
+        host: &mut ErasureExecutionHostV1,
+        fold: &mut ExportFoldV1,
+        before: &mut dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>),
+    ) -> ExportResult<usize> {
+        let mut steps = 0;
+        while let Some(mut timeline) = fold.next_timeline()? {
+            for own_step in 1.. {
+                steps += 1;
+                before(host, Some((timeline.timeline(), own_step)));
+                let step = export_fold_step(host, &mut timeline, &fold.context())?;
+                fold.count(step);
+                match step.progress {
+                    ExportFoldProgressV1::More => {}
+                    ExportFoldProgressV1::Folded => {
+                        let ended = fold.ending(timeline).end()?;
+                        fold.add(ended);
+                        break;
+                    }
+                    ExportFoldProgressV1::Skipped(reason) => {
+                        fold.skip(timeline.timeline(), reason);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(steps)
+    }
+
+    /// The fold steps of a new export of `stage` under `key`, its Timelines
+    /// with a record and their Event counts, and those skipped. `before` runs
+    /// ahead of each fold step, and with nothing before the final step.
+    fn folded_with(
+        stage: &mut StageV1,
+        key: &str,
+        before: &mut dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>),
+    ) -> ExportResult<(usize, Vec<(TimelineId, u64)>, Vec<ExportSkippedTimelineV1>)> {
+        let commit = fresh_export_commit(stage.actor, key, EVENTS);
+        let admission = ExportAdmissionV1 {
+            limits: ExportLimitsV1 {
+                build_budget: Duration::from_mins(1),
+                replay_time: Duration::from_mins(1),
+                ..ExportLimitsV1::SERVED
+            },
+            ..sealing()
+        };
+        let mut new = pinned(&mut stage.host, &commit, &admission);
+        while !new.build.step(&mut stage.host)? {}
+        let mut fold = plan_export_fold(&mut new.build)?;
+        let steps = fold_with(&mut stage.host, &mut fold, before)?;
+        new.folded = Some(fold.into_folded());
+        before(&mut stage.host, None);
+        let now = Instant::now();
+        let admitted = finish_new_export(&mut stage.host, &commit, &admission, new, now)?;
+        let export_id = admitted.export_id;
+        let page = read_export_page(&mut stage.host, stage.actor, export_id, None)?;
+        let index = page.member_count - 1;
+        let bytes = member_bytes_of(&mut stage.host, stage.actor, export_id, index)?;
+        let records = decode_export_replay_records_v1(&bytes)
+            .map_err(|error| error.to_string())
+            .must();
+        let entries = records
+            .entries
+            .iter()
+            .map(|entry| (entry.timeline_id, entry.event_count))
+            .collect();
+        Ok((steps, entries, records.skipped))
+    }
+
+    /// A new Timeline between two fold steps folds the history again, and one
+    /// before the final step changes nothing.
+    #[test]
+    fn what_is_added_during_the_fold_changes_no_record() {
+        for sqlite in [false, true] {
+            for added in [false, true] {
+                let mut stage = stage(sqlite, LARGE);
+                let (actor, root) = (stage.actor, stage.root);
+                let mut add = |host: &mut ErasureExecutionHostV1,
+                               at: Option<(TimelineId, usize)>| {
+                    if added && at.is_none_or(|(_, step)| step == 2) {
+                        append_many(host, root, actor, 1);
+                        owned_root(host, actor, 0);
+                    }
+                };
+                let folded = folded_with(&mut stage, "k-1", &mut add);
+                let (steps, entries, skipped) = export_ok(folded).must();
+                assert_eq!(steps, if added { 3 } else { 2 });
+                assert_eq!(entries, [(root, 2_050)]);
+                assert_eq!(skipped, []);
+            }
+        }
+    }
+
+    /// A freeze of an ancestor that a fold step meets ends the export; one
+    /// lifted before that step changes nothing.
+    #[test]
+    fn an_ancestor_frozen_between_two_fold_steps_ends_the_export_only_when_met() {
+        for sqlite in [false, true] {
+            let mut stage = stage(sqlite, LARGE);
+            let root = stage.root;
+            let fork = stage
+                .host
+                .command_sender()
+                .must()
+                .fork_timeline(root, Seq::from_u64(2_050), "f")
+                .must()
+                .id();
+            let mut met = |host: &mut ErasureExecutionHostV1, at: Option<(TimelineId, usize)>| {
+                if at == Some((fork, 2)) {
+                    host.freeze_timeline_for_test(root);
+                }
+            };
+            let refused = folded_with(&mut stage, "k-1", &mut met).map(drop);
+            assert_eq!(refusal_text(refused), CHANGED);
+            assert!(exports_events(&mut stage.host).must().is_empty());
+            stage.host.lift_timeline_freeze_for_test(root);
+            let mut unmet = |host: &mut ErasureExecutionHostV1, at: Option<(TimelineId, usize)>| {
+                if at == Some((fork, 2)) {
+                    host.freeze_timeline_for_test(root);
+                    host.lift_timeline_freeze_for_test(root);
+                }
+            };
+            let folded = folded_with(&mut stage, "k-1", &mut unmet);
+            let (_, entries, skipped) = export_ok(folded).must();
+            let mut expected = [(root, 2_050), (fork, 2_050)];
+            expected.sort_unstable();
+            assert_eq!(entries, expected);
+            assert_eq!(skipped, []);
+        }
     }
 }
