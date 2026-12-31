@@ -1045,8 +1045,10 @@ only in the encrypted credential.
 The erasure drop-ins pass `--require-export-signer`: `serve` then refuses to start when the
 credential is missing, unreadable or not the store's active export key. `serve` never registers a
 key for a database. Without the flag, `serve` loads no export key for a database: it still serves
-exports, but their manifests say `unsigned` and a Replay of one ends `invalid-manifest`. A Gateway
-without a database file makes a key in memory, which ends with the process.
+exports, but their manifests say `unsigned` and a Replay of one ends `invalid-manifest`. A serve
+that holds the key signs the export manifest on each read, and the web client saves that signature
+as `signature.json` beside the members. A Gateway without a database file makes a key in memory,
+which ends with the process.
 
 To replace the key, make a new seed with the command of step 6, start the provision unit again (it
 stops a running Gateway), then start the Gateway. The new key gets the next epoch and prints a new

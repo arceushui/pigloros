@@ -1,4 +1,4 @@
-// Pure-JavaScript BLAKE3 unkeyed 32-byte hash for offline client-side template digest verification.
+// Pure-JavaScript BLAKE3 unkeyed 32-byte hash for offline client-side digest verification.
 
 const IV = new Uint32Array([
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
