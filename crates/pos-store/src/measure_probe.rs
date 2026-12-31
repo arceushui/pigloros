@@ -18,3 +18,11 @@ pub fn timed<T>(slot: &AtomicU64, work: impl FnOnce() -> T) -> T {
     slot.fetch_add(nanos, Ordering::Relaxed);
     out
 }
+
+/// Time inside the geographic-evidence visibility query, and its calls.
+pub static VISIBILITY_NANOS: AtomicU64 = AtomicU64::new(0);
+pub static VISIBILITY_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Answer "no geographic evidence" without running the query.
+pub static SKIP_VISIBILITY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);

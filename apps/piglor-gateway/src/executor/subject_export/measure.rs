@@ -20,7 +20,9 @@ use pos_core::{
 };
 use pos_plugin_world::{SensorKindV1, WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 use pos_store::{
-    measure_probe::{CIPHER_CALLS, CIPHER_NANOS, LEND_NANOS},
+    measure_probe::{
+        CIPHER_CALLS, CIPHER_NANOS, LEND_NANOS, SKIP_VISIBILITY, VISIBILITY_CALLS, VISIBILITY_NANOS,
+    },
     person_seal_test_support::TestPersonKeyServiceV1,
     StoreConfig,
 };
@@ -156,6 +158,28 @@ impl PersonSealSessionV1 for PlainSession {
     }
 }
 
+const VISIBILITY_PLAN: &str = "EXPLAIN QUERY PLAN SELECT EXISTS (
+    WITH RECURSIVE timeline_lineage(timeline_id) AS (
+        SELECT ?1
+        UNION
+        SELECT timelines.parent_id
+        FROM timelines
+        JOIN timeline_lineage
+          ON timelines.id = timeline_lineage.timeline_id
+        WHERE timelines.parent_id IS NOT NULL
+    )
+    SELECT 1
+    FROM geographic_presence
+    JOIN timeline_lineage
+      ON geographic_presence.timeline_id = timeline_lineage.timeline_id
+    UNION ALL
+    SELECT 1
+    FROM events
+    JOIN timeline_lineage
+      ON events.timeline_id = timeline_lineage.timeline_id
+    WHERE events.event_type IN (?2, ?3)
+)";
+
 fn say(line: &str) {
     writeln!(std::io::stderr().lock(), "{line}").must();
 }
@@ -188,7 +212,7 @@ fn reset_peak() {
     drop(std::fs::write("/proc/self/clear_refs", "5"));
 }
 
-fn probes() -> [(&'static str, &'static AtomicU64); 13] {
+fn probes() -> [(&'static str, &'static AtomicU64); 14] {
     [
         ("claim_scan", &probe::SCAN),
         ("pins_cut_listing", &probe::PINS),
@@ -203,6 +227,7 @@ fn probes() -> [(&'static str, &'static AtomicU64); 13] {
         ("claim_append", &probe::APPEND),
         ("replay_records", &probe::RECORDS),
         ("manifest", &probe::MANIFEST),
+        ("visibility_query", &VISIBILITY_NANOS),
     ]
 }
 
@@ -243,6 +268,7 @@ fn measured<T>(case: &str, operation: &str, mut work: impl FnMut(usize) -> T) ->
             slot.store(0, Ordering::Relaxed);
         }
         CIPHER_CALLS.store(0, Ordering::Relaxed);
+        VISIBILITY_CALLS.store(0, Ordering::Relaxed);
         reset_peak();
         let before = status_mib("VmRSS");
         let started = Instant::now();
@@ -258,6 +284,8 @@ fn measured<T>(case: &str, operation: &str, mut work: impl FnMut(usize) -> T) ->
         }
         let calls = CIPHER_CALLS.load(Ordering::Relaxed);
         series.add("cipher_calls", calls.to_string().parse().unwrap_or(0.0));
+        let scans = VISIBILITY_CALLS.load(Ordering::Relaxed);
+        series.add("visibility_calls", scans.to_string().parse().unwrap_or(0.0));
         series.add("rss_before_mib", before);
         series.add("rss_peak_mib", peak);
         spent += wall;
@@ -273,18 +301,20 @@ struct Bench {
     case: String,
     host: ErasureExecutionHostV1,
     actor: EntityId,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 fn bench() -> Bench {
     let case = format!(
-        "{}-{}-{}-per{}-{}",
+        "{}-{}-{}-per{}-{}-scan_{}",
         variable("M_CASE"),
         variable("M_ROWS"),
         number("M_EVENTS"),
         number("M_PER"),
         variable("M_KEYS"),
+        variable("M_SCAN"),
     );
+    SKIP_VISIBILITY.store(variable("M_SCAN") == "skipped", Ordering::Relaxed);
     let directory = tempfile::tempdir().must();
     let path = directory.path().join("exports.db");
     let path = path.to_str().ok_or("path").must().to_owned();
@@ -306,7 +336,7 @@ fn bench() -> Bench {
         case,
         host,
         actor,
-        _directory: directory,
+        directory,
     }
 }
 
@@ -448,6 +478,25 @@ impl Bench {
         .event_count
     }
 
+    /// The plan the bundled `SQLite` picks for the visibility query.
+    fn visibility_plan(&self, timeline: TimelineId) {
+        let store = self.directory.path().join("exports.db");
+        let connection = rusqlite::Connection::open(store).must();
+        let mut statement = connection.prepare(VISIBILITY_PLAN).must();
+        let id = timeline.to_string();
+        let steps = statement
+            .query_map([id.as_str(), "a", "b"], |row| row.get::<_, String>(3))
+            .must()
+            .map(MustV1::must)
+            .collect::<Vec<_>>();
+        say(&format!(
+            "M|{}|plan|sqlite={} steps={}",
+            self.case,
+            rusqlite::version(),
+            steps.join(" / ")
+        ));
+    }
+
     /// One call and one step of 2,048 Events on `timeline`, part by part.
     fn step_parts(&mut self, timeline: TimelineId, head: u64) {
         let case = self.case.clone();
@@ -530,6 +579,7 @@ fn build_case() {
 
     if let Some(&first) = timelines.first() {
         bench.step_parts(first, u64::try_from(per.min(events)).must());
+        bench.visibility_plan(first);
     }
 
     let fits = refusal_of(bench.admit("fits", DRAFT_BYTES, false));
