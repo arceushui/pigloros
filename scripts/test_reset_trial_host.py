@@ -307,6 +307,7 @@ class ResetTests(unittest.TestCase):
 
     def test_the_real_host_knows_a_mount_point(self) -> None:
         self.assertTrue(reset.Host().mounted("/"))
+        (self.base / "not-mounted").mkdir()
         self.assertFalse(reset.Host(self.base).mounted("/not-mounted"))
 
     def test_a_run_that_lost_the_database_can_be_run_again(self) -> None:

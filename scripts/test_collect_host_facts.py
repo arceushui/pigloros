@@ -90,6 +90,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_the_second_place_is_a_fact_that_needs_its_disk_mounted(self) -> None:
         command = facts.COMMANDS["second_place"]
+        self.assertIn("--mountpoint", command)
         _, mounted, _ = self.collect("local")
         self.host.answers[command] = (1, "")
         code, found, err = self.collect("local")
