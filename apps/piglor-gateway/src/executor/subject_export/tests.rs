@@ -34,11 +34,10 @@ use super::*;
 use crate::host_timelines::actor_results_root;
 use crate::{
     executor::counterfactual::records::{
-        ConditionV1, CounterfactualClaimV1, EnsembleForkRequestV1,
-        EnsemblePlanRecordV1, EnsembleRequestV1, EnsembleResultRecordV1, FailureV1,
-        ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MeasuresOutcomeV1, MemberLabelsV1,
-        MemberStateV1, ParentCutV1, PeopleAfterCutV1, ReplayTierV1,
-        RequestedClaimV1, ResultConditionV1, ResultMemberV1,
+        ConditionV1, CounterfactualClaimV1, EnsembleForkRequestV1, EnsemblePlanRecordV1,
+        EnsembleRequestV1, EnsembleResultRecordV1, FailureV1, ForkProvenanceV1, ForkRequestV1,
+        InterventionRequestV1, MeasuresOutcomeV1, MemberLabelsV1, MemberStateV1, ParentCutV1,
+        PeopleAfterCutV1, ReplayTierV1, RequestedClaimV1, ResultConditionV1, ResultMemberV1,
     },
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
