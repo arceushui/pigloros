@@ -7,7 +7,7 @@ use pos_conformance::counterfactual::result::CounterfactualTerminalStateV1;
 use pos_conformance::ReplayClaimV1;
 use pos_core::{Hash, TimelineId};
 
-use super::super::records::MemberStateV1;
+use super::super::records::{MemberLabelsV1, MemberStateV1};
 use super::*;
 
 const CLAIM: u128 = 0x41;
@@ -142,6 +142,8 @@ fn failed(timeline_id: Option<Ulid>, code: &str, retryable: bool) -> MemberResul
         cfr1_digest: None,
         failure: Some(failure(code, retryable)),
         fork_provenance: None,
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 
@@ -162,6 +164,8 @@ fn incomplete(
         cfr1_digest,
         failure: Some(failure(code, retryable)),
         fork_provenance: Some(provenance()),
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 
@@ -177,6 +181,8 @@ fn complete() -> MemberResultV1 {
         cfr1_digest: Some([14; 32]),
         failure: None,
         fork_provenance: Some(provenance()),
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 

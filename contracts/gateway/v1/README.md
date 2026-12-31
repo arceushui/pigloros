@@ -141,8 +141,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `createDecisionPreview` binds as `scenario_room.digest`.
 - `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and its raw EPF1
   `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every Gateway resource
-  reports `unavailable`, except a Decision Preview, a Fork and an ensemble, which report the EPF1
-  they were admitted under; a later revocation or uninstall changes none of them. Preview evidence
+  reports `unavailable`, except a Decision Preview, a Fork, an ensemble and a Replay, which report
+  the EPF1 they were admitted under; a later revocation or uninstall changes none of them. Preview evidence
   reports that of the preview or ensemble only while it is installed. The release composition
   registers the live Gateway action entry and the three society area Plugins only when it was
   started with `--allow-positive-registration` over an installed live profile; otherwise fresh
@@ -243,8 +243,8 @@ failed.
 9. Repeat steps 7 and 8 with `"value_micro": -750000` and another `label` for the adversarial
    condition, and compare the two Forks Tick by Tick: the n-th group of three area Events after
    the cut is Tick 1 + n of either Fork (see [Society areas](#society-areas)). `createEnsemble`
-   takes both conditions as one request instead (one of them `adversarial`, `measures` empty);
-   it has no result yet.
+   takes both conditions as one request instead (one of them `adversarial`);
+   `GET /v1/ensembles/{ensemble_id}/result` compares them once both ended.
 10. To finish, which needs nothing from steps 7 to 9: `POST /v1/me/exports`, then `GET` the export and its members; only then
     `POST /v1/me/consent-revocations`, because export members are refused once their consent is
     revoked; then `POST /v1/me/erasures`.
@@ -748,8 +748,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   | Case | Step | Answer |
   |---|---|---|
   | `measures` absent or malformed, more than 16, duplicated, or an item with a missing or extra member | decode, before the next row | `400 invalid-request` |
-  | a non-empty `measures` while counterfactuals are not recorded | decode | `422 admission-rejected` |
-  | once they are: a `state_schema_id` or `field` outside the table above | decode, after the row above, before the claim | `422 admission-rejected` |
+  | a `state_schema_id` or `field` outside the table above | decode, before the claim | `422 admission-rejected` |
   | a non-empty `measures` without a World-action grant on `parent_cut.timeline_id` | authority | `403 unauthorized` |
   | an `entity_id` with no `world.body.v1` entry in the parent at the cut | the last check, after the Intervention, shape and recording-profile checks | `422 admission-rejected`, naming the measure index |
   | that read exceeds five seconds | the same | `504` (retryable) |
@@ -757,7 +756,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   Within the five seconds, a failing read answers as `getProjection` does, except that an erased
   parent is `404` and a moved Timeline is `409 append-conflict`. An exact retry never reads.
 - **Not yet available.** Until the Gateway records counterfactuals, it also answers
-  `422 admission-rejected` to a condition without Interventions, a non-empty `measures`, and a
+  `422 admission-rejected` to a condition without Interventions and a
   condition that carries `replicates`, `reissue_content_mode` or `min_complete` at all, even
   with its default value. These refusals run right after decode, before the authority decision
   and the claim, so such a body is never answered as an exact retry. Every admitted ensemble
@@ -782,7 +781,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` are listed and excluded from the statistics. Statistics labelled strict use only
   strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
   paired difference under the recorded label only. It reads in the order of the other
-  reads; an ensemble with no result yet is `404`, and nothing produces a result yet. A reader
+  reads; an ensemble with no result yet is `404`. The result is written once every member has
+  ended, before the ensemble is terminal, and served only once it is terminal. A reader
   whose grant no longer covers a World
   action on the parent Timeline gets no per-member values or per-measure statistics; each
   withheld `measures` member is named in `availability` as `unauthorized`.
@@ -827,9 +827,13 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   Timeline exists and the run has not finished), `complete`, `incomplete` (a generation
   committed and the run stopped), `failed` (it stopped before any generation committed) or
   `degraded`, which is reserved: nothing produces it yet. An ensemble's `state` is derived from
-  its Forks, and a `complete` ensemble has only `complete` Forks. A Replay is `admitted`,
+  its Forks, and a `complete` ensemble has only `complete` Forks. A Fork, an ensemble and a
+  Replay reach `complete`, `incomplete` or `failed` only once the claim's host terminal marker is
+  written, after everything else the run records: until then an ensemble is `forking`, though
+  its Forks may already have ended, and a Fork or Replay reads as not yet ended. A Replay is
+  `admitted`,
   `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
-  `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
+  `degraded`, which is reserved here too. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
   generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
   `failure` is `{code, retryable}` exactly when a member is `failed` or `incomplete`, and a
   Replay's exactly when it is `failed`. `code` is open within v1; the emitted codes are
@@ -845,7 +849,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   and an ensemble of `n` members from 1 to `n + 1`, one step per ended member. It never goes
   down; after an erasure the read answers `410`. The move from `admitted` to `forking`, a
   committed Tick, the sealing of the ensemble result and the host terminal marker do not change
-  it, so a client follows progress through `state` and `recomputed_through_tick`. An
+  an ensemble's `generation`; a Fork's member and a Replay count as ended once the marker is
+  written, so a client follows progress through `state` and `recomputed_through_tick`. An
   `EnsembleResult` exists only once every member has ended, so its `generation` is always the
   member count plus 1. `generation` is not `fork_generation`, the committed generation of one
   member's Fork Timeline. `provenance` is `{digest, origin}` with `origin` `host-derived`; its
@@ -866,7 +871,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   changed for another reason, another owner's erasure included, `input-changed`. A Replay of an
   unsigned human-subject manifest, and one whose inputs the current trust policy revokes, completes
   with `verification_outcome: invalid-manifest` and executes nothing; one whose release was replaced
-  completes with `incompatible-profile`. A trust state that can't be read is a retryable `503` at
+  completes with `incompatible-profile`. A trust state that can't be read or is not currently valid is a retryable `503` at
   admission, and for an admitted Replay is retried and then ends `temporarily-unavailable`.
 - **The Fork Timeline.** `listEvents` and `getProjection` also serve the caller's own
   counterfactual Fork Timeline, after the authority decision, the ownership of the claim
@@ -1065,8 +1070,9 @@ to the TRX1 `export_id`.
   revision never claims `exact`. No other subject's revision is listed.
 - **Counterfactual requests and results.** An `include` of `ensemble` adds at most one member,
   after the revisions, when the actor's `counterfactual-results` root exists: an `EXC1` record of
-  that root up to its pinned head. A request content or result record is a disclosed row, also for
-  Forks that never ran; every other Event is a withheld row, with reason 1 for a
+  that root up to its pinned head. A request content or result record, an ensemble's result
+  included, is a disclosed row, also for
+  Forks that never ran; an ensemble's result keeps its measured values whatever the grant; every other Event is a withheld row, with reason 1 for a
   subject-controlled type and reason 2 for any other. A disclosed row is a form of the stored
   Event, not its exact bytes: it leaves out every digest over data that stays on the host. It is
   kept whatever the Event's entity, and it holds what the subject wrote, any Intervention target

@@ -493,6 +493,7 @@ impl WorldActionV1 {
 ///   sensor_kind_u8, sensor_value_bstr]`
 ///
 /// Coordinate system: right-handed Y-up metres. Orientation: unit quaternion (w, x, y, z).
+/// Linear velocity: metres per second.
 /// All floats are `f32`; non-finite values cause a session fault (fail-closed).
 /// Sensor values are pre-quantized before storage per `sensor_min_resolution_u16` in config.
 #[derive(Debug, Clone, PartialEq)]

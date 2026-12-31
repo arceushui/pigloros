@@ -13,7 +13,10 @@ use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use ulid::Ulid;
 
 use super::{
-    records::{FailureV1, ForkProvenanceV1, MemberResultV1, MemberStateV1, TerminalMarkerV1},
+    records::{
+        FailureV1, ForkProvenanceV1, MemberLabelsV1, MemberResultV1, MemberStateV1,
+        TerminalMarkerV1,
+    },
     run::{FailureAnswerV1, FailureCodeV1, StepFailureV1},
 };
 
@@ -331,6 +334,8 @@ pub const fn failed_result(
         cfr1_digest: None,
         failure: Some(failure),
         fork_provenance: None,
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 
@@ -358,6 +363,8 @@ pub fn incomplete_result(
         cfr1_digest,
         failure: Some(failure),
         fork_provenance: Some(committed.provenance.clone()),
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 
@@ -396,6 +403,8 @@ pub fn complete_result(
         cfr1_digest: Some(result.result_digest),
         failure: None,
         fork_provenance: Some(committed.provenance.clone()),
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     })
 }
 
