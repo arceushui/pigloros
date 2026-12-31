@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use pos_owner_bridge::ceremony::driver::CeremonyDriver;
 use pos_owner_bridge::ceremony::plan::Verified;
-use pos_owner_bridge::{BridgeError, QuarantineKeeper};
+use pos_owner_bridge::{BridgeError, MonotonicClock, QuarantineKeeper};
 
 use super::readiness;
 use crate::adapter::{loopback::SharedLoopback, store::WindowsCleanupStore, surface::Surface};
@@ -16,6 +16,7 @@ pub(super) fn retire(
     store: &mut WindowsCleanupStore,
     driver: CeremonyDriver,
     result: Result<Verified, BridgeError>,
+    clock: &dyn MonotonicClock,
     mut observe: impl FnMut(&Surface, &CeremonyDriver, &SharedLoopback),
 ) -> bool {
     let mut keeper = QuarantineKeeper::new();
@@ -33,7 +34,7 @@ pub(super) fn retire(
             }
             let polled = keeper.poll(|driver| {
                 observe(surface, driver, loopback);
-                driver.poll_cleanup(&mut readiness::env(surface, loopback, store))
+                driver.poll_cleanup(&mut readiness::env(surface, loopback, store, clock))
             });
             if first_poll {
                 let _logged = writeln!(

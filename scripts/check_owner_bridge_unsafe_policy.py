@@ -1196,7 +1196,7 @@ def _check_shim_macros(label: str, scanned: Scan, found: list[str]) -> None:
 def _reviewed_fault_code(code: str) -> bool:
     """Accept only the reviewed test-only fixed process-fault implementation."""
     normalized = re.sub(r"\s+", "", code).encode()
-    return hashlib.sha256(normalized).hexdigest() == "7903842465d81222efa23daf6621be66f1645f4b1d4fa204a14694c02d16b33f"
+    return hashlib.sha256(normalized).hexdigest() == "4062f4d7b7d6d53d7e97d26191c24e1bd48ed78780b916335f211e2609083d83"
 
 
 def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[str]) -> ShimScan:
@@ -1364,14 +1364,20 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
         response_text = responses.read_text()
     except OSError:
         catalogue_code, response_text = "", ""
-    if hashlib.sha256(re.sub(r"\s+", "", catalogue_code).encode()).hexdigest() != "064e4f1625847db44246768eaa33e3b147a3641340511aab602898abcbf53520":
+    if hashlib.sha256(re.sub(r"\s+", "", catalogue_code).encode()).hexdigest() != "0e649aa233c3f397e78db2b80bb410ef01e71bfffefac256f51196bdcc80446a":
         found.append(f"{catalogue.relative_to(root).as_posix()}: process fault catalogue differs from reviewed sealed response selection")
+    # A variant appended after the table's last row still compiles; require every row.
+    declared = re.search(r"pub\s+enum\s+FixtureProfile\s*\{([^}]*)\}", catalogue_code)
+    variants = [name.strip() for name in declared[1].split(",") if name.strip()] if declared else []
+    if variants != re.findall(r"\(\s*FixtureProfile\s*::\s*(\w+)\s*,\s*&", catalogue_code):
+        found.append(f"{catalogue.relative_to(root).as_posix()}: process fault catalogue must hold one row per variant in declaration order")
     response_code = scan(response_text).code
     for variant, constant, filename, digest in (
         ("DelayedDelivery", "DELAYED_DELIVERY", "delayed_delivery", "1bf521a4a1ff47ccf652d1ec9859c717b169412fde00e4ab3e743e9f8f31e653"),
+        ("HeldLoad", "HELD_LOAD", "held_load", "ac32be919d463d56d00c150b9492411967c1f377b1e098ca299449632a8d2e03"),
         ("Pending", "PENDING", "pending", "592560cb9ec82f5a93945c0b04ec6ed38b5bf78215eca0dad8eb9730c2918479"),
-        ("SuccessfulGetReleaseDelay", "SUCCESSFUL_GET_RELEASE_DELAY", "successful_get_release_delay", "1d09cd8be58999eaec6b3d602873c0ec52c01db407a82faac424cde1a48076e1"),
-        ("SuccessfulGetWritingDelay", "SUCCESSFUL_GET_WRITING_DELAY", "successful_get_writing_delay", "835d8dcc1fb948e541e4c05bed41ef528adbf6dbc9c48ef09e5f07a5a8f35b65"),
+        ("SuccessfulGetReleaseDelay", "SUCCESSFUL_GET_RELEASE_DELAY", "successful_get_release_delay", "7d2c5878be9110995139020b387570aad59a9ad80dd25f53dcf12aa250cf4f3b"),
+        ("SuccessfulGetWritingDelay", "SUCCESSFUL_GET_WRITING_DELAY", "successful_get_writing_delay", "3d7a3f41718d1f9d9411f224bb7ae72c7e33c3dd39ab14aab6213eaa6595f978"),
         ("WithheldDelivery", "WITHHELD_DELIVERY", "withheld_delivery", "cd8dfa06a751630390ab12db964bb347862671a8b75fa31a214e8cd814ea841a"),
     ):
         asset = root / f"crates/pos-owner-bridge/assets/qualification/{filename}.html"
@@ -1381,7 +1387,8 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
             asset_digest = ""
         if asset_digest != digest:
             found.append(f"{asset.relative_to(root).as_posix()}: process fault topology requires the reviewed no-frame asset")
-        if not re.search(rf"Self\s*::\s*{variant}\s*=>\s*&\s*fixture_assets\s*::\s*{constant}(?!\w)", catalogue_code):
+        rows = re.findall(rf"\(\s*FixtureProfile\s*::\s*{variant}\s*,\s*&\s*fixture_assets\s*::\s*(\w+)", catalogue_code)
+        if rows != [constant]:
             found.append(f"{catalogue.relative_to(root).as_posix()}: process fault must select the sealed {variant} response")
         declarations = list(re.finditer(rf"(?<!\w)const\s+{constant}\s*:", response_code))
         binding = re.compile(rf'const\s+{constant}\s*:\s*Response\s*=\s*Response\s*\{{\s*body\s*:\s*include_bytes!\(\s*"\.\./\.\./assets/qualification/{filename}\.html"\s*\)')
@@ -1427,7 +1434,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
             found.append(f"{SHIM}/src/lib.rs: process fault hosted test must call the real fixture")
     retirement = scans.get("src/adapter/native_tests/retirement.rs")
     retirement_code = retirement[0].code if retirement else ""
-    if hashlib.sha256(re.sub(r"\s+", "", retirement_code).encode()).hexdigest() != "eb6e478e963eb5c7d03378be4106380321fd851cb6238c080e3e0395f8e784aa":
+    if hashlib.sha256(re.sub(r"\s+", "", retirement_code).encode()).hexdigest() != "bfe663bbb57a2ff811e8cb659998f1545dcbe247838e0dde166837333443ccd7":
         found.append(f"{SHIM}/src/adapter/native_tests/retirement.rs: shared retirement differs from reviewed code")
     if len([match for match in MOD_DECLARATION.finditer(test_code) if match.group("name") == "retirement"]) != 1:
         found.append(f"{SHIM}/src/adapter/native_tests.rs: shared retirement declaration is missing or ambiguous")
@@ -1446,7 +1453,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
         ("src/adapter/surface/diagnostics.rs", "inject_quarantined_fault", "e5cae04ff6827aa321f6f3dbabd556c2255f6351357dee4ccc978c200b201d56"),
         ("src/adapter/surface/tests.rs", "quarantined_fault_refuses_missing_state_and_unheld_keeper", "7c6d6879f9933af4d2050816e1ec80dc2e81cf1bef9037e277f3abaa229d70b8"),
         ('src/adapter/surface/mod.rs', 'pre_environment_retention', '051b16f60e444161795906c9439ed77f6db23ff78b65f5b326de6c93ba766673'),
-        ('src/adapter/surface/mod.rs', 'early_renderer_presence', 'fa129805be854cb1126aee9622692fd32286349719f4afe7a37aa848a5df750a'),
+        ('src/adapter/surface/mod.rs', 'early_renderer_presence', '35f8fb5bdb4c7d1c8d82eb8113b1f171dac1a4fe5027e0edba185f4fdec4a781'),
         ('src/adapter/surface/mod.rs', 'pre_environment_completion', '3566802f65e63c69f642d7b4b5a070e0b802945847e0a24d8a0637b08f8a3fd7'),
         ('src/ffi/session.rs', 'early_renderer_presence', '98d418a783a187e248b5843d15de972346d8efb5907253b6287fe3bb310b00b7'),
         ('src/ffi/session.rs', 'environment_creation_completion', '67cc92ce1948741f3ff340e49e8ea613ff06dca426ab11fad87ec168837fd9b9'),
@@ -1628,7 +1635,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
     relative = "src/adapter/native_tests/process_fault.rs"
     item = scans.get(relative)
     code = item[0].code if item else ""
-    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "ebb5d4ce012d53ab2e52cf5fe1a8f644b95c0473dd207dbaea5b276c479fb676":
+    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "47f916ec7e83b6fc86cfb2dc024ee069f39e51fa69e8ea74c03a9132a532832b":
         found.append(f"{SHIM}/{relative}: process fault fixture differs from reviewed sealed caller")
 
 
@@ -1891,10 +1898,10 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 
 
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'cea18f36468874268bd376532a525fbf2a1bdb8a631ae20351b42fc60ef1d0ac',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': 'd4190093c191e0f419f1c26e731c4efeabd9a6cfe7f1f094ebc273985ec4242f',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '817846763fdfcafff0b779934ec732e1b445b2d1f10ef9dd42d5ff911898a4ea',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': 'b0f6c1918fee4b1498e75485e797b0415ec715b8cebf15036e7f9c7769af8e22',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '44e6be5f19c5f7a9170ab486cfbd39f56a271c6af132ca01c6c92860d2bdcf98',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': '808384f7accd174e53345978b8c8c1533d2e87cabf656da929b2743044d32739',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '2bb8e05fe9629c7850ffa30c6db0a0541a24dea8daeb462b5dd5d36d3c7fa463',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': 'bc9af60f1c35ff6ca47a65d7d8ac92ed73f6b2b9395ba124b68f3fd104af5885',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/pending_creation.rs': 'a1f7b119dbb611e802f89316a1f69cf271504d7c8c722839446160f19a976f74',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/exit_boundary_tests.rs': 'e8fe541efe44f7eda4565a6086fbdcf1900889af1299abc3bed72e9112b5ba92',
     'crates/pos-owner-bridge-windows/src/adapter/host.rs': '66613c69c3f2dd4d2a0a5b940127ce0f229c3da39153726ff617aff0a6fdfa88',
@@ -1902,19 +1909,19 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/native.rs': '04d7b7a6a3329e45e54db9a9b31659ca54be783398689484a1b460561b743305',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_admission.rs': 'a69e70b6c46f90b01323775fc3d6c5aa594d397e55d50b3424ae84779890a61a',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/obstruction/tests.rs': '1f3fc174476c362a6ae1412313deb4c86888e7a3873582e4a7b7d0b5f6179ce7',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/readiness.rs': '50f51e9f73bcf81978a9bc42f3b88a27012e9c513547a67f9e3e4ff0236660c7',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/readiness.rs': '0dcfeb0b3480214abd1e63d6bae56f7f0a4820492aca03c2191a4885bb9e2c33',
     'crates/pos-owner-bridge-windows/src/ffi/window.rs': '75ab4125d3d73408247b96d86724aaf1afa9e1163ff67efe3f962c4c779e61dc',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/session.rs': '11f86e74f3bb9e776936caf60c9ab97d22fbe4ac160b05e2307c91a7e49ced99',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/trace.rs': '24081d5392501597c185ff549c7bb030ff303f9606ffbbf0a51cccf5a5530163',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/quarantined.rs': '4be84963c0e7c94d9cdd0fd17312a5c9aa62f7b0295ddd44702504778cc67f03',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/quarantined.rs': '6e6929b9d7e0f8fc0f1a0422e335de81dbab1cff6e6faa351413952a95b05c3e',
     'crates/pos-owner-bridge-windows/src/adapter/surface/diagnostics.rs': '2af6c50da7ab9a0017c8cc4bf1ccecacbffafd59ee00857e5b9cfa8daf67a0b5',
     'crates/pos-owner-bridge-windows/src/adapter/surface/exit_boundary.rs': '9eecf9c656fc640a0f3979d6681537ef7c0272c833070d9c1c3852139a0d01d4',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bf816344fc2a8528a6e5212a8b18fee306f4de2e88934c8ef9aabd703fdc9709',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '699213b727054685c7044d533c7421e0b7a46646980466b0b609e9d8fdbed72d',
     'crates/pos-owner-bridge-windows/src/adapter/surface/controller_qualification.rs': 'fefd0b9c7ddb6f9eb0c8b67c74d4c4d8bf6090c7cb5c79484505e7af767806f8',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '261bd2239166f0fb1e4c4ff0be5de93591cc0fa01be19d3b8132a604b9c9deef',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '9350ae5179b9e3123088710884f6e5b49690d7565de2716696d0ce16b6fadfd1',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': 'e67443515d2c15e86aeaf7708d020264a0a23b3cc125fe2501575bcd7d529176',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': 'c0ea655b10376fef0842092792cd1009bcd4e7a078607a74906fb53bde894d96',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '18da69dcb2112ca4905536509dcb3fef58f62d4442db60fb039b8f563be294a2',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': '88f65da283a3f613b9bdd8fae15fff7109139a2685704d8e2e385c7b96a4236c',
     'crates/pos-owner-bridge-windows/src/ffi/events/controls.rs': '8c53ef70d3d845bebd2a1d84976765e4a37beafb44ba3a0eb5359b2725c91d29',
     'crates/pos-owner-bridge-windows/src/ffi/events/mod.rs': 'cf9f1cb7a28dea1bce36c1c939bd0f901177e3f84dc0b020d450c43d2b4359e7',
     'crates/pos-owner-bridge-windows/src/ffi/events/denial.rs': '71f6f8d17899bb398948fada325cb478cd7e71e532c38ac305f83dc686a0ddf9',
@@ -1922,16 +1929,16 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/lib.rs': '4fc39013d25301ccb1e6f6db945fba8fd6057ef58aea4f5ab6f31cad3249d0c3',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/controls.rs': '88fbe08686eba330d9b3624bdb1ed5406efe331f5caabc67babf74b3ef98ae0e',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests.rs': 'f71e6d2cc0c5363e878b0da78b226b3dcac0fa2f145b06e6f4d5c5dd27cd6ea8',
-    'crates/pos-owner-bridge-windows/src/adapter/events.rs': 'dc38f06f41d825b8487ddb33e5f637d6931bae05927e2091125ca1b034d6a718',
+    'crates/pos-owner-bridge-windows/src/adapter/events.rs': '08817061850fc866d743bc6bcdd7291609ed5d83e2f95070c64d53a999a5c019',
     'crates/pos-owner-bridge-windows/src/ffi/events/navigation.rs': '63f7dd99a0acd42cf9d7397b87dcadac042bbda0d9f3b59a393562d3424cff98',
     'crates/pos-owner-bridge-windows/src/ffi/events/resource.rs': '45a67ad7beb6d2fd518428e95f3b83f951ef26b8eace0b31cae52ef940c8315c',
     'crates/pos-owner-bridge-windows/src/ffi/events/control_fixture.rs': '7bccb277d733e1d1f1b57f2c678259ba511183e61f98be366ea7d6adaf91caa3',
     'crates/pos-owner-bridge-windows/src/ffi/events/control_denial.rs': '3fee8a9ea7609019c88fce323b9e5ecd8cadc372e69c14d477d1c4c66d235157',
-    'scripts/owner_bridge_assets.py': '8be7cf5afd2c9fd534989a02bb0766f9faf3994c018264efbbaa33fa74a40cb5',
+    'scripts/owner_bridge_assets.py': '224b2e857f249db217446da4e6da3e6b351b8111ab3b37a60797c79070138652',
     'crates/pos-owner-bridge/assets/qualification/external.html': '45c476fa75fd4ac257c62148a1b288eb7f13ab411d371d8b8842eec48a9e96b4',
-    'crates/pos-owner-bridge/assets/qualification/manifest.json': '2ab59873462d90c026a9814593692b96436b91c1b2a8ecad315a0fc513f095ac',
-    'crates/pos-owner-bridge/src/listener/fixture_assets.rs': '7891ff7491e638fb11ecdb54f04b8270cf5a24c5c80b46971402d0064c971c3d',
-    'crates/pos-owner-bridge/src/listener/fixtures.rs': '2487177ab012dad956a79396d87714e4a7aaacbf897d44e8cbc801bb893cb998',
+    'crates/pos-owner-bridge/assets/qualification/manifest.json': '247f4c49ffc53b51c5bddf41b6899184655043e63d6e1d1b876a8ecd55e5e4b9',
+    'crates/pos-owner-bridge/src/listener/fixture_assets.rs': '96536828a49a6bc731f2ac731b4d2807b78654f5a9a432c75d7404368f72e3ef',
+    'crates/pos-owner-bridge/src/listener/fixtures.rs': '47757ec696062da0452a034b1da53527c1ad3e1e53a3555e5d79a27517fa3343',
 }
 
 
