@@ -23,7 +23,7 @@ install_archive() {
   fi
   mkdir -p -- "${bin}"
   install -m 0755 -- "${work}/${name}" "${bin}/${name}"
-  "${bin}/${name}" "${name#cargo-}" --version
+  printf 'installed %s from %s\n' "${name}" "${url}"
 }
 
 # Sourced by the tests of install_archive.

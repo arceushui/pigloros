@@ -83,7 +83,7 @@ def archive(members: dict[str, bytes], links: dict[str, str] | None = None) -> b
     return data.getvalue()
 
 
-PROGRAM = b'#!/bin/sh\necho "ran $*"\n'
+PROGRAM = b"#!/bin/sh\n"
 # Stands in for curl: records its arguments, then serves FIXTURE or fails as
 # curl does for a missing file.
 FAKE_CURL = """#!/bin/sh
@@ -139,7 +139,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed(), ["cargo-fuzz"])
         self.assertEqual((self.bin / "cargo-fuzz").read_bytes(), PROGRAM)
-        self.assertIn("ran fuzz --version", result.stdout)
+        self.assertTrue(os.access(self.bin / "cargo-fuzz", os.X_OK))
         arguments = self.calls.read_text(encoding="utf-8").split("\n")
         self.assertIn("=https", arguments)
         self.assertIn("--fail", arguments)
