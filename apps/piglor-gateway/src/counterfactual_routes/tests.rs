@@ -1679,3 +1679,29 @@ fn a_measure_read_of_an_erased_parent_is_not_found() {
         CounterfactualErrorV1::Gateway(_)
     ));
 }
+
+#[test]
+fn each_consent_refusal_names_its_denial() {
+    use AuthorityErrorV1::{CapabilityMissing, ConsentMissing, RevokedAtFence};
+    use AuthorizationOutcomeV1 as Outcome;
+    for (refusal, evidence) in [
+        (
+            ConsentRefusalV1::Revoked,
+            (Outcome::RevokedAtFence, RevokedAtFence),
+        ),
+        (
+            ConsentRefusalV1::MeasuresUncovered,
+            (Outcome::IndeterminateFailClosed, CapabilityMissing),
+        ),
+        (
+            ConsentRefusalV1::Invalid,
+            (Outcome::ConsentMissing, ConsentMissing),
+        ),
+        (
+            ConsentRefusalV1::KnownPerson,
+            (Outcome::ConsentMissing, ConsentMissing),
+        ),
+    ] {
+        assert_eq!(refusal.evidence(), evidence);
+    }
+}

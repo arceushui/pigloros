@@ -210,20 +210,17 @@ impl CounterfactualQuotaV1 {
         ended_members: &[u8],
         terminal: bool,
     ) -> bool {
-        let open = if terminal {
-            0
-        } else {
-            ended_members
-                .iter()
-                .fold(all_members(record.member_count), |open, member| {
-                    open & !member_bit(*member)
-                })
-        };
+        let members = if terminal { 0 } else { record.member_count };
+        let open = ended_members
+            .iter()
+            .fold(all_members(members), |open, member| {
+                open & !member_bit(*member)
+            });
         let claim = OpenClaim {
             principal: record.principal_id,
             actor: record.actor_entity_id,
             open,
-            result_due: !terminal && record.member_count > 1,
+            result_due: members > 1,
         };
         self.insert(claim_event_id, claim)
     }

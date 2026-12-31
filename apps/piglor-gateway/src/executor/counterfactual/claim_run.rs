@@ -549,9 +549,14 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
     async fn walk(&mut self) -> Result<ClaimEndV1, Halt> {
         self.load().await?;
         self.run_open().await?;
-        self.gate().await?;
-        self.seal().await?;
+        self.finish().await?;
         Ok(self.end())
+    }
+
+    /// Stop for a process fault first, then seal.
+    async fn finish(&mut self) -> Result<(), Halt> {
+        self.gate().await?;
+        self.seal().await
     }
 
     async fn run_open(&mut self) -> Result<(), Halt> {
@@ -621,11 +626,16 @@ impl<P: ClaimStorePortsV1, B: BackoffV1> Claim<'_, P, B> {
 
     async fn walk_closed(&mut self) -> Result<ClaimEndV1, Halt> {
         self.load_closed().await?;
+        self.close_open().await?;
+        self.seal_closed().await?;
+        Ok(self.end())
+    }
+
+    async fn close_open(&mut self) -> Result<(), Halt> {
         for member in self.open_members() {
             self.closed_member(member).await?;
         }
-        self.seal_closed().await?;
-        Ok(self.end())
+        Ok(())
     }
 
     async fn closed_member(&mut self, member: u8) -> Result<(), Halt> {

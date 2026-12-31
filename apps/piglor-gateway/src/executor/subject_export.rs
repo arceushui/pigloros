@@ -1562,8 +1562,7 @@ fn export_disclosed_record(event: &Event) -> Result<Option<Vec<u8>>, SubjectExpo
                 .map(|result| result.disclosed_bytes())
                 .or_else(|_| export_disclosed_replay_result(payload))
                 .map(Some),
-            ENSEMBLE_RESULT_EVENT_TYPE => export_disclosed_ensemble_result(payload).map(Some),
-            _ => Ok(None),
+            other => export_disclosed_ensemble_result(other, payload),
         }
     }
     // No record is disclosed without the executor's record types.
@@ -1601,12 +1600,20 @@ fn export_disclosed_replay_result(payload: &[u8]) -> Result<Vec<u8>, SubjectExpo
         .map_err(|_| SubjectExportErrorV1::Corrupt)
 }
 
-/// An Ensemble result record without its members' result digests.
+/// An Ensemble result record without its members' result digests, `None` for
+/// an Event of any other type.
 #[cfg(target_os = "linux")]
-fn export_disclosed_ensemble_result(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    EnsembleResultRecordV1::from_payload(payload)
-        .map(|record| record.disclosed_bytes())
-        .map_err(|_| SubjectExportErrorV1::Corrupt)
+fn export_disclosed_ensemble_result(
+    event_type: &str,
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>, SubjectExportErrorV1> {
+    (event_type == ENSEMBLE_RESULT_EVENT_TYPE)
+        .then(|| {
+            EnsembleResultRecordV1::from_payload(payload)
+                .map(|record| record.disclosed_bytes())
+                .map_err(|_| SubjectExportErrorV1::Corrupt)
+        })
+        .transpose()
 }
 
 /// The fact of a readable Timeline member, by whether it withholds a row.
