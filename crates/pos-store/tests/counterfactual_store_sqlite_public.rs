@@ -934,7 +934,7 @@ fn corrupt_persisted_state_is_rejected_closed() {
 }
 
 /// Every counterfactual index and guard trigger, with a weakened body.
-const SCHEMA_OBJECTS: [(&str, &str, &str); 38] = [
+const SCHEMA_OBJECTS: [(&str, &str, &str); 49] = [
     (
         "INDEX",
         "idx_counterfactual_quarantine_artifact",
@@ -1116,6 +1116,61 @@ const SCHEMA_OBJECTS: [(&str, &str, &str); 38] = [
         "BEFORE INSERT ON counterfactual_dependency_fold_heads BEGIN SELECT 1; END",
     ),
     (
+        "TRIGGER",
+        "counterfactual_dependency_segment_seals_retained",
+        "BEFORE DELETE ON counterfactual_dependency_segment_seals BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_seals_immutable",
+        "BEFORE UPDATE ON counterfactual_dependency_segment_seals BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_seals_index_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_segment_seals BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_seals_tick_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_segment_seals BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_frontiers_retained",
+        "BEFORE DELETE ON counterfactual_dependency_segment_frontiers BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_frontiers_immutable",
+        "BEFORE UPDATE ON counterfactual_dependency_segment_frontiers BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_frontiers_index_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_segment_frontiers BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_segment_frontiers_tick_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_segment_frontiers BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_record_chain_retained",
+        "BEFORE DELETE ON counterfactual_dependency_record_chain BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_record_chain_immutable",
+        "BEFORE UPDATE ON counterfactual_dependency_record_chain BEGIN SELECT 1; END",
+    ),
+    (
+        "TRIGGER",
+        "counterfactual_dependency_record_chain_not_replaced",
+        "BEFORE INSERT ON counterfactual_dependency_record_chain BEGIN SELECT 1; END",
+    ),
+    (
         "INDEX",
         "counterfactual_dependency_commit_ranges_by_last_seq",
         "ON counterfactual_dependency_commit_ranges(timeline_id)",
@@ -1156,7 +1211,10 @@ fn the_schema_is_additive_idempotent_and_validated_on_every_open() {
          DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
-         DROP TABLE counterfactual_dependency_fold_heads;",
+         DROP TABLE counterfactual_dependency_fold_heads;
+         DROP TABLE counterfactual_dependency_segment_seals;
+         DROP TABLE counterfactual_dependency_segment_frontiers;
+         DROP TABLE counterfactual_dependency_record_chain;",
     ));
     assert_eq!(open_read_only(), "");
     assert_eq!(open_writable(), "");
@@ -1533,7 +1591,10 @@ fn a_pre_schema_file_opens_read_only_without_counterfactual_state() {
          DROP TABLE counterfactual_dependency_edge_blocks;
          DROP TABLE counterfactual_dependency_commit_ranges;
          DROP TABLE counterfactual_dependency_event_nodes;
-         DROP TABLE counterfactual_dependency_fold_heads;",
+         DROP TABLE counterfactual_dependency_fold_heads;
+         DROP TABLE counterfactual_dependency_segment_seals;
+         DROP TABLE counterfactual_dependency_segment_frontiers;
+         DROP TABLE counterfactual_dependency_record_chain;",
     ));
     let mut read_only = ok(SqliteStore::open_read_only(path_text));
     ok(read_only.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open())));

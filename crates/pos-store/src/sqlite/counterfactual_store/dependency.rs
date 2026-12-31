@@ -8,8 +8,8 @@
 //!
 //! # Schema
 //!
-//! Six additive tables, two indexes, and twenty guard triggers, created and
-//! validated like the rest of the counterfactual schema:
+//! Nine additive tables, two indexes, and thirty-one guard triggers, created
+//! and validated like the rest of the counterfactual schema:
 //!
 //! - `counterfactual_dependency_records` holds one row per recorded Tick
 //!   record: its set, its Tick (persisted apart from the node Ticks), and the
@@ -50,6 +50,14 @@
 //!   the cursor read. The pipeline commit inserts one row with every
 //!   scheduled Tick, in the Tick's transaction; a human Tick and a seeded
 //!   Tick insert none.
+//! - `counterfactual_dependency_segment_seals` holds, per Timeline, one row
+//!   per sealed segment of the Timeline's own set, and
+//!   `counterfactual_dependency_segment_frontiers` one row per segment that a
+//!   Tick opened, with the frontier's `SGF1` bytes. A segment is a Tick range,
+//!   so no other table names it: the open segment's rows are those from the
+//!   latest frontier's opening Tick on.
+//! - `counterfactual_dependency_record_chain` holds, per Timeline, the digest
+//!   of each committed Tick's declaration and its record-chain digest.
 //! - The index `counterfactual_dependency_nodes_by_owner` on the nodes table,
 //!   over `(timeline_id, generation, owner_id, tick)`, serves the latest step
 //!   node of an owner. Both index names carry no `idx_` prefix, on purpose:
@@ -64,7 +72,7 @@
 //! serve them. The keys can never meet: a check ties the origin code to the
 //! key, and generation `0` holds no rows.
 //!
-//! The six tables refuse an update, refuse a delete outside the marked #530
+//! The nine tables refuse an update, refuse a delete outside the marked
 //! purge (the same `counterfactual_purge_fence` condition as the four delete
 //! guards of the storage tables), and refuse an insert that repeats a key.
 //! The record Tick guard also refuses an insert that is not above every Tick
@@ -196,8 +204,10 @@
 
 use pos_core::counterfactual_dependency::encode_row_values_v1;
 #[cfg(any(test, feature = "test-support"))]
-use pos_core::counterfactual_store::test_fixtures::SeededFactualTickV1;
+use pos_core::counterfactual_store::test_fixtures::{FactualSegmentRowsV1, SeededFactualTickV1};
 use pos_core::factual_dependency::BoundFactualNodeV1;
+#[cfg(any(test, feature = "test-support"))]
+use pos_core::SegmentSealV1;
 use pos_core::{
     CoreError, CounterfactualBasisV1, CounterfactualDependencyErrorV1 as DepError,
     CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
@@ -205,11 +215,13 @@ use pos_core::{
     CounterfactualTickOutcomeV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1,
     DependencyPagedRowV1, DependencyReadScopeV1, ErasureProtectedOperationV1, Event, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, Hash, Hasher, Kind, PersonColumnV1, PersonKeyColumnV1,
-    PersonRecordRefV1, PersonRecordSaltV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
-    PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, Hasher, Kind, PersonColumnV1,
+    PersonKeyColumnV1, PersonRecordRefV1, PersonRecordSaltV1, PersonTickRefV1, PersonTickRowRefV1,
+    PersonTickTableV1, PipelineAdmissionBasisV1, PipelineDraftBatchV1, PrefixCommitmentEntryV1,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, ReferencedRootProofV1,
+    ReferencedRootV1, SealedPrefixV1, SegmentFrontierV1, Seq, SeqRange, TickDependencyRecordV1,
+    TimelineId,
 };
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 
@@ -224,6 +236,10 @@ use super::{
 use crate::edge_blocks::{
     edge_blocks, edge_spans, gather_edges, node_edges, EdgeBlockNameV1, EdgeSpanV1, LastBlockV1,
 };
+use crate::factual_segment_plan::{
+    next_segment, FoldHeadRowV1, OpenSegmentV1, SegmentBoundaryV1, SegmentChainV1,
+    SegmentInstallV1, SegmentRolloverV1,
+};
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
     TickPrefixV1, FOLD_READ_LIMIT,
@@ -237,6 +253,11 @@ const PREFIX_GENERATION: i64 = -1;
 
 /// The table that a fold head's sealed column belongs to.
 const FOLD_HEADS_TABLE_NAME: &str = "counterfactual_dependency_fold_heads";
+
+/// The tables that the sealed columns of the segment rows belong to.
+const SEALS_TABLE_NAME: &str = "counterfactual_dependency_segment_seals";
+const FRONTIERS_TABLE_NAME: &str = "counterfactual_dependency_segment_frontiers";
+const CHAIN_TABLE_NAME: &str = "counterfactual_dependency_record_chain";
 
 /// Bytes of one stored digest.
 const HASH_BYTES: usize = 32;
@@ -409,10 +430,75 @@ pub(super) const FOLD_HEADS_TABLE: SqliteSchemaTable = SqliteSchemaTable {
     constraints: &["CHECK (tick >= 1)", "CHECK (scanned_through >= 0)"],
 };
 
+/// Segment seals: per Timeline, the Ticks, counts and digests of each segment
+/// that a later one closed.
+pub(super) const SEGMENT_SEALS_TABLE: SqliteSchemaTable = SqliteSchemaTable {
+    name: "counterfactual_dependency_segment_seals",
+    columns_query: "PRAGMA table_info(counterfactual_dependency_segment_seals)",
+    columns: &[
+        key_column!("timeline_id", "TEXT"),
+        key_column!("segment_index", "INTEGER"),
+        data_column!("first_tick", "INTEGER"),
+        data_column!("last_tick", "INTEGER"),
+        data_column!("node_count", "INTEGER"),
+        data_column!("edge_count", "INTEGER"),
+        data_column!("input_count", "INTEGER"),
+        data_column!("chain_from_tick", "INTEGER"),
+        data_column!("sealed", "BLOB"),
+        optional_column!("key_person", "TEXT"),
+        optional_column!("key_epoch", "INTEGER"),
+    ],
+    constraints: &[
+        "CHECK (segment_index >= 0)",
+        "CHECK (first_tick >= 1)",
+        "CHECK (last_tick >= first_tick)",
+        "CHECK (node_count >= 0)",
+        "CHECK (edge_count >= 0)",
+        "CHECK (input_count >= 0)",
+        "CHECK (chain_from_tick >= first_tick AND chain_from_tick <= last_tick + 1)",
+        "UNIQUE (timeline_id, last_tick)",
+    ],
+};
+
+/// Segment frontiers: per Timeline, the boundary record of each segment after
+/// the first.
+pub(super) const SEGMENT_FRONTIERS_TABLE: SqliteSchemaTable = SqliteSchemaTable {
+    name: "counterfactual_dependency_segment_frontiers",
+    columns_query: "PRAGMA table_info(counterfactual_dependency_segment_frontiers)",
+    columns: &[
+        key_column!("timeline_id", "TEXT"),
+        key_column!("segment_index", "INTEGER"),
+        data_column!("opening_tick", "INTEGER"),
+        data_column!("sealed", "BLOB"),
+        optional_column!("key_person", "TEXT"),
+        optional_column!("key_epoch", "INTEGER"),
+    ],
+    constraints: &[
+        "CHECK (segment_index >= 1)",
+        "CHECK (opening_tick >= 1)",
+        "UNIQUE (timeline_id, opening_tick)",
+    ],
+};
+
+/// The record chain: per Timeline, the declaration digest and chain digest of
+/// each committed Tick.
+pub(super) const RECORD_CHAIN_TABLE: SqliteSchemaTable = SqliteSchemaTable {
+    name: "counterfactual_dependency_record_chain",
+    columns_query: "PRAGMA table_info(counterfactual_dependency_record_chain)",
+    columns: &[
+        key_column!("timeline_id", "TEXT"),
+        key_column!("tick", "INTEGER"),
+        data_column!("sealed", "BLOB"),
+        optional_column!("key_person", "TEXT"),
+        optional_column!("key_epoch", "INTEGER"),
+    ],
+    constraints: &["CHECK (tick >= 1)"],
+};
+
 // The `WHEN NOT EXISTS (... counterfactual_purge_fence ...)` clause is
-// repeated in six trigger bodies here and in four in the parent module, ten
-// copies in all, on purpose: the exact-body validation compares literal text,
-// so the ten copies must stay identical.
+// repeated in nine trigger bodies here and in four in the parent module,
+// thirteen copies in all, on purpose: the exact-body validation compares literal text,
+// so the thirteen copies must stay identical.
 pub(super) const RECORDS_RETAINED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
     kind: "trigger",
     name: "counterfactual_dependency_records_retained",
@@ -629,6 +715,126 @@ pub(super) const FOLD_HEADS_NOT_REPLACED: CounterfactualSchemaObjectV1 =
            )
            BEGIN SELECT RAISE(ABORT, 'dependency fold head is already recorded'); END",
     };
+
+pub(super) const SEALS_RETAINED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_segment_seals_retained",
+    body: "BEFORE DELETE ON counterfactual_dependency_segment_seals
+           WHEN NOT EXISTS (
+               SELECT 1 FROM counterfactual_purge_fence WHERE fork_id = OLD.timeline_id
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency segment seal is retained'); END",
+};
+
+pub(super) const SEALS_IMMUTABLE: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_segment_seals_immutable",
+    body: "BEFORE UPDATE ON counterfactual_dependency_segment_seals
+           BEGIN SELECT RAISE(ABORT, 'dependency segment seal is immutable'); END",
+};
+
+/// Guards the segment key of a seal, so a replacing insert deletes no seal
+/// that holds the key.
+pub(super) const SEALS_INDEX_NOT_REPLACED: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_segment_seals_index_not_replaced",
+        body: "BEFORE INSERT ON counterfactual_dependency_segment_seals
+           WHEN EXISTS (
+               SELECT 1 FROM counterfactual_dependency_segment_seals
+               WHERE timeline_id = NEW.timeline_id AND segment_index = NEW.segment_index
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency segment seal is already recorded'); END",
+    };
+
+/// Guards the last Tick of a seal, so a replacing insert deletes no seal that
+/// ends on it.
+pub(super) const SEALS_TICK_NOT_REPLACED: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_segment_seals_tick_not_replaced",
+        body: "BEFORE INSERT ON counterfactual_dependency_segment_seals
+           WHEN EXISTS (
+               SELECT 1 FROM counterfactual_dependency_segment_seals
+               WHERE timeline_id = NEW.timeline_id AND last_tick = NEW.last_tick
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency segment seal Tick is already recorded'); END",
+    };
+
+pub(super) const FRONTIERS_RETAINED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_segment_frontiers_retained",
+    body: "BEFORE DELETE ON counterfactual_dependency_segment_frontiers
+           WHEN NOT EXISTS (
+               SELECT 1 FROM counterfactual_purge_fence WHERE fork_id = OLD.timeline_id
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency segment frontier is retained'); END",
+};
+
+pub(super) const FRONTIERS_IMMUTABLE: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_segment_frontiers_immutable",
+    body: "BEFORE UPDATE ON counterfactual_dependency_segment_frontiers
+           BEGIN SELECT RAISE(ABORT, 'dependency segment frontier is immutable'); END",
+};
+
+/// Guards the segment key of a frontier, so a replacing insert deletes no
+/// frontier that holds the key.
+pub(super) const FRONTIERS_INDEX_NOT_REPLACED: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_segment_frontiers_index_not_replaced",
+        body: "BEFORE INSERT ON counterfactual_dependency_segment_frontiers
+           WHEN EXISTS (
+               SELECT 1 FROM counterfactual_dependency_segment_frontiers
+               WHERE timeline_id = NEW.timeline_id AND segment_index = NEW.segment_index
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency segment frontier is already recorded'); END",
+    };
+
+/// Guards the opening Tick of a frontier, so a replacing insert deletes no
+/// frontier that opens at it.
+pub(super) const FRONTIERS_TICK_NOT_REPLACED: CounterfactualSchemaObjectV1 =
+    CounterfactualSchemaObjectV1 {
+        kind: "trigger",
+        name: "counterfactual_dependency_segment_frontiers_tick_not_replaced",
+        body: "BEFORE INSERT ON counterfactual_dependency_segment_frontiers
+           WHEN EXISTS (
+               SELECT 1 FROM counterfactual_dependency_segment_frontiers
+               WHERE timeline_id = NEW.timeline_id AND opening_tick = NEW.opening_tick
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency segment frontier Tick is already recorded'); END",
+    };
+
+pub(super) const CHAIN_RETAINED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_record_chain_retained",
+    body: "BEFORE DELETE ON counterfactual_dependency_record_chain
+           WHEN NOT EXISTS (
+               SELECT 1 FROM counterfactual_purge_fence WHERE fork_id = OLD.timeline_id
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency record chain row is retained'); END",
+};
+
+pub(super) const CHAIN_IMMUTABLE: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_record_chain_immutable",
+    body: "BEFORE UPDATE ON counterfactual_dependency_record_chain
+           BEGIN SELECT RAISE(ABORT, 'dependency record chain row is immutable'); END",
+};
+
+/// Guards the Tick key of a chain row, so a replacing insert deletes no row
+/// that holds the key.
+pub(super) const CHAIN_NOT_REPLACED: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
+    kind: "trigger",
+    name: "counterfactual_dependency_record_chain_not_replaced",
+    body: "BEFORE INSERT ON counterfactual_dependency_record_chain
+           WHEN EXISTS (
+               SELECT 1 FROM counterfactual_dependency_record_chain
+               WHERE timeline_id = NEW.timeline_id AND tick = NEW.tick
+           )
+           BEGIN SELECT RAISE(ABORT, 'dependency record chain row is already recorded'); END",
+};
 
 /// Serves the head and cut reads: the commit ranges of a Timeline by last `seq`.
 pub(super) const RANGES_BY_LAST_SEQ: CounterfactualSchemaObjectV1 = CounterfactualSchemaObjectV1 {
@@ -980,7 +1186,7 @@ fn edge_rows(
         .and_then(|mut statement| {
             statement.query_map(values, edge_node_row).map(|nodes| {
                 gather_edges(nodes, room, |node| {
-                    edges_of_node(read, query, &mut last, node)
+                    edges_of_node(read, query.set, query.window.cursor, &mut last, node)
                 })
             })
         })
@@ -988,32 +1194,33 @@ fn edge_rows(
         .and_then(|gathered| gathered)
 }
 
-/// The edges after the cursor of one node that `EDGE_NODES_SQL` returned.
+/// The edges after the cursor `after` of one node row of `set`.
 fn edges_of_node(
     read: &SealedReadV1<'_>,
-    query: &PageQueryV1<'_>,
+    set: &DependencySetV1,
+    after: Option<&DependencyPageCursorV1>,
     last: &mut LastBlockV1,
     node: rusqlite::Result<EdgeNodeRowV1>,
 ) -> Staged<Vec<DependencyEdgeRecordV1>> {
     node.map_err(SqliteStore::into_storage_error)
         .and_then(|node| {
-            let tick = read.tick(query.set.owner, query.set.generation, node.6);
+            let tick = read.tick(set.owner, set.generation, node.6);
             then_staged(tick, |tick| {
-                open_node_edges(read.conn, query, &tick, last, node)
+                open_node_edges(read.conn, set, after, &tick, last, node)
             })
         })
 }
 
 fn open_node_edges(
     conn: &Connection,
-    query: &PageQueryV1<'_>,
+    set: &DependencySetV1,
+    after: Option<&DependencyPageCursorV1>,
     record: &OpenTickV1,
     last: &mut LastBlockV1,
     node: EdgeNodeRowV1,
 ) -> Staged<Vec<DependencyEdgeRecordV1>> {
     // Destructure in the `EdgeNodeRowV1` column order.
     let (tick, position, owner, ordinal, schema, digest, record_tick, first, count) = node;
-    let set = query.set;
     let consumer = record
         .key
         .open_column(PersonColumnV1::Node(set.owner), &digest)
@@ -1023,7 +1230,7 @@ fn open_node_edges(
         .and_then(|first| stored_u64(count).map(|count| EdgeSpanV1 { first, count }));
     let placed = consumer.and_then(|consumer| span.map(|span| (consumer, span)));
     then_staged(Ok(placed), |(consumer, span)| {
-        node_edges(&consumer, span, query.window.cursor, |number| {
+        node_edges(&consumer, span, after, |number| {
             last.get(record_tick, number, || {
                 let name = EdgeBlockNameV1 {
                     timeline: &set.timeline,
@@ -1538,8 +1745,11 @@ impl SqliteStore {
         record: Option<&TickDependencyRecordV1>,
         step: impl Fn(&Self, TimelineId, &PipelineDraftBatchV1) -> Staged<Seq, E>,
     ) -> Staged<CounterfactualInvalidationOutcomeV1, E> {
-        let written =
-            self.write_counterfactual_generation(command, set.generation, first_tick, step);
+        let sealed = command.frontier().sealed_prefix();
+        let checked = lift(self.check_frontier_version(command.fork(), sealed));
+        let written = then_staged(checked, |()| {
+            self.write_counterfactual_generation(command, set.generation, first_tick, step)
+        });
         then_staged(written, |outcome| {
             record
                 .map_or(Ok(()), |record| {
@@ -1550,6 +1760,23 @@ impl SqliteStore {
                         })
                 })
                 .map(|()| Ok(outcome))
+        })
+    }
+
+    /// Refuse a frontier whose version does not match the Fork's inherited
+    /// prefix: version 2 is for a sealed one only.
+    fn check_frontier_version(&self, fork: TimelineId, sealed_frontier: bool) -> Staged<()> {
+        let path = Self::fork_chain_on(&self.conn, fork)
+            .and_then(|chain| path_of(&self.conn, fork, &chain));
+        path.and_then(|path| {
+            let read = SealedReadV1::new(&self.conn, self.sealer());
+            cut_frontiers(&read, &path[..path.len().saturating_sub(1)])
+        })
+        .map(|frontiers| {
+            let sealed = frontiers.iter().any(Option::is_some);
+            (sealed == sealed_frontier)
+                .then_some(())
+                .ok_or(StoreError::FieldOutOfBounds)
         })
     }
 
@@ -1669,6 +1896,35 @@ impl SqliteStore {
 }
 
 impl CounterfactualDependencyReadPortV1 for SqliteStore {
+    fn read_sealed_prefix(
+        &self,
+        timeline: TimelineId,
+        through_tick: u64,
+        digests: &[Hash],
+    ) -> Result<Option<SealedPrefixV1>, StoreError> {
+        let scope = DependencyReadScopeV1::ParentPrefix {
+            timeline,
+            through_tick,
+        };
+        let cap = sql_tick(through_tick);
+        let fenced = self.with_erasure_read_fence(timeline, READ_OPERATION, |store| {
+            store.in_counterfactual_read(|store| {
+                then_staged(store.dependency_segments(scope), |segments| {
+                    let path: Vec<_> = segments
+                        .into_iter()
+                        .map(|segment| SegmentV1 {
+                            tick_bound: segment.tick_bound.min(cap),
+                            ..segment
+                        })
+                        .collect();
+                    let read = SealedReadV1::new(&store.conn, store.sealer());
+                    sealed_prefix_over(&read, &path, digests).map(Ok)
+                })
+            })
+        });
+        settle(fenced)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -1820,13 +2076,16 @@ const DIGEST_NODES_SQL: &str = "SELECT n.tick, n.scheduler_position, n.owner_id,
 /// The latest step node (output ordinal zero) of an owner (`?3`) in the prefix
 /// set (`?2`) at or below the bound (`?4`).
 ///
+/// The by-owner index is named because the primary key also serves the order,
+/// by scanning the set back to the owner's Tick.
+///
 /// `ORDER BY tick DESC, scheduler_position DESC` equals the in-memory
 /// adapter's last write wins over the canonical node order. If slice 8 adds a
 /// `scheduler_position >= 1` filter to the step lookup, it must be applied to
 /// both adapters.
 const STEP_NODE_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_ordinal,
             schema_id, artifact_digest, class, origin, sealed, record_tick, record_position
-     FROM counterfactual_dependency_nodes
+     FROM counterfactual_dependency_nodes INDEXED BY counterfactual_dependency_nodes_by_owner
      WHERE timeline_id = ?1 AND generation = ?2 AND owner_id = ?3
        AND output_ordinal = 0 AND tick <= ?4
      ORDER BY tick DESC, scheduler_position DESC LIMIT 1";
@@ -1878,12 +2137,6 @@ fn schema_absent() -> CoreError {
 /// The segments of a file that holds the schema, or its fault.
 fn schema_required(path: Option<Vec<SegmentV1>>) -> Result<Vec<SegmentV1>, CoreError> {
     path.ok_or_else(schema_absent)
-}
-
-/// Whether the file holds the counterfactual schema, as a fault if not.
-fn require_schema(conn: &Connection) -> Result<(), CoreError> {
-    counterfactual_schema_present(conn)
-        .and_then(|present| present.then_some(()).ok_or_else(schema_absent))
 }
 
 /// Narrow a stored integer to `u64`; a negative is a corrupt row.
@@ -2285,47 +2538,72 @@ fn last_step(
 
 /// The Tick, scanned-through `seq`, sealed head digest, and key columns of a
 /// fold-head row.
-type FoldHeadRowV1 = (i64, i64, Vec<u8>, Option<String>, Option<i64>);
+type StoredFoldHeadV1 = (i64, i64, Vec<u8>, Option<String>, Option<i64>);
 
 /// The columns of a fold-head row.
-fn fold_head_row(row: &Row<'_>) -> rusqlite::Result<FoldHeadRowV1> {
-    <FoldHeadRowV1>::try_from(row)
+fn fold_head_row(row: &Row<'_>) -> rusqlite::Result<StoredFoldHeadV1> {
+    <StoredFoldHeadV1>::try_from(row)
+}
+
+/// Open the `N` sealed values of a prefix row of `owner` that its Timeline
+/// and one number key: a Tick, or a segment index.
+fn opened_prefix_row<const N: usize>(
+    read: &SealedReadV1<'_>,
+    owner: TimelineId,
+    table: &str,
+    number: i64,
+    sealed: &[u8],
+    columns: &KeyColumnsV1,
+) -> Result<[Vec<u8>; N], CoreError> {
+    let id = owner.to_string();
+    let row_key = [
+        PersonKeyColumnV1::Text(&id),
+        PersonKeyColumnV1::Integer(number),
+    ];
+    let record = PersonRecordRefV1 {
+        timeline: owner,
+        table,
+        row_key: &row_key,
+    };
+    read.row_key(owner, columns)
+        .and_then(|key| open_values::<N>(&key, &record, sealed).map_err(factual_fault))
 }
 
 /// Open and decode a fold-head row of a segment.
 fn fold_head_of(
     read: &SealedReadV1<'_>,
     segment: &SegmentV1,
-    row: FoldHeadRowV1,
-) -> Result<(Seq, Hash), CoreError> {
+    row: StoredFoldHeadV1,
+) -> Result<FoldHeadRowV1, CoreError> {
     let (tick, scanned, sealed, person, epoch) = row;
-    let row_key = [
-        PersonKeyColumnV1::Text(&segment.set.timeline),
-        PersonKeyColumnV1::Integer(tick),
-    ];
-    let record = PersonRecordRefV1 {
-        timeline: segment.set.owner,
-        table: FOLD_HEADS_TABLE_NAME,
-        row_key: &row_key,
-    };
-    let head = read
-        .row_key(segment.set.owner, &(person, epoch))
-        .and_then(|key| {
-            open_values::<1>(&key, &record, &sealed)
-                .and_then(|[digest]| stored_hash(digest))
-                .map_err(factual_fault)
-        });
-    stored_seq(scanned).and_then(|through| head.map(|found| (through, found)))
+    let owner = segment.set.owner;
+    let table = FOLD_HEADS_TABLE_NAME;
+    let columns = (person, epoch);
+    let head = opened_prefix_row::<1>(read, owner, table, tick, &sealed, &columns)
+        .and_then(|[digest]| stored_hash(digest).map_err(factual_fault));
+    let through = stored_seq(scanned);
+    stored_unsigned(tick)
+        .and_then(|tick| through.and_then(|through| head.map(|found| (tick, through, found))))
 }
 
 /// The latest fold-head row of a segment at or below its visible Tick.
 fn segment_fold_head(
     read: &SealedReadV1<'_>,
     segment: &SegmentV1,
-) -> Result<Option<(Seq, Hash)>, CoreError> {
+) -> Result<Option<FoldHeadRowV1>, CoreError> {
     let query = (&segment.set.timeline, segment.tick_bound);
     let found = optional_row(read.conn, FOLD_HEAD_SQL, query, fold_head_row);
     found.and_then(|row| row.map(|row| fold_head_of(read, segment, row)).transpose())
+}
+
+/// The latest fold-head row of the nearest segment that holds one at or below
+/// its visible Tick.
+fn latest_fold_head(
+    read: &SealedReadV1<'_>,
+    path: &[SegmentV1],
+) -> Result<Option<FoldHeadRowV1>, CoreError> {
+    let fold_head = |segment: &SegmentV1| segment_fold_head(read, segment);
+    first_found(path.iter().rev(), fold_head)
 }
 
 /// The node of the first hit of a digest lookup.
@@ -2344,10 +2622,12 @@ fn fold_cursor_at(
     read: &SealedReadV1<'_>,
     path: &[SegmentV1],
 ) -> Result<Option<FactualFoldCursorV1>, CoreError> {
-    let fold_head = |segment: &SegmentV1| segment_fold_head(read, segment);
-    let latest = first_found(path.iter().rev(), fold_head);
+    let latest = latest_fold_head(read, path);
     let lookup = |digest: &Hash| node_with_digest(read, path, digest);
-    latest.and_then(|found| fold_cursor_of(found, lookup))
+    latest.and_then(|found| {
+        let row = found.map(|(_, scanned, head)| (scanned, head));
+        fold_cursor_of(row, lookup)
+    })
 }
 
 /// The local `seq`, type, stored payload hash, and key columns of an Event row.
@@ -2431,14 +2711,334 @@ fn fold_window_at(
     newest.and_then(|found| fold_window_of(found, |seqs| event_nodes(read, path, seqs)))
 }
 
-/// The stored row counts of the Timeline's own committed prefix set.
+/// The counts of the records of a Timeline's open segment: those from the
+/// latest frontier's opening Tick on.
+const OPEN_COUNTS_SQL: &str = "SELECT COALESCE(SUM(node_count), 0), COALESCE(SUM(edge_count), 0),
+            COALESCE(SUM(input_count), 0)
+     FROM counterfactual_dependency_records
+     WHERE timeline_id = ?1 AND generation = -1 AND record_tick >= COALESCE(
+         (SELECT MAX(opening_tick) FROM counterfactual_dependency_segment_frontiers
+          WHERE timeline_id = ?1), 0)";
+
+/// The latest frontier of a Timeline that opens at or before a Tick (`?2`).
+/// It is ordered by opening Tick, which rises with the segment index, so the
+/// index that bounds it also serves the order and one row is read.
+const FRONTIER_AT_SQL: &str = "SELECT segment_index, sealed, key_person, key_epoch
+     FROM counterfactual_dependency_segment_frontiers
+     WHERE timeline_id = ?1 AND opening_tick <= ?2 ORDER BY opening_tick DESC LIMIT 1";
+
+/// The latest chain row from one Tick (`?2`) through another (`?3`).
+const CHAIN_IN_SQL: &str = "SELECT tick, sealed, key_person, key_epoch
+     FROM counterfactual_dependency_record_chain
+     WHERE timeline_id = ?1 AND tick >= ?2 AND tick <= ?3 ORDER BY tick DESC LIMIT 1";
+
+/// The chain row of one Tick, if it has one.
+const CHAINED_SQL: &str = "SELECT tick FROM counterfactual_dependency_record_chain
+     WHERE timeline_id = ?1 AND tick = ?2";
+
+/// The first Tick of a Timeline with a chain row: segment 0's seal records it
+/// once that segment is sealed.
+const CHAINED_FROM_SQL: &str = "SELECT COALESCE(
+         (SELECT chain_from_tick FROM counterfactual_dependency_segment_seals
+          WHERE timeline_id = ?1 AND segment_index = 0),
+         (SELECT MIN(tick) FROM counterfactual_dependency_record_chain WHERE timeline_id = ?1))";
+
+/// The edge place of one node, in the `EDGE_NODES_SQL` column order.
+const NODE_EDGES_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_ordinal,
+            schema_id, artifact_digest, record_tick, first_edge, edge_count
+     FROM counterfactual_dependency_nodes
+     WHERE timeline_id = ?1 AND generation = ?2 AND tick = ?3 AND scheduler_position = ?4
+       AND owner_id = ?5 AND output_ordinal = ?6";
+
+/// The Tick number of a Timeline's first own committed Tick.
+const FIRST_TICK_SQL: &str = "SELECT MIN(tick) FROM counterfactual_dependency_commit_ranges
+     WHERE timeline_id = ?1";
+
+/// The latest chain row from one Tick on, and the first Tick from there that
+/// has one.
+const CHAIN_SPAN_SQL: &str = "SELECT tick, sealed, key_person, key_epoch,
+            (SELECT MIN(tick) FROM counterfactual_dependency_record_chain
+             WHERE timeline_id = ?1 AND tick >= ?2)
+     FROM counterfactual_dependency_record_chain
+     WHERE timeline_id = ?1 AND tick >= ?2 ORDER BY tick DESC LIMIT 1";
+
+/// The number, sealed values and key columns of a segment row.
+type StoredSegmentRowV1 = (i64, Vec<u8>, Option<String>, Option<i64>);
+
+/// The columns of [`CHAIN_SPAN_SQL`].
+type ChainSpanRowV1 = (i64, Vec<u8>, Option<String>, Option<i64>, i64);
+
+/// The columns of a segment row.
+fn segment_row(row: &Row<'_>) -> rusqlite::Result<StoredSegmentRowV1> {
+    <StoredSegmentRowV1>::try_from(row)
+}
+
+/// The columns of a chain span row.
+fn chain_span_row(row: &Row<'_>) -> rusqlite::Result<ChainSpanRowV1> {
+    <ChainSpanRowV1>::try_from(row)
+}
+
+/// The stored counts of a Timeline's open segment.
 fn prefix_counts(
     conn: &Connection,
     timeline: TimelineId,
 ) -> Result<RecordedSetCountsV1, CoreError> {
-    let set = DependencySetV1::new(timeline, PREFIX_GENERATION);
-    let state = settle_factual(read_set_state(conn, &set));
-    state.map(|read| read.counts)
+    let id = timeline.to_string();
+    conn.query_row(OPEN_COUNTS_SQL, [id], |row| {
+        <(i64, i64, i64)>::try_from(row).map(<[i64; 3]>::from)
+    })
+    .map_err(SqliteStore::into_storage_error)
+    .and_then(|columns| match columns.map(stored_count) {
+        [Ok(nodes), Ok(edges), Ok(inputs)] => Ok(RecordedSetCountsV1 {
+            nodes,
+            edges,
+            inputs,
+        }),
+        _ => Err(factual_fault(StoreError::CorruptState)),
+    })
+}
+
+/// Open and decode a stored frontier.
+fn frontier_of(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+    (index, sealed, person, epoch): StoredSegmentRowV1,
+) -> Result<SegmentFrontierV1, CoreError> {
+    let table = FRONTIERS_TABLE_NAME;
+    let columns = (person, epoch);
+    opened_prefix_row::<2>(read, timeline, table, index, &sealed, &columns).and_then(|[bytes, _]| {
+        let decoded = SegmentFrontierV1::decode(&bytes).or(Err(StoreError::CorruptState));
+        decoded.map_err(factual_fault)
+    })
+}
+
+/// The frontier that opens the segment holding `tick`; segment 0 has none.
+fn frontier_at(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+    tick: i64,
+) -> Result<Option<SegmentFrontierV1>, CoreError> {
+    let query = (timeline.to_string(), tick);
+    let found = optional_row(read.conn, FRONTIER_AT_SQL, query, segment_row);
+    found.and_then(|row| row.map(|row| frontier_of(read, timeline, row)).transpose())
+}
+
+/// The Tick number of the Timeline's first own committed Tick.
+fn first_own_tick(conn: &Connection, timeline: TimelineId) -> Result<Option<u64>, CoreError> {
+    let id = timeline.to_string();
+    conn.query_row(FIRST_TICK_SQL, [id], |row| row.get::<_, Option<i64>>(0))
+        .map_err(SqliteStore::into_storage_error)
+        .and_then(|tick| tick.map(stored_unsigned).transpose())
+}
+
+/// The chain rows of the segment that opens at `opening`, if it has one.
+fn chain_since(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+    opening: i64,
+) -> Result<Option<SegmentChainV1>, CoreError> {
+    let query = (timeline.to_string(), opening);
+    let found = optional_row(read.conn, CHAIN_SPAN_SQL, query, chain_span_row);
+    found.and_then(|row| {
+        row.map(|(tick, sealed, person, epoch, first)| {
+            let table = CHAIN_TABLE_NAME;
+            let columns = (person, epoch);
+            let opened = opened_prefix_row::<2>(read, timeline, table, tick, &sealed, &columns);
+            let latest = opened.and_then(|[_, chain]| stored_hash(chain).map_err(factual_fault));
+            stored_unsigned(first)
+                .and_then(|from_tick| latest.map(|latest| SegmentChainV1 { from_tick, latest }))
+        })
+        .transpose()
+    })
+}
+
+/// The open segment of a Timeline's own set.
+fn open_segment_of(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+) -> Result<OpenSegmentV1, CoreError> {
+    frontier_at(read, timeline, i64::MAX).and_then(|frontier| {
+        let opening = sql_tick(frontier.map_or(0, |found| found.opening_tick));
+        let first = first_own_tick(read.conn, timeline);
+        let counts = prefix_counts(read.conn, timeline);
+        let chain = chain_since(read, timeline, opening);
+        first.and_then(|first_own_tick| {
+            counts.and_then(|counts| {
+                chain.map(|chain| OpenSegmentV1 {
+                    frontier,
+                    first_own_tick,
+                    counts,
+                    chain,
+                })
+            })
+        })
+    })
+}
+
+/// The chain digest of the latest chained Tick in `first..=last`.
+fn chain_digest_in(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+    (first, last): (i64, i64),
+) -> Result<Option<Hash>, CoreError> {
+    let query = (timeline.to_string(), first, last);
+    let found = optional_row(read.conn, CHAIN_IN_SQL, query, segment_row);
+    found.and_then(|row| {
+        row.map(|(tick, sealed, person, epoch)| {
+            let table = CHAIN_TABLE_NAME;
+            let columns = (person, epoch);
+            let opened = opened_prefix_row::<2>(read, timeline, table, tick, &sealed, &columns);
+            opened.and_then(|[_, chain]| stored_hash(chain).map_err(factual_fault))
+        })
+        .transpose()
+    })
+}
+
+/// What a segment contributes to the prefix commitment, `frontier` being the
+/// one that opens the segment of its cut.
+fn commitment_entry(
+    read: &SealedReadV1<'_>,
+    segment: &SegmentV1,
+    frontier: Option<&SegmentFrontierV1>,
+) -> Result<PrefixCommitmentEntryV1, CoreError> {
+    let timeline = segment.set.owner;
+    let opening = frontier.map_or(0, |found| sql_tick(found.opening_tick));
+    let seal = frontier.map_or_else(Hash::zero, |found| found.previous_seal_digest);
+    let chain = chain_digest_in(read, timeline, (opening, segment.tick_bound));
+    let cut = stored_unsigned(segment.tick_bound);
+    chain.and_then(|chain| {
+        cut.map(|cut_tick| PrefixCommitmentEntryV1 {
+            timeline_id: timeline,
+            cut_tick,
+            seal_digest: seal,
+            chain_digest: chain.unwrap_or_else(Hash::zero),
+        })
+    })
+}
+
+/// The stored input edges of a node of a set.
+fn input_edges(
+    read: &SealedReadV1<'_>,
+    set: &DependencySetV1,
+    node: &DependencyNodeRecordV1,
+) -> Result<Vec<DependencyEdgeRecordV1>, CoreError> {
+    let coordinate = node.coordinate();
+    let values = params![
+        set.timeline,
+        set.generation,
+        sql_tick(coordinate.tick()),
+        i64::from(coordinate.scheduler_position()),
+        coordinate.owner_id(),
+        i64::from(coordinate.output_ordinal())
+    ];
+    let mut last = LastBlockV1::default();
+    let found = optional_row(read.conn, NODE_EDGES_SQL, values, edge_node_row);
+    found.and_then(|row| {
+        row.map(|row| settle_factual(edges_of_node(read, set, None, &mut last, Ok(row))))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    })
+}
+
+/// A chained Tick is proven by its chain row, and a Tick before the first
+/// chained one by its input edges.
+fn root_proof(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+    node: &DependencyNodeRecordV1,
+) -> Result<ReferencedRootProofV1, CoreError> {
+    let tick = node.coordinate().tick();
+    let id = timeline.to_string();
+    let query = params![id, sql_tick(tick)];
+    let chained = optional_row(read.conn, CHAINED_SQL, query, first_column);
+    let from = read
+        .conn
+        .query_row(CHAINED_FROM_SQL, [&id], |row| row.get::<_, Option<i64>>(0))
+        .map_err(SqliteStore::into_storage_error)
+        .and_then(|from| from.map(stored_unsigned).transpose());
+    chained.and_then(|chained| {
+        from.and_then(|from| {
+            if chained.is_some() {
+                Ok(ReferencedRootProofV1::CommitChain)
+            } else if from.is_some_and(|from| tick >= from) {
+                Ok(ReferencedRootProofV1::Missing)
+            } else {
+                let set = DependencySetV1::new(timeline, PREFIX_GENERATION);
+                input_edges(read, &set, node).map(ReferencedRootProofV1::Legacy)
+            }
+        })
+    })
+}
+
+/// The visible node of each digest with the Timeline that recorded it and what
+/// proves its input edges.
+fn referenced_roots(
+    read: &SealedReadV1<'_>,
+    path: &[SegmentV1],
+    digests: &[Hash],
+) -> Result<Vec<ReferencedRootV1>, CoreError> {
+    let found = resolve_batch(path, digests.len(), |segment, pending| {
+        let hits = digest_batch(read, segment, digests, pending);
+        hits.map(|hits| {
+            hits.into_iter()
+                .map(|(slot, (node, _))| (slot, (segment.set.owner, node)))
+                .collect()
+        })
+    });
+    found.and_then(|found| {
+        found
+            .into_iter()
+            .flatten()
+            .map(|(timeline_id, node)| {
+                root_proof(read, timeline_id, &node).map(|proof| ReferencedRootV1 {
+                    timeline_id,
+                    node,
+                    proof,
+                })
+            })
+            .collect()
+    })
+}
+
+/// The frontier of the segment that holds each segment's cut.
+fn cut_frontiers(
+    read: &SealedReadV1<'_>,
+    path: &[SegmentV1],
+) -> Result<Vec<Option<SegmentFrontierV1>>, CoreError> {
+    path.iter()
+        .map(|segment| frontier_at(read, segment.set.owner, segment.tick_bound))
+        .collect()
+}
+
+/// The sealed prefix of `path` with the node of each digest, or `None` when no
+/// segment opened at or before its Timeline's cut.
+fn sealed_prefix_over(
+    read: &SealedReadV1<'_>,
+    path: &[SegmentV1],
+    digests: &[Hash],
+) -> Result<Option<SealedPrefixV1>, CoreError> {
+    cut_frontiers(read, path).and_then(|frontiers| {
+        let sealed = frontiers.iter().any(Option::is_some);
+        sealed
+            .then(|| closure_of(read, path, &frontiers, digests))
+            .transpose()
+    })
+}
+
+/// The commitment and the asked nodes of a sealed prefix.
+fn closure_of(
+    read: &SealedReadV1<'_>,
+    path: &[SegmentV1],
+    frontiers: &[Option<SegmentFrontierV1>],
+    digests: &[Hash],
+) -> Result<SealedPrefixV1, CoreError> {
+    let commitment = path
+        .iter()
+        .zip(frontiers)
+        .map(|(segment, frontier)| commitment_entry(read, segment, frontier.as_ref()))
+        .collect::<Result<Vec<_>, CoreError>>();
+    let roots = referenced_roots(read, path, digests);
+    commitment.and_then(|commitment| roots.map(|roots| SealedPrefixV1 { commitment, roots }))
 }
 
 impl SqliteStore {
@@ -2498,18 +3098,6 @@ impl SqliteStore {
     ) -> Result<FactualFoldWindowV1, CoreError> {
         self.read_factual(timeline, |read, path| fold_window_at(read, path, range))
     }
-
-    /// The stored counts of the Timeline's own prefix set. It needs the
-    /// visibility and the authorization of the whole ancestry, but not the
-    /// segments, which the counts ignore.
-    fn read_prefix_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.read_fenced(timeline, |held| {
-            let chain = held.factual_chain(timeline);
-            chain
-                .and_then(|_| require_schema(&held.conn))
-                .and_then(|()| prefix_counts(&held.conn, timeline))
-        })
-    }
 }
 
 impl FactualPrefixReadPortV1 for SqliteStore {
@@ -2548,8 +3136,14 @@ impl FactualPrefixReadPortV1 for SqliteStore {
         self.read_factual(timeline, |read, path| last_step(read, path, owner))
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.read_prefix_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.read_fenced(timeline, |held| {
+            let path = held.factual_path(timeline).and_then(schema_required);
+            path.and_then(|path| next_segment(&held.tick_prefix(timeline, path), timeline))
+        })
     }
 
     fn fold_cursor(&self, timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
@@ -2576,6 +3170,124 @@ const INSERT_BINDING_SQL: &str = "INSERT INTO counterfactual_dependency_event_no
 const INSERT_FOLD_HEAD_SQL: &str = "INSERT INTO counterfactual_dependency_fold_heads
      (timeline_id, tick, scanned_through, sealed, key_person, key_epoch)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+const INSERT_SEAL_SQL: &str = "INSERT INTO counterfactual_dependency_segment_seals
+     (timeline_id, segment_index, first_tick, last_tick, node_count, edge_count, input_count,
+      chain_from_tick, sealed, key_person, key_epoch)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
+
+const INSERT_FRONTIER_SQL: &str = "INSERT INTO counterfactual_dependency_segment_frontiers
+     (timeline_id, segment_index, opening_tick, sealed, key_person, key_epoch)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+const INSERT_CHAIN_SQL: &str = "INSERT INTO counterfactual_dependency_record_chain
+     (timeline_id, tick, sealed, key_person, key_epoch)
+     VALUES (?1, ?2, ?3, ?4, ?5)";
+
+/// The sealed column and key columns of a prefix row that its Timeline and
+/// one number key.
+fn sealed_prefix_row(
+    key: &PersonStoreKeyV1,
+    timeline: TimelineId,
+    table: &str,
+    number: i64,
+    values: &[&[u8]],
+) -> Result<(Vec<u8>, KeyColumnsV1), CoreError> {
+    let id = timeline.to_string();
+    let row_key = [
+        PersonKeyColumnV1::Text(&id),
+        PersonKeyColumnV1::Integer(number),
+    ];
+    let record = PersonRecordRefV1 {
+        timeline,
+        table,
+        row_key: &row_key,
+    };
+    seal_values(key, &record, values).map(|sealed| (sealed, key_columns(key)))
+}
+
+/// Insert the seal of the segment a boundary closes.
+fn insert_seal(
+    conn: &Connection,
+    key: &PersonStoreKeyV1,
+    timeline: TimelineId,
+    boundary: &SegmentBoundaryV1,
+) -> Result<(), CoreError> {
+    let seal = &boundary.seal;
+    let index = sql_tick(seal.segment_index);
+    let digest = seal.digest();
+    let values = [
+        seal.record_chain_digest.as_bytes().as_slice(),
+        seal.opening_frontier_digest.as_bytes().as_slice(),
+        seal.previous_seal_digest.as_bytes().as_slice(),
+        digest.as_bytes().as_slice(),
+    ];
+    let sealed = sealed_prefix_row(key, timeline, SEALS_TABLE_NAME, index, &values);
+    sealed.and_then(|(sealed, (person, epoch))| {
+        let row = params![
+            timeline.to_string(),
+            index,
+            sql_tick(seal.first_tick),
+            sql_tick(seal.last_tick),
+            sql_count(seal.counts.nodes),
+            sql_count(seal.counts.edges),
+            sql_count(seal.counts.inputs),
+            sql_tick(seal.chain_from_tick),
+            sealed,
+            person,
+            epoch
+        ];
+        conn.execute(INSERT_SEAL_SQL, row)
+            .map(|_| ())
+            .map_err(SqliteStore::into_storage_error)
+    })
+}
+
+/// Insert the frontier of the segment a boundary opens.
+fn insert_frontier(
+    conn: &Connection,
+    key: &PersonStoreKeyV1,
+    timeline: TimelineId,
+    boundary: &SegmentBoundaryV1,
+) -> Result<(), CoreError> {
+    let frontier = &boundary.frontier;
+    let index = sql_tick(frontier.segment_index);
+    let bytes = frontier.encode();
+    let digest = frontier.digest();
+    let values = [bytes.as_slice(), digest.as_bytes().as_slice()];
+    let sealed = sealed_prefix_row(key, timeline, FRONTIERS_TABLE_NAME, index, &values);
+    sealed.and_then(|(sealed, (person, epoch))| {
+        let opening = sql_tick(frontier.opening_tick);
+        let row = params![timeline.to_string(), index, opening, sealed, person, epoch];
+        conn.execute(INSERT_FRONTIER_SQL, row)
+            .map(|_| ())
+            .map_err(SqliteStore::into_storage_error)
+    })
+}
+
+/// Insert the record-chain row of a Tick.
+fn insert_chain_row(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    timeline: TimelineId,
+    tick: u64,
+    install: &SegmentInstallV1,
+) -> Result<(), CoreError> {
+    let tick = sql_tick(tick);
+    let values = [
+        install.dependencies_digest.as_bytes().as_slice(),
+        install.chain_digest.as_bytes().as_slice(),
+    ];
+    sealer
+        .sqlite_timeline_key(conn, timeline)
+        .and_then(|key| sealed_prefix_row(&key, timeline, CHAIN_TABLE_NAME, tick, &values))
+        .and_then(|(sealed, (person, epoch))| {
+            let row = params![timeline.to_string(), tick, sealed, person, epoch];
+            conn.execute(INSERT_CHAIN_SQL, row)
+                .map(|_| ())
+                .map_err(SqliteStore::into_storage_error)
+        })
+}
 
 /// Insert the commit range of a Tick.
 fn insert_commit_range(
@@ -2633,23 +3345,13 @@ fn insert_fold_head(
     row: (Seq, Hash),
 ) -> Result<(), CoreError> {
     let (scanned, head) = row;
-    let id = timeline.to_string();
     let tick = sql_tick(tick);
-    let row_key = [
-        PersonKeyColumnV1::Text(&id),
-        PersonKeyColumnV1::Integer(tick),
-    ];
-    let record = PersonRecordRefV1 {
-        timeline,
-        table: FOLD_HEADS_TABLE_NAME,
-        row_key: &row_key,
-    };
+    let values = [head.as_bytes().as_slice()];
     sealer
         .sqlite_timeline_key(conn, timeline)
-        .and_then(|key| {
-            seal_values(&key, &record, &[head.as_bytes()]).map(|sealed| (sealed, key_columns(&key)))
-        })
+        .and_then(|key| sealed_prefix_row(&key, timeline, FOLD_HEADS_TABLE_NAME, tick, &values))
         .and_then(|(sealed, (person, epoch))| {
+            let id = timeline.to_string();
             let values = params![id, tick, seq_as_i64(scanned), sealed, person, epoch];
             conn.execute(INSERT_FOLD_HEAD_SQL, values)
                 .map(|_| ())
@@ -2658,7 +3360,8 @@ fn insert_fold_head(
 }
 
 /// Install a checked Tick through the one install path, then the fold-head
-/// row of a scheduled Tick (ADR-064 R4.3), in the caller's transaction.
+/// row of a scheduled Tick and the Tick's record-chain row, in
+/// the caller's transaction.
 fn install_planned_rows(
     conn: &Connection,
     sealer: &PersonSealerV1,
@@ -2671,6 +3374,7 @@ fn install_planned_rows(
     let insert = |row| insert_fold_head(conn, sealer, timeline, tick, row);
     install_factual_tick(conn, sealer, timeline, record, range, &planned.event_nodes)
         .and_then(|()| planned.fold_head.map_or(Ok(()), insert))
+        .and_then(|()| insert_chain_row(conn, sealer, timeline, tick, &planned.segment))
 }
 
 /// Install one committed Tick of the Timeline's prefix set: its record,
@@ -2706,6 +3410,22 @@ struct SqlitePrefixV1<'a> {
     timeline: TimelineId,
     /// The Timeline's ancestry, oldest first and its own set last.
     path: Vec<SegmentV1>,
+    /// Whether the store opens further segments.
+    segment_rollover: SegmentRolloverV1,
+}
+
+impl SqlitePrefixV1<'_> {
+    /// Whether an ancestor holds the artifact digest of a node of the record
+    /// at or before its cut.
+    fn inherits_any(&self, record: &TickDependencyRecordV1) -> Result<bool, CoreError> {
+        let ancestors = &self.path[..self.path.len().saturating_sub(1)];
+        let digests: Vec<Hash> = record
+            .nodes()
+            .iter()
+            .map(|node| node.coordinate().artifact_digest())
+            .collect();
+        digest_nodes(&self.read, ancestors, &digests).map(|found| found.iter().any(Option::is_some))
+    }
 }
 
 impl TickPrefixV1 for SqlitePrefixV1<'_> {
@@ -2729,13 +3449,29 @@ impl TickPrefixV1 for SqlitePrefixV1<'_> {
 
     fn records_any(&self, record: &TickDependencyRecordV1) -> Result<bool, CoreError> {
         let set = DependencySetV1::new(self.timeline, PREFIX_GENERATION);
-        self.read
+        let own = self
+            .read
             .timeline_key(self.timeline)
-            .and_then(|key| nodes_collide(self.read.conn, &key, &set, record))
+            .and_then(|key| nodes_collide(self.read.conn, &key, &set, record));
+        own.and_then(|own| self.inherits_any(record).map(|inherited| own || inherited))
     }
 
     fn counts(&self) -> Result<RecordedSetCountsV1, CoreError> {
         prefix_counts(self.read.conn, self.timeline)
+    }
+
+    fn open_segment(&self) -> Result<OpenSegmentV1, CoreError> {
+        open_segment_of(&self.read, self.timeline)
+    }
+
+    /// Only the switch: no community profile is durable in this adapter, as
+    /// the community domain keeps its Timelines in memory.
+    fn rollover_unavailable(&self) -> Result<bool, CoreError> {
+        Ok(self.segment_rollover == SegmentRolloverV1::Off)
+    }
+
+    fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError> {
+        latest_fold_head(&self.read, &self.path)
     }
 
     fn sources_below(&self, digests: &[Hash], tick: u64) -> Result<bool, CoreError> {
@@ -2771,20 +3507,43 @@ impl SqliteStore {
         chain: &[(TimelineId, Seq)],
     ) -> Result<PlannedTickV1, CoreError> {
         path_of(&self.conn, timeline, chain).and_then(|path| {
-            let prefix = SqlitePrefixV1 {
-                read: SealedReadV1::new(&self.conn, self.sealer()),
-                sealer: self.sealer(),
-                hasher: self.hasher.as_ref(),
-                timeline,
-                path,
-            };
+            let prefix = self.tick_prefix(timeline, path);
             plan_tick(&prefix, timeline, basis, grant, first_seq)
         })
     }
 
-    /// Install a checked Tick: its rows, commit range and Event bindings, and
-    /// the fold-head row of a scheduled Tick (ADR-064 R4.3), in the caller's
-    /// transaction.
+    /// The prefix along `path`, as a Tick is planned against it.
+    fn tick_prefix(&self, timeline: TimelineId, path: Vec<SegmentV1>) -> SqlitePrefixV1<'_> {
+        SqlitePrefixV1 {
+            read: SealedReadV1::new(&self.conn, self.sealer()),
+            sealer: self.sealer(),
+            hasher: self.hasher.as_ref(),
+            timeline,
+            path,
+            segment_rollover: self.segment_rollover,
+        }
+    }
+
+    /// Insert the seal and frontier that a checked Tick opens a segment with,
+    /// in the caller's transaction and before the Tick's Events.
+    pub(in crate::sqlite) fn install_planned_boundary(
+        &self,
+        timeline: TimelineId,
+        planned: &FactualInstallV1,
+    ) -> Result<(), CoreError> {
+        let boundary = planned.segment.boundary.as_ref();
+        boundary.map_or(Ok(()), |boundary| {
+            let key = self.sealer().sqlite_timeline_key(&self.conn, timeline);
+            key.and_then(|key| {
+                insert_seal(&self.conn, &key, timeline, boundary)
+                    .and_then(|()| insert_frontier(&self.conn, &key, timeline, boundary))
+            })
+        })
+    }
+
+    /// Install a checked Tick: its rows, commit range and Event bindings, the
+    /// fold-head row of a scheduled Tick, and its record-chain
+    /// row, in the caller's transaction.
     pub(in crate::sqlite) fn install_planned_factual_tick(
         &self,
         timeline: TimelineId,
@@ -2795,8 +3554,244 @@ impl SqliteStore {
     }
 }
 
+/// Every seal of a Timeline with its Ticks and counts, by segment index.
+#[cfg(any(test, feature = "test-support"))]
+const ALL_SEALS_SQL: &str = "SELECT segment_index, sealed, key_person, key_epoch, first_tick,
+            last_tick, node_count, edge_count, input_count, chain_from_tick
+     FROM counterfactual_dependency_segment_seals
+     WHERE timeline_id = ?1 ORDER BY segment_index";
+
+/// Every frontier of a Timeline, by segment index.
+#[cfg(any(test, feature = "test-support"))]
+const ALL_FRONTIERS_SQL: &str = "SELECT segment_index, sealed, key_person, key_epoch
+     FROM counterfactual_dependency_segment_frontiers
+     WHERE timeline_id = ?1 ORDER BY segment_index";
+
+/// Every chain row of a Timeline, by Tick.
+#[cfg(any(test, feature = "test-support"))]
+const ALL_CHAIN_SQL: &str = "SELECT tick, sealed, key_person, key_epoch
+     FROM counterfactual_dependency_record_chain
+     WHERE timeline_id = ?1 ORDER BY tick";
+
+/// The columns of [`ALL_SEALS_SQL`].
+#[cfg(any(test, feature = "test-support"))]
+type SealColumnsV1 = (
+    i64,
+    Vec<u8>,
+    Option<String>,
+    Option<i64>,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+);
+
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn seal_columns(row: &Row<'_>) -> rusqlite::Result<SealColumnsV1> {
+    <SealColumnsV1>::try_from(row)
+}
+
+/// Open a stored seal and its stored digest.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn seal_of(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+    row: SealColumnsV1,
+) -> Result<(SegmentSealV1, Hash), CoreError> {
+    let (index, sealed, person, epoch, first, last, nodes, edges, inputs, from) = row;
+    let count = |value| stored_count(value).map_err(factual_fault);
+    let hash = |bytes| stored_hash(bytes).map_err(factual_fault);
+    let columns = (person, epoch);
+    let [chain, opening, previous, digest] =
+        opened_prefix_row::<4>(read, timeline, SEALS_TABLE_NAME, index, &sealed, &columns)?;
+    let seal = SegmentSealV1 {
+        timeline_id: timeline,
+        segment_index: stored_unsigned(index)?,
+        first_tick: stored_unsigned(first)?,
+        last_tick: stored_unsigned(last)?,
+        counts: RecordedSetCountsV1 {
+            nodes: count(nodes)?,
+            edges: count(edges)?,
+            inputs: count(inputs)?,
+        },
+        chain_from_tick: stored_unsigned(from)?,
+        record_chain_digest: hash(chain)?,
+        opening_frontier_digest: hash(opening)?,
+        previous_seal_digest: hash(previous)?,
+    };
+    Ok((seal, hash(digest)?))
+}
+
+/// The segment rows of a Timeline, opened.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn segment_rows_of(
+    read: &SealedReadV1<'_>,
+    timeline: TimelineId,
+) -> Result<FactualSegmentRowsV1, CoreError> {
+    let id = timeline.to_string();
+    let hash = |bytes| stored_hash(bytes).map_err(factual_fault);
+    let mut held = FactualSegmentRowsV1::default();
+    for row in all_rows(read.conn, ALL_SEALS_SQL, [&id], seal_columns)? {
+        held.seals.push(seal_of(read, timeline, row)?);
+    }
+    for (index, sealed, person, epoch) in
+        all_rows(read.conn, ALL_FRONTIERS_SQL, [&id], segment_row)?
+    {
+        let table = FRONTIERS_TABLE_NAME;
+        let columns = (person, epoch);
+        let [bytes, digest] =
+            opened_prefix_row::<2>(read, timeline, table, index, &sealed, &columns)?;
+        held.frontiers.push((bytes, hash(digest)?));
+    }
+    for (tick, sealed, person, epoch) in all_rows(read.conn, ALL_CHAIN_SQL, [&id], segment_row)? {
+        let table = CHAIN_TABLE_NAME;
+        let columns = (person, epoch);
+        let [dependencies, chain] =
+            opened_prefix_row::<2>(read, timeline, table, tick, &sealed, &columns)?;
+        let row = (stored_unsigned(tick)?, hash(dependencies)?, hash(chain)?);
+        held.chain.push(row);
+    }
+    Ok(held)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl SqliteStore {
+    /// Add `counts` to the Timeline's open segment, as if earlier Ticks had
+    /// filled it.
+    ///
+    /// The latest record row is raised behind its immutability trigger, on this
+    /// store's own connection so that a bound erasure gate stays valid.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn fill_factual_set_for_test(
+        &self,
+        timeline: TimelineId,
+        counts: RecordedSetCountsV1,
+    ) -> Result<(), CoreError> {
+        let CounterfactualSchemaObjectV1 { name, body, .. } = RECORDS_IMMUTABLE;
+        let own = format!("timeline_id = '{timeline}' AND generation = -1");
+        let sql = format!(
+            "DROP TRIGGER {name};
+             UPDATE counterfactual_dependency_records SET node_count = node_count + {},
+                 edge_count = edge_count + {}, input_count = input_count + {}
+             WHERE {own} AND record_tick =
+                 (SELECT MAX(record_tick) FROM counterfactual_dependency_records WHERE {own});
+             CREATE TRIGGER {name} {body};",
+            counts.nodes, counts.edges, counts.inputs,
+        );
+        self.conn
+            .execute_batch(&sql)
+            .map_err(Self::into_storage_error)
+    }
+
+    /// Delete the chain row of one Tick, as a faulty store would leave it,
+    /// behind its retention trigger and on this store's own connection.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn drop_chain_row_for_test(
+        &self,
+        timeline: TimelineId,
+        tick: u64,
+    ) -> Result<(), CoreError> {
+        let CounterfactualSchemaObjectV1 { name, body, .. } = CHAIN_RETAINED;
+        let sql = format!(
+            "DROP TRIGGER {name};
+             DELETE FROM counterfactual_dependency_record_chain
+             WHERE timeline_id = '{timeline}' AND tick = {tick};
+             CREATE TRIGGER {name} {body};"
+        );
+        self.conn
+            .execute_batch(&sql)
+            .map_err(Self::into_storage_error)
+    }
+
+    /// Take the edges from every node the Tick `tick` recorded.
+    ///
+    /// It leaves them as a faulty store would, behind the immutability trigger
+    /// and on this store's own connection.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn drop_record_edges_for_test(
+        &self,
+        timeline: TimelineId,
+        tick: u64,
+    ) -> Result<(), CoreError> {
+        let CounterfactualSchemaObjectV1 { name, body, .. } = NODES_IMMUTABLE;
+        let sql = format!(
+            "DROP TRIGGER {name};
+             UPDATE counterfactual_dependency_nodes SET edge_count = 0
+             WHERE timeline_id = '{timeline}' AND record_tick = {tick};
+             CREATE TRIGGER {name} {body};"
+        );
+        self.conn
+            .execute_batch(&sql)
+            .map_err(Self::into_storage_error)
+    }
+
+    /// Run `read` and count the `SQLite` virtual-machine steps it takes.
+    ///
+    /// Only the steps on this store's own connection are counted.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn counted_steps_for_test<T>(
+        &mut self,
+        read: impl FnOnce(&Self) -> T,
+    ) -> Result<(T, u64), CoreError> {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = std::sync::Arc::clone(&steps);
+        self.conn
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .and_then(|()| {
+                let found = read(self);
+                self.conn
+                    .progress_handler(0, None::<fn() -> bool>)
+                    .map(|()| (found, steps.load(std::sync::atomic::Ordering::Relaxed)))
+            })
+            .map_err(Self::into_storage_error)
+    }
+
+    /// The segment rows of a Timeline, under its erasure read fence.
+    ///
+    /// # Errors
+    /// Returns the fence's refusal, or a storage fault for a row that does not
+    /// open.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn factual_segment_rows_for_test(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualSegmentRowsV1, CoreError> {
+        self.read_fenced(timeline, |held| {
+            held.factual_chain(timeline).and_then(|_| {
+                let read = SealedReadV1::new(&held.conn, held.sealer());
+                segment_rows_of(&read, timeline)
+            })
+        })
+    }
+
     /// Seed committed factual Ticks into a Timeline's committed prefix set,
     /// through the install path the pipeline commit uses, in one transaction.
     ///
@@ -2898,6 +3893,29 @@ mod tests {
             [],
             |row| row.get::<_, i64>(0),
         ))
+    }
+
+    /// The latest step node of an owner is one seek of the by-owner index
+    /// and reads no edge row.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn the_step_node_of_an_owner_is_a_seek_of_the_by_owner_index() {
+        let (store, _) = published_store();
+        let explain = format!("EXPLAIN QUERY PLAN {STEP_NODE_SQL}");
+        let values = params!["timeline", PREFIX_GENERATION, "owner", 1_i64];
+        let mut statement = ok(store.conn.prepare(&explain));
+        let rows = statement.query_map(values, |row| row.get::<_, String>(3));
+        let steps = ok(ok(rows).collect::<rusqlite::Result<Vec<_>>>());
+
+        let seek = "SEARCH counterfactual_dependency_nodes USING INDEX \
+                    counterfactual_dependency_nodes_by_owner";
+        assert!(steps[0].starts_with(seek), "{steps:?}");
+        assert!(
+            !steps
+                .iter()
+                .any(|step| step.contains("SCAN") || step.contains("edge")),
+            "{steps:?}"
+        );
     }
 
     /// An in-doubt invalidation with a record is `OutcomeUnknown`, records

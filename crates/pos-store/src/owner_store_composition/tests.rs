@@ -406,11 +406,11 @@ fn a_lease_free_mismatch_with_an_unproven_disposal_keeps_the_mode_lock() -> Test
 
 #[test]
 fn a_store_of_another_version_keeps_its_refusal() -> TestResult {
-    let fixture = fixture(true, "PRAGMA user_version = 3")?;
+    let fixture = fixture(true, "PRAGMA user_version = 4")?;
     assert_eq!(
         refusal(fixture.leased()?.open(fixture.context())),
         Some(Refusal::Store(OwnerStoreBindingErrorV1::StoreVersion(
-            StoreVersionRefusalV1::Newer { found: 3 }
+            StoreVersionRefusalV1::Newer { found: 4 }
         )))
     );
     assert_eq!(fixture.exclusive(MAIN), Ok(()));

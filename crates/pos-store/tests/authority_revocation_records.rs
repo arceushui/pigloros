@@ -15,13 +15,14 @@ use pos_core::{
     CapabilityScopeDraftV1, CapabilityScopeV1, CoreError, DelegateClassV1, EntityId,
     ErasureContainmentGateV1, ErasureInventoryPersistencePortV1,
     ErasureProtectedEffectDispositionV1, ErasureProtectedEffectIntervalV1, EventDraft, EventStore,
-    FactualTickContextV1, FactualTickShapeV1, Hash, Kind, PersistedAuthorityV1,
-    PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1,
-    PipelineAdmissionFenceV1, PipelineAdmissionPortV1, PipelineAttemptDraftV1, PipelineAttemptIdV1,
-    PipelineAttemptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
-    PipelineObservationAnchorV1, PipelineOutcomeV1, PipelinePreconditionV1,
-    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, PrincipalRefV1, Seq, SeqRange,
-    TentativePipelineResultV1, TimelineId, DELEGATE_ACTION_V1, PIPELINE_CONTRACT_VERSION_V1,
+    FactualSegmentBindingV1, FactualTickContextV1, FactualTickShapeV1, Hash, Kind,
+    PersistedAuthorityV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
+    PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1, PipelineDraftBatchV1,
+    PipelineEvidenceRefV1, PipelineIngressV1, PipelineObservationAnchorV1, PipelineOutcomeV1,
+    PipelinePreconditionV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1,
+    PrincipalRefV1, Seq, SeqRange, TentativePipelineResultV1, TimelineId, DELEGATE_ACTION_V1,
+    PIPELINE_CONTRACT_VERSION_V1,
 };
 use pos_store::{
     memory::MemoryStore,
@@ -283,6 +284,7 @@ fn basis(
         attempt_id: ok(PipelineAttemptIdV1::try_new([key; 16])),
         evidence_digest: hash(60),
         authority_grant: hash(2),
+        segment: FactualSegmentBindingV1::FIRST,
     };
     let shape = FactualTickShapeV1::Human(vec![draft.clone()]);
     let dependencies = ok(assemble_factual_tick(&context, &shape));

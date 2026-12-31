@@ -255,10 +255,21 @@ fn frontier_framing_failures_are_closed() {
         0,
     );
     assert_eq!(parse(invalidation_magic), StoreError::UnsupportedVersion);
+    let mut version_three = FRONTIER_PREFIX;
+    version_three[5] = 0x03;
+    let version_three = frame((0x91, 0x90), version_three, FRONTIER_DOMAIN, &fields, 0);
+    assert_eq!(parse(version_three), StoreError::UnsupportedVersion);
     let mut version_two = FRONTIER_PREFIX;
     version_two[5] = 0x02;
     let version_two = frame((0x91, 0x90), version_two, FRONTIER_DOMAIN, &fields, 0);
-    assert_eq!(parse(version_two), StoreError::UnsupportedVersion);
+    let sealed = ok(RecomputationFrontierBytesV1::try_from_canonical(
+        version_two,
+    ));
+    assert!(sealed.sealed_prefix());
+    let unsealed = ok(RecomputationFrontierBytesV1::try_from_canonical(
+        valid.clone(),
+    ));
+    assert!(!unsealed.sealed_prefix());
     assert_eq!(parse(valid[..6].to_vec()), StoreError::InvalidEncoding);
 
     let mut wrong_digest_head = valid.clone();

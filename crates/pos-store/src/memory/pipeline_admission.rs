@@ -467,12 +467,12 @@ mod tests {
         assemble_factual_tick, AppendDedupScope, AppendIdentity, CanonicalBytes, EntityId,
         ErasureContainmentGateV1, EventDraft, EventStore, FactualDriverStepV1, FactualFoldCursorV1,
         FactualHeadV1, FactualOutputV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-        FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
-        FactualTickShapeV1, Kind, PipelineAdmissionBasisDraftV1, PipelineAttemptDraftV1,
-        PipelineAttemptIdV1, PipelineAttemptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1,
-        PipelineIngressV1, PipelineObservationAnchorV1, PipelinePreconditionV1,
-        PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, RecordedSetCountsV1,
-        SeqRange, TentativePipelineResultV1, MAX_RECORDED_DEPENDENCY_NODES_V1,
+        FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+        FactualTickDependenciesV1, FactualTickShapeV1, Kind, PipelineAdmissionBasisDraftV1,
+        PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1, PipelineDraftBatchV1,
+        PipelineEvidenceRefV1, PipelineIngressV1, PipelineObservationAnchorV1,
+        PipelinePreconditionV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1,
+        RecordedSetCountsV1, SeqRange, TentativePipelineResultV1, MAX_RECORDED_DEPENDENCY_NODES_V1,
         PIPELINE_CONTRACT_VERSION_V1,
     };
     use ulid::Ulid;
@@ -498,6 +498,7 @@ mod tests {
             attempt_id: ok(PipelineAttemptIdV1::try_new([1; 16])),
             evidence_digest: Hash::from_bytes([5; 32]),
             authority_grant: Hash::from_bytes([7; 32]),
+            segment: FactualSegmentBindingV1::FIRST,
         };
         let outputs = drafts
             .iter()
@@ -538,6 +539,7 @@ mod tests {
             attempt_id: ok(PipelineAttemptIdV1::try_new([1; 16])),
             evidence_digest: Hash::from_bytes([5; 32]),
             authority_grant: Hash::from_bytes([7; 32]),
+            segment: FactualSegmentBindingV1::FIRST,
         };
         let shape = FactualTickShapeV1::Human(drafts.to_vec());
         ok(assemble_factual_tick(&context, &shape))
@@ -637,7 +639,7 @@ mod tests {
         assert!(ok(store.read(timeline, SeqRange::all())).is_empty());
         assert_eq!(ok(store.pipeline_admission_fence(timeline)), Some(fence));
         assert!(store.pipeline_admission_receipts.is_empty());
-        assert!(store.dependency_prefixes.is_empty());
+        assert!(store.dependency_prefixes.sets.is_empty());
         assert_eq!(
             ok(store.last_committed_factual_tick(timeline)),
             FactualHeadV1 {
@@ -807,7 +809,7 @@ mod tests {
             assert!(ok(store.read(timeline, SeqRange::all())).is_empty());
             assert_eq!(ok(store.pipeline_admission_fence(timeline)), Some(fence));
             assert!(store.pipeline_admission_receipts.is_empty());
-            assert_eq!(ok(store.factual_set_counts(timeline)), full);
+            assert_eq!(ok(store.next_factual_segment(timeline)).open_counts, full);
         }
     }
 }

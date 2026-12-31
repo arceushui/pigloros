@@ -85,9 +85,22 @@ pub struct ValidatedDependencyGraphV1 {
     unknown_edge_coordinates: Vec<UnknownEdgeCoordinateV1>,
     by_digest: BTreeMap<[u8; 32], usize>,
     outgoing: Vec<(usize, usize)>,
+    closure_digest: Option<[u8; 32]>,
 }
 
 impl ValidatedDependencyGraphV1 {
+    /// The graph of a closure over a sealed prefix, which takes `digest` as its
+    /// own.
+    pub(super) const fn over_sealed_prefix(mut self, digest: [u8; 32]) -> Self {
+        self.closure_digest = Some(digest);
+        self
+    }
+
+    /// The digest of the closure, when the graph is over a sealed prefix.
+    pub(super) const fn closure_digest(&self) -> Option<[u8; 32]> {
+        self.closure_digest
+    }
+
     #[must_use]
     pub const fn plan_digest(&self) -> [u8; 32] {
         self.plan_digest
@@ -203,6 +216,7 @@ pub fn validate_dependency_graph_v1(
         unknown_edge_coordinates,
         by_digest,
         outgoing,
+        closure_digest: None,
     })
 }
 

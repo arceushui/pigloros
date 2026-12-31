@@ -1033,12 +1033,12 @@ fn a_newer_database_keeps_its_refusal_at_composition() -> TestResult {
     let database = directory.path().join("gateway.db");
     let path = database.to_str().ok_or("non-UTF-8 path")?;
     drop(pos_store::sqlite::SqliteStore::open(path)?);
-    rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 3")?;
+    rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 4")?;
     assert_eq!(
         open_bound_store(path).err(),
         Some(LocalErasureServeErrorV1::Load(
             LocalErasureLoadErrorV1::StoreVersion(pos_core::StoreVersionRefusalV1::Newer {
-                found: 3
+                found: 4
             })
         ))
     );
