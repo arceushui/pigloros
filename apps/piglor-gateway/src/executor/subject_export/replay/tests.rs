@@ -302,7 +302,8 @@ fn a_fork_of_an_unavailable_ancestor_has_no_result() {
         timeline_id,
         reason: ExportSkipReasonV1::AncestorUnreadable,
     };
-    assert_eq!(folded.skipped, [skipped(fork)]);
+    // The forgotten root has no readable history of its own either.
+    assert_eq!(folded.skipped, [skipped(root), skipped(fork)]);
 }
 
 /// An erased seal leaves `EXP1` without shared inputs or records.

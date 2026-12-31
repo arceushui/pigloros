@@ -949,7 +949,9 @@ fn export_chosen_items(
 }
 
 /// Pin the cut of `stored`'s claim for a build that starts at `started`.
-/// Every row of the cut is pinned, whichever members are made.
+///
+/// Every row the build may open is pinned, whichever members are made. A
+/// revision unavailable at creation is never read again, so it has no row.
 fn pin_stored_export(
     host: &mut ErasureExecutionHostV1,
     stored: &StoredExportV1,
@@ -964,6 +966,7 @@ fn pin_stored_export(
     let revisions = claim
         .revisions
         .iter()
+        .filter(|pinned| pinned.available_at_creation)
         .map(|pinned| ExportRowIdV1::Revision(pinned.key));
     for row in revisions.chain(stored.seal_id.map(ExportRowIdV1::Seal)) {
         pins.pin_row(host, row)?;

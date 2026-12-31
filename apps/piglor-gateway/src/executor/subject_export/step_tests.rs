@@ -600,7 +600,7 @@ mod linux {
                 let admitted = export_ok(finish(&mut stage.host, &commit, &served(), new)).must();
                 assert_eq!(
                     admitted.claim.timelines,
-                    [pinned_export_timeline(stage.root, 1, false)]
+                    [pinned_export_timeline(stage.root, 0, false)]
                 );
                 assert!(admitted
                     .claim
