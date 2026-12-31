@@ -288,7 +288,6 @@ impl QualifiedHostStoreV1 {
 
     /// The chosen segment rollover, for a test of the host's choice.
     #[doc(hidden)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     #[must_use]
     pub fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
         let state = self
