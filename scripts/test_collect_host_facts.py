@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,7 +98,22 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(1, code)
         for name in ("cpus", "tpm2", "os_release", "memory", "unit_sha256"):
             self.assertIsNone(found["facts"][name])
-            self.assertIn(f"missing fact: {name}\n", err)
+        for line in (
+            "cpus: no answer from nproc",
+            "tpm2: no answer from systemd-creds has-tpm2",
+            "os_release",
+            "memory",
+            "unit_sha256",
+        ):
+            self.assertIn(f"missing fact: {line}\n", err)
+
+    def test_an_empty_answer_names_the_command(self) -> None:
+        self.host.answers[facts.COMMANDS["clock"]] = (0, "")
+        code, found, err = self.collect("local")
+        self.assertEqual(1, code)
+        self.assertIsNone(found["facts"]["clock"])
+        command = "timedatectl show -p Timezone -p LocalRTC -p CanNTP -p NTP -p NTPSynchronized"
+        self.assertEqual(f"missing fact: clock: no answer from {command}\n", err)
 
     def test_a_command_that_fails_is_missing_whatever_it_printed(self) -> None:
         for name in ("cpus", "swap"):
@@ -107,7 +123,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(1, code)
         for name in ("cpus", "swap"):
             self.assertIsNone(found["facts"][name])
-            self.assertIn(f"missing fact: {name}\n", err)
+            self.assertIn(f"missing fact: {name}: no answer from ", err)
         self.assertIsNone(found["facts"]["gateway_version"])
 
     def test_the_swap_fact_leaves_out_what_is_in_use(self) -> None:
@@ -169,7 +185,7 @@ class CollectorTests(unittest.TestCase):
     def test_the_clock_fact_holds_no_time_of_day(self) -> None:
         command = facts.COMMANDS["clock"]
         self.assertEqual(("timedatectl", "show", "-p"), command[:3])
-        self.assertNotIn("TimeUSec", command[3])
+        self.assertFalse({"TimeUSec", "RTCTimeUSec"} & set(command))
 
     def test_compare_names_every_difference_but_the_time_of_collection(self) -> None:
         first = self.collect("local")[1]
@@ -222,6 +238,32 @@ class CollectorTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = facts.main(["compare", *map(str, paths)])
         return code, out.getvalue(), err.getvalue()
+
+    def test_the_real_commands_answer(self) -> None:
+        """A command that this machine has answers here, so a wrong argument shows."""
+        host = facts.Host()
+        booted = Path("/run/systemd/system").is_dir()
+        managed = {"systemctl", "timedatectl", "systemd-creds"}
+        for name, command in {**facts.COMMANDS, **facts.ANSWERS}.items():
+            # The Gateway's unit is not installed here, and some answers are rightly empty.
+            if name == "unit" or name in facts.MAY_BE_EMPTY or not shutil.which(command[0]):
+                continue
+            if command[0] in managed and command[-1] != "--version" and not booted:
+                continue
+            with self.subTest(name):
+                self.assertTrue(host.run(command)[1].strip(), " ".join(command))
+
+    @unittest.skipUnless(Path("/run/systemd/system").is_dir(), "systemd does not run here")
+    def test_the_real_property_lists_answer(self) -> None:
+        host = facts.Host()
+        clock = facts.output(host, facts.COMMANDS["clock"]) or ""
+        self.assertEqual(
+            set(facts.CLOCK_PROPERTIES), {line.split("=")[0] for line in clock.splitlines()}
+        )
+        show = ("systemctl", "show", "systemd-journald.service", "-p", facts.UNIT_PROPERTIES)
+        properties = facts.output(host, show) or ""
+        self.assertIn("FragmentPath=/", properties)
+        self.assertIn("ExecStart={", properties)
 
     def test_the_real_host_takes_a_failing_command_as_it_is(self) -> None:
         host = facts.Host()

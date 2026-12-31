@@ -10,8 +10,8 @@ reads: it writes nothing, changes no setting and reads no credential. In
 Air-Gapped mode the Gateway service must be running, because the network facts
 are read from inside its namespace.
 
-A fact that can't be read is ``null``, is named on standard error and makes the
-exit status 1. ``make_release_table.py`` refuses such a file.
+A fact that can't be read is ``null``, is named on standard error, with the
+command that gave no answer, and makes the exit status 1. ``make_release_table.py`` refuses such a file.
 
 A value that changes on a host that has not changed, such as the time of day, a
 process ID or a traffic counter, is left out, so ``compare`` ignores only
@@ -34,6 +34,9 @@ MODES = ("local", "air-gapped")
 UNIT = "piglor-gateway.service"
 PROGRAM = "/usr/bin/piglor-gateway"
 TIMEOUT = 60
+# ``timedatectl`` takes one property for each ``-p``: a comma list prints nothing and exits 0.
+CLOCK_PROPERTIES = ("Timezone", "LocalRTC", "CanNTP", "NTP", "NTPSynchronized")
+SHOW_UNIT = ("systemctl", "show", UNIT, "-p")
 # A command's standard output, taken only when it exits with 0.
 COMMANDS = {
     "collected_at": ("date", "-u", "+%Y-%m-%dT%H:%M:%SZ"),
@@ -42,7 +45,9 @@ COMMANDS = {
     "systemd": ("systemctl", "--version"),
     "glibc": ("ldd", "--version"),
     "cpus": ("nproc",),
-    "clock": ("timedatectl", "show", "-p", "Timezone,LocalRTC,CanNTP,NTP,NTPSynchronized"),
+    "clock": (
+        "timedatectl", "show", *(word for name in CLOCK_PROPERTIES for word in ("-p", name))
+    ),
     "cgroup_filesystem": ("stat", "-fc", "%T", "/sys/fs/cgroup"),
     "data_filesystem": ("findmnt", "-T", "/var/lib", "-o", "SOURCE,FSTYPE,OPTIONS"),
     # Of the file system that holds the state, so another attached disk does not change it.
@@ -130,6 +135,18 @@ def output(host: Host, command: tuple[str, ...]) -> str | None:
     return out.strip() if code == 0 else None
 
 
+def named(name: str) -> str:
+    """The fact ``name``, with the command that answers it where one command does."""
+    commands = {
+        **COMMANDS,
+        **ANSWERS,
+        "unit_properties": (*SHOW_UNIT, UNIT_PROPERTIES),
+        "gateway_version": (PROGRAM, "version"),
+    }
+    command = commands.get(name)
+    return f"{name}: no answer from {' '.join(command)}" if command else name
+
+
 def lines(data: str | None, names: tuple[str, ...]) -> str | None:
     """The ``name: value`` lines of ``data`` with these names, if every name is there."""
     if data is None:
@@ -160,9 +177,8 @@ def file_sha256(host: Host, name: str) -> str | None:
 
 
 def unit_facts(host: Host) -> dict[str, str | None]:
-    show = ("systemctl", "show", UNIT, "-p")
-    fragment = output(host, (*show, "FragmentPath", "--value"))
-    properties = output(host, (*show, UNIT_PROPERTIES))
+    fragment = output(host, (*SHOW_UNIT, "FragmentPath", "--value"))
+    properties = output(host, (*SHOW_UNIT, UNIT_PROPERTIES))
     return {
         "unit_properties": None if properties is None else RUN_STATE.sub("", properties),
         "unit_sha256": file_sha256(host, fragment or ""),
@@ -171,7 +187,7 @@ def unit_facts(host: Host) -> dict[str, str | None]:
 
 def namespace_facts(host: Host) -> dict[str, str | None]:
     """The inputs of the no-network-path predicate, from inside the running service."""
-    pid = output(host, ("systemctl", "show", UNIT, "-p", "MainPID", "--value"))
+    pid = output(host, (*SHOW_UNIT, "MainPID", "--value"))
     if pid is None or not pid.isdigit() or int(pid) == 0:
         return dict.fromkeys(AIR_GAPPED_FACTS)
     ipv6 = host.path("/proc/sys/net/ipv6").exists()
@@ -256,7 +272,7 @@ def main(arguments: list[str], host: Host | None = None) -> int:
     print(json.dumps(found, indent=2, sort_keys=True))
     missing = [name for name in required(mode) if found["facts"].get(name) is None]
     for name in missing:
-        print(f"missing fact: {name}", file=sys.stderr)
+        print(f"missing fact: {named(name)}", file=sys.stderr)
     return 1 if missing else 0
 
 

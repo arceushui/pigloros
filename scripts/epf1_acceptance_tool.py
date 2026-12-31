@@ -144,7 +144,8 @@ def described(host: Host, mode: str) -> tuple[dict, list[str]]:
 
 def describe(host: Host, mode: str) -> dict:
     document, changed = described(host, mode)
-    unread = [f"fact {name}" for name, value in document["facts"].items() if value is None]
+    missing = [name for name, value in document["facts"].items() if value is None]
+    unread = [f"fact {facts.named(name)}" for name in missing]
     unread += [f"unit file {path}" for path, value in document["units"].items() if value is None]
     if document["binary_sha256"] is None:
         unread.append(f"the program {facts.PROGRAM}")
