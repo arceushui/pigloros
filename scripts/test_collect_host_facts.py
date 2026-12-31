@@ -88,6 +88,10 @@ class CollectorTests(unittest.TestCase):
         verbs = {command[1] for command in self.host.ran if command[0] == "systemctl"}
         self.assertEqual({"--version", "cat", "show", "is-enabled"}, verbs)
 
+    def test_a_file_system_is_named_by_its_uuid(self) -> None:
+        for name in ("data_filesystem", "second_place"):
+            self.assertEqual("UUID,FSTYPE,OPTIONS", facts.COMMANDS[name][-1])
+
     def test_the_second_place_is_a_fact_that_needs_its_disk_mounted(self) -> None:
         command = facts.COMMANDS["second_place"]
         self.assertIn("--mountpoint", command)

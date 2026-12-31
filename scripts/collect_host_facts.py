@@ -51,11 +51,12 @@ COMMANDS = {
         "timedatectl", "show", *(word for name in CLOCK_PROPERTIES for word in ("-p", name))
     ),
     "cgroup_filesystem": ("stat", "-fc", "%T", "/sys/fs/cgroup"),
-    "data_filesystem": ("findmnt", "-T", "/var/lib", "-o", "SOURCE,FSTYPE,OPTIONS"),
+    # By UUID: the kernel may give a disk another ``/dev`` name at the next boot.
+    "data_filesystem": ("findmnt", "-T", "/var/lib", "-o", "UUID,FSTYPE,OPTIONS"),
     # Of the file system that holds the state, so another attached disk does not change it.
     "data_filesystem_bytes": ("findmnt", "-T", "/var/lib", "--bytes", "--noheadings", "-o", "SIZE"),
     # The disk of the copies of the resident key file; no answer while it isn't mounted.
-    "second_place": ("findmnt", "--mountpoint", "/mnt/keys/gateway", "-o", "SOURCE,FSTYPE,OPTIONS"),
+    "second_place": ("findmnt", "--mountpoint", "/mnt/keys/gateway", "-o", "UUID,FSTYPE,OPTIONS"),
     "swap": ("swapon", "--show=NAME,TYPE,SIZE,PRIO"),
     "held_packages": ("apt-mark", "showhold"),
     "unit": ("systemctl", "cat", UNIT),
