@@ -28,5 +28,5 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p pos-conformance --all-features \
-            --test recorded_replay_public print_pinned_vrr1 -- --nocapture | tee pin.log
+            --test all_suite print_pinned_vrr1 -- --nocapture | tee pin.log
           grep -o 'PIN|.*' pin.log | tee -a "$GITHUB_STEP_SUMMARY"
