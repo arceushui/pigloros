@@ -38,9 +38,10 @@ code currently does.
 | **Recommendation** | `pos-runtime` | The option with the strongest Match Score. The Gateway reports a toss-up when the score margin is below 20,000 micro-units and insufficient evidence when no dimension matches. |
 | **Society Signal** | `plugins/society` | A `society.signal` Event that records a value for a social dimension. |
 | **Consent Timeline** | `apps/piglor-gateway` | The host-owned Timeline that records a Local Principal's consent grants and revocations. |
-| **Subject Export** | `apps/piglor-gateway` | A pinned export of the acting subject's own data, requested with `POST /v1/me/exports` and read member by member as canonical CBOR. It is not a sealed TRX1 publication. |
-| **Export Manifest** | `apps/piglor-gateway` | Member 0 of a Subject Export (class `repro-manifest`): the `EXM2` record that lists every data member with the published inputs an offline evaluator needs, signed by the host export key on each read. |
-| **Exports Timeline** | `apps/piglor-gateway` | The host-owned Timeline `exports` that holds one `export.request.v1` claim Event per Subject Export. Clients cannot read or write it through Gateway routes. |
+| **Subject Export** | `apps/piglor-gateway` | A pinned export of the acting subject's own data, requested with `POST /v1/me/exports` and read member by member as canonical CBOR. Each Subject Export is one Export Volume of a series. It is not a sealed TRX1 publication. |
+| **Export Volume** | `apps/piglor-gateway`, `pos-runtime` | One export of a series that together holds a subject's history, bounded by the export limits. A request with `continue_from` makes the next volume. A Timeline is exported as one or more parts, and is cut across volumes only if it does not fit in one. |
+| **Export Manifest** | `apps/piglor-gateway` | Member 0 of an Export Volume (class `repro-manifest`): the `EXM3` record that names the volume's place in its series and lists every data member with the published inputs an offline evaluator needs, signed by the host export key on each read. |
+| **Exports Timeline** | `apps/piglor-gateway` | The host-owned Timeline `exports` that holds one claim Event per Export Volume: `export.request.v1` for the first volume of a series and `export.volume.v1` for each later one. Clients cannot read or write it through Gateway routes. |
 | **Erasure Host Timeline** | `apps/piglor-gateway`, `pos-runtime` | The host-owned Timeline used by the local erasure authority. Clients cannot read or write it through Gateway routes. |
 | **Prediction Ledger** | `plugins/ledger`, `apps/piglor-ledger`, `apps/piglor-gateway` | A public log of registered predictions and their evaluation results. |
 

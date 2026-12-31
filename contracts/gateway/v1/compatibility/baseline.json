@@ -4110,6 +4110,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: `continue_from` names an unknown export, another subject's or another Principal's; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -9018,6 +9033,10 @@
           "external_copy_acknowledged": {
             "const": true,
             "description": "The subject acknowledges that an authorized copy outside PiglorOS cannot be recalled."
+          },
+          "continue_from": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "The `export_id` of a volume whose `series.more` is true, to make the next volume of its series with the same `include`; omitted to start a new series."
           }
         }
       },
@@ -9335,6 +9354,43 @@
               "signature": {
                 "type": "string",
                 "pattern": "^[0-9a-f]{128}$"
+              }
+            }
+          },
+          "series": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "series_id",
+              "volume",
+              "next_export_id",
+              "more"
+            ],
+            "description": "The place of this volume in its series. A served `Export` always carries it.",
+            "properties": {
+              "series_id": {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+                "description": "The `export_id` of volume 1."
+              },
+              "volume": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The number of this volume, from 1."
+              },
+              "next_export_id": {
+                "oneOf": [
+                  {
+                    "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The `export_id` of the next volume, null until it is made."
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether items remain for a later volume; `createExport` with `continue_from` makes it."
               }
             }
           }

@@ -61,6 +61,8 @@ function exports(ctx) {
       shown,
       stateLine(read.state),
       h("p", {}, `Replay claim: ${claim(read.replay_claim)}`),
+      (read.series.more || read.series.volume > 1) &&
+        h("p", {}, `Volume ${read.series.volume} of a series. Save export saves this volume and the ones after it.`),
       read.repro_manifest &&
         h(
           "p",
