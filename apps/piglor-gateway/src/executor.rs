@@ -1605,6 +1605,18 @@ impl StoreExecutor {
         }
     }
 
+    /// Put both deadlines of this executor, which no handle shares yet, out
+    /// of reach of a stalled runner.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn lift_deadlines_for_test(&mut self) {
+        let lifted = Arc::get_mut(&mut self.control).map(|control| {
+            control.command_deadline = Duration::from_hours(1);
+            control.shutdown_deadline = Duration::from_hours(1);
+        });
+        assert!(lifted.is_some(), "the executor is already shared");
+    }
+
     fn command_deadline(&self) -> Duration {
         self.control.command_deadline
     }
