@@ -25,9 +25,9 @@ use crate::executor::counterfactual::{
         ResumeRefusalV1,
     },
     records::{
-        fork_operation, ConsentRefsV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1,
-        EventRefV1, ForkContentV1, ForkProvenanceV1, ForkRequestV1, InterventionRequestV1,
-        ParentCutV1,
+        fork_operation, replicate_ensemble_id, ConsentRefsV1, EnsembleContentV1,
+        EnsembleForkRequestV1, EnsemblePlanRecordV1, EnsembleRequestV1, EventRefV1, ForkContentV1,
+        ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, ParentCutV1,
     },
     worker::ClaimEndV1,
 };
@@ -108,19 +108,27 @@ fn ensemble_content(replay_claim: RequestedClaimV1) -> EnsembleContentV1 {
             ensemble_member("calm", ConditionV1::Ordinary),
             ensemble_member("shock", ConditionV1::Adversarial),
         ],
+        measures: Vec::new(),
     };
+    let record = planned(&request);
     EnsembleContentV1 {
         request_digest: must(request.request_digest()),
         request,
-        ensemble_plan_digest: ensemble_plan_digest(&[
-            (plan(), ConditionV1::Ordinary),
-            ([0x13; 32], ConditionV1::Adversarial),
-        ]),
-        plan_digests: vec![plan(), [0x13; 32]],
+        ensemble_plan_digest: record.digest(),
+        plan: record,
         consent_epoch: 42,
         consent_decision_digest: [0x77; 32],
         replay_claim,
     }
+}
+
+/// The plan record the request gives under the claim's entity.
+fn planned(request: &EnsembleRequestV1) -> EnsemblePlanRecordV1 {
+    EnsemblePlanRecordV1::launch(
+        request,
+        replicate_ensemble_id(entity().inner()),
+        &[plan(), [0x13; 32]],
+    )
 }
 
 fn fork_of(replay_claim: RequestedClaimV1) -> StoredContentV1 {
@@ -463,6 +471,8 @@ impl Fixture {
             cfr1_digest: Some([0x5b; 32]),
             failure: None,
             fork_provenance: Some(provenance()),
+            labels: MemberLabelsV1::RECOMPUTED,
+            ensemble: None,
         }
     }
 
@@ -487,6 +497,8 @@ impl Fixture {
             cfr1_digest: None,
             failure: Some(failure(code)),
             fork_provenance: None,
+            labels: MemberLabelsV1::RECOMPUTED,
+            ensemble: None,
         }
     }
 
@@ -1366,10 +1378,8 @@ fn a_changed_ensemble_record_is_corrupt() {
         ensemble_member("shock", ConditionV1::Ordinary),
     ];
     content.request_digest = must(content.request.request_digest());
-    content.ensemble_plan_digest = ensemble_plan_digest(&[
-        (plan(), ConditionV1::Ordinary),
-        ([0x13; 32], ConditionV1::Ordinary),
-    ]);
+    content.plan = planned(&content.request);
+    content.ensemble_plan_digest = content.plan.digest();
     let unopposed = StoredContentV1::Ensemble(content);
     assert_corrupt(Fixture::over(StoreConfig::Memory, &unopposed));
 }

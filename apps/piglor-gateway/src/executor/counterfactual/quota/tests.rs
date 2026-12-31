@@ -372,12 +372,12 @@ fn the_host_ceiling_counts_every_claim_even_a_finished_one() {
 #[test]
 fn the_actor_root_must_hold_the_request_and_every_unwritten_result() {
     let mut ledger = CounterfactualQuotaV1::new(SMALL);
-    assert_eq!(actor_root(&ledger, 2, 3), Ok(()));
-    assert_eq!(actor_root(&ledger, 2, 2), Err(QuotaRefusalV1::ActorRoot));
+    assert_eq!(actor_root(&ledger, 2, 4), Ok(()));
+    assert_eq!(actor_root(&ledger, 2, 3), Err(QuotaRefusalV1::ActorRoot));
     admit(&mut ledger, CLAIM, 2, Instant::now());
-    assert_eq!(actor_root(&ledger, 2, 5), Ok(()));
-    assert_eq!(actor_root(&ledger, 2, 4), Err(QuotaRefusalV1::ActorRoot));
-    assert_eq!(ledger.check_actor_root(ulid(OTHER_ACTOR), 2, 3), Ok(()));
+    assert_eq!(actor_root(&ledger, 2, 7), Ok(()));
+    assert_eq!(actor_root(&ledger, 2, 6), Err(QuotaRefusalV1::ActorRoot));
+    assert_eq!(ledger.check_actor_root(ulid(OTHER_ACTOR), 2, 4), Ok(()));
 }
 
 #[test]
@@ -385,8 +385,22 @@ fn a_written_result_lowers_the_actor_reservation() {
     let mut ledger = CounterfactualQuotaV1::new(SMALL);
     admit(&mut ledger, CLAIM, 2, Instant::now());
     ledger.member_ended(ulid(CLAIM), 0);
+    assert_eq!(actor_root(&ledger, 1, 4), Ok(()));
+    assert_eq!(actor_root(&ledger, 1, 3), Err(QuotaRefusalV1::ActorRoot));
+    ledger.result_written(ulid(CLAIM));
     assert_eq!(actor_root(&ledger, 1, 3), Ok(()));
     assert_eq!(actor_root(&ledger, 1, 2), Err(QuotaRefusalV1::ActorRoot));
+    let before = ledger.clone();
+    ledger.result_written(ulid(OTHER_CLAIM));
+    assert_eq!(ledger, before);
+}
+
+#[test]
+fn an_ended_claim_keeps_no_room_for_a_result() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    admit(&mut ledger, CLAIM, 2, Instant::now());
+    ledger.claim_ended(ulid(CLAIM));
+    assert_eq!(actor_root(&ledger, 1, 2), Ok(()));
 }
 
 #[test]
@@ -406,8 +420,8 @@ fn restoring_a_claim_counts_its_unwritten_members() {
     assert!(ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 3), &[1], false));
     assert_eq!(running(&ledger, 1), Ok(()));
     assert_eq!(running(&ledger, 2), Err(QuotaRefusalV1::Running));
-    assert_eq!(actor_root(&ledger, 1, 4), Ok(()));
-    assert_eq!(actor_root(&ledger, 1, 3), Err(QuotaRefusalV1::ActorRoot));
+    assert_eq!(actor_root(&ledger, 1, 5), Ok(()));
+    assert_eq!(actor_root(&ledger, 1, 4), Err(QuotaRefusalV1::ActorRoot));
     assert!(ledger.windows.is_empty());
 }
 
@@ -658,6 +672,6 @@ fn members_beyond_the_word_are_counted_the_same_on_both_paths() {
     assert_eq!(running(&ledger, 37), Err(QuotaRefusalV1::Running));
     let tight = CounterfactualQuotaV1::new(limits(2, 64, 100));
     assert_eq!(running(&tight, 65), Ok(()));
-    assert_eq!(actor_root(&ledger, 65, 129), Ok(()));
-    assert_eq!(actor_root(&ledger, 65, 128), Err(QuotaRefusalV1::ActorRoot));
+    assert_eq!(actor_root(&ledger, 65, 131), Ok(()));
+    assert_eq!(actor_root(&ledger, 65, 130), Err(QuotaRefusalV1::ActorRoot));
 }

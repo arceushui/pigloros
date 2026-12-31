@@ -95,11 +95,11 @@ pub(crate) use replayed::{
 use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
 #[cfg(target_os = "linux")]
 use super::counterfactual::{
-    claim_records::RESULT_EVENT_TYPE,
+    claim_records::{ENSEMBLE_RESULT_EVENT_TYPE, RESULT_EVENT_TYPE},
     commit::CONTENT_EVENT_TYPE,
     records::{
         replay::{ReplayContentV1, ReplayResultRecordV1},
-        EnsembleContentV1, ForkContentV1, MemberResultV1,
+        EnsembleContentV1, EnsembleResultRecordV1, ForkContentV1, MemberResultV1,
     },
     timelines::CounterfactualTimelinesV1,
 };
@@ -1362,6 +1362,7 @@ fn export_disclosed_record(event: &Event) -> Result<Option<Vec<u8>>, SubjectExpo
                 .map(|result| result.disclosed_bytes())
                 .or_else(|_| export_disclosed_replay_result(payload))
                 .map(Some),
+            ENSEMBLE_RESULT_EVENT_TYPE => export_disclosed_ensemble_result(payload).map(Some),
             _ => Ok(None),
         }
     }
@@ -1397,6 +1398,14 @@ fn export_disclosed_replay_content(payload: &[u8]) -> Result<Vec<u8>, SubjectExp
 fn export_disclosed_replay_result(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
     ReplayResultRecordV1::from_payload(payload)
         .map(|_| payload.to_vec())
+        .map_err(|_| SubjectExportErrorV1::Corrupt)
+}
+
+/// An Ensemble result record without its members' result digests.
+#[cfg(target_os = "linux")]
+fn export_disclosed_ensemble_result(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    EnsembleResultRecordV1::from_payload(payload)
+        .map(|record| record.disclosed_bytes())
         .map_err(|_| SubjectExportErrorV1::Corrupt)
 }
 

@@ -4,8 +4,9 @@ use std::io::Write as _;
 use ulid::Ulid;
 
 use crate::executor::counterfactual::records::{
-    ConditionV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1,
-    ForkContentV1, ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MemberResultV1,
+    replicate_ensemble_id, ConditionV1, EnsembleContentV1, EnsembleForkRequestV1,
+    EnsemblePlanRecordV1, EnsembleRefV1, EnsembleRequestV1, FailureV1, ForkContentV1,
+    ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MemberLabelsV1, MemberResultV1,
     MemberStateV1, ParentCutV1, RequestedClaimV1,
 };
 
@@ -82,20 +83,27 @@ fn ensemble_content() -> EnsembleContentV1 {
         condition,
         interventions: vec![intervention()],
     };
+    let request = EnsembleRequestV1 {
+        preview_id: Ulid::from(6_u128),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![
+            member("base", ConditionV1::Ordinary),
+            member("worst", ConditionV1::Adversarial),
+        ],
+        measures: Vec::new(),
+    };
+    let plan = EnsemblePlanRecordV1::launch(
+        &request,
+        replicate_ensemble_id(Ulid::from(8_u128)),
+        &[[0x22; 32], [0x55; 32]],
+    );
     EnsembleContentV1 {
-        request: EnsembleRequestV1 {
-            preview_id: Ulid::from(6_u128),
-            parent_cut: cut(),
-            horizon_ticks: 10,
-            profile_id: "deterministic-local-v1".to_owned(),
-            forks: vec![
-                member("base", ConditionV1::Ordinary),
-                member("worst", ConditionV1::Adversarial),
-            ],
-        },
+        request,
         request_digest: [0x11; 32],
-        ensemble_plan_digest: [0x44; 32],
-        plan_digests: vec![[0x22; 32], [0x55; 32]],
+        ensemble_plan_digest: plan.digest(),
+        plan,
         consent_epoch: 9,
         consent_decision_digest: [0x33; 32],
         replay_claim: RequestedClaimV1::Exact,
@@ -103,11 +111,11 @@ fn ensemble_content() -> EnsembleContentV1 {
 }
 
 /// A six-item disclosed content record.
-fn content_bytes(magic: &str, request: Vec<u8>, claim: &str) -> Vec<u8> {
+fn content_bytes(magic: &str, version: u8, request: Vec<u8>, claim: &str) -> Vec<u8> {
     [
         vec![0x86],
         text(magic),
-        vec![0x01],
+        vec![version],
         request,
         digest_item(0x11),
         vec![0x09],
@@ -119,7 +127,7 @@ fn content_bytes(magic: &str, request: Vec<u8>, claim: &str) -> Vec<u8> {
 #[test]
 fn a_disclosed_fork_content_keeps_the_request_the_epoch_and_the_claim() {
     let content = fork_content();
-    let expected = content_bytes("FRD1", must(content.request.to_bytes()), "structural-only");
+    let expected = content_bytes("FRD1", 1, must(content.request.to_bytes()), "structural-only");
     assert_eq!(content.disclosed_bytes(), expected);
     let other_plan = ForkContentV1 {
         plan_digest: [0x99; 32],
@@ -132,11 +140,10 @@ fn a_disclosed_fork_content_keeps_the_request_the_epoch_and_the_claim() {
 #[test]
 fn a_disclosed_ensemble_content_keeps_the_request_the_epoch_and_the_claim() {
     let content = ensemble_content();
-    let expected = content_bytes("ERD1", must(content.request.to_bytes()), "exact");
+    let expected = content_bytes("ERD1", 2, must(content.request.to_bytes()), "exact");
     assert_eq!(content.disclosed_bytes(), expected);
     let other_plans = EnsembleContentV1 {
         ensemble_plan_digest: [0x99; 32],
-        plan_digests: vec![[0x98; 32], [0x97; 32]],
         consent_decision_digest: [0x96; 32],
         ..content
     };
@@ -162,16 +169,29 @@ fn complete_result() -> MemberResultV1 {
             scheduler_seed: [0x04; 32],
             plugin_composition_hash: [0x63; 32],
         }),
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
+}
+
+/// The five items every result ends with, for a member of no Ensemble.
+fn labels_items() -> Vec<u8> {
+    [
+        text("profile-recomputation"),
+        text("strict"),
+        text("absent"),
+        vec![0xf6, 0xf6],
+    ]
+    .concat()
 }
 
 #[test]
 fn a_disclosed_result_leaves_out_the_three_digests() {
     let result = complete_result();
     let expected = [
-        vec![0x8a],
+        vec![0x8f],
         text("CMD1"),
-        vec![0x01],
+        vec![0x02],
         ulid_item(3),
         vec![0x01],
         text("complete"),
@@ -185,6 +205,7 @@ fn a_disclosed_result_leaves_out_the_three_digests() {
         vec![0x03],
         digest_item(0x04),
         digest_item(0x63),
+        labels_items(),
     ]
     .concat();
     assert_eq!(result.disclosed_bytes(), expected);
@@ -206,11 +227,13 @@ fn a_disclosed_failed_result_holds_its_failure_and_nulls() {
             retryable: false,
         }),
         fork_provenance: None,
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     };
     let expected = [
-        vec![0x8a],
+        vec![0x8f],
         text("CMD1"),
-        vec![0x01],
+        vec![0x02],
         ulid_item(3),
         vec![0x00],
         text("failed"),
@@ -219,7 +242,23 @@ fn a_disclosed_failed_result_holds_its_failure_and_nulls() {
         text("revoked"),
         vec![0xf4],
         vec![0xf6],
+        labels_items(),
     ]
     .concat();
     assert_eq!(result.disclosed_bytes(), expected);
+}
+
+#[test]
+fn a_disclosed_ensemble_result_keeps_the_member_place() {
+    let result = MemberResultV1 {
+        ensemble: Some(EnsembleRefV1 {
+            replicate_ensemble_id: [0x44; 32],
+            condition_index: 1,
+            replicate_index: 0,
+        }),
+        ..complete_result()
+    };
+    let place = [vec![0x83], digest_item(0x44), vec![0x01, 0x00]].concat();
+    let disclosed = result.disclosed_bytes();
+    assert!(disclosed.ends_with(&place));
 }

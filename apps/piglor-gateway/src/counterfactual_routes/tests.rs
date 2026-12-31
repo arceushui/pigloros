@@ -388,8 +388,9 @@ async fn a_fork_is_admitted_retried_and_read() -> TestResult {
             permit_of(&forking.gateway, GatewayOperationV1::READ_ENSEMBLE_RESULT).await?,
             receipt.claim_event_id,
         )
-        .await;
-    assert_eq!(failed(result), "NotFound");
+        .await
+        .map_err(failed);
+    assert_eq!(result, Err("NotFound".to_owned()));
     forking.served.gateway.shutdown().await?;
     drop((forking, uninstalled));
     Ok(())

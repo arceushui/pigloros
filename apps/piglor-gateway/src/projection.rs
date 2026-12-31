@@ -266,7 +266,7 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
 /// # Errors
 /// The failure of a read, and the refusal of a chunk that overran a budget
 /// or is out of Timeline Order.
-async fn fold_chunks<R, F>(
+pub(crate) async fn fold_chunks<R, F>(
     at_seq: Seq,
     budgets: ProjectionBudgetsV1,
     started: Instant,
@@ -385,7 +385,7 @@ impl Gateway {
     }
 
     /// The Events of one chunk, read through the Timeline's erasure fence.
-    async fn projection_chunk(
+    pub(crate) async fn projection_chunk(
         &self,
         timeline: TimelineId,
         range: SeqRange,

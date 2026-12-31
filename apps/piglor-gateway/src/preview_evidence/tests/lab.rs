@@ -50,8 +50,8 @@ use crate::{
             },
             claim_records::{ClaimRefV1, ParentCheckV1},
             claim_run::{
-                ClaimDispatcherV1, ClaimInputV1, ClaimOutcomeV1, ClaimRunPortsV1,
-                ClaimStorePortsV1, HeldMemberV1, HostWorkV1, ReplayHandlerV1, WriteRefusalV1,
+                ClaimDispatcherV1, ClaimInputV1, ClaimOutcomeV1, ClaimRunPortsV1, ClaimStorePortsV1,
+                HeldMemberV1, HostWorkV1, ReplayHandlerV1, ResultStepV1, WriteRefusalV1,
             },
             commit::{sources::tests::must, CommitRequestV1},
             host::scan_requests,
@@ -61,8 +61,8 @@ use crate::{
             read_models::{locate_claim, CounterfactualReadQueryV1},
             records::{
                 ConditionV1, CounterfactualKindV1, EnsembleForkRequestV1, EnsembleRequestV1,
-                FailureV1, InterventionRequestV1, MemberResultV1, MemberStateV1, ParentCutV1,
-                RoomRevisionRefV1, TerminalMarkerV1,
+                FailureV1, InterventionRequestV1, MeasureRequestV1, MemberResultV1, MemberStateV1,
+                ParentCutV1, RoomRevisionRefV1, TerminalMarkerV1,
             },
             run::FailureCodeV1,
             timelines::CounterfactualTimelinesV1,
@@ -78,8 +78,11 @@ use crate::{
         LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
+    projection::tests::observation,
     router,
-    simulated_action::{test_seam::SeamActionCatalogueV1, InstalledActionCatalogueV1},
+    simulated_action::{
+        factual_timeline_id, test_seam::SeamActionCatalogueV1, InstalledActionCatalogueV1,
+    },
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     AppState, Gateway, GatewayOperationV1, LedgerWriteMode,
 };
@@ -128,6 +131,9 @@ pub(super) struct PlanV1 {
     pub(super) cut_short: Option<u8>,
     /// Whether the store is in memory rather than a `SQLite` file.
     pub(super) memory: bool,
+    /// Whether the parent observes the society's body and the ensemble
+    /// measures it.
+    pub(super) measured: bool,
 }
 
 impl Default for PlanV1 {
@@ -141,6 +147,7 @@ impl Default for PlanV1 {
             split_consent: false,
             cut_short: None,
             memory: false,
+            measured: false,
         }
     }
 }
@@ -450,9 +457,32 @@ fn installed_admission(
     installed
 }
 
+/// The factual Timeline of [`record_factual`], whose two Events observe
+/// `body`.
+fn record_observed(host: &mut ErasureExecutionHostV1, preview: Ulid, body: EntityId) -> TimelineId {
+    let actor = must(actor());
+    let timeline = factual_timeline_id(EventId::from_ulid(preview));
+    let drafts = [observation(body, 1), observation(body, 2)];
+    let mut commands = must(host.command_sender());
+    must(commands.create_owned_root_with_id(timeline, "decision-preview-factual", actor));
+    must(commands.append(timeline, &drafts));
+    timeline
+}
+
+/// Have the ensemble `request` measure where `body` is.
+pub(super) fn measure_body(request: &mut CommitRequestV1, body: EntityId) {
+    if let CommitRequestV1::Ensemble(ensemble) = request {
+        ensemble.measures = vec![MeasureRequestV1 {
+            state_schema_id: "world.body.v1".to_owned(),
+            entity_id: body.inner(),
+            field: "pos_x".to_owned(),
+        }];
+    }
+}
+
 /// An ensemble of two Forks that assign area A another value at Tick 1, the
 /// first of them `assignments` times.
-fn ensemble_request(
+pub(super) fn ensemble_request(
     preview_id: Ulid,
     parent: TimelineId,
     society: EntityId,
@@ -487,6 +517,7 @@ fn ensemble_request(
         horizon_ticks,
         profile_id: profile.to_owned(),
         forks,
+        measures: Vec::new(),
     })
 }
 
@@ -599,6 +630,10 @@ impl ClaimStorePortsV1 for CutShort<'_> {
         self.ports.append_result(&written).await
     }
 
+    async fn write_ensemble_result(&mut self) -> ResultStepV1 {
+        self.ports.write_ensemble_result().await
+    }
+
     async fn append_marker(&mut self, marker: &TerminalMarkerV1) -> Result<(), WriteRefusalV1> {
         let mut written = marker.clone();
         if self.cut_short.is_some() {
@@ -687,6 +722,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         split_consent,
         cut_short,
         memory,
+        measured,
     } = plan;
     let directory = tempfile::tempdir()?;
     let gateway = if memory {
@@ -709,7 +745,11 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
     };
     let preview = preview_id.inner();
     let (parent, installed) = on_host(&gateway, move |host| {
-        let parent = record_factual(host, preview);
+        let parent = if measured {
+            record_observed(host, preview, society)
+        } else {
+            record_factual(host, preview)
+        };
         Ok((parent, installed_admission(host, &room, profile)))
     })
     .await?;
@@ -722,7 +762,10 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
             None,
         )
         .await?;
-    let ensemble = ensemble_request(preview, parent, society, profile, (horizon, assignments));
+    let mut ensemble = ensemble_request(preview, parent, society, profile, (horizon, assignments));
+    if measured {
+        measure_body(&mut ensemble, society);
+    }
     let ensemble_id = gateway
         .create_counterfactual(permit, "ensemble", ensemble)
         .await

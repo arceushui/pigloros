@@ -35,7 +35,10 @@ use crate::{
             store::GatewayClaimStoreV1,
             GatewayClaimRunV1, StoredClaimV1,
         },
-        claim_records::{marker_refusal, read_member_results, ClaimRefV1, ParentCheckV1},
+        claim_records::{
+            marker_refusal, read_ensemble_result_record, read_member_results, ClaimRefV1,
+            ParentCheckV1,
+        },
         claim_run::{ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, WriteRefusalV1},
         commit::CommitStateV1,
         host::{scan_requests, RequestsErrorV1, REQUEST_EVENT_TYPE},
@@ -213,6 +216,14 @@ impl CounterfactualStateV1 {
             .member_ended(claim_event_id, member);
     }
 
+    /// Stop reserving room for a claim's Ensemble result.
+    pub(crate) fn result_written(&self, claim_event_id: Ulid) {
+        self.quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .result_written(claim_event_id);
+    }
+
     /// Stop counting every member of a claim as running.
     pub(crate) fn claim_ended(&self, claim_event_id: Ulid) {
         self.quota
@@ -291,6 +302,7 @@ fn restore_quota(
     classified: &HostClassificationV1,
     events: &[Event],
 ) {
+    let mut written = Vec::new();
     let Ok(()) = classified.restore(quota, |claim_event_id, record| {
         let claim = claim_events(events).find(|event| event.id.inner() == claim_event_id);
         let ended = claim.map(|event| {
@@ -299,10 +311,22 @@ fn restore_quota(
                 entity: event.entity,
                 record,
             };
+            if has_ensemble_result(host, claim) {
+                written.push(claim_event_id);
+            }
             ended_members(host, claim)
         });
         Ok::<_, Infallible>(ended.unwrap_or_default())
     });
+    for claim_event_id in written {
+        quota.result_written(claim_event_id);
+    }
+}
+
+/// Whether the claim wrote its Ensemble result; not when it does not read, so
+/// that its room stays reserved until the worker has judged the claim.
+fn has_ensemble_result(host: &mut ErasureExecutionHostV1, claim: ClaimRefV1<'_>) -> bool {
+    matches!(read_ensemble_result_record(host, claim), Ok(Some(_)))
 }
 
 fn restore_claims(
@@ -422,7 +446,7 @@ enum PassV1 {
 /// How the pass stands after one more claim ended as `outcome`.
 fn after(outcome: ClaimOutcomeV1, stale: &GatewayModeStaleSignalV1, pass: PassV1) -> PassV1 {
     match outcome {
-        ClaimOutcomeV1::Marked | ClaimOutcomeV1::Unhandled => pass,
+        ClaimOutcomeV1::Marked | ClaimOutcomeV1::Waiting | ClaimOutcomeV1::Unhandled => pass,
         ClaimOutcomeV1::Unread | ClaimOutcomeV1::Unwritten => PassV1::Pending,
         ClaimOutcomeV1::StaleStopped => {
             stale.fire();

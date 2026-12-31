@@ -18,7 +18,9 @@ use crate::{
             append_claim_marker, append_member_result, read_claim_inputs, read_member_results,
             ClaimRefV1, ParentCheckV1,
         },
-        claim_run::{ClaimInputV1, ClaimStorePortsV1, HeldMemberV1, WriteRefusalV1},
+        claim_run::{
+            ClaimInputV1, ClaimStorePortsV1, HeldMemberV1, ResultStepV1, WriteRefusalV1,
+        },
         held_member::read_held_member,
         records::{MemberResultV1, TerminalMarkerV1},
         worker::ConsentStopV1,
@@ -130,6 +132,10 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
             })
     }
 
+    async fn write_ensemble_result(&mut self) -> ResultStepV1 {
+        self.seal_ensemble().await.unwrap_or_else(|stop| stop)
+    }
+
     async fn append_marker(&mut self, marker: &TerminalMarkerV1) -> Result<(), WriteRefusalV1> {
         let marker = marker.clone();
         let (claim_event_id, state) = (marker.claim_event_id, marker.state);
@@ -142,6 +148,8 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
             })
     }
 }
+
+mod seal;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -8,6 +8,7 @@ mod largest;
 mod paging;
 mod plan;
 mod refusals;
+mod result;
 mod resource;
 mod unit;
 mod worst;

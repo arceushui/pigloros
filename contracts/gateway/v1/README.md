@@ -243,8 +243,8 @@ failed.
 9. Repeat steps 7 and 8 with `"value_micro": -750000` and another `label` for the adversarial
    condition, and compare the two Forks Tick by Tick: the n-th group of three area Events after
    the cut is Tick 1 + n of either Fork (see [Society areas](#society-areas)). `createEnsemble`
-   takes both conditions as one request instead (one of them `adversarial`, `measures` empty);
-   it has no result yet.
+   takes both conditions as one request instead (one of them `adversarial`);
+   `GET /v1/ensembles/{ensemble_id}/result` compares them once both ended.
 10. To finish, which needs nothing from steps 7 to 9: `POST /v1/me/exports`, then `GET` the export and its members; only then
     `POST /v1/me/consent-revocations`, because export members are refused once their consent is
     revoked; then `POST /v1/me/erasures`.
@@ -748,8 +748,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   | Case | Step | Answer |
   |---|---|---|
   | `measures` absent or malformed, more than 16, duplicated, or an item with a missing or extra member | decode, before the next row | `400 invalid-request` |
-  | a non-empty `measures` while counterfactuals are not recorded | decode | `422 admission-rejected` |
-  | once they are: a `state_schema_id` or `field` outside the table above | decode, after the row above, before the claim | `422 admission-rejected` |
+  | a `state_schema_id` or `field` outside the table above | decode, before the claim | `422 admission-rejected` |
   | a non-empty `measures` without a World-action grant on `parent_cut.timeline_id` | authority | `403 unauthorized` |
   | an `entity_id` with no `world.body.v1` entry in the parent at the cut | the last check, after the Intervention, shape and recording-profile checks | `422 admission-rejected`, naming the measure index |
   | that read exceeds five seconds | the same | `504` (retryable) |
@@ -757,7 +756,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   Within the five seconds, a failing read answers as `getProjection` does, except that an erased
   parent is `404` and a moved Timeline is `409 append-conflict`. An exact retry never reads.
 - **Not yet available.** Until the Gateway records counterfactuals, it also answers
-  `422 admission-rejected` to a condition without Interventions, a non-empty `measures`, and a
+  `422 admission-rejected` to a condition without Interventions and a
   condition that carries `replicates`, `reissue_content_mode` or `min_complete` at all, even
   with its default value. These refusals run right after decode, before the authority decision
   and the claim, so such a body is never answered as an exact retry. Every admitted ensemble
@@ -782,7 +781,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` are listed and excluded from the statistics. Statistics labelled strict use only
   strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
   paired difference under the recorded label only. It reads in the order of the other
-  reads; an ensemble with no result yet is `404`, and nothing produces a result yet. A reader
+  reads; an ensemble with no result yet is `404`. The result is written once every member has
+  ended, before the ensemble is terminal. A reader
   whose grant no longer covers a World
   action on the parent Timeline gets no per-member values or per-measure statistics; each
   withheld `measures` member is named in `availability` as `unauthorized`.
@@ -1065,8 +1065,9 @@ to the TRX1 `export_id`.
   revision never claims `exact`. No other subject's revision is listed.
 - **Counterfactual requests and results.** An `include` of `ensemble` adds at most one member,
   after the revisions, when the actor's `counterfactual-results` root exists: an `EXC1` record of
-  that root up to its pinned head. A request content or result record is a disclosed row, also for
-  Forks that never ran; every other Event is a withheld row, with reason 1 for a
+  that root up to its pinned head. A request content or result record, an ensemble's result
+  included, is a disclosed row, also for
+  Forks that never ran; an ensemble's result keeps its measured values whatever the grant; every other Event is a withheld row, with reason 1 for a
   subject-controlled type and reason 2 for any other. A disclosed row is a form of the stored
   Event, not its exact bytes: it leaves out every digest over data that stays on the host. It is
   kept whatever the Event's entity, and it holds what the subject wrote, any Intervention target

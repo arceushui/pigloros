@@ -111,11 +111,30 @@ pub trait ClaimStorePortsV1: Send {
         result: &MemberResultV1,
     ) -> impl Future<Output = Result<(), WriteRefusalV1>> + Send;
 
+    /// Read the measured values and append the claim's Ensemble result,
+    /// unless it has one. Every member has a result when this is called.
+    fn write_ensemble_result(&mut self) -> impl Future<Output = ResultStepV1> + Send;
+
     /// Append the claim's terminal marker unless it has one.
     fn append_marker(
         &mut self,
         marker: &TerminalMarkerV1,
     ) -> impl Future<Output = Result<(), WriteRefusalV1>> + Send;
+}
+
+/// What the Ensemble result step did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultStepV1 {
+    /// The claim has its result.
+    Written,
+    /// The actor root is erased, so only the marker can be written.
+    ActorErased,
+    /// The mode binding moved.
+    Stale,
+    /// Nothing can be read or written until the process restarts.
+    Held,
+    /// Nothing was written; a later pass tries again.
+    Unwritten,
 }
 
 /// The ports of a claim whose members can run.
@@ -177,6 +196,9 @@ pub enum ClaimOutcomeV1 {
     PoisonedStopped,
     /// No handler is registered for this claim.
     Unhandled,
+    /// The claim has every member result and waits, without a marker, for a
+    /// process with a Local erasure composition to write its Ensemble result.
+    Waiting,
 }
 
 /// Sends each host claim to its run.
@@ -469,6 +491,33 @@ impl<'a, P: ClaimStorePortsV1, B: BackoffV1> Claim<'a, P, B> {
         }
     }
 
+    /// Write an Ensemble's result, which precedes its marker; a Fork has none.
+    async fn seal(&mut self) -> Result<(), Halt> {
+        if self.members < 2 {
+            return Ok(());
+        }
+        match self.ports.write_ensemble_result().await {
+            ResultStepV1::Written => Ok(()),
+            ResultStepV1::ActorErased => Err(Halt::Mark(ClaimEndV1::InputDeleted)),
+            ResultStepV1::Stale => Err(Halt::Stop(ClaimOutcomeV1::StaleStopped)),
+            ResultStepV1::Held => Err(Halt::Stop(ClaimOutcomeV1::PoisonedStopped)),
+            ResultStepV1::Unwritten => Err(Halt::Stop(ClaimOutcomeV1::Unwritten)),
+        }
+    }
+
+    /// [`Claim::seal`] without a member read, which the closed composition
+    /// cannot do: a claim with a completed member waits without a marker.
+    async fn seal_closed(&mut self) -> Result<(), Halt> {
+        let complete = self
+            .results
+            .values()
+            .any(|result| result.state == MemberStateV1::Complete);
+        if self.members > 1 && complete {
+            return Err(Halt::Stop(ClaimOutcomeV1::Waiting));
+        }
+        self.seal().await
+    }
+
     async fn conclude(&mut self, walked: Result<ClaimEndV1, Halt>) -> ClaimOutcomeV1 {
         match walked {
             Ok(end) | Err(Halt::Mark(end)) => self.mark(end).await,
@@ -501,6 +550,7 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
         self.load().await?;
         self.run_open().await?;
         self.gate().await?;
+        self.seal().await?;
         Ok(self.end())
     }
 
@@ -574,6 +624,7 @@ impl<P: ClaimStorePortsV1, B: BackoffV1> Claim<'_, P, B> {
         for member in self.open_members() {
             self.closed_member(member).await?;
         }
+        self.seal_closed().await?;
         Ok(self.end())
     }
 

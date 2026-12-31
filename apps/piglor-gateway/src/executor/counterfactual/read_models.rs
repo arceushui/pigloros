@@ -20,21 +20,21 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use pos_core::{
     counterfactual_requests_timeline, ConsentAuthorityErrorV1, CoreError,
-    CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, GatewayModeBindingErrorV1,
-    Seq, TimelineId,
+    CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, GatewayModeBindingErrorV1, Seq,
+    TimelineId,
 };
 use pos_runtime::{community_plugin_host::cbor, CounterfactualHostPortsV1, ErasureExecutionHostV1};
 use ulid::Ulid;
 
 use super::{
-    claim_records::{claim_results, ClaimRefV1},
+    claim_records::{claim_results, ensemble_result_of, ClaimRefV1},
     commit::{read_actor_root, stored_content, CommitErrorV1, StoredContentV1},
     held_member::{committed_at, committed_generation, lost_for_good, ForkHeldV1},
     host::{scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     records::{
-        ensemble_plan_digest, is_replay_claim, put_digest, put_opt, put_ulid, ClaimRecordV1,
-        ConditionV1, CounterfactualKindV1, FailureV1, MemberResultV1, MemberStateV1, ParentCutV1,
-        RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
+        is_replay_claim, put_digest, put_opt, put_ulid, ClaimRecordV1, ConditionV1,
+        CounterfactualKindV1, EnsembleResultRecordV1, FailureV1, MemberResultV1, MemberStateV1,
+        ParentCutV1, RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
     },
     timelines::CounterfactualTimelinesV1,
     worker::ensemble_state,
@@ -460,22 +460,17 @@ fn asks_as_claimed(
         && claim.profile_id == profile_id
 }
 
-/// Whether an Ensemble's members declare an adversarial condition and have the
-/// digest the content record stores for them.
-fn planned_as_stored(members: &[ContentMemberV1], stored: [u8; 32]) -> bool {
-    let planned: Vec<_> = members
-        .iter()
-        .map(|member| (member.plan_digest, member.condition))
-        .collect();
+/// Whether an Ensemble's members declare the adversarial condition it needs.
+fn declares_adversarial(members: &[ContentMemberV1]) -> bool {
     members
         .iter()
         .any(|member| member.condition == ConditionV1::Adversarial)
-        && ensemble_plan_digest(&planned) == stored
 }
 
 /// The content of the claim's request, as it was stored.
 fn intact_content(
     content: StoredContentV1,
+    entity: EntityId,
     claim: &ClaimRecordV1,
 ) -> Result<ContentV1, CounterfactualReadErrorV1> {
     let (intact, content) = match content {
@@ -504,6 +499,7 @@ fn intact_content(
             )
         }
         StoredContentV1::Ensemble(ensemble) => {
+            let planned = ensemble.plan_is_intact(entity.inner());
             let request = ensemble.request;
             let asked = request.request_digest() == Ok(ensemble.request_digest)
                 && asks_as_claimed(
@@ -516,14 +512,14 @@ fn intact_content(
             let members: Vec<_> = request
                 .forks
                 .into_iter()
-                .zip(ensemble.plan_digests)
+                .zip(ensemble.plan.plan_digests())
                 .map(|(fork, plan_digest)| ContentMemberV1 {
                     label: fork.label,
                     condition: fork.condition,
                     plan_digest,
                 })
                 .collect();
-            let intact = asked && planned_as_stored(&members, ensemble.ensemble_plan_digest);
+            let intact = asked && planned && declares_adversarial(&members);
             (
                 intact,
                 ContentV1 {
@@ -896,7 +892,7 @@ fn read_resource(
     if located.missing_fork {
         return Err(CounterfactualReadErrorV1::Corrupt);
     }
-    let content = intact_content(content, &record)?;
+    let content = intact_content(content, located.entity, &record)?;
     let mode_profile = mode_profile(host, located.seq, record.mode_profile_digest)?;
     let requested = content.requested;
     let members = content
@@ -1101,6 +1097,41 @@ pub fn read_ensemble_evidence(
         entity: read.entity,
         forks: evidence,
     })
+}
+
+/// An Ensemble's stored result with the resource it is served under.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnsembleResultReadV1 {
+    /// The Ensemble resource.
+    pub resource: CounterfactualResourceV1,
+    /// Its stored result.
+    pub record: EnsembleResultRecordV1,
+}
+
+/// Read the stored result of one Ensemble of the requester.
+///
+/// # Errors
+/// Those of [`read_fork`], [`CounterfactualReadErrorV1::NotFound`] for an
+/// Ensemble that has no result yet and
+/// [`CounterfactualReadErrorV1::Corrupt`] for a result that does not read.
+pub fn read_ensemble_result(
+    host: &mut ErasureExecutionHostV1,
+    timelines: &CounterfactualTimelinesV1,
+    query: CounterfactualReadQueryV1,
+) -> Result<EnsembleResultReadV1, CounterfactualReadErrorV1> {
+    let read = read_ensemble_evidence(host, timelines, query)?;
+    let resource = read.view.resource;
+    let root = TimelineId::from_ulid(resource.claim.request_content_ref.timeline_id);
+    let events = read_actor_root(host, root).map_err(CommitErrorV1::from)?;
+    let claim = ClaimRefV1 {
+        claim_event_id: query.claim_event_id,
+        entity: read.entity,
+        record: &resource.claim,
+    };
+    let record = ensemble_result_of(&events, claim)
+        .map_err(|_| CounterfactualReadErrorV1::Corrupt)?
+        .ok_or(CounterfactualReadErrorV1::NotFound)?;
+    Ok(EnsembleResultReadV1 { resource, record })
 }
 
 /// The preview of the requester's Ensemble claim, before any erasure check,

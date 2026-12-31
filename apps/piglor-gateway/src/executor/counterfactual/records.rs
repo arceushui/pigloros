@@ -19,6 +19,16 @@ use super::host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID;
 
 mod disclosed;
 
+pub use plan_record::{
+    replicate_ensemble_id, EnsembleConditionPlanV1, EnsembleMemberPlanV1, EnsemblePlanRecordV1,
+    ParentTierV1, ReissueContentModeV1, MAX_PLAN_RECORD_BYTES,
+};
+pub use result_record::{
+    ConditionMeasureV1, ControlCheckV1, DistributionV1, EnsembleResultRecordV1, ExcludedV1,
+    MeasureStatusV1, MeasureValueV1, MeasuresOutcomeV1, NonHitV1, PairedV1, PeopleWithheldV1,
+    ResultConditionV1, ResultMeasureV1, ResultMemberV1, StatsV1, UnavailableV1,
+};
+
 /// The largest payload of a claim, member result or terminal marker record.
 pub const MAX_RECORD_BYTES: usize = 1_024;
 /// The largest payload of a request content record.
@@ -37,12 +47,12 @@ const MODE_PROFILE_NAMESPACE: &str = "gateway-mode-";
 const CLOSED_COMPOSITION_CODE: &str = "temporarily-unavailable";
 const NULL: u8 = 0xf6;
 const FORK_CONTENT_OVERHEAD: usize = 255;
-const ENSEMBLE_CONTENT_OVERHEAD: usize = 256;
-const ENSEMBLE_MEMBER_OVERHEAD: usize = 66;
+const ENSEMBLE_CONTENT_OVERHEAD: usize = 258;
+/// The most measures of one Ensemble request.
+pub const MAX_MEASURES: u8 = 16;
 
 const REQUEST_DOMAIN: &[u8] = b"PiglorOS.GatewayCounterfactualRequest.v1\0";
 const AUTHORIZATION_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionValueAuthorization.v1\0";
-const ENSEMBLE_PLAN_DOMAIN: &[u8] = b"PiglorOS.GatewayEnsemblePlan.v1\0";
 const PLAN_ID_CONTEXT: &str = "PiglorOS Gateway CounterfactualPlanId v1";
 const RESULT_ID_CONTEXT: &str = "PiglorOS Gateway CounterfactualResultId v1";
 const FRONTIER_ID_CONTEXT: &str = "PiglorOS Gateway RecomputationFrontierId v1";
@@ -114,6 +124,46 @@ pub enum MemberStateV1 {
     Failed,
 }
 
+/// What a member result says it recomputed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CounterfactualClaimV1 {
+    /// `profile-recomputation`.
+    #[default]
+    ProfileRecomputation,
+    /// `recorded-counterfactual`.
+    RecordedCounterfactual,
+}
+
+/// The replay tier of a member or an Ensemble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplayTierV1 {
+    /// `strict`.
+    #[default]
+    Strict,
+    /// `recorded`.
+    Recorded,
+}
+
+/// What happens to people's Events after the parent cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeopleAfterCutV1 {
+    /// `absent`.
+    #[default]
+    Absent,
+    /// `held-fixed`.
+    HeldFixed,
+}
+
+/// Why a member stopped before its horizon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopReasonV1 {
+    /// `population-member-is-person`.
+    #[default]
+    PopulationMemberIsPerson,
+    /// `participant-is-person`.
+    ParticipantIsPerson,
+}
+
 /// An enum with a fixed set of wire texts.
 trait Named: Copy + Default + PartialEq + 'static {
     const TABLE: &'static [(&'static str, Self)];
@@ -161,6 +211,65 @@ impl Named for MemberStateV1 {
         ("incomplete", Self::Incomplete),
         ("failed", Self::Failed),
     ];
+}
+
+impl Named for CounterfactualClaimV1 {
+    const TABLE: &'static [(&'static str, Self)] = &[
+        ("profile-recomputation", Self::ProfileRecomputation),
+        ("recorded-counterfactual", Self::RecordedCounterfactual),
+    ];
+}
+
+impl Named for ReplayTierV1 {
+    const TABLE: &'static [(&'static str, Self)] =
+        &[("strict", Self::Strict), ("recorded", Self::Recorded)];
+}
+
+impl Named for PeopleAfterCutV1 {
+    const TABLE: &'static [(&'static str, Self)] =
+        &[("absent", Self::Absent), ("held-fixed", Self::HeldFixed)];
+}
+
+impl Named for StopReasonV1 {
+    const TABLE: &'static [(&'static str, Self)] = &[
+        (
+            "population-member-is-person",
+            Self::PopulationMemberIsPerson,
+        ),
+        ("participant-is-person", Self::ParticipantIsPerson),
+    ];
+}
+
+impl CounterfactualClaimV1 {
+    /// The wire text of the claim.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.name()
+    }
+}
+
+impl ReplayTierV1 {
+    /// The wire text of the tier.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.name()
+    }
+}
+
+impl PeopleAfterCutV1 {
+    /// The wire text of the label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.name()
+    }
+}
+
+impl StopReasonV1 {
+    /// The wire text of the reason.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.name()
+    }
 }
 
 impl ConditionV1 {
@@ -325,14 +434,38 @@ impl<'a> Reader<'a> {
     }
 
     fn header(&mut self) {
+        self.version(1);
+    }
+
+    fn version(&mut self, expected: u64) {
         let version = self.head(0);
-        self.require(version == 1);
+        self.require(version == expected);
+    }
+
+    fn magic_version(&mut self, magic: &str, version: u64) {
+        let found = self.text();
+        self.require(found == magic);
+        self.version(version);
+    }
+
+    fn null(&mut self) {
+        let null = self.is_null();
+        self.require(null);
+    }
+
+    fn bytes(&mut self) -> &'a [u8] {
+        let length = self.head(2);
+        self.take(usize::try_from(length).unwrap_or(usize::MAX))
+    }
+
+    fn entity(&mut self) -> Ulid {
+        let bytes = self.bytes();
+        let parsed = <[u8; 16]>::try_from(bytes).ok().map(Ulid::from_bytes);
+        self.or_fail(parsed, Ulid::nil())
     }
 
     fn magic(&mut self, magic: &str) {
-        let found = self.text();
-        self.require(found == magic);
-        self.header();
+        self.magic_version(magic, 1);
     }
 
     fn list<T: Wire>(&mut self, min: u64, max: u64) -> Vec<T> {
@@ -405,8 +538,10 @@ macro_rules! payload_methods {
     };
 }
 
-// Declared after `payload_methods`, which it uses.
+// Declared after `payload_methods`, which they use.
+mod plan_record;
 pub mod replay;
+mod result_record;
 
 pub(super) fn put_ulid(out: &mut Vec<u8>, ulid: &Ulid) {
     cbor::text(out, &ulid.to_string());
@@ -439,9 +574,13 @@ fn put_list<T: Wire>(out: &mut Vec<u8>, items: &[T]) {
 }
 
 fn put_header(out: &mut Vec<u8>, magic: &str, fields: usize) {
+    put_header_version(out, magic, 1, fields);
+}
+
+fn put_header_version(out: &mut Vec<u8>, magic: &str, version: u64, fields: usize) {
     cbor::array(out, fields);
     cbor::text(out, magic);
-    cbor::unsigned(out, 1);
+    cbor::unsigned(out, version);
 }
 
 fn put_uint(out: &mut Vec<u8>, value: u64) {
@@ -903,6 +1042,48 @@ impl ForkRequestV1 {
     }
 }
 
+/// One measured quantity an Ensemble request names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasureRequestV1 {
+    /// The state schema, a domain key.
+    pub state_schema_id: String,
+    /// The measured entity.
+    pub entity_id: Ulid,
+    /// The measured field, a domain key.
+    pub field: String,
+}
+
+impl Wire for MeasureRequestV1 {
+    fn read(reader: &mut Reader<'_>) -> Self {
+        reader.array(3);
+        Self {
+            state_schema_id: reader.checked_text(is_domain_key),
+            entity_id: reader.entity(),
+            field: reader.checked_text(is_domain_key),
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        cbor::array(out, 3);
+        cbor::text(out, &self.state_schema_id);
+        cbor::bytes(out, &self.entity_id.to_bytes());
+        cbor::text(out, &self.field);
+    }
+}
+
+impl Reader<'_> {
+    /// Up to sixteen distinct measures, in request order.
+    fn measures(&mut self) -> Vec<MeasureRequestV1> {
+        let measures: Vec<MeasureRequestV1> = self.list(0, u64::from(MAX_MEASURES));
+        let distinct = measures
+            .iter()
+            .enumerate()
+            .all(|(index, measure)| !measures[..index].contains(measure));
+        self.require(distinct);
+        measures
+    }
+}
+
 /// One member of the canonical request array of an Ensemble.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnsembleForkRequestV1 {
@@ -916,19 +1097,27 @@ pub struct EnsembleForkRequestV1 {
 
 impl Wire for EnsembleForkRequestV1 {
     fn read(reader: &mut Reader<'_>) -> Self {
-        reader.array(3);
-        Self {
+        reader.array(6);
+        let member = Self {
             label: reader.label(),
             condition: reader.choice(),
             interventions: reader.list(1, MAX_INTERVENTIONS),
-        }
+        };
+        // The replicate count, reissue mode and minimum are not yet requested.
+        reader.null();
+        reader.null();
+        reader.null();
+        member
     }
 
     fn write(&self, out: &mut Vec<u8>) {
-        cbor::array(out, 3);
+        cbor::array(out, 6);
         cbor::text(out, &self.label);
         cbor::text(out, self.condition.name());
         put_list(out, &self.interventions);
+        put_null(out);
+        put_null(out);
+        put_null(out);
     }
 }
 
@@ -945,27 +1134,31 @@ pub struct EnsembleRequestV1 {
     pub profile_id: String,
     /// Two to sixteen members in ordinal order.
     pub forks: Vec<EnsembleForkRequestV1>,
+    /// Up to sixteen distinct measures in request order.
+    pub measures: Vec<MeasureRequestV1>,
 }
 
 impl Wire for EnsembleRequestV1 {
     fn read(reader: &mut Reader<'_>) -> Self {
-        reader.array(5);
+        reader.array(6);
         Self {
             preview_id: reader.ulid(),
             parent_cut: ParentCutV1::read(reader),
             horizon_ticks: reader.horizon(),
             profile_id: reader.profile_id(),
             forks: reader.list(2, u64::from(MAX_MEMBERS)),
+            measures: reader.measures(),
         }
     }
 
     fn write(&self, out: &mut Vec<u8>) {
-        cbor::array(out, 5);
+        cbor::array(out, 6);
         put_ulid(out, &self.preview_id);
         self.parent_cut.write(out);
         put_uint(out, u64::from(self.horizon_ticks));
         cbor::text(out, &self.profile_id);
         put_list(out, &self.forks);
+        put_list(out, &self.measures);
     }
 }
 
@@ -1019,13 +1212,13 @@ pub const fn fork_request_fits(request_len: usize) -> bool {
 
 /// Whether an Ensemble request fits one content Event.
 ///
-/// `request_len` is its canonical byte length and `members` its member count,
-/// checked against the longest claim text.
+/// `request_len` is its canonical byte length and `plan_len` the longest byte
+/// length of its plan record, checked against the longest claim text.
 #[must_use]
-pub const fn ensemble_request_fits(request_len: usize, members: usize) -> bool {
+pub const fn ensemble_request_fits(request_len: usize, plan_len: usize) -> bool {
     request_len
         .saturating_add(ENSEMBLE_CONTENT_OVERHEAD)
-        .saturating_add(members.saturating_mul(ENSEMBLE_MEMBER_OVERHEAD))
+        .saturating_add(plan_len)
         <= MAX_CONTENT_BYTES
 }
 
@@ -1084,10 +1277,10 @@ pub struct EnsembleContentV1 {
     pub request: EnsembleRequestV1,
     /// The request digest.
     pub request_digest: [u8; 32],
-    /// The digest over the member plan digests and conditions.
+    /// The digest of the plan record's bytes.
     pub ensemble_plan_digest: [u8; 32],
-    /// One plan digest per member in ordinal order.
-    pub plan_digests: Vec<[u8; 32]>,
+    /// The plan record, which holds the plan digest of each member.
+    pub plan: EnsemblePlanRecordV1,
     /// The consent epoch of the admission decision.
     pub consent_epoch: u64,
     /// The consent decision digest of the admission decision.
@@ -1099,17 +1292,17 @@ pub struct EnsembleContentV1 {
 impl Wire for EnsembleContentV1 {
     fn read(reader: &mut Reader<'_>) -> Self {
         reader.array(9);
-        reader.magic("ERC1");
+        reader.magic_version("ERC1", 2);
         let request = EnsembleRequestV1::read(reader);
         let request_digest = reader.digest();
         let ensemble_plan_digest = reader.digest();
-        let plan_digests = reader.list(2, u64::from(MAX_MEMBERS));
-        reader.require(plan_digests.len() == request.forks.len());
+        let plan = reader.plan_record();
+        reader.require(plan.members.len() == request.forks.len());
         Self {
             request,
             request_digest,
             ensemble_plan_digest,
-            plan_digests,
+            plan,
             consent_epoch: reader.uint(),
             consent_decision_digest: reader.digest(),
             replay_claim: reader.choice(),
@@ -1117,11 +1310,11 @@ impl Wire for EnsembleContentV1 {
     }
 
     fn write(&self, out: &mut Vec<u8>) {
-        put_header(out, "ERC1", 9);
+        put_header_version(out, "ERC1", 2, 9);
         self.request.write(out);
         put_digest(out, &self.request_digest);
         put_digest(out, &self.ensemble_plan_digest);
-        put_list(out, &self.plan_digests);
+        cbor::bytes(out, &write_bytes(&self.plan));
         put_uint(out, self.consent_epoch);
         put_digest(out, &self.consent_decision_digest);
         cbor::text(out, self.replay_claim.name());
@@ -1200,6 +1393,84 @@ impl Wire for ForkProvenanceV1 {
     }
 }
 
+/// The labels of a member result: what it recomputed and how it ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemberLabelsV1 {
+    /// What the member recomputed.
+    pub counterfactual_claim: CounterfactualClaimV1,
+    /// Its replay tier.
+    pub tier: ReplayTierV1,
+    /// What happens to people's Events after the cut.
+    pub people_after_cut: PeopleAfterCutV1,
+    /// Why it stopped before its horizon.
+    pub stop_reason: Option<StopReasonV1>,
+}
+
+/// The place of a member in its Ensemble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnsembleRefV1 {
+    /// The Ensemble's replicate identifier.
+    pub replicate_ensemble_id: [u8; 32],
+    /// The condition, 0 to 15.
+    pub condition_index: u8,
+    /// The replicate of the condition, 0 to 15.
+    pub replicate_index: u8,
+}
+
+impl MemberLabelsV1 {
+    /// A strict profile recomputation with no person after the cut that ran
+    /// to its end.
+    pub const RECOMPUTED: Self = Self {
+        counterfactual_claim: CounterfactualClaimV1::ProfileRecomputation,
+        tier: ReplayTierV1::Strict,
+        people_after_cut: PeopleAfterCutV1::Absent,
+        stop_reason: None,
+    };
+}
+
+impl Wire for EnsembleRefV1 {
+    fn read(reader: &mut Reader<'_>) -> Self {
+        reader.array(3);
+        Self {
+            replicate_ensemble_id: reader.digest(),
+            condition_index: reader.index(),
+            replicate_index: reader.index(),
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        cbor::array(out, 3);
+        put_digest(out, &self.replicate_ensemble_id);
+        put_uint(out, u64::from(self.condition_index));
+        put_uint(out, u64::from(self.replicate_index));
+    }
+}
+
+impl Reader<'_> {
+    /// A member, condition or replicate index.
+    fn index(&mut self) -> u8 {
+        small(self.uint_in(0, u64::from(MAX_MEMBERS) - 1))
+    }
+
+    fn member_labels(&mut self) -> MemberLabelsV1 {
+        MemberLabelsV1 {
+            counterfactual_claim: self.choice(),
+            tier: self.choice(),
+            people_after_cut: self.choice(),
+            stop_reason: self.opt(Self::choice),
+        }
+    }
+}
+
+fn put_member_labels(out: &mut Vec<u8>, labels: &MemberLabelsV1) {
+    cbor::text(out, labels.counterfactual_claim.name());
+    cbor::text(out, labels.tier.name());
+    cbor::text(out, labels.people_after_cut.name());
+    put_opt(out, labels.stop_reason.as_ref(), |out, reason| {
+        cbor::text(out, reason.name());
+    });
+}
+
 /// The result record of one member of a claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberResultV1 {
@@ -1223,6 +1494,10 @@ pub struct MemberResultV1 {
     pub failure: Option<FailureV1>,
     /// The Fork provenance of the committed generation.
     pub fork_provenance: Option<ForkProvenanceV1>,
+    /// What the member recomputed and how it ended.
+    pub labels: MemberLabelsV1,
+    /// The member's place in an Ensemble; `None` for a single Fork.
+    pub ensemble: Option<EnsembleRefV1>,
 }
 
 fn all(flags: &[bool]) -> bool {
@@ -1282,8 +1557,8 @@ impl MemberResultV1 {
 
 impl Wire for MemberResultV1 {
     fn read(reader: &mut Reader<'_>) -> Self {
-        reader.array(12);
-        reader.magic("CMR1");
+        reader.array(17);
+        reader.magic_version("CMR1", 2);
         let result = Self {
             claim_event_id: reader.ulid(),
             member: small(reader.uint_in(0, u64::from(MAX_MEMBERS) - 1)),
@@ -1295,13 +1570,15 @@ impl Wire for MemberResultV1 {
             cfr1_digest: reader.opt(Reader::digest),
             failure: reader.opt(FailureV1::read),
             fork_provenance: reader.opt(ForkProvenanceV1::read),
+            labels: reader.member_labels(),
+            ensemble: reader.opt(EnsembleRefV1::read),
         };
         reader.require(result.fields_agree_with_state());
         result
     }
 
     fn write(&self, out: &mut Vec<u8>) {
-        put_header(out, "CMR1", 12);
+        put_header_version(out, "CMR1", 2, 17);
         put_ulid(out, &self.claim_event_id);
         put_uint(out, u64::from(self.member));
         cbor::text(out, self.state.name());
@@ -1319,6 +1596,10 @@ impl Wire for MemberResultV1 {
         });
         put_opt(out, self.fork_provenance.as_ref(), |out, provenance| {
             provenance.write(out);
+        });
+        put_member_labels(out, &self.labels);
+        put_opt(out, self.ensemble.as_ref(), |out, ensemble| {
+            ensemble.write(out);
         });
     }
 }
@@ -1410,25 +1691,6 @@ pub fn value_descriptors(
             provenance_digest: request_digest,
         })
         .collect()
-}
-
-/// The digest of an Ensemble's member plan digests and conditions.
-///
-/// Members are taken in ordinal order.
-#[must_use]
-pub fn ensemble_plan_digest(members: &[([u8; 32], ConditionV1)]) -> [u8; 32] {
-    digest_of(&ensemble_plan_preimage(members))
-}
-
-fn ensemble_plan_preimage(members: &[([u8; 32], ConditionV1)]) -> Vec<u8> {
-    let mut out = ENSEMBLE_PLAN_DOMAIN.to_vec();
-    cbor::array(&mut out, members.len());
-    for (plan_digest, condition) in members {
-        cbor::array(&mut out, 2);
-        put_digest(&mut out, plan_digest);
-        cbor::text(&mut out, condition.name());
-    }
-    out
 }
 
 fn derive_material(context: &str, entity: Ulid, member: u8) -> [u8; 32] {

@@ -36,17 +36,19 @@ use crate::{
         },
         quota::QuotaRefusalV1,
         read_models::{
-            locate_claim, read_ensemble, read_fork, CounterfactualReadErrorV1,
-            CounterfactualReadQueryV1, EnsembleViewV1, ForkViewV1,
+            locate_claim, read_ensemble, read_ensemble_result, read_fork, CounterfactualReadErrorV1,
+            CounterfactualReadQueryV1, EnsembleResultReadV1, EnsembleViewV1, ForkViewV1,
         },
         records::{ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1},
         worker::ConsentStopV1,
     },
+    projection::ProjectionBudgetsV1,
     Gateway, GatewayAuthorization, GatewayError, GatewayOperationPermitV1,
 };
 
 mod body;
 mod render;
+mod result_render;
 // Public so a router outside this module can register the handlers.
 pub mod route;
 
@@ -203,6 +205,15 @@ impl From<CounterfactualReadErrorV1> for CounterfactualErrorV1 {
     }
 }
 
+/// The stored result of an Ensemble as one read may show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnsembleResultViewV1 {
+    /// The result and the resource it is served under.
+    pub read: EnsembleResultReadV1,
+    /// Whether the measured values and statistics are shown.
+    pub values_shown: bool,
+}
+
 /// The `202` admission of one Fork or Ensemble.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CounterfactualReceiptV1 {
@@ -263,6 +274,8 @@ enum ConsentRefusalV1 {
     Revoked,
     /// A participant that is not a persona is a known person.
     KnownPerson,
+    /// Measures of a parent whose World actions the actor may not submit.
+    MeasuresUncovered,
 }
 
 impl ConsentRefusalV1 {
@@ -272,6 +285,10 @@ impl ConsentRefusalV1 {
             Self::Revoked => (
                 AuthorizationOutcomeV1::RevokedAtFence,
                 AuthorityErrorV1::RevokedAtFence,
+            ),
+            Self::MeasuresUncovered => (
+                AuthorizationOutcomeV1::IndeterminateFailClosed,
+                AuthorityErrorV1::CapabilityMissing,
             ),
             Self::Invalid | Self::KnownPerson => (
                 AuthorizationOutcomeV1::ConsentMissing,
@@ -323,6 +340,15 @@ fn decide_consent(
 
 /// What a recorded refusal answers: a known person is a property of the
 /// request, not a denial of the caller.
+/// The answer to a measure read that failed: an erased parent is answered as
+/// the admission checks before it answer one.
+fn measure_read_refusal(error: GatewayError) -> CounterfactualErrorV1 {
+    match error {
+        GatewayError::Store(CoreError::ErasureAccessFrozen) => CounterfactualErrorV1::NotFound,
+        other => CounterfactualErrorV1::Gateway(other),
+    }
+}
+
 fn refused_answer(refusal: ConsentRefusalV1, recorded: GatewayError) -> CounterfactualErrorV1 {
     match recorded {
         GatewayError::AuthorizationDenied(_) if refusal == ConsentRefusalV1::KnownPerson => {
@@ -507,16 +533,34 @@ impl Gateway {
         Ok(view)
     }
 
-    /// The refusal of `getEnsembleResult`: no Ensemble has a result yet, so
-    /// one that passes the read order of an Ensemble is not found.
+    /// Read the result of one Ensemble, in the read order of an Ensemble. The
+    /// measured values are shown only while the permit's actor may submit a
+    /// World action on the parent Timeline.
+    ///
+    /// # Errors
+    /// Those of [`Gateway::read_counterfactual_ensemble`], and
+    /// [`CounterfactualErrorV1::NotFound`] for an Ensemble that has no result
+    /// yet.
     pub async fn read_counterfactual_ensemble_result(
         &self,
         permit: GatewayOperationPermitV1,
         claim_event_id: Ulid,
-    ) -> CounterfactualErrorV1 {
-        self.readable_claim(permit, CounterfactualKindV1::Ensemble, claim_event_id)
-            .await
-            .map_or_else(|refusal| refusal, |_| CounterfactualErrorV1::NotFound)
+    ) -> Result<EnsembleResultViewV1, CounterfactualErrorV1> {
+        let (permit, query) = self
+            .readable_claim(permit, CounterfactualKindV1::Ensemble, claim_event_id)
+            .await?;
+        let state = self.counterfactual.clone();
+        let read = self
+            .counterfactual_command(move |host| {
+                state
+                    .read_timelines(|timelines| read_ensemble_result(host, timelines, query))
+                    .map_err(CounterfactualErrorV1::from)
+            })
+            .await?;
+        let parent = TimelineId::from_ulid(read.resource.claim.parent_cut.timeline_id);
+        let values_shown = permit.covers_world_actions(self.authorization.as_deref(), parent);
+        drop(permit);
+        Ok(EnsembleResultViewV1 { read, values_shown })
     }
 
     /// The Fork Timeline `timeline` when the decision's caller may list its
@@ -605,6 +649,7 @@ impl Gateway {
         idempotency_key: &str,
         request: CommitRequestV1,
     ) -> Result<(GatewayOperationPermitV1, CommittedClaimV1), CounterfactualErrorV1> {
+        let permit = self.measures_covered(permit, &request).await?;
         let entity = request_entity(
             request.kind(),
             acting.principal_id,
@@ -631,6 +676,53 @@ impl Gateway {
         self.counterfactual.wake_worker();
         let permit = self.claim_consents(permit, &committed.claim).await?;
         Ok((permit, committed))
+    }
+
+    /// `permit` again when the request has no measures or its actor may
+    /// submit World actions on the parent Timeline; otherwise the permit is
+    /// released and the denial recorded and answered.
+    async fn measures_covered(
+        &self,
+        permit: GatewayOperationPermitV1,
+        request: &CommitRequestV1,
+    ) -> Result<GatewayOperationPermitV1, CounterfactualErrorV1> {
+        let parent = TimelineId::from_ulid(request.parent_cut().timeline_id);
+        if request.measures().is_empty()
+            || permit.covers_world_actions(self.authorization.as_deref(), parent)
+        {
+            return Ok(permit);
+        }
+        Err(self
+            .refuse_consent(permit, ConsentRefusalV1::MeasuresUncovered)
+            .await)
+    }
+
+    /// Refuse a measure whose entity the parent has not observed at the cut.
+    /// This is the last admission check, since it reads the parent's Events.
+    async fn measures_observed(
+        &self,
+        request: &CommitRequestV1,
+    ) -> Result<(), CounterfactualErrorV1> {
+        let cut = request.parent_cut();
+        let budgets = ProjectionBudgetsV1 {
+            bytes: usize::MAX,
+            ..ProjectionBudgetsV1::default()
+        };
+        let unobserved = self
+            .unobserved_measure(
+                request.measures(),
+                TimelineId::from_ulid(cut.timeline_id),
+                Seq::from_u64(cut.seq),
+                budgets,
+            )
+            .await
+            .map_err(measure_read_refusal)?;
+        unobserved.map_or(Ok(()), |index| {
+            Err(CounterfactualErrorV1::Rejected(format!(
+                "measure {index} names an entity with no world.body.v1 Event in the parent at \
+                 the cut"
+            )))
+        })
     }
 
     /// Check a fresh request, decide its consents and commit it.
@@ -664,6 +756,7 @@ impl Gateway {
                 admit_request(host, &checked, &asked).map_err(CounterfactualErrorV1::from)
             })
             .await?;
+        self.measures_observed(&request).await?;
         let decided = consents
             .as_ref()
             .map_or(Err(ConsentRefusalV1::Invalid), |consents| {
