@@ -134,6 +134,17 @@ mod tests {
     }
 
     #[test]
+    fn the_local_unit_reaches_only_two_loopback_addresses() {
+        assert_eq!(
+            starting_with(LOCAL, "IPAddress"),
+            ["IPAddressDeny=any", "IPAddressAllow=127.0.0.1 ::1"]
+        );
+        for drop_in in [FORK, ERASURE] {
+            assert!(starting_with(drop_in, "IPAddress").is_empty());
+        }
+    }
+
+    #[test]
     fn the_fork_drop_in_adds_the_socket_and_its_three_credentials() {
         require_credentials(
             FORK,

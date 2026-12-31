@@ -941,6 +941,37 @@ systemctl enable --now piglor-gateway.service
 Check `/health` as after the [first start](#first-start). Later changes of the TPS1 are in
 [Trust policy operations](#trust-policy-operations).
 
+### Connections of a Local Gateway
+
+The Local serve units let the Gateway exchange IP traffic with `127.0.0.1` and `::1` only. It can't
+connect to another computer, and another computer can't connect to it. This limits what a bug or a
+hacked library in the Gateway can send out. It does not stop:
+
+- a person with root on the host, who can change the unit;
+- data handed to another program on the host, over loopback or a Unix socket.
+
+systemd starts the unit without the rule on a system that can't enforce it, so check the host once.
+Use the address of another computer that serves HTTP. The first `curl` must answer, and the second,
+which runs under the same rule, must fail:
+
+```bash
+systemctl show piglor-gateway.service -p IPAddressDeny -p IPAddressAllow
+curl --max-time 5 http://<address>/
+systemd-run --wait --pipe -p IPAddressDeny=any -p 'IPAddressAllow=127.0.0.1 ::1' \
+  curl --max-time 5 http://<address>/
+```
+
+A Gateway that serves the public Prediction Ledger (`--network-grant public-read-only`) needs the
+addresses of its readers. Run it apart from the Gateway that holds your data, with a drop-in such as:
+
+```ini
+[Service]
+IPAddressAllow=192.168.1.0/24
+```
+
+The rule works in both directions: that Gateway can then also connect to those addresses. An empty
+`IPAddressDeny=` line removes the block, which opens it to every reader.
+
 ### Switch on resident keys
 
 Do this once the Gateway serves under Local erasure: from then on a start without
