@@ -34,10 +34,10 @@ use super::*;
 use crate::host_timelines::actor_results_root;
 use crate::{
     executor::counterfactual::records::{
-        ConditionV1, CounterfactualClaimV1, EnsembleConditionPlanV1, EnsembleForkRequestV1,
+        ConditionV1, CounterfactualClaimV1, EnsembleForkRequestV1,
         EnsemblePlanRecordV1, EnsembleRequestV1, EnsembleResultRecordV1, FailureV1,
         ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MeasuresOutcomeV1, MemberLabelsV1,
-        MemberStateV1, ParentCutV1, PeopleAfterCutV1, ReissueContentModeV1, ReplayTierV1,
+        MemberStateV1, ParentCutV1, PeopleAfterCutV1, ReplayTierV1,
         RequestedClaimV1, ResultConditionV1, ResultMemberV1,
     },
     executor::decision_preview::tests::{erase, raw_revision},
@@ -3344,57 +3344,40 @@ fn fork_record() -> ForkContentV1 {
     }
 }
 
-fn ensemble_record() -> EnsembleContentV1 {
+fn ensemble_request() -> EnsembleRequestV1 {
     let member = |label: &str, condition| EnsembleForkRequestV1 {
         label: label.to_owned(),
         condition,
         interventions: record_interventions(),
     };
-    let mut content = EnsembleContentV1 {
-        request: EnsembleRequestV1 {
-            preview_id: Ulid::from_bytes([6; 16]),
-            parent_cut: record_cut(),
-            horizon_ticks: 10,
-            profile_id: "deterministic-local-v1".to_owned(),
-            forks: vec![
-                member("base", ConditionV1::Ordinary),
-                member("worst", ConditionV1::Adversarial),
-            ],
-            measures: Vec::new(),
-        },
+    EnsembleRequestV1 {
+        preview_id: Ulid::from_bytes([6; 16]),
+        parent_cut: record_cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![
+            member("base", ConditionV1::Ordinary),
+            member("worst", ConditionV1::Adversarial),
+        ],
+        measures: Vec::new(),
+    }
+}
+
+fn ensemble_record() -> EnsembleContentV1 {
+    EnsembleContentV1 {
+        request: ensemble_request(),
         request_digest: [0x11; 32],
         ensemble_plan_digest: [0x44; 32],
         plan: plan_of([[0x22; 32], [0x55; 32]]),
         consent_epoch: 9,
         consent_decision_digest: [0x33; 32],
         replay_claim: RequestedClaimV1::Exact,
-    };
-    content.plan.conditions = vec![EnsembleConditionPlanV1 {
-        label: "base".to_owned(),
-        condition: ConditionV1::Ordinary,
-        replicates: 1,
-        reissue_content_mode: ReissueContentModeV1::Recorded,
-        min_complete: 1,
-    }];
-    content.plan.conditions.push(EnsembleConditionPlanV1 {
-        label: "worst".to_owned(),
-        condition: ConditionV1::Adversarial,
-        ..content.plan.conditions[0].clone()
-    });
-    content
+    }
 }
 
 /// A plan record of two members with the plan digests `digests`.
 fn plan_of(digests: [[u8; 32]; 2]) -> EnsemblePlanRecordV1 {
-    let request = EnsembleRequestV1 {
-        preview_id: Ulid::from_bytes([6; 16]),
-        parent_cut: record_cut(),
-        horizon_ticks: 10,
-        profile_id: "deterministic-local-v1".to_owned(),
-        forks: Vec::new(),
-        measures: Vec::new(),
-    };
-    EnsemblePlanRecordV1::launch(&request, [0x99; 32], &digests)
+    EnsemblePlanRecordV1::launch(&ensemble_request(), [0x99; 32], &digests)
 }
 
 /// An Ensemble result whose completed member has the result digest `cfr1`.

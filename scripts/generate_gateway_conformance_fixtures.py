@@ -1750,6 +1750,60 @@ def keyed_member(label: str) -> dict:
     }
 
 
+def keyed_ensemble_result(conditions: tuple) -> dict:
+    """The result of the launch Ensemble: one run of each condition, no control and no
+    measures, and no model served, since the Forks recompute without one."""
+    return {
+        "availability": AVAILABLE,
+        "conditions": [
+            {
+                "common_random_numbers": True,
+                "complete_members": 1,
+                "condition": name,
+                "condition_index": index,
+                "excluded_members": 0,
+                "exclusion_rate_differs_from_control": False,
+                "label": label,
+                "measures": [],
+                "mixed_models": False,
+                "provider_change": None,
+            }
+            for index, (label, name, _) in enumerate(conditions)
+        ],
+        "control_check": None,
+        "control_check_recorded": False,
+        "execution_profile": INSTALLED,
+        "generation": 3,
+        "id": "{ensemble}",
+        "measures": [],
+        "measures_outcome": {"state": "complete"},
+        "members": [
+            {
+                "condition_index": index,
+                "control_check": False,
+                "counterfactual_claim": "profile-recomputation",
+                "failure": None,
+                "horizon_bound_ticks": None,
+                "measures": [],
+                "ordinal": index,
+                "reached_tick": 1 + KEYED_HORIZON,
+                "replicate_index": 0,
+                "served_models": [],
+                "state": "complete",
+                "stop_reason": None,
+            }
+            for index in range(len(conditions))
+        ],
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "people_after_cut": "absent",
+        "people_withheld": None,
+        "preview_id": "{preview}",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "schema_id": "urn:pigloros:gateway:v1:schema:ensemble-result",
+        "tier": "strict",
+    }
+
+
 def keyed_counterfactuals() -> list[Exchange]:
     """One Fork, then an ordinary and an adversarial Ensemble, each read until it completes."""
     bound = {"preview": "<hash>", "request": "<hash>", "execution_profile": "{profile_digest}"}
@@ -1808,7 +1862,7 @@ def keyed_counterfactuals() -> list[Exchange]:
             "loopback",
             "GET",
             "/v1/ensembles/{ensemble}/result",
-            problem(404, "not-found-or-unavailable", "/v1/ensembles/{ensemble_id}/result"),
+            observed(200, json_body(keyed_ensemble_result(conditions))),
             actor=True,
         ),
     ]
@@ -3014,7 +3068,7 @@ MASKED_DIGESTS = (
     ("urn:pigloros:gateway:v1:schema:option-spec-revision", "provenance", "digest"),
     *(
         (f"urn:pigloros:gateway:v1:schema:{schema}", "provenance", "digest")
-        for schema in ("decision-preview", "fork", "ensemble")
+        for schema in ("decision-preview", "fork", "ensemble", "ensemble-result")
     ),
     *(
         ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", field_name)

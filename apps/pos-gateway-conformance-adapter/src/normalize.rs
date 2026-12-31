@@ -65,7 +65,7 @@ pub fn cache_control_v1<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Optio
 /// cut and consent digests, cover run-local export, Timeline and consent IDs. The digests of a
 /// Preference, `OptionSpec`, Decision Preview, Fork and Ensemble, of their receipts and of the
 /// fixture execution profile cover run-local IDs, random blinds or the profile's bytes.
-const MASKED_DIGESTS: [(&str, &str, &str); 17] = [
+const MASKED_DIGESTS: [(&str, &str, &str); 18] = [
     (
         "urn:pigloros:gateway:v1:schema:scenario-room-revision",
         "provenance",
@@ -130,6 +130,11 @@ const MASKED_DIGESTS: [(&str, &str, &str); 17] = [
     ),
     (
         "urn:pigloros:gateway:v1:schema:ensemble",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:ensemble-result",
         "provenance",
         "digest",
     ),
