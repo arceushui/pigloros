@@ -326,7 +326,10 @@ fn memory_gateway() -> Result<Gateway, String> {
         pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
     )
     .map_err(|error| format!("{error:?}"))?;
-    Gateway::new_with_erasure_host(host, None).map_err(|error| error.to_string())
+    let mut gateway =
+        Gateway::new_with_erasure_host(host, None).map_err(|error| error.to_string())?;
+    gateway.store.lift_deadlines_for_test();
+    Ok(gateway)
 }
 
 /// Wait until `gateway` admits actions, for at most five seconds.

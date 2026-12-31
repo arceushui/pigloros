@@ -1,6 +1,7 @@
 # Runs the EPF1 budget workloads regularly, to notice a failed workload, unequal
-# values or a large rise early. It is never a required check. Its values choose no
-# ceiling and are no release evidence: the official runs are on the release VMs.
+# values or a large rise early, and the release parity program on the same build.
+# It is never a required check. Its values choose no ceiling and are no release
+# evidence: the official runs are on the release VMs.
 #
 # The Gateway it builds trusts only keys made in the job. No key, table or build
 # leaves the job; only the run records, a proposed baseline, the log and the summary do.
@@ -59,19 +60,19 @@ jobs:
       - name: Build the signer of trust records and the writer of the table rows
         run: >
           cargo build -p pos-conformance --locked
-          --bin sign-conformance-report --example provisional_release_rows
+          --bin sign-conformance-report --example release_table_rows
       - name: Make throwaway keys, the bundle closure and a provisional release table
         run: >
           python3 scripts/epf1_budgets_ci.py prepare
           --work "${RUNNER_TEMP}/epf1"
           --signer target/debug/sign-conformance-report
-          --row-writer target/debug/examples/provisional_release_rows
+          --row-writer target/debug/examples/release_table_rows
           --evaluator "${RUNNER_TEMP}/reference-evaluator"
           --notices "${RUNNER_TEMP}/third-party-notices"
       - name: Check the release table against the source tree
         run: >
           python3 scripts/check_release_table_tree.py
-          --input "${RUNNER_TEMP}/epf1/table" --commit HEAD
+          --input "${RUNNER_TEMP}/epf1/table" --commit HEAD --measurement
       - name: Build the Gateway with the provisional release table
         env:
           PIGLOROS_RELEASE_TABLE_DIR: ${{ runner.temp }}/epf1/table
@@ -92,6 +93,15 @@ jobs:
           python3 scripts/check_epf1_budget_runs.py "${RUNNER_TEMP}/epf1/records"
           --baseline scripts/epf1_budgets/ci-baseline.json
           --proposed "${RUNNER_TEMP}/epf1/proposed-baseline.json"
+      - name: Run the release parity program in Local and Air-Gapped mode
+        # A failed or missing answer in either mode fails the job.
+        if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
+        timeout-minutes: 15
+        run: >
+          python3 scripts/epf1_budgets_ci.py parity
+          --work "${RUNNER_TEMP}/epf1"
+          --gateway target/release/piglor-gateway
+          --signer target/debug/sign-conformance-report
       - name: Upload the run records
         if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -100,4 +110,5 @@ jobs:
           path: |
             ${{ runner.temp }}/epf1/records
             ${{ runner.temp }}/epf1/proposed-baseline.json
+            ${{ runner.temp }}/epf1/parity-records
           if-no-files-found: warn

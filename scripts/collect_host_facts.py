@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Collect the facts of one Gateway host for its release dossiers.
+
+Usage:
+  sudo python3 collect_host_facts.py local|air-gapped >facts-<mode>.json
+
+Run it on the host, in a VM or on a computer that runs Ubuntu directly. It only
+reads: it writes nothing, changes no setting and reads no credential. In
+Air-Gapped mode the Gateway service must be running, because the network facts
+are read from inside its namespace.
+
+A fact that can't be read is ``null``, is named on standard error and makes the
+exit status 1. ``make_release_table.py`` refuses such a file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+FORMAT = 1
+MODES = ("local", "air-gapped")
+UNIT = "piglor-gateway.service"
+PROGRAM = "/usr/bin/piglor-gateway"
+TIMEOUT = 60
+# A command's standard output, taken only when it exits with 0.
+COMMANDS = {
+    "collected_at": ("date", "-u", "+%Y-%m-%dT%H:%M:%SZ"),
+    "uname": ("uname", "-a"),
+    "machine": ("uname", "-m"),
+    "systemd": ("systemctl", "--version"),
+    "glibc": ("ldd", "--version"),
+    "cpus": ("nproc",),
+    "clock": ("timedatectl",),
+    "cgroup_filesystem": ("stat", "-fc", "%T", "/sys/fs/cgroup"),
+    "data_filesystem": ("findmnt", "-T", "/var/lib", "-o", "SOURCE,FSTYPE,OPTIONS"),
+    "swap": ("swapon", "--show"),
+    "held_packages": ("apt-mark", "showhold"),
+    "unit": ("systemctl", "cat", UNIT),
+}
+# These answer through a non-zero exit status too, so any output counts.
+ANSWERS = {
+    "virtualisation": ("systemd-detect-virt",),
+    "automatic_updates": (
+        "systemctl", "is-enabled", "unattended-upgrades.service", "apt-daily.timer",
+        "apt-daily-upgrade.timer",
+    ),
+    "tpm2": ("systemd-creds", "has-tpm2"),
+}
+UNIT_PROPERTIES = (
+    "FragmentPath,DropInPaths,User,ExecStart,PrivateNetwork,NoNewPrivileges,"
+    "CapabilityBoundingSet,AmbientCapabilities,RestrictAddressFamilies,InaccessiblePaths,"
+    "TriggeredBy,JoinsNamespaceOf,ProtectSystem"
+)
+# The files of `/proc/<pid>/net` that the no-network-path predicate reads.
+NET_FILES = ("dev", "route", "ipv6_route", "if_inet6", "fib_trie", "igmp", "igmp6")
+# Those that don't exist where IPv6 is off; they count as empty there.
+IPV6_FILES = ("ipv6_route", "if_inet6", "igmp6")
+STATUS_LINES = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp")
+# Facts that a healthy host may answer with nothing.
+MAY_BE_EMPTY = frozenset(
+    {"swap", "held_packages", *(f"net_{name}" for name in IPV6_FILES)}
+)
+FACTS = (
+    *COMMANDS, *ANSWERS, "os_release", "memory", "unit_properties", "unit_sha256",
+)
+AIR_GAPPED_FACTS = (*(f"net_{name}" for name in NET_FILES), "ipv6", "process_status")
+
+
+class Host:
+    """The machine that is described."""
+
+    def __init__(self, root: Path = Path("/")) -> None:
+        self.root = root
+
+    def run(self, command: tuple[str, ...]) -> tuple[int, str]:
+        try:
+            done = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=TIMEOUT,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return 127, ""
+        return done.returncode, done.stdout
+
+    def path(self, name: str) -> Path:
+        return self.root / name.lstrip("/")
+
+    def read(self, name: str) -> bytes | None:
+        try:
+            return self.path(name).read_bytes()
+        except OSError:
+            return None
+
+
+def required(mode: str) -> tuple[str, ...]:
+    """The facts a dossier of a host in ``mode`` holds."""
+    return (*FACTS, *AIR_GAPPED_FACTS) if mode == "air-gapped" else FACTS
+
+
+def text(data: bytes | None) -> str | None:
+    return None if data is None else data.decode("utf-8", errors="replace").strip()
+
+
+def output(host: Host, command: tuple[str, ...]) -> str | None:
+    code, out = host.run(command)
+    return out.strip() if code == 0 else None
+
+
+def lines(data: str | None, names: tuple[str, ...]) -> str | None:
+    """The ``name: value`` lines of ``data`` with these names, if every name is there."""
+    if data is None:
+        return None
+    found = {line.split(":")[0]: line for line in data.splitlines()}
+    return "\n".join(found[name] for name in names) if set(names) <= set(found) else None
+
+
+def file_sha256(host: Host, name: str) -> str | None:
+    data = host.read(name) if name else None
+    return None if data is None else hashlib.sha256(data).hexdigest()
+
+
+def unit_facts(host: Host) -> dict[str, str | None]:
+    show = ("systemctl", "show", UNIT, "-p")
+    fragment = output(host, (*show, "FragmentPath", "--value"))
+    return {
+        "unit_properties": output(host, (*show, UNIT_PROPERTIES)),
+        "unit_sha256": file_sha256(host, fragment or ""),
+    }
+
+
+def namespace_facts(host: Host) -> dict[str, str | None]:
+    """The inputs of the no-network-path predicate, from inside the running service."""
+    pid = output(host, ("systemctl", "show", UNIT, "-p", "MainPID", "--value"))
+    if pid is None or not pid.isdigit() or int(pid) == 0:
+        return dict.fromkeys(AIR_GAPPED_FACTS)
+    ipv6 = host.path("/proc/sys/net/ipv6").exists()
+    facts: dict[str, str | None] = {
+        f"net_{name}": text(host.read(f"/proc/{pid}/net/{name}")) for name in NET_FILES
+    }
+    if not ipv6:
+        facts.update({f"net_{name}": facts[f"net_{name}"] or "" for name in IPV6_FILES})
+    facts["ipv6"] = "present" if ipv6 else "absent"
+    facts["process_status"] = lines(text(host.read(f"/proc/{pid}/status")), STATUS_LINES)
+    return facts
+
+
+def collect(host: Host, mode: str) -> dict:
+    facts = {name: output(host, command) for name, command in COMMANDS.items()}
+    for name, command in ANSWERS.items():
+        facts[name] = host.run(command)[1].strip()
+    facts["os_release"] = text(host.read("/etc/os-release"))
+    facts["memory"] = lines(text(host.read("/proc/meminfo")), ("MemTotal", "SwapTotal"))
+    facts.update(unit_facts(host))
+    if mode == "air-gapped":
+        facts.update(namespace_facts(host))
+    # For the final-binary check; in no dossier, because the binary holds each dossier's digest.
+    facts["gateway_sha256"] = file_sha256(host, PROGRAM)
+    facts["gateway_version"] = output(host, (PROGRAM, "version"))
+    for name, value in facts.items():
+        if value == "" and name not in MAY_BE_EMPTY:
+            facts[name] = None
+    return {"format": FORMAT, "mode": mode, "facts": facts}
+
+
+def main(arguments: list[str], host: Host | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("mode", choices=MODES, help="the Gateway mode this host runs")
+    mode = parser.parse_args(arguments).mode
+    found = collect(host or Host(), mode)
+    print(json.dumps(found, indent=2, sort_keys=True))
+    missing = [name for name in required(mode) if found["facts"].get(name) is None]
+    for name in missing:
+        print(f"missing fact: {name}", file=sys.stderr)
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

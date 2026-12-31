@@ -2480,6 +2480,12 @@ jobs:
         run: python scripts/test_epf1_budget_tool.py
       - name: Test the scheduled EPF1 budget run scripts
         run: python scripts/test_epf1_budgets_ci.py
+      - name: Test the release parity program
+        run: python scripts/test_epf1_parity_tool.py
+      - name: Test the release table generator and the host facts collector
+        run: |
+          python scripts/test_make_release_table.py
+          python scripts/test_collect_host_facts.py
       - name: Check current community Plugin adapter documentation
         run: |
           python scripts/check_plugin_adapter_docs.py

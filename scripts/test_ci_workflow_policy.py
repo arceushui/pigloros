@@ -462,6 +462,17 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_epf1_budgets_ci.py",
         },
         {
+            "name": "Test the release parity program",
+            "run": "python scripts/test_epf1_parity_tool.py",
+        },
+        {
+            "name": "Test the release table generator and the host facts collector",
+            "run": (
+                "python scripts/test_make_release_table.py\n"
+                "python scripts/test_collect_host_facts.py\n"
+            ),
+        },
+        {
             "name": "Check current community Plugin adapter documentation",
             "run": (
                 "python scripts/check_plugin_adapter_docs.py\n"

@@ -339,12 +339,13 @@ fn provisioned_gateway(
         provision_world_bodies_on_host(&mut open_sqlite_host(path)?, doc)?;
     }
     let binding = test_binding(profile, []);
-    let gateway = local_gateway(
+    let mut gateway = local_gateway(
         test_attach_host(open_sqlite_host(path)?, &binding),
         None,
         &binding,
         crate::PositiveRegistrationV1::Refused,
     )?;
+    gateway.store.lift_deadlines_for_test();
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
