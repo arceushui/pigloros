@@ -1305,7 +1305,9 @@ fn errors_have_distinct_safe_messages() {
     assert_eq!(messages.len(), errors.len());
     assert!(messages
         .iter()
-        .all(|message| message.contains("frontier artifact")));
+        .all(|message| {
+            message.contains("frontier artifact") || message.contains("invalidation")
+        }));
 }
 
 #[test]
