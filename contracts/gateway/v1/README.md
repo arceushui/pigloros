@@ -118,8 +118,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   is `none`; any other value, `null` included, is `400 invalid-request`. The descriptor has the
   member only when the room set it, so a room without it keeps its bytes and its
   `descriptor_hash`. The choice is fixed when the room is created: a derived revision may repeat
-  it or leave it out, and one that names `none` for a room that did not set it is
-  `400 invalid-request`. The Gateway records the choice; it assigns no room keys yet.
+  it, or leave it out and keep the room's own value, and one that names `none` for a room that did
+  not set it is `400 invalid-request`. The Gateway records the choice; it assigns no room keys yet.
 - A malformed body, a missing or malformed `Idempotency-Key` and a malformed room ID are
   `400 invalid-request` before the authority decision and before any lookup; every other
   answer of a room operation follows the decision. An `Idempotency-Key` of a room operation is

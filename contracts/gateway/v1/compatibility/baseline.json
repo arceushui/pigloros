@@ -7798,7 +7798,7 @@
           },
           "resident_key_backup": {
             "const": "none",
-            "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out, the room asks for nothing. The choice is fixed when the room is created: a derived revision may repeat it or leave it out, and one that names `none` for a room that did not set it is `400 invalid-request`."
+            "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out when the room is created, the room asks for nothing. The choice is fixed then: a derived revision may repeat it, or leave it out and keep the room's own value, and one that names `none` for a room that did not set it is `400 invalid-request`."
           }
         }
       },
