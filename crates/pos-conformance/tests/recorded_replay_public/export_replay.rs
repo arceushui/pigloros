@@ -129,8 +129,8 @@ fn folded_result(
     events: &[Event],
     mut may_continue: impl FnMut() -> bool,
 ) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
-    let mut fold = ExportTimelineFoldV1::new(projections, timeline, events)?;
-    fold.fold(projections, events, usize::MAX, &mut may_continue)?;
+    let mut fold = ExportTimelineFoldV1::new(timeline, events)?;
+    fold.fold(projections, ancestry, events, usize::MAX, &mut may_continue)?;
     fold.snapshot(projections, ancestry, &mut may_continue)?
         .result(events, &mut may_continue)
 }
@@ -1065,9 +1065,9 @@ fn a_fold_taken_in_parts_has_the_result_of_one_fold() -> TestResult {
     for history in lineage()? {
         let events = &history.export.events;
         let mut registry = projections();
-        let mut fold = ExportTimelineFoldV1::new(&registry, history.id(), events)?;
+        let mut fold = ExportTimelineFoldV1::new(history.id(), events)?;
         let mut parts = 1;
-        while !fold.fold(&mut registry, events, 1, &mut || true)? {
+        while !fold.fold(&mut registry, &history.ancestry, events, 1, &mut || true)? {
             parts += 1;
         }
         assert_eq!(parts, events.len());
@@ -1080,7 +1080,7 @@ fn a_fold_taken_in_parts_has_the_result_of_one_fold() -> TestResult {
 }
 
 #[test]
-fn a_fold_whose_inventory_generation_was_replaced_starts_again() -> TestResult {
+fn a_fold_goes_on_in_a_replaced_inventory_generation() -> TestResult {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     let mut store = MemoryStore::new();
     store.bind_erasure_gate(Arc::clone(&gate))?;
@@ -1088,17 +1088,18 @@ fn a_fold_whose_inventory_generation_was_replaced_starts_again() -> TestResult {
     let entity = EntityId::new();
     append(&mut store, timeline, entity, 1)?;
     append(&mut store, timeline, entity, 2)?;
+    append(&mut store, timeline, entity, 3)?;
     let root = history(&store, timeline)?;
     let events = &root.export.events;
     let mut registry = ProjectionRegistry::new().with_erasure_gate(Arc::clone(&gate) as _);
     registry.register(REDUCER, Box::new(super::CountReducer));
-    let mut fold = ExportTimelineFoldV1::new(&registry, timeline, events)?;
+    let mut fold = ExportTimelineFoldV1::new(timeline, events)?;
     let mut asked = 0;
     let mut ask = || {
         asked += 1;
         true
     };
-    assert!(!fold.fold(&mut registry, events, 1, &mut ask)?);
+    assert!(!fold.fold(&mut registry, &root.ancestry, events, 1, &mut ask)?);
 
     let limits = ErasureRecoveryLimitsV1::compiled_maximum();
     let snapshot = store.complete_erasure_inventory_snapshot_with_limits(limits)?;
@@ -1108,12 +1109,38 @@ fn a_fold_whose_inventory_generation_was_replaced_starts_again() -> TestResult {
         limits,
     )?;
 
-    assert!(!fold.fold(&mut registry, events, 1, &mut ask)?);
-    assert!(fold.fold(&mut registry, events, 1, &mut ask)?);
+    assert!(!fold.fold(&mut registry, &root.ancestry, events, 1, &mut ask)?);
+    assert!(fold.fold(&mut registry, &root.ancestry, events, 1, &mut ask)?);
     assert_eq!(asked, 3);
     let result = fold
         .snapshot(&mut registry, &root.ancestry, &mut || true)?
         .result(events, &mut || true)?;
     assert_eq!(result, created(&root, &mut projections())?);
+    Ok(())
+}
+
+#[test]
+fn a_later_part_of_a_fold_behind_a_blocked_ancestor_is_unavailable() -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let parent = store.create_timeline("export-parent")?.id();
+    let entity = EntityId::new();
+    append(&mut store, parent, entity, 1)?;
+    append(&mut store, parent, entity, 2)?;
+    let fork = store.fork(parent, Seq::from_u64(2), "export-child")?.id();
+    let child = history(&store, fork)?;
+    let events = &child.export.events;
+    let mut registry = ProjectionRegistry::new().with_erasure_gate(Arc::clone(&gate) as _);
+    registry.register(REDUCER, Box::new(super::CountReducer));
+    let mut fold = ExportTimelineFoldV1::new(fork, events)?;
+    assert!(!fold.fold(&mut registry, &child.ancestry, events, 1, &mut || true)?);
+
+    gate.block_timeline(parent);
+    let refused = fold.fold(&mut registry, &child.ancestry, events, 1, &mut || true);
+    assert!(matches!(
+        refused,
+        Err(ExportTimelineResultErrorV1::Unavailable)
+    ));
     Ok(())
 }

@@ -1022,8 +1022,8 @@ mod linux {
         let mut reducers = world_reducers().ok().ok_or("no Reducers").must();
         let projections = &mut reducers.projections;
         projections.bind_erasure_gate(host.containment_gate());
-        let mut fold = ExportTimelineFoldV1::new(projections, timeline, &history).must();
-        fold.fold(projections, &history, usize::MAX, &mut || true)
+        let mut fold = ExportTimelineFoldV1::new(timeline, &history).must();
+        fold.fold(projections, &ancestry, &history, usize::MAX, &mut || true)
             .must();
         let result = fold
             .snapshot(projections, &ancestry, &mut || true)

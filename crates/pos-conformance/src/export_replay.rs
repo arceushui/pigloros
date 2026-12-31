@@ -49,8 +49,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use ciborium::value::Value;
 use pos_core::{
-    CoreError, ErasureReferenceV1, Event, ReplayClaimEvaluationV1, StateRegistry, TimelineExport,
-    TimelineId, TimelineMeta,
+    CoreError, Event, ReplayClaimEvaluationV1, StateRegistry, TimelineExport, TimelineId,
+    TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 
@@ -155,8 +155,6 @@ impl ExportResultDisclosureV1<'_> {
 pub struct ExportTimelineFoldV1 {
     timeline: TimelineId,
     folded: usize,
-    /// The inventory generation the folded State belongs to.
-    generation: Option<ErasureReferenceV1>,
     history: blake3::Hasher,
     result: ResultDigestV1,
 }
@@ -171,54 +169,41 @@ impl ExportTimelineFoldV1 {
     /// # Errors
     /// Returns `NonCanonicalOrder` for a history a Replay would refuse.
     pub fn new(
-        projections: &ProjectionRegistry,
         timeline: TimelineId,
         events: &[Event],
     ) -> Result<Self, ExportTimelineResultErrorV1> {
         if !in_timeline_order(events) {
             return Err(ExportTimelineResultErrorV1::NonCanonicalOrder);
         }
-        let generation = inventory_generation_of(projections);
-        Ok(Self::unfolded(timeline, events, generation))
-    }
-
-    fn unfolded(
-        timeline: TimelineId,
-        events: &[Event],
-        generation: Option<ErasureReferenceV1>,
-    ) -> Self {
-        Self {
+        Ok(Self {
             timeline,
             folded: 0,
-            generation,
             history: history_hasher(timeline, events),
             result: ResultDigestV1::new(events.len()),
-        }
+        })
     }
 
     /// Fold up to `most` further Events of `events`, the history the fold was
     /// started with, and answer whether all of them are folded.
     ///
-    /// The State cannot outlive an inventory generation, so a fold whose
-    /// generation was replaced since its last part starts again.
+    /// The State folded so far is kept when the inventory generation was
+    /// replaced since the last part, as long as the erasure fence of the
+    /// Timeline and of `ancestry` still permits the Snapshot.
     ///
     /// # Errors
     /// Returns `Stopped` once `may_continue`, asked before each Event, says
-    /// no.
+    /// no, and `Unavailable` when a later part finds that `ancestry` is not
+    /// the Timeline's or that the fence of the Timeline or of an ancestor
+    /// denies the Snapshot.
     pub fn fold(
         &mut self,
         projections: &mut ProjectionRegistry,
+        ancestry: &[TimelineMeta],
         events: &[Event],
         most: usize,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> Result<bool, ExportTimelineResultErrorV1> {
-        let generation = inventory_generation_of(projections);
-        if generation != self.generation {
-            *self = Self::unfolded(self.timeline, events, generation);
-        }
-        if self.folded == 0 {
-            projections.clear_state();
-        }
+        self.keep_state(projections, ancestry)?;
         let timeline_id = self.timeline.inner().to_bytes();
         for event in events.iter().skip(self.folded).take(most) {
             if !may_continue() {
@@ -230,6 +215,21 @@ impl ExportTimelineFoldV1 {
             self.folded += 1;
         }
         Ok(self.folded >= events.len())
+    }
+
+    /// Clear the State before the first part; keep it for every later one.
+    fn keep_state(
+        &self,
+        projections: &mut ProjectionRegistry,
+        ancestry: &[TimelineMeta],
+    ) -> Result<(), ExportTimelineResultErrorV1> {
+        if self.folded == 0 {
+            projections.clear_state();
+            return Ok(());
+        }
+        projections
+            .carry_into_current_generation(self.timeline, ancestry)
+            .map_err(|_| ExportTimelineResultErrorV1::Unavailable)
     }
 
     /// The Projection Snapshot of the folded history, under the erasure fence
@@ -302,13 +302,6 @@ impl ExportTimelineSnapshotV1 {
                     .ok_or(ExportTimelineResultErrorV1::Stopped)
             })
     }
-}
-
-/// The inventory generation of the erasure gate bound to `projections`.
-fn inventory_generation_of(projections: &ProjectionRegistry) -> Option<ErasureReferenceV1> {
-    projections
-        .clone_erasure_gate()
-        .and_then(|gate| gate.inventory_generation().ok())
 }
 
 /// The hasher of one Timeline's history digest, before its first Event.
