@@ -6,7 +6,8 @@ Usage: check_gateway_telemetry_systemd.py <piglor-gateway>
 For the Local and the Air-Gapped unit, without a drop-in and with the Fork
 drop-in: a line arrives in the Gateway's own journal and not in the normal one,
 and the metrics file appears. A process inside the Local unit reaches the
-Gateway and no other address. It installs the program, a user and credentials
+Gateway, but no address of the runner's network, no other loopback address and
+no DNS or D-Bus socket. It installs the program, a user and credentials
 and removes them again, so it runs only on a throwaway CI runner with
 passwordless sudo.
 """
@@ -16,6 +17,7 @@ import http.server
 import json
 import os
 import pathlib
+import socket
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,9 @@ MODES = (
     ),
 )
 TIMEOUT = 120
+# An IPv6 address for the runner, which may have none but loopback.
+IPV6 = "fd00:7067::1"
+HIDDEN_SOCKETS = ("/run/systemd/resolve/io.systemd.Resolve", "/run/dbus/system_bus_socket")
 
 
 def check(condition: bool, what: str) -> None:
@@ -141,16 +146,35 @@ def journal(invocation: str, *namespace: str) -> str:
     return output("journalctl", *namespace, "--no-pager", "--output=cat", match)
 
 
+class EveryAddress(http.server.ThreadingHTTPServer):
+    """An HTTP server on every IPv4 and IPv6 address of the runner."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 @contextlib.contextmanager
 def listening_everywhere():
-    """The port of an HTTP server on every IPv4 address of the runner."""
-    handler = http.server.BaseHTTPRequestHandler
-    with http.server.ThreadingHTTPServer(("0.0.0.0", 0), handler) as server:
+    """The port of a server that answers on every address."""
+    with EveryAddress(("::", 0), http.server.BaseHTTPRequestHandler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield server.server_port
         finally:
             server.shutdown()
+
+
+@contextlib.contextmanager
+def ipv6_address():
+    address = ("dev", "lo")
+    root("ip", "-6", "address", "add", f"{IPV6}/128", *address)
+    try:
+        yield
+    finally:
+        root("ip", "-6", "address", "del", f"{IPV6}/128", *address)
 
 
 def answers(url: str, group: str | None = None) -> bool:
@@ -165,18 +189,23 @@ def answers(url: str, group: str | None = None) -> bool:
     return done.returncode == 0
 
 
-def check_connections() -> None:
-    """The unit's processes reach the Gateway and none of the runner's other addresses."""
+def check_connections(pid: str) -> None:
+    """The unit's processes reach the Gateway and nothing that leads off the host."""
     group = output("systemctl", "show", "--value", "--property=ControlGroup", UNIT).strip()
     check(group.endswith(f"/{UNIT}"), f"the unit's control group is {group!r}")
     check(answers(f"{ADDRESS}/health", group), "the unit can't reach its own Gateway")
-    others = [address for address in output("hostname", "-I").split() if "." in address]
-    check(bool(others), "the runner has no IPv4 address")
-    with listening_everywhere() as port:
-        for address in (others[0], "127.0.0.2"):
-            url = f"http://{address}:{port}/"
-            check(answers(url), f"{address} doesn't answer outside the unit")
-            check(not answers(url, group), f"the unit reaches {address}")
+    own = [address for address in output("hostname", "-I").split() if "." in address]
+    check(bool(own), "the runner has no IPv4 address")
+    with ipv6_address(), listening_everywhere() as port:
+        for host in (*own, "127.0.0.2", f"[{IPV6}]"):
+            url = f"http://{host}:{port}/"
+            check(answers(url), f"{host} doesn't answer outside the unit")
+            check(not answers(url, group), f"the unit reaches {host}")
+    for path in HIDDEN_SOCKETS:
+        check(exists(path), f"the runner has no {path}")
+        inside = ["sudo", "nsenter", "--target", pid, "--mount", "test", "-e", path]
+        found = subprocess.run(inside, timeout=TIMEOUT).returncode
+        check(found == 1, f"{path} inside the unit: test gave {found}")
 
 
 def serve_and_check(what: str, fork: bool, local: bool) -> None:
@@ -191,7 +220,7 @@ def serve_and_check(what: str, fork: bool, local: bool) -> None:
     # The Fork socket is there exactly when the drop-in's command line runs.
     check(exists(FORK_SOCKET) == fork, f"{what}: the Fork socket is wrong")
     if local:
-        check_connections()
+        check_connections(pid)
     status = ("--output", "/dev/null", "--write-out", "%{http_code}")
     check(output(*curl, *status, f"{ADDRESS}/v1/nowhere") == "404", "no 404")
 

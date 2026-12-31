@@ -943,34 +943,48 @@ Check `/health` as after the [first start](#first-start). Later changes of the T
 
 ### Connections of a Local Gateway
 
-The Local serve units let the Gateway exchange IP traffic with `127.0.0.1` and `::1` only. It can't
-connect to another computer, and another computer can't connect to it. This limits what a bug or a
-hacked library in the Gateway can send out. It does not stop:
+The Local serve units let the Gateway exchange IP traffic with `127.0.0.1` and `::1` only, so it
+can't connect to another computer. They also hide the sockets of the host's DNS resolver, D-Bus,
+container and snap services, which could look up a name or connect for it. This limits what a bug
+or a hacked library in the Gateway can send out. It does not stop:
 
 - a person with root on the host, who can change the unit;
-- data handed to another program on the host, over loopback or a Unix socket.
+- data handed to any other program on the host that listens on loopback or has a Unix socket of its
+  own, for example a proxy;
+- the browser and the web client's own server, which are other programs with their own units.
 
-systemd starts the unit without the rule on a system that can't enforce it, so check the host once.
-Use the address of another computer that serves HTTP. The first `curl` must answer, and the second,
-which runs under the same rule, must fail:
+Another computer can't connect to the Gateway directly. A reverse proxy or an SSH tunnel on the host
+still lets it in.
+
+systemd starts the unit without the address rule on a system that can't enforce it, so check the
+host once. Use the address of another computer that serves HTTP:
 
 ```bash
 systemctl show piglor-gateway.service -p IPAddressDeny -p IPAddressAllow
-curl --max-time 5 http://<address>/
+curl --noproxy '*' --max-time 5 http://<address>/
 systemd-run --wait --pipe -p IPAddressDeny=any -p 'IPAddressAllow=127.0.0.1 ::1' \
-  curl --max-time 5 http://<address>/
+  curl --noproxy '*' --max-time 5 http://<address>/
 ```
 
-A Gateway that serves the public Prediction Ledger (`--network-grant public-read-only`) needs the
-addresses of its readers. Run it apart from the Gateway that holds your data, with a drop-in such as:
+The first command shows that the installed unit has the rule. The first `curl` must answer. The
+second runs under the same rule and must time out, with `curl` error 28; if it answers, the host
+does not enforce the rule.
+
+A Gateway that serves the public Prediction Ledger to other computers needs its own host or its own
+unit, user and database, apart from the Gateway that holds your data. Its unit names an address of
+the host, grants public reading and lets the readers in. As a drop-in on a host of its own, for
+example:
 
 ```ini
 [Service]
+ExecStart=
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 --network-grant public-read-only 192.168.1.10:8080 /var/lib/pigloros/gateway.db
 IPAddressAllow=192.168.1.0/24
 ```
 
-The rule works in both directions: that Gateway can then also connect to those addresses. An empty
-`IPAddressDeny=` line removes the block, which opens it to every reader.
+The rule works in both directions, so that Gateway can also connect to those addresses. An empty
+`IPAddressDeny=` line removes the rule: every computer can then read the Ledger, and the Gateway can
+connect anywhere.
 
 ### Switch on resident keys
 

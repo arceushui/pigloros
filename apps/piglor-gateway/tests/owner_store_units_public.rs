@@ -77,16 +77,6 @@ mod tests {
     }
 
     #[test]
-    fn both_serve_units_reach_only_two_loopback_addresses() {
-        for unit in [BOOTSTRAP, SERVE] {
-            assert_eq!(
-                starting_with(unit, "IPAddress"),
-                ["IPAddressDeny=any", "IPAddressAllow=127.0.0.1 ::1"]
-            );
-        }
-    }
-
-    #[test]
     fn each_step_is_ordered_after_the_ones_before_it() {
         require(
             PRINCIPAL,
