@@ -874,6 +874,41 @@ async fn a_replay_of_an_export_larger_than_one_step_is_verified_exact() {
     drop(scene);
 }
 
+/// A source export that changes between two commands of the build of
+/// `createReplay` is the retryable `503`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_changes_between_the_steps_of_create_replay_is_retryable() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = large_scene(&directory, &deployment).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let timeline = TimelineId::from_ulid(Ulid::from_string(&scene.timeline).must());
+    let (gateway, runtime) = (
+        scene.served.gateway.clone(),
+        tokio::runtime::Handle::current(),
+    );
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            let freeze = gateway
+                .store
+                .run_on_host(move |host| host.freeze_timeline_for_test(timeline));
+            tokio::task::block_in_place(|| runtime.block_on(freeze)).must();
+        }),
+    );
+    let refused = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(
+        answer(&refused),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("temporarily-unavailable")
+        )
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
 /// Withdraw the consent `consent` through `app`.
 async fn withdraw(app: &Router, consent: &str) {
     let revoked = call(

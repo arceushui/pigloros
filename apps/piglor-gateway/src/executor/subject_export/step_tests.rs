@@ -591,13 +591,18 @@ mod linux {
         }
     }
 
-    /// A key that is pending before the pin is never held and nothing under
-    /// it is read, also when the request is repeated.
+    /// A key that is pending or destroyed before the pin is never held and
+    /// nothing under it is read, also when the request is repeated.
     #[test]
-    fn a_key_pending_before_the_pin_is_never_held() {
-        for sqlite in [false, true] {
+    fn a_key_pending_or_destroyed_before_the_pin_is_never_held() {
+        for (sqlite, destroyed) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut stage = stage(sqlite, 1);
-            stage.host.pend_test_person_key(stage.actor).must();
+            if destroyed {
+                stage.host.freeze_timeline_for_test(stage.root);
+                stage.host.destroy_test_person_key(stage.actor).must();
+            } else {
+                stage.host.pend_test_person_key(stage.actor).must();
+            }
             for key in ["k-1", "k-2"] {
                 let commit = fresh_export_commit(stage.actor, key, BOTH);
                 let new = pinned(&mut stage.host, &commit, &served());
@@ -614,5 +619,48 @@ mod linux {
                     .all(|revision| !revision.available_at_creation));
             }
         }
+    }
+
+    /// The fold takes the own Events the member work read: it needs no read
+    /// bytes of its own for a Timeline without inherited Events.
+    #[test]
+    fn a_build_with_a_fold_reads_no_own_event_again() {
+        let mut stage = stage(false, LARGE);
+        let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+        let admission = ExportAdmissionV1 {
+            limits: ExportLimitsV1 {
+                replay_read_bytes: 0,
+                ..ExportLimitsV1::SERVED
+            },
+            ..sealing()
+        };
+        let mut new = pinned(&mut stage.host, &commit, &admission);
+        while !export_ok(new.build.step(&mut stage.host)).must() {}
+        let new = export_ok(folded_new(&mut stage.host, new)).must();
+        let admitted = export_ok(finish_new_export(
+            &mut stage.host,
+            &commit,
+            &admission,
+            new,
+            Instant::now(),
+        ))
+        .must();
+        let bytes = export_ok(member_bytes_of(
+            &mut stage.host,
+            stage.actor,
+            admitted.export_id,
+            2,
+        ))
+        .must();
+        let records = decode_export_replay_records_v1(&bytes)
+            .map_err(|error| error.to_string())
+            .must();
+        assert_eq!(records.skipped, []);
+        let folded: Vec<(TimelineId, u64)> = records
+            .entries
+            .iter()
+            .map(|entry| (entry.timeline_id, entry.event_count))
+            .collect();
+        assert_eq!(folded, [(stage.root, 2_050)]);
     }
 }
