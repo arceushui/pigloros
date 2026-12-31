@@ -1,6 +1,7 @@
-//! The committed client, served by `pos web` against the in-process Gateway in Local and in
-//! Air-Gapped mode: sign-in, authoring, export, taking back consent, an erasure request and
-//! what the browser keeps.
+//! The committed client, served by `pos web` against the in-process Gateway.
+//!
+//! In Local and in Air-Gapped mode: sign-in, authoring, export, taking back consent, an erasure
+//! request and what the browser keeps.
 
 use std::{
     fs,
