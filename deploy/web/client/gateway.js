@@ -112,6 +112,19 @@ export const requests = {
     path: `/me/exports/${id(exported)}/members/${id(index)}`,
     binary: true,
   }),
+  // Only a recorded Replay with the `replay-v1` profile is served.
+  createReplay: (export_id, expected_manifest_digest, timeline_id, minimum_replay_claim) =>
+    json("createReplay", "/replays", {
+      export_id,
+      expected_manifest_digest,
+      timeline_id,
+      reproducibility_class: "recorded-replay",
+      profile_id: "replay-v1",
+      minimum_replay_claim,
+    }),
+  replay: (replay) => get(`/replays/${id(replay)}`),
+  // A Replay is named by the last part of its receipt's `operation_url`.
+  replayId: (receipt) => receipt.operation_url.split("/").pop(),
   revokeConsent: (consent_ref) => json("revokeConsent", "/me/consent-revocations", { consent_ref }),
   requestErasure: (scope) =>
     json("requestErasure", "/me/erasures", { scope, impact_acknowledged: true }),
