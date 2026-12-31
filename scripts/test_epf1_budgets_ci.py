@@ -374,9 +374,17 @@ class WorkflowTests(unittest.TestCase):
         )
         uploaded = self.steps["Upload the run records"]["with"]["path"].split()
         self.assertIn("parity-records", " ".join(uploaded))
+        # A list may wait for its own limit, and the step must outlast it.
+        longest = max(
+            json.loads((ROOT / f"scripts/epf1_parity/{name}.json").read_text())["timeout_ms"]
+            for name in ci.parity_tool.LISTS
+        )
+        self.assertGreater(parity["timeout-minutes"] * 60, longest / 1000)
+        # Both steps at their limits leave the job its builds, so it is not cancelled.
         measure = self.steps["Run every row in Local and Air-Gapped mode"]
         spent = measure["timeout-minutes"] + parity["timeout-minutes"]
-        self.assertLessEqual(spent, self.job["timeout-minutes"] - 30)
+        self.assertEqual(60, self.job["timeout-minutes"])
+        self.assertLessEqual(spent, self.job["timeout-minutes"] - 25)
 
     def test_a_measure_step_that_hangs_still_leaves_time_to_judge_and_upload(self) -> None:
         # A job that times out is cancelled, which skips both steps and loses the records.

@@ -18,9 +18,13 @@ Needs Python 3.12 or newer, on Linux.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
@@ -53,6 +57,10 @@ RETRIED = (429, 503, 504)
 # The areas that commit one Event each per Tick.
 AREAS = 3
 RECORD_FORMAT = 1
+# Makes the host identifier this program's own: it matches no other digest of the machine ID.
+HOST_DOMAIN = b"pigloros release parity host\0"
+# What ends a run early and must still reach the removal of the written state.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 def suite_digests() -> dict:
@@ -61,6 +69,32 @@ def suite_digests() -> dict:
         part: {path: blake3((ROOT / path).read_bytes()).hex() for path in paths}
         for part, paths in SUITE.items()
     }
+
+
+def host_identifier(machine_id: Path) -> str:
+    """This machine in a record, without the machine ID itself."""
+    try:
+        value = machine_id.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise tool.Refused(f"no host identifier: {error}") from error
+    if not re.fullmatch("[0-9a-f]{32}", value) or not value.strip("0"):
+        raise tool.Refused(f"no host identifier: {machine_id} holds no machine ID")
+    return hashlib.sha256(HOST_DOMAIN + value.encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def handling(handler, *numbers: signal.Signals):
+    """`handler` for these signals, and the handlers of before afterwards."""
+    previous = [(number, signal.signal(number, handler)) for number in numbers]
+    try:
+        yield
+    finally:
+        for number, old in previous:
+            signal.signal(number, old)
+
+
+def interrupt(number: int, frame) -> None:
+    raise KeyboardInterrupt
 
 
 def retry_delay(status: int, headers: dict, data: bytes, interval: float) -> float | None:
@@ -441,7 +475,12 @@ def run(
         raise tool.Refused(f"{prepared} holds no {KEY_FILE}")
     if Path(os.path.realpath(records)).is_relative_to(host.store):
         raise tool.Refused(f"the records directory must lie outside {host.store}")
-    identity.update(binary_sha256=None, suite=suite_digests(), epf1_digests=epf1_digests)
+    identity.update(
+        host_sha256=host_identifier(host.machine_id),
+        binary_sha256=None,
+        suite=suite_digests(),
+        epf1_digests=epf1_digests,
+    )
     expected = tool.load(ROOT / EXPECTED)
     records.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc)
@@ -469,16 +508,19 @@ def run(
         record["failure"] = f"lists failed: {', '.join(failed)}" if failed else None
         record["status"] = "failed" if failed else "passed"
     finally:
-        try:
-            # An interrupted list leaves the service running.
-            host.systemctl("stop", tool.SERVICE)
-            remove_state(host)
-        except Exception as error:  # a host that keeps the written state does not pass
-            record["status"] = "failed"
-            record["failure"] = (
-                f"the database and the key file were not removed: {error}; {record['failure']}"
-            )
-        tool.write_record(target, record)
+        # A second signal must not cut the removal short.
+        with handling(signal.SIG_IGN, signal.SIGINT, *STOP_SIGNALS):
+            try:
+                # An interrupted list leaves the service running.
+                host.systemctl("stop", tool.SERVICE)
+                remove_state(host)
+            except Exception as error:  # a host that keeps the written state does not pass
+                record["status"] = "failed"
+                record["failure"] = (
+                    "the database and the key file were not removed:"
+                    f" {error}; {record['failure']}"
+                )
+            tool.write_record(target, record)
     return record
 
 
@@ -488,6 +530,8 @@ def record_problems(record: dict, expected: dict) -> list[str]:
     found = []
     if record["status"] != "passed":
         found.append(f"{mode}: failed: {record['failure']}")
+    if not record["identity"].get("host_sha256"):
+        found.append(f"{mode}: the record holds no host identifier")
     if record["identity"]["suite"] != suite_digests():
         found.append(f"{mode}: the record is not of this tree's parity program")
     for name in LISTS:
@@ -502,6 +546,12 @@ def record_problems(record: dict, expected: dict) -> list[str]:
     return found
 
 
+def one_machine(local: dict, air_gapped: dict) -> bool:
+    """Whether both records name the same machine."""
+    one, two = (record["identity"].get("host_sha256") for record in (local, air_gapped))
+    return bool(one) and one == two
+
+
 def host_differences(local: dict, air_gapped: dict) -> list[str]:
     """Where the two hosts did not run the same, or were not answered the same."""
     programs = [record["identity"]["binary_sha256"] for record in (local, air_gapped)]
@@ -513,6 +563,10 @@ def host_differences(local: dict, air_gapped: dict) -> list[str]:
         )
         if one != two
     ]
+    # CI runs both modes on its one runner; a release has two hosts.
+    origins = {local["origin"], air_gapped["origin"]}
+    if one_machine(local, air_gapped) and origins != {"ci"}:
+        found.append("the two records are of one machine")
     replay = (
         local["identity"]["epf1_digests"]["replay-local"],
         air_gapped["identity"]["epf1_digests"]["replay-air-gapped"],
@@ -571,10 +625,18 @@ def judge_files(paths: list[Path]) -> int:
     try:
         records = [tool.load(path) for path in paths]
         problems = judge(records)
+        # Said before the verdict, so that it is never read without them.
+        for record in records:
+            print(
+                f"{record['mode']}: origin {record['origin']}, run_id {record['run_id']},"
+                f" started_at {record['started_at']}"
+            )
     except (OSError, KeyError, TypeError, AttributeError, ValueError) as error:
         raise tool.RunFailed(f"not a record of this program: {error!r}") from error
     if problems:
         raise tool.RunFailed("\n".join(problems))
+    if one_machine(*records):
+        print("both records are of one machine, accepted for origin ci only: no host evidence")
     print(f"the two hosts pass; binary_sha256 {records[0]['identity']['binary_sha256']}")
     return 0
 
@@ -584,15 +646,16 @@ def main(arguments: list[str], host: tool.Host | None = None) -> int:
     try:
         if options.command == "judge":
             return judge_files(options.records)
-        record = run(
-            host or tool.Host(),
-            options.mode,
-            options.prepared,
-            options.release_table,
-            options.records,
-            options.replace_store,
-            options.origin,
-        )
+        with handling(interrupt, *STOP_SIGNALS):
+            record = run(
+                host or tool.Host(),
+                options.mode,
+                options.prepared,
+                options.release_table,
+                options.records,
+                options.replace_store,
+                options.origin,
+            )
         for name, entry in record["lists"].items():
             print(f"{name}: {entry['status']} {entry['failure'] or ''}".rstrip())
         print(f"{record['mode']}: {record['status']} {record['failure'] or ''}".rstrip())
@@ -602,6 +665,9 @@ def main(arguments: list[str], host: tool.Host | None = None) -> int:
         return 2
     except tool.RunFailed as error:
         print(error, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
         return 1
 
 

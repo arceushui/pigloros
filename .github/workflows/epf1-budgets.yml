@@ -96,7 +96,7 @@ jobs:
       - name: Run the release parity program in Local and Air-Gapped mode
         # A failed or missing answer in either mode fails the job.
         if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: >
           python3 scripts/epf1_budgets_ci.py parity
           --work "${RUNNER_TEMP}/epf1"

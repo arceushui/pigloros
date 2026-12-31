@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import re
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from signal import SIGHUP, SIGTERM, getsignal, raise_signal
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import epf1_budget_tool as tool
@@ -34,6 +37,8 @@ FORK = "01JC0GATEWAYW9PAR1TYF0RK00"
 MEMBERS = ("01JC0GATEWAYW9PAR1TYF0RK01", "01JC0GATEWAYW9PAR1TYF0RK02")
 HORIZON = 3
 CUT_TICK = 1
+# Two made-up machine IDs, one for each host.
+MACHINE_IDS = {"local": "1a" * 16, "air-gapped": "2b" * 16}
 EPF1S = {
     "deterministic-local": b"deterministic-local record",
     "deterministic-air-gapped": b"deterministic-air-gapped record",
@@ -287,6 +292,8 @@ class ParityHost(FakeHost):
         (self.store / "trust-state.db").write_bytes(b"trust")
         self.gateway = ParityGateway(self.store, mode)
         self.started: list[str] = []
+        self.machine_id = base / "machine-id"
+        self.machine_id.write_text(f"{MACHINE_IDS[mode]}\n")
 
     def systemctl(self, *arguments: str) -> str:
         if arguments == ("start", tool.SERVICE):
@@ -490,6 +497,113 @@ class RunTests(Fixture):
         (written,) = (self.base / "records").glob("*.json")
         record = json.loads(written.read_text())
         self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
+
+    def test_a_stop_signal_removes_the_database_and_the_key_file(self) -> None:
+        arguments = ["run", "--mode", "local", "--release-table", str(self.table)]
+        arguments += ["--replace-store", "--origin", "ci", "--records"]
+        for first_signal, second in (
+            (SIGTERM, SIGHUP),
+            (SIGHUP, SIGTERM),
+        ):
+            with self.subTest(first_signal.name):
+                host = self.host()
+                records = self.base / first_signal.name
+                previous = [getsignal(each) for each in parity.STOP_SIGNALS]
+                shut_down = host.shut_down
+
+                def stopped_again() -> None:
+                    shut_down()
+                    raise_signal(second)
+
+                def signalled(status, document):
+                    # The second one arrives while the written state is being removed.
+                    host.shut_down = stopped_again
+                    raise_signal(first_signal)
+                    return status, {}, document
+
+                host.gateway.changes["fork-read"] = signalled
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    code = parity.main(
+                        [*arguments, str(records), "--prepared", str(host.prepared)], host
+                    )
+                self.assertEqual((1, "interrupted\n"), (code, output.getvalue()))
+                self.assertEqual(["trust-state.db"], [path.name for path in host.store.iterdir()])
+                (written,) = records.glob("*.json")
+                record = json.loads(written.read_text())
+                self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
+                self.assertEqual(previous, [getsignal(each) for each in parity.STOP_SIGNALS])
+
+    def test_a_record_names_its_machine_only_by_a_digest(self) -> None:
+        record = self.run_host(self.host())
+        identifier = record["identity"]["host_sha256"]
+        self.assertRegex(identifier, "^[0-9a-f]{64}$")
+        self.assertNotIn(MACHINE_IDS["local"], json.dumps(record))
+        plain = hashlib.sha256(MACHINE_IDS["local"].encode()).hexdigest()
+        self.assertNotEqual(plain, identifier)
+        self.assertEqual(identifier, self.run_host(self.host())["identity"]["host_sha256"])
+        other = self.run_host(self.host("air-gapped"), "air-gapped")["identity"]["host_sha256"]
+        self.assertNotEqual(identifier, other)
+
+    def test_a_host_without_a_machine_id_is_refused(self) -> None:
+        for content in (None, "", "uninitialized\n", "0" * 32, "1A" * 16):
+            host = self.host()
+            before = tool.tree_digest(host.store)
+            if content is None:
+                host.machine_id.unlink()
+            else:
+                host.machine_id.write_text(content)
+            with self.subTest(content=content):
+                with self.assertRaisesRegex(tool.Refused, "no host identifier"):
+                    self.run_host(host)
+                self.assertEqual(before, tool.tree_digest(host.store))
+                self.assertEqual([], host.started)
+
+    def test_a_restored_store_that_differs_from_the_prepared_one_fails(self) -> None:
+        host = self.host()
+        restore = tool.restore
+
+        def spoiled(target, prepared) -> None:
+            restore(target, prepared)
+            (target.store / "left-over").write_bytes(b"not prepared")
+
+        with mock.patch.object(tool, "restore", spoiled):
+            record = self.run_host(host)
+        for name in parity.LISTS:
+            self.assertIn("differs from the prepared", record["lists"][name]["failure"])
+        self.assertEqual([], host.started)
+
+    def test_each_list_checks_again_what_it_restores(self) -> None:
+        host = self.host()
+
+        def appear(status, document):
+            (host.prepared / "trust-state.db").write_bytes(b"an old trust state")
+            return status, {}, document
+
+        host.gateway.changes["fork-read"] = appear
+        record = self.run_host(host)
+        self.assertEqual("passed", record["lists"]["fork"]["status"])
+        for name in ("replay", "erasure"):
+            self.assertIn("never restored", record["lists"][name]["failure"])
+        self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
+        self.assertEqual(1, len(host.started))
+
+    def test_the_service_is_checked_after_each_answer(self) -> None:
+        host = self.host()
+        processes = host.cgroups / "system.slice/gw/cgroup.procs"
+
+        def extra(content: str):
+            def changed(status, document):
+                processes.write_text(content)
+                return status, {}, document
+
+            return changed
+
+        # A second process that is gone again by the next answer.
+        host.gateway.changes = {"room": extra(f"{PID}\n999\n"), "preview": extra(f"{PID}\n")}
+        record = self.run_host(host)
+        self.assertIn("not only the main process", record["lists"]["fork"]["failure"])
+        self.assertNotIn("preview", [name for name, _ in host.gateway.asked])
 
     def test_a_gateway_that_cannot_stop_is_not_reported_as_passed(self) -> None:
         host = self.host()
@@ -773,6 +887,78 @@ class JudgeTests(Fixture):
                 f"local: no record of the {name} list",
                 self.judged(lambda r, name=name: r[0]["lists"].pop(name)),
             )
+
+    def test_two_host_records_of_one_machine_do_not_pass(self) -> None:
+        def same(origins):
+            def change(records):
+                for record, origin in zip(records, origins):
+                    record["origin"] = origin
+                records[1]["identity"]["host_sha256"] = records[0]["identity"]["host_sha256"]
+
+            return change
+
+        message = "the two records are of one machine"
+        self.assertEqual(message, self.judged(same(("release-host", "release-host"))))
+        self.assertIn(message, self.judged(same(("ci", "release-host"))))
+        self.assertIn(message, self.judged(same(("release-host", "ci"))))
+        self.assertEqual("", self.judged(same(("ci", "ci"))))
+
+    def test_a_missing_host_identifier(self) -> None:
+        for index, mode in enumerate(parity.MODES):
+            for change in (
+                lambda identity: identity.pop("host_sha256"),
+                lambda identity: identity.update(host_sha256=None),
+                lambda identity: identity.update(host_sha256=""),
+            ):
+                for origin in tool.ORIGINS:
+
+                    def missing(records, index=index, change=change, origin=origin):
+                        for record in records:
+                            record["origin"] = origin
+                        change(records[index]["identity"])
+
+                    self.assertEqual(
+                        f"{mode}: the record holds no host identifier", self.judged(missing)
+                    )
+
+    def judge_output(self, records: list[dict]) -> tuple[int, str]:
+        paths = []
+        for index, record in enumerate(records):
+            paths.append(str(self.base / f"judged-{index}.json"))
+            Path(paths[-1]).write_text(json.dumps(record))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = parity.main(["judge", *paths])
+        return code, output.getvalue()
+
+    def test_judge_says_where_and_when_each_record_was_made(self) -> None:
+        records = copy.deepcopy(self.records)
+        said = [
+            f"{record['mode']}: origin release-host, run_id {record['run_id']},"
+            f" started_at {record['started_at']}"
+            for record in records
+        ]
+        code, output = self.judge_output(records)
+        self.assertEqual(0, code, output)
+        self.assertEqual(said, output.splitlines()[:2])
+        self.assertNotIn("one machine", output)
+        records[1]["status"] = "failed"
+        code, output = self.judge_output(records)
+        self.assertEqual(1, code)
+        self.assertEqual(said, output.splitlines()[:2])
+
+    def test_judge_says_that_ci_records_of_one_machine_are_no_host_evidence(self) -> None:
+        records = copy.deepcopy(self.records)
+        for record in records:
+            record["origin"] = "ci"
+            record["identity"]["host_sha256"] = DIGEST
+        code, output = self.judge_output(records)
+        self.assertEqual(0, code, output)
+        self.assertIn("origin ci, run_id", output)
+        self.assertIn(
+            "both records are of one machine, accepted for origin ci only: no host evidence",
+            output,
+        )
 
     def test_a_host_difference(self) -> None:
         def observed(records):

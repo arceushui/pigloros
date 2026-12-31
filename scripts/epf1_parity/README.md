@@ -86,8 +86,16 @@ file together. **At the end the program removes both**, because an erasure also 
 file's deletion log. Set both up anew before the Gateway is used again.
 
 A run writes one record, failed runs included. Exit status: 0 passed, 1 failed, 2 refused
-(nothing changed). `judge` passes only on one passed record of each host, of this tree's program,
-of one binary and one origin, with equal content.
+(nothing changed). `SIGINT`, `SIGTERM` and `SIGHUP` end a run as failed, and the database and the
+key file are still removed; after a `SIGKILL` or a power loss, remove them by hand.
+
+A record names its machine by a SHA-256 of `/etc/machine-id` under a domain of this program,
+never by the ID itself. A host without one is refused.
+
+`judge` prints the origin, `run_id` and `started_at` of each record. It passes only on one passed
+record of each host, of this tree's program, of one binary and one origin, with equal content and
+two different machines. Records of one machine pass only when both have the origin `ci`, and
+`judge` then says that they are no host evidence.
 
 ## Scheduled CI run
 

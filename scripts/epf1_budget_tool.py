@@ -101,6 +101,7 @@ class Host:
         self.store = store
         self.proc = proc
         self.cgroups = cgroups
+        self.machine_id = Path("/etc/machine-id")
         self.python = sys.version_info[:2]
         self.sleep = time.sleep
         self.monotonic = time.monotonic
