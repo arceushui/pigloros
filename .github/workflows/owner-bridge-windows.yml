@@ -35,6 +35,7 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
+          fallback: none
       # The runner's Git-bash has no unzip, which install-action needs for the
       # covgate zip, so download the pinned release and verify its digest here.
       - name: Install coverage gate

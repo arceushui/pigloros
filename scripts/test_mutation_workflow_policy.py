@@ -402,7 +402,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             },
             {
                 "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
-                "with": {"tool": "cargo-mutants@27.1.0"},
+                "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
             },
             MUTATION_DIFF_STEP,
             {"id": "plan", "name": "Plan the mutation shards", "run": PLAN_RUN},
@@ -429,7 +429,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             },
             {
                 "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
-                "with": {"tool": "cargo-mutants@27.1.0"},
+                "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
             },
             {
                 "name": "Run the deliberately weakened-test canary",
@@ -483,7 +483,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         if step.get("uses", "").startswith("taiki-e/install-action@")
     ]
     if len(installers) != 1 or installers[0].get("with") != {
-        "tool": "cargo-mutants@27.1.0"
+        "tool": "cargo-mutants@27.1.0", "fallback": "none"
     }:
         raise AssertionError("retain the validated cargo-mutants version")
     mutation_step = next(
@@ -503,7 +503,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         },
         {
             "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
-            "with": {"tool": "cargo-mutants@27.1.0"},
+            "with": {"tool": "cargo-mutants@27.1.0", "fallback": "none"},
         },
         MUTATION_DIFF_STEP,
         {"name": "Confirm the shard plan", "run": VERIFY_RUN},
