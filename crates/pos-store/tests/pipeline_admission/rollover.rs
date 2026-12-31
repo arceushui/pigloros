@@ -52,6 +52,9 @@ trait Segmented {
 
     /// Count `nodes` more in the open segment, as if its Ticks recorded them.
     fn add_nodes(&mut self, timeline: TimelineId, nodes: usize);
+
+    /// Turn rollover off, as a host that opens the store so does.
+    fn turn_rollover_off(&mut self);
 }
 
 struct MemoryBackend(MemoryStore);
@@ -78,6 +81,10 @@ impl Segmented for MemoryBackend {
     fn add_nodes(&mut self, timeline: TimelineId, nodes: usize) {
         let counts = nodes_only(nodes);
         self.0.fill_factual_set_for_test(timeline, counts);
+    }
+
+    fn turn_rollover_off(&mut self) {
+        self.0 = std::mem::take(&mut self.0).without_segment_rollover();
     }
 }
 
@@ -127,6 +134,12 @@ impl Segmented for SqliteBackend {
     fn add_nodes(&mut self, timeline: TimelineId, nodes: usize) {
         let counts = nodes_only(nodes);
         ok(self.store.fill_factual_set_for_test(timeline, counts));
+    }
+
+    fn turn_rollover_off(&mut self) {
+        let spare = ok(SqliteStore::open_in_memory());
+        let store = std::mem::replace(&mut self.store, spare);
+        self.store = store.without_segment_rollover();
     }
 }
 
@@ -322,6 +335,43 @@ fn roll_over<B: Segmented>(backend: &mut B, model: &mut Model, attempt: &Attempt
     let declaration = human_in(attempt, boundary.1.binding());
     model.open(&boundary.0, boundary.1);
     commit_in(backend, model, attempt, declaration);
+}
+
+/// Without rollover the open segment is the bound: a segment after the first
+/// takes its Ticks, and once it is full a Tick is exhausted and none opens the
+/// next one.
+fn without_rollover_the_open_segment_is_the_bound<B: Segmented>() {
+    let clock = TestClock::at(1_000);
+    let mut backend = B::new(&clock);
+    let (fixture, first, mut model) = started(&mut backend);
+    let second = next(&first, 1);
+    roll_over(&mut backend, &mut model, &second);
+    backend.turn_rollover_off();
+
+    // Segment 0 is full, and segment 1 counts alone.
+    let third = next(&second, 2);
+    fill(&mut backend, fixture.timeline, 1);
+    let declaration = human_in(&third, model.binding());
+    commit_in(&mut backend, &mut model, &third, declaration);
+
+    let fourth = next(&third, 3);
+    let declaration = human_in(&fourth, model.binding());
+    assert_refused(
+        "rollover",
+        "off and full",
+        backend.store(),
+        &fourth,
+        declaration,
+        &PipelineOutcomeV1::DependencySetExhausted,
+    );
+    let due = model.boundary(fourth.tick - 1, FULL, SegmentFoldBindingV1::NONE);
+    refused_in(&mut backend, &fourth, due.1.binding(), "rollover is off");
+}
+
+#[test]
+fn a_store_without_rollover_refuses_at_the_open_segment_s_bound() {
+    without_rollover_the_open_segment_is_the_bound::<MemoryBackend>();
+    without_rollover_the_open_segment_is_the_bound::<SqliteBackend>();
 }
 
 /// Require that the store refuses `attempt` in `segment` and writes nothing.
@@ -738,6 +788,38 @@ fn a_frontier_binds_the_latest_fold_head_also_from_the_parent() {
         a_boundary_after_a_human_tick::<MemoryBackend>(forked);
         a_boundary_after_a_human_tick::<SqliteBackend>(forked);
     }
+}
+
+/// A Fork is bound by a profile that is on its prefix when it is made: one
+/// bound later, or after its cut, leaves it unbound.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_takes_only_a_binding_already_on_its_prefix() {
+    let clock = TestClock::at(1_000);
+    let mut backend = MemoryBackend::new(&clock);
+    let (fixture, first, mut model) = started(&mut backend);
+    let timeline = fixture.timeline;
+    let second = next(&first, 1);
+    let declaration = human_in(&second, FactualSegmentBindingV1::FIRST);
+    commit_in(&mut backend, &mut model, &second, declaration);
+    let fork = |store: &mut MemoryStore, parent: TimelineId, at: u64, name: &str| {
+        ok(store.fork(parent, Seq::from_u64(at), name)).id()
+    };
+    let earlier = fork(&mut backend.0, timeline, 2, "before the binding");
+
+    backend.0.bind_community_profile_for_test(timeline);
+
+    let after_earlier = fork(&mut backend.0, earlier, 2, "Fork of an unbound Fork");
+    let below = fork(&mut backend.0, timeline, 1, "cut before the binding Tick");
+    let later = fork(&mut backend.0, timeline, 2, "after the binding");
+    let heir = fork(&mut backend.0, later, 2, "Fork of a bound Fork");
+    let cut_inherited = fork(&mut backend.0, later, 1, "cut before the inherited Tick");
+    let forks = [earlier, after_earlier, below, cut_inherited, later, heir];
+    let bindings = forks.map(|child| backend.0.community_binding_for_test(child));
+    assert_eq!(bindings, [None, None, None, None, Some(2), Some(2)]);
+    // A bound Fork is counted with its prefix, an unbound one alone.
+    let counts = [earlier, later].map(|child| ok(backend.0.factual_set_counts(child)));
+    assert_eq!(counts, [nodes_only(0), nodes_only(2)]);
 }
 
 /// Only the Memory store holds community profiles.

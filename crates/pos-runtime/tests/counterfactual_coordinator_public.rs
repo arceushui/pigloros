@@ -2124,6 +2124,21 @@ fn fork_and_parent_cut_must_match<B: RecordingBackend>() -> TestResult {
 }
 both_backends!(fork_and_parent_cut_must_match);
 
+/// A parent bound to a community profile serves no counterfactual work from a
+/// cut before the Tick it is bound from. Only the Memory store holds profiles.
+#[test]
+fn an_earlier_cut_of_a_community_bound_parent_is_unavailable() -> TestResult {
+    let mut setup = setup::<MemoryStore>(&BASE)?;
+    let root = setup.fixture.root;
+    let later = seeded_tick(PARENT_CUT_TICK + 1, CUT_SEQ + 1, CUT_SEQ + 1)?;
+    setup.store.seed_factual_prefix(root, &[later])?;
+    setup.store.bind_community_profile_for_test(root);
+    let outcome = admit(&mut setup);
+    assert_rejected(&setup, &outcome, &AdmissionError::ParentUnavailable, 0)?;
+    assert_eq!(setup.source.calls, 0);
+    Ok(())
+}
+
 fn incomplete_dependency_graph_is_rejected<B: RecordingBackend>() -> TestResult {
     let mut setup = setup::<B>(&Spec {
         omitted: WEATHER_EDGE,

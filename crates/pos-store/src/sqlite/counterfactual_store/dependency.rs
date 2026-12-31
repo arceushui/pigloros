@@ -3176,6 +3176,8 @@ struct SqlitePrefixV1<'a> {
     timeline: TimelineId,
     /// The Timeline's ancestry, oldest first and its own set last.
     path: Vec<SegmentV1>,
+    /// Whether the store opens further segments.
+    segment_rollover: bool,
 }
 
 impl SqlitePrefixV1<'_> {
@@ -3228,10 +3230,10 @@ impl TickPrefixV1 for SqlitePrefixV1<'_> {
         open_segment_of(&self.read, self.timeline)
     }
 
-    /// No community profile is durable in this adapter: the community domain
-    /// keeps its Timelines in memory.
-    fn community_bound(&self) -> Result<bool, CoreError> {
-        Ok(false)
+    /// Only the switch: no community profile is durable in this adapter, as
+    /// the community domain keeps its Timelines in memory.
+    fn rollover_unavailable(&self) -> Result<bool, CoreError> {
+        Ok(!self.segment_rollover)
     }
 
     fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError> {
@@ -3277,6 +3279,7 @@ impl SqliteStore {
                 hasher: self.hasher.as_ref(),
                 timeline,
                 path,
+                segment_rollover: self.segment_rollover,
             };
             plan_tick(&prefix, timeline, basis, grant, first_seq)
         })

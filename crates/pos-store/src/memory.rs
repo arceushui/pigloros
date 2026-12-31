@@ -305,6 +305,9 @@ pub struct MemoryStore {
     counterfactual_generation_floors: HashMap<TimelineId, u64>,
     /// ADR-064 committed dependency prefix of each parent Timeline.
     dependency_prefixes: HashMap<TimelineId, counterfactual_store::DependencyRowsV1>,
+    /// Whether a full segment is closed by the next Tick; on unless the host
+    /// turned it off.
+    segment_rollover: bool,
     /// Retained ADR-021 admitted-batch receipts keyed by opaque idempotency key.
     pipeline_admission_receipts:
         HashMap<AppendDedupKey, pipeline_admission::PipelineReceiptRecordV1>,
@@ -1039,6 +1042,7 @@ impl MemoryStore {
         self.new_key_epoch(timeline.id(), timeline.meta.owner)
             .map(|epoch| {
                 self.note_key_epoch(timeline.id(), epoch);
+                self.inherit_community_binding(&timeline);
                 self.timelines.insert(
                     timeline.id(),
                     TimelineState::new(timeline.clone(), chain_head),
@@ -1146,6 +1150,7 @@ impl MemoryStore {
             counterfactual_forks: HashMap::new(),
             counterfactual_generation_floors: HashMap::new(),
             dependency_prefixes: HashMap::new(),
+            segment_rollover: true,
             pipeline_admission_receipts: HashMap::new(),
             authority_persistence_binding: None,
             fork_admission_authority: ForkAdmissionAuthorityStateV1::default(),
@@ -1224,6 +1229,15 @@ impl MemoryStore {
     /// (ADR-129 revision 9, R9.3 and R9.6).
     pub(crate) fn event_hasher(&self) -> &dyn Hasher {
         self.hasher.as_ref()
+    }
+
+    /// Open no further dependency segment: a Timeline is then refused at its
+    /// open segment's bound. A host applies it to a store while it looks into
+    /// a rollover fault. Stored segments are still never counted together.
+    #[must_use]
+    pub const fn without_segment_rollover(mut self) -> Self {
+        self.segment_rollover = false;
+        self
     }
 
     /// Construct a store with a deterministic or host-provided admission clock.
@@ -3832,6 +3846,7 @@ impl MemoryStore {
                 admission_digest: admission.digest(),
             };
             self.note_key_epoch(receipt.child_id, epoch);
+            self.inherit_community_binding(&child);
             self.timelines
                 .insert(child.id(), TimelineState::new(child, chain_head));
             self.fork_admissions.insert(receipt.child_id, admission);
@@ -4549,6 +4564,7 @@ impl MemoryStore {
             );
         }
         self.note_key_epoch(timeline.id(), epoch);
+        self.inherit_community_binding(&timeline);
         self.timelines
             .insert(timeline.id(), TimelineState::new(timeline, chain_head));
         let result = admission.recovery_result()?;

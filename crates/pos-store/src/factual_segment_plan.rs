@@ -109,9 +109,9 @@ impl SegmentPlanV1 {
 }
 
 /// The rollover rule: an open segment without headroom for a Tick is closed
-/// by the next one, except on a Timeline a community profile binds.
-const fn rolls_over(open: &OpenSegmentV1, bound: bool) -> bool {
-    !bound && ensure_factual_set_headroom(open.counts).is_err()
+/// by the next one, except where rollover is unavailable.
+const fn rolls_over(open: &OpenSegmentV1, unavailable: bool) -> bool {
+    !unavailable && ensure_factual_set_headroom(open.counts).is_err()
 }
 
 /// The fold state the frontier binds, from the latest visible fold-head row.
@@ -166,8 +166,9 @@ fn due_boundary<P: TickPrefixV1>(
     timeline: TimelineId,
     open: &OpenSegmentV1,
 ) -> Result<Option<SegmentBoundaryV1>, CoreError> {
-    let bound = prefix.community_bound();
-    let closing = bound.map(|bound| open.first_tick().filter(|_| rolls_over(open, bound)));
+    let unavailable = prefix.rollover_unavailable();
+    let closing =
+        unavailable.map(|unavailable| open.first_tick().filter(|_| rolls_over(open, unavailable)));
     closing.and_then(|first| {
         let boundary = first.map(|first| {
             prefix.last_tick().and_then(|last| {

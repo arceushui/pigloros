@@ -97,9 +97,9 @@ pub(crate) trait TickPrefixV1 {
     /// The open segment of the Timeline's own set.
     fn open_segment(&self) -> Result<OpenSegmentV1, CoreError>;
 
-    /// Whether a community profile binds the Timeline, on its own rows or its
-    /// stitched prefix.
-    fn community_bound(&self) -> Result<bool, CoreError>;
+    /// Whether no segment may open: a community profile binds the Timeline,
+    /// or the store was opened without rollover.
+    fn rollover_unavailable(&self) -> Result<bool, CoreError>;
 
     /// The latest fold-head row of the visible prefix.
     fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError>;

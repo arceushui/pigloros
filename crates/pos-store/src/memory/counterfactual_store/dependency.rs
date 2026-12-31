@@ -76,7 +76,8 @@
 //!   and the commit that opens a segment also writes the seal of the closed
 //!   one and the frontier of the new one, all sealed like the other rows. The
 //!   open segment's counts are kept apart, and the counts of each Tick stay,
-//!   so a Timeline that a community profile binds is counted as a whole.
+//!   so a Timeline that a community profile binds is counted as a whole. It
+//!   serves no Fork cut, and a Fork made from its bound prefix is bound too.
 //! - **Reads and fences.** A parent-prefix read of an unknown or concealed
 //!   Timeline is `ForkNotFound`, and one of an existing Timeline without rows
 //!   is an empty page. It runs under that Timeline's own erasure read fence
@@ -119,7 +120,7 @@ use pos_core::{
     PersonColumnV1, PersonKeyColumnV1, PersonRecordRefV1, PersonTickRowRefV1, PersonTickTableV1,
     PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
     RecordedNodeOriginV1, RecordedSetCountsV1, SegmentFrontierV1, Seq, SeqRange,
-    TickDependencyRecordV1, TimelineId,
+    TickDependencyRecordV1, Timeline, TimelineId,
 };
 
 use super::sealed::{
@@ -233,7 +234,8 @@ pub(in crate::memory) struct DependencyRowsV1 {
     tallies: BTreeMap<u64, RecordedSetCountsV1>,
     /// The record chain, seals and frontiers of a prefix set.
     segments: SegmentRowsV1,
-    /// The head Tick of the Timeline when a community profile bound it.
+    /// The Tick a community profile binds the Timeline from: its head Tick at
+    /// the initialization, or the one a Fork took over from its parent.
     bound_from: Option<u64>,
     /// Fold-head rows of the scheduled Ticks (ADR-064 R4.4), by Tick: the
     /// scanned-through `seq` and the sealed head artifact digest. The pipeline
@@ -952,11 +954,10 @@ impl VisibleSetV1<'_> {
     }
 }
 
-/// Whether a community profile binds the Timeline of the visible sets, on its
-/// own rows or its stitched prefix.
+/// Whether a community profile binds the Timeline of the last set, on its own
+/// rows or, for a Fork, on the prefix it was made with.
 fn community_bound(sets: &[VisibleSetV1<'_>]) -> bool {
-    let binds = |set: &VisibleSetV1<'_>| set.rows.bound_from.is_some_and(|from| from <= set.bound);
-    sets.iter().any(binds)
+    sets.last().is_some_and(|own| own.rows.bound_from.is_some())
 }
 
 /// The counts of every visible Tick: each own segment and the inherited prefix
@@ -1038,6 +1039,16 @@ fn first_visible<T>(
 /// Timeline's own set up through its ancestors.
 fn visible_head(sets: &[VisibleSetV1<'_>], at: u64) -> Option<FactualHeadV1> {
     sets.iter().rev().find_map(|set| set.head_through(at))
+}
+
+/// The cut a Fork at `at` makes, which a community-bound Timeline does not
+/// serve.
+fn served_cut(sets: &[VisibleSetV1<'_>], at: u64) -> Result<FactualCutV1, CoreError> {
+    if community_bound(sets) {
+        Err(CoreError::ArtifactUnavailable)
+    } else {
+        Ok(factual_cut(sets, at))
+    }
 }
 
 /// Where a Fork at `at` cuts the visible Ticks.
@@ -1712,7 +1723,7 @@ impl FactualPrefixReadPortV1 for MemoryStore {
     }
 
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError> {
-        self.read_factual(timeline, |_, sets| Ok(factual_cut(sets, seq.as_u64())))
+        self.read_factual(timeline, |_, sets| served_cut(sets, seq.as_u64()))
     }
 
     fn nodes_for_committed_events(
@@ -1832,8 +1843,8 @@ impl TickPrefixV1 for MemoryPrefixV1<'_> {
         own.open_segment(store, self.timeline)
     }
 
-    fn community_bound(&self) -> Result<bool, CoreError> {
-        Ok(community_bound(&self.sets))
+    fn rollover_unavailable(&self) -> Result<bool, CoreError> {
+        Ok(!self.read.store.segment_rollover || community_bound(&self.sets))
     }
 
     fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError> {
@@ -1912,6 +1923,32 @@ impl MemoryStore {
         let rows = self.dependency_prefixes.entry(timeline).or_default();
         rows.absorb(sealed);
     }
+
+    /// Give a new Fork the binding its parent holds at or before the cut. A
+    /// profile bound later is not on the Fork's prefix.
+    pub(in crate::memory) fn inherit_community_binding(&mut self, fork: &Timeline) {
+        let inherited = fork.meta.fork_point.and_then(|(parent, cut)| {
+            let held = self.prefix_rows(parent).bound_from;
+            held.filter(|from| *from <= self.head_tick_through(parent, cut.as_u64()))
+        });
+        if let Some(tick) = inherited {
+            let rows = self.dependency_prefixes.entry(fork.id()).or_default();
+            rows.bound_from = Some(tick);
+        }
+    }
+
+    /// The highest factual Tick of the Timeline's stitched prefix through
+    /// `seq`.
+    fn head_tick_through(&self, timeline: TimelineId, seq: u64) -> u64 {
+        let ancestry = std::iter::successors(Some((timeline, seq)), |&(id, limit)| {
+            let state = self.timelines.get(&id);
+            let fork = state.and_then(|state| state.timeline.meta.fork_point);
+            fork.map(|(parent, at)| (parent, limit.min(at.as_u64())))
+        });
+        let heads =
+            ancestry.map(|(id, limit)| self.prefix_rows(id).visible_through(id, limit).bound);
+        heads.max().unwrap_or(0)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1941,6 +1978,13 @@ impl MemoryStore {
 
 #[cfg(test)]
 impl MemoryStore {
+    /// Count the Timeline's open segment from zero, as the Tick that opens a
+    /// segment does; the Ticks already counted stay.
+    pub(crate) fn restart_segment_counts(&mut self, timeline: TimelineId) {
+        let rows = self.dependency_prefixes.entry(timeline).or_default();
+        rows.counts = RecordedSetCountsV1::default();
+    }
+
     /// The rows of the Timeline's own committed prefix set: fold heads, nodes,
     /// edge blocks, commit ranges, then Event bindings. `sizes()` counts maps, not
     /// the rows inside `dependency_prefixes`.

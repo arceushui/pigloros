@@ -419,6 +419,9 @@ pub struct SqliteStore {
     person_keys: Option<Arc<dyn PersonSealPortV1>>,
     /// Whether a served host set this store up.
     serving: ServingV1,
+    /// Whether a full segment is closed by the next Tick; on unless the host
+    /// turned it off.
+    segment_rollover: bool,
 }
 
 /// Why a served host refuses a signed Event: a signature over clear bytes
@@ -2691,6 +2694,7 @@ impl SqliteStore {
             mode_binding_epoch: None,
             person_keys: crate::initial_person_keys(),
             serving: ServingV1::Unserved,
+            segment_rollover: true,
         }
     }
 
@@ -2812,6 +2816,15 @@ impl SqliteStore {
                 |row| row.get::<_, bool>(0),
             )
             .map_err(Self::into_storage_error)
+    }
+
+    /// Open no further dependency segment: a Timeline is then refused at its
+    /// open segment's bound. A host applies it to a store while it looks into
+    /// a rollover fault. Stored segments are still never counted together.
+    #[must_use]
+    pub const fn without_segment_rollover(mut self) -> Self {
+        self.segment_rollover = false;
+        self
     }
 
     /// Open a `SQLite` store with a trusted admission clock.
