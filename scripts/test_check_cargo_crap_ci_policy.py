@@ -620,6 +620,58 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                     with self.assertRaises(CHECKER.PolicyError):
                         CHECKER.check_workflow(self.write(workflow))
 
+    def test_the_lcov_artifact_name_input_is_matched_in_any_case(self) -> None:
+        for key in ("Name", "NAME", "nAmE"):
+            upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {key: "coverage-lcov-${{ github.sha }}"}}
+            with self.subTest(key=key):
+                self.assert_rejected(lambda workflow: workflow["jobs"]["fmt"]["steps"].append(upload))
+
+    def test_no_job_may_use_an_unchecked_local_action(self) -> None:
+        for job in ("coverage", "fmt"):
+            with self.subTest(job=job):
+                workflow = copy.deepcopy(self.workflow)
+                workflow["jobs"][job]["steps"].append({"uses": "./.github/actions/publish"})
+                with self.assertRaisesRegex(CHECKER.PolicyError, "local actions"):
+                    CHECKER.check_workflow(self.write(workflow))
+
+    def test_steps_before_the_measuring_run_are_the_reviewed_ones(self) -> None:
+        def position(steps: list) -> int:
+            return next(
+                index for index, step in enumerate(steps)
+                if step.get("name") == "Generate coverage report for changed-code gate"
+            )
+
+        added = {
+            "writes GITHUB_ENV": {"run": 'echo "PATH=/tmp/substituted" >>"${GITHUB_ENV}"'},
+            "writes GITHUB_PATH": {"run": 'echo /tmp/substituted >>"${{ github.path }}"'},
+            "edits the converter": {"run": "sed -i 's/DA:/XX:/' scripts/*.py"},
+            "runs an action": {"uses": "actions/github-script@pin", "with": {"script": ""}},
+        }
+        for label, step in added.items():
+            with self.subTest(label):
+                workflow = copy.deepcopy(self.workflow)
+                steps = workflow["jobs"]["coverage"]["steps"]
+                steps.insert(position(steps), step)
+                with self.assertRaisesRegex(CHECKER.PolicyError, "before the measuring run"):
+                    CHECKER.check_workflow(self.write(workflow))
+        for label, changes, message in (
+            ("changes a script", {"run": "true"}, "before the measuring run"),
+            ("changes the shell", {"shell": "bash -c 'true; . {0}'"}, "default shell"),
+        ):
+            with self.subTest(label):
+                workflow = copy.deepcopy(self.workflow)
+                steps = workflow["jobs"]["coverage"]["steps"]
+                next(step for step in steps[: position(steps)] if "run" in step).update(changes)
+                with self.assertRaisesRegex(CHECKER.PolicyError, message):
+                    CHECKER.check_workflow(self.write(workflow))
+
+    def test_a_new_pin_of_an_earlier_action_needs_no_new_digest(self) -> None:
+        workflow = copy.deepcopy(self.workflow)
+        steps = workflow["jobs"]["coverage"]["steps"]
+        step = next(step for step in steps if str(step.get("uses", "")).startswith("taiki-e/"))
+        step["uses"] = "taiki-e/install-action@" + "0" * 40
+        CHECKER.check_workflow(self.write(workflow))
+
     def test_a_called_workflow_may_not_publish_the_lcov_artifact(self) -> None:
         upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {"name": "coverage-lcov-${{ github.sha }}"}}
         with tempfile.TemporaryDirectory() as directory:

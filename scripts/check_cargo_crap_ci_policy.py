@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pathlib
 import hashlib
+import json
 import sys
 
 import yaml
@@ -100,6 +101,10 @@ COVERAGE_ENV = {
     "CARGO_INCREMENTAL": "0",
     "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
 }
+# The script, or else the action name, of every coverage step before the
+# measuring run. Any of them could redirect a later step through GITHUB_ENV or
+# GITHUB_PATH or edit scripts/, so review a change for that, then update this.
+EARLIER_COVERAGE_STEPS_SHA256 = '0ab5f4075e4647173be728ecdb60ef41969e81d9e3cd1a424c78317418a15c57'
 SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
@@ -547,14 +552,29 @@ def check_measured_lcov(coverage_steps: list) -> None:
     )
 
 
+def check_earlier_coverage_steps(coverage_steps: list) -> None:
+    earlier = coverage_steps[: coverage_steps.index(MEASURED_LCOV_STEPS[0])]
+    require(all("shell" not in step for step in earlier), "coverage steps must run in the default shell")
+    programs = [step.get("run", str(step.get("uses")).partition("@")[0]) for step in earlier]
+    require(
+        hashlib.sha256(json.dumps(programs).encode("utf-8")).hexdigest() == EARLIER_COVERAGE_STEPS_SHA256,
+        "coverage steps before the measuring run differ from the reviewed ones",
+    )
+
+
 def may_publish_lcov(step: dict) -> bool:
     """Whether a step could upload an artifact under the LCOV's name."""
     if not str(step.get("uses", "")).casefold().startswith("actions/upload-"):
         return False
-    literal, expression, _ = str(step.get("with", {}).get("name", "artifact")).partition("${{")
-    return literal.startswith(LCOV_ARTIFACT_PREFIX) or (
-        bool(expression) and LCOV_ARTIFACT_PREFIX.startswith(literal)
-    )
+    # Action inputs are matched without regard to case.
+    names = [value for key, value in step.get("with", {}).items() if str(key).casefold() == "name"]
+    for name in names or ["artifact"]:
+        literal, expression, _ = str(name).partition("${{")
+        if literal.startswith(LCOV_ARTIFACT_PREFIX) or (
+            expression and LCOV_ARTIFACT_PREFIX.startswith(literal)
+        ):
+            return True
+    return False
 
 
 def lcov_publishers(jobs: dict, root: pathlib.Path) -> list[dict]:
@@ -568,7 +588,12 @@ def lcov_publishers(jobs: dict, root: pathlib.Path) -> list[dict]:
             except (OSError, UnicodeError) as error:
                 raise PolicyError(f"called workflow is unavailable: {error}") from error
             publishers += lcov_publishers(called["jobs"], root)
-        publishers += [step for step in job.get("steps", []) if may_publish_lcov(step)]
+        steps = job.get("steps", [])
+        require(
+            not any(str(step.get("uses", "")).startswith("./") for step in steps),
+            "local actions are not checked for artifact uploads",
+        )
+        publishers += [step for step in steps if may_publish_lcov(step)]
     return publishers
 
 
@@ -615,6 +640,7 @@ def check_workflow(
     coverage_steps = coverage.get("steps")
     require(isinstance(coverage_steps, list), "coverage steps must be an array")
     check_measured_lcov(coverage_steps)
+    check_earlier_coverage_steps(coverage_steps)
     require(
         lcov_publishers(jobs, pathlib.Path(__file__).resolve().parents[1])
         == [MEASURED_LCOV_STEPS[-1]],

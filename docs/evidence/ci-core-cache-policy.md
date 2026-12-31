@@ -45,16 +45,19 @@ restored `feature-matrix`, `clippy`, `coverage` and `test-nextest` entries of
 | `clippy` | `line-tables-only` | 828 MB | 340 s | 161 s |
 | `clippy` | `0` | 655 MB | 369 s | 176 s |
 
-These sizes, and the `feature-matrix` and `clippy` sizes below, are upper bounds:
-this measurement also kept outputs of workspace tests whose names a test target
-of some dependency shares, which `rust-cache` removes.
+These sizes, and in the second table below those of `feature-matrix`, `clippy`,
+`reference-evaluator-release`, `materialize-conformance-bundles`, the memory
+store benchmark and `static-launcher`, are upper bounds: their measurement also
+kept outputs of workspace tests whose names a test target of some dependency
+shares, which `rust-cache` removes.
 
 The stored entries held 1883 MB and 1267 MB with default debug info, well above
 a fresh build. A changed lockfile or manifest restores the previous entry by its
-key prefix. `rust-cache` then removes only the target artifacts older than one
-week, and before it saves it keeps the rest by package name, not by hash, so up
-to a week of old builds of each dependency still in the graph went into the next
-entry.
+key prefix. `rust-cache` then removes the other files in each profile folder
+whatever their age, but from `deps`, `build` and `.fingerprint` only what is
+older than one week, and before it saves it keeps the rest by package name, not
+by hash, so up to a week of old builds of each dependency still in the graph
+went into the next entry.
 
 ## Clean builds on `main`
 
@@ -70,22 +73,25 @@ sizes in the stored entries and in fresh builds.
 `test_saved_cache_entries_are_built_from_a_clean_target_except_coverage`
 rejects a saving job without the step, and the step on `coverage`.
 
-`coverage` keeps the inexact restore on `main` as well. On 2026-12-31 its
-stored entry had the size of a clean one, and a cold build there can use nearly
-the whole time limit. Its entry can carry old dependency builds, bounded to
-about a week of builds by the removal described above.
+`coverage` keeps the inexact restore on `main` as well, because a cold run there
+takes most of its limit: the two seen on `main` come to 37 and about 41 of 45
+minutes, as described below. On 2026-12-31 its stored entry had the size of a
+clean one; a run that found no cache had saved it. Its entry can carry old
+dependency builds, bounded to about a week of builds by the removal described
+above.
 
 The price is that the jobs with the step build cold on `main` after every
 change of a cache key, and a lockfile change is one. Measured 2026-12-31 on
 hosted runners: the build steps of each job run without a cache, and the
 archive made as above. The job estimate adds the other steps of a real run and
-the cache save.
+the cache save to those build steps; for the memory store benchmark the build
+step figure is its compile time.
 
 | Job | Stored entry | Entry built clean | Cold build steps | Cold job, estimated | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `coverage` | 1214 MB | 1214 MB | 1504 to 1576 s | 37 to 44 min, only with no entry to restore | 45 min |
-| `test-shard` | 2227 MB | 1209 MB | 1107 to 1133 s | 20 to 24 min | 30 min |
-| `reference-evaluator-release` | 517 MB | 517 MB | 567 s | 11 to 16 min | 30 min |
+| `coverage` | 1214 MB | 1214 MB | 1504 to 1576 s | 28 to 30 min, see below | 45 min |
+| `test-shard` | 2227 MB | 1209 MB | 1107 to 1133 s | 20 to 22 min | 30 min |
+| `reference-evaluator-release` | 517 MB | 517 MB | 567 s | 11 min | 30 min |
 | `feature-matrix` | 1883 MB | 838 MB | 398 s | 8 min | 30 min |
 | `clippy` | 1267 MB | 655 MB | 369 s | 8 min | 30 min |
 | `materialize-conformance-bundles` | 543 MB | 543 MB | 330 s | 7 min | 20 min |
@@ -100,10 +106,20 @@ stays until its key changes.
 
 `coverage` builds cold on `main` only when no entry can be restored at all, as
 after a toolchain or environment change or an eviction. A lockfile change still
-restores the previous entry. Cold, its upper estimate joins the slowest cold
-compile seen (890 s) with the slowest remainder of a run and leaves less than a
-minute. A `main` run that exceeds the limit saves no entry and publishes no
-`cargo-crap` baseline, so the next one is cold again.
+restores the previous entry.
+
+Real cold runs have been slower than its row. The runner of the measurement
+compiled in 10 minutes and tested in 10 to 12, against 13 to 15 and about 16 on
+the two cold `main` runs of 2026-12-31. With the converter's few seconds in
+place of the old LCOV export, those runs come to 37 minutes (it succeeded) and
+about 41 minutes (the limit cancelled it during the old export). Joining the
+slowest cold compile seen (888 s) with the slowest remainder of a run gives 44
+minutes, which no run has shown. A `main` run that exceeds the limit saves no
+entry and publishes no `cargo-crap` baseline, so the next one is cold again.
+
+The other jobs have no real cold run to compare with, so their rows may be low
+in the same way. For `test-shard`, joining the slowest shard job seen with the
+cold compile gives about 24 minutes of 30.
 
 ## Mechanism
 
