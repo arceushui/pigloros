@@ -8,10 +8,11 @@ use pos_runtime::{
 };
 
 use super::tests::{
-    admit_export, admit_geography, export_admission_of, export_host, export_ok, exports_events,
-    fresh_export_commit, member_bytes_of, memory_geographic_host, migrate_export_host, owned_root,
-    pinned_export_timeline, read_export_page, refusal_text, sqlite_export_host,
-    sqlite_geographic_host, stored_revision, MustV1, BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
+    admit_export, admit_geography, append_export_event, export_admission_of, export_host,
+    export_ok, exports_events, fresh_export_commit, member_bytes_of, memory_geographic_host,
+    migrate_export_host, owned_root, pinned_export_timeline, read_export_page, refusal_text,
+    reopened_export_host, sqlite_export_host, sqlite_geographic_host, stored_revision, MustV1,
+    BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
 };
 use super::*;
 use crate::executor::decision_preview::tests::erase;
@@ -276,6 +277,85 @@ fn a_pinned_row_that_changes_between_the_commands_of_a_read_ends_it() {
             assert_eq!(refusal_text(page), CHANGED, "{change:?} {steps}");
         }
     }
+}
+
+/// A restart in the middle of a build leaves no claim, and the same key then
+/// works.
+#[test]
+fn a_restart_during_a_build_leaves_no_claim_and_the_key_then_works() {
+    let StageV1 {
+        mut host,
+        actor,
+        root,
+        _directory: directory,
+        ..
+    } = stage(true, LARGE);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let mut new = pinned(&mut host, &commit, &served());
+    assert!(!export_ok(new.build.step(&mut host)).must());
+    drop(new);
+    drop(host);
+    let directory = directory.ok_or("a SQLite stage").must();
+    let mut host = reopened_export_host(&directory);
+    host.assign_test_person_key(actor).must();
+    assert!(exports_events(&mut host).must().is_empty());
+    let admitted = export_ok(admit_export(&mut host, &commit, &served())).must();
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(root, 2_050, true)]
+    );
+}
+
+/// A keyed actor's Timeline of 34 large Events and one of `last` bytes, and
+/// the answer of its export.
+fn large_member(last: usize) -> (StageV1, ExportResult<AdmittedExportV1>) {
+    let mut stage = stage(false, 0);
+    for length in std::iter::repeat_n(240_000, 34).chain([last]) {
+        let payload = vec![1; length];
+        append_export_event(&mut stage.host, stage.root, stage.actor, "note", payload);
+    }
+    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let admitted = admit_export(&mut stage.host, &commit, &served());
+    (stage, admitted)
+}
+
+/// A member of exactly 8 MiB is built and read back by both reads, and one
+/// byte more is refused.
+#[test]
+fn a_member_of_exactly_8_mib_is_read_back_and_one_byte_more_is_refused() {
+    let (mut probed, admitted) = large_member(200_000);
+    let export_id = export_ok(admitted).must().export_id;
+    let measured = member_bytes_of(&mut probed.host, probed.actor, export_id, 1);
+    let last = 200_000 + MAX_EXPORT_MEMBER_BYTES_V1 - export_ok(measured).must().len();
+    drop(probed);
+
+    let (mut exact, admitted) = large_member(last);
+    let export_id = export_ok(admitted).must().export_id;
+    let page = export_ok(read_export_page(
+        &mut exact.host,
+        exact.actor,
+        export_id,
+        None,
+    ))
+    .must();
+    let bytes = export_ok(member_bytes_of(&mut exact.host, exact.actor, export_id, 1)).must();
+    assert_eq!(bytes.len(), 8_388_608);
+    let content = page
+        .members
+        .iter()
+        .find(|member| member.index == 1)
+        .and_then(|member| member.content)
+        .ok_or("the page holds the events member")
+        .must();
+    assert_eq!(content.byte_size, 8_388_608);
+    assert_eq!(content.digest, pos_runtime::export_member_digest_v1(&bytes));
+    drop(exact);
+
+    let (_, over) = large_member(last + 1);
+    assert_eq!(
+        refusal_text(over),
+        "Gateway(ExportBuildTooLarge { maximum: 8388608 })"
+    );
 }
 
 /// The answer of a build that `change` reaches after `steps` of its build
@@ -738,6 +818,47 @@ mod linux {
                     .all(|revision| !revision.available_at_creation));
             }
         }
+    }
+
+    /// Every end of a build releases what it held: success, the quota, a size
+    /// refusal, the deadline and a build that is no longer wanted.
+    #[test]
+    fn every_end_of_a_build_releases_its_holds() {
+        let mut stage = stage(false, LARGE);
+        let once = |bytes| {
+            export_admission_of(ExportLimitsV1 {
+                bytes,
+                per_minute: 1,
+                ..ExportLimitsV1::SERVED
+            })
+        };
+        let admission = once(ExportLimitsV1::SERVED.bytes);
+        let first = fresh_export_commit(stage.actor, "k-1", EVENTS);
+        let second = fresh_export_commit(stage.actor, "k-2", EVENTS);
+        let succeeding = pinned(&mut stage.host, &first, &admission);
+        let over_quota = pinned(&mut stage.host, &second, &admission);
+        export_ok(finish(&mut stage.host, &first, &admission, succeeding)).must();
+        let refused = finish(&mut stage.host, &second, &admission, over_quota);
+        assert!(refusal_text(refused).starts_with("QuotaExceeded"));
+        assert!(!held(&stage));
+
+        let small = once(1);
+        let third = fresh_export_commit(stage.actor, "k-3", EVENTS);
+        let mut refusing = pinned(&mut stage.host, &third, &served());
+        export_ok(refusing.build.step(&mut stage.host)).must();
+        drop(refusing);
+        assert!(!held(&stage));
+        let mut too_large = pinned(&mut stage.host, &third, &small);
+        let refused = too_large.build.step(&mut stage.host);
+        assert!(refusal_text(refused).starts_with("Gateway(ExportBuildTooLarge"));
+        drop(too_large);
+        assert!(!held(&stage));
+        let mut late = pinned(&mut stage.host, &third, &served());
+        late.build.expire_for_test();
+        let refused = late.build.step(&mut stage.host);
+        assert!(refusal_text(refused).starts_with("Gateway(EventReadTimeExceeded"));
+        drop(late);
+        assert!(!held(&stage));
     }
 
     /// The fold takes the own Events the member work read: it needs no read

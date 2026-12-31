@@ -925,6 +925,50 @@ async fn a_row_that_changes_between_the_steps_of_create_replay_is_retryable() {
     drop(scene);
 }
 
+/// A createReplay request that goes away ends its build and leaves no claim;
+/// the same key then builds again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_create_replay_request_leaves_no_claim() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = large_scene(&directory, &deployment).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let (entered, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = std::sync::Mutex::new(Some((entered, released)));
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let taken = hold.lock().must().take();
+            if let Some((entered, released)) = taken {
+                entered.send(()).must();
+                tokio::task::block_in_place(|| released.recv()).must();
+            }
+        }),
+    );
+    let (app, sent) = (scene.served.app.clone(), body.clone());
+    let request = tokio::spawn(async move { replay(&app, "r-1", &sent).await.status });
+    waiting.await.must();
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+    release.send(()).must();
+    // The detached build gives the slot back when it has ended.
+    while scene.served.gateway.export_build_slot().is_err() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pauses.load(Ordering::SeqCst), 1);
+    let admitted = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(admitted.status, StatusCode::ACCEPTED);
+    // It was built again, so the dropped request had left no claim.
+    assert_eq!(pauses.load(Ordering::SeqCst), 3);
+    finish(&scene.served).await;
+    drop(scene);
+}
+
 /// Withdraw the consent `consent` through `app`.
 async fn withdraw(app: &Router, consent: &str) {
     let revoked = call(

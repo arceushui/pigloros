@@ -845,6 +845,59 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
     }
 }
 
+/// A createExport request that goes away ends its build before the next step
+/// and leaves no claim; the same key then builds again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_create_export_request_leaves_no_claim() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(Some((entered, released)));
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    let paused = gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let taken = hold.lock().must().take();
+            if let Some((entered, released)) = taken {
+                entered.send(()).must();
+                tokio::task::block_in_place(|| released.recv()).must();
+            }
+        }));
+    let app = router(AppState {
+        gateway: paused.clone(),
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    });
+    let body = json!({
+        "schema_version": 1,
+        "include": ["events"],
+        "external_copy_acknowledged": true,
+    });
+    let (requesting, sent) = (app.clone(), body.clone());
+    let request = tokio::spawn(async move {
+        send_export_request(&requesting, "POST", "/v1/me/exports", Some(&sent)).await
+    });
+    waiting.await.must();
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+    release.send(()).must();
+    // The detached build gives the slot back when it has ended.
+    while paused.export_build_slot().is_err() {
+        tokio::task::yield_now().await;
+    }
+    assert!(!exports_recorded(&gateway).await);
+    let (status, _) = send_export_request(&app, "POST", "/v1/me/exports", Some(&body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    drop((app, paused));
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
 /// A build that ends past its deadline or for a dropped request leaves no
 /// claim, frees the slot and counts nothing, so the same key then works and
 /// is the one claim counted.

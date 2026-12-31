@@ -3004,21 +3004,32 @@ fn geographic_evidence_after_the_cut_keeps_a_sqlite_export_readable() {
 }
 
 pub(super) fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
-    let path = directory
-        .path()
-        .join("signed.db")
-        .to_str()
-        .ok_or("temporary path is not UTF-8")
-        .must()
-        .to_owned();
-    let mut store = SqliteStore::open(&path).must();
+    let mut store = SqliteStore::open(&export_store_path(directory)).must();
     store
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .must();
     bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
     drop(store);
+    reopened_export_host(directory)
+}
+
+fn export_store_path(directory: &tempfile::TempDir) -> String {
+    directory
+        .path()
+        .join("signed.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned()
+}
+
+/// The bound host of the export store in `directory`, opened as a restart
+/// opens it.
+pub(super) fn reopened_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
     let host = ErasureExecutionHostV1::open_gateway_verified_empty(
-        StoreConfig::Sqlite { path },
+        StoreConfig::Sqlite {
+            path: export_store_path(directory),
+        },
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )
     .must();

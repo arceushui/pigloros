@@ -1405,6 +1405,9 @@ fn a_freeze_between_two_fold_steps_is_met_or_changes_nothing_on_both_stores() {
         let step = paused_attempt(&mut lab.host, &run, trust, unmet);
         assert_eq!(recorded(&step), "VerifiedExact");
         assert_eq!(one_command.map(ReplayStepV1::Recorded), Ok(step));
+        // The ended Replay holds nothing a key step would wait for.
+        #[cfg(target_os = "linux")]
+        assert!(!lab.host.stop_opened_data_for_test(&[root, fork], lab.actor));
     }
 }
 
