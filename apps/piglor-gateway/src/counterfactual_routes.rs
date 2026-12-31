@@ -29,7 +29,7 @@ use crate::{
             AdmissionErrorV1, AdmissionV1, AdmittedRequestV1, CommitRefusalV1,
             InstalledAdmissionV1,
         },
-        claim_consents::{consent_subjects, participant_is_person, stop_of},
+        claim_consents::{consent_subjects, participant_is_person, replay_stop_of, stop_of},
         commit::{
             lookup_claim, request_entity, CommitCommandV1, CommitErrorV1, CommitLimitsV1,
             CommitRequestV1, CommittedClaimV1, RequesterV1,
@@ -817,6 +817,43 @@ impl Gateway {
             return Ok(permit);
         };
         Err(self.refuse_consent(permit, refusal_of(stop)).await)
+    }
+
+    /// How the pinned consents stop a Replay of `actor` under `consent_ref`;
+    /// without consents it is not found.
+    pub(crate) fn pinned_replay_stop(
+        &self,
+        actor: EntityId,
+        consent_ref: EventId,
+    ) -> Option<ConsentStopV1> {
+        self.authorization
+            .as_deref()
+            .and_then(GatewayAuthorization::principal_consents)
+            .map_or(Some(ConsentStopV1::NotFound), |(consents, _)| {
+                replay_stop_of(&consents, actor, consent_ref)
+            })
+    }
+
+    /// `permit` again without a `stop`; otherwise the permit is released and
+    /// the denial recorded and answered.
+    pub(crate) async fn unstopped(
+        &self,
+        permit: GatewayOperationPermitV1,
+        stop: Option<ConsentStopV1>,
+    ) -> Result<GatewayOperationPermitV1, CounterfactualErrorV1> {
+        let Some(stop) = stop else {
+            return Ok(permit);
+        };
+        Err(self.refuse_stopped(permit, stop).await)
+    }
+
+    /// Release `permit`, record the denial of a `stop` and answer it.
+    pub(crate) async fn refuse_stopped(
+        &self,
+        permit: GatewayOperationPermitV1,
+        stop: ConsentStopV1,
+    ) -> CounterfactualErrorV1 {
+        self.refuse_consent(permit, refusal_of(stop)).await
     }
 
     /// Release `permit`, record the refusal as denial evidence and answer it.

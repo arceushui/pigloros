@@ -65,6 +65,22 @@ pub(crate) fn stop_of(
     }
 }
 
+/// How `consents` stop the Replay claim of `actor` under its one consent
+/// `consent_ref`, if they do.
+pub(crate) fn replay_stop_of(
+    consents: &GatewayConsentsV1,
+    actor: EntityId,
+    consent_ref: EventId,
+) -> Option<ConsentStopV1> {
+    match consents.named_for(actor, consent_ref) {
+        Some(consent) if consents.subject() == actor => consent
+            .revocation()
+            .is_some()
+            .then_some(ConsentStopV1::Revoked),
+        _ => Some(ConsentStopV1::NotFound),
+    }
+}
+
 /// What the claim's room says about who takes part.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RoomParticipantsV1 {
@@ -222,6 +238,22 @@ impl Gateway {
             };
             (guard, claim_stop_of(&consents, record, room))
         })
+    }
+
+    /// The fence one guarded Replay step runs under, still held, and how the
+    /// claim's consent stops it; `None` when the pin cannot be brought or
+    /// proven current.
+    pub(crate) async fn guard_replay_step(
+        &self,
+        actor: EntityId,
+        consent_ref: EventId,
+    ) -> Option<(SharedFence, Option<ConsentStopV1>)> {
+        let authorization = self.authorization.as_deref()?;
+        self.bring_current(authorization).await.ok()?;
+        let fence = authorization.commit_fence().await;
+        let reread = self.source_record(authorization).await;
+        current_pin(authorization, reread)
+            .map(|consents| (fence, replay_stop_of(&consents, actor, consent_ref)))
     }
 
     /// Check both consents of a claim, then that no participant of `room` who

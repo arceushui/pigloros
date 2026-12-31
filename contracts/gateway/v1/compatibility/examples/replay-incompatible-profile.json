@@ -1,5 +1,5 @@
 {
-  "name": "draft-replay-incompatible-profile",
+  "name": "replay-incompatible-profile",
   "operation_id": "createReplay",
   "request": {
     "headers": {
@@ -9,8 +9,9 @@
     "body": {
       "export_id": "01JC0GATEWAYW90EXP0RT00001",
       "expected_manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
-      "reproducibility_class": "profile-recomputation",
-      "profile_id": "deterministic-air-gapped-v1",
+      "timeline_id": "01JC0GATEWAYF1XTVRET1ME000",
+      "reproducibility_class": "recorded-replay",
+      "profile_id": "replay-v1",
       "minimum_replay_claim": "exact"
     }
   },
@@ -21,7 +22,7 @@
       "type": "urn:pigloros:gateway:v1:problem:incompatible-profile",
       "title": "Incompatible profile",
       "status": 409,
-      "detail": "this deployment serves no Air-Gapped profile",
+      "detail": "the export was made by another release; make a new export",
       "instance": "/v1/replays",
       "code": "incompatible-profile",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",

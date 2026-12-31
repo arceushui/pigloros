@@ -400,12 +400,24 @@ fn a_request_must_name_a_served_operation() -> TestResult {
         ("GET", "/v1/nothing"),
         ("PUT", "/health"),
         ("GET", "/health/"),
-        ("GET", "/v1/replays/01JC0GATEWAYW9T1ME11NE0001"),
+        ("GET", "/v1/replays"),
         ("GET", "/v1/timelines//events"),
     ] {
         let one = exchange(method, target, None, "", ok());
         assert_eq!(verdict(vec![health(), one])?, (NOT_SERVED, 2), "{target}");
     }
+
+    // A draft operation is in the contract and is not served.
+    let draft = json!({
+        "components": {"schemas": {}},
+        "paths": {"/x": {"post": {"operationId": "x", "x-pigloros-status": "draft"}}},
+    });
+    let loaded = GatewayContractV1::parse(draft.to_string().as_bytes())
+        .map_err(TranscriptSetupErrorV1::code)?;
+    let one = exchange("POST", "/x", None, "{}", ok());
+    let bytes = transcript_value(vec![one]).to_string().into_bytes();
+    let result = check_bytes(&loaded, &rules_value(), &bytes)?;
+    assert_eq!(verdict_of(&result), (NOT_SERVED, 1));
     Ok(())
 }
 
@@ -1449,7 +1461,7 @@ fn each_keyword_that_only_answers_use_is_applied() -> TestResult {
 fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
     let digest = "0a".repeat(32);
     let cursor = |digest: &str, id: &str, sequence: &str| format!("v1.{digest}.{id}.{sequence}");
-    let cases: [(&str, Vec<String>, Vec<String>); 11] = [
+    let cases: [(&str, Vec<String>, Vec<String>); 12] = [
         (
             r"^[a-z][a-z0-9_.-]*$",
             vec!["a".into(), "a0_.-".into()],
@@ -1535,6 +1547,11 @@ fn each_pattern_of_the_contract_matches_as_written() -> TestResult {
             r"^[0-9a-f]{64}$",
             vec![digest.clone()],
             vec!["0".repeat(63), "0".repeat(65), "A".repeat(64)],
+        ),
+        (
+            r"^[0-9a-f]{128}$",
+            vec!["0f".repeat(64)],
+            vec!["0".repeat(127), "0".repeat(129), "A".repeat(128)],
         ),
     ];
     assert_patterns(&cases)

@@ -53,6 +53,7 @@ DEFAULTS = {
     "revokeConsent": "consent-revocation-recorded", "requestErasure": "erasure-admitted",
     "getErasure": "erasure-partial-failure", "createExport": "export-admitted",
     "getPreviewEvidence": "evidence-preview-only",
+    "createReplay": "replay-admitted", "getReplay": "replay-complete",
     "getExport": "export-exported", "getExportMember": "export-member-bytes",
 }
 # The contract has no success example for these five; built from their schemas.
@@ -65,7 +66,7 @@ SYNTHETIC = {
     "ingestOwnTracksLocation": (200, []),
 }
 ID_PARAMS = {"preview_id": "id", "fork_id": "id", "ensemble_id": "id", "export_id": "id", "erasure_id": "id",
-             "preference_id": "id", "option_spec_id": "id"}
+             "replay_id": "id", "preference_id": "id", "option_spec_id": "id"}
 
 
 def from_example(name, params=None):

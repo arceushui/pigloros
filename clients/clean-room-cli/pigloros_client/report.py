@@ -12,6 +12,19 @@ REASONS = {"unknown": "for an unstated reason", "unauthorized": "because you may
            "unavailable": "because the host cannot supply it"}
 
 
+# Replay.verification_outcome. A "complete" Replay can have any of these.
+VERIFICATION = {
+    "verified-exact": "the recorded outputs were reproduced.",
+    "diverged": "NOT REPRODUCED: the replay gave different outputs.",
+    "invalid-manifest": "NOT VERIFIED: nothing was run, because the export's manifest was not accepted "
+                        "(an unsigned one is not) or the current trust policy revokes its inputs.",
+    "unverifiable-artifacts-missing": "NOT VERIFIED: something needed to check it is missing.",
+    "incompatible-profile": "NOT VERIFIED: the profile does not fit the record, for instance because the "
+                            "release that made it was replaced.",
+    "resource-limit-exceeded": "NOT VERIFIED: a limit was reached.",
+}
+
+
 def notes_for(data):
     """What is withheld, unfinished, erased or unmeasured in this answer."""
     notes = []
@@ -41,6 +54,9 @@ def notes_for(data):
         notes.append("Insufficient evidence: no option matches, so nothing is recommended.")
     if recommendation.get("toss_up"):
         notes.append("Toss-up: no option is clearly ahead.")
+    outcome_words = VERIFICATION.get(data.get("verification_outcome"))
+    if outcome_words:
+        notes.append("Verification %s: %s" % (data["verification_outcome"], outcome_words))
     calibration = data.get("calibration")
     if calibration and calibration["status"] == "unavailable":
         notes.append("Calibration: unavailable (%s). No score exists." % calibration.get("reason", "none measured"))
@@ -99,6 +115,8 @@ def exit_for(data):
     """A read that succeeded still fails the run when the resource has no result."""
     if isinstance(data, dict):
         if data.get("state") in ("failed", "incomplete", "rejected"):
+            return EXIT_UNFINISHED
+        if data.get("verification_outcome") not in (None, "verified-exact"):
             return EXIT_UNFINISHED
         if (data.get("measures_outcome") or {}).get("state") == "failed":
             return EXIT_UNFINISHED
