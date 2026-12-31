@@ -54,8 +54,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 19504,
-      "blake3": "26e3a8b3113079dee7884b05f7514c78b7f72c00c55afdf7fcb7846c5bcfcc3c"
+      "size": 19609,
+      "blake3": "e1adfae6d4d44bbba4e23ea226ca5d7067af756bf794abb917ae4ee886ef8ec3"
     },
     {
       "path": "dom.js",
@@ -69,8 +69,8 @@
     },
     {
       "path": "gateway.js",
-      "size": 5146,
-      "blake3": "cb6b5e19a2ff51a2bb437f19794024e511c7cfcf5609fd165eae9dd7e7a9d54b"
+      "size": 5720,
+      "blake3": "da67bf2658d5c3e09154db820bd044f0f2904fc505a3d424ba8380f52e702cc9"
     },
     {
       "path": "index.html",
@@ -89,8 +89,8 @@
     },
     {
       "path": "starter-worlds/blake3.js",
-      "size": 5247,
-      "blake3": "c0233284787072ad8adfcc3428264fe6ff6d4659775d87d1750960d87d09f95a"
+      "size": 5238,
+      "blake3": "ca51d96fbae6a2d1f68e736270dead0eac41b829f976b68f0e455cb6d50720f0"
     },
     {
       "path": "starter-worlds/cbor.js",
@@ -104,8 +104,8 @@
     },
     {
       "path": "states.js",
-      "size": 11403,
-      "blake3": "1e275eff4f1a50709789bcef4b5de7489eb9486d53b8bcf0e4450b2316065970"
+      "size": 11861,
+      "blake3": "2b9c15be0c523d6ade73eea43860bc0467e7e8cc045bbebd9ff5acc6a28d45dd"
     },
     {
       "path": "style.css",
@@ -129,8 +129,8 @@
     },
     {
       "path": "views/author.js",
-      "size": 14709,
-      "blake3": "d3a46db9dc98729c7b03f7c3cd89056bd3d5881058e1d2416d25a97ee1b42c9b"
+      "size": 14865,
+      "blake3": "41c18dea47c5225ff040f1a85df719241741e6f8fd9090bad354e56ed4be188c"
     },
     {
       "path": "views/compare.js",
@@ -139,8 +139,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 10710,
-      "blake3": "051ae591f28deeee11ea8cbac4a6e9b4a7ce460d7709177135c6f8b61e371397"
+      "size": 10090,
+      "blake3": "42143ec6fa7f99b91403e5f4d9c7b89d9c0c204e69e2f2b4c260e361d3582542"
     },
     {
       "path": "views/inspect.js",
@@ -153,14 +153,29 @@
       "blake3": "0da8b87253a88209dcdbf11af455e56777d1f38d73d1698ba8a5b9ca4888d153"
     },
     {
+      "path": "views/replay.js",
+      "size": 4484,
+      "blake3": "4773905dc72294a6c4058bce69f332585c423bd5f20afb608481afd43789af82"
+    },
+    {
+      "path": "views/save-export.js",
+      "size": 5479,
+      "blake3": "1c08338dc6a812edb3da9c327938fe29df3e18788d751f8cebac7c5a3e179b52"
+    },
+    {
       "path": "views/shared.js",
-      "size": 5454,
-      "blake3": "35ca0021cc196780faa07a8d1430343da16c4be9837bb4152f1d40cb7c9ab68c"
+      "size": 5511,
+      "blake3": "f14749f2e38cc1121d0ac1f90e7645069507b94a9b42af36c7ec0f8d17c48655"
     },
     {
       "path": "views/stage.js",
       "size": 11027,
       "blake3": "94db5083df6f6c22f788f5cadb9c001dd5d6cce1f7c1118467327c9490ca3928"
+    },
+    {
+      "path": "zip.js",
+      "size": 2057,
+      "blake3": "da5bc37f1e1f9db5030dfcfd002d5d76c9a85f8072c9738b2e7166a814cd63a4"
     }
   ]
 }

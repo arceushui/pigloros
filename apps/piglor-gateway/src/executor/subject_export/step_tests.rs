@@ -1181,15 +1181,20 @@ mod linux {
         }
     }
 
+    /// What runs before a fold step, with its Timeline and its number.
+    type BeforeStep<'a> = dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>) + 'a;
+
     /// Fold every Timeline of `fold`, running `before` ahead of each step with
     /// the Timeline and the number of that step of its fold; the steps made.
     fn fold_with(
         host: &mut ErasureExecutionHostV1,
         fold: &mut ExportFoldV1,
-        before: &mut dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>),
+        before: &mut BeforeStep<'_>,
     ) -> ExportResult<usize> {
         let mut steps = 0;
-        while let Some(mut timeline) = fold.next_timeline()? {
+        loop {
+            let next = fold.next_timeline()?;
+            let Some(mut timeline) = next else { break };
             for own_step in 1.. {
                 steps += 1;
                 before(host, Some((timeline.timeline(), own_step)));
@@ -1221,7 +1226,7 @@ mod linux {
     fn folded_with(
         stage: &mut StageV1,
         key: &str,
-        before: &mut dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>),
+        before: &mut BeforeStep<'_>,
     ) -> ExportResult<FoldedRecords> {
         let commit = fresh_export_commit(stage.actor, key, EVENTS);
         let admission = ExportAdmissionV1 {
