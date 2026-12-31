@@ -75,6 +75,7 @@ use rusqlite::{Connection, OpenFlags};
 use rustix::fd::OwnedFd;
 
 use super::SqliteStore;
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::owner_store_admission::{OwnerStoreAdmissionV1, OwnerStoreOperationV1};
 use crate::owner_store_binding::{
     claim_identity, is_claimed, release_identity, OwnerStoreBindingErrorV1, OwnerStoreContextV1,
@@ -229,6 +230,16 @@ impl ProtectedStoreFileBindingV1<'_> {
 }
 
 impl QualifiedSqliteStoreV1 {
+    /// Open later admissions of the store with `rollover`.
+    pub(super) fn set_segment_rollover(&mut self, rollover: SegmentRolloverV1) {
+        self.native.store.segment_rollover = rollover;
+    }
+
+    /// The store's segment rollover, for a test of the host's choice.
+    pub(super) fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        self.native.store.segment_rollover
+    }
+
     /// Bind the installed store that the root guard `witnesses` pre-screened
     /// (ADR-123 §4–§6, ADR-110 E20 LC1 step 5).
     ///

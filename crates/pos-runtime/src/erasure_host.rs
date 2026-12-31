@@ -6958,7 +6958,8 @@ mod tests {
     /// A composition keeps segment rollover on until its host switches it
     /// off, and each host store takes the choice.
     #[test]
-    fn a_host_store_takes_the_composition_segment_rollover() -> Result<(), CoreError> {
+    fn a_host_store_takes_the_composition_segment_rollover(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let closed = ErasureCoordinatorCompositionV1::closed();
         assert_eq!(closed.segment_rollover(), SegmentRolloverV1::Active);
         for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
@@ -6969,6 +6970,22 @@ mod tests {
             let opened = pos_store::sqlite::SqliteStore::open_in_memory();
             let sqlite = sqlite_host_store(opened, rollover)?;
             assert_eq!(sqlite.segment_rollover_for_test(), rollover);
+            for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+                let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+                let standard = ErasureExecutionHostV1::open_with_authority(
+                    config.clone(),
+                    &composition,
+                    limits,
+                )?
+                .segment_rollover_for_test();
+                let gateway = ErasureExecutionHostV1::open_gateway_with_authority(
+                    config,
+                    &composition,
+                    limits,
+                )?
+                .segment_rollover_for_test();
+                assert_eq!([standard, gateway], [rollover; 2]);
+            }
         }
         Ok(())
     }
@@ -8772,6 +8789,10 @@ mod tests {
 
         fn is_owner_store(&self) -> bool {
             false
+        }
+
+        fn segment_rollover(&self) -> SegmentRolloverV1 {
+            self.inner.segment_rollover_for_test()
         }
 
         fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
