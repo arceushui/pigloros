@@ -10,9 +10,11 @@ read Git. Run this before a release build for what needs the repository:
 - the reviewed tree holds a regular file (mode ``100644``) with that Git blob ID
   at that path, and its bytes are the input's copy of the document;
 - field 7 of each deterministic EPF1 is the reviewed tree's
-  ``SOCIETY_AREA_DRIVER_ORDER_V1``.
+  ``SOCIETY_AREA_DRIVER_ORDER_V1``;
+- no EPF1 carries the mark of a provisional record, unless ``--measurement``
+  says the input is that of a measurement build.
 
-Usage: check_release_table_tree.py --input DIR --commit REV [--repo PATH]
+Usage: check_release_table_tree.py --input DIR --commit REV [--repo PATH] [--measurement]
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import sys
 from pathlib import Path
 
 from epf1_budget_tool import RunFailed, cbor_item
+from release_table import MEASUREMENT_MARKER
 
 MANIFEST = "release-table.json"
 BLOCK = "pigloros-release-row"
@@ -136,7 +139,15 @@ def check_driver_order(directory: Path, repo: Path, tree: str, manifest: dict) -
         )
 
 
-def check(directory: Path, repo: Path, commit: str) -> None:
+def check_no_measurement_record(directory: Path, manifest: dict) -> None:
+    for row in manifest["rows"]:
+        require(
+            MEASUREMENT_MARKER.encode("ascii") not in input_file(directory, row["epf1"]),
+            f"{row['epf1']!r} is a provisional measurement record",
+        )
+
+
+def check(directory: Path, repo: Path, commit: str, measurement: bool = False) -> None:
     manifest = json.loads(input_file(directory, MANIFEST))
     revision = f"{commit}^{{tree}}"
     tree = git(repo, "rev-parse", "--verify", "--end-of-options", revision).decode("ascii").strip()
@@ -155,6 +166,8 @@ def check(directory: Path, repo: Path, commit: str) -> None:
         "the input document is not the reviewed tree's file",
     )
     check_driver_order(directory, repo, tree, manifest)
+    if not measurement:
+        check_no_measurement_record(directory, manifest)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -162,9 +175,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", required=True, type=Path, help="release table directory")
     parser.add_argument("--commit", required=True, help="reviewed commit")
     parser.add_argument("--repo", default=Path("."), type=Path, help="repository of the commit")
+    parser.add_argument(
+        "--measurement",
+        action="store_true",
+        help="the input of a measurement build, whose records are provisional",
+    )
     args = parser.parse_args(argv)
     try:
-        check(args.input, args.repo, args.commit)
+        check(args.input, args.repo, args.commit, args.measurement)
     except subprocess.CalledProcessError as error:
         reason = error.stderr.decode("utf-8", errors="replace").strip()
     except (Rejected, OSError, KeyError, TypeError, ValueError) as error:

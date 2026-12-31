@@ -98,9 +98,10 @@ class ReleaseTableTree(unittest.TestCase):
         text = f"# Throwaway dossier\n\n```{checker.BLOCK}\n{block}\n```\n"
         (self.input / f"{profile_id}.md").write_text(text, encoding="utf-8")
 
-    def run_check(self, commit: str = "HEAD") -> tuple[int, str]:
+    def run_check(self, commit: str = "HEAD", *flags: str) -> tuple[int, str]:
         (self.input / checker.MANIFEST).write_text(json.dumps(self.manifest), encoding="utf-8")
         arguments = ["--input", str(self.input), "--repo", str(self.repo), "--commit", commit]
+        arguments += flags
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             status = checker.main(arguments)
@@ -150,6 +151,22 @@ class ReleaseTableTree(unittest.TestCase):
         self.commit()
         self.manifest["source_tree_id"] = git(self.repo, "rev-parse", "HEAD^{tree}")
         self.assert_rejected("states no Driver order")
+
+    def test_a_provisional_record_passes_only_for_a_measurement_build(self) -> None:
+        for profile_id in checker.DETERMINISTIC:
+            record = self.input / f"{profile_id}.epf1"
+            record.write_bytes(epf1(DRIVERS, release_table.MEASUREMENT_MARKER))
+            with self.subTest(profile_id=profile_id):
+                self.assert_rejected(f"'{profile_id}.epf1' is a provisional measurement record")
+                status, output = self.run_check("HEAD", "--measurement")
+                self.assertEqual(0, status, output)
+            record.write_bytes(epf1(DRIVERS))
+        # A row the deterministic checks do not read is looked at too.
+        self.manifest["rows"].append(
+            {"profile_id": "replay-v1", "epf1": "replay.epf1", "dossier": "replay.md"}
+        )
+        (self.input / "replay.epf1").write_bytes(release_table.MEASUREMENT_MARKER.encode("ascii"))
+        self.assert_rejected("'replay.epf1' is a provisional measurement record")
 
     def test_tree_of_another_commit_is_rejected(self) -> None:
         (self.repo / "other").write_text("later\n", encoding="utf-8")

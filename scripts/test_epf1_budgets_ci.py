@@ -194,9 +194,11 @@ class SetupTests(unittest.TestCase):
         (self.base / Path(path).name).write_bytes(document)
         rows = ci.provisional_rows()
         for name, values in rows.items():
-            record = epf1(values["scheduler_driver_order"])
+            record = epf1(values["scheduler_driver_order"], values["artifact_rules"][0])
             (self.base / f"{name}.epf1").write_bytes(record)
-        check_release_table_tree.check(self.base, ROOT, "HEAD")
+        check_release_table_tree.check(self.base, ROOT, "HEAD", measurement=True)
+        with self.assertRaisesRegex(check_release_table_tree.Rejected, "provisional"):
+            check_release_table_tree.check(self.base, ROOT, "HEAD")
         manifest = json.loads((self.base / "release-table.json").read_text())
         self.assertEqual("b" * 64, manifest["air_gapped_anchor"]["operator_public_key"])
         for row in manifest["rows"]:
@@ -247,6 +249,8 @@ class SetupTests(unittest.TestCase):
                 ci.run_rows(mock.Mock(mode=mode), Path("/prepared"), Path("/records"))
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(list(rows), [each[each.index("--row") + 1] for each in commands])
+            # A CI run marks its records, so they choose no release ceiling.
+            self.assertEqual({"ci"}, {each[each.index("--origin") + 1] for each in commands})
 
     def test_it_runs_only_on_a_ci_runner_and_outside_the_source_tree(self) -> None:
         arguments = ["prepare", "--work", str(ROOT / "work"), "--signer", "s"]

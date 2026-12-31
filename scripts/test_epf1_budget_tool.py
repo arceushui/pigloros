@@ -299,7 +299,8 @@ class Fixture(unittest.TestCase):
 
     def run_row(self, host: FakeHost, row: int, list_path: Path | None = None) -> dict:
         list_path = list_path or LISTS / f"{list_of(row)}.json"
-        return tool.run(host, list_path, row, host.prepared, self.base / "records", True)
+        records = self.base / "records"
+        return tool.run(host, list_path, row, host.prepared, records, True, "release-host")
 
 
 class RunTests(Fixture):
@@ -393,7 +394,7 @@ class RunTests(Fixture):
             "holds no row 5": (live, 5, host.prepared, records, True),
         }.items():
             with self.subTest(message), self.assertRaisesRegex(tool.Refused, message):
-                tool.run(host, *arguments)
+                tool.run(host, *arguments, "release-host")
         self.assertTrue((host.store / "stale/file").exists())
 
     def test_distribution_drop_ins_are_only_recorded(self) -> None:
@@ -887,7 +888,8 @@ def record(row: int, run: int, **values) -> dict:
         )
     }
     return {
-        "format": 1,
+        "format": tool.RECORD_FORMAT,
+        "origin": "release-host",
         "run_id": f"{row}-{run}",
         "row": row,
         "started_at": f"{run}",
@@ -907,7 +909,9 @@ class SummaryTests(unittest.TestCase):
     def test_ceilings(self) -> None:
         records = runs(simulation_time_ns=7)
         records[0]["values"]["memory_bytes"] = 3 * tool.MIB + 1
-        chosen = tool.summarize(records)["ceilings"]
+        summary = tool.summarize(records)
+        self.assertEqual(("a", "release-host"), (summary["binary_sha256"], summary["origin"]))
+        chosen = summary["ceilings"]
         self.assertEqual(
             {
                 "memory_bytes": 7 * tool.MIB,
@@ -946,7 +950,7 @@ class SummaryTests(unittest.TestCase):
 
         cases = {
             "no records": [],
-            "unknown record format": changed(0, ["format"], 2),
+            "unknown record format": changed(0, ["format"], 1),
             "failed: boom": [
                 {**item, "status": "failed", "failure": "boom"} for item in runs()
             ],
@@ -954,6 +958,7 @@ class SummaryTests(unittest.TestCase):
             "host_calls is not 0": changed(0, ["values", "host_calls"], 1),
             "row 1 has 4 runs, not 5": runs()[1:],
             "binary_sha256 differs": changed(0, ["identity", "binary_sha256"], "b"),
+            "origin differs": changed(0, ["origin"], "ci"),
             "row 1 store_sha256 differs": changed(0, ["identity", "store_sha256"], "b"),
             "row 2 drop_in_sha256 differs": changed(5, ["identity", "drop_in_sha256"], "b"),
             "rows 5 and 6 setup_script_sha256": changed(
@@ -1110,6 +1115,8 @@ class HostTests(Fixture):
             str(host.prepared),
             "--records",
             str(self.base / "records"),
+            "--origin",
+            "ci",
         ]
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -1132,6 +1139,12 @@ class HostTests(Fixture):
                 chosen.write_text(broken)
                 self.assertEqual(1, tool.main(["summarize", "--ceilings", str(chosen), *files]))
             self.assertEqual(1, tool.main(["summarize", str(chosen)]))
+            origins = [json.loads(Path(path).read_text())["origin"] for path in records]
+            self.assertEqual(["ci", "ci"], origins)
+            unstated = arguments[: arguments.index("--origin")]
+            for wrong in ([], ["--origin", "release"]):
+                with self.assertRaises(SystemExit):
+                    tool.main([*unstated, *wrong, "--replace-store"], host)
         self.assertEqual(5, output.getvalue().count("not a record or ceilings file"))
         self.assertIn("row 1: passed", output.getvalue())
         judged = "judged rows: 1\nMISSING rows, not judged: 2, 3, 4, 5, 6\n"

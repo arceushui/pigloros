@@ -44,7 +44,10 @@ TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-s
 DATABASE = "gateway.db"
 ADDRESS = ("127.0.0.1", 8080)
 CLONE_NEWNET = 0x40000000  # linux/sched.h
-RECORD_FORMAT = 1
+RECORD_FORMAT = 2
+# Where a run was made: a row's release VM, or the scheduled CI run, whose values
+# choose no release ceiling.
+ORIGINS = ("release-host", "ci")
 # `os.setns` arrived in 3.12.
 MINIMUM_PYTHON = (3, 12)
 
@@ -633,7 +636,13 @@ def write_record(target: Path, record: dict) -> None:
 
 
 def run(
-    host: Host, list_path: Path, row: int, prepared: Path, records: Path, replace_store: bool
+    host: Host,
+    list_path: Path,
+    row: int,
+    prepared: Path,
+    records: Path,
+    replace_store: bool,
+    origin: str,
 ) -> dict:
     """One run. Refusals raise before anything changes; a started run is recorded."""
     if host.python < MINIMUM_PYTHON:
@@ -658,6 +667,7 @@ def run(
         "format": RECORD_FORMAT,
         "run_id": uuid.uuid4().hex,
         "row": row,
+        "origin": origin,
         "started_at": started.isoformat(),
         "status": "failed",
         "failure": "interrupted",
@@ -744,6 +754,7 @@ def set_problems(records: list[dict], runs: int) -> list[str]:
     if problems:
         return problems
     problems += same(records, lambda r: r["identity"]["binary_sha256"], "binary_sha256")
+    problems += same(records, lambda r: r["origin"], "origin")
     by_row = {row: [r for r in records if r["row"] == row] for row in ROWS}
     for row, group in by_row.items():
         if group and len(group) != runs:
@@ -804,6 +815,8 @@ def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
 def choose_ceilings(records: list[dict]) -> dict:
     """The ceilings of a preliminary set, with what each row's runs were made of."""
     chosen = {"ceilings": {}, "inputs": {}, "claimed_largest_timeline_events": {}}
+    chosen["binary_sha256"] = records[0]["identity"]["binary_sha256"]
+    chosen["origin"] = records[0]["origin"]
     for row in sorted({record["row"] for record in records}):
         group_rows = next((pair for pair in PAIRS if row in pair), (row,))
         group = [record for record in records if record["row"] in group_rows]
@@ -848,6 +861,12 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     one.add_argument(
         "--replace-store", action="store_true", help=f"allow replacing {STORE_DIRECTORY}"
     )
+    one.add_argument(
+        "--origin",
+        required=True,
+        choices=ORIGINS,
+        help="where this run is made: the row's release VM, or the scheduled CI run",
+    )
     summary = commands.add_parser("summarize", help="choose ceilings, or judge a final set")
     summary.add_argument("--ceilings", type=Path, help="judge 10 runs per row against these")
     summary.add_argument("records", type=Path, nargs="+")
@@ -889,6 +908,7 @@ def main(arguments: list[str], host: Host | None = None) -> int:
                 options.prepared,
                 options.records,
                 options.replace_store,
+                options.origin,
             )
             print(f"row {record['row']}: {record['status']} {record['failure'] or ''}".rstrip())
             return 0 if record["status"] == "passed" else 1

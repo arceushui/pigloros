@@ -98,6 +98,17 @@ class CollectorTests(unittest.TestCase):
             self.assertIsNone(found["facts"][name])
             self.assertIn(f"missing fact: {name}\n", err)
 
+    def test_a_command_that_fails_is_missing_whatever_it_printed(self) -> None:
+        for name in ("cpus", "swap"):
+            self.host.answers[facts.COMMANDS[name]] = (1, f"{name} output before the failure\n")
+        self.host.answers[(facts.PROGRAM, "version")] = (1, "a usage message\n")
+        code, found, err = self.collect("local")
+        self.assertEqual(1, code)
+        for name in ("cpus", "swap"):
+            self.assertIsNone(found["facts"][name])
+            self.assertIn(f"missing fact: {name}\n", err)
+        self.assertIsNone(found["facts"]["gateway_version"])
+
     def test_no_swap_and_no_held_package_are_answers(self) -> None:
         for name in ("swap", "held_packages"):
             self.host.answers[facts.COMMANDS[name]] = (0, "")

@@ -267,7 +267,7 @@ def run_rows(host: Gateway, prepared: Path, records: Path) -> None:
         host.stop()
         command = ["sudo", PYTHON, str(ROOT / "scripts/epf1_budget_tool.py"), "run"]
         command += ["--list", str(path), "--row", row, "--prepared", str(prepared)]
-        command += ["--records", str(records), "--replace-store"]
+        command += ["--records", str(records), "--replace-store", "--origin", "ci"]
         for _ in range(RUNS):
             done = subprocess.run(command, timeout=RUN_TIMEOUT)
             print(f"{path.name} row {row}: exit {done.returncode}", flush=True)

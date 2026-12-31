@@ -71,7 +71,7 @@ jobs:
       - name: Check the release table against the source tree
         run: >
           python3 scripts/check_release_table_tree.py
-          --input "${RUNNER_TEMP}/epf1/table" --commit HEAD
+          --input "${RUNNER_TEMP}/epf1/table" --commit HEAD --measurement
       - name: Build the Gateway with the provisional release table
         env:
           PIGLOROS_RELEASE_TABLE_DIR: ${{ runner.temp }}/epf1/table

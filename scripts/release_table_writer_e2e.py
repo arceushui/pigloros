@@ -34,7 +34,7 @@ class BuiltRowWriterTests(unittest.TestCase):
 
     def generate(self, inputs: dict, name: str) -> tuple[int, str, str]:
         command = synthetic.arguments(self.base, inputs, WRITER, self.base / name)
-        return synthetic.run(command)
+        return synthetic.run(command, self.base)
 
     def test_the_build_rules_take_the_generated_table(self) -> None:
         for name in ("table", "again"):

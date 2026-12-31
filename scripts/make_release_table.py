@@ -2,8 +2,8 @@
 """Make the release table input from the reviewed release values.
 
 Usage:
-  make_release_table.py template >claims.json
-  make_release_table.py generate --claims claims.json --ceilings ceilings.json \\
+  make_release_table.py template
+  make_release_table.py generate --ceilings ceilings.json \\
       --facts-local facts-local.json --facts-air-gapped facts-air-gapped.json \\
       --release-trust-local release-trust-local.toml \\
       --release-trust-air-gapped release-trust-airgap.toml \\
@@ -15,6 +15,10 @@ manifest, six EPF1 files, six dossiers and the failure-policy copy. The same
 inputs give the same bytes. It takes no value from a default: a value that no
 input states is refused by name, and so is a value that disagrees with another
 input or with the source tree. A refused run leaves no output.
+
+The reviewed profile values and claim texts are
+``deploy/release-table/claims.json`` of the source tree, whose shape ``template``
+prints. The checkout that runs this script must be that tree.
 
 Every input is public. No private key is read.
 """
@@ -64,6 +68,16 @@ SETTLED = {
     "deterministic": {**FIRST_RECORD, "scheduler_driver_order": list(LAUNCH_DRIVERS)},
 }
 CLOSURE_POLICY = f"policy/{Path(package_gateway.FAILURE_POLICY).name}"
+# The reviewed profile values and claim texts, in the source tree.
+CLAIMS_PATH = "deploy/release-table/claims.json"
+# Values that stand in for one not yet decided.
+STAND_INS = ("driver-a", "fixed-tick", "schema-v1")
+UNDECIDED = re.compile(r"\bTBD\b", re.IGNORECASE)
+# The target a release is built for on a host of one machine, and what names a target.
+TARGET = "{machine}-unknown-linux-gnu"
+ANY_TARGET = re.compile(r"(x86_64|aarch64|riscv64\w*|arm\w*|i[3-6]86|powerpc\w*|s390x)-[\w.-]+")
+# The origin of preliminary runs that may choose release ceilings.
+RELEASE_ORIGIN = "release-host"
 HEX = re.compile("[0-9a-f]{64}")
 TREE = re.compile("[0-9a-f]{40}")
 METER_STATEMENT = (
@@ -84,13 +98,22 @@ BUDGET_STATEMENTS = (
     "The Gateway does not refuse larger requests because of these budgets.",
 )
 DETERMINISTIC_COMPARISON = (
-    "Every suite fixture gives `VerifiedExact` under the row's profile on its host, and the two"
-    " hosts' authoritative outputs are equal: `suffix_digest` (for equal store epochs),"
-    " recomputed Event bytes and `replay_claim` are equal. CFR1's profile, trust and evaluator"
-    " identity fields and the fields derived from them may differ."
+    "Pass condition: every suite fixture gives `VerifiedExact` under row 5 on the Local host and"
+    " under row 6 on the Air-Gapped host, and the two runs' authoritative outputs are equal.\n\n"
+    "Equal, at equal store epochs: the recomputed Events per Tick (types, schema versions,"
+    " entities, order and payload bytes), the member's state, last committed Tick and failure,"
+    " and `replay_claim`. `counterfactual.checkpoint` Events are left out.\n\n"
+    "Allowed to differ: the CFR1 fields that ADR-146 D14 lists under \"What differs\","
+    " `suffix_digest` among them, every other digest and ID that covers the claim, the plan or"
+    " a profile, and the wall time."
 )
 REPLAY_COMPARISON = (
-    "The `RecordedReplay` cases give `VerifiedExact` under the one `replay-v1` record on each host."
+    "Pass condition: the `RecordedReplay` cases give `VerifiedExact` under the one `replay-v1`"
+    " record on each host."
+)
+FIXTURE_SET_RULE = (
+    "The fixture set digest is the BLAKE3 of one line `<BLAKE3 of the file>  <path>` for each"
+    " file at the source path, sorted by path."
 )
 
 # The kinds of an input value, with what each accepts.
@@ -151,6 +174,15 @@ CLAIMS = (
     "compatibility_window",
     "plugin_roster",
 )
+# Those that hold for all six rows; each row states its own of the others.
+SHARED_CLAIMS = (
+    "architecture_and_abi",
+    "kernel_and_runtime",
+    "compatibility_window",
+    "plugin_roster",
+)
+ROW_CLAIMS = tuple(name for name in CLAIMS if name not in SHARED_CLAIMS)
+CLAIM_SCHEMA = {"claim": TEXT, "evidence": TEXT, "limits": TEXT}
 CLAIMS_SCHEMA = {
     "profiles": {
         "live-local": {
@@ -163,14 +195,14 @@ CLAIMS_SCHEMA = {
         "replay": {**EPF1_FIELDS, "scheduler_driver_order": NAMES},
         "deterministic": EPF1_FIELDS,
     },
-    "claims": {name: {"claim": TEXT, "evidence": TEXT, "limits": TEXT} for name in CLAIMS},
-    "air_gapped": {"clock_source": TEXT, "tps1_renewal": TEXT, "client_arrangement": TEXT},
-    "parity_suite": {
-        "source_path": TEXT,
-        "fixture_set_digest": DIGEST,
-        "expected_digests": DIGESTS,
-        "replay_cases": TEXT,
+    "claims": {
+        "shared": dict.fromkeys(SHARED_CLAIMS, CLAIM_SCHEMA),
+        "rows": {
+            name: dict.fromkeys(ROW_CLAIMS, CLAIM_SCHEMA) for name, _, _ in release_table.ROWS
+        },
     },
+    "air_gapped": {"clock_source": TEXT, "tps1_renewal": TEXT, "client_arrangement": TEXT},
+    "parity_suite": {"source_path": TEXT, "expected_path": TEXT, "replay_cases": TEXT},
     "budgets_page": {"wiki_version": NUMBER, "sha256": DIGEST},
 }
 CEILINGS_SCHEMA = {
@@ -186,6 +218,8 @@ CEILINGS_SCHEMA = {
         for row in tool.ROWS
     },
     "claimed_largest_timeline_events": {"5": NUMBER, "6": NUMBER},
+    "binary_sha256": DIGEST,
+    "origin": TEXT,
 }
 ANCHOR_SCHEMA = {
     "policy_id": TEXT,
@@ -236,7 +270,21 @@ def template(schema: object) -> object:
     return {key: template(inner) for key, inner in schema.items()}
 
 
-def read(path: Path, name: str, parse=json.loads) -> object:
+def unique(pairs: list[tuple[str, object]]) -> dict:
+    """A JSON object, refused if it states one key twice."""
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"the key {key!r} is stated twice")
+        found[key] = value
+    return found
+
+
+def load_json(text: str | bytes) -> object:
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def read(path: Path, name: str, parse=load_json) -> object:
     try:
         return parse(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -258,10 +306,14 @@ def fact_problems(found: object, mode: str) -> list[str]:
     ]
 
 
-def load_inputs(options: argparse.Namespace) -> dict:
-    """Every input file, refused as one list of what is missing."""
+def load_inputs(options: argparse.Namespace, source: SourceTree) -> dict:
+    """Every input, refused as one list of what is missing."""
+    try:
+        claims = load_json(source.read(CLAIMS_PATH))
+    except ValueError as error:
+        raise Refused(f"the source tree's {CLAIMS_PATH} can't be read: {error}") from error
     inputs = {
-        "claims": read(options.claims, "claims file"),
+        "claims": claims,
         "ceilings": read(options.ceilings, "ceilings file"),
         "facts": {
             mode: read(path, f"{mode} host facts")
@@ -286,19 +338,49 @@ def load_inputs(options: argparse.Namespace) -> dict:
     return inputs
 
 
-def claim_problems(claims: dict) -> list[str]:
+def strings(value: object):
+    """Every text value below ``value``."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for inner in value.values() if isinstance(value, dict) else value:
+            yield from strings(inner)
+
+
+def rule_problems(group: str, fields: dict, target: str) -> list[str]:
+    """Where one row group's EPF1 fields break a rule that holds on every row."""
+    name = f"claims.profiles.{group}"
+    found = [
+        f"{name} holds the stand-in {value!r}"
+        for value in strings(fields)
+        if value in STAND_INS
+    ]
+    if release_table.MEASUREMENT_MARKER in fields["artifact_rules"]:
+        found.append(f"{name} is marked as a provisional measurement record")
+    # A colon marks a typed entry, and the row writer adds those itself.
+    if any(":" in rule for rule in fields["artifact_rules"]):
+        found.append(f"{name}.artifact_rules states a typed entry")
+    if "authoritative-floats-forbidden" in fields["architecture_rules"] + fields["numeric_rules"]:
+        found.append(f"{name} copies the Draft fixtures' float rule")
+    if target not in fields["architecture_rules"]:
+        found.append(f"{name}.architecture_rules lacks {target}, the hosts' target")
+    found += [
+        f"{name}.architecture_rules names {rule}, not the hosts' target"
+        for rule in fields["architecture_rules"]
+        if ANY_TARGET.fullmatch(rule) and rule != target
+    ]
+    return found
+
+
+def claim_problems(claims: dict, machine: str) -> list[str]:
     """Claims that an accepted rule forbids."""
+    target = TARGET.format(machine=machine)
     found = []
     for group, fields in claims["profiles"].items():
-        if release_table.MEASUREMENT_MARKER in fields["artifact_rules"]:
-            found.append(f"claims.profiles.{group} is marked as a provisional measurement record")
-        # A colon marks a typed entry, and the row writer adds those itself.
-        if any(":" in rule for rule in fields["artifact_rules"]):
-            found.append(f"claims.profiles.{group}.artifact_rules states a typed entry")
-        rules = fields["architecture_rules"] + fields["numeric_rules"]
-        if "authoritative-floats-forbidden" in rules:
-            found.append(f"claims.profiles.{group} copies the Draft fixtures' float rule")
-    if set(claims["profiles"]["replay"]["scheduler_driver_order"]) & set(LAUNCH_DRIVERS):
+        found += rule_problems(group, fields, target)
+    # Every Driver ID ends so.
+    replay = claims["profiles"]["replay"]["scheduler_driver_order"]
+    if any(entry.endswith("-driver") for entry in replay):
         found.append("claims.profiles.replay names a Driver, and a Replay runs none")
     if "gateway.network.v1" in claims["profiles"]["live-air-gapped"]["capability_ids"]:
         found.append("claims.profiles.live-air-gapped grants gateway.network.v1")
@@ -306,16 +388,58 @@ def claim_problems(claims: dict) -> list[str]:
     found += [
         f"claims.profiles.deterministic.schemas_and_upcasters lacks {schema}"
         for schema in AREA_SCHEMAS
-        if not any(schema in entry for entry in schemas)
+        if schema not in schemas
     ]
+    found += [
+        f"claims.profiles.deterministic.schemas_and_upcasters states the upcaster {entry!r}"
+        for entry in schemas
+        if "upcast" in entry and entry != "no-upcasters"
+    ]
+    if any(map(UNDECIDED.search, strings(claims))):
+        found.append("the claims hold TBD")
     if release_table.BLOCK in json.dumps(claims):
         found.append(f"the claims hold the text {release_table.BLOCK}")
     return found
 
 
-def ceiling_problems(ceilings: dict) -> list[str]:
-    limits = ceilings["ceilings"]
+def tick_nanoseconds(plan: dict) -> int:
+    """The length of one Tick of the room that a deterministic workload list makes."""
     found = [
+        step["body"]["descriptor"]["tick_duration_ms"]
+        for step in plan["steps"]
+        if "tick_duration_ms" in step.get("body", {}).get("descriptor", {})
+    ]
+    if len(found) != 1:
+        raise Refused("the deterministic workload list states no single tick_duration_ms")
+    return found[0] * 1_000_000
+
+
+def definition_problems(row: int, limits: dict, tick: int) -> list[str]:
+    """Where one row's ceilings cannot come from the budget definitions."""
+    name = f"ceilings file: row {row}"
+    found = [
+        f"{name} {budget} is neither 1 nor a whole number of MiB"
+        for budget in ("memory_bytes", "output_bytes", "storage_bytes")
+        if limits[budget] != 1 and limits[budget] % tool.MIB
+    ]
+    if limits["host_calls"] != 1:
+        found.append(f"{name} host_calls is not 1")
+    # Only a deterministic row runs Ticks.
+    time = limits["execution_steps"] * tick if row >= 5 else 1
+    if limits["simulation_time_ns"] != time:
+        found.append(f"{name} simulation_time_ns is not {time}")
+    return found
+
+
+def ceiling_problems(ceilings: dict, tick: int) -> list[str]:
+    limits = ceilings["ceilings"]
+    found = []
+    if ceilings["origin"] != RELEASE_ORIGIN:
+        found.append(
+            f"ceilings file: the runs are of origin {ceilings['origin']!r},"
+            f" not {RELEASE_ORIGIN!r}"
+        )
+    found += [
         f"ceilings file: row {row} {name} is above the hard cap {tool.HARD_CAPS[name]}"
         for row, row_limits in limits.items()
         for name, value in row_limits.items()
@@ -326,6 +450,8 @@ def ceiling_problems(ceilings: dict) -> list[str]:
         for row, row_limits in limits.items()
         if row_limits["cpu_fuel"] != tool.HARD_CAPS["cpu_fuel"]
     ]
+    for row, row_limits in limits.items():
+        found += definition_problems(int(row), row_limits, tick)
     found += [
         f"ceilings file: rows {first} and {second} have different ceilings"
         for first, second in tool.PAIRS
@@ -360,6 +486,31 @@ class SourceTree:
 
     def sha256(self, path: str) -> str:
         return hashlib.sha256(self.read(path)).hexdigest()
+
+    def files(self, path: str) -> list[tuple[str, bytes]]:
+        """Each regular file at ``path``, a file or a directory, sorted by its path."""
+        listing = self.git("ls-tree", "-r", "-z", "--full-tree", self.tree, "--", path)
+        found = []
+        for entry in filter(None, listing.split(b"\0")):
+            header, _, name = entry.partition(b"\t")
+            mode, _, object_id = header.decode("ascii").split(" ")
+            file = name.decode("utf-8")
+            if mode not in ("100644", "100755") or not (file == path or file.startswith(f"{path}/")):
+                return []
+            found.append((file, self.git("cat-file", "blob", object_id)))
+        return sorted(found)
+
+    def checkout_problems(self) -> list[str]:
+        """Where the checkout, whose scripts run, is not this tree."""
+        head = self.git("rev-parse", "--verify", "HEAD^{tree}").decode("ascii").strip()
+        if head != self.tree:
+            return [f"the checkout's HEAD is not the source tree but {head}"]
+        changed = self.git("diff", "--name-only", self.tree, "--")
+        added = self.git("ls-files", "--others", "--exclude-standard", "--", "scripts")
+        return [
+            f"the checkout is not the source tree: {name}"
+            for name in (changed + added).decode("utf-8").splitlines()
+        ]
 
     def unit(self, mode: str) -> str:
         return UNITS[mode].relative_to(tool.ROOT).as_posix()
@@ -409,10 +560,29 @@ def tree_problems(source: SourceTree, inputs: dict, document: bytes) -> list[str
             found.append(f"the {mode} host facts: the installed unit is not the source tree's")
     if METER_STATEMENT not in " ".join(document.decode("utf-8").split()):
         found.append("the failure-policy document does not hold the no-meter statement")
-    suite = inputs["claims"]["parity_suite"]["source_path"]
-    if not source.git("ls-tree", "--full-tree", source.tree, "--", suite):
-        found.append(f"claims.parity_suite.source_path {suite!r} is not in the source tree")
     return found
+
+
+def parity_suite(source: SourceTree, stated: dict) -> dict:
+    """The suite's identity: its paths, and the digests of what the tree holds there."""
+    files = {key: source.files(stated[key]) for key in ("source_path", "expected_path")}
+    refuse_any(
+        [
+            f"claims.parity_suite.{key} {stated[key]!r} is no file or directory of the source tree"
+            for key, found in files.items()
+            if not found
+        ]
+    )
+    lines = "".join(
+        f"{package_gateway.blake3(content).hex()}  {path}\n" for path, content in files["source_path"]
+    )
+    return {
+        **stated,
+        "fixture_set_digest": package_gateway.blake3(lines.encode("utf-8")).hex(),
+        "expected_digests": {
+            path: package_gateway.blake3(content).hex() for path, content in files["expected_path"]
+        },
+    }
 
 
 def host_problems(inputs: dict) -> list[str]:
@@ -495,7 +665,8 @@ def identity_section(context: dict, number: int, epf1: bytes) -> list[str]:
 
 
 def claim_section(context: dict, name: str) -> list[str]:
-    claims = context["inputs"]["claims"]["claims"]
+    document = context["inputs"]["claims"]["claims"]
+    claims = {**document["shared"], **document["rows"][name]}
     stated = [
         f"### {claim.replace('_', ' ').capitalize()}\n\n{claims[claim]['claim']}\n\n"
         f"Evidence: {claims[claim]['evidence']}\n\nLimits: {claims[claim]['limits']}"
@@ -525,6 +696,8 @@ def budget_section(context: dict, number: int) -> list[str]:
         f"Claimed maxima:\n\n{block_json(maxima)}",
         bullets(
             (
+                f"Preliminary runs of origin `{ceilings['origin']}`, on the Gateway binary of"
+                f" SHA-256 `{ceilings['binary_sha256']}`",
                 f"Definitions: EPF1 budgets page, wiki version {page['wiki_version']},"
                 f" SHA-256 `{page['sha256']}`",
                 f"Workload list `{path}`, SHA-256 `{measured['workload_sha256']}`",
@@ -572,7 +745,7 @@ def evidence_section(context: dict, profile_id: str) -> list[str]:
     """The parity suite of rows 3 to 6, and the failure policy of rows 5 and 6."""
     if profile_id.startswith("live-"):
         return []
-    suite = context["inputs"]["claims"]["parity_suite"]
+    suite = context["suite"]
     deterministic = profile_id.startswith("deterministic-")
     compared = [
         f"EPF1 BLAKE3 of `{name}`: `{context['epf1_digests'][name]}`"
@@ -585,12 +758,15 @@ def evidence_section(context: dict, profile_id: str) -> list[str]:
             (
                 f"Source path `{suite['source_path']}` in the reviewed tree",
                 f"Fixture set digest `{suite['fixture_set_digest']}`",
+                FIXTURE_SET_RULE,
+                f"Expected content path `{suite['expected_path']}` in the reviewed tree",
                 *compared,
                 f"Replay cases: {suite['replay_cases']}",
                 "Run on the final candidate on both hosts; its results are not in this dossier.",
             )
         ),
-        f"Expected authoritative digests:\n\n{block_json(suite['expected_digests'])}",
+        "BLAKE3 of each expected content file:\n\n"
+        f"{block_json(suite['expected_digests'])}",
         DETERMINISTIC_COMPARISON if deterministic else REPLAY_COMPARISON,
     ]
     if deterministic:
@@ -656,11 +832,15 @@ def write_directory(directory: Path, context: dict, writer: str) -> None:
 
 def prepare_context(options: argparse.Namespace) -> dict:
     """Read and check every input. Nothing is written."""
-    inputs = load_inputs(options)
-    source = SourceTree(options.repo, options.source_tree)
+    source = SourceTree(ROOT, options.source_tree)
+    refuse_any(source.checkout_problems())
+    inputs = load_inputs(options, source)
     path = package_gateway.FAILURE_POLICY
     document = source.read(path)
-    problems = claim_problems(inputs["claims"]) + ceiling_problems(inputs["ceilings"])
+    lists = workloads(source)
+    machine = inputs["facts"]["local"]["facts"]["machine"]
+    problems = claim_problems(inputs["claims"], machine)
+    problems += ceiling_problems(inputs["ceilings"], tick_nanoseconds(lists[5][1]))
     problems += host_problems(inputs) + closure_problems(inputs["closure"], document)
     problems += tree_problems(source, inputs, document)
     refuse_any(problems)
@@ -670,7 +850,8 @@ def prepare_context(options: argparse.Namespace) -> dict:
         "tree": options.source_tree,
         "document": document,
         "rows": profile_rows(inputs),
-        "workloads": workloads(source),
+        "workloads": lists,
+        "suite": parity_suite(source, inputs["claims"]["parity_suite"]),
         "closure_digest": package_gateway.blake3(options.closure_manifest.read_bytes()).hex(),
         "failure_item": {
             "path": path,
@@ -680,15 +861,15 @@ def prepare_context(options: argparse.Namespace) -> dict:
     }
 
 
-def check_output(output: Path, repo: Path) -> None:
-    if not output.is_absolute() or output.resolve().is_relative_to(repo.resolve()):
+def check_output(output: Path) -> None:
+    if not output.is_absolute() or output.resolve().is_relative_to(ROOT.resolve()):
         raise Refused(f"{output} is not an absolute path outside the source tree")
     if output.exists() or output.is_symlink():
         raise Refused(f"{output} already exists")
 
 
 def generate(options: argparse.Namespace) -> None:
-    check_output(options.output, options.repo)
+    check_output(options.output)
     context = prepare_context(options)
     staging = Path(tempfile.mkdtemp(prefix=f".{options.output.name}.", dir=options.output.parent))
     try:
@@ -704,10 +885,9 @@ def generate(options: argparse.Namespace) -> None:
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("template", help="print a claims file with every value still to state")
+    commands.add_parser("template", help=f"print {CLAIMS_PATH} with every value still to state")
     one = commands.add_parser("generate", help="write the release table directory")
     for name, help_text in (
-        ("--claims", "the reviewed profile values and claim texts"),
         ("--ceilings", "the file epf1_budget_tool.py summarize printed"),
         ("--facts-local", "collect_host_facts.py output of the Local host"),
         ("--facts-air-gapped", "collect_host_facts.py output of the Air-Gapped host"),
@@ -719,7 +899,6 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     ):
         one.add_argument(name, type=Path, required=True, help=help_text)
     one.add_argument("--source-tree", required=True, help="Git tree ID of the reviewed commit")
-    one.add_argument("--repo", type=Path, default=ROOT, help="repository that holds the tree")
     return parser.parse_args(arguments)
 
 
