@@ -1,0 +1,393 @@
+{
+  "profiles": {
+    "live-local": {
+      "architecture_rules": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "artifact_rules": [
+        "no-artifact-rule-claimed"
+      ],
+      "minimum_evaluator_version": "1.0.0",
+      "maximum_evaluator_version": "1.0.0",
+      "allowed_operational_differences": [
+        "wall-duration",
+        "host-path",
+        "process-id",
+        "log-timestamp"
+      ],
+      "semantic_version": "1.0.0",
+      "numeric_rules": [
+        "ieee754-binary32-and-binary64",
+        "round-to-nearest-ties-to-even",
+        "no-numeric-reproducibility-claim"
+      ],
+      "scheduler_driver_order": [
+        "no-factual-driver-pass"
+      ],
+      "tick_policy": "no-gateway-ticks",
+      "schemas_and_upcasters": [
+        "world.action.v1",
+        "society.signal",
+        "no-upcasters"
+      ],
+      "network_allowed": false,
+      "capability_ids": []
+    },
+    "live-air-gapped": {
+      "architecture_rules": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "artifact_rules": [
+        "no-artifact-rule-claimed"
+      ],
+      "minimum_evaluator_version": "1.0.0",
+      "maximum_evaluator_version": "1.0.0",
+      "allowed_operational_differences": [
+        "wall-duration",
+        "host-path",
+        "process-id",
+        "log-timestamp"
+      ],
+      "numeric_rules": [
+        "ieee754-binary32-and-binary64",
+        "round-to-nearest-ties-to-even",
+        "no-numeric-reproducibility-claim"
+      ],
+      "scheduler_driver_order": [
+        "no-factual-driver-pass"
+      ],
+      "tick_policy": "no-gateway-ticks",
+      "schemas_and_upcasters": [
+        "world.action.v1",
+        "society.signal",
+        "no-upcasters"
+      ],
+      "capability_ids": []
+    },
+    "replay": {
+      "architecture_rules": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "artifact_rules": [
+        "no-artifact-rule-claimed"
+      ],
+      "minimum_evaluator_version": "1.0.0",
+      "maximum_evaluator_version": "1.0.0",
+      "allowed_operational_differences": [
+        "wall-duration",
+        "host-path",
+        "process-id",
+        "log-timestamp"
+      ],
+      "numeric_rules": [
+        "ieee754-binary32-and-binary64",
+        "round-to-nearest-ties-to-even",
+        "fused-multiply-add-only-where-the-source-calls-mul-add",
+        "no-compiler-contraction",
+        "nan-and-infinity-refused"
+      ],
+      "scheduler_driver_order": [
+        "fold-only-no-drivers"
+      ],
+      "tick_policy": "fold-recorded-ticks-only",
+      "schemas_and_upcasters": [
+        "world.action.v1",
+        "society.signal",
+        "no-upcasters"
+      ]
+    },
+    "deterministic": {
+      "architecture_rules": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "artifact_rules": [
+        "no-artifact-rule-claimed"
+      ],
+      "minimum_evaluator_version": "1.0.0",
+      "maximum_evaluator_version": "1.0.0",
+      "allowed_operational_differences": [
+        "wall-duration",
+        "host-path",
+        "process-id",
+        "log-timestamp"
+      ],
+      "numeric_rules": [
+        "ieee754-binary32-and-binary64",
+        "round-to-nearest-ties-to-even",
+        "fused-multiply-add-only-where-the-source-calls-mul-add",
+        "no-compiler-contraction",
+        "nan-and-infinity-refused"
+      ],
+      "tick_policy": "one-pass-of-each-driver-per-fork-tick",
+      "schemas_and_upcasters": [
+        "world.action.v1",
+        "society.signal.area_a",
+        "society.signal.area_b",
+        "society.signal.area_c",
+        "no-upcasters"
+      ]
+    }
+  },
+  "claims": {
+    "shared": {
+      "architecture_and_abi": {
+        "claim": "The Gateway program is built for x86_64-unknown-linux-gnu from the reviewed source tree with the pinned Rust 1.97.1 toolchain.",
+        "evidence": "rust-toolchain.toml, scripts/package_gateway.py and the architecture in Host facts.",
+        "limits": "No other architecture or C library is qualified."
+      },
+      "kernel_and_runtime": {
+        "claim": "The qualified runtime is the kernel, systemd and C library recorded in Host facts, under the shipped serve unit and the drop-ins recorded in Host facts.",
+        "evidence": "Host facts of both release hosts.",
+        "limits": "Only the hosts recorded in Host facts are claimed."
+      },
+      "compatibility_window": {
+        "claim": "The record states evaluator versions 1.0.0 to 1.0.0.",
+        "evidence": "Fields 14 and 15 of the EPF1.",
+        "limits": "No code compares an evaluator with it."
+      },
+      "plugin_roster": {
+        "claim": "The release composes four Plugins, all at version 0.1.0: gateway-world-actions, society-area-a, society-area-b and society-area-c.",
+        "evidence": "ADR-041 society areas amendment D1; the built launch composition.",
+        "limits": "No community Plugin runs in this release. No Plugin-source pin is claimed beyond the reviewed tree and the program."
+      }
+    },
+    "rows": {
+      "live-local": {
+        "execution_mode": {
+          "claim": "Local mode: LiveUnverified serving on the loopback interface.",
+          "evidence": "Serve unit (ExecStart binds 127.0.0.1; IPAddressDeny=any with loopback allowed).",
+          "limits": "Nothing is claimed to be reproducible."
+        },
+        "workload": {
+          "claim": "One Timeline with two actions, two signals and reads of it; one Preference, one OptionSpec, one Scenario Room and a revision, one Decision Preview and one simulated action; one export of the Principal's own data with revisions.",
+          "evidence": "scripts/epf1_budgets/live.json and its preliminary runs.",
+          "limits": "No Timeline above 4 Events is claimed."
+        },
+        "scheduler_driver_tick_order": {
+          "claim": "Live serving runs no Driver and no Tick.",
+          "evidence": "ADR-041 society areas amendment D6.",
+          "limits": "Ordering between concurrent requests is not claimed."
+        },
+        "schema_upcaster_artifact_rules": {
+          "claim": "The action and signal routes write world.action.v1 and society.signal Events. No upcaster is installed.",
+          "evidence": "Fields 9 and 10 of the EPF1.",
+          "limits": "The artifact rules are not measured by this dossier. The Gateway's own records, such as room, preview and export Events, are not listed."
+        },
+        "numeric_policy": {
+          "claim": "IEEE 754 binary32 and binary64, round to nearest, ties to even.",
+          "evidence": "Field 6 of the EPF1.",
+          "limits": "LiveUnverified: no numeric reproducibility is claimed."
+        },
+        "network_and_capabilities": {
+          "claim": "Under the shipped unit the Gateway exchanges IP traffic with 127.0.0.1 and ::1 only. The record allows no network use and lists no capability.",
+          "evidence": "Field 11 of the EPF1; the serve unit in Host facts.",
+          "limits": "Not stopped: root, another program on the host that listens on loopback or has its own Unix socket, a proxy or SSH tunnel. A system that cannot enforce the rule starts the unit without it. A server started with `--network-grant`, or under a changed unit, is outside this release. This does not describe the Principal's operation grants."
+        },
+        "deterministic_budgets": {
+          "claim": "The ceilings below were chosen from 5 preliminary runs on the release hosts.",
+          "evidence": "The budget definitions page and the run records.",
+          "limits": "They are measured ceilings, not reproducibility claims, and are not enforced at runtime. cpu_fuel is only a recorded value."
+        }
+      },
+      "live-air-gapped": {
+        "execution_mode": {
+          "claim": "Air-Gapped mode: LiveUnverified serving.",
+          "evidence": "Air-Gapped serve unit (PrivateNetwork=yes) and the loopback-only check at start.",
+          "limits": "Nothing is claimed to be reproducible."
+        },
+        "workload": {
+          "claim": "One Timeline with two actions, two signals and reads of it; one Preference, one OptionSpec, one Scenario Room and a revision, one Decision Preview and one simulated action; one export of the Principal's own data with revisions.",
+          "evidence": "scripts/epf1_budgets/live.json and its preliminary runs.",
+          "limits": "No Timeline above 4 Events is claimed."
+        },
+        "scheduler_driver_tick_order": {
+          "claim": "Live serving runs no Driver and no Tick.",
+          "evidence": "ADR-041 society areas amendment D6.",
+          "limits": "Ordering between concurrent requests is not claimed."
+        },
+        "schema_upcaster_artifact_rules": {
+          "claim": "The action and signal routes write world.action.v1 and society.signal Events. No upcaster is installed. serve checks each closure member's size and BLAKE3 at start.",
+          "evidence": "Fields 9 and 10 of the EPF1.",
+          "limits": "The artifact rules are not measured by this dossier. The Gateway's own records, such as room, preview and export Events, are not listed."
+        },
+        "numeric_policy": {
+          "claim": "IEEE 754 binary32 and binary64, round to nearest, ties to even.",
+          "evidence": "Field 6 of the EPF1.",
+          "limits": "LiveUnverified: no numeric reproducibility is claimed."
+        },
+        "network_and_capabilities": {
+          "claim": "At start the Gateway refuses to run unless its network namespace holds only `lo` and the kernel's unconfigured fallback tunnel devices. The record allows no network use and lists no capability.",
+          "evidence": "Field 11 of the EPF1; the serve unit in Host facts.",
+          "limits": "Programs reachable over Unix sockets and later changes to the namespace are not covered. Kernel enforcement is not claimed. This does not describe the Principal's operation grants."
+        },
+        "deterministic_budgets": {
+          "claim": "The ceilings below were chosen from 5 preliminary runs on the release hosts.",
+          "evidence": "The budget definitions page and the run records.",
+          "limits": "They are measured ceilings, not reproducibility claims, and are not enforced at runtime. cpu_fuel is only a recorded value."
+        }
+      },
+      "replay-local": {
+        "execution_mode": {
+          "claim": "Local mode: RecordedReplay under the one replay-v1 record.",
+          "evidence": null,
+          "limits": "replay-v1 is not usable for Fork or Decision Preview."
+        },
+        "workload": {
+          "claim": "Two actions and two signals on one Timeline, one signed export of the Principal's own data, and one recorded Replay of that Timeline.",
+          "evidence": "scripts/epf1_budgets/replay.json and its preliminary runs.",
+          "limits": "No longer Timeline is claimed."
+        },
+        "scheduler_driver_tick_order": {
+          "claim": "Replay folds committed history only. No Driver runs.",
+          "evidence": "Fields 7 and 8 of the EPF1.",
+          "limits": "No Event is added to the replayed Timeline; the Replay's request and result are recorded as Events of their own."
+        },
+        "schema_upcaster_artifact_rules": {
+          "claim": "Recorded world.action.v1 and society.signal Events are folded without upcasting. No upcaster is installed.",
+          "evidence": "Fields 9 and 10 of the EPF1.",
+          "limits": "An Event type outside this list is not claimed to replay."
+        },
+        "numeric_policy": {
+          "claim": "Replay computes the Timeline's result again from the recorded Events and compares it with the result stored in the export.",
+          "evidence": "Field 6 of the EPF1 and the verified-exact outcome of the preliminary runs.",
+          "limits": "No Driver or provider is run again."
+        },
+        "network_and_capabilities": {
+          "claim": "The record allows no network use and lists no capability.",
+          "evidence": "Field 11 of the EPF1.",
+          "limits": "This does not describe the Principal's operation grants."
+        },
+        "deterministic_budgets": {
+          "claim": "The ceilings below were chosen from 5 preliminary runs on each release host, taking the higher of the two rows.",
+          "evidence": "The budget definitions page and the run records.",
+          "limits": "cpu_fuel is only a recorded value; host_calls stands for 0, which is not counted."
+        }
+      },
+      "replay-air-gapped": {
+        "execution_mode": {
+          "claim": "Air-Gapped mode: RecordedReplay under the one replay-v1 record.",
+          "evidence": null,
+          "limits": "replay-v1 is not usable for Fork or Decision Preview."
+        },
+        "workload": {
+          "claim": "Two actions and two signals on one Timeline, one signed export of the Principal's own data, and one recorded Replay of that Timeline.",
+          "evidence": "scripts/epf1_budgets/replay.json and its preliminary runs.",
+          "limits": "No longer Timeline is claimed."
+        },
+        "scheduler_driver_tick_order": {
+          "claim": "Replay folds committed history only. No Driver runs.",
+          "evidence": "Fields 7 and 8 of the EPF1.",
+          "limits": "No Event is added to the replayed Timeline; the Replay's request and result are recorded as Events of their own."
+        },
+        "schema_upcaster_artifact_rules": {
+          "claim": "Recorded world.action.v1 and society.signal Events are folded without upcasting. No upcaster is installed.",
+          "evidence": "Fields 9 and 10 of the EPF1.",
+          "limits": "An Event type outside this list is not claimed to replay."
+        },
+        "numeric_policy": {
+          "claim": "Replay computes the Timeline's result again from the recorded Events and compares it with the result stored in the export.",
+          "evidence": "Field 6 of the EPF1 and the verified-exact outcome of the preliminary runs.",
+          "limits": "No Driver or provider is run again."
+        },
+        "network_and_capabilities": {
+          "claim": "The record allows no network use and lists no capability.",
+          "evidence": "Field 11 of the EPF1; the Air-Gapped unit (PrivateNetwork=yes) and the loopback-only check at start.",
+          "limits": "This does not describe the Principal's operation grants."
+        },
+        "deterministic_budgets": {
+          "claim": "The ceilings below were chosen from 5 preliminary runs on each release host, taking the higher of the two rows.",
+          "evidence": "The budget definitions page and the run records.",
+          "limits": "cpu_fuel is only a recorded value; host_calls stands for 0, which is not counted."
+        }
+      },
+      "deterministic-local": {
+        "execution_mode": {
+          "claim": "Local mode, row 5, paired with deterministic-air-gapped-v1.",
+          "evidence": null,
+          "limits": "Equality between the two hosts is a pass condition of the qualification run, not a result in this dossier."
+        },
+        "workload": {
+          "claim": "One Fork of 120 Ticks and one ensemble of 2 members of 120 Ticks from one Decision Preview, on a room of one person and one society participant.",
+          "evidence": "scripts/epf1_budgets/deterministic.json and its preliminary runs.",
+          "limits": "No longer horizon or larger ensemble is claimed."
+        },
+        "scheduler_driver_tick_order": {
+          "claim": "Each Fork Tick runs society-area-a-driver, society-area-b-driver and society-area-c-driver, in that order.",
+          "evidence": "Field 7 of the EPF1, compared with the source constant by `check_release_table_tree.py` before the build and by the Gateway at installation; counterfactual_routes/tests/society.rs compares the constant with the Plugin order of the Fork registry.",
+          "limits": "No factual Driver pass runs, and no other Driver is composed."
+        },
+        "schema_upcaster_artifact_rules": {
+          "claim": "The areas write society.signal.area_a, society.signal.area_b and society.signal.area_c over a prefix holding world.action.v1. No upcaster is installed.",
+          "evidence": "Fields 9 and 10 of the EPF1, with its typed entries.",
+          "limits": "Only the Plugin Event schemas are listed; the engine's own records, such as counterfactual.checkpoint, are not."
+        },
+        "numeric_policy": {
+          "claim": "IEEE 754 binary32 and binary64, round to nearest, ties to even; a fused multiply-add only where the source calls mul_add; no compiler contraction; NaN and infinity refused.",
+          "evidence": "Field 6 of the EPF1; the pinned toolchain and reviewed source.",
+          "limits": "Claimed for this program on x86_64 only."
+        },
+        "network_and_capabilities": {
+          "claim": "The record allows no network use and lists no capability.",
+          "evidence": "Field 11 of the EPF1; the serve unit.",
+          "limits": "This does not describe the Principal's operation grants."
+        },
+        "deterministic_budgets": {
+          "claim": "The ceilings below were chosen from 5 preliminary runs on each release host, taking the higher of the two rows; unknown edges take the full suffix from the cut.",
+          "evidence": "The budget definitions page and the run records.",
+          "limits": "cpu_fuel is only a recorded value; simulation_time_ns follows from the Ticks and is not measured. Final runs must give equal host_calls, event_count, execution_steps and simulation_time_ns in every run on both hosts; this dossier holds no result."
+        }
+      },
+      "deterministic-air-gapped": {
+        "execution_mode": {
+          "claim": "Air-Gapped mode, row 6, paired with deterministic-local-v1.",
+          "evidence": null,
+          "limits": "Equality between the two hosts is a pass condition of the qualification run, not a result in this dossier."
+        },
+        "workload": {
+          "claim": "One Fork of 120 Ticks and one ensemble of 2 members of 120 Ticks from one Decision Preview, on a room of one person and one society participant.",
+          "evidence": "scripts/epf1_budgets/deterministic.json and its preliminary runs.",
+          "limits": "No longer horizon or larger ensemble is claimed."
+        },
+        "scheduler_driver_tick_order": {
+          "claim": "Each Fork Tick runs society-area-a-driver, society-area-b-driver and society-area-c-driver, in that order.",
+          "evidence": "Field 7 of the EPF1, compared with the source constant by `check_release_table_tree.py` before the build and by the Gateway at installation; counterfactual_routes/tests/society.rs compares the constant with the Plugin order of the Fork registry.",
+          "limits": "No factual Driver pass runs, and no other Driver is composed."
+        },
+        "schema_upcaster_artifact_rules": {
+          "claim": "The areas write society.signal.area_a, society.signal.area_b and society.signal.area_c over a prefix holding world.action.v1. No upcaster is installed.",
+          "evidence": "Fields 9 and 10 of the EPF1, with its typed entries.",
+          "limits": "Only the Plugin Event schemas are listed; the engine's own records, such as counterfactual.checkpoint, are not."
+        },
+        "numeric_policy": {
+          "claim": "IEEE 754 binary32 and binary64, round to nearest, ties to even; a fused multiply-add only where the source calls mul_add; no compiler contraction; NaN and infinity refused.",
+          "evidence": "Field 6 of the EPF1; the pinned toolchain and reviewed source.",
+          "limits": "Claimed for this program on x86_64 only."
+        },
+        "network_and_capabilities": {
+          "claim": "The record allows no network use and lists no capability.",
+          "evidence": "Field 11 of the EPF1; the Air-Gapped serve unit.",
+          "limits": "This does not describe the Principal's operation grants."
+        },
+        "deterministic_budgets": {
+          "claim": "The ceilings below were chosen from 5 preliminary runs on each release host, taking the higher of the two rows; unknown edges take the full suffix from the cut.",
+          "evidence": "The budget definitions page and the run records.",
+          "limits": "cpu_fuel is only a recorded value; simulation_time_ns follows from the Ticks and is not measured. Final runs must give equal host_calls, event_count, execution_steps and simulation_time_ns in every run on both hosts; this dossier holds no result."
+        }
+      }
+    }
+  },
+  "air_gapped": {
+    "clock_source": null,
+    "tps1_renewal": "The operator puts a signed successor TPS1 from the bundle at /var/lib/pigloros/trust-policy-successor.tps1, runs piglor-gateway-trust-policy-advance.service and restarts the Gateway. There is no network renewal.",
+    "client_arrangement": "Clients join the Gateway's network namespace: a client unit with `JoinsNamespaceOf=` and `PrivateNetwork=yes`, or a launch inside the namespace with `nsenter`. A browser in a user session cannot join it."
+  },
+  "parity_suite": {
+    "source_path": null,
+    "expected_path": null,
+    "replay_cases": null
+  },
+  "budgets_page": {
+    "wiki_version": 5,
+    "sha256": null
+  }
+}

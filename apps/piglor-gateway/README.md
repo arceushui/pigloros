@@ -1447,11 +1447,14 @@ from the reviewed source tree, so it refuses, by name, any value that is missing
 with another input or with the tree, and a refused run leaves no directory. The same inputs give
 the same bytes. All inputs are public; it reads no private key. It needs Python 3.11 or newer.
 
-1. The reviewed profile values and claim texts are `deploy/release-table/claims.json` of the
-   reviewed commit; `python3 scripts/make_release_table.py template` prints its shape. Claims that
-   hold for all six rows are under `claims.shared`, and each row states the others under
-   `claims.rows`. A `null`, a `TBD` or a stand-in value is refused. The repository holds no such
-   file until the release's strings are approved.
+1. The reviewed profile values and claim texts are
+   [`deploy/release-table/claims.json`](../../deploy/release-table/claims.json) of the reviewed
+   commit; `python3 scripts/make_release_table.py template` prints its shape. Claims that hold for
+   all six rows are under `claims.shared`, and each row states the others under `claims.rows`. A
+   `null`, a `TBD` or a stand-in value is refused. These values are still `null`, so `generate`
+   names them and writes nothing until a reviewed change states them: `air_gapped.clock_source`,
+   `budgets_page.sha256`, the three `parity_suite` values, and the `execution_mode` evidence of the
+   Replay and deterministic rows, which names the parity suite.
 2. On each host, with the final unit and drop-ins installed, collect its facts. The hosts are the
    release VMs; the accepted texts do not approve bare hardware yet, though the script also runs
    there. It uses the Python standard library only, so it can be copied to the host alone. It
