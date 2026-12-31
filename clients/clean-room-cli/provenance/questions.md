@@ -8,7 +8,7 @@
    the contract wins for this one check, so the client carries its own BLAKE3
    (`pigloros_client/blake3.py`). Every other digest stays opaque.
 2. **Test data for the export digests.** README says the manifest is hashed under
-   `PiglorOS.GatewayExportManifest.v1` and each other member under
+   `PiglorOS.GatewayExportManifest.v2` and each other member under
    `PiglorOS.GatewayExportMember.v1`, but the export examples hold placeholder digests
    (`6060...`), and `export-member-bytes` does not match its listing. Neither construction could be
    checked against a real value, and `export save` now depends on both: if the client reads them
@@ -49,3 +49,29 @@
     request open, while "Erasure" says nothing is requested under `erasure-admissions-closed`.
     *Assumed:* the specific statement wins on a first send, also for `erasure-repeat-required`
     ("without reading the body or recording anything"). Other 503s stay unknown.
+15. **Checking the manifest signature.** The `manifest_signature` carries its own `public_key`, and
+    nothing says how a client learns that the key is the host's. "Role-bound" Ed25519 is not
+    defined here either, and Python's standard library has no Ed25519. *Assumed:* the client saves
+    `signature.json` and does not verify it, and says so.
+16. **The exact form of `signature.json`.** README "Client cache" rule 2 names the file, not its
+    encoding, and the later paragraph on saved exports in the same section does not mention it or
+    the `members/` folder. *Assumed:* rule 2's layout; the file is the `manifest_signature` object
+    as JSON. An unsigned export has no such file.
+17. **Which Timeline is in an export?** `createReplay` needs the `timeline_id` of an `events`
+    member, but an export lists only each member's `ref` (a digest); nothing in the `Export` maps
+    it to a Timeline. *Assumed:* the person names one of their Timelines; a wrong one is `404`.
+18. **Where the Replay's id is.** The `replay-admitted` receipt's `request_id` differs from the id
+    in `operation_url`, while for a Fork they are the same and "From start to finish" reads
+    `request_id`. *Assumed:* a Replay's id comes from `operation_url`, as "Resources" says.
+19. **`createReplay` and retrying.** README "Idempotency" lists the served keyed routes without
+    `POST /v1/replays`; `openapi.json` requires the key. *Assumed:* it is keyed and retried like
+    the others.
+20. **A "compatible" change that was not.** The manifest domain moved from `v1` to `v2`,
+    `timeline_id` became required in `CreateReplayRequest`, and `export_id` and `timeline_id` in
+    `Replay`. The Draft Replay may change; the domain change breaks every v1 client that saved
+    exports, and rule 5 does not allow it. *Assumed:* only the new form is supported.
+21. **The same kind of change again.** `CreateReplayRequest.minimum_replay_claim` went from a
+    reference to `ReplayClaim` to its own list of four values. It narrows a request and changes a
+    keyword, which README "Compatibility" rule 5 does not allow within v1. It changes nothing in
+    practice if `incompatible-profile` was always refused, as the description says. *Assumed:* only
+    the new list is valid.

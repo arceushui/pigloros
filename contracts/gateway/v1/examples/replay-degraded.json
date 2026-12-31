@@ -1,5 +1,5 @@
 {
-  "name": "draft-replay-degraded",
+  "name": "replay-degraded",
   "operation_id": "getReplay",
   "request": {
     "path": {
@@ -13,7 +13,7 @@
     "body": {
       "schema_id": "urn:pigloros:gateway:v1:schema:replay",
       "id": "01JC0GATEWAYW90REP1AY00001",
-      "generation": 4,
+      "generation": 2,
       "provenance": {
         "digest": "0303030303030303030303030303030303030303030303030303030303030303",
         "origin": "host-derived"
@@ -27,8 +27,9 @@
       },
       "execution_profile": {
         "profile_kind": "epf1",
-        "state": "unavailable",
-        "reason": "not-installed"
+        "state": "installed",
+        "profile_id": "replay-v1",
+        "profile_digest": "0101010101010101010101010101010101010101010101010101010101010101"
       },
       "availability": {
         "state": "available",
@@ -36,12 +37,14 @@
       },
       "state": "degraded",
       "manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
-      "reproducibility_class": "profile-recomputation",
+      "reproducibility_class": "recorded-replay",
       "verification_outcome": "verified-exact",
       "replay_claim": "exact-authoritative-with-redacted-views",
       "divergence_report_digest": null,
       "result_digest": "1111111111111111111111111111111111111111111111111111111111111111",
-      "failure": null
+      "failure": null,
+      "export_id": "01JC0GATEWAYW90EXP0RT00001",
+      "timeline_id": "01JC0GATEWAYF1XTVRET1ME000"
     }
   }
 }

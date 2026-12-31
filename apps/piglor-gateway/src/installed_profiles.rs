@@ -29,7 +29,7 @@ use pos_store::trust_policy_registry::{
 };
 
 use crate::{
-    decision_preview::{InstalledEpf1V1, InstalledProfilesV1},
+    decision_preview::{InstalledEpf1V1, InstalledProfilesV1, ReplayReleaseV1, ReplayTrustV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeProfileIdV1},
     Gateway,
 };
@@ -59,6 +59,24 @@ pub(crate) enum InstallErrorV1 {
     /// The current trust policy refused the tuple.
     #[error("{0} is not installed: the trust policy refused it: {1:?}")]
     Refused(&'static str, TrustPolicyRegistryErrorV1),
+}
+
+/// Whether `error` refused the Replay tuple without saying anything lasting of
+/// it: the trust state did not let the policy be asked.
+fn defers_replay(error: &InstallErrorV1) -> bool {
+    use TrustPolicyRegistryErrorV1 as Refusal;
+    matches!(
+        error,
+        InstallErrorV1::Refused(profile_id, refusal)
+            if *profile_id == ExecutionProfileRowV1::ReplayLocal.profile_id()
+                && !matches!(
+                    refusal,
+                    Refusal::Revoked
+                        | Refusal::UnsupportedRoot
+                        | Refusal::UnsupportedVersion
+                        | Refusal::InvalidEpf1
+                )
+    )
 }
 
 /// One tuple's exact EPF1 bytes, reviewed source tree and signing claims.
@@ -152,6 +170,14 @@ const fn live_row(scope: DeploymentScopeV1) -> ExecutionProfileRowV1 {
     match scope {
         DeploymentScopeV1::Local => ExecutionProfileRowV1::LiveLocal,
         DeploymentScopeV1::AirGapped => ExecutionProfileRowV1::LiveAirGapped,
+    }
+}
+
+/// The Replay row of `scope`.
+const fn replay_row(scope: DeploymentScopeV1) -> ExecutionProfileRowV1 {
+    match scope {
+        DeploymentScopeV1::Local => ExecutionProfileRowV1::ReplayLocal,
+        DeploymentScopeV1::AirGapped => ExecutionProfileRowV1::ReplayAirGapped,
     }
 }
 
@@ -293,6 +319,29 @@ fn replay_answer(
         })
 }
 
+/// What the trust policy current at `now` says when no installed Replay row
+/// answers; `None` when the trust state gives no answer.
+///
+/// A policy that already revoked the release's Replay tuple `claim` at startup
+/// kept it from being installed, so it is checked here all the same. With
+/// `retry_if_admitted`, a policy that admits the tuple gives no answer instead
+/// of saying it is not installed.
+fn uninstalled_replay_trust(
+    registry: &DeploymentTrustPolicyRegistryV1,
+    claim: Option<&ClaimV1>,
+    retry_if_admitted: bool,
+    now: SystemTime,
+) -> Option<ReplayTrustV1> {
+    let requests: Vec<_> = claim.into_iter().map(ClaimV1::request).collect();
+    registry.verify_current_epf1s(&requests, now).ok().and_then(
+        |(current, verdicts)| match verdicts.first() {
+            Some(Err(TrustPolicyRegistryErrorV1::Revoked)) => Some(ReplayTrustV1::Revoked),
+            Some(Ok(_)) if retry_if_admitted => None,
+            _ => Some(ReplayTrustV1::NotInstalled(Some(current.bytes().to_vec()))),
+        },
+    )
+}
+
 /// The installed profiles of one deployment scope, over the one trust state
 /// registry instance of the process.
 pub(crate) struct DeploymentProfilesV1 {
@@ -300,6 +349,12 @@ pub(crate) struct DeploymentProfilesV1 {
     /// Only [`install`] makes an entry.
     installed: Vec<InstalledRowV1>,
     live: Option<ClaimV1>,
+    /// The release's Replay tuple of the scope, installed or not.
+    replay: Option<ClaimV1>,
+    /// Whether startup could not check that tuple; see [`defers_replay`].
+    replay_deferred: bool,
+    /// The operator key of that tuple's release anchor.
+    operator_key: Option<[u8; 32]>,
 }
 
 impl DeploymentProfilesV1 {
@@ -341,15 +396,17 @@ impl DeploymentProfilesV1 {
             .filter_map(|row| tuple_of(table, row).map(|tuple| (row, tuple)))
             .map(|(row, tuple)| install(&mut registry, current_tps1, (table, closure), row, tuple))
             .partition(Result::is_ok);
+        let refused: Vec<_> = failed.into_iter().filter_map(Result::err).collect();
+        let replay = tuple_of(table, replay_row(scope));
         let profiles = Self {
             registry: Mutex::new(registry),
             installed: passed.into_iter().flatten().collect(),
             live: tuple_of(table, live).map(ClaimV1::of),
+            replay: replay.map(ClaimV1::of),
+            replay_deferred: refused.iter().any(defers_replay),
+            operator_key: replay.map(|tuple| tuple.operator_public_key),
         };
-        (
-            profiles,
-            failed.into_iter().filter_map(Result::err).collect(),
-        )
+        (profiles, refused)
     }
 
     /// Check `requests` against one read of the current trust policy, holding
@@ -391,22 +448,64 @@ impl DeploymentProfilesV1 {
 }
 
 impl DeploymentProfilesV1 {
-    /// The answer of the installed Replay row under the trust policy current
-    /// at `now`, with the policy before it from the same read of the store.
-    fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
-        let (_, claim, _) = self
-            .installed
-            .iter()
-            .find(|(row, ..)| is_replay_row(*row))?;
+    /// What the trust policy current at `now` says of the installed Replay
+    /// row, with the policy before it from the same read of the store; `None`
+    /// when the trust state gives no answer.
+    fn replay_trust_at(&self, now: SystemTime) -> Option<ReplayTrustV1> {
+        use TrustPolicyRegistryErrorV1 as Refusal;
+        let row = self.installed.iter().find(|(row, ..)| is_replay_row(*row));
         let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        registry
-            .verify_current_epf1_with_previous_epoch(claim.request(), now)
-            .ok()
-            .and_then(|(current, epoch)| replay_answer(claim, &current, epoch))
+        let checked = row.map(|(_, claim, _)| {
+            registry
+                .verify_current_epf1_with_previous_epoch(claim.request(), now)
+                .map(|(current, epoch)| replay_answer(claim, &current, epoch))
+        });
+        match checked {
+            Some(Ok(answer)) => answer
+                .zip(self.operator_key)
+                .map(|(release, operator_key)| {
+                    ReplayTrustV1::Installed(ReplayReleaseV1 {
+                        release,
+                        operator_key,
+                    })
+                }),
+            Some(Err(Refusal::Revoked)) => Some(ReplayTrustV1::Revoked),
+            None
+            | Some(Err(
+                Refusal::UnsupportedRoot | Refusal::UnsupportedVersion | Refusal::InvalidEpf1,
+            )) => self.replay_trust_without_row(&registry, row.is_some(), now),
+            Some(Err(_)) => None,
+        }
+    }
+
+    /// What the trust policy says of the Replay tuple once no installed row
+    /// answers.
+    ///
+    /// An admitted answer is a retry when nothing installs the tuple before a
+    /// restart, and when the installed row was `refused` by the read before
+    /// this one: a successor was installed between the two.
+    fn replay_trust_without_row(
+        &self,
+        registry: &DeploymentTrustPolicyRegistryV1,
+        refused: bool,
+        now: SystemTime,
+    ) -> Option<ReplayTrustV1> {
+        let retry = self.replay_deferred || refused;
+        uninstalled_replay_trust(registry, self.replay.as_ref(), retry, now)
+    }
+
+    /// The answer of the installed Replay row, when it is admitted at `now`.
+    fn replay_release_at(&self, now: SystemTime) -> Option<ExportReplayReleaseV1> {
+        self.replay_trust_at(now)
+            .and_then(ReplayTrustV1::into_release)
     }
 }
 
 impl InstalledProfilesV1 for DeploymentProfilesV1 {
+    fn replay_trust(&self) -> Option<ReplayTrustV1> {
+        self.replay_trust_at(SystemTime::now())
+    }
+
     fn replay_release(&self) -> Option<ExportReplayReleaseV1> {
         self.replay_release_at(SystemTime::now())
     }
@@ -414,6 +513,37 @@ impl InstalledProfilesV1 for DeploymentProfilesV1 {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
         self.installed_at(profile_id, SystemTime::now())
     }
+}
+
+/// The port of a release whose trust state did not open.
+///
+/// It installs nothing and gives a Replay no answer, so a waiting Replay is
+/// repeated instead of finding its profile absent.
+struct UnopenedTrustV1;
+
+impl InstalledProfilesV1 for UnopenedTrustV1 {
+    fn installed_epf1(&self, _profile_id: &str) -> Option<InstalledEpf1V1> {
+        None
+    }
+
+    fn replay_trust(&self) -> Option<ReplayTrustV1> {
+        None
+    }
+}
+
+/// The port of `profiles`, or without them that of an unopened trust state
+/// when the release holds a Replay tuple, `has_replay`, for the scope.
+fn installed_port(
+    profiles: Option<DeploymentProfilesV1>,
+    refused: &[InstallErrorV1],
+    has_replay: bool,
+) -> Option<Arc<dyn InstalledProfilesV1>> {
+    profiles
+        .map(|profiles| Arc::new(profiles) as Arc<dyn InstalledProfilesV1>)
+        .or_else(|| {
+            (has_replay && matches!(refused, [InstallErrorV1::TrustState(_)]))
+                .then(|| Arc::new(UnopenedTrustV1) as Arc<dyn InstalledProfilesV1>)
+        })
 }
 
 /// Write each refusal to `log`; a failed write changes nothing.
@@ -446,8 +576,8 @@ impl Gateway {
     ) -> Self {
         let (profiles, refused) = DeploymentProfilesV1::compose(table, trust_state, scope, closure);
         report(&mut io::stderr().lock(), &refused);
-        self.decision_previews.installed =
-            profiles.map(|profiles| Arc::new(profiles) as Arc<dyn InstalledProfilesV1>);
+        let has_replay = tuple_of(table, replay_row(scope)).is_some();
+        self.decision_previews.installed = installed_port(profiles, &refused, has_replay);
         self
     }
 }

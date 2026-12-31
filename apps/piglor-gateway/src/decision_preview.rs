@@ -192,6 +192,39 @@ pub(crate) type GatePlanValuesV1 = ();
 /// the same read, the snapshot of that read and the EPF1's plan values.
 pub(crate) type InstalledEpf1V1 = (String, [u8; 32], bool, GateSnapshotV1, GatePlanValuesV1);
 
+/// What the installed release gives a Replay, read off the async runtime.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayReleaseV1 {
+    pub(crate) release: ExportReplayReleaseV1,
+    /// The release anchor's operator key, which signs the trust policy.
+    pub(crate) operator_key: [u8; 32],
+}
+
+/// What one read of the current trust policy says of the Replay profile.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(crate) enum ReplayTrustV1 {
+    /// The installed Replay profile, which the policy admits.
+    Installed(ReplayReleaseV1),
+    /// No Replay profile is installed, or the policy no longer supports it,
+    /// with the current TPS1 bytes when there is a trust state.
+    NotInstalled(Option<Vec<u8>>),
+    /// The policy revokes the release's Replay profile or its signing key.
+    Revoked,
+}
+
+#[cfg(target_os = "linux")]
+impl ReplayTrustV1 {
+    /// The admitted release, when the Replay profile is installed.
+    pub(crate) fn into_release(self) -> Option<ExportReplayReleaseV1> {
+        match self {
+            Self::Installed(installed) => Some(installed.release),
+            _ => None,
+        }
+    }
+}
+
 /// The installed-profile port of ADR-140 P31.
 ///
 /// [`crate::installed_profiles`] implements it over the release table. A
@@ -211,9 +244,32 @@ pub(crate) trait InstalledProfilesV1: Send + Sync {
     fn replay_release(&self) -> Option<ExportReplayReleaseV1> {
         None
     }
+
+    /// What the current trust policy says of the Replay profile, or `None`
+    /// when the trust state can't be read or isn't valid now.
+    ///
+    /// It reads the trust state store, as [`Self::installed_epf1`] does.
+    #[cfg(target_os = "linux")]
+    fn replay_trust(&self) -> Option<ReplayTrustV1> {
+        Some(ReplayTrustV1::NotInstalled(None))
+    }
 }
 
 impl crate::Gateway {
+    /// What a Replay takes from the installed release, or `None` when the
+    /// trust state can't be read.
+    ///
+    /// It reads the trust state store, so it must not run on the async runtime.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay_trust_now(&self) -> Option<ReplayTrustV1> {
+        self.decision_previews
+            .installed
+            .as_ref()
+            .map_or(Some(ReplayTrustV1::NotInstalled(None)), |profiles| {
+                profiles.replay_trust()
+            })
+    }
+
     /// What the installed release answers for a replayable export.
     ///
     /// That is its Replay profile, the current trust policy and the one before

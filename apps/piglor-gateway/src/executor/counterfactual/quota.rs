@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ulid::Ulid;
 
-use super::records::ClaimRecordV1;
+use super::records::{replay::ReplayClaimRecordV1, ClaimRecordV1};
 
 const WINDOW: Duration = Duration::from_mins(1);
 
@@ -212,6 +212,22 @@ impl CounterfactualQuotaV1 {
             record.principal_id,
             record.actor_entity_id,
             open,
+        )
+    }
+
+    /// Record a stored Replay claim at startup, which counts as one running
+    /// member until its marker; false and no change for a known id.
+    pub(crate) fn restore_replay(
+        &mut self,
+        claim_event_id: Ulid,
+        record: &ReplayClaimRecordV1,
+        terminal: bool,
+    ) -> bool {
+        self.insert(
+            claim_event_id,
+            record.principal_id,
+            record.actor_entity_id,
+            u64::from(!terminal),
         )
     }
 

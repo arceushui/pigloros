@@ -225,7 +225,8 @@ class Run:
                     raise  # not a plain refusal: the outcome is open
                 self.out.emit("createFork", None, simulated=True, compact=True, step=step, ok=False,
                               problem=e.as_dict(), notes=notes + [
-                                  "The Fork was refused (the release composition refuses every one). "
+                                  "The Fork was refused: see the problem (incompatible-profile usually means "
+                                  "the Gateway is not set up to run Forks). "
                                   "Skipping the Forks and finishing; the walkthrough counts as failed."])
                 self.record(step, "refused")
                 break
