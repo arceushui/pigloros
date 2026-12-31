@@ -1,6 +1,6 @@
 //! The segment a factual commit belongs to, and the boundary it writes.
 //!
-//! Both pipeline adapters read their open segment into [`OpenSegmentV1`], and
+//! Both pipeline adapters read their open segment into `OpenSegmentV1`, and
 //! the plan here derives from it whether the next committing Tick opens a
 //! segment (check (xii)), the seal and frontier of that boundary, and the
 //! Tick's record-chain digest.
