@@ -50,6 +50,7 @@ use crate::{
     host_timelines::ResultsRootsV1,
     local_erasure_composition::{LocalErasureDriverTaskV1, LocalErasureStartV1},
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
+    projection::MAX_PROJECTION_FOLD_TIME,
     replay::worker::GatewayReplayHandlerV1,
     telemetry::{TaskStateV1, TaskV1, TelemetryV1},
     Gateway, GatewayAuthorization,
@@ -83,6 +84,8 @@ pub(crate) struct CounterfactualStateV1 {
     member_inputs: Arc<dyn MemberInputsPortV1>,
     /// How preview evidence is read.
     pub(crate) evidence: crate::preview_evidence::EvidenceSettingsV1,
+    /// The most time the observation check of a request's measures takes.
+    pub(crate) measure_time: Duration,
 }
 
 impl Default for CounterfactualStateV1 {
@@ -98,6 +101,7 @@ impl Default for CounterfactualStateV1 {
             registries: Arc::new(UninstalledMemberPortsV1),
             member_inputs: Arc::new(UninstalledMemberPortsV1),
             evidence: crate::preview_evidence::EvidenceSettingsV1::default(),
+            measure_time: MAX_PROJECTION_FOLD_TIME,
         }
     }
 }
@@ -246,6 +250,15 @@ impl Gateway {
     ) -> Self {
         self.counterfactual.installed = installed;
         self.counterfactual.composed = Arc::new(AtomicBool::new(composed));
+        self
+    }
+
+    /// This Gateway whose measure observation check takes at most `time`.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_measure_time_for_test(mut self, time: Duration) -> Self {
+        self.counterfactual.measure_time = time;
         self
     }
 

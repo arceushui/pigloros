@@ -1,14 +1,23 @@
 //! The served result of a society ensemble that ran, and the admission of its
 //! measures.
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
-use serde_json::json;
+use pos_core::TimelineId;
+use pos_plugin_society::AREA_A_INTERVENTION_FIELD;
+use serde_json::{json, Value};
 
 use super::lab::{
-    ensemble_request, lab, list, measure_body, profile_of, LabV1, PlanV1, TestResult, OPERATIONS,
+    app_of, ensemble_request, lab, list, measure_body, on_host, profile_of, refusal_on, refused,
+    stored_claim, LabV1, PlanV1, TestResult, OPERATIONS,
 };
 use crate::{
-    executor::decision_preview::tests::actor, mode_profile::GatewayModeProfileIdV1,
+    decision_preview::tests::send,
+    executor::{
+        counterfactual::claim_records::read_member_results, decision_preview::tests::actor,
+    },
+    mode_profile::GatewayModeProfileIdV1,
     GatewayOperationV1,
 };
 
@@ -134,7 +143,7 @@ async fn measures_need_the_world_actions_of_the_parent() -> TestResult {
     let lab = result_lab(false, 2).await?;
     let refused = measuring(&lab).await?;
     assert!(refused.contains("AuthorizationDenied"), "{refused}");
-    let (status, ..) = super::lab::refusal_on(&lab.app, "/v1/ensembles/no/result").await?;
+    let (status, ..) = refusal_on(&lab.app, "/v1/ensembles/no/result").await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     Ok(())
 }
@@ -162,5 +171,91 @@ async fn measured_values_come_from_each_member_fork() -> TestResult {
         assert_eq!(value["observed_in_horizon_tick"], false, "{value}");
     }
     assert_eq!(list(&result["conditions"]).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_served_result_holds_a_member_result_digest() -> TestResult {
+    let lab = result_lab(true, 2).await?;
+    let claim = stored_claim(&lab.gateway, lab.ensemble_id).await?;
+    let results = on_host(&lab.gateway, move |host| {
+        read_member_results(host, claim.claim_ref()).map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let served = lab.read(&result_uri(&lab)).await?.to_string();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        let digest = result.cfr1_digest.ok_or("a complete member has a digest")?;
+        let hex = blake3::Hash::from_bytes(digest).to_hex();
+        assert!(!served.contains(hex.as_str()), "{served}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erased_actor_serves_no_result() -> TestResult {
+    let lab = result_lab(true, 2).await?;
+    lab.read(&result_uri(&lab)).await?;
+    let claim = stored_claim(&lab.gateway, lab.ensemble_id).await?;
+    let root = TimelineId::from_ulid(claim.record.request_content_ref.timeline_id);
+    on_host(&lab.gateway, move |host| {
+        host.freeze_timeline_for_test(root);
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        refusal_on(&lab.app, &result_uri(&lab)).await?,
+        refused(StatusCode::GONE, "deleted", false)
+    );
+    Ok(())
+}
+
+/// The body of an ensemble request of the lab that measures the society.
+fn measured_body(lab: &LabV1) -> Value {
+    let condition = |name: &str, value_micro: i64| {
+        let item = json!({
+            "ordinal": 0,
+            "effective_tick": 1,
+            "target_entity_id": lab.society.inner().to_string(),
+            "field": AREA_A_INTERVENTION_FIELD,
+            "operation": "set",
+            "value_micro": value_micro,
+        });
+        json!({"label": "member", "condition": name, "interventions": [item]})
+    };
+    json!({
+        "parent_cut": {"timeline_id": lab.parent.to_string(), "seq": 2},
+        "horizon_ticks": PlanV1::default().horizon,
+        "profile_id": profile_of(GatewayModeProfileIdV1::Local),
+        "conditions": [condition("ordinary", 500_000), condition("adversarial", -500_000)],
+        "measures": [{
+            "state_schema_id": "world.body.v1",
+            "entity_id": lab.society.inner().to_string(),
+            "field": "pos_x",
+        }],
+    })
+}
+
+#[tokio::test]
+async fn a_measure_check_over_its_time_is_a_gateway_timeout() -> TestResult {
+    let mut operations = OPERATIONS.to_vec();
+    operations.push(GatewayOperationV1::SUBMIT_WORLD_ACTION);
+    let lab = lab(PlanV1 {
+        operations,
+        run: None,
+        measured: true,
+        ..PlanV1::default()
+    })
+    .await?;
+    let create = format!("/v1/decision-previews/{}/ensembles", lab.preview_id);
+    let slow = app_of(lab.gateway.clone().with_measure_time_for_test(Duration::ZERO));
+    let body = measured_body(&lab);
+    let (status, answer) = send(&slow, "POST", &create, Some("late"), Some(&body)).await?;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    assert_eq!(answer["code"], "temporarily-unavailable");
+    assert_eq!(answer["retryable"], true);
+    // With its time, the same request is admitted.
+    let (status, answer) = send(&lab.app, "POST", &create, Some("late"), Some(&body)).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     Ok(())
 }

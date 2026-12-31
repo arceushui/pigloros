@@ -85,6 +85,20 @@ const fn core_fault(error: &CoreError) -> FaultV1 {
     }
 }
 
+/// What a store command on a Fork answered.
+type ForkRanV1<R, E> = Result<Option<Result<Result<R, E>, WriteRefusalV1>>, StoreExecutorError>;
+
+/// The receipt a store command read, or what its failure asks for.
+fn receipt_of<R, E>(ran: ForkRanV1<R, E>) -> Result<R, FaultV1> {
+    match ran {
+        Ok(Some(Ok(Ok(receipt)))) => Ok(receipt),
+        Ok(Some(Err(WriteRefusalV1::Erased))) => Err(FaultV1::Stop(ReadStopV1::Erased)),
+        Ok(Some(Err(WriteRefusalV1::Stale))) => Err(FaultV1::Stop(ReadStopV1::Stale)),
+        Err(error) => Err(fault_of(&error)),
+        Ok(_) => Err(FaultV1::Repeat),
+    }
+}
+
 /// Where a member's horizon Tick is on its Fork.
 #[derive(Clone, Copy, Debug)]
 struct ForkTicksV1 {
@@ -312,14 +326,10 @@ impl Gateway {
                     on_fork(host, child, |ports| ports.committed_generation_receipt(at))
                 })
                 .await;
-            let fault = match ran {
-                Ok(Some(Ok(Ok(receipt)))) => break receipt,
-                Ok(Some(Err(WriteRefusalV1::Erased))) => FaultV1::Stop(ReadStopV1::Erased),
-                Ok(Some(Err(WriteRefusalV1::Stale))) => FaultV1::Stop(ReadStopV1::Stale),
-                Err(error) => fault_of(&error),
-                Ok(_) => FaultV1::Repeat,
-            };
-            self.repeats_read(fault, &mut repeats).await?;
+            match receipt_of(ran) {
+                Ok(receipt) => break receipt,
+                Err(fault) => self.repeats_read(fault, &mut repeats).await?,
+            }
         };
         head.zip(receipt)
             .map(|((head, _), receipt)| ForkTicksV1 {

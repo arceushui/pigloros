@@ -706,6 +706,7 @@ impl Gateway {
         let cut = request.parent_cut();
         let budgets = ProjectionBudgetsV1 {
             bytes: usize::MAX,
+            time: self.counterfactual.measure_time,
             ..ProjectionBudgetsV1::default()
         };
         let unobserved = self

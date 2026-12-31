@@ -5,7 +5,7 @@ use pos_core::{CanonicalBytes, EventId, Hash, Kind, SchemaVersion, WallTime};
 use super::*;
 use crate::{
     decision_preview::tests::{served_with, Served},
-    projection::tests::{observation, observation_at, root_holding},
+    projection::tests::{freeze, observation, observation_at, root_holding},
     simulated_action::ReleaseActionCatalogueV1,
 };
 
@@ -98,6 +98,52 @@ fn a_failed_call_repeats_probes_or_stops() {
     ] {
         assert_eq!(fault_of(&StoreExecutorError::Store(error)), fault);
     }
+}
+
+#[test]
+fn a_receipt_read_stops_on_erasure_and_staleness_and_repeats_the_rest() {
+    let cases: [(ForkRanV1<u8, u8>, Result<u8, FaultV1>); 7] = [
+        (Ok(Some(Ok(Ok(7)))), Ok(7)),
+        (
+            Ok(Some(Err(WriteRefusalV1::Erased))),
+            Err(FaultV1::Stop(ReadStopV1::Erased)),
+        ),
+        (
+            Ok(Some(Err(WriteRefusalV1::Stale))),
+            Err(FaultV1::Stop(ReadStopV1::Stale)),
+        ),
+        (
+            Err(StoreExecutorError::Closed),
+            Err(FaultV1::Stop(ReadStopV1::Held)),
+        ),
+        (Ok(Some(Err(WriteRefusalV1::Refused))), Err(FaultV1::Repeat)),
+        (Ok(Some(Ok(Err(1)))), Err(FaultV1::Repeat)),
+        (Ok(None), Err(FaultV1::Repeat)),
+    ];
+    for (ran, answer) in cases {
+        assert_eq!(receipt_of(ran), answer);
+    }
+}
+
+#[tokio::test]
+async fn a_frozen_timeline_stops_a_chunk_read() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let served = served(&directory).await;
+    let gateway = &served.gateway;
+    let timeline = TimelineId::new();
+    let drafts = vec![observation(EntityId::new(), 1)];
+    root_holding(gateway, timeline, drafts).await;
+    let range = SeqRange {
+        from: Seq::from_u64(1),
+        to: Some(Seq::from_u64(1)),
+    };
+    let read = gateway.measure_chunk(timeline, range).await;
+    assert_eq!(read.map(|events| events.len()), Ok(1));
+    freeze(gateway, timeline).await;
+    let read = gateway.measure_chunk(timeline, range).await;
+    assert_eq!(read, Err(ReadStopV1::Erased));
+    gateway.shutdown().await?;
+    Ok(())
 }
 
 #[test]

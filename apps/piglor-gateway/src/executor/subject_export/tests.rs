@@ -3982,6 +3982,30 @@ fn withheld_events() -> [(EntityId, &'static str); 2] {
     ]
 }
 
+/// Whether a member of the export `export_id` that still reads holds the
+/// disclosed Ensemble result.
+fn exports_a_result(host: &mut ErasureExecutionHostV1, export_id: EventId) -> bool {
+    let actor = history_actor();
+    (0..3)
+        .filter_map(|index| member_bytes_of(host, actor, export_id, index).ok())
+        .any(|member| holds(&member, b"END1"))
+}
+
+#[test]
+fn an_erased_actor_root_exports_no_ensemble_result() {
+    let (mut host, _) = seeded_memory_host(|store| {
+        import_history(store, (history_actor(), "retention.marker.v1", vec![1]))
+    });
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let actor = history_actor();
+    let before = admitted_export(&mut host, actor, "k-1", EVERY_CLASS, &admission);
+    assert!(exports_a_result(&mut host, before.export_id));
+    host.freeze_timeline_for_test(export_results_root(actor));
+    assert!(!exports_a_result(&mut host, before.export_id));
+    let after = admitted_export(&mut host, actor, "k-2", EVERY_CLASS, &admission);
+    assert!(!exports_a_result(&mut host, after.export_id));
+}
+
 #[test]
 fn a_withheld_event_changes_no_exported_byte_in_memory() {
     for (entity, kind) in withheld_events() {
