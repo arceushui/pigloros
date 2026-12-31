@@ -1189,7 +1189,9 @@ mod linux {
         before: &mut dyn FnMut(&mut ErasureExecutionHostV1, Option<(TimelineId, usize)>),
     ) -> ExportResult<usize> {
         let mut steps = 0;
-        while let Some(mut timeline) = fold.next_timeline()? {
+        loop {
+            let next = fold.next_timeline()?;
+            let Some(mut timeline) = next else { break };
             for own_step in 1.. {
                 steps += 1;
                 before(host, Some((timeline.timeline(), own_step)));
