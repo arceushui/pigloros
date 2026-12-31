@@ -1273,6 +1273,25 @@ async fn a_full_segment_rolls_over_unless_the_composition_switches_rollover_off(
         let StoreConfig::Sqlite { path } = &config else {
             return Err("not a file store".into());
         };
+        let actor = EntityId::new();
+        let body = EntityId::new();
+        let authorization = test_authorization_for(actor);
+        let first = fixture_with(host(&config)?, authorization.clone(), actor, body).await?;
+        admitted(submit(&first, 1, None, Some(0)).await?)?;
+        let timeline = first.timeline;
+        first.gateway.shutdown().await?;
+        drop(first);
+
+        // Filled between two serves: an open host refuses a file that another
+        // connection has written. This is the first node count that has no
+        // room for one more Tick.
+        let full = RecordedSetCountsV1 {
+            nodes: 934_465,
+            edges: 0,
+            inputs: 0,
+        };
+        SqliteStore::open(path)?.fill_factual_set_for_test(timeline, full)?;
+
         let composition =
             pos_runtime::ErasureCoordinatorCompositionV1::closed().with_segment_rollover(rollover);
         let opened = ErasureExecutionHostV1::open_with_authority(
@@ -1280,19 +1299,18 @@ async fn a_full_segment_rolls_over_unless_the_composition_switches_rollover_off(
             &composition,
             ErasureRecoveryLimitsV1::compiled_maximum(),
         )?;
-        let actor = EntityId::new();
-        let authorization = test_authorization_for(actor);
-        let fixture = fixture_with(opened, authorization, actor, EntityId::new()).await?;
-        admitted(submit(&fixture, 1, None, Some(0)).await?)?;
-        // The first node count that has no room for one more Tick.
-        let full = RecordedSetCountsV1 {
-            nodes: 934_465,
-            edges: 0,
-            inputs: 0,
+        let restarted = Fixture {
+            gateway: gateway_with_erasure_host_and_authorization(
+                opened,
+                [body],
+                authorization.clone(),
+            )?,
+            authorization,
+            timeline,
+            actor,
+            body,
         };
-        SqliteStore::open(path)?.fill_factual_set_for_test(fixture.timeline, full)?;
-
-        let second = submit(&fixture, 2, None, Some(1)).await?;
+        let second = submit(&restarted, 2, None, Some(1)).await?;
 
         if rolls {
             assert_eq!(admitted(second)?.event().seq, Seq::from_u64(2));
@@ -1300,7 +1318,7 @@ async fn a_full_segment_rolls_over_unless_the_composition_switches_rollover_off(
             let refused = rejected(second)?;
             assert!(matches!(refused, GatewayError::DependencySetExhausted));
         }
-        fixture.gateway.shutdown().await?;
+        restarted.gateway.shutdown().await?;
     }
     Ok(())
 }

@@ -21,8 +21,8 @@ fn latest_step(
     ok(store.last_step_node(timeline, &owner))
 }
 
-fn digest_of_step(node: Option<&DependencyNodeRecordV1>) -> Option<Hash> {
-    node.map(|node| node.coordinate().artifact_digest())
+const fn digest_of_step(node: &DependencyNodeRecordV1) -> Hash {
+    node.coordinate().artifact_digest()
 }
 
 /// Whether `node` declares `source` as an input.
@@ -48,7 +48,7 @@ fn commit_step<B: Segmented>(backend: &mut B, attempt: &Attempt, owner: &str) ->
     }
     let segment = ok(store.next_factual_segment(attempt.timeline)).binding;
     commit_declared(store, attempt, declared_in(attempt, segment, &shape));
-    digest_of_step(latest.as_ref())
+    latest.as_ref().map(digest_of_step)
 }
 
 /// Commit the next step of `owner` after `previous` as the attempt `key`.
@@ -115,13 +115,13 @@ fn a_fork_takes_the_step_chain<B: Segmented>(
         ..cut.clone()
     };
     let (first, taken) = step(backend, &at_the_cut, 40, owner);
-    assert_eq!(taken, digest_of_step(inherited));
+    assert_eq!(taken, inherited.map(digest_of_step));
     let own = latest_step(backend.store(), fork, owner);
     assert!(takes(own.as_ref(), taken));
 
     fill(backend, fork, 0);
     let (_, again) = step(backend, &first, 41, owner);
-    assert_eq!(again, digest_of_step(own.as_ref()));
+    assert_eq!(again, own.as_ref().map(digest_of_step));
     assert_eq!(backend.kept(fork)[0], 1);
     let latest = latest_step(backend.store(), fork, owner);
     assert!(takes(latest.as_ref(), again));
