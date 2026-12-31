@@ -590,7 +590,6 @@ fn a_member_of_an_ensemble_is_stored_with_its_place() {
     assert_eq!(fixture.results(), Ok(vec![placed]));
 }
 
-/// A result of two completed members of `claim` without measures.
 #[test]
 fn a_written_result_takes_its_tier_and_claim_from_the_claims_profile() {
     for (profile_id, tier, claim) in [
@@ -625,6 +624,7 @@ fn a_written_result_takes_its_tier_and_claim_from_the_claims_profile() {
     }
 }
 
+/// A result of two completed members of `claim` without measures.
 fn ensemble_record(claim: Ulid) -> EnsembleResultRecordV1 {
     let condition = |condition_index| ResultConditionV1 {
         condition_index,
