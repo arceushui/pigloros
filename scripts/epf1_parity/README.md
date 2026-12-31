@@ -63,7 +63,8 @@ serves, and to the engine case `apps/pos-experiment/tests/fork_parity/ordinary.j
 Prepare as for the [budget runs](../epf1_budgets/README.md#preparing-a-vm), from a new first
 start, with `scripts/epf1_parity/setup-store.sh` in place of the budget `setup-store.sh`. It is
 that script with the `erasure.request` and `erasure.read` operations added; the budget store's
-grants stay as they are. Save to a directory of its own, then install the positive-registration
+grants stay as they are. Give a cloned VM its own machine ID before preparing it, or `judge`
+refuses the pair. Save to a directory of its own, then install the positive-registration
 drop-in of the host's mode beside the Local erasure drop-in, as for the budget runs.
 
 Copy the reviewed tree and the release table input, whose EPF1 files give the digests, to the
@@ -92,7 +93,21 @@ key file are still removed; after a `SIGKILL` or a power loss, remove them by ha
 A record names its machine by a SHA-256 of `/etc/machine-id` under a domain of this program,
 never by the ID itself. A host without one is refused.
 
-`judge` prints the origin, `run_id` and `started_at` of each record. It passes only on one passed
+Each list of a record holds `answers`, one entry for each of its HTTP steps in order: the method,
+the path template as the list states it, the final status, the value received in every field that
+the step checks and the number of retryable answers that were sent again. A step that reads each
+member of an export holds one such answer for each member. A failed list keeps its answers up to
+and including the failing one. The erasure list also records its `erased_search`: how many
+payloads it searched for, in how many answers and export members, and whether one was found. A
+record holds no answer body, header, payload or credential; a checked field with any other text than
+a state, code or digest is `(not recorded)`. The Fork list's `observed` content holds the payloads
+of the recomputed `society` signals, which `expected.json` states too.
+
+`judge` checks the answers of each record against this tree's lists, requires the two hosts to
+agree on statuses and checked values (retry counts and each row's profile ID and digest aside) and
+prints the erasure answers of both.
+
+`judge` also prints the origin, `run_id` and `started_at` of each record. It passes only on one passed
 record of each host, of this tree's program, of one binary and one origin, with equal content and
 two different machines. Records of one machine pass only when both have the origin `ci`, and
 `judge` then says that they are no host evidence.

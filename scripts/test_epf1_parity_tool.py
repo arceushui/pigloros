@@ -615,6 +615,233 @@ class RunTests(Fixture):
         self.assertTrue((host.store / parity.KEY_FILE).exists())
 
 
+def steps_of(entry: dict) -> list[str]:
+    return [answer["step"] for answer in entry["answers"]]
+
+
+def answered(entry: dict, step: str) -> dict:
+    (found,) = [answer for answer in entry["answers"] if answer["step"] == step]
+    return found
+
+
+def outcomes(answer: dict) -> list[tuple]:
+    return [(one["status"], one["values"]) for one in answer["members"]]
+
+
+class AnswerTests(Fixture):
+    """What the record of each list says the Gateway answered."""
+
+    def plan(self, name: str) -> dict:
+        return json.loads((LISTS / f"{name}.json").read_text())
+
+    def test_each_http_step_has_an_answer_under_its_path_template(self) -> None:
+        record = self.run_host(self.host())
+        for name in parity.LISTS:
+            entry = record["lists"][name]
+            steps = [step for step in self.plan(name)["steps"] if "check" not in step]
+            self.assertEqual([step["id"] for step in steps], steps_of(entry))
+            for step, answer in zip(steps, entry["answers"]):
+                path = step.get("path")
+                if "events" in step:
+                    path = f"/v1/timelines/{step['events']['timeline']}/events"
+                self.assertEqual(
+                    (step.get("method", "GET"), path), (answer["method"], answer["path"])
+                )
+                for one in answer.get("members", [answer]):
+                    # An erased member answers `403` in place of its bytes.
+                    wanted = {step.get("status", 200), 403 if step.get("erased_member") else 200}
+                    self.assertIn(one["status"], wanted)
+                    self.assertEqual(0, one["retries"])
+        self.assertNotIn(ULID, json.dumps(record))
+
+    def test_the_answers_hold_what_each_step_checks(self) -> None:
+        record = self.run_host(self.host())
+        replay = record["lists"]["replay"]
+        self.assertNotIn("erased_search", replay)
+        self.assertEqual(
+            {
+                "/state": "complete",
+                "/verification_outcome": "verified-exact",
+                "/replay_claim": "exact",
+                "/timeline_id": "${timeline}",
+                "/execution_profile/profile_kind": "epf1",
+                "/execution_profile/state": "installed",
+                "/execution_profile/profile_id": "replay-v1",
+                "/execution_profile/profile_digest": blake3(EPF1S["replay-local"]).hex(),
+            },
+            answered(replay, "replay-finished")["values"],
+        )
+        fork = answered(record["lists"]["fork"], "fork-finished")["values"]
+        self.assertEqual("complete", fork["/state"])
+        erasure = record["lists"]["erasure"]
+        self.assertEqual(
+            {
+                "/state": "partial-failure",
+                "/acknowledgements/classes/client-cache-signal/positive": True,
+            },
+            answered(erasure, "erasure-finished")["values"],
+        )
+        self.assertEqual(2, answered(erasure, "export-page")["values"]["/member_count"])
+        for step, status, code in (
+            ("replay-after", 410, "deleted"),
+            ("old-manifest", 404, "not-found-or-unavailable"),
+            ("new-manifest", 409, "artifact-missing"),
+        ):
+            answer = answered(erasure, step)
+            self.assertEqual((status, {"/code": code}), (answer["status"], answer["values"]))
+        self.assertEqual([(200, {}), (200, {})], outcomes(answered(erasure, "export-members")))
+        self.assertEqual(
+            [(200, {}), (403, {"/code": "deleted"})],
+            outcomes(answered(erasure, "export-members-after")),
+        )
+        # The erasure, two polls, four other requests and the two members.
+        self.assertEqual(
+            {"payloads": 4, "answers": 9, "members": 2, "found": False}, erasure["erased_search"]
+        )
+
+    def test_retries_are_counted_and_do_not_make_the_hosts_differ(self) -> None:
+        retryable = answer(*problem(503, "temporarily-unavailable", True))
+        host = self.host()
+        host.gateway.changes = {name: first(2, retryable) for name in ("erasure", "member-after")}
+        local = self.run_host(host)
+        erasure = local["lists"]["erasure"]
+        self.assertEqual(2, answered(erasure, "erasure")["retries"])
+        self.assertEqual(202, answered(erasure, "erasure")["status"])
+        members = answered(erasure, "export-members-after")["members"]
+        self.assertEqual([2, 0], [one["retries"] for one in members])
+        self.assertEqual(13, erasure["erased_search"]["answers"])
+        air_gapped = self.run_host(self.host("air-gapped"), "air-gapped")
+        self.assertEqual([], parity.judge([local, air_gapped]))
+
+    def test_a_failed_list_keeps_its_answers_up_to_the_failing_one(self) -> None:
+        deleted = (410, {"/code": "deleted"})
+        for name, change, step, outcome in (
+            (
+                "replay-after",
+                answer(*problem(404, "not-found-or-unavailable")),
+                "replay-after",
+                (404, {"/code": "not-found-or-unavailable"}),
+            ),
+            (
+                "replay-after",
+                answer(*problem(410, "revoked")),
+                "replay-after",
+                (410, {"/code": "revoked"}),
+            ),
+            (
+                "erasure-read",
+                replace(state="rejected"),
+                "erasure-finished",
+                (
+                    200,
+                    {
+                        "/state": "rejected",
+                        "/acknowledgements/classes/client-cache-signal/positive": True,
+                    },
+                ),
+            ),
+            (
+                "old-manifest",
+                answer(*problem(504, "temporarily-unavailable", True)),
+                "old-manifest",
+                (504, {"/code": "temporarily-unavailable"}),
+            ),
+        ):
+            with self.subTest(step=step, outcome=outcome):
+                host = self.host()
+                host.gateway.changes[name] = change
+                entry = self.run_host(host)["lists"]["erasure"]
+                self.assertEqual("failed", entry["status"])
+                self.assertEqual(step, steps_of(entry)[-1])
+                last = entry["answers"][-1]
+                self.assertEqual(outcome, (last["status"], last["values"]))
+                if step == "old-manifest":
+                    self.assertGreater(last["retries"], 0)
+                    self.assertEqual(deleted, outcomes_of(entry, "replay-after"))
+        host = self.host()
+        host.gateway.changes["member-after"] = answer(*problem(404, "not-found-or-unavailable"))
+        entry = self.run_host(host)["lists"]["erasure"]
+        self.assertEqual("export-members-after", steps_of(entry)[-1])
+        self.assertEqual(
+            [(404, {"/code": "not-found-or-unavailable"})], outcomes(entry["answers"][-1])
+        )
+
+    def test_a_request_without_an_answer_is_recorded_without_a_status(self) -> None:
+        host = self.host()
+
+        def lost(status, document):
+            raise ConnectionResetError("reset")
+
+        host.gateway.changes["replay"] = lost
+        entry = self.run_host(host)["lists"]["replay"]
+        self.assertEqual("replay", steps_of(entry)[-1])
+        self.assertIsNone(entry["answers"][-1]["status"])
+
+    def test_a_polled_step_that_never_ends_keeps_its_last_state(self) -> None:
+        host = self.host()
+        host.gateway.changes["fork-read"] = replace(state="forking")
+        last = self.run_host(host)["lists"]["fork"]["answers"][-1]
+        self.assertEqual(("fork-finished", "forking"), (last["step"], last["values"]["/state"]))
+
+    def test_a_found_payload_is_recorded_as_found_and_not_as_itself(self) -> None:
+        payload = (b"payload-" + bytes([0xA2]) * 12).hex()
+        host = self.host()
+        host.gateway.changes["export-after"] = replace(detail=payload)
+        entry = self.run_host(host)["lists"]["erasure"]
+        self.assertTrue(entry["erased_search"]["found"])
+        self.assertEqual("export-page-after", steps_of(entry)[-1])
+        self.assertNotIn(payload, json.dumps(entry))
+
+    def test_no_secret_or_payload_reaches_a_record(self) -> None:
+        secret = "Secret-Token-123"
+        events = {"events": [{"payload_hex": (b"payload-" * 4).hex()}], "token": secret}
+
+        def cookie(status, document):
+            body = {"code": f"{secret} leaked", "detail": secret, "token": secret}
+            return 500, {"set-cookie": secret, "retry-after": secret}, body
+
+        def profile(status, document):
+            document["execution_profile"].update(profile_digest=secret, token=secret)
+            return status, {}, document
+
+        def classes(status, document):
+            document["acknowledgements"]["classes"] = [{"class": secret, "positive": 1}]
+            return status, {}, document
+
+        def payload_code(status, document):
+            return 500, {}, {"code": (b"payload-" * 4).hex()}
+
+        cases = (
+            {"export": cookie},
+            {"export": payload_code},
+            {"session": replace(consents=[{"consent_ref": ULID, "state": secret}])},
+            {"export-read": replace(repro_manifest={"signature": secret, "digest": secret})},
+            {"replay-read": profile},
+            {"replay-read": replace(timeline_id=secret, state=secret)},
+            {"erasure-read": classes},
+            {"erasure": answer(500, events)},
+            {"member": answer(200, secret.encode())},
+            {"member-after": answer(500, f"{secret} payload-".encode())},
+            {("events", TIMELINE): lambda found: [{**found[0], "payload": secret, "seq": 0}] * 101},
+        )
+        records = self.base / "records"
+        for index, changes in enumerate(cases):
+            with self.subTest(index):
+                host = self.host()
+                host.gateway.changes = changes
+                record = self.run_host(host)
+                self.assertEqual("failed", record["status"])
+                written = records.glob(f"*{record['run_id']}.json")
+                text = next(written).read_text()
+                for kept_out in (secret, ULID, "payload-", b"payload-".hex()):
+                    self.assertNotIn(kept_out, text)
+
+
+def outcomes_of(entry: dict, step: str) -> tuple:
+    found = answered(entry, step)
+    return found["status"], found["values"]
+
+
 class ContentTests(Fixture):
     """Each difference in what the comparison rule names makes a Fork `Diverged`."""
 
@@ -942,6 +1169,17 @@ class JudgeTests(Fixture):
         self.assertEqual(0, code, output)
         self.assertEqual(said, output.splitlines()[:2])
         self.assertNotIn("one machine", output)
+        for mode in parity.MODES:
+            for line in (
+                f"{mode} erasure: replay-after GET /v1/replays/${{replay}}:"
+                ' 410 {"/code": "deleted"} retries 0',
+                f"{mode} erasure: export-members-after GET"
+                " /v1/me/exports/${export}/members/${index}:"
+                ' 200 {} retries 0; 403 {"/code": "deleted"} retries 0',
+                f'{mode} erasure: search for the erased payloads: {{"answers": 9,'
+                ' "found": false, "members": 2, "payloads": 4}',
+            ):
+                self.assertIn(line, output.splitlines())
         records[1]["status"] = "failed"
         code, output = self.judge_output(records)
         self.assertEqual(1, code)
@@ -958,6 +1196,112 @@ class JudgeTests(Fixture):
         self.assertIn(
             "both records are of one machine, accepted for origin ci only: no host evidence",
             output,
+        )
+
+    def test_missing_shorter_or_longer_answers(self) -> None:
+        for name in parity.LISTS:
+            steps = len(self.records[0]["lists"][name]["answers"])
+            for change, count in (
+                (lambda entry: entry.pop("answers"), 0),
+                (lambda entry: entry.update(answers=[]), 0),
+                (lambda entry: entry["answers"].pop(), steps - 1),
+                (lambda entry: entry["answers"].append(entry["answers"][-1]), steps + 1),
+            ):
+                with self.subTest(name=name, count=count):
+                    found = self.judged(lambda r: change(r[0]["lists"][name]))
+                    message = f"local: the {name} list records {count} answers, not {steps}"
+                    self.assertIn(message, found)
+
+    def assert_not_expected(self, name: str, step: str, what: str, change) -> None:
+        for index, mode in enumerate(parity.MODES):
+            with self.subTest(step=step, what=what, mode=mode):
+                found = self.judged(lambda r: change(answered(r[index]["lists"][name], step)))
+                wanted = f"{mode}: the {name} list answer of {step} is not what the list expects"
+                self.assertIn(f"{wanted}: {what}", found)
+
+    def test_an_answer_of_another_request(self) -> None:
+        for key, value in (("step", "other"), ("method", "PUT"), ("path", "/v1/replays/x")):
+            def change(records, key=key, value=value):
+                records[0]["lists"]["replay"]["answers"][0][key] = value
+
+            self.assertIn(
+                "answer of timeline is not what the list expects: it is of another request",
+                self.judged(change),
+            )
+
+    def test_an_answer_that_the_list_does_not_expect(self) -> None:
+        def status(value):
+            return lambda answer: answer.update(status=value)
+
+        def value(pointer, found):
+            return lambda answer: answer["values"].update({pointer: found})
+
+        def without(pointer):
+            return lambda answer: answer["values"].pop(pointer)
+
+        def member(index, **values):
+            return lambda answer: answer["members"][index].update(values)
+
+        positive = "/acknowledgements/classes/client-cache-signal/positive"
+        digest = "/execution_profile/profile_digest"
+        profile = "/execution_profile/profile_id"
+        for name, step, what, change in (
+            ("replay", "action-1", "status 500, not 201", status(500)),
+            ("fork", "fork-events-0", "status None, not 200", status(None)),
+            ("erasure", "replay-after", "status 404, not 410", status(404)),
+            ("erasure", "replay-after", "/code is 'revoked'", value("/code", "revoked")),
+            ("erasure", "new-manifest", "/code is '(not recorded)'", without("/code")),
+            ("erasure", "erasure-finished", f"{positive} is False", value(positive, False)),
+            ("erasure", "erasure-finished", "/state is 'complete'", value("/state", "complete")),
+            ("fork", "fork-finished", "/state is 'forking'", value("/state", "forking")),
+            ("replay", "replay-finished", f"{digest} is", value(digest, DIGEST)),
+            ("fork", "ensemble-finished", f"{profile} is", value(profile, "replay-v1")),
+            ("replay", "timeline", "/code is 'x'", value("/code", "x")),
+            ("erasure", "export-page", "/member_count is None", without("/member_count")),
+            ("erasure", "export-page", "/member_count is 0", value("/member_count", 0)),
+            ("erasure", "export-members", "member 0", member(0, status=403)),
+            ("erasure", "export-members", "member 1", member(1, values={"/code": "deleted"})),
+            ("erasure", "export-members-after", "member 1", member(1, status=404)),
+            ("erasure", "export-members-after", "member 1", member(1, values={})),
+            (
+                "erasure",
+                "export-members-after",
+                "1 members, not 2",
+                lambda answer: answer["members"].pop(),
+            ),
+            (
+                "erasure",
+                "export-members",
+                "0 members, not 2",
+                lambda answer: answer["members"].clear(),
+            ),
+        ):
+            self.assert_not_expected(name, step, what, change)
+
+    def test_an_erasure_list_without_a_complete_search(self) -> None:
+        message = "local: the erasure list records no complete search for the erased payloads"
+        for what, change in (
+            ("missing", lambda entry: entry.pop("erased_search")),
+            ("found", lambda entry: entry["erased_search"].update(found=True)),
+            ("no verdict", lambda entry: entry["erased_search"].pop("found")),
+            ("no payload", lambda entry: entry["erased_search"].update(payloads=0)),
+            ("members", lambda entry: entry["erased_search"].update(members=1)),
+            ("answers", lambda entry: entry["erased_search"].update(answers=7)),
+        ):
+            with self.subTest(what):
+                found = self.judged(lambda r: change(r[0]["lists"]["erasure"]))
+                self.assertIn(message, found)
+
+    def test_hosts_that_were_answered_differently(self) -> None:
+        def kept(records):
+            # A member of an erased Timeline may be either, but alike on both hosts.
+            entry = records[1]["lists"]["erasure"]
+            after = answered(entry, "export-members-after")["members"][1]
+            after.update(status=200, values={})
+
+        self.assertEqual(
+            "the hosts differ in the answers of the erasure list: /16/3/1/0 is 200, not 403",
+            self.judged(kept),
         )
 
     def test_a_host_difference(self) -> None:

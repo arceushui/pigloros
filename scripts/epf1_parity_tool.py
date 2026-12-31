@@ -61,6 +61,12 @@ RECORD_FORMAT = 1
 HOST_DOMAIN = b"pigloros release parity host\0"
 # What ends a run early and must still reach the removal of the written state.
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+# The members of an execution profile, and those of them that differ from row to row.
+PROFILE = tuple(
+    f"/execution_profile/{name}"
+    for name in ("profile_kind", "state", "profile_id", "profile_digest")
+)
+PER_ROW = PROFILE[2:]
 
 
 def suite_digests() -> dict:
@@ -134,6 +140,59 @@ def discloses(data: bytes, erased: list) -> bool:
     )
 
 
+def recordable(pointer: str, value):
+    """A checked value as a record holds it: never free text, which could hold anything."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    shape = "[0-9a-f]{64}" if pointer == PROFILE[3] else "(?=.{1,40}$)[a-z][a-z0-9]*(-[a-z0-9]+)*"
+    if isinstance(value, str) and re.fullmatch(shape, value):
+        return value
+    return "(not recorded)"
+
+
+def problem_values(status: int, data: bytes) -> dict:
+    """The problem code of a refusal, if it states one."""
+    if status < 400:
+        return {}
+    try:
+        problem = json.loads(data)
+    except ValueError:
+        return {}
+    if not isinstance(problem, dict) or "code" not in problem:
+        return {}
+    return {"/code": recordable("/code", problem["code"])}
+
+
+def positive_pointer(name: str) -> str:
+    return f"/acknowledgements/classes/{name}/positive"
+
+
+def positive(document: dict, name: str) -> bool:
+    classes = tool.resolve(document, "/acknowledgements/classes")
+    return any(item["class"] == name and item["positive"] > 0 for item in classes)
+
+
+def http_steps(plan: dict) -> list[dict]:
+    """The steps of a list that send requests."""
+    return [step for step in plan["steps"] if "check" not in step]
+
+
+def path_of(step: dict) -> str:
+    """The path template of a step, as its list states it."""
+    if "events" in step:
+        return f"/v1/timelines/{step['events']['timeline']}/events"
+    return step["path"]
+
+
+def counted(plan: dict) -> set[str]:
+    """The variables that say how many members a step reads."""
+    return {step["for_each_index"] for step in plan["steps"] if "for_each_index" in step}
+
+
+def unanswered() -> dict:
+    return {"status": None, "values": {}, "retries": 0}
+
+
 class ListRun:
     """One request list against a running Gateway."""
 
@@ -151,20 +210,37 @@ class ListRun:
         # The payloads to erase, and whether the erasure has been requested.
         self.erased: list[tuple[bytes, object]] = []
         self.erasing = False
+        # What the Gateway answered each step with, and the search of a list that erases.
+        self.answers: list[dict] = []
+        erases = any(step.get("erases") for step in plan["steps"])
+        self.search = (
+            {"payloads": 0, "answers": 0, "members": 0, "found": False} if erases else None
+        )
 
     def run(self) -> None:
         for step in self.plan["steps"]:
             deadline = self.service.host.monotonic() + self.timeout
             if "check" in step:
                 self.check_export(step)
-            elif "events" in step:
-                self.list_events(step, deadline)
-            elif "for_each_index" in step:
+                continue
+            method = step.get("method", "GET")
+            answer = {"step": step["id"], "method": method, "path": path_of(step)}
+            self.answers.append(answer)
+            if "for_each_index" in step:
+                answer["members"] = []
                 for index in range(self.variables[step["for_each_index"]]):
-                    self.step(step, {**self.variables, "index": index}, deadline)
+                    member = unanswered()
+                    answer["members"].append(member)
+                    self.step(step, {**self.variables, "index": index}, deadline, member)
+                    if self.erasing:
+                        self.search["members"] += 1
                     deadline = self.service.host.monotonic() + self.timeout
+                continue
+            answer.update(unanswered())
+            if "events" in step:
+                self.list_events(step, deadline, answer)
             else:
-                self.step(step, self.variables, deadline)
+                self.step(step, self.variables, deadline, answer)
 
     def wait(self, step: dict, seconds: float, deadline: float, what: str) -> None:
         if self.service.host.monotonic() + seconds > deadline:
@@ -172,7 +248,14 @@ class ListRun:
         self.service.host.sleep(seconds)
 
     def send(
-        self, step: dict, method: str, path: str, headers: dict, body: bytes | None, deadline: float
+        self,
+        step: dict,
+        method: str,
+        path: str,
+        headers: dict,
+        body: bytes | None,
+        deadline: float,
+        answer: dict,
     ) -> tuple[int, bytes]:
         """One request, sent again while its answer is retryable."""
         namespace_pid = self.service.pid if self.service.namespaced else None
@@ -180,15 +263,20 @@ class ListRun:
             status, answered, data = self.service.host.exchange(
                 namespace_pid, method, path, headers, body, self.timeout
             )
+            answer.update(status=status, values=problem_values(status, data))
             self.service.check()
-            if self.erasing and discloses(data, self.erased):
-                raise tool.RunFailed(f"{step['id']}: the answer holds an erased payload")
+            if self.erasing:
+                self.search["answers"] += 1
+                if discloses(data, self.erased):
+                    self.search["found"] = True
+                    raise tool.RunFailed(f"{step['id']}: the answer holds an erased payload")
             delay = retry_delay(status, answered, data, self.interval)
             if delay is None:
                 return status, data
             self.wait(step, delay, deadline, f"no answer but a retryable {status}")
+            answer["retries"] += 1
 
-    def step(self, step: dict, variables: dict, deadline: float) -> None:
+    def step(self, step: dict, variables: dict, deadline: float, answer: dict) -> None:
         """Send the step's request, polling it to its terminal state, and read it."""
         method = step["method"]
         path = tool.substitute(step["path"], variables)
@@ -199,9 +287,14 @@ class ListRun:
             body = json.dumps(tool.substitute(step["body"], variables)).encode()
         if step.get("erases"):
             self.erasing = True
+        checks = any(key in step for key in ("expect", "until", "epf1", "positive_class")) or (
+            not counted(self.plan).isdisjoint(step.get("capture", {}))
+        )
         while True:
-            status, data = self.send(step, method, path, headers, body, deadline)
+            status, data = self.send(step, method, path, headers, body, deadline, answer)
             self.check_status(step, status, data)
+            if checks:
+                answer["values"].update(self.checked_values(step, json.loads(data)))
             until = step.get("until")
             if until is None:
                 break
@@ -213,14 +306,51 @@ class ListRun:
         if any(key in step for key in ("expect", "capture", "resource", "epf1", "positive_class")):
             self.read(step, json.loads(data))
 
+    def checked_values(self, step: dict, document: dict) -> dict:
+        """What the answer holds in every field that the step checks."""
+        expected = step.get("expect", {})
+        pointers = list(expected)
+        if "until" in step:
+            pointers.append(step["until"]["pointer"])
+        if step.get("epf1"):
+            pointers += PROFILE
+        names = counted(self.plan)
+        pointers += [
+            pointer for name, pointer in step.get("capture", {}).items() if name in names
+        ]
+        found = {}
+        for pointer in pointers:
+            try:
+                value = tool.resolve(document, pointer)
+            except tool.RunFailed:
+                found[pointer] = "(missing)"
+                continue
+            wanted = expected.get(pointer)
+            # A captured ID is recorded as the placeholder that it equals, not as itself.
+            placeholder = isinstance(wanted, str) and "${" in wanted
+            if placeholder and value == tool.substitute(wanted, self.variables):
+                found[pointer] = wanted
+            else:
+                found[pointer] = recordable(pointer, value)
+        if "positive_class" in step:
+            name = step["positive_class"]
+            try:
+                found[positive_pointer(name)] = positive(document, name)
+            except tool.RunFailed:
+                found[positive_pointer(name)] = False
+        return found
+
     def check_status(self, step: dict, status: int, data: bytes) -> None:
         # A member of an erased Timeline is `403 deleted` in place of its bytes.
         if step.get("erased_member") and status == 403:
             if tool.resolve(json.loads(data), "/code") == "deleted":
                 return
         if status != step["status"]:
+            # The body is left out: it could hold a payload.
+            code = problem_values(status, data).get("/code")
             raise tool.RunFailed(
-                f"{step['id']}: status {status}, expected {step['status']}: {data[:500]!r}"
+                f"{step['id']}: status {status}, expected {step['status']}"
+                + (f", code {code}" if code else "")
             )
 
     def read(self, step: dict, document: dict) -> None:
@@ -228,7 +358,8 @@ class ListRun:
             actual = tool.resolve(document, pointer)
             if actual != expected:
                 raise tool.RunFailed(
-                    f"{step['id']}: {pointer} is {actual!r}, expected {expected!r}"
+                    f"{step['id']}: {pointer} is {recordable(pointer, actual)!r},"
+                    f" expected {expected!r}"
                 )
         for name, pointer in step.get("capture", {}).items():
             self.variables[name] = tool.resolve(document, pointer)
@@ -248,17 +379,14 @@ class ListRun:
         }
         served = tool.resolve(document, "/execution_profile")
         if served != wanted:
-            raise tool.RunFailed(
-                f"{step['id']}: the execution profile is {served}, expected {wanted}"
-            )
+            raise tool.RunFailed(f"{step['id']}: the execution profile is not {wanted}")
 
     def check_positive(self, step: dict, document: dict) -> None:
         name = step["positive_class"]
-        classes = tool.resolve(document, "/acknowledgements/classes")
-        if not any(item["class"] == name and item["positive"] > 0 for item in classes):
-            raise tool.RunFailed(f"{step['id']}: no positive {name} acknowledgement: {classes}")
+        if not positive(document, name):
+            raise tool.RunFailed(f"{step['id']}: no positive {name} acknowledgement")
 
-    def list_events(self, step: dict, deadline: float) -> None:
+    def list_events(self, step: dict, deadline: float, answer: dict) -> None:
         """Every Event of one Timeline, after the cut when the step names it."""
         spec = step["events"]
         headers = tool.substitute(step["headers"], self.variables)
@@ -269,7 +397,7 @@ class ListRun:
         from_seq = None if timeline is None else 0 if after is None else after + 1
         while from_seq is not None:
             path = f"/v1/timelines/{timeline}/events?from_seq={from_seq}"
-            status, data = self.send(step, "GET", path, headers, None, deadline)
+            status, data = self.send(step, "GET", path, headers, None, deadline, answer)
             self.check_status({"id": step["id"], "status": 200}, status, data)
             page = json.loads(data)
             events += tool.resolve(page, "/events")
@@ -283,6 +411,7 @@ class ListRun:
         self.erased = [
             (bytes.fromhex(event["payload_hex"]), event.get("payload")) for event in events
         ]
+        self.search["payloads"] = len(self.erased)
         if not self.erased or not all(payload for payload, _ in self.erased):
             raise tool.RunFailed(f"{step['id']}: the Timeline holds no payload to erase")
 
@@ -290,13 +419,13 @@ class ListRun:
         """Before the erasure the export holds what is later searched for."""
         if step["check"] != "exported-holds-erased":
             raise tool.RunFailed(f"{step['id']}: unknown check")
-        missing = [
-            payload.hex()
-            for payload, _ in self.erased
-            if not any(payload in member for member in self.exported)
-        ]
+        missing = sum(
+            not any(payload in member for member in self.exported) for payload, _ in self.erased
+        )
         if not self.erased or missing:
-            raise tool.RunFailed(f"{step['id']}: no member of the export holds {missing}")
+            raise tool.RunFailed(
+                f"{step['id']}: no member of the export holds {missing} of the payloads"
+            )
 
 
 def schema_versions(store: Path, events: list) -> dict:
@@ -381,6 +510,7 @@ def run_list(
         "store_sha256": None,
         "verdicts": {},
         "observed": {},
+        "answers": [],
     }
     try:
         tool.check_restore(host, prepared, True)
@@ -397,6 +527,10 @@ def run_list(
             identity["binary_sha256"] = binary
             epf1 = identity["epf1_digests"][plan["rows"][str(row)]["epf1"]]
             requests = ListRun(plan, row, service, epf1)
+            # The lists themselves, so that a failed list keeps what it got so far.
+            entry["answers"] = requests.answers
+            if requests.search is not None:
+                entry["erased_search"] = requests.search
             service.await_health(requests.timeout, requests.interval)
             service.check()
             requests.run()
@@ -524,6 +658,104 @@ def run(
     return record
 
 
+def wanted_values(step: dict, chosen: dict, epf1_digest: str) -> dict[str, list]:
+    """Each field that a step checks, with the values that pass."""
+    wanted = {pointer: [value] for pointer, value in step.get("expect", {}).items()}
+    if "until" in step:
+        wanted.setdefault(step["until"]["pointer"], step["until"]["terminal"])
+    if step.get("epf1"):
+        profile = ("epf1", "installed", chosen["variables"]["profile"], epf1_digest)
+        wanted.update({pointer: [value] for pointer, value in zip(PROFILE, profile)})
+    if "positive_class" in step:
+        wanted[positive_pointer(step["positive_class"])] = [True]
+    return wanted
+
+
+def answer_problems(record: dict, name: str, entry: dict) -> list[str]:
+    """Where the recorded answers of one list are not what the committed list expects."""
+    mode = record["mode"]
+    plan, row = plans_of(mode)[name]
+    chosen = plan["rows"][str(row)]
+    steps = http_steps(plan)
+    answers = entry.get("answers") or []
+    where = f"{mode}: the {name} list"
+    if len(answers) != len(steps):
+        return [f"{where} records {len(answers)} answers, not {len(steps)}"]
+    names = counted(plan)
+    counts: dict[str, object] = {}
+    found = []
+    # The requests from the erasure on, each of whose answers is searched.
+    searched = members_searched = 0
+    erasing = False
+    for step, answer in zip(steps, answers):
+        wrong = f"{where} answer of {step['id']} is not what the list expects"
+        sent = (answer["step"], answer["method"], answer["path"])
+        if sent != (step["id"], step.get("method", "GET"), path_of(step)):
+            found.append(f"{wrong}: it is of another request")
+            continue
+        erasing = erasing or bool(step.get("erases"))
+        status = step.get("status", 200)
+        if "for_each_index" in step:
+            members = answer["members"]
+            count = counts.get(step["for_each_index"])
+            if not members or len(members) != count:
+                found.append(f"{wrong}: {len(members)} members, not {count}")
+            passing = [(status, {})]
+            if step.get("erased_member"):
+                passing.append((403, {"/code": "deleted"}))
+            for index, member in enumerate(members):
+                if (member["status"], member["values"]) not in passing:
+                    found.append(f"{wrong}: member {index}")
+            if erasing:
+                searched += len(members)
+                members_searched += len(members)
+            continue
+        searched += erasing
+        if answer["status"] != status:
+            found.append(f"{wrong}: status {answer['status']}, not {status}")
+            continue
+        values = dict(answer["values"])
+        for variable, pointer in step.get("capture", {}).items():
+            if variable in names:
+                count = values.pop(pointer, None)
+                counts[variable] = count
+                if not isinstance(count, int) or count < 1:
+                    found.append(f"{wrong}: {pointer} is {count!r}")
+        wanted = wanted_values(step, chosen, record["identity"]["epf1_digests"][chosen["epf1"]])
+        for pointer in sorted({*wanted, *values}):
+            if pointer not in values or values[pointer] not in wanted.get(pointer, []):
+                found.append(f"{wrong}: {pointer} is {values.get(pointer, '(not recorded)')!r}")
+    if any(step.get("erases") for step in steps):
+        search = entry.get("erased_search") or {}
+        if (
+            search.get("found") is not False
+            or not search.get("payloads")
+            or search.get("members") != members_searched
+            or search.get("answers", 0) < searched
+        ):
+            found.append(f"{where} records no complete search for the erased payloads")
+    return found
+
+
+def compared_answers(entry: dict) -> list:
+    """What two hosts must agree on: statuses and checked values, without what a row or a
+    busy host changes.
+    """
+
+    def outcome(answer: dict) -> list:
+        values = answer.get("values", {})
+        kept = {pointer: value for pointer, value in values.items() if pointer not in PER_ROW}
+        return [answer.get("status"), kept]
+
+    found = []
+    for answer in entry.get("answers", []):
+        members = answer.get("members")
+        answered = outcome(answer) if members is None else [outcome(one) for one in members]
+        found.append([answer.get("step"), answer.get("method"), answer.get("path"), answered])
+    search = entry.get("erased_search") or {}
+    return [*found, [search.get("members"), search.get("found")]]
+
+
 def record_problems(record: dict, expected: dict) -> list[str]:
     """Why one host's record does not pass."""
     mode = record["mode"]
@@ -540,9 +772,11 @@ def record_problems(record: dict, expected: dict) -> list[str]:
             found.append(f"{mode}: no record of the {name} list")
         elif entry["status"] != "passed":
             found.append(f"{mode}: the {name} list failed: {entry['failure']}")
-        elif entry["observed"] != expected.get(name, {}):
-            where = difference(expected.get(name, {}), entry["observed"])
-            found.append(f"{mode}: the {name} list Diverged: {where}")
+        else:
+            if entry["observed"] != expected.get(name, {}):
+                where = difference(expected.get(name, {}), entry["observed"])
+                found.append(f"{mode}: the {name} list Diverged: {where}")
+            found += answer_problems(record, name, entry)
     return found
 
 
@@ -574,9 +808,13 @@ def host_differences(local: dict, air_gapped: dict) -> list[str]:
     if replay[0] != replay[1]:
         found.append("the two replay-v1 EPF1 files are not the same bytes")
     for name in LISTS:
-        one, two = (record["lists"].get(name, {}).get("observed") for record in (local, air_gapped))
-        if one != two:
-            found.append(f"the hosts differ in the {name} list: {difference(one, two)}")
+        entries = [record["lists"].get(name, {}) for record in (local, air_gapped)]
+        for what, (one, two) in (
+            ("", [entry.get("observed") for entry in entries]),
+            ("the answers of ", [compared_answers(entry) for entry in entries]),
+        ):
+            if one != two:
+                found.append(f"the hosts differ in {what}the {name} list: {difference(one, two)}")
     return found
 
 
@@ -621,6 +859,23 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     return parser.parse_args(arguments)
 
 
+def erasure_lines(record: dict) -> list[str]:
+    """The erasure list's answers of one host, a line for each step."""
+    mode = record["mode"]
+    entry = record["lists"].get("erasure", {})
+    lines = []
+    for answer in entry.get("answers", []):
+        said = "; ".join(
+            f"{one.get('status')} {json.dumps(one.get('values'), sort_keys=True)}"
+            f" retries {one.get('retries')}"
+            for one in answer.get("members", [answer])
+        )
+        request = f"{answer.get('step')} {answer.get('method')} {answer.get('path')}"
+        lines.append(f"{mode} erasure: {request}: {said}")
+    search = json.dumps(entry.get("erased_search"), sort_keys=True)
+    return [*lines, f"{mode} erasure: search for the erased payloads: {search}"]
+
+
 def judge_files(paths: list[Path]) -> int:
     try:
         records = [tool.load(path) for path in paths]
@@ -631,6 +886,8 @@ def judge_files(paths: list[Path]) -> int:
                 f"{record['mode']}: origin {record['origin']}, run_id {record['run_id']},"
                 f" started_at {record['started_at']}"
             )
+        for record in records:
+            print("\n".join(erasure_lines(record)))
     except (OSError, KeyError, TypeError, AttributeError, ValueError) as error:
         raise tool.RunFailed(f"not a record of this program: {error!r}") from error
     if problems:
