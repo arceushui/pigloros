@@ -42,14 +42,18 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
         with (ROOT / ".github/workflows/ci.yml").open(encoding="utf-8") as stream:
             self.workflow = yaml.safe_load(stream)
 
+    def write(self, workflow: dict) -> pathlib.Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        fixture = pathlib.Path(directory.name) / "ci.yml"
+        fixture.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
+        return fixture
+
     def assert_rejected(self, mutate) -> None:
         workflow = copy.deepcopy(self.workflow)
         mutate(workflow)
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = pathlib.Path(directory) / "ci.yml"
-            fixture.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
-            with self.assertRaises(CHECKER.PolicyError):
-                CHECKER.check_workflow(fixture)
+        with self.assertRaises(CHECKER.PolicyError):
+            CHECKER.check_workflow(self.write(workflow))
 
     def assert_resolver_rejected(self, mutate) -> None:
         resolver = RESOLVER_PATH.read_text(encoding="utf-8")
@@ -539,6 +543,169 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
             path.unlink()
             with self.assertRaises(CHECKER.PolicyError):
                 CHECKER.check_coverage_merger(path)
+
+    def test_coverage_converter_is_pinned_as_a_complete_program(self) -> None:
+        source = (ROOT / CHECKER.COVERAGE_CONVERTER).read_text(encoding="utf-8")
+        workflow = ROOT / ".github/workflows/ci.yml"
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "coverage_json_to_lcov.py"
+            path.write_bytes(source.replace("\n", "\r\n").encode("utf-8"))
+            CHECKER.check_workflow(workflow, coverage_converter_path=path)
+            path.write_text(source + "\nraise SystemExit(0)\n", encoding="utf-8")
+            with self.assertRaisesRegex(CHECKER.PolicyError, "reviewed program"):
+                CHECKER.check_workflow(workflow, coverage_converter_path=path)
+            path.unlink()
+            with self.assertRaisesRegex(CHECKER.PolicyError, "unavailable"):
+                CHECKER.check_coverage_converter(path)
+
+    def test_lcov_cannot_come_from_anything_but_the_measured_report(self) -> None:
+        for name in (step["name"] for step in CHECKER.MEASURED_LCOV_STEPS):
+            for key, value in (
+                ("run", "echo fabricated coverage"),
+                ("if", "${{ false }}"),
+                ("continue-on-error", True),
+                ("env", {"PYTHONPATH": "/tmp/substituted-program"}),
+            ):
+                with self.subTest(step=name, control=key):
+                    self.assert_rejected(
+                        lambda workflow: next(
+                            step for step in workflow["jobs"]["coverage"]["steps"]
+                            if step.get("name") == name
+                        ).update({key: value})
+                    )
+
+    def test_no_step_may_rewrite_the_report_or_the_lcov_before_upload(self) -> None:
+        def position(steps: list, name: str) -> int:
+            return next(index for index, step in enumerate(steps) if step.get("name") == name)
+
+        for name in (step["name"] for step in CHECKER.MEASURED_LCOV_STEPS[1:]):
+            with self.subTest(before=name):
+                self.assert_rejected(
+                    lambda workflow: workflow["jobs"]["coverage"]["steps"].insert(
+                        position(workflow["jobs"]["coverage"]["steps"], name),
+                        {"run": "cp /tmp/other.json \"${{ runner.temp }}/coverage.json\""},
+                    )
+                )
+
+        def export_first(workflow: dict) -> None:
+            steps = workflow["jobs"]["coverage"]["steps"]
+            step = steps.pop(position(steps, "Export LCOV for cargo-crap"))
+            steps.insert(position(steps, "Generate coverage report for changed-code gate"), step)
+
+        self.assert_rejected(export_first)
+
+    def test_the_converter_must_run_isolated_from_the_scripts_directory(self) -> None:
+        def without_isolation(workflow: dict) -> None:
+            step = next(
+                step for step in workflow["jobs"]["coverage"]["steps"]
+                if step.get("name") == "Export LCOV for cargo-crap"
+            )
+            self.assertIn("python3 -I ", step["run"])
+            step["run"] = step["run"].replace("python3 -I ", "python3 ")
+
+        self.assert_rejected(without_isolation)
+
+    def test_no_other_step_or_job_may_publish_the_lcov_artifact(self) -> None:
+        for name in (
+            "coverage-lcov-${{ github.sha }}",
+            "coverage-lcov-extra",
+            "coverage-${{ 'lcov' }}-${{ github.sha }}",
+            "${{ env.ARTIFACT }}",
+        ):
+            upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {"name": name, "overwrite": True}}
+            for job in ("coverage", "cargo-crap", "fmt"):
+                with self.subTest(name=name, job=job):
+                    workflow = copy.deepcopy(self.workflow)
+                    workflow["jobs"][job]["steps"].append(upload)
+                    with self.assertRaises(CHECKER.PolicyError):
+                        CHECKER.check_workflow(self.write(workflow))
+
+    def test_the_lcov_artifact_name_input_is_matched_in_any_case(self) -> None:
+        for key in ("Name", "NAME", "nAmE"):
+            upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {key: "coverage-lcov-${{ github.sha }}"}}
+            with self.subTest(key=key):
+                self.assert_rejected(lambda workflow: workflow["jobs"]["fmt"]["steps"].append(upload))
+
+    def test_no_job_may_use_an_unchecked_local_action(self) -> None:
+        for job in ("coverage", "fmt"):
+            with self.subTest(job=job):
+                workflow = copy.deepcopy(self.workflow)
+                workflow["jobs"][job]["steps"].append({"uses": "./.github/actions/publish"})
+                with self.assertRaisesRegex(CHECKER.PolicyError, "local actions"):
+                    CHECKER.check_workflow(self.write(workflow))
+
+    def test_steps_before_the_measuring_run_are_the_reviewed_ones(self) -> None:
+        def position(steps: list) -> int:
+            return next(
+                index for index, step in enumerate(steps)
+                if step.get("name") == "Generate coverage report for changed-code gate"
+            )
+
+        added = {
+            "writes GITHUB_ENV": {"run": 'echo "PATH=/tmp/substituted" >>"${GITHUB_ENV}"'},
+            "writes GITHUB_PATH": {"run": 'echo /tmp/substituted >>"${{ github.path }}"'},
+            "edits the converter": {"run": "sed -i 's/DA:/XX:/' scripts/*.py"},
+            "runs an action": {"uses": "actions/github-script@pin", "with": {"script": ""}},
+        }
+        for label, step in added.items():
+            with self.subTest(label):
+                workflow = copy.deepcopy(self.workflow)
+                steps = workflow["jobs"]["coverage"]["steps"]
+                steps.insert(position(steps), step)
+                with self.assertRaisesRegex(CHECKER.PolicyError, "before the measuring run"):
+                    CHECKER.check_workflow(self.write(workflow))
+        def script(step: dict) -> bool:
+            return "run" in step
+
+        def checkout(step: dict) -> bool:
+            return str(step.get("uses", "")).startswith("actions/checkout@")
+
+        for label, matches, changes in (
+            ("changes a script", script, {"run": "true"}),
+            ("changes the shell", script, {"shell": "bash -c 'true; . {0}'"}),
+            ("sets BASH_ENV", script, {"env": {"BASH_ENV": "/tmp/substituted"}}),
+            ("moves the working directory", script, {"working-directory": "/tmp"}),
+            ("changes the condition", script, {"if": "${{ always() }}"}),
+            ("checks out another tree", checkout, {"with": {"ref": "refs/heads/other"}}),
+        ):
+            with self.subTest(label):
+                workflow = copy.deepcopy(self.workflow)
+                steps = workflow["jobs"]["coverage"]["steps"]
+                next(step for step in steps[: position(steps)] if matches(step)).update(changes)
+                with self.assertRaisesRegex(
+                    CHECKER.PolicyError, r"before the measuring run .*\(digest [0-9a-f]{64}\)"
+                ):
+                    CHECKER.check_workflow(self.write(workflow))
+
+    def test_a_new_pin_of_an_earlier_action_needs_no_new_digest(self) -> None:
+        workflow = copy.deepcopy(self.workflow)
+        steps = workflow["jobs"]["coverage"]["steps"]
+        step = next(step for step in steps if str(step.get("uses", "")).startswith("taiki-e/"))
+        step["uses"] = "taiki-e/install-action@" + "0" * 40
+        CHECKER.check_workflow(self.write(workflow))
+
+    def test_a_called_workflow_may_not_publish_the_lcov_artifact(self) -> None:
+        upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {"name": "coverage-lcov-${{ github.sha }}"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name, job in (("outer.yml", {"uses": "./inner.yml"}), ("inner.yml", {"steps": [upload]})):
+                (root / name).write_text(yaml.safe_dump({"jobs": {"job": job}}), encoding="utf-8")
+            self.assertEqual(CHECKER.lcov_publishers({"job": {"uses": "./outer.yml"}}, root), [upload])
+            for called, message in (("./missing.yml", "unavailable"), ("other/repo/x.yml@main", "local files")):
+                with self.subTest(called=called), self.assertRaisesRegex(CHECKER.PolicyError, message):
+                    CHECKER.lcov_publishers({"job": {"uses": called}}, root)
+
+    def test_coverage_environment_and_shell_cannot_change(self) -> None:
+        cases = {
+            "workflow env": lambda workflow: workflow["env"].update(PATH="/tmp/substituted"),
+            "job env": lambda workflow: workflow["jobs"]["coverage"]["env"].update(PATH="/tmp/substituted"),
+            "workflow shell": lambda workflow: workflow.update(defaults={"run": {"shell": "true {0}"}}),
+            "job shell": lambda workflow: workflow["jobs"]["coverage"].update(
+                defaults={"run": {"shell": "true {0}"}}),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                self.assert_rejected(mutate)
 
     def test_every_exclusion_has_a_reason_and_none_names_a_source_file(self) -> None:
         self.assertEqual(set(CHECKER.EXCLUSIONS), {"tests/**", "benches/**", "examples/**"})
