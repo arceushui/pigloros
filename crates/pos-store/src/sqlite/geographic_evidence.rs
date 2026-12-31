@@ -61,14 +61,15 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn plan(store: &SqliteStore) -> rusqlite::Result<String> {
-        store
+        let mut statement = store
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", query_sql()))?
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", query_sql()))?;
+        let lines = statement
             .query_map(params![TimelineId::new().to_string()], |row| {
                 row.get::<_, String>(3)
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map(|lines| lines.join("\n"))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(lines.join("\n"))
     }
 
     fn assert_events_searched_by_lineage(store: &SqliteStore) -> TestResult {
