@@ -455,3 +455,23 @@ fn each_chained_root_rebuilds_its_chain<S: History>() -> TestResult {
     Ok(())
 }
 both_backends!(each_chained_root_rebuilds_its_chain);
+
+fn a_fork_generation_is_declared_while_the_parent_s_segment_is_full<S: History>() -> TestResult {
+    let mut store = Shared::new(S::open()?);
+    let Seeded { host, fork, .. } = seed(&mut store)?;
+    store.lock().fill(root_id())?;
+    assert!(store.next_factual_segment(root_id())?.opens);
+    let mut stager = DeclaringStager::new(&fork)?;
+    let declared = declare_generation(
+        &mut stager,
+        &NoInterventionValuesV1,
+        &store,
+        &host.plan,
+        generation(1),
+        (FRONTIER_TICK, CUT_SEQ),
+    )?;
+    assert_eq!(declared.nodes.len(), fork.nodes.len());
+    assert_eq!(declared.edges.len(), fork.edges.len());
+    Ok(())
+}
+both_backends!(a_fork_generation_is_declared_while_the_parent_s_segment_is_full);
