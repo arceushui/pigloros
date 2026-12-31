@@ -1,9 +1,3 @@
-//! ADR-105 `ImportedForkAttributionAdmissionV1` (`IFA1`).
-//!
-//! The immutable admission fact that an import commits and Replay reads. It
-//! is derived only from an exact `FAE1` plus the admitted policy generation;
-//! this value is not itself proof that any import committed.
-
 use crate::crypto::{CanonicalEmit, CanonicalSink};
 
 use super::{
@@ -15,46 +9,26 @@ use super::{
 };
 use crate::{Hash, TimelineId};
 
-/// Maximum accepted canonical `IFA1` bytes, per ADR-105 r6 erratum E3.
-///
-/// The largest valid record, with a 128-byte issuer ID and every integer at
-/// its widest, is 428 bytes.
 pub const MAX_IMPORTED_FORK_ATTRIBUTION_ADMISSION_BYTES_V1: usize = 512;
 
-/// Construction fields for one `IFA1` import admission record.
-///
-/// The wire layout is the 12-element array of ADR-105 r6 erratum E3.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportedForkAttributionAdmissionInputV1 {
-    /// `IFA1` field 2: the `FAE1` import operation ID.
     pub import_operation_id: Hash,
-    /// `IFA1` field 3: the primitive `FAO1` code-2 origin digest.
     pub authority_origin_digest: Hash,
-    /// `IFA1` field 4: the full signed-envelope digest.
     pub full_envelope_digest: Hash,
-    /// `IFA1` field 5: the exact `FAI1` issuer identity.
     pub issuer: ForkAttributionIssuerV1,
-    /// `IFA1` field 6: the admitting `FIP1` digest.
     pub issuer_policy_digest: Hash,
-    /// `IFA1` field 7: the admitting `FIP1` generation.
     pub issuer_policy_generation: u64,
-    /// `IFA1` field 8: the child Fork Timeline ID.
     pub child_timeline_id: TimelineId,
-    /// `IFA1` field 9: the final logical head.
     pub final_logical_head: u64,
-    /// `IFA1` field 10: the committed closure root.
     pub closure_root: Hash,
-    /// `IFA1` field 11 (revision 6): the ADR-099 digest of the carried `FAR1`.
     pub fork_admission_digest: Hash,
 }
 
-/// Strict portable `IFA1` bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportedForkAttributionAdmissionV1(ImportedForkAttributionAdmissionInputV1);
 
 impl ImportedForkAttributionAdmissionV1 {
-    /// Validate one admission record.
-    ///
     /// # Errors
     /// Returns `FieldOutOfBounds` for any zero digest or a zero policy generation.
     pub fn new(input: ImportedForkAttributionAdmissionInputV1) -> Result<Self, Error> {
@@ -72,12 +46,6 @@ impl ImportedForkAttributionAdmissionV1 {
         Ok(Self(input))
     }
 
-    /// Derive the admission record for one exact envelope.
-    ///
-    /// The child and final head come from `FTI1`, which the import seam must
-    /// prove equal to `FAR1`; the `FAR1` digest is recomputed from the exact
-    /// carried bytes.
-    ///
     /// # Errors
     /// Returns `FieldOutOfBounds` for a zero policy generation.
     pub fn from_envelope(
@@ -101,13 +69,11 @@ impl ImportedForkAttributionAdmissionV1 {
         })
     }
 
-    /// Return the validated `IFA1` fields.
     #[must_use]
     pub const fn input(&self) -> &ImportedForkAttributionAdmissionInputV1 {
         &self.0
     }
 
-    /// Encode the exact twelve-field deterministic-CBOR `IFA1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(448);
@@ -115,16 +81,12 @@ impl ImportedForkAttributionAdmissionV1 {
         out
     }
 
-    /// Measure these exact canonical bytes without allocating an encoding buffer.
-    ///
     /// # Errors
     /// Returns `LengthOverflow` if checked arithmetic cannot fit the target's `usize`.
     pub fn canonical_cbor_len(&self) -> Result<usize, crate::CanonicalLengthErrorV1> {
         crate::crypto::measure(self)
     }
 
-    /// Decode exact canonical `IFA1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, or noncanonical bytes.
     pub fn from_canonical_cbor(bytes_in: &[u8]) -> Result<Self, Error> {
