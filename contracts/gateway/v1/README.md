@@ -863,8 +863,9 @@ never authorizes another. Every operation is loopback-only. The acting entity is
 - **Replay.** `createReplay` names an export of the acting entity (`export_id`), its current
   manifest digest (`expected_manifest_digest`) and one `events` member (`timeline_id`); an unknown
   or foreign export, another Timeline or another digest is `404`. The Gateway rebuilds the export
-  to check it, under the export build slot: a running build is a retryable `429`, and a rebuild
-  past its time limit a retryable `504`. A Timeline without a Replay record is
+  to check it, under the export build slot: a running build is a retryable `429`, a rebuild past
+  its time limit a retryable `504`, and an item that changes during the rebuild a retryable
+  `503`. A Timeline without a Replay record is
   `409 artifact-missing`, an export of another release `409 incompatible-profile`, and a record
   weaker than `minimum_replay_claim` `409 replay-claim-insufficient`. If the subject's own erasure
   reaches the Replay before it runs it ends `failed` with `input-deleted`, and if the manifest
@@ -1090,13 +1091,14 @@ to the TRX1 `export_id`.
   after a restart, a mode rotation or an erasure of the subject, without building anything. A
   fresh request takes the store-wide single-flight build slot (`export_builds_in_flight`; a
   retryable `429` without `Retry-After` while another build runs, which the status read and the
-  member read share) and builds and evaluates every member in one store command with a
-  two-second budget and its own byte totals. While it runs, a command another route submitted
-  can wait past its executor deadline. A fresh request is also bounded by
+  member read share) and builds and evaluates every member in short store commands with an
+  eight-second deadline and its own byte totals. Other requests are served between them. If an
+  item of the export is erased, hidden or restored while it builds, the answer is a retryable
+  `503`. A fresh request is also bounded by
   `exports_per_minute` (a retryable `429` with `Retry-After`) and `exports_per_store` (a permanent
   `429`). An export over `export_members`, `export_bytes`, `export_read_bytes` or
   `export_mode_profiles` is a permanent `409 resource-limit-exceeded`, because a pinned cut only
-  grows; the invariant `export_bytes` is at most `export_member_bytes` holds. The `202` receipt names the export
+  grows. The `202` receipt names the export
   (`request_id` = `operation_id`), and `bound_inputs` are the `cut` (the digest of the pinned
   Timelines and revisions), the `consent` and the `mode_profile`.
 - **The Timeline.** The claim is the one `export.request.v1` Event of the export, on the host
@@ -1118,7 +1120,8 @@ to the TRX1 `export_id`.
   `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
   unknown export, another subject's and another Principal's answer the same
   `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
-  lookup. A read whose rebuild passes its budget is a retryable `504`.
+  lookup. A read whose rebuild passes its deadline is a retryable `504`, and one during whose
+  rebuild a listed item changes is a retryable `503`.
 - **Signature.** Each read signs the manifest it has just built with the host export key and
   answers `manifest_signature`, with `repro_manifest.signature` `signed`; a serve that holds no
   export key answers `unsigned` and no `manifest_signature`.

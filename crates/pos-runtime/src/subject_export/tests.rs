@@ -1723,8 +1723,8 @@ fn the_export_constants_have_their_adr_142_values() {
     assert_eq!(MAX_EXPORT_MEMBERS_V1, 1_024);
     assert_eq!(MAX_EXPORT_DATA_MEMBERS_V1, 1_023);
     assert_eq!(MAX_EXPORT_MEMBER_BYTES_V1, 8_388_608);
-    assert_eq!(MAX_EXPORT_BYTES_V1, 8_388_608);
-    assert_eq!(MAX_EXPORT_READ_BYTES_V1, 8_388_608);
+    assert_eq!(MAX_EXPORT_BYTES_V1, 16_777_216);
+    assert_eq!(MAX_EXPORT_READ_BYTES_V1, 16_777_216);
     assert_eq!(EXPORT_READ_EVENT_OVERHEAD_V1, 64);
     assert_eq!(MAX_EXPORT_MANIFEST_BYTES_V1, 262_144);
     assert_eq!(MAX_EXPORT_MODE_PROFILES_V1, 64);

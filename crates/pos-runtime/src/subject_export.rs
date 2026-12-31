@@ -60,9 +60,9 @@ pub const MAX_EXPORT_DATA_MEMBERS_V1: usize = MAX_EXPORT_MEMBERS_V1 - 1;
 /// The largest encoded member, in bytes (`export_member_bytes`).
 pub const MAX_EXPORT_MEMBER_BYTES_V1: usize = 8 * 1024 * 1024;
 /// The largest encoded total of the data members of one export (`export_bytes`).
-pub const MAX_EXPORT_BYTES_V1: usize = 8 * 1024 * 1024;
+pub const MAX_EXPORT_BYTES_V1: usize = 16 * 1024 * 1024;
 /// The most bytes one export build reads (`export_read_bytes`).
-pub const MAX_EXPORT_READ_BYTES_V1: u64 = 8 * 1024 * 1024;
+pub const MAX_EXPORT_READ_BYTES_V1: u64 = 16 * 1024 * 1024;
 /// The bytes a build counts per Event read, on top of its payload and type.
 pub const EXPORT_READ_EVENT_OVERHEAD_V1: u64 = 64;
 /// The largest `EXM1` manifest, in bytes (`repro_manifest_bytes`).

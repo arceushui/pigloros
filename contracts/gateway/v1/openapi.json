@@ -4585,7 +4585,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, the actor's key cannot be used now, or the trust state that says whether the Replay profile is installed cannot be read or is not currently valid.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, its mode binding is stale, the actor's key cannot be used now, or the trust state that says whether the Replay profile is installed cannot be read or is not currently valid. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5554,7 +5554,7 @@
         "tags": [
           "export"
         ],
-        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, its revisions and its counterfactual requests and results. `include` names the classes to export: `events` for the Timelines, `revisions` for the revisions and `ensemble` for the counterfactual requests and results. The export is pinned at creation: the claim records the Timelines with their heads, the actor's `counterfactual-results` root among them for `ensemble`, and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events`, `revisions` and `ensemble`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
+        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, its revisions and its counterfactual requests and results. `include` names the classes to export: `events` for the Timelines, `revisions` for the revisions and `ensemble` for the counterfactual requests and results. The export is pinned at creation: the claim records the Timelines with their heads, the actor's `counterfactual-results` root among them for `ensemble`, and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events`, `revisions` and `ensemble`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in short store commands, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5722,7 +5722,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its erasure store, or its mode binding is stale.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its erasure store, or its mode binding is stale. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5737,7 +5737,7 @@
             }
           },
           "504": {
-            "description": "`temporarily-unavailable` (retryable): the build passed its two-second budget; nothing was appended.",
+            "description": "`temporarily-unavailable` (retryable): the build passed its eight-second deadline; nothing was appended.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5913,7 +5913,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5928,7 +5928,7 @@
             }
           },
           "504": {
-            "description": "`temporarily-unavailable` (retryable): the rebuild passed its two-second budget.",
+            "description": "`temporarily-unavailable` (retryable): the rebuild passed its eight-second deadline.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6090,7 +6090,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale. Also when a pinned item of the export changed during the build; send the request again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6105,7 +6105,7 @@
             }
           },
           "504": {
-            "description": "`temporarily-unavailable` (retryable): the build passed its two-second budget.",
+            "description": "`temporarily-unavailable` (retryable): the build passed its eight-second deadline.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -13370,7 +13370,7 @@
       }
     },
     "export_read_bytes": {
-      "value": 8388608,
+      "value": 16777216,
       "unit": "bytes",
       "scope": "per-input",
       "origin": "new",
@@ -13385,11 +13385,11 @@
       }
     },
     "export_bytes": {
-      "value": 8388608,
+      "value": 16777216,
       "unit": "bytes",
       "scope": "per-input",
       "origin": "new",
-      "source": "#1402 (ADR-142 P15, D10): the data-member bytes of one export, counted by the build itself, sized to one build within its 2-second budget",
+      "source": "#1402 (ADR-142 P15, D10): the data-member bytes of one export, counted by the build itself, sized to one build within its 8-second deadline",
       "surface": "served",
       "direction": "request",
       "enforced_by": {
