@@ -5,7 +5,7 @@
 //! most one share per step. The last step reads the Snapshot under the erasure
 //! fence; encoding it is left to a caller that does not hold the store worker.
 
-use std::{num::NonZeroUsize, time::Instant};
+use std::time::Instant;
 
 use pos_conformance::{
     ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1,
@@ -148,10 +148,13 @@ impl TimelineFoldV1 {
         host: &mut ErasureExecutionHostV1,
         budget: &mut ExportReadBudgetV1,
     ) -> Result<usize, ExportReadErrorV1> {
+        // A root inherits none.
+        if self.fork_seq() == 0 {
+            return Ok(0);
+        }
         let before = budget.remaining_read_bytes;
         let mut read = 0;
-        while self.next <= self.fork_seq()
-            && read < EXPORT_STEP_EVENTS
+        while read < EXPORT_STEP_EVENTS
             && before - budget.remaining_read_bytes
                 < u64::try_from(EXPORT_READ_CALL_BYTES_V1).unwrap_or(u64::MAX)
         {
@@ -161,10 +164,12 @@ impl TimelineFoldV1 {
                 .and_then(|mut reads| {
                     reads.read_export_inherited_history(&self.meta, self.next, budget)
                 })?;
-            // An answer without an Event would be asked for again for ever.
-            let count = NonZeroUsize::new(page.len()).ok_or(ExportReadErrorV1::Incomplete)?;
-            read += count.get();
-            self.next += u64::try_from(count.get()).unwrap_or(u64::MAX);
+            // Only the call past the Fork point answers no Event.
+            if page.is_empty() {
+                break;
+            }
+            read += page.len();
+            self.next += u64::try_from(page.len()).unwrap_or(u64::MAX);
             self.history.append(OpenedEventsV1::new(page));
         }
         Ok(read)

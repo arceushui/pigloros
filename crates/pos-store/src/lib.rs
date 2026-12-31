@@ -115,6 +115,7 @@ pub mod edge_blocks;
 // compatible with both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
 #[doc(hidden)]
 pub mod factual_declaration;
+pub mod factual_segment_plan;
 #[doc(hidden)]
 pub mod factual_tick_plan;
 pub mod fork_admission_authority;

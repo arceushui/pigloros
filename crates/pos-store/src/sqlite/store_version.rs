@@ -8,7 +8,7 @@ use rusqlite::{config::DbConfig, Connection, ErrorCode, OpenFlags};
 use super::{open_ordinary_filename, SqliteStore, SQLITE_BUSY_TIMEOUT};
 
 /// The store version this program reads and writes; a changed meaning of stored data needs a raise too.
-const STORE_VERSION: i64 = 2;
+const STORE_VERSION: i64 = 3;
 
 /// The header value of a database whose tables this version has begun and not finished.
 const UNFINISHED: i64 = -0x5047_0000 - STORE_VERSION;
@@ -183,7 +183,7 @@ mod tests {
     /// The table layout of `STORE_VERSION`, see `the_table_layout_is_pinned_to_its_version`.
     #[cfg(target_os = "linux")]
     const STORE_LAYOUT_DIGEST: &str =
-        "c36125ba17296414ab344d54c22c89e37c104736018ecda976bbbdaed6fb8043";
+        "8784c814f113c6d353838c78610297139047237a7d3ab276dc75b97bfbce60ef";
 
     fn text(path: &Path) -> TestResult<&str> {
         Ok(path.to_str().ok_or("non-UTF-8 path")?)
@@ -264,8 +264,8 @@ mod tests {
     fn another_version_is_refused_and_no_file_changes() -> TestResult {
         for (change, expected) in [
             (
-                "PRAGMA user_version = 3",
-                StoreVersionRefusalV1::Newer { found: 3 },
+                "PRAGMA user_version = 4",
+                StoreVersionRefusalV1::Newer { found: 4 },
             ),
             (
                 "PRAGMA user_version = -1",
@@ -273,8 +273,8 @@ mod tests {
             ),
             (
                 // The version before this one.
-                "PRAGMA user_version = 1",
-                StoreVersionRefusalV1::NotThisVersion { found: 1 },
+                "PRAGMA user_version = 2",
+                StoreVersionRefusalV1::NotThisVersion { found: 2 },
             ),
             (
                 "PRAGMA user_version = 0",
@@ -282,7 +282,7 @@ mod tests {
             ),
             (
                 // Another version's unfinished database.
-                "PRAGMA user_version = -1346830339",
+                "PRAGMA user_version = -1346830340",
                 StoreVersionRefusalV1::NotThisVersion {
                     found: UNFINISHED - 1,
                 },
@@ -312,7 +312,7 @@ mod tests {
         let source = tempfile::tempdir()?;
         let original = changed_store(source.path(), "")?;
         let writer = Connection::open(&original)?;
-        writer.execute_batch("PRAGMA user_version = 3")?;
+        writer.execute_batch("PRAGMA user_version = 4")?;
         // The writer is still open, so this copy is what a crash leaves.
         let copy = tempfile::tempdir()?;
         for name in ["store.db", "store.db-wal"] {
@@ -330,7 +330,7 @@ mod tests {
         assert!(before
             .get("store.db-wal")
             .is_some_and(|log| !log.is_empty()));
-        let newer = StoreVersionRefusalV1::Newer { found: 3 };
+        let newer = StoreVersionRefusalV1::Newer { found: 4 };
         for refused in [
             precheck(&path),
             opened(SqliteStore::open(&path)),
@@ -393,7 +393,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = changed_store(directory.path(), "")?;
         let holder = Connection::open(&path)?;
-        holder.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version = 3")?;
+        holder.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version = 4")?;
         let error = SqliteStore::refuse_other_store_version(&path)
             .err()
             .ok_or("an unread version passed")?;
@@ -401,7 +401,7 @@ mod tests {
         drop(holder);
         assert_eq!(
             precheck(&path),
-            Some(StoreVersionRefusalV1::Newer { found: 3 })
+            Some(StoreVersionRefusalV1::Newer { found: 4 })
         );
         Ok(())
     }
@@ -511,7 +511,7 @@ mod tests {
             "fork_admission_authority",
             "pipeline_admission_fences",
             "counterfactual_forks",
-            "user_version=2",
+            "user_version=3",
         ] {
             let directory = tempfile::tempdir()?;
             let path = text(&directory.path().join("store.db"))?.to_owned();
@@ -519,7 +519,7 @@ mod tests {
             // The read-only validations accept these two stops: only the number refuses them.
             assert_eq!(
                 said.contains("not finished"),
-                ["counterfactual_forks", "user_version=2"].contains(&stage),
+                ["counterfactual_forks", "user_version=3"].contains(&stage),
                 "{stage}: {said}"
             );
             let (version, objects) = state(&path)?;
@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn the_clock_writes_only_a_finished_database_of_this_version() -> TestResult {
-        for (version, said) in [(3, "newer than this program"), (UNFINISHED, "not finished")] {
+        for (version, said) in [(4, "newer than this program"), (UNFINISHED, "not finished")] {
             let directory = tempfile::tempdir()?;
             let change = format!("PRAGMA user_version = {version}");
             let path = changed_store(directory.path(), &change)?;

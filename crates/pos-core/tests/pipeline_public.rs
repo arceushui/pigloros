@@ -2,14 +2,14 @@ use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     assemble_factual_tick, AppendDedupKey, AppendDedupScope, AppendIdentity, CanonicalBytes,
     CorrelationId, EntityId, Event, EventDraft, EventId, FactualDriverStepV1, FactualOutputV1,
-    FactualOwnerIdV1, FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
-    FactualTickShapeV1, Hash, Kind, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
-    PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1, PipelineCommitReceiptV1,
-    PipelineContractErrorV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
-    PipelineObservationAnchorV1, PipelineOutcomeKindV1, PipelineOutcomeV1, PipelinePreconditionV1,
-    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, SchemaVersion, Seq,
-    TentativePipelineResultV1, TimelineId, WallTime, MAX_PIPELINE_DRAFTS_PER_BATCH,
-    MAX_PIPELINE_DRAFT_BATCH_BYTES, PIPELINE_CONTRACT_VERSION_V1,
+    FactualOwnerIdV1, FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualTickDependenciesV1, FactualTickShapeV1, Hash, Kind, PipelineAdmissionBasisDraftV1,
+    PipelineAdmissionBasisV1, PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1,
+    PipelineCommitReceiptV1, PipelineContractErrorV1, PipelineDraftBatchV1, PipelineEvidenceRefV1,
+    PipelineIngressV1, PipelineObservationAnchorV1, PipelineOutcomeKindV1, PipelineOutcomeV1,
+    PipelinePreconditionV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1,
+    SchemaVersion, Seq, TentativePipelineResultV1, TimelineId, WallTime,
+    MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES, PIPELINE_CONTRACT_VERSION_V1,
 };
 use ulid::Ulid;
 
@@ -116,6 +116,7 @@ fn tick_dependencies(
         attempt_id: ok(PipelineAttemptIdV1::try_new([1; 16])),
         evidence_digest: evidence,
         authority_grant: hash(5),
+        segment: FactualSegmentBindingV1::FIRST,
     };
     let shape = match ingress {
         PipelineIngressV1::HumanProposedAction => FactualTickShapeV1::Human(drafts.to_vec()),

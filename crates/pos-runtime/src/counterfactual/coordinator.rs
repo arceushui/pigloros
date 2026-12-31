@@ -111,7 +111,7 @@ use pos_conformance::{
 };
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
-    assemble_provisional_tick, CounterfactualBasisV1, CounterfactualDependencyErrorV1,
+    assemble_provisional_tick, CoreError, CounterfactualBasisV1, CounterfactualDependencyErrorV1,
     CounterfactualDependencyRecordingPortV1, CounterfactualFactsV1,
     CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationInputV1, CounterfactualInvalidationOutcomeV1,
@@ -256,6 +256,10 @@ pub enum CounterfactualAdmissionErrorV1 {
     /// The Fork's recorded parent cut is absent or is not the plan's.
     #[error("counterfactual parent cut was not found")]
     ParentCutNotFound,
+    /// The parent is bound to a community profile, so no counterfactual work
+    /// is served from a cut of it.
+    #[error("counterfactual work is unavailable on the parent Timeline")]
+    ParentUnavailable,
     /// A required direct dependency edge is missing under `Reject`.
     #[error("counterfactual dependency graph is incomplete")]
     DependencyGraphIncomplete(UnknownEdgeCoordinateV1),
@@ -770,8 +774,10 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     /// step node that declares no input. The Fork's cut
     /// must not be mid-Tick and `plan.parent_cut_tick` must equal the cut
     /// Tick of the parent's recorded prefix, otherwise
-    /// [`CounterfactualAdmissionErrorV1::ParentCutNotFound`]; a failed
-    /// prefix read is [`CounterfactualAdmissionErrorV1::Store`]. The store's
+    /// [`CounterfactualAdmissionErrorV1::ParentCutNotFound`]; a parent bound
+    /// to a community profile is
+    /// [`CounterfactualAdmissionErrorV1::ParentUnavailable`], and any other
+    /// failed prefix read [`CounterfactualAdmissionErrorV1::Store`]. The store's
     /// `BindingMismatch` for a record it rejects is
     /// [`CounterfactualAdmissionErrorV1::Store`]. Every error except
     /// [`CounterfactualAdmissionErrorV1::CommitOutcomeUnknown`] commits
@@ -1644,6 +1650,15 @@ fn operation_base(generation: ForkGenerationV1, tick: u64, plan_digest: Hash) ->
     Hash::from_bytes(*hasher.finalize().as_bytes())
 }
 
+/// A parent whose cuts the store does not serve is unavailable; any other
+/// failed read is a storage failure.
+const fn parent_cut_refusal(error: &CoreError) -> CounterfactualAdmissionErrorV1 {
+    match error {
+        CoreError::ArtifactUnavailable => CounterfactualAdmissionErrorV1::ParentUnavailable,
+        _ => STORAGE_FAILURE,
+    }
+}
+
 /// Require the parent's recorded factual prefix to end a Tick at the plan's
 /// cut `Seq`, and that Tick to be the plan's parent cut Tick.
 fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
@@ -1656,7 +1671,7 @@ fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
             TimelineId::from_ulid(parent),
             Seq::from_u64(plan.parent_cut_seq),
         )
-        .or(Err(STORAGE_FAILURE))?;
+        .map_err(|error| parent_cut_refusal(&error))?;
     match cut {
         FactualCutV1::Boundary { cut_tick } if cut_tick == plan.parent_cut_tick => Ok(()),
         _ => Err(CounterfactualAdmissionErrorV1::ParentCutNotFound),
@@ -2306,8 +2321,8 @@ mod tests {
     use pos_core::factual_dependency::BoundFactualNodeV1;
     use pos_core::{
         CanonicalBytes, CoreError, EntityId, FactualFoldCursorV1, FactualFoldWindowV1,
-        FactualHeadV1, Kind, RecordedSetCountsV1, MAX_RECORDED_DEPENDENCY_NODES_V1,
-        MAX_TICK_DEPENDENCY_NODES_V1,
+        FactualHeadV1, FactualNextSegmentV1, Kind, RecordedSetCountsV1,
+        MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
     };
 
     use super::*;
@@ -2514,7 +2529,7 @@ mod tests {
             Ok(self.answered(None))
         }
 
-        fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+        fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
             Self::unused()
         }
 

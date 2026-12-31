@@ -18,7 +18,7 @@ use crate::{
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
     DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1, DependencyReadScopeV1,
     EntityId, EventDraft, ForkGenerationV1, Hash, Kind, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, Seq, TickDependencyRecordV1, TimelineId,
+    RecordedNodeOriginV1, SegmentSealV1, Seq, TickDependencyRecordV1, TimelineId,
 };
 
 /// `RCF1` self-digest domain.
@@ -186,6 +186,22 @@ pub struct SeededFactualTickV1 {
     pub last_seq: Seq,
     /// The `(seq, node artifact digest)` binding of each Event-backed node.
     pub event_nodes: Vec<(Seq, Hash)>,
+}
+
+/// The segment rows a store holds for one Timeline's committed prefix.
+///
+/// Each list is in the order of its key.
+/// `factual_segment_rows_for_test` reads them from the Memory and `SQLite`
+/// adapters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FactualSegmentRowsV1 {
+    /// Each seal with its stored digest, by segment index.
+    pub seals: Vec<(SegmentSealV1, Hash)>,
+    /// Each frontier's stored bytes and digest, by segment index.
+    pub frontiers: Vec<(Vec<u8>, Hash)>,
+    /// Each chained Tick with its declaration digest and chain digest, by
+    /// Tick.
+    pub chain: Vec<(u64, Hash, Hash)>,
 }
 
 /// A result of the counterfactual storage port.

@@ -43,8 +43,20 @@ const ENCRYPTED: &[(&str, &str)] = &[
         "timeline_id generation tick scheduler_position owner_id output_ordinal schema_id artifact_digest class origin sealed record_tick record_position first_edge edge_count",
     ),
     (
+        "counterfactual_dependency_record_chain",
+        "timeline_id tick sealed key_person key_epoch",
+    ),
+    (
         "counterfactual_dependency_records",
         "timeline_id generation record_tick node_count edge_count input_count salt key_person key_epoch",
+    ),
+    (
+        "counterfactual_dependency_segment_frontiers",
+        "timeline_id segment_index opening_tick sealed key_person key_epoch",
+    ),
+    (
+        "counterfactual_dependency_segment_seals",
+        "timeline_id segment_index first_tick last_tick node_count edge_count input_count chain_from_tick sealed key_person key_epoch",
     ),
     (
         "counterfactual_forks",

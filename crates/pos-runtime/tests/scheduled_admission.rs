@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use pos_core::{
@@ -20,17 +20,17 @@ use pos_core::{
     DelegateClassV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId,
     ErasureContainmentGateV1, Event, EventDraft, EventStore, FactualDependencyErrorV1,
     FactualEventRefV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHostOwnerV1,
-    FactualNodeKeyV1, FactualPrefixReadPortV1, FactualTickDependenciesV1, Hash, Kind,
-    PersistedAuthorityV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1, PipelineEvidenceRefV1,
-    PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, Plugin,
-    PluginId, PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
-    Reducer, Seq, SeqRange, State, TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
-    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
-    GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    FactualNextSegmentV1, FactualNodeKeyV1, FactualPrefixReadPortV1, FactualSegmentBindingV1,
+    FactualTickDependenciesV1, Hash, Kind, PersistedAuthorityV1, PipelineAdmissionBasisDraftV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1,
+    PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1,
+    PipelineSecurityRevisionsV1, Plugin, PluginId, PrincipalRefV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Reducer, Seq, SeqRange, State,
+    TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
+    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
+    FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
     MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
     MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
     PIPELINE_CONTRACT_VERSION_V1,
@@ -40,6 +40,7 @@ use pos_runtime::{
     PluginRegistry, ProjectionKey, RuntimeError, ScheduledAdmissionStoreV1,
     ScheduledDriverBindingV1, ScheduledPassAdmissionV1, StepOutput, TimelineHistorySegment,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use ulid::Ulid;
 
@@ -61,6 +62,9 @@ type SeededTick = pos_core::counterfactual_store::test_fixtures::SeededFactualTi
 /// The seeding seam both adapters expose until slices 8 and 9 write rows.
 trait Seed {
     fn seed(&mut self, timeline: TimelineId, ticks: &[SeededTick]);
+
+    /// Count `counts` more in the open segment of `timeline`.
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1);
 }
 
 impl Seed for MemoryStore {
@@ -68,12 +72,22 @@ impl Seed for MemoryStore {
     fn seed(&mut self, timeline: TimelineId, ticks: &[SeededTick]) {
         ok(self.seed_factual_prefix(timeline, ticks));
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        self.fill_factual_set_for_test(timeline, counts);
+    }
 }
 
 impl Seed for SqliteStore {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn seed(&mut self, timeline: TimelineId, ticks: &[SeededTick]) {
         ok(self.seed_factual_prefix(timeline, ticks));
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fill(&mut self, timeline: TimelineId, counts: RecordedSetCountsV1) {
+        ok(self.fill_factual_set_for_test(timeline, counts));
     }
 }
 
@@ -809,11 +823,11 @@ impl FactualPrefixReadPortV1 for LostOutcomePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.inner.factual_set_counts(timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1351,11 +1365,11 @@ impl FactualPrefixReadPortV1 for FenceRejectingPorts<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        FactualPrefixReadPortV1::factual_set_counts(&*self.inner, timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        FactualPrefixReadPortV1::next_factual_segment(&*self.inner, timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1791,6 +1805,7 @@ fn skewed(basis: &PipelineAdmissionBasisV1, skew: u64) -> PipelineAdmissionBasis
         declared.output_bindings().to_vec(),
         declared.event_nodes().to_vec(),
         declared.fold().clone(),
+        declared.segment(),
     );
     ok(PipelineAdmissionBasisV1::try_from_draft(
         PipelineAdmissionBasisDraftV1 {
@@ -1886,11 +1901,11 @@ impl FactualPrefixReadPortV1 for DigestRecordingPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(
+    fn next_factual_segment(
         &self,
         timeline: pos_core::TimelineId,
-    ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
-        self.inner.factual_set_counts(timeline)
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2399,9 +2414,13 @@ impl FactualPrefixReadPortV1 for CountsPorts<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
         self.reads.set(self.reads.get() + 1);
-        Ok(self.counts)
+        Ok(FactualNextSegmentV1 {
+            open_counts: self.counts,
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2594,6 +2613,126 @@ fn observe_refuses_an_exhausted_timeline_before_any_driver_steps() {
         let mut port = CountsPorts::new(store.as_mut(), AT_THRESHOLD);
         ok(host.observe(&registry, &mut port, timeline));
         assert!(ok(store.pipeline_admission_fence(timeline)).is_some());
+    }
+}
+
+/// A local-host session over one new Timeline of `store`.
+struct Session {
+    timeline: TimelineId,
+    host: &'static LocalScheduledAdmissionHostV1,
+    registry: PluginRegistry,
+}
+
+impl Session {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn open(store: &mut dyn Harness) -> Self {
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        ok(store.bind_erasure_gate(Arc::clone(&gate)));
+        Self {
+            timeline: ok(store.create_timeline("rollover")).id(),
+            host: ok(LocalScheduledAdmissionHostV1::shared(
+                &pos_core::AuthorityTrustRootSealV1::for_composition_root(),
+            )),
+            registry: PluginRegistry::new().with_erasure_gate(gate),
+        }
+    }
+
+    /// Observe, step every Driver at the head and admit the pass.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn pass(&mut self, store: &mut dyn Harness) -> Result<(), RuntimeError> {
+        let timeline = self.timeline;
+        let observed = self.host.observe(&self.registry, store, timeline);
+        observed.map(|revisions| {
+            let head = ok(store.logical_head(timeline));
+            let ancestry = root_ancestry(timeline);
+            ok(self.registry.step_all_anchored(timeline, &ancestry, head));
+            receipt(
+                self.host
+                    .admit(&mut self.registry, store, revisions, head, 1),
+            );
+        })
+    }
+}
+
+/// Both adapters, with rollover and without it.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn rolling_stores() -> Vec<(&'static str, bool, Box<dyn Harness>)> {
+    let memory = MemoryStore::new().with_segment_rollover(SegmentRolloverV1::Off);
+    let sqlite = ok(SqliteStore::open(":memory:")).with_segment_rollover(SegmentRolloverV1::Off);
+    let mut all: Vec<(&'static str, bool, Box<dyn Harness>)> = stores()
+        .into_iter()
+        .map(|(name, store)| (name, true, store))
+        .collect();
+    all.push(("memory without rollover", false, Box::new(memory)));
+    all.push(("sqlite without rollover", false, Box::new(sqlite)));
+    all
+}
+
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_pass_at_the_bound_rolls_over_and_is_refused_without_rollover() {
+    for (name, rolls, mut store) in rolling_stores() {
+        let mut session = Session::open(store.as_mut());
+        let log = Log::default();
+        register(&mut session.registry, driver("first", vec![b"a1"], &log));
+        ok(session.pass(store.as_mut()));
+        store.fill(session.timeline, exhausted_counts()[0]);
+
+        let outcome = session.pass(store.as_mut());
+
+        assert_eq!(outcome.is_ok(), rolls, "{name}");
+        assert_eq!(
+            outcome.err().is_some_and(|error| is_set_exhausted(&error)),
+            !rolls,
+            "{name}"
+        );
+        let next = ok(store.next_factual_segment(session.timeline));
+        assert_eq!(next.binding.index, u64::from(rolls), "{name}");
+        // A refused `observe` steps no Driver.
+        let steps = if rolls { 2 } else { 1 };
+        assert_eq!(count(&log, ":commit"), steps, "{name}");
+    }
+}
+
+/// The Driver name and Event type of each of a hundred residents. A Driver
+/// borrows both for the program's life, which a static lends without a leak.
+static RESIDENTS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let resident = |number| {
+        let name = format!("resident-{number}");
+        let event_type = format!("agent.scheduled.resident-{number}");
+        (name, event_type)
+    };
+    (0..100).map(resident).collect()
+});
+
+/// Residents keep committing across many segments, and a Tick records no more
+/// in a late segment than in an early one.
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn a_hundred_residents_record_the_same_per_tick_across_eleven_segments() {
+    for (name, mut store) in stores() {
+        let mut session = Session::open(store.as_mut());
+        let log = Log::default();
+        for (resident, event_type) in RESIDENTS.iter() {
+            let mut scripted = driver("observer", vec![b"a1"], &log);
+            scripted.name = resident;
+            scripted.event_type = event_type;
+            register(&mut session.registry, scripted);
+        }
+        ok(session.pass(store.as_mut()));
+        let mut per_tick = Vec::new();
+        for segment in 1..=11_u64 {
+            store.fill(session.timeline, exhausted_counts()[0]);
+            ok(session.pass(store.as_mut()));
+            let next = ok(store.next_factual_segment(session.timeline));
+            assert_eq!(next.binding.index, segment, "{name}");
+            per_tick.push(next.open_counts);
+        }
+        // Segment 1 opens with the second Tick ever, so compare the later ones.
+        assert!(
+            per_tick[1..].windows(2).all(|pair| pair[0] == pair[1]),
+            "{name}: {per_tick:?}"
+        );
     }
 }
 
@@ -4335,7 +4474,7 @@ fn forwarded_events_are_recorded_once_as_ingress_nodes_on_both_adapters() {
 
         // The snapshot, three ingress nodes, the step node, the one output, and
         // the fold checkpoint node over the three Events (ADR-064 R4.2).
-        let counts = ok(store.factual_set_counts(host.timeline));
+        let counts = ok(store.next_factual_segment(host.timeline)).open_counts;
         assert_eq!(counts.nodes, declared_nodes(&basis).len(), "{name}");
         assert_eq!(counts.nodes, 7, "{name}");
         let seqs = [1, 2, 3, 4].map(Seq::from_u64);
@@ -4355,7 +4494,7 @@ fn forwarded_events_are_recorded_once_as_ingress_nodes_on_both_adapters() {
         let cut = all_at(5, &latest);
         let next = pass_basis(&host, &mut registry, store.as_mut(), &cut, 2);
         assert_eq!(bound_seqs(&next), [5], "{name}");
-        let after = ok(store.factual_set_counts(host.timeline));
+        let after = ok(store.next_factual_segment(host.timeline)).open_counts;
         assert_eq!(
             after.nodes,
             counts.nodes + declared_nodes(&next).len(),
@@ -4389,7 +4528,7 @@ fn a_restored_history_node_is_recorded_once_on_both_adapters() {
         let cut = due_at(4, &latest, BOTH_DUE_NS);
         let later = pass_basis(&host, &mut registry, store.as_mut(), &cut, 3);
         assert_eq!(count_owned_by(&later, HISTORY), 0, "{name}");
-        let recorded = ok(store.factual_set_counts(host.timeline));
+        let recorded = ok(store.next_factual_segment(host.timeline)).open_counts;
         let declared = declared_nodes(&basis).len() + declared_nodes(&later).len();
         assert_eq!(recorded.nodes, declared, "{name}");
     }
@@ -4593,8 +4732,11 @@ impl FactualPrefixReadPortV1 for FoldProbePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.inner.factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -5264,9 +5406,9 @@ fn each_restart_adds_one_history_node_and_one_edge_to_the_store_on_both_adapters
         let host = Host::prepare(store.as_mut(), 1_000);
         let (mut nodes, mut edges) = (0, 0);
         for restart in 1..=RESTARTS {
-            let before = ok(store.factual_set_counts(host.timeline));
+            let before = ok(store.next_factual_segment(host.timeline)).open_counts;
             let basis = restart_and_step(&host, store.as_mut(), restart);
-            let after = ok(store.factual_set_counts(host.timeline));
+            let after = ok(store.next_factual_segment(host.timeline)).open_counts;
             assert_eq!(basis.dependencies().tick(), u64::from(restart), "{name}");
             let declared = basis.dependencies().record();
             assert_eq!(after.nodes, before.nodes + declared.nodes().len(), "{name}");
@@ -5330,10 +5472,10 @@ fn a_typical_tick_costs_17_nodes_and_61_edges_one_edge_more_than_the_r4_baseline
         for key in 1..=4_u8 {
             let events = committed_events(store.as_ref(), host.timeline);
             let through = ok(u64::try_from(events.len()));
-            let before = ok(store.factual_set_counts(host.timeline));
+            let before = ok(store.next_factual_segment(host.timeline)).open_counts;
             let cut = all_at(through, &events);
             let basis = pass_basis(&host, &mut registry, store.as_mut(), &cut, key);
-            let after = ok(store.factual_set_counts(host.timeline));
+            let after = ok(store.next_factual_segment(host.timeline)).open_counts;
             costs.push((after.nodes - before.nodes, after.edges - before.edges));
             assert_eq!(count_owned_by(&basis, PREFIX), 1, "{name}");
             assert_eq!(edges_into(&basis, PREFIX), 1, "{name}");

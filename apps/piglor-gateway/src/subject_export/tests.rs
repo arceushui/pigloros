@@ -1109,13 +1109,13 @@ async fn a_freeze_met_by_a_build_step_ends_its_request_as_a_change() {
         let ServedExport { gateway, .. } = served_export(&directory, true).await;
         let root = owned_export_root(&gateway).await;
         let admitted = gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await;
         let export_id = admitted_export(admitted).must().export_id;
         let paused = freezing(&gateway, root);
         let refused = match request {
             0 => paused
-                .admit_subject_export(consented(&paused).await, "k-2", EVENTS)
+                .admit_subject_export(consented(&paused).await, "k-2", EVENTS, None)
                 .await
                 .map(drop),
             1 => paused
@@ -1142,7 +1142,7 @@ async fn an_abandoned_member_read_sends_nothing() {
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
     owned_export_root(&gateway).await;
     let admitted = gateway
-        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
         .await;
     let export_id = admitted_export(admitted).must().export_id;
     let abandoned = AtomicBool::new(true);

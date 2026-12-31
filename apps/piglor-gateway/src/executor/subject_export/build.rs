@@ -441,16 +441,18 @@ impl ExportBuildV1 {
             .pins
             .row(ExportRowIdV1::Timeline(id))
             .ok_or(ExportBuildErrorV1::Internal)?;
-        let meta = row.meta.clone().filter(|_| available && row.readable());
-        let Some(meta) = meta else {
-            let fact = match row.state {
-                ExportRowStateV1::Hidden => SubjectExportMemberFactV1::TimelineHidden,
-                _ => SubjectExportMemberFactV1::TimelineFrozen,
-            };
+        let fact = match row.state {
+            ExportRowStateV1::Hidden => Some(SubjectExportMemberFactV1::TimelineHidden),
+            _ => (!available || !row.readable())
+                .then_some(SubjectExportMemberFactV1::TimelineFrozen),
+        };
+        if let Some(fact) = fact {
             let source = export_timeline_source(id, first, ensemble);
             self.push_member(unread_export_member(source, fact))?;
             self.at += 1;
             return Ok(());
+        }
+        let meta = row.meta.clone().ok_or(ExportBuildErrorV1::Internal)?;
         };
         let end = last.unwrap_or(local_head);
         let rows = last.map(|last| last.saturating_add(1).saturating_sub(first));
@@ -1042,21 +1044,26 @@ mod tests {
     };
     use super::*;
 
+    /// The build of a fresh request for one Event of an owned root.
+    fn fresh_build(host: &mut ErasureExecutionHostV1) -> ExportBuildV1 {
+        let actor = EntityId::new();
+        owned_root(host, actor, 1);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = export_admission_of(ExportLimitsV1::SERVED);
+        let pinned = pin_new_export(host, &commit, &admission, Instant::now());
+        let new = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => Some(*new),
+            ExportPinV1::Retried(_) => None,
+        };
+        new.ok_or("a fresh request builds").must().build
+    }
+
     /// A change and a freeze that a step met are answered as a change, whatever
     /// the pinned rows answer now.
     #[test]
     fn a_change_or_a_freeze_met_by_a_step_is_answered_as_a_change() {
         let mut host = export_host();
-        let actor = EntityId::new();
-        owned_root(&mut host, actor, 1);
-        let commit = fresh_export_commit(actor, "k-1", EVENTS);
-        let admission = export_admission_of(ExportLimitsV1::SERVED);
-        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
-        let new = match export_ok(pinned).must() {
-            ExportPinV1::Build(new) => Some(*new),
-            ExportPinV1::Retried(_) => None,
-        };
-        let build = new.ok_or("a fresh request builds").must().build;
+        let build = fresh_build(&mut host);
         let frozen = ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen);
         for error in [ExportBuildErrorV1::Changed, frozen] {
             let answer = export_ok(build.step_refusal(&mut host, error)).must();

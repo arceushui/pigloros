@@ -45,8 +45,8 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::store::EventStore;
 use pos_core::{
-    ArtifactRegistrationPersistencePortV1, AuthorityGranteeV1, AuthorityTrustRootSealV1, CoreError,
-    FactualPrefixReadPortV1, Hash, TimelineId,
+    ensure_factual_set_headroom, ArtifactRegistrationPersistencePortV1, AuthorityGranteeV1,
+    AuthorityTrustRootSealV1, CoreError, Hash, RecordedSetCountsV1, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -657,7 +657,10 @@ impl MemoryCommunityDomainV1 {
                             sealed.iter().map(|record| record.address).collect();
                         self.history_counts(operation.timeline())
                             .and_then(|history| {
-                                self.check_initialize_budget(operation.timeline(), roster)
+                                check_history_capacity(history, roster)
+                                    .and_then(|()| {
+                                        self.check_initialize_budget(operation.timeline(), roster)
+                                    })
                                     .map(|()| history)
                             })
                             .and_then(|history| {
@@ -714,10 +717,9 @@ impl MemoryCommunityDomainV1 {
 
     /// T's recorded-set counts, the history seed of its counters (R10.3(6)).
     ///
-    /// The store counts a Timeline's own set only, not a Fork child's
-    /// inherited prefix, which the seed of a Fork child must include. Until
-    /// the Fork slice reads that prefix, a Fork child is refused rather than
-    /// undercounted. Like the graph's logical-head read, every store refusal
+    /// The counts cover every segment of the Timeline's history, not only its
+    /// open one. Until the Fork slice seeds a Fork child's counters from its
+    /// inherited prefix, a Fork child is refused rather than guessed. Like the graph's logical-head read, every store refusal
     /// (an absent or erasure-fenced Timeline, a storage failure) is one
     /// outcome: unavailable evidence.
     ///
@@ -731,7 +733,7 @@ impl MemoryCommunityDomainV1 {
             .and_then(|found| found.ok_or(CoreError::TimelineNotFound(timeline)))
             .and_then(|found| {
                 self.store
-                    .factual_set_counts(timeline)
+                    .factual_history_counts(timeline)
                     .map(|counts| (found.meta.fork_point.is_some(), counts))
             })
             .or(Err(Error::EvidenceUnavailable))
@@ -1001,6 +1003,8 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<CommunityInitializationReceiptV1, Error> {
         self.check_writer(&staged)?;
         self.store.commit_community_artifact_batch(&staged.batch)?;
+        // The admitted generation binds the Timeline, never the request.
+        self.store.bind_community_profile(staged.key.0);
         let [metadata_key, cohort_key] = staged.keys;
         let metadata_id = metadata_key.intent().as_input().protection_operation_id;
         self.keys.insert(metadata_id, metadata_key);
@@ -1018,6 +1022,22 @@ impl MemoryCommunityDomainV1 {
         self.initializations.insert(staged.key, staged.committed);
         Ok(staged.receipt)
     }
+}
+
+/// Refuse a Timeline whose cumulative counts, with the initialization's own
+/// two nodes and two edges per member, leave no room for one more Tick.
+///
+/// Without this such a Timeline would be bound, could open no other segment
+/// and would be refused every later Tick.
+fn check_history_capacity(history: CommunitySharedCountsV1, members: u64) -> Result<(), Error> {
+    let added = 2 * members;
+    let count = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+    ensure_factual_set_headroom(RecordedSetCountsV1 {
+        nodes: count(history.nodes.saturating_add(added)),
+        edges: count(history.edges.saturating_add(added)),
+        inputs: count(history.declared_inputs),
+    })
+    .or(Err(Error::CapacityExhausted))
 }
 
 /// Every metadata record the initialization seals after its CMB1s, in

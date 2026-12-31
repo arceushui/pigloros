@@ -25,7 +25,7 @@ use pos_core::{
 };
 
 use super::{
-    ensure_set_headroom, unauthorized, AuthorizedViewAuthorityV1, OperationContext, PendingStep,
+    next_segment, unauthorized, AuthorizedViewAuthorityV1, OperationContext, PendingStep,
     PluginRegistry,
 };
 use crate::error::RuntimeError;
@@ -197,9 +197,8 @@ impl PluginRegistry {
 
     /// Build the basis of a prepared pass, or `None` for an empty pass.
     ///
-    /// The capacity preflight is the builder's first port read and is skipped
-    /// for an empty pass, which builds no record and makes no store call
-    /// (ADR-064 R3.8.1).
+    /// The segment read is the builder's first port read and is skipped for
+    /// an empty pass, which builds no record and makes no store call.
     fn scheduled_basis(
         &self,
         port: &dyn FactualAdmissionPortV1,
@@ -210,8 +209,10 @@ impl PluginRegistry {
         if pending.staged_drafts.is_empty() {
             return Ok(None);
         }
-        ensure_set_headroom(port, pending.timeline)
-            .and_then(|()| self.scheduled_dependencies(port, pending, admission, anchor))
+        next_segment(port, pending.timeline)
+            .and_then(|segment| {
+                self.scheduled_dependencies(port, pending, (admission, segment), anchor)
+            })
             .and_then(|dependencies| {
                 build_basis(pending, admission, anchor, dependencies)
                     .map(Some)

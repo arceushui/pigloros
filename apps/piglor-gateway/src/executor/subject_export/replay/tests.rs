@@ -834,7 +834,7 @@ fn a_fold_without_time_left_is_skipped() {
     let root = owned_root(&mut host, actor, 1);
     let mut new = pinned_new(&mut host, actor);
     while !export_ok(new.build.step(&mut host)).must() {}
-    let mut fold = export_ok(plan_export_fold(&mut new.build)).must();
+    let mut fold = export_ok(plan_export_fold(&mut new)).must();
     let next = export_ok(fold.next_timeline()).must();
     let mut timeline = next.ok_or("a Timeline to fold").must();
     let step = export_fold_step(&mut host, &mut timeline, &fold.context());

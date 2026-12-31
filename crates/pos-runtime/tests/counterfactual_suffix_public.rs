@@ -49,12 +49,12 @@ use pos_core::{
     DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
     ErasureHostErrorV1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1,
     ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventId, EventReadBounds,
-    EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkEventClassificationV1,
-    ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1, Hash,
-    InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
-    PipelineContractErrorV1, PipelineDraftBatchV1, Plugin, PluginId, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1,
+    ForkEventClassificationV1, ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1,
+    Hash, InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
+    Kind, PipelineContractErrorV1, PipelineDraftBatchV1, Plugin, PluginId,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
     ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1,
     Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
     MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
@@ -610,6 +610,16 @@ impl<B: ClassifiedBackend> ClassifiedBackend for Faulty<B> {
 }
 
 impl<B: RecordingBackend> CounterfactualDependencyReadPortV1 for Faulty<B> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.inner
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -693,8 +703,11 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         }
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.inner.factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     fn fold_cursor(
