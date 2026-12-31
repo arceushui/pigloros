@@ -164,6 +164,9 @@ finish_boot() { # LAUNCHER QEMU_PID QEMU_START OBSERVE_FAILED WORK OUT
     rm -rf -- "$6/guest" || kept=1
     cp -R -- "$5/xchg/guest" "$6/guest" || kept=1
   fi
+  if [[ -f "$6/guest/failure-diagnostics" ]]; then
+    cat -- "$6/guest/failure-diagnostics" || true
+  fi
   if [[ -n $2 ]]; then
     stop_qemu "$2" "$3" || stopped=1
   fi
