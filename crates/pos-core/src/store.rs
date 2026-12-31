@@ -199,6 +199,8 @@ pub struct EventReadBounds {
     events: usize,
     total_bytes: usize,
     max_elapsed_micros: u64,
+    stop_bytes: usize,
+    stop_event_bytes: usize,
 }
 
 impl EventReadBounds {
@@ -233,6 +235,8 @@ impl EventReadBounds {
             events: max_events,
             total_bytes: max_total_bytes,
             max_elapsed_micros: u64::MAX,
+            stop_bytes: usize::MAX,
+            stop_event_bytes: 0,
         }
     }
 
@@ -252,6 +256,8 @@ impl EventReadBounds {
             events: max_events,
             total_bytes: max_total_bytes,
             max_elapsed_micros,
+            stop_bytes: usize::MAX,
+            stop_event_bytes: 0,
         }
     }
 
@@ -291,6 +297,61 @@ impl EventReadBounds {
     #[must_use]
     pub const fn max_elapsed_micros(self) -> u64 {
         self.max_elapsed_micros
+    }
+
+    /// Make the read stop after the Event that brings it to `stop_bytes`.
+    ///
+    /// Each Event counts its payload bytes, its type name bytes and
+    /// `per_event_bytes`. A read that stops answers fewer Events than the
+    /// range holds and is no error; it answers at least one Event.
+    #[must_use]
+    pub const fn with_stop_after_bytes(self, stop_bytes: usize, per_event_bytes: usize) -> Self {
+        Self {
+            stop_bytes,
+            stop_event_bytes: per_event_bytes,
+            ..self
+        }
+    }
+
+    /// Whether the read stops at a byte count.
+    #[must_use]
+    pub const fn stops_at_bytes(self) -> bool {
+        self.stop_bytes != usize::MAX
+    }
+
+    /// How many Events of these payload-and-type sizes the read still takes.
+    ///
+    /// `counted` carries the count from one part of the read to the next, and
+    /// the Event that brings it to the stop is taken.
+    pub fn take_before_stop(
+        self,
+        counted: &mut usize,
+        sizes: impl IntoIterator<Item = usize>,
+    ) -> usize {
+        sizes
+            .into_iter()
+            .take_while(|size| {
+                let takes = *counted < self.stop_bytes.max(1);
+                if takes {
+                    *counted = counted
+                        .saturating_add(*size)
+                        .saturating_add(self.stop_event_bytes);
+                }
+                takes
+            })
+            .count()
+    }
+
+    /// How many of the opened `events` the read answers.
+    #[must_use]
+    pub fn events_before_stop(self, events: &[Event]) -> usize {
+        let sizes = events.iter().map(|event| {
+            event
+                .payload
+                .len()
+                .saturating_add(event.event_type.as_str().len())
+        });
+        self.take_before_stop(&mut 0, sizes)
     }
 }
 
@@ -3228,6 +3289,31 @@ mod tests {
             origin: None,
             payload_hash: Hash::zero(),
         }
+    }
+
+    #[test]
+    fn a_stopping_bound_takes_through_the_event_that_reaches_it() {
+        let plain = EventReadBounds::new(1, 2, 3, 4);
+        assert!(!plain.stops_at_bytes());
+        let bounds = plain.with_stop_after_bytes(10, 1);
+        assert!(bounds.stops_at_bytes());
+        let mut counted = 0;
+        assert_eq!(bounds.take_before_stop(&mut counted, [4, 4, 4]), 2);
+        assert_eq!(counted, 10);
+        assert_eq!(bounds.take_before_stop(&mut counted, [4]), 0);
+        let none = plain.with_stop_after_bytes(0, 0);
+        assert_eq!(none.take_before_stop(&mut 0, [4, 4]), 1);
+        // Each fixture Event has a 1-byte payload and a 15-byte type name.
+        let events = [
+            validation_test_event(1, EventId::new()),
+            validation_test_event(2, EventId::new()),
+            validation_test_event(3, EventId::new()),
+        ];
+        let reached = plain.with_stop_after_bytes(34, 1);
+        assert_eq!(reached.events_before_stop(&events), 2);
+        let passed = plain.with_stop_after_bytes(35, 1);
+        assert_eq!(passed.events_before_stop(&events), 3);
+        assert_eq!(plain.events_before_stop(&events), 3);
     }
 
     #[test]

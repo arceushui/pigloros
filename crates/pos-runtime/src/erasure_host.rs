@@ -9125,6 +9125,23 @@ mod tests {
         ) -> Result<Option<std::num::NonZeroU64>, pos_core::GatewayModeBindingErrorV1> {
             pos_core::GatewayModeBindingPortV1::load_commit_epoch(&self.inner, timeline, local_seq)
         }
+
+        fn load_commit_epochs(
+            &self,
+            timeline: TimelineId,
+            first: Seq,
+            last: Seq,
+        ) -> Result<
+            std::collections::BTreeSet<std::num::NonZeroU64>,
+            pos_core::GatewayModeBindingErrorV1,
+        > {
+            pos_core::GatewayModeBindingPortV1::load_commit_epochs(
+                &self.inner,
+                timeline,
+                first,
+                last,
+            )
+        }
     }
 
     impl pos_core::GatewayRevisionPortV1 for FaultStoreV1 {

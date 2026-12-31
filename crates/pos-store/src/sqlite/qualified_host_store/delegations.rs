@@ -1,7 +1,7 @@
 #![cfg(any(test, feature = "test-support"))]
 //! The one-line delegations of the host store ports: each is one guarded call.
 
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 use pos_core::{
     AdapterCallReservationOutcomeV1, AdapterCallReservationV1, AdapterRecordingSessionV1,
@@ -289,6 +289,7 @@ delegate! {
         shared load_mode_binding() -> Result<Option<GatewayModeBindingRecordV1>, GatewayModeBindingErrorV1>;
         shared load_mode_binding_history() -> Result<Vec<GatewayModeBindingHistoryEntryV1>, GatewayModeBindingErrorV1>;
         shared load_commit_epoch(timeline: TimelineId, local_seq: Seq) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1>;
+        shared load_commit_epochs(timeline: TimelineId, first: Seq, last: Seq) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1>;
     }
     crate::ForkReplayAuthorityReadPortV1 => {
         shared fork_replay_logical_head(timeline_id: TimelineId, effective_max_fork_depth: usize, budget: &mut ForkReplayReadBudgetV1<'_>) -> Result<pos_core::Seq, ForkReplayLineageReadErrorV1>;
