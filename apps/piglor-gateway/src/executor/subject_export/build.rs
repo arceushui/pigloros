@@ -113,7 +113,7 @@ impl OpenedEventsV1 {
     fn wipe(&mut self) {
         for event in &mut self.0 {
             // A shared payload stays: its other holder still reads it.
-            let _ = zeroize_event_plaintext_staging(std::slice::from_mut(event));
+            let _scrubbed = zeroize_event_plaintext_staging(std::slice::from_mut(event));
         }
     }
 }
@@ -176,7 +176,7 @@ pub(crate) struct ExportBuildV1 {
     pins: Arc<ExportPinsV1>,
     _holds: Vec<OpenedDataHoldV1>,
     items: Vec<ExportItemV1>,
-    current: Option<ExportTimelineWorkV1>,
+    current: Option<Box<ExportTimelineWorkV1>>,
     members: Vec<BuiltExportMemberV1>,
     total: usize,
     epochs: Option<BTreeSet<NonZeroU64>>,
@@ -339,14 +339,14 @@ impl ExportBuildV1 {
             };
             ExportMemberWriterV1::events(head, self.actor, local_head, keep_bytes)
         };
-        self.current = Some(ExportTimelineWorkV1 {
+        self.current = Some(Box::new(ExportTimelineWorkV1 {
             meta,
             local_head,
             ensemble,
             next: 1,
             writer,
             own: OpenedEventsV1::default(),
-        });
+        }));
         self.timeline_call(host, share)
     }
 
@@ -382,7 +382,7 @@ impl ExportBuildV1 {
             work.own.append(events);
         }
         if work.next > work.local_head {
-            self.finish_timeline(work)
+            self.finish_timeline(*work)
         } else {
             self.current = Some(work);
             Ok(())
@@ -413,9 +413,10 @@ impl ExportBuildV1 {
             own,
             ..
         } = work;
-        let written = writer.finish().ok().ok_or(ExportBuildErrorV1::TooLarge {
+        let past = ExportBuildErrorV1::TooLarge {
             maximum: subject_export_bound(MAX_EXPORT_MEMBER_BYTES_V1),
-        })?;
+        };
+        let written = writer.finish().ok().ok_or(past)?;
         let source = if ensemble {
             ExportDataSourceV1::Ensemble(meta.id)
         } else {

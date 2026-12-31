@@ -329,7 +329,7 @@ impl Gateway {
             consent_ref,
             consent_digest,
         };
-        self.admit_export_commit(permit, commit, abandoned)
+        Box::pin(self.admit_export_commit(permit, commit, abandoned))
             .await
             .map(|admitted| export_receipt(&admitted, idempotency_key))
     }
@@ -456,7 +456,7 @@ impl Gateway {
             !abandoned.load(Ordering::Acquire)
                 && self.standing_consent(actor, consent_ref).is_some()
         };
-        let build = self.store.run_export_build(build, &wanted).await?;
+        let build = Box::pin(self.store.run_export_build(build, &wanted)).await?;
         let permit = self
             .authorize_operation(
                 GatewayOperationV1::READ_EXPORT_MEMBER,
@@ -517,17 +517,19 @@ impl Gateway {
                     .standing_consent(commit.actor, commit.consent_ref)
                     .is_some_and(|consent| consent.export_permitted())
         };
-        let new = self.store.build_new_export(new, &wanted).await?;
-        let permit = self
-            .authorize_operation(
-                GatewayOperationV1::CREATE_EXPORT,
-                Some(commit.actor),
-                None,
-                None,
+        let new = Box::pin(self.store.build_new_export(new, &wanted)).await?;
+        let (permit, (consent_ref, consent_digest)) = self
+            .export_create_permit(
+                self.authorize_operation(
+                    GatewayOperationV1::CREATE_EXPORT,
+                    Some(commit.actor),
+                    None,
+                    None,
+                )
+                .await?,
+                commit.actor,
             )
             .await?;
-        let (permit, (consent_ref, consent_digest)) =
-            self.export_create_permit(permit, commit.actor).await?;
         let new = new.ok_or_else(export_ended)?;
         let commit = ExportCommitV1 {
             consent_ref,
@@ -549,8 +551,7 @@ impl Gateway {
         build: ExportBuildV1,
         wanted: &(dyn Fn() -> bool + Sync),
     ) -> Result<ExportBuildV1, SubjectExportFailureV1> {
-        self.store
-            .run_export_build(build, wanted)
+        Box::pin(self.store.run_export_build(build, wanted))
             .await
             .and_then(|build| build.ok_or_else(export_ended))
     }

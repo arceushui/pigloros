@@ -1,7 +1,8 @@
-//! How a Replay runs, in short store commands: the claim under the authority
-//! fence, the build of its export, its checks, the fold of its Timeline and,
-//! under the fence again, the checks once more with the comparison and the
-//! result.
+//! How a Replay runs, in short store commands.
+//!
+//! The claim is read under the authority fence, then the export is built, its
+//! checks made and its Timeline folded. Under the fence again, the checks run
+//! once more with the comparison and the result.
 
 use std::{
     collections::BTreeMap,

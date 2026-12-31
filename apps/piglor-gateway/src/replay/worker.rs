@@ -116,7 +116,9 @@ impl GatewayReplayHandlerV1 {
     /// One attempt at the claim's result.
     async fn step(&self, replay: &Arc<StoredReplayV1>) -> ReplayStepV1 {
         let run = self.run_of(Arc::clone(replay)).await;
-        self.attempt(run).await.unwrap_or_else(|step| step)
+        Box::pin(self.attempt(run))
+            .await
+            .unwrap_or_else(|step| step)
     }
 
     /// The steps of one attempt, which ends early with how it ended.
@@ -134,7 +136,7 @@ impl GatewayReplayHandlerV1 {
             .ok_or(ReplayStepV1::Retry)?;
         let pending = match pinned {
             Err(verdict) => replay_refusal(verdict, None)?,
-            Ok((stored, build)) => self.folded(&run, stored, build).await?,
+            Ok((stored, build)) => Box::pin(self.folded(&run, stored, build)).await?,
         };
         let trust = self.gateway.replay_trust().await;
         let last = ReplayRunV1 {
@@ -189,8 +191,8 @@ impl GatewayReplayHandlerV1 {
         build: ExportBuildV1,
     ) -> Result<ReplayPendingV1, ReplayStepV1> {
         let wanted = || self.consented(run);
-        let built = self.gateway.store.run_export_build(build, &wanted).await;
-        let build = match built {
+        let stepped = Box::pin(self.gateway.store.run_export_build(build, &wanted)).await;
+        let build = match stepped {
             Ok(build) => build.ok_or(ReplayStepV1::Retry)?,
             Err(failure) => return replay_refusal(export_failure(&failure), None),
         };

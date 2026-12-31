@@ -149,7 +149,7 @@ struct AdmitReplayV1 {
 /// What the pin step of a `createReplay` build found.
 enum PinnedReplayV1 {
     /// Another request with the key appended first.
-    Retried(CommittedReplayV1),
+    Retried(Box<CommittedReplayV1>),
     Build(Box<(StoredExportV1, ExportBuildV1)>),
 }
 
@@ -272,8 +272,7 @@ impl Gateway {
         let (permit, admitted) = match self.held_replay(commit.clone()).await? {
             Some(committed) => (permit, AdmittedV1::Retried(committed)),
             None if served => {
-                self.fresh_replay(permit, &acting, commit, abandoned)
-                    .await?
+                Box::pin(self.fresh_replay(permit, &acting, commit, abandoned)).await?
             }
             None => return Err(ReplayErrorV1::ProfileNotInstalled),
         };
@@ -449,9 +448,10 @@ impl Gateway {
         abandoned: &AtomicBool,
     ) -> Result<(GatewayOperationPermitV1, AdmittedV1), ReplayErrorV1> {
         let slot = self.export_build_slot().map_err(source_failure)?;
-        let (stored, build) = match self.pinned_replay(&admit).await? {
+        let pinned = self.pinned_replay(&admit).await?;
+        let (stored, build) = match pinned {
             PinnedReplayV1::Retried(committed) => {
-                return Ok((permit, AdmittedV1::Retried(committed)));
+                return Ok((permit, AdmittedV1::Retried(*committed)));
             }
             PinnedReplayV1::Build(pinned) => *pinned,
         };
@@ -462,9 +462,7 @@ impl Gateway {
             !abandoned.load(Ordering::Acquire)
                 && self.pinned_replay_stop(actor, consent_ref).is_none()
         };
-        let build = self
-            .store
-            .run_export_build(build, &wanted)
+        let build = Box::pin(self.store.run_export_build(build, &wanted))
             .await
             .map_err(source_failure)?;
         let permit = self
@@ -504,7 +502,7 @@ impl Gateway {
                         .map(|pinned| PinnedReplayV1::Build(Box::new(pinned)))
                         .map_err(source_failure)
                 },
-                |committed| Ok(PinnedReplayV1::Retried(committed)),
+                |committed| Ok(PinnedReplayV1::Retried(Box::new(committed))),
             )
         })
         .await

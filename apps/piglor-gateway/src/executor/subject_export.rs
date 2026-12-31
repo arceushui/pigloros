@@ -78,9 +78,9 @@ use crate::{
     GatewayError,
 };
 
-mod build;
+pub mod build;
 #[cfg(target_os = "linux")]
-mod fold;
+pub mod fold;
 mod pins;
 #[cfg(target_os = "linux")]
 pub(crate) use build::OpenedEventsV1;
@@ -535,13 +535,13 @@ impl StoreExecutor {
         mut new: NewExportV1,
         wanted: &(dyn Fn() -> bool + Sync),
     ) -> ExportResult<Option<NewExportV1>> {
-        let Some(build) = self.run_export_build(new.build, wanted).await? else {
+        let Some(build) = Box::pin(self.run_export_build(new.build, wanted)).await? else {
             return Ok(None);
         };
         new.build = build;
         #[cfg(target_os = "linux")]
         {
-            self.fold_new_export(new, wanted).await
+            Box::pin(self.fold_new_export(new, wanted)).await
         }
         // Only Linux builds fold.
         #[cfg(not(target_os = "linux"))]
@@ -2271,7 +2271,7 @@ fn export_page(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod drivers;
+pub mod drivers;
 
 // Public so the Gateway-level tests share its fixtures, as
 // `executor::decision_preview::tests` is.

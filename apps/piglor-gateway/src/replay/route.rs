@@ -227,8 +227,7 @@ pub(crate) async fn create_replay_route(
     let abandoned = AbandonOnDropV1::default();
     let flag = abandoned.flag();
     let settled = tokio::spawn(async move {
-        gateway
-            .create_replay_unless(permit, &idempotency_key, request, served, &flag)
+        Box::pin(gateway.create_replay_unless(permit, &idempotency_key, request, served, &flag))
             .await
     })
     .await;

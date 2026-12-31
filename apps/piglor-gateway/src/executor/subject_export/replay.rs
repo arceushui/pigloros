@@ -227,6 +227,7 @@ pub(super) struct ExportFoldEndingV1 {
 }
 
 /// The result of one Timeline, or why it has none.
+#[derive(Clone, Copy)]
 pub(super) struct ExportFoldEndedV1 {
     timeline_id: TimelineId,
     result: Result<ExportSealResultV1, ExportSkipReasonV1>,
@@ -346,9 +347,7 @@ impl StoreExecutor {
         loop {
             let next = fold.next_timeline()?;
             let Some(timeline) = next else { break };
-            let folded = self
-                .fold_export_timeline(&mut fold, timeline, wanted)
-                .await?;
+            let folded = Box::pin(self.fold_export_timeline(&mut fold, timeline, wanted)).await?;
             if !folded {
                 return Ok(None);
             }

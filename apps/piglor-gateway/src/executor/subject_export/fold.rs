@@ -36,7 +36,7 @@ pub(crate) struct TimelineFoldV1 {
     /// The logical sequence of the next inherited Event.
     next: u64,
     reducers: ExportReplayReducersV1,
-    fold: Option<ExportTimelineFoldV1>,
+    fold: Option<Box<ExportTimelineFoldV1>>,
 }
 
 /// A history that was folded, with its result.
@@ -154,7 +154,7 @@ impl TimelineFoldV1 {
             self.meta.id,
             self.history.as_slice(),
         )
-        .map(|fold| self.fold = Some(fold))
+        .map(|fold| self.fold = Some(Box::new(fold)))
     }
 
     /// The history read so far, with the refusal of its fold.
