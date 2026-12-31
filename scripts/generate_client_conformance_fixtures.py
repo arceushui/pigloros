@@ -194,7 +194,7 @@ def case(name: str, operations: list, **seen: list) -> tuple[str, dict]:
 
 
 CASES = [
-    case("denied", [operation("createExport", 403, INCLUDE, "unauthorized")]),
+    case("denied", [operation("createPreference", 403, WEIGHTS, "unauthorized")]),
     case(
         "revoked",
         [operation("revokeConsent", 201), operation("createExport", 403, INCLUDE, "revoked")],

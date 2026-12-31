@@ -95,12 +95,14 @@ const CASES: [Case; 8] = [
     Case {
         id: "denied",
         stand_in: None,
-        withheld: &["export.create"],
+        // Not `export.create`: the export consent governs that alone, and a consent that
+        // governs no granted operation cannot be provisioned.
+        withheld: &["preference.create"],
         dropped: None,
-        command_line: Some(|cli, _| cli.refused(3, "unauthorized", &MAKE_EXPORT)),
+        command_line: Some(|cli, _| cli.refused(3, "unauthorized", &SAVE_PREFERENCE)),
         web: Some(|browser| {
-            make_export(browser)?;
-            browser.run(&["t.sees('(code: unauthorized)', 'Export your data')"])
+            save_preference(browser)?;
+            browser.run(&["t.sees('(code: unauthorized)', 'Preference')"])
         }),
     },
     Case {
