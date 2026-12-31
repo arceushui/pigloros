@@ -823,14 +823,15 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
                     tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
                 }
             }));
-        let permit = rooted(&paused).await;
         let refused = if member {
             let read = paused
-                .read_subject_export_member(permit, export_id, 0)
+                .read_subject_export_member(rooted(&paused).await, export_id, 0)
                 .await;
             read.map(drop)
         } else {
-            let read = paused.read_subject_export(permit, export_id, None).await;
+            let read = paused
+                .read_subject_export(rooted(&paused).await, export_id, None)
+                .await;
             read.map(drop)
         };
         assert!(
