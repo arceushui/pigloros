@@ -224,6 +224,12 @@ pub mod gateway_consent_lease;
 mod gateway_mode_binding;
 mod gateway_revision;
 mod geographic_evidence;
+
+/// The statement the store runs for its geographic-evidence check.
+#[must_use]
+pub fn geographic_query_for_measurement() -> String {
+    geographic_evidence::query_sql()
+}
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod interval_test_support;

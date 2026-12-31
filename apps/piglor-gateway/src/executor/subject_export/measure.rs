@@ -20,9 +20,7 @@ use pos_core::{
 };
 use pos_plugin_world::{SensorKindV1, WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 use pos_store::{
-    measure_probe::{
-        CIPHER_CALLS, CIPHER_NANOS, LEND_NANOS,
-    },
+    measure_probe::{CIPHER_CALLS, CIPHER_NANOS, LEND_NANOS},
     person_seal_test_support::TestPersonKeyServiceV1,
     StoreConfig,
 };
