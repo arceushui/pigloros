@@ -168,6 +168,10 @@ impl Driver for RuleAgentDriver {
         self.tick += 1;
         Ok(StepOutput::new(vec![draft]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[cfg(test)]

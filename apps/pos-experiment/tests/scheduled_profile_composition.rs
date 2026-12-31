@@ -75,6 +75,10 @@ impl Driver for WorldDriver {
             CanonicalBytes::from_static(b"tick"),
         )]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A fresh registry holding the world Driver, bound to an ADR-059

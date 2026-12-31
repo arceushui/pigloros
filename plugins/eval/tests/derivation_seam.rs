@@ -537,6 +537,10 @@ impl Driver for WitnessDriver {
             CanonicalBytes::from_static(b"tick"),
         )]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[test]
@@ -624,6 +628,10 @@ impl Driver for LegacyPersonaDriver {
             0.5,
             "pred-0",
         )]))
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

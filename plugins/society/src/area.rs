@@ -358,4 +358,8 @@ impl Driver for SocietyAreaDriver {
             target_field: self.area.intervention_field().to_owned(),
         }]
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }

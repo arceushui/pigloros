@@ -165,6 +165,10 @@ impl Driver for ObservationProbeDriver {
         drop(log);
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// One `AgentPlugin` registration drives several entities (ADR-024 Revision 1
@@ -201,6 +205,12 @@ impl Driver for MultiEntityAgentDriver {
     fn commit_step(&mut self) {
         self.committed_passes += 1;
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        self.fast
+            .model_closure()
+            .or_else(|| self.slow.model_closure())
+    }
 }
 
 struct HumanActionDriver {
@@ -230,6 +240,10 @@ impl Driver for HumanActionDriver {
         } else {
             Ok(StepOutput::empty())
         }
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

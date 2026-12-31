@@ -22,7 +22,7 @@ use pos_plugin_society::{decode_signal, SocietyArea};
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::driver::{DriverRecoveryEvidence, InterventionTargetV1};
 use pos_runtime::{
-    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, PluginRegistry,
+    DeclaredOutputV1, DirectInputRefV1, Driver, ModelClosureV1, ObservationView, PluginRegistry,
     RoomParticipantKindV1, RoomParticipantV1, RuntimeError, StepOutput,
 };
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
@@ -92,6 +92,7 @@ fn entity() -> EntityId {
 struct Script {
     hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     refuse_history: bool,
+    model: Option<ModelClosureV1>,
 }
 
 struct TestPlugin;
@@ -174,6 +175,10 @@ impl Driver for TestDriver {
             direct_inputs: delivered.clone(),
         };
         Ok(StepOutput::declared(delivered, vec![output]))
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        self.0.model
     }
 }
 
@@ -995,7 +1000,7 @@ async fn a_dropped_step_keeps_the_fence_until_its_command_ends() -> TestResult {
             .ok_or("an authorizer")?;
         let mut member = lab.member(Script {
             hold: Mutex::new(Some((entered, held))),
-            refuse_history: false,
+            ..Script::default()
         });
         {
             let mut step = pin!(member.fork_step());
@@ -1126,6 +1131,36 @@ async fn a_member_with_inputs_and_no_registry_is_not_installed() -> TestResult {
         Err(ForkRefusalV1::Check(not_installed))
     );
     drop(member);
+    lab.close().await
+}
+
+/// The member's Driver names a local model under a deterministic profile that
+/// admits no environment, so only the profile's admission of models refuses the
+/// Fork.
+#[tokio::test]
+async fn a_member_whose_model_the_profile_does_not_admit_is_refused() -> TestResult {
+    let lab = memory_lab()?;
+    let incompatible = FailureAnswerV1::Code {
+        code: FailureCodeV1::IncompatibleProfile,
+        retryable: false,
+    };
+    {
+        let mut member = lab.member(Script {
+            model: Some(ModelClosureV1::Local {
+                mac1: Hash::from_bytes([1; 32]),
+                mee1: Hash::from_bytes([2; 32]),
+            }),
+            ..Script::default()
+        });
+        assert_eq!(
+            member.fork_step().await,
+            Err(ForkRefusalV1::Check(incompatible))
+        );
+        drop(member);
+        let mut unnamed = lab.member(Script::default());
+        must(unnamed.fork_step().await);
+        drop(unnamed);
+    }
     lab.close().await
 }
 
