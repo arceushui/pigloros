@@ -78,6 +78,9 @@ jobs:
         run: cargo build --locked --release -p piglor-gateway --bin piglor-gateway
       - name: Run every row in Local and Air-Gapped mode
         id: measure
+        # Shorter than the job's limit: a job that times out is cancelled, and its
+        # records are neither judged nor uploaded.
+        timeout-minutes: 100
         run: >
           python3 scripts/epf1_budgets_ci.py measure
           --work "${RUNNER_TEMP}/epf1"

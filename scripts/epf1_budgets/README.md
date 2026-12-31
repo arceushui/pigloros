@@ -74,8 +74,9 @@ rest are null. A row 3 to 6 run that counts no `execution_steps` fails.
 ## Scheduled CI runs
 
 The `epf1-budgets` workflow runs every row twice on a hosted runner, weekly and by hand, and is not
-a required check. `scripts/epf1_budgets_ci.py` builds the Gateway with a provisional release table
-under throwaway keys, installs it in each mode and runs this directory's setup script and lists.
+a required check. `scripts/epf1_budgets_ci.py` makes a provisional release table under throwaway
+keys, the workflow builds the Gateway with it, and the script then installs that build in each mode
+and runs this directory's setup script and lists.
 The runner has no TPM, so the script's `host+tpm2` credentials are bound to the host key there,
 through a `systemd-creds` shim on that run's `PATH`; the scripts and real hosts are unchanged.
 

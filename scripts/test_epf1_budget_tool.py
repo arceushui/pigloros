@@ -788,9 +788,16 @@ class ListTests(unittest.TestCase):
                         self.assertNotIn("fork-", text)
                     self.assertIn("--require-local-erasure", erasure)
                     # Registration is the one change to the shipped drop-in's command.
-                    command = [line for line in erasure.splitlines() if line.startswith("ExecStart=/")]
-                    self.assertIn(
-                        f"{command[0]} --allow-positive-registration", registration.splitlines()
+                    (command,) = [
+                        line for line in erasure.splitlines() if line.startswith("ExecStart=/")
+                    ]
+                    self.assertEqual(
+                        ["[Service]", "ExecStart=", f"{command} --allow-positive-registration"],
+                        [
+                            line
+                            for line in registration.splitlines()
+                            if line and not line.startswith("#")
+                        ],
                     )
 
     def test_hard_caps_match_the_source(self) -> None:

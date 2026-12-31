@@ -9,12 +9,15 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import yaml
 
 import check_epf1_budget_runs as judge
 import check_release_table_tree
@@ -23,6 +26,7 @@ from test_epf1_budget_tool import record
 
 ROOT = ci.ROOT
 RUN_VALUES = {"memory_bytes": 4_000_000, "output_bytes": 1000, "execution_steps": 20}
+BASELINE = "scripts/epf1_budgets/ci-baseline.json"
 
 
 def passing_set() -> list[dict]:
@@ -92,13 +96,27 @@ class JudgeTests(unittest.TestCase):
         # The set itself passes, so its values are still offered for review.
         self.assertEqual(5_000_001, json.loads(self.proposed.read_text())["rows"]["1"]["memory_bytes"])
 
-    def test_a_rise_from_zero_fails(self) -> None:
-        records = passing_set()
-        self.set_baseline(records)
-        for each in records:
-            if each["row"] in (3, 4):
-                each["values"]["simulation_time_ns"] = 1
-        self.assert_fails("row 3 simulation_time_ns rose from 0 to 1", records)
+    def test_a_rise_of_any_compared_value_fails(self) -> None:
+        names = {
+            "memory_bytes",
+            "host_calls",
+            "event_count",
+            "output_bytes",
+            "storage_bytes",
+            "execution_steps",
+            "simulation_time_ns",
+            "largest_timeline_events",
+        }
+        self.assertEqual(names, set(judge.COMPARED))
+        self.set_baseline(passing_set())
+        # A host_calls above 0 already fails the runs themselves.
+        for name in sorted(names - {"host_calls"}):
+            records = passing_set()
+            before = records[0]["values"][name]
+            for each in records:
+                each["values"][name] = before * 2 + 1
+            with self.subTest(name):
+                self.assert_fails(f"row 1 {name} rose from {before} to {before * 2 + 1}", records)
 
     def test_a_failed_record_fails_and_proposes_nothing(self) -> None:
         records = passing_set()
@@ -138,7 +156,7 @@ class JudgeTests(unittest.TestCase):
         self.assert_fails("can't be read", [{"row": 1}])
 
     def test_the_checked_in_baseline_is_whole(self) -> None:
-        baseline = ROOT / "scripts/epf1_budgets/ci-baseline.json"
+        baseline = ROOT / BASELINE
         if baseline.exists():
             judge.baseline_rows(baseline)
 
@@ -210,6 +228,18 @@ class SetupTests(unittest.TestCase):
                 )
                 self.assertTrue(all(Path(c[-2]).name.startswith(prefix) for c in installed))
 
+    def test_each_row_is_run_twice(self) -> None:
+        for mode, rows in (("local", "113355"), ("air-gapped", "224466")):
+            with (
+                mock.patch.object(ci, "install_drop_ins"),
+                mock.patch.object(ci, "logged"),
+                mock.patch.object(ci.subprocess, "run") as run,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ci.run_rows(mock.Mock(mode=mode), Path("/prepared"), Path("/records"))
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(list(rows), [each[each.index("--row") + 1] for each in commands])
+
     def test_it_runs_only_on_a_ci_runner_and_outside_the_source_tree(self) -> None:
         arguments = ["prepare", "--work", str(ROOT / "work"), "--signer", "s"]
         arguments += ["--row-writer", "w", "--evaluator", "e", "--notices", "n"]
@@ -220,6 +250,50 @@ class SetupTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "outside the source tree"):
                 ci.main(arguments)
         self.assertFalse((ROOT / "work").exists())
+
+
+class WorkflowTests(unittest.TestCase):
+    """The workflow must run the judge on what was measured, and fail when it does."""
+
+    JUDGED = "${{ !cancelled() && steps.measure.outcome != 'skipped' }}"
+
+    def setUp(self) -> None:
+        text = (ROOT / ".github/workflows/epf1-budgets.yml").read_text(encoding="utf-8")
+        self.job = yaml.safe_load(text)["jobs"]["measure"]
+        self.steps = {step.get("name"): step for step in self.job["steps"]}
+
+    def test_no_failure_is_let_through(self) -> None:
+        for each in (self.job, *self.job["steps"]):
+            self.assertNotIn("continue-on-error", each)
+
+    def test_the_records_of_the_measure_step_are_judged_against_the_baseline(self) -> None:
+        measure = self.steps["Run every row in Local and Air-Gapped mode"]
+        self.assertEqual("measure", measure["id"])
+        self.assertNotIn("if", measure)
+        self.assertEqual(
+            ["python3", "scripts/epf1_budgets_ci.py", "measure", "--work", "${RUNNER_TEMP}/epf1"],
+            shlex.split(measure["run"])[:5],
+        )
+        judging = self.steps["Judge the run records"]
+        self.assertEqual(self.JUDGED, judging["if"])
+        self.assertEqual(
+            [
+                "python3",
+                "scripts/check_epf1_budget_runs.py",
+                "${RUNNER_TEMP}/epf1/records",
+                "--baseline",
+                BASELINE,
+                "--proposed",
+                "${RUNNER_TEMP}/epf1/proposed-baseline.json",
+            ],
+            shlex.split(judging["run"]),
+        )
+
+    def test_a_measure_step_that_hangs_still_leaves_time_to_judge_and_upload(self) -> None:
+        # A job that times out is cancelled, which skips both steps and loses the records.
+        measure = self.steps["Run every row in Local and Air-Gapped mode"]
+        self.assertLessEqual(measure["timeout-minutes"], self.job["timeout-minutes"] - 60)
+        self.assertEqual(self.JUDGED, self.steps["Upload the run records"]["if"])
 
 
 if __name__ == "__main__":
