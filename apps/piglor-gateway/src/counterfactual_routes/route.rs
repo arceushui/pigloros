@@ -149,8 +149,8 @@ async fn admit_holding(
     request: CommitRequestV1,
 ) -> Result<CounterfactualReceiptV1, CounterfactualErrorV1> {
     tokio::spawn(async move {
-        gateway
-            .create_counterfactual(permit, &idempotency_key, request)
+        Box::pin(gateway
+            .create_counterfactual(permit, &idempotency_key, request))
             .await
     })
     .await
