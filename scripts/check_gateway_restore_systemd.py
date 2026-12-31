@@ -465,7 +465,7 @@ def upgrade(gateway: Gateway, binary: str) -> tuple[str, str]:
 def closure_moves_with_the_program(gateway: Gateway, binary: str) -> None:
     """The runbook's closure blocks: an upgrade replaces the folder, a rollback puts it back."""
     chain, replace, _ = runbook_blocks("## Upgrade", 3)
-    put_back = runbook_blocks("## Roll back", 6)[3]
+    put_back = runbook_blocks("## Roll back", 7)[3]
     present, saved = f"{CLOSURE_HOME}/closure", f"{PREVIOUS}/closure"
     old = digest(f"{present}/{MANIFEST}")
     text = (CLOSURE_FIXTURE / MANIFEST).read_bytes().replace(b'"0.0.0"', b'"0.0.1"')
@@ -492,7 +492,7 @@ def closure_moves_with_the_program(gateway: Gateway, binary: str) -> None:
 
 def roll_back(gateway: Gateway, saved: str, old: str) -> None:
     """The runbook's rollback, in its order, from a Gateway whose units an upgrade changed."""
-    record, disable, units, _, restore_and_start = runbook_blocks("## Roll back", 6)[:5]
+    record, disable, units, _, restore_and_start = runbook_blocks("## Roll back", 7)[:5]
     added = (f"{UNITS}/{UNIT}.d/added-by-upgrade.conf", f"{UNITS}/piglor-gateway-added.service")
     mark = "# changed by the upgrade"
     changed = f"{UNITS}/{UNIT}"
