@@ -132,7 +132,8 @@ resource or credential.
 A Draft profile and a foreign callback cannot be put into a built release program, so no case
 runs them on a host. These tests hold them:
 
-- Draft or GMP1 bytes: `no_draft_or_gmp1_bytes_are_installed`
+- Draft bytes, or a mode profile record in place of a release profile:
+  `no_draft_or_gmp1_bytes_are_installed`
   (`apps/piglor-gateway/src/installed_profiles/tests.rs`) and the `Error::Draft` build refusal in
   `crates/pos-conformance/tests/release_table_public.rs`.
 - Foreign callbacks: `installed_gateway_rejects_same_name_plugin_and_foreign_approver`,
