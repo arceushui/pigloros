@@ -264,6 +264,10 @@ impl Driver for ProviderBackedAgentDriver {
     fn abort_restore_from_history(&mut self) {
         self.staged_restore_tick = None;
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        self.provider.model_closure()
+    }
 }
 
 impl ProviderBackedAgentDriver {

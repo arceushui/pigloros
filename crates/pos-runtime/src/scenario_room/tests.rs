@@ -688,6 +688,10 @@ impl Driver for NamedDriver {
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 fn test_plugin(name: &'static str, event_type: &'static str) -> TestPlugin {

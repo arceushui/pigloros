@@ -43,6 +43,19 @@ SUITE_FILES = {
 MIB = tool.MIB
 TICK_NANOSECONDS = 100_000_000
 KEYS = {"local": "11" * 32, "air-gapped": "22" * 32}
+# The values the checked-in claims file still leaves open.
+OPEN_CLAIMS = (
+    "air_gapped.clock_source",
+    "budgets_page.sha256",
+    "parity_suite.source_path",
+    "parity_suite.expected_path",
+    "parity_suite.replay_cases",
+    *(
+        f"claims.rows.{name}.execution_mode.evidence"
+        for name, _, _ in release_table.ROWS
+        if not name.startswith("live-")
+    ),
+)
 FAKE_WRITER = """#!{python}
 import json, sys
 from pathlib import Path
@@ -514,6 +527,16 @@ class GeneratorTests(unittest.TestCase):
         self.inputs["claims"] = json.loads(out)
         self.refused("claims.budgets_page.wiki_version is missing")
 
+    def test_the_checked_in_claims_are_refused_by_each_open_value(self) -> None:
+        self.inputs["claims"] = (ROOT / make.CLAIMS_PATH).read_text(encoding="utf-8")
+        code, _, err = self.generate()
+        self.assertEqual(1, code, err)
+        self.assertEqual(
+            sorted(f"claims.{name} is missing" for name in OPEN_CLAIMS),
+            sorted(err.splitlines()[1:]),
+        )
+        self.assertFalse(self.output.exists())
+
     def test_a_source_tree_without_claims_is_refused(self) -> None:
         self.inputs["claims"] = None
         self.refused(make.CLAIMS_PATH)
@@ -715,6 +738,18 @@ class GeneratorTests(unittest.TestCase):
 
 class SettledValueTests(unittest.TestCase):
     """What the generator states or reads itself is what its sources write."""
+
+    def test_the_checked_in_claims_pass_the_rules_once_the_open_values_are_stated(self) -> None:
+        document = make.load_json((ROOT / make.CLAIMS_PATH).read_text(encoding="utf-8"))
+        for name in OPEN_CLAIMS:
+            *path, key = name.split(".")
+            parent = document
+            for step in path:
+                parent = parent[step]
+            self.assertIsNone(parent[key], name)
+            parent[key] = "ab" * 32 if key == "sha256" else "made-up value"
+        self.assertEqual([], make.schema_problems(make.CLAIMS_SCHEMA, document, "claims"))
+        self.assertEqual([], make.claim_problems(document, "x86_64"))
 
     def test_the_ceilings_file_of_summarize_has_the_shape_the_generator_reads(self) -> None:
         # That module needs the pinned Python packages, which the row writer's job lacks.
