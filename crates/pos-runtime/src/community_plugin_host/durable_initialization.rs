@@ -1,5 +1,3 @@
-//! Initial producer binding to retained tuple/member/profile/State references.
-
 use pos_core::community_lifecycle::{
     ArtifactRefV1, CommunityDurableProfileV1, CommunityInitializationProducerInputV1,
     CommunityInitializationProducerV1, CommunityInitializationRequestV1,
@@ -9,27 +7,13 @@ use pos_core::Hash;
 
 use super::CommunityNegotiatedTupleV1;
 
-/// Untrusted source-schema and CSC1 identity supplied independently of CMB1.
-///
-/// This contains no State bytes and authenticates neither field. Only the
-/// qualified protected owner may hash actual private State, account for every
-/// crypto copy and verify that this reference names those exact bytes.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CommunityInitializationStateReferenceV1 {
-    /// Original source State schema, not a current default or a conversion.
     pub schema_digest: Hash,
-    /// Original CSC1 identity verified later by the qualified source owner.
     pub state_content_digest: Hash,
 }
 
 impl CommunityNegotiatedTupleV1<'_> {
-    /// Bind CIS1 to the request, negotiated member and retained State reference.
-    ///
-    /// Derive metadata identities from the complete supplied records. This
-    /// prepares untrusted data only and does not read or hash State plaintext.
-    /// The qualified owner must independently verify actual CSC1 bytes, the
-    /// initializer, full source scope, current authority and complete roster.
-    ///
     /// # Errors
     /// Rejects a foreign member/release/tuple, inconsistent State references,
     /// absent roster member, zero producer links or extended/invalid horizon.

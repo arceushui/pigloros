@@ -355,8 +355,9 @@ async fn composed_on(
     ),
 ) -> TestResult<Served> {
     let binding = test_binding(mode, []);
-    let gateway =
+    let mut gateway =
         local_gateway_with_catalogue(test_attach_host(host, &binding), None, &binding, catalogue)?;
+    gateway.store.lift_deadlines_for_test();
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),

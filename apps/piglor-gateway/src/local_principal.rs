@@ -2081,7 +2081,8 @@ mod tests {
     /// An in-memory Gateway that requires `authorization`; `None` is an
     /// unprovisioned host.
     fn served(authorization: Option<GatewayAuthorization>) -> TestResult<(Gateway, Router)> {
-        let gateway = Gateway::new_with_erasure_host(memory_host()?, authorization)?;
+        let mut gateway = Gateway::new_with_erasure_host(memory_host()?, authorization)?;
+        gateway.store.lift_deadlines_for_test();
         Ok((gateway.clone(), app_of(gateway)))
     }
 
@@ -3812,12 +3813,13 @@ mod tests {
             crate::mode_profile::GatewayModeProfileIdV1::Local,
             [],
         );
-        let gateway = local_gateway(
+        let mut gateway = local_gateway(
             crate::mode_profile::test_attach_host(sqlite_host(path)?, &mode),
             None,
             &mode,
             crate::PositiveRegistrationV1::Refused,
         )?;
+        gateway.store.lift_deadlines_for_test();
         Ok((gateway.clone(), app_of(gateway)))
     }
 
