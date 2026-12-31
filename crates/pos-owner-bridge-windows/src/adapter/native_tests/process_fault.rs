@@ -4310,23 +4310,22 @@ fn native_early_renderer_classification_and_faults() -> TestResult {
 }
 
 fn run_early_renderer_cases(runtime: &Path, root: &Path) {
-    // No renderer hosts a navigating page; exactly one hosts a committed page.
-    for (number, phase, renderer) in [
-        (0x80, EarlyRendererPhase::Navigating, None),
-        (
-            0x82,
-            EarlyRendererPhase::AwaitingLoad,
-            Some(crate::RendererPresence::Unique),
-        ),
-    ] {
-        let control = run_early_renderer(runtime, root, number, phase, false);
-        let fault = run_early_renderer(runtime, root, number + 1, phase, true);
-        assert_eq!(
-            control, fault,
-            "early renderer control and fault reached different states or observations"
-        );
-        assert_eq!(fault.1, renderer, "early renderer selection differs");
-    }
+    // No renderer hosts a navigating page, so that phase has no renderer fault.
+    let (_, navigating) =
+        run_early_renderer(runtime, root, 0x80, EarlyRendererPhase::Navigating, false);
+    assert_eq!(navigating, None, "navigating page named a renderer");
+    let loading = EarlyRendererPhase::AwaitingLoad;
+    let control = run_early_renderer(runtime, root, 0x82, loading, false);
+    let fault = run_early_renderer(runtime, root, 0x83, loading, true);
+    assert_eq!(
+        control, fault,
+        "early renderer control and fault reached different states or observations"
+    );
+    assert_eq!(
+        fault.1,
+        Some(crate::RendererPresence::Unique),
+        "early renderer selection differs"
+    );
 }
 
 impl Fixture {

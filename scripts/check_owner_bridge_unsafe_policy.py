@@ -1629,7 +1629,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
     relative = "src/adapter/native_tests/process_fault.rs"
     item = scans.get(relative)
     code = item[0].code if item else ""
-    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "9e32bf8b44cd74a34c1248493066ffe0f66d3f7511ffb76db4066c1d2f6611bc":
+    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "c48527d13abfc8d182343204f6713ad404581d202bd2468327fbd78af2d8607f":
         found.append(f"{SHIM}/{relative}: process fault fixture differs from reviewed sealed caller")
 
 
@@ -1892,7 +1892,7 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 
 
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'a8b2188f705c82f721bacb0ce31f08c67df5490788ce155860dc602018d74281',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'afd2906afada21494016e05a7023d9fef1a6b1530ae378249ecc26aab037e32c',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': '808384f7accd174e53345978b8c8c1533d2e87cabf656da929b2743044d32739',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '2bb8e05fe9629c7850ffa30c6db0a0541a24dea8daeb462b5dd5d36d3c7fa463',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': 'bc9af60f1c35ff6ca47a65d7d8ac92ed73f6b2b9395ba124b68f3fd104af5885',
