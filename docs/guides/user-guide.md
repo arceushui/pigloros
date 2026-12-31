@@ -2,7 +2,7 @@
 
 This guide takes you through PiglorOS in your web browser, in the page titled **PiglorOS
 Workbench**: a room, your preferences, some options, a preview, a simulated action, two Forks and
-their evidence, an export, taking back consent and erasure.
+their evidence, an export, a Replay, taking back consent and erasure.
 
 ## Simulated
 
@@ -16,9 +16,6 @@ You need:
 
 - the **PiglorOS** icon on the desktop of the computer that runs it;
 - your **id**, 26 letters and digits, from the person who set the computer up.
-
-**Replay** (running a saved simulation again to check it) is not there yet: the **Finish** view says
-"Not available yet".
 
 A Decision Preview, a simulated action, Forks and their evidence work only if the computer was set
 up for them. A normal setup is not, and an Air-Gapped computer can't be yet. If you are refused with
@@ -133,12 +130,62 @@ OptionSpec revisions** ticked. Tick **Requests and results of your Forks** too i
 Tick **I understand that copies I save cannot be recalled** and
 choose **Make the export**.
 
-Then use each **Download member** button. The files are in a machine format (CBOR), not for
-reading in a text editor. On an Air-Gapped computer they are in the browser's own folder: ask your
-operator to copy them to you. An export is not a complete copy of everything on the computer: for
-example, Scenario Rooms and previews are not in it. It is **unsigned**: nothing proves who made it.
+Then, with the export shown under **Show export**, choose **Save export**. Your browser downloads one
+file, `export-<id>.zip`. Unpacked, it holds:
 
-## 9. Take back consent
+- `signature.json`: the computer's signature over the list of contents;
+- `members/<number>.cbor`: each part of the export. Number 0 is the list of contents.
+
+The `.cbor` files are in a machine format, not for reading in a text editor. On an Air-Gapped
+computer the download is in the browser's own folder: ask your operator to copy it to you. An export
+is not a complete copy of everything on the computer: for example, Scenario Rooms and previews are
+not in it.
+
+Before it saves, the page checks that the list of contents is the one the export names. It does not
+check the signature. Read what it says afterwards:
+
+- "Members not saved" names parts that have lost their data since; the saved export is then not
+  completely checked;
+- "The export is unsigned" means there is no `signature.json`, and nothing proves who made the
+  export. Tell the person who set the computer up;
+- "Nothing was saved" says why:
+  - the export "did not match its list of contents, or kept changing": choose **Save export** again;
+  - it "has no list of contents any more": saving again can't help. Choose **Make the export** and
+    save the new one;
+  - the answer about its signature "contradicts itself": the computer is at fault. Tell the person
+    who set it up.
+
+## 9. Replay a Timeline of an export
+
+A **Replay** runs the recorded Events of one Timeline of an export again and checks the result.
+
+It works only if the computer was set up for it. The program must have been built with a release
+profile table that holds `replay-v1`, your trust state must accept that profile, and the computer
+must hold your keys. A normal setup is refused with "This Gateway is not set up to do this."
+
+Make the export after that setup, with **Events of your Timelines** ticked. Then, under **Finish**,
+**Replay a Timeline**:
+
+- **Export**: choose your export, or type its id.
+- **Timeline**: choose a Timeline that is in that export, or type its id. The Timeline of your
+  simulated actions is under **Timelines** in **Your things**.
+- **Weakest claim to accept**: leave it at **exact** unless you accept less.
+
+Choose **Start the Replay**, then use **Check Replay status** until the Replay says **Complete**,
+**Degraded** or **Failed**. **Show Replay** lists the Replays you started.
+
+**Complete** says that a check was recorded, not that it succeeded. Read **Verification**:
+"reproduced exactly" means the same results came out again; anything else says why not. **Replay
+claim** says how much can still be checked, and a matching result never makes it stronger.
+
+| You see | It means |
+| --- | --- |
+| "A needed file is missing." | The export holds no record to replay that Timeline from. |
+| "What is left is not enough to Replay this." | The export's claim is weaker than the one you chose. |
+| "Not found, or not available to you." | The export or the Timeline is not yours, or the Timeline is not in that export. |
+| "This Gateway is not set up to do this." | The computer can't replay, or another release of the program made the export. Make a new one. |
+
+## 10. Take back consent
 
 Under **Your consents**, each consent says whether it "allows export". The page cannot tell you
 what else a consent covers. On a standard setup:
@@ -146,13 +193,13 @@ what else a consent covers. On a standard setup:
 - the one that **does not allow export** covers saving rooms, preferences and options, asking for
   previews and comparing Forks. Without it, your previews can no longer be read and no simulated
   action is taken;
-- the one that **allows export** covers making an export and downloading its files.
+- the one that **allows export** covers making an export, saving it and replaying it.
 
 Choose **Take back consent**, tick the box and choose **Take it back**. **This cannot be undone.**
 From then on, what the consent covered is refused. Taking back consent stops future use. It
 **deletes nothing**.
 
-## 10. Erase your data
+## 11. Erase your data
 
 Under **Erase your data**, choose what to erase, tick **I understand what will be lost** and choose
 **Request erasure**. **This cannot be undone**, and you have one active request at a time.
