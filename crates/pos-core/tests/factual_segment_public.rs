@@ -1,5 +1,7 @@
 //! Golden vectors and rejections of the segment records and digests.
 
+use std::fmt::Write as _;
+
 use pos_core::{
     factual_record_chain_digest_v1, generation_graph_digest_v1, prefix_commitment_digest_v1,
     referenced_root_closure_digest_v1, referenced_roots_digest_v1, CounterfactualDependencyErrorV1,
@@ -41,7 +43,10 @@ const CLOSURE_DIGEST: &str = "a441cf3d1b9283a162453bbf26e51299b4bdb3088536ff6448
 const INDEX_AT: usize = 24;
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 const fn hash(byte: u8) -> Hash {
@@ -119,7 +124,7 @@ fn assert_damage_refused<T>(bytes: &[u8], limit: usize, decode: impl Fn(&[u8]) -
 }
 
 /// Counts that are above one per-set bound each.
-fn over_bounds() -> [RecordedSetCountsV1; 3] {
+const fn over_bounds() -> [RecordedSetCountsV1; 3] {
     let nodes = MAX_RECORDED_DEPENDENCY_NODES_V1;
     let edges = MAX_RECORDED_DEPENDENCY_EDGES_V1;
     [

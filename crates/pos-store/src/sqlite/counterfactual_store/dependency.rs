@@ -2711,19 +2711,17 @@ fn prefix_counts(
 ) -> Result<RecordedSetCountsV1, CoreError> {
     let id = timeline.to_string();
     conn.query_row(OPEN_COUNTS_SQL, [id], |row| {
-        <(i64, i64, i64)>::try_from(row)
+        <(i64, i64, i64)>::try_from(row).map(<[i64; 3]>::from)
     })
     .map_err(SqliteStore::into_storage_error)
-    .and_then(
-        |(nodes, edges, inputs)| match [nodes, edges, inputs].map(stored_count) {
-            [Ok(nodes), Ok(edges), Ok(inputs)] => Ok(RecordedSetCountsV1 {
-                nodes,
-                edges,
-                inputs,
-            }),
-            _ => Err(factual_fault(StoreError::CorruptState)),
-        },
-    )
+    .and_then(|columns| match columns.map(stored_count) {
+        [Ok(nodes), Ok(edges), Ok(inputs)] => Ok(RecordedSetCountsV1 {
+            nodes,
+            edges,
+            inputs,
+        }),
+        _ => Err(factual_fault(StoreError::CorruptState)),
+    })
 }
 
 /// Open and decode a stored frontier.

@@ -2224,7 +2224,8 @@ mod tests {
         let key = ok(timeline_key(store, parent));
         for record in records {
             let seq = Seq::from_u64(record.tick().saturating_add(PREFIX_SEQ_OFFSET));
-            let sealed = sealed_factual_tick(&key, parent, record, (seq, seq), &[], None);
+            let range = (seq, seq);
+            let sealed = sealed_factual_tick(&key, parent, record, range, &[], None, None);
             store.install_planned_factual_tick(parent, ok(sealed));
         }
     }

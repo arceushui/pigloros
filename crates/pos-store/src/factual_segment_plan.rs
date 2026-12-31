@@ -64,7 +64,7 @@ pub(crate) struct SegmentBoundaryV1 {
 /// The segment rows a checked Tick installs.
 pub(crate) struct SegmentInstallV1 {
     /// The boundary the Tick opens a segment with, if it opens one.
-    pub(crate) boundary: Option<SegmentBoundaryV1>,
+    pub(crate) boundary: Option<Box<SegmentBoundaryV1>>,
     /// The digest of the Tick's declaration.
     pub(crate) dependencies_digest: Hash,
     /// The Tick's record-chain digest.
@@ -101,7 +101,7 @@ impl SegmentPlanV1 {
         let opening = self.binding().opening_frontier_digest;
         let previous = chained.map_or(opening, |chain| chain.latest);
         SegmentInstallV1 {
-            boundary: self.boundary,
+            boundary: self.boundary.map(Box::new),
             dependencies_digest: dependencies,
             chain_digest: factual_record_chain_digest_v1(timeline, tick, previous, dependencies),
         }
@@ -110,7 +110,7 @@ impl SegmentPlanV1 {
 
 /// The rollover rule: an open segment without headroom for a Tick is closed
 /// by the next one, except on a Timeline a community profile binds.
-fn rolls_over(open: &OpenSegmentV1, bound: bool) -> bool {
+const fn rolls_over(open: &OpenSegmentV1, bound: bool) -> bool {
     !bound && ensure_factual_set_headroom(open.counts).is_err()
 }
 
