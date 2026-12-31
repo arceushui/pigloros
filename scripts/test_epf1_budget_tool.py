@@ -929,6 +929,15 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual((10, 20), (chosen["5"]["event_count"], chosen["5"]["execution_steps"]))
         self.assertEqual(chosen["5"], chosen["6"])
 
+    def test_final_runs_of_another_origin_are_not_judged(self) -> None:
+        chosen = tool.summarize(runs(rows=(1, 2)))
+        final = runs(10, rows=(1, 2))
+        tool.summarize(final, chosen)
+        for item in final:
+            item["origin"] = "ci"
+        with self.assertRaisesRegex(tool.RunFailed, "origin 'ci', the ceilings of 'release-host'"):
+            tool.summarize(final, chosen)
+
     def test_pair_takes_the_higher_row_and_the_longest_timeline(self) -> None:
         records = runs(rows=(5, 6))
         records[-1]["values"].update(memory_bytes=9 * tool.MIB, largest_timeline_events=500)

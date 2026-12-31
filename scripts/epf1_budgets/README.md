@@ -66,7 +66,8 @@ sudo python3 scripts/epf1_budget_tool.py run --list scripts/epf1_budgets/live.js
 ```
 
 `--origin` says where the run is made and has no default: `release-host` on the row's release VM.
-The scheduled CI run passes `ci`. A set of records must have one origin.
+The scheduled CI run passes `ci`. A set of records must have one origin. Final runs must have the
+origin of the runs that chose the ceilings.
 
 `--replace-store` allows the tool to replace the contents of `/var/lib/pigloros`, except
 `trust-state.db` and its companion files. It refuses while the service runs. Every started run

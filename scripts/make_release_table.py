@@ -104,8 +104,7 @@ DETERMINISTIC_COMPARISON = (
     " entities, order and payload bytes), the member's state, last committed Tick and failure,"
     " and `replay_claim`. `counterfactual.checkpoint` Events are left out.\n\n"
     "Allowed to differ: the CFR1 fields that ADR-146 D14 lists under \"What differs\","
-    " `suffix_digest` among them, every other digest and ID that covers the claim, the plan or"
-    " a profile, and the wall time."
+    " `suffix_digest` among them. Other IDs, digests and wall times may differ."
 )
 REPLAY_COMPARISON = (
     "Pass condition: the `RecordedReplay` cases give `VerifiedExact` under the one `replay-v1`"
@@ -591,6 +590,8 @@ def host_problems(inputs: dict) -> list[str]:
         for mode, anchor in inputs["anchors"].items()
         if anchor["deployment_scope"] != mode
     ]
+    if len({anchor["operator_public_key"] for anchor in inputs["anchors"].values()}) == 1:
+        found.append("the two release trust files name one operator key; each scope has its own")
     if inputs["anchors"]["air-gapped"]["drift_margin_seconds"] != 86400:
         found.append("air-gapped release trust: drift_margin_seconds is not 86400")
     machines = {inputs["facts"][mode]["facts"]["machine"] for mode in MODES}

@@ -1485,7 +1485,8 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
 `ceilings.json` is what `epf1_budget_tool.py summarize` printed for the preliminary runs made with
 `--origin release-host` ([EPF1 budgets](../../scripts/epf1_budgets/README.md)); runs of CI choose no
 ceiling. The two `release-trust` files are the [release anchors](#local-erasure-authority) the two
-hosts install, and `manifest.json` is that of the release's Air-Gapped closure. The script computes
+hosts install, each with its own operator key, and `manifest.json` is that of the release's
+Air-Gapped closure. The script computes
 the parity suite's digests from the files the tree holds at the paths the claims name. Before it
 writes the output, it checks the result with the rules of the release build and with
 `check_release_table_tree.py`. It prints the BLAKE3 of each file for review. Keep the output out of

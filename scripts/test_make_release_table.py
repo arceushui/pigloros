@@ -420,6 +420,11 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual(scope == "air-gapped", "## Air-Gapped" in text)
             self.assertEqual(not name.startswith("live-"), "## Parity suite" in text)
             self.assertEqual(name.startswith("deterministic-"), "## Failure policy" in text)
+            self.assertIn(f"Operator public key: `{KEYS[scope]}`", text)
+            self.assertEqual(
+                not name.startswith("live-"),
+                "The fixture set digest is the BLAKE3 of one line" in text,
+            )
         self.assertIn('"timeline_events": 500', dossiers["deterministic-local"])
         self.assertIn(
             package_gateway.blake3((self.base / "closure-manifest").read_bytes()).hex(),
@@ -441,6 +446,7 @@ class GeneratorTests(unittest.TestCase):
                 equal,
             )
             self.assertIn("`suffix_digest` among them", differ)
+            self.assertTrue(differ.endswith("Other IDs, digests and wall times may differ."))
             for row in ("deterministic-local", "deterministic-air-gapped"):
                 digest = package_gateway.blake3((self.output / f"{row}.epf1").read_bytes()).hex()
                 self.assertIn(f"EPF1 BLAKE3 of `{row}`: `{digest}`", dossiers[name])
@@ -580,6 +586,8 @@ class GeneratorTests(unittest.TestCase):
             (state("facts-local", "mode"), "air-gapped", "of another format or mode"),
             (state("facts-local", "facts"), [], "not a file of collect_host_facts.py"),
             (state("release-trust-local", "deployment_scope"), "air-gapped", "is for the scope"),
+            (state("release-trust-air-gapped", "operator_public_key"), KEYS["local"],
+             "name one operator key"),
             (state("release-trust-air-gapped", "drift_margin_seconds"), 1, "is not 86400"),
             (state("release-trust-local", "operator_public_key"), "AA" * 32,
              "is not 64 lower-case"),

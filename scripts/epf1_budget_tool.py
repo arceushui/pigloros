@@ -786,6 +786,11 @@ def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
     chosen = ceilings
     if ceilings is None:
         chosen = choose_ceilings(records)
+    origin = records[0]["origin"]
+    if origin != chosen["origin"]:
+        problems.append(
+            f"the runs are of origin {origin!r}, the ceilings of {chosen['origin']!r}"
+        )
     for first, second in PAIRS:
         pair = [chosen["ceilings"].get(str(row)) for row in (first, second)]
         if None not in pair and pair[0] != pair[1]:
