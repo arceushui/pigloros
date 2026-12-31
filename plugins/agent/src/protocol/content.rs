@@ -463,9 +463,8 @@ pub struct ResidentStateV1 {
 
 impl ResidentStateV1 {
     fn sort(&mut self) {
-        self.goals.sort_by_key(|goal| (goal.goal, goal.progress));
-        self.relationships
-            .sort_by_key(|held| (held.entity, held.familiarity, held.trust, held.affinity));
+        self.goals.sort_by_key(|held| held.goal);
+        self.relationships.sort_by_key(|held| held.entity);
     }
 
     fn write(&self, output: &mut Vec<u8>) {
@@ -512,15 +511,51 @@ impl CatalogueEntryV1 {
     }
 }
 
-/// The five sections of a decision's content.
+/// One of the resident's own earlier acts, with the Tick it was committed in.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PromptContentSectionsV1 {
+pub struct PastActV1 {
+    /// Orders the act section and is not encoded.
+    pub tick: u64,
+    pub act: ContentActV1,
+}
+
+/// The five sections of a decision's content.
+///
+/// A record is built from [`PastActV1`] acts and holds them without their Ticks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PromptContentSectionsV1<A = ContentActV1> {
     pub observations: ContentObservationsV1,
     pub memory: Vec<MemoryEntryV1>,
     pub state: ResidentStateV1,
     pub catalogue: Vec<CatalogueEntryV1>,
-    /// The resident's own recent acts, in commit order.
-    pub acts: Vec<ContentActV1>,
+    /// The resident's own recent acts.
+    pub acts: Vec<A>,
+}
+
+impl PromptContentSectionsV1<PastActV1> {
+    /// Puts the acts in (Tick, content digest) order and drops their Ticks.
+    ///
+    /// The resident is the actor of every one, so no actor key parts them.
+    fn in_act_order(self) -> PromptContentSectionsV1 {
+        let Self {
+            observations,
+            memory,
+            state,
+            catalogue,
+            mut acts,
+        } = self;
+        acts.sort_by_cached_key(|past| {
+            let digest = content_digest(&encoded(|output| past.act.write(output)));
+            (past.tick, digest)
+        });
+        PromptContentSectionsV1 {
+            observations,
+            memory,
+            state,
+            catalogue,
+            acts: acts.into_iter().map(|past| past.act).collect(),
+        }
+    }
 }
 
 impl PromptContentSectionsV1 {
@@ -545,6 +580,9 @@ impl PromptContentSectionsV1 {
     fn is_valid(&self, rules: &ContentRulesV1) -> bool {
         self.observations.is_valid(rules, None, PROMPT_UTTERANCES)
             && memory_is_known(&self.memory, rules)
+            && all_differ(&self.state.goals, |held| held.goal)
+            && all_differ(&self.state.relationships, |held| held.entity)
+            && self.catalogue.windows(2).all(|pair| pair[0] != pair[1])
             && acts_are_valid(
                 self.catalogue.iter().map(|entry| &entry.act),
                 rules,
@@ -566,6 +604,14 @@ impl PromptContentV1 {
     /// Returns [`AgentDecisionError::InvalidPromptContent`] when the record
     /// breaks the schema or is over 65,536 bytes.
     pub fn try_new(
+        sections: PromptContentSectionsV1<PastActV1>,
+        rules: &ContentRulesV1,
+    ) -> Result<Self, AgentDecisionError> {
+        Self::checked(sections.in_act_order(), rules)
+    }
+
+    /// Checks sections whose acts are already in order.
+    fn checked(
         mut sections: PromptContentSectionsV1,
         rules: &ContentRulesV1,
     ) -> Result<Self, AgentDecisionError> {
@@ -590,6 +636,8 @@ impl PromptContentV1 {
         output
     }
 
+    /// The acts keep their wire order, which their bytes alone cannot check.
+    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError`] for non-canonical input or a record that
@@ -604,7 +652,7 @@ impl PromptContentV1 {
             catalogue: fields.list(CatalogueEntryV1::read)?,
             acts: fields.list(ContentActV1::read)?,
         };
-        canonical(input, Self::try_new(sections, rules)?, Self::encode)
+        canonical(input, Self::checked(sections, rules)?, Self::encode)
     }
 
     /// The keyed section digests and content root digest.
@@ -729,13 +777,14 @@ impl SpeechRenderSectionsV1 {
         let persons = entities.iter().filter_map(EntityEntryV1::stand_in).count();
         let ranked = |reference: ContentReferenceV1| match reference {
             ContentReferenceV1::Entity(_) => true,
-            ContentReferenceV1::StandIn(rank) => (1..=persons).contains(&usize::from(rank)),
+            ContentReferenceV1::StandIn(rank) => usize::from(rank) <= persons,
         };
         let observed = &self.observations.observed;
         self.observations
             .is_valid(rules, Some(&self.act.act), SPEECH_UTTERANCES)
             && !observed.iter().any(ObservedItemV1::is_silent_act)
             && memory_is_known(&self.memory, rules)
+            && self.catalogue.topic == self.act.topic
             && acts_are_valid([&self.act.act], rules, ranked)
     }
 }
@@ -808,6 +857,11 @@ impl SpeechRenderContentV1 {
     }
 }
 
+/// Whether no two neighbours of a sorted list share their key.
+fn all_differ<T, K: PartialEq>(sorted: &[T], key: impl Fn(&T) -> K) -> bool {
+    sorted.windows(2).all(|pair| key(&pair[0]) != key(&pair[1]))
+}
+
 /// Puts memory entries in retrieval order, best score first.
 fn sort_memory(memory: &mut [MemoryEntryV1]) {
     memory.sort_by_cached_key(|entry| {
@@ -859,7 +913,7 @@ fn table_is_valid(
         .iter()
         .all(|entry| rules.participant_kinds.contains(&entry.kind()))
         && named.iter().all(|entity| rules.entities.contains(entity))
-        && named.windows(2).all(|pair| pair[0] != pair[1])
+        && all_differ(&named, |entity| *entity)
         && persons.len() <= MAX_STAND_INS
         && persons
             .iter()

@@ -13,6 +13,8 @@ use ciborium::value::Value;
 const ISSUED_LIMIT: usize = 1082;
 const DECISION_V2_LIMIT: usize = 4096;
 const EMBEDDED_LIMIT: usize = 2048;
+/// Levels of arrays, few enough that a decision record holding them decodes.
+const EMBEDDED_DEPTH: usize = 16;
 const RESULT_LIMIT: usize = 320;
 const ATTEMPT_LIMIT: usize = 256;
 const MAX_ATTEMPTS: usize = 4;
@@ -211,7 +213,7 @@ impl RequestIssuedRecordV1 {
 /// A record nested in a decision record whose own schema its provider defines.
 ///
 /// It holds one canonical array of integers, byte strings, text, booleans,
-/// nulls and arrays, so floats, maps and tags cannot enter.
+/// nulls and arrays at most 16 deep, so floats, maps and tags cannot enter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmbeddedRecordV1(Vec<u8>);
 
@@ -221,7 +223,7 @@ impl TryFrom<Vec<u8>> for EmbeddedRecordV1 {
     fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> {
         let elements = Value::Array(decode_array(&value, EMBEDDED_LIMIT)?);
         let mut exact = Vec::new();
-        write_value(&mut exact, &elements)?;
+        write_value(&mut exact, &elements, EMBEDDED_DEPTH)?;
         (exact == value)
             .then_some(Self(value))
             .ok_or(AgentDecisionError::MalformedWire)
@@ -241,7 +243,7 @@ impl EmbeddedRecordV1 {
     fn read(value: Value) -> Decoded<Self> {
         let elements = Value::Array(array_of(value)?);
         let mut output = Vec::new();
-        write_value(&mut output, &elements)?;
+        write_value(&mut output, &elements, EMBEDDED_DEPTH)?;
         Self::try_from(output)
     }
 }

@@ -175,8 +175,8 @@ pub(super) fn write_digests(output: &mut Vec<u8>, digests: &[[u8; 32]]) {
     }
 }
 
-/// Re-encodes a decoded value from the closed set of types these records use.
-pub(super) fn write_value(output: &mut Vec<u8>, value: &Value) -> Decoded<()> {
+/// Re-encodes a value of the types these records use, at most `depth` arrays deep.
+pub(super) fn write_value(output: &mut Vec<u8>, value: &Value, depth: usize) -> Decoded<()> {
     match value {
         Value::Null => write_null(output),
         Value::Bool(value) => write_bool(output, *value),
@@ -184,9 +184,10 @@ pub(super) fn write_value(output: &mut Vec<u8>, value: &Value) -> Decoded<()> {
         Value::Bytes(bytes) => write_bytes(output, bytes),
         Value::Text(text) => write_text(output, text),
         Value::Array(items) => {
+            let inner = depth.checked_sub(1).ok_or(MALFORMED)?;
             write_array(output, items.len());
             for item in items {
-                write_value(output, item)?;
+                write_value(output, item, inner)?;
             }
         }
         _ => return Err(MALFORMED),

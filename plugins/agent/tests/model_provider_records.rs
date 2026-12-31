@@ -2,9 +2,9 @@ use ciborium::value::Value;
 use pos_core::ids::{EntityId, PluginId, TimelineId};
 use pos_plugin_agent::protocol::content::{
     CatalogueEntryV1, ContentActV1, ContentObservationsV1, ContentReferenceV1, ContentRulesV1,
-    ContentValueV1, EntityEntryV1, GoalV1, MemoryEntryV1, ObservedItemV1, PromptContentSectionsV1,
-    PromptContentV1, RelationshipV1, RenderedActV1, ResidentStateV1, SpeakerStateV1,
-    SpeechCatalogueV1, SpeechRenderContentV1, SpeechRenderSectionsV1,
+    ContentValueV1, EntityEntryV1, GoalV1, MemoryEntryV1, ObservedItemV1, PastActV1,
+    PromptContentSectionsV1, PromptContentV1, RelationshipV1, RenderedActV1, ResidentStateV1,
+    SpeakerStateV1, SpeechCatalogueV1, SpeechRenderContentV1, SpeechRenderSectionsV1,
 };
 use pos_plugin_agent::protocol::model::{
     AgentDecisionRequestV2, ConfigurationKindV1, ContentDigestsV1, ModelConfigurationV1,
@@ -28,6 +28,9 @@ const LOCAL: ModelConfigurationV1 = ModelConfigurationV1 {
     kind: ConfigurationKindV1::Local,
     digest: [0x31; 32],
 };
+
+/// Decision content as a caller gathers it.
+type Sections = PromptContentSectionsV1<PastActV1>;
 
 /// Decodes one record and encodes it again.
 type Recode = fn(&[u8]) -> Result<Vec<u8>, AgentDecisionError>;
@@ -177,6 +180,13 @@ fn prompt_observations() -> ContentObservationsV1 {
             fact(5, ContentValueV1::Boolean(true)),
             heard(4, friend(), greeting, "hello"),
             silent(3, friend(), visit),
+            ObservedItemV1::Fact {
+                tick: 5,
+                entity: place(),
+                kind: 1,
+                value: ContentValueV1::Code(4),
+            },
+            silent(5, friend(), act(3, None, None, vec![])),
         ],
     }
 }
@@ -226,18 +236,24 @@ fn prompt_catalogue() -> Vec<CatalogueEntryV1> {
     ]
 }
 
-fn prompt_acts() -> Vec<ContentActV1> {
+const fn past(tick: u64, act: ContentActV1) -> PastActV1 {
+    PastActV1 { tick, act }
+}
+
+fn prompt_acts() -> Vec<PastActV1> {
     let unnamed = Some(ContentReferenceV1::StandIn(0));
     let to_friend = Some(ContentReferenceV1::Entity(friend()));
+    let declined = act(3, to_friend, unnamed, vec![ContentValueV1::Boolean(false)]);
     vec![
-        act(2, unnamed, None, vec![]),
-        act(3, to_friend, unnamed, vec![ContentValueV1::Boolean(false)]),
+        past(6, act(2, unnamed, None, vec![])),
+        past(2, declined),
+        past(6, act(1, None, None, vec![])),
     ]
 }
 
-fn prompt_sections() -> PromptContentSectionsV1 {
+fn prompt_sections() -> Sections {
     let pair = vec![ContentValueV1::Entity(friend()), ContentValueV1::Code(9)];
-    PromptContentSectionsV1 {
+    Sections {
         observations: prompt_observations(),
         memory: vec![
             memory_entry(1, pair, 40),
@@ -537,10 +553,12 @@ fn recode_speech(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
     SpeechRenderContentV1::decode(bytes, &rules()).map(|value| value.encode())
 }
 
-const RECORDS: [(&str, Recode); 17] = [
+const RECORDS: [(&str, Recode); 22] = [
     ("slot", recode_slot),
     ("render_slot", recode_slot),
     ("input", recode_input),
+    ("input_live", recode_input),
+    ("input_strict", recode_input),
     ("request", recode_request),
     ("decision_check", recode_check),
     ("render_check", recode_check),
@@ -549,6 +567,9 @@ const RECORDS: [(&str, Recode); 17] = [
     ("issued_reissue", recode_issued),
     ("issued_render_reissue", recode_issued),
     ("issued_refused", recode_issued),
+    ("issued_refused_consent", recode_issued),
+    ("issued_refused_unavailable", recode_issued),
+    ("issued_refused_changed", recode_issued),
     ("record_decision", recode_record),
     ("record_render", recode_record),
     ("record_reissued", recode_record),
@@ -662,6 +683,44 @@ fn request_records_match_the_golden_vectors() {
 }
 
 #[test]
+fn every_tier_and_refusal_reason_matches_its_golden_vector() {
+    for (name, tier) in [
+        ("input_live", TierV1::Live),
+        ("input_strict", TierV1::Strict),
+    ] {
+        let mut bound = input();
+        bound.tier = tier;
+        assert_golden(name, &bound.encode());
+    }
+    for (name, reason) in [
+        (
+            "issued_refused_consent",
+            ReissueRefusalV1::ConsentChangedAtReissue,
+        ),
+        (
+            "issued_refused_unavailable",
+            ReissueRefusalV1::ContentUnavailable,
+        ),
+        (
+            "issued_refused_changed",
+            ReissueRefusalV1::ContentChangedAtReissue,
+        ),
+    ] {
+        assert_golden(name, &refusal(render_slot(), reason).test_ok().encode());
+    }
+}
+
+#[test]
+fn a_render_has_no_provider_input() {
+    let mut bound = input();
+    bound.slot = render_slot();
+    assert_eq!(
+        ProviderInputV1::decode(&bound.encode()),
+        Err(AgentDecisionError::MalformedWire)
+    );
+}
+
+#[test]
 fn check_records_match_the_golden_vectors() {
     assert_golden("decision_check", &decision_check().encode());
     assert_golden("render_check", &render_check().encode());
@@ -742,7 +801,7 @@ fn content_records_match_the_golden_vectors() {
 }
 
 /// The same authorized content, as another Timeline would have gathered it.
-fn gathered_elsewhere() -> PromptContentSectionsV1 {
+fn gathered_elsewhere() -> Sections {
     let mut sections = prompt_sections();
     sections.observations.entities.reverse();
     sections.observations.observed.reverse();
@@ -750,6 +809,7 @@ fn gathered_elsewhere() -> PromptContentSectionsV1 {
     sections.state.goals.reverse();
     sections.state.relationships.reverse();
     sections.catalogue.reverse();
+    sections.acts.reverse();
     sections
 }
 
@@ -785,7 +845,7 @@ fn equal_render_content_in_any_arrival_order_gives_identical_bytes() {
 #[test]
 fn a_change_moves_only_its_section_digest_and_the_root() {
     let mut sections = prompt_sections();
-    sections.acts.reverse();
+    sections.acts.pop();
     let changed = PromptContentV1::try_new(sections, &rules())
         .test_ok()
         .digests(&PROVENANCE_KEY, &SECTION_KEYS);
@@ -960,9 +1020,96 @@ fn an_embedded_record_is_one_bounded_canonical_array() {
     }
 }
 
+/// `depth` arrays, each but the innermost holding the next.
+fn nested(depth: usize) -> Vec<u8> {
+    let mut bytes = vec![0x81; depth - 1];
+    bytes.push(0x80);
+    bytes
+}
+
+#[test]
+fn an_embedded_record_is_no_deeper_than_its_decision_record_can_hold() {
+    let deepest = EmbeddedRecordV1::try_from(nested(16)).test_ok();
+    assert_eq!(
+        EmbeddedRecordV1::try_from(nested(17)),
+        Err(AgentDecisionError::MalformedWire)
+    );
+    let mut fields = decision_fields();
+    fields.result = deepest.clone();
+    fields.attempts = vec![deepest];
+    let kept = record(fields);
+    assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
+}
+
+/// A request whose strings and integers are as long as they can be.
+fn longest_request() -> AgentDecisionRequestV2 {
+    let provenance = AgentProviderProvenanceV1::try_new(
+        PluginId::from_ulid(Ulid::from(span(0x20))),
+        "1".repeat(32),
+        [0xBB; 32],
+        "p".repeat(64),
+        "v".repeat(64),
+        [0xCC; 32],
+    )
+    .test_ok();
+    AgentDecisionRequestV2 {
+        request: AgentDecisionRequestV1::new(
+            TimelineId::from_ulid(Ulid::from(span(0x00))),
+            u64::MAX,
+            resident(),
+            u64::MAX,
+            [0xAA; 32],
+            provenance,
+        ),
+        provider_input_digest: [0xDD; 32],
+    }
+}
+
+/// No valid fixed-field record reaches its decoder's limit, so the largest
+/// ones are read.
+#[test]
+fn the_largest_fixed_field_records_are_decoded() {
+    let mut widest = slot();
+    widest.tick = u64::MAX;
+    widest.ordinal = u16::MAX;
+    let mut bound = input();
+    bound.slot = widest;
+    bound.phase = u64::MAX;
+    bound.seed_draw = u64::MAX;
+    let mut compared = decision_check();
+    compared.slot = widest;
+    compared.seed_draw = u64::MAX;
+    let mut body = issued_decision();
+    body.input = Some(bound.clone());
+    body.check = compared.clone();
+    body.parent = Some([0xEE; 32]);
+    let sent = issued(body).test_ok();
+    let mut fields = render_fields();
+    fields.request = ProviderRequestV2::Render {
+        request: sized(2048),
+        request_hash: [8; 32],
+    };
+    fields.reissued_in_place = true;
+    fields.slot.tick = u64::MAX;
+    fields.response_digest = Some([0x0C; 32]);
+    fields.result = sized(320);
+    fields.attempts = vec![sized(256); 4];
+    let kept = record(fields);
+
+    assert_eq!(ReplaySlotV1::decode(&widest.encode()), Ok(widest));
+    assert_eq!(ProviderInputV1::decode(&bound.encode()), Ok(bound));
+    assert_eq!(
+        AgentDecisionRequestV2::decode(&longest_request().encode()),
+        Ok(longest_request())
+    );
+    assert_eq!(ReplayCheckV1::decode(&compared.encode()), Ok(compared));
+    assert_eq!(RequestIssuedRecordV1::decode(&sent.encode()), Ok(sent));
+    assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
+}
+
 /// Content that lists only its resident.
-fn bare_sections() -> PromptContentSectionsV1 {
-    PromptContentSectionsV1 {
+fn bare_sections() -> Sections {
+    Sections {
         observations: ContentObservationsV1 {
             entities: vec![named(resident(), 1, "Ada")],
             observed: vec![],
@@ -979,7 +1126,7 @@ fn bare_sections() -> PromptContentSectionsV1 {
     }
 }
 
-fn accepts(sections: PromptContentSectionsV1) -> bool {
+fn accepts(sections: Sections) -> bool {
     PromptContentV1::try_new(sections, &rules()).is_ok()
 }
 
@@ -1020,7 +1167,7 @@ fn the_entity_table_is_closed_and_ranked() {
 
 #[test]
 fn an_unknown_code_in_content_is_refused() {
-    let changes: [fn(&mut PromptContentSectionsV1); 5] = [
+    let changes: [fn(&mut Sections); 5] = [
         |sections| {
             sections.observations.observed = vec![ObservedItemV1::Fact {
                 tick: 1,
@@ -1039,7 +1186,7 @@ fn an_unknown_code_in_content_is_refused() {
                 topic: None,
             }];
         },
-        |sections| sections.acts = vec![act(9, None, None, vec![])],
+        |sections| sections.acts = vec![past(1, act(9, None, None, vec![]))],
         |sections| sections.memory = vec![memory_entry(9, vec![], 0)],
     ];
     for change in changes {
@@ -1053,7 +1200,7 @@ fn an_unknown_code_in_content_is_refused() {
 fn stand_ins_are_allowed_only_where_the_schema_says() {
     let ranked = || act(1, Some(ContentReferenceV1::StandIn(1)), None, vec![]);
     let unnamed = || act(1, None, Some(ContentReferenceV1::StandIn(0)), vec![]);
-    let changes: [fn(&mut PromptContentSectionsV1, ContentActV1); 2] = [
+    let changes: [fn(&mut Sections, ContentActV1); 2] = [
         |sections, act| sections.observations.observed = vec![silent(1, resident(), act)],
         |sections, act| sections.catalogue = vec![CatalogueEntryV1 { act, topic: None }],
     ];
@@ -1062,15 +1209,15 @@ fn stand_ins_are_allowed_only_where_the_schema_says() {
         change(&mut sections, unnamed());
         assert!(!accepts(sections));
     }
-    let mut past = bare_sections();
-    past.observations.entities = stand_ins(1);
-    past.acts = vec![ranked()];
-    assert!(!accepts(past));
+    let mut earlier = bare_sections();
+    earlier.observations.entities = stand_ins(1);
+    earlier.acts = vec![past(1, ranked())];
+    assert!(!accepts(earlier));
 }
 
 #[test]
 fn content_names_only_the_entities_of_its_table() {
-    let changes: [fn(&mut PromptContentSectionsV1); 3] = [
+    let changes: [fn(&mut Sections); 3] = [
         |sections| sections.state.resident = stranger(),
         |sections| sections.state.relationships = vec![held(friend(), 0, 0, 0)],
         |sections| {
@@ -1083,6 +1230,30 @@ fn content_names_only_the_entities_of_its_table() {
         change(&mut sections);
         assert!(!accepts(sections));
     }
+}
+
+#[test]
+fn state_and_catalogue_name_each_thing_once() {
+    let changes: [fn(&mut Sections); 3] = [
+        |sections| sections.state.goals = vec![goal(2, 1), goal(2, 5)],
+        |sections| {
+            sections.state.relationships =
+                vec![held(resident(), 1, 0, 0), held(resident(), 2, 0, 0)];
+        },
+        |sections| {
+            let entry = CatalogueEntryV1 {
+                act: act(1, None, None, vec![]),
+                topic: Some(8),
+            };
+            sections.catalogue = vec![entry.clone(), entry];
+        },
+    ];
+    for change in changes {
+        let mut sections = bare_sections();
+        change(&mut sections);
+        assert!(!accepts(sections));
+    }
+    assert!(!accepts_render(|sections| sections.catalogue.topic = 9));
 }
 
 fn utterances(count: u64) -> Vec<ObservedItemV1> {
@@ -1132,7 +1303,11 @@ fn the_rendered_act_names_stand_ins_by_their_rank() {
             sections.act.act.target = Some(ContentReferenceV1::StandIn(rank));
         }
     };
-    assert!(!accepts_render(targets(0)));
+    // Rank 0 is a person who is not present at the request Tick.
+    assert!(accepts_render(targets(0)));
+    assert!(accepts_render(|sections| {
+        sections.act.act.reference = Some(ContentReferenceV1::StandIn(0));
+    }));
     assert!(!accepts_render(targets(4)));
     assert!(!accepts_render(|sections| sections.act.act.kind = 9));
     // Ranks 2 and 3 share a kind, so the one the act names comes first.
@@ -1144,11 +1319,27 @@ fn the_rendered_act_names_stand_ins_by_their_rank() {
     }));
 }
 
-fn named_at_length(length: usize) -> PromptContentSectionsV1 {
+fn named_at_length(length: usize) -> Sections {
     let mut sections = bare_sections();
     let name = "a".repeat(length);
     sections.observations.entities = vec![named(resident(), 1, &name)];
     sections
+}
+
+/// The record with one byte added to the text at `path`.
+fn lengthened(bytes: &[u8], path: &[usize]) -> Vec<u8> {
+    let mut tree = from_cbor(bytes);
+    let mut node = &mut tree;
+    for &index in path {
+        node = match node {
+            Value::Array(items) => &mut items[index],
+            other => other,
+        };
+    }
+    if let Value::Text(text) = node {
+        text.push('a');
+    }
+    to_cbor(&tree)
 }
 
 #[test]
@@ -1158,8 +1349,15 @@ fn decision_content_is_bounded_at_65536_bytes() {
         .encode()
         .len();
     let longest = 1000 + 65_536 - base;
-    assert!(accepts(named_at_length(longest)));
+    let largest = PromptContentV1::try_new(named_at_length(longest), &rules()).test_ok();
+    let bytes = largest.encode();
+    assert_eq!(bytes.len(), 65_536);
     assert!(!accepts(named_at_length(longest + 1)));
+    assert_eq!(PromptContentV1::decode(&bytes, &rules()), Ok(largest));
+    assert_eq!(
+        PromptContentV1::decode(&lengthened(&bytes, &[2, 0, 0, 2]), &rules()),
+        Err(AgentDecisionError::MalformedWire)
+    );
 }
 
 #[test]
@@ -1169,13 +1367,19 @@ fn render_content_is_bounded_at_16384_bytes() {
             sections.catalogue.template_id = "a".repeat(length);
         }
     };
-    let mut sections = speech_sections();
-    template(1000)(&mut sections);
-    let base = SpeechRenderContentV1::try_new(sections, &rules())
-        .test_ok()
-        .encode()
-        .len();
-    let longest = 1000 + 16_384 - base;
-    assert!(accepts_render(template(longest)));
+    let sized_render = |length: usize| {
+        let mut sections = speech_sections();
+        template(length)(&mut sections);
+        SpeechRenderContentV1::try_new(sections, &rules()).test_ok()
+    };
+    let longest = 1000 + 16_384 - sized_render(1000).encode().len();
+    let largest = sized_render(longest);
+    let bytes = largest.encode();
+    assert_eq!(bytes.len(), 16_384);
     assert!(!accepts_render(template(longest + 1)));
+    assert_eq!(SpeechRenderContentV1::decode(&bytes, &rules()), Ok(largest));
+    assert_eq!(
+        SpeechRenderContentV1::decode(&lengthened(&bytes, &[5, 1]), &rules()),
+        Err(AgentDecisionError::MalformedWire)
+    );
 }

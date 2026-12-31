@@ -20,6 +20,9 @@ const INPUT_MAGIC: [u8; 4] = *b"PIR1";
 const REQUEST_V2_MAGIC: [u8; 4] = *b"PQR1";
 const CHECK_MAGIC: [u8; 4] = *b"RCK1";
 
+/// The registered name of a decision's sampling stream.
+const DECISION_STREAM: &str = "pigloros.model.choice.v1";
+
 const INPUT_DOMAIN: &[u8] = b"PiglorOS.ProviderInput.v1\0";
 const CHECK_DOMAIN: &[u8] = b"PiglorOS.ReplayCheck.v1\0";
 const FIXTURE_KEY_DOMAIN: &[u8] = b"PiglorOS.ProviderFixtureKey.v1\0";
@@ -37,15 +40,6 @@ impl RequestKindV1 {
         match self {
             Self::Decision => 0,
             Self::Render => 1,
-        }
-    }
-
-    /// The registered name of the sampling stream for this kind of request.
-    #[must_use]
-    pub const fn stream_name(self) -> &'static str {
-        match self {
-            Self::Decision => "pigloros.model.choice.v1",
-            Self::Render => "pigloros.model.render.v1",
         }
     }
 
@@ -179,7 +173,9 @@ impl TierV1 {
     }
 }
 
-/// `PIR1`: everything a model provider's answer depends on, known before the call.
+/// `PIR1`: everything a decision's answer depends on, known before the call.
+///
+/// A render has no `PIR1`, so a render slot is refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderInputV1 {
     /// The digest of the `PQR1` V1 request.
@@ -225,13 +221,14 @@ impl ProviderInputV1 {
         write_uint(output, self.phase);
         write_entity(output, self.slot.subject);
         write_array(output, 2);
-        write_text(output, self.slot.kind.stream_name());
+        write_text(output, DECISION_STREAM);
         write_uint(output, u64::from(self.slot.ordinal));
     }
 
     /// # Errors
     ///
-    /// Returns [`AgentDecisionError::MalformedWire`] for any non-canonical input.
+    /// Returns [`AgentDecisionError::MalformedWire`] for a render slot or any
+    /// non-canonical input.
     pub fn decode(input: &[u8]) -> Result<Self, AgentDecisionError> {
         let decoded = Fields::open(input, INPUT_LIMIT).and_then(Self::from_fields)?;
         canonical(input, decoded, Self::encode)
@@ -259,6 +256,11 @@ impl ProviderInputV1 {
         let run_id = coordinates.bytes()?;
         coordinates.value()?;
         let phase = coordinates.int()?;
+        let seed_draw = fields.int()?;
+        let slot: ReplaySlotV1 = fields.value().and_then(ReplaySlotV1::read)?;
+        if slot.kind != RequestKindV1::Decision {
+            return Err(AgentDecisionError::MalformedWire);
+        }
         Ok(Self {
             request_v1_digest,
             observation_digest,
@@ -269,8 +271,8 @@ impl ProviderInputV1 {
             tier,
             run_id,
             phase,
-            seed_draw: fields.int()?,
-            slot: fields.value().and_then(ReplaySlotV1::read)?,
+            seed_draw,
+            slot,
             consent_answer_digest: fields.bytes()?,
         })
     }

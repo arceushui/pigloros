@@ -186,6 +186,8 @@ def prompt_content():
         [0, 5, RESIDENT, 1, [1, True]],
         [1, 4, FRIEND, [2, RESIDENT, None, [[0, -12]]], "hello"],
         [1, 3, FRIEND, [3, None, PLACE, []], None],
+        [0, 5, PLACE, 1, [2, 4]],
+        [1, 5, FRIEND, [3, None, None, []], None],
     ]
     memory = [
         [1, [[3, FRIEND], [2, 9]], 40],
@@ -202,7 +204,12 @@ def prompt_content():
         [[2, FRIEND, None, []], 8],
         [[1, None, None, [[2, 5]]], None],
     ]
-    acts = [[2, 0, None, []], [3, FRIEND, 0, [[1, False]]]]
+    past = [
+        (6, [2, 0, None, []]),
+        (2, [3, FRIEND, 0, [[1, False]]]),
+        (6, [1, None, None, []]),
+    ]
+    acts = [act for _, act in sorted(past, key=lambda p: (p[0], by_content(p[1])))]
     return content(
         b"PCR1",
         b"PiglorOS.PromptContent.v1\0",
@@ -298,6 +305,13 @@ def vectors():
     render_reissue = [b"RIR1", 1, 3, render_hash, render_check, render_tag, issued(render)]
     refused = [b"RIR1", 1, 4, issued(render), render_slot, 4]
 
+    by_reason = {
+        "consent": 1,
+        "unavailable": 2,
+        "changed": 3,
+    }
+    by_tier = {"live": 0, "strict": 2}
+
     result = [0, 2, -1, None, "ok", [fill(0x09)]]
     attempt = [0, 0, fill(0x0A)]
     speech_request = [b"SRQ1", 1, 5]
@@ -348,6 +362,10 @@ def vectors():
         "record_reissued": decision_record(2, None, [attempt]),
         "record_render_reissued": render_record(3, fill(0x0C), [attempt]),
     }
+    for name, reason in by_reason.items():
+        records[f"issued_refused_{name}"] = [*refused[:5], reason]
+    for name, tier in by_tier.items():
+        records[f"input_{name}"] = [*bound_input[:9], tier, *bound_input[10:]]
     output = {name: cbor(record) for name, record in records.items()}
     output |= {
         "prompt_content": prompt,
