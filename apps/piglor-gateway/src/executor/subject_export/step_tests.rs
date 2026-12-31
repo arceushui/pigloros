@@ -520,6 +520,11 @@ mod linux {
             if calls.fetch_add(1, Ordering::SeqCst) == 1 {
                 let all = u32::try_from(READ_CAPACITY).must();
                 let budget = Arc::clone(&executor.control.read_budget);
+                // The worker gives the build step's permit back after its
+                // answer.
+                while budget.available_permits() != READ_CAPACITY {
+                    std::thread::yield_now();
+                }
                 *held.lock().must() = Some(budget.try_acquire_many_owned(all).must());
             }
             true
