@@ -651,8 +651,9 @@ async fn an_admission_tells_an_unreadable_trust_state_from_a_revoked_profile() {
     }
 }
 
-/// A step that can't take the authority fence is repeated, then the Replay
-/// fails as temporarily unavailable.
+/// A step that can't take the authority fence is repeated and writes nothing,
+/// as a missing pin is never an unrevoked consent. One that keeps running out
+/// of time is repeated, then the Replay fails as temporarily unavailable.
 #[tokio::test]
 async fn a_replay_whose_steps_keep_failing_ends_as_unavailable() {
     let directory = tempfile::tempdir().must();
@@ -664,8 +665,16 @@ async fn a_replay_whose_steps_keep_failing_ends_as_unavailable() {
     let id = export_id_of(&replay(app, "r-1", &body).await);
     let mut unguarded = gateway.clone();
     unguarded.authorization = None;
-    assert_eq!(handle(&unguarded, &id).await, ClaimOutcomeV1::Marked);
+    assert_eq!(handle(&unguarded, &id).await, ClaimOutcomeV1::Unwritten);
     drop(unguarded);
+    let limited = gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            replay_time: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        });
+    assert_eq!(handle(&limited, &id).await, ClaimOutcomeV1::Marked);
+    drop(limited);
     let failed = read(app, &id).await.json();
     assert_eq!(
         (&failed["state"], &failed["failure"]),
@@ -942,20 +951,23 @@ async fn withdraw_at(scene: &mut Scene, at: usize) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_consent_withdrawn_between_the_steps_of_create_replay_refuses_it() {
-    let directory = tempfile::tempdir().must();
-    let deployment = Deployment::provisioned(LOCAL).must();
-    let mut scene = large_scene(&directory, &deployment).await;
-    let body = withdraw_at(&mut scene, 1).await;
-    let refused = replay(&scene.served.app, "r-1", &body).await;
-    assert_eq!(answer(&refused), (StatusCode::FORBIDDEN, json!("revoked")));
-    finish(&scene.served).await;
-    drop(scene);
+    for at in [1, 2] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let mut scene = large_scene(&directory, &deployment).await;
+        let body = withdraw_at(&mut scene, at).await;
+        let refused = replay(&scene.served.app, "r-1", &body).await;
+        let denied = (StatusCode::FORBIDDEN, json!("revoked"));
+        assert_eq!(answer(&refused), denied, "{at}");
+        finish(&scene.served).await;
+        drop(scene);
+    }
 }
 
-/// Pause 3 is in the worker's build and pause 5 in its fold.
+/// Pauses 3 and 4 are in the worker's build and pauses 5 and 6 in its fold.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_consent_withdrawn_between_the_steps_of_the_worker_stops_the_replay() {
-    for at in [3, 5] {
+    for at in [3, 4, 5, 6] {
         let directory = tempfile::tempdir().must();
         let deployment = Deployment::provisioned(LOCAL).must();
         let mut scene = large_scene(&directory, &deployment).await;
@@ -969,4 +981,43 @@ async fn a_consent_withdrawn_between_the_steps_of_the_worker_stops_the_replay() 
         finish(&scene.served).await;
         drop(scene);
     }
+}
+
+/// A consent withdrawn during the last repeat of the steps is the recorded
+/// failure, not the unavailability the repeats would end as.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_in_the_last_attempt_is_recorded_as_revoked() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    // Each of the four attempts pauses before its build step and before its
+    // fold step, which has no time left.
+    let (app, consent) = (scene.served.app.clone(), scene.served.consent.clone());
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    let runtime = tokio::runtime::Handle::current();
+    let pause = move || {
+        if counted.fetch_add(1, Ordering::SeqCst) + 1 == 8 {
+            tokio::task::block_in_place(|| runtime.block_on(withdraw(&app, &consent)));
+        }
+    };
+    pause_between(&mut scene, Arc::new(pause));
+    let limited = scene
+        .served
+        .gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            replay_time: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        });
+    assert_eq!(handle(&limited, &id).await, ClaimOutcomeV1::Marked);
+    drop(limited);
+    assert_eq!(pauses.load(Ordering::SeqCst), 8);
+    assert_eq!(stored_failure(&scene).await, "revoked");
+    finish(&scene.served).await;
+    drop(scene);
 }
