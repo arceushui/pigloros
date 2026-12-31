@@ -512,7 +512,6 @@ fn checked_replay<T>(
 struct Inputs<'a> {
     record: &'a ReplayExportRecordV1,
     seal: &'a ExportSealV1,
-    timeline: TimelineId,
     manifest: ReproManifestV1,
     profile: ExecutionProfileV1,
     trust: TrustPolicySnapshotV1,
@@ -565,7 +564,6 @@ impl<'a> Inputs<'a> {
                 )| Self {
                     record,
                     seal,
-                    timeline,
                     manifest,
                     profile,
                     trust,

@@ -314,19 +314,6 @@ pub(crate) fn is_export_results_root(actor: EntityId, timeline: TimelineId) -> b
     timeline == export_results_root(actor)
 }
 
-/// Whose export one command builds, with the results roots it read.
-#[derive(Clone, Copy)]
-struct ExportSubjectV1<'a> {
-    actor: EntityId,
-    roots: &'a ResultsRootsV1,
-}
-
-impl ExportSubjectV1<'_> {
-    fn is_results_root(self, timeline: TimelineId) -> bool {
-        self.roots.is_results_root(self.actor, timeline)
-    }
-}
-
 /// A committed export: its ID and its claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedExportV1 {
@@ -389,15 +376,6 @@ pub(crate) struct StoredExportV1 {
     seal_id: Option<[u8; 16]>,
     payload: Vec<u8>,
     roots: ResultsRootsV1,
-}
-
-impl StoredExportV1 {
-    const fn subject(&self) -> ExportSubjectV1<'_> {
-        ExportSubjectV1 {
-            actor: self.claim.actor_entity_id,
-            roots: &self.roots,
-        }
-    }
 }
 
 /// One built data member: its manifest row, its bytes when they are asked
@@ -672,7 +650,7 @@ fn pin_new_cut(
     for key in keys {
         items.push(pin_cut_revision(host, &mut pins, key)?);
     }
-    for root in &cut.ensemble {
+    if let Some(root) = &cut.ensemble {
         items.push(pin_cut_timeline(host, &mut pins, root, true)?);
     }
     #[cfg(target_os = "linux")]

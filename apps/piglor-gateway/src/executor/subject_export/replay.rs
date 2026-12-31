@@ -343,7 +343,9 @@ impl StoreExecutor {
             return Ok(Some(new));
         }
         let mut fold = plan_export_fold(&mut new.build)?;
-        while let Some(timeline) = fold.next_timeline()? {
+        loop {
+            let next = fold.next_timeline()?;
+            let Some(timeline) = next else { break };
             let folded = self
                 .fold_export_timeline(&mut fold, timeline, wanted)
                 .await?;

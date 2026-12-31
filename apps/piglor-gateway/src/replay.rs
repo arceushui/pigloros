@@ -249,7 +249,8 @@ fn admit_replay(
 
 impl Gateway {
     /// Admit one `createReplay` request under its decision's `permit`;
-    /// `served` says whether its reproducibility class is served.
+    /// `served` says whether its reproducibility class is served. Its build
+    /// ends once `abandoned` is set.
     ///
     /// The steps run in this order: the Principal's in-flight slot, the claim
     /// of the key, then either the exact retry or the served class, the
@@ -258,20 +259,6 @@ impl Gateway {
     ///
     /// # Errors
     /// The [`ReplayErrorV1`] of the first step that fails.
-    pub(crate) async fn create_replay(
-        &self,
-        permit: GatewayOperationPermitV1,
-        idempotency_key: &str,
-        request: ReplayRequestV1,
-        served: bool,
-    ) -> Result<ReplayReceiptV1, ReplayErrorV1> {
-        let abandoned = AtomicBool::new(false);
-        self.create_replay_unless(permit, idempotency_key, request, served, &abandoned)
-            .await
-    }
-
-    /// [`Self::create_replay`] for a request whose build ends once
-    /// `abandoned` is set.
     pub(crate) async fn create_replay_unless(
         &self,
         permit: GatewayOperationPermitV1,
