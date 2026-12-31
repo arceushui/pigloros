@@ -1,0 +1,32 @@
+# Throwaway: the result bytes of the one-call Replay on main. Never merged.
+name: export-pinned-vrr1
+
+on:
+  push:
+    branches:
+      - diag/2035-pinned-vrr1
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  pin:
+    name: Pinned result bytes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+      - name: Print the digests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p pos-conformance --all-features \
+            --test recorded_replay_public print_pinned_vrr1 -- --nocapture | tee pin.log
+          grep -o 'PIN|.*' pin.log | tee -a "$GITHUB_STEP_SUMMARY"

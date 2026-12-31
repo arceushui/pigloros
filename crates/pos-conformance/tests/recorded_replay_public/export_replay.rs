@@ -1035,3 +1035,74 @@ fn the_host_can_stop_a_replay_before_each_step() -> TestResult {
     assert_eq!(asked, 0);
     Ok(())
 }
+
+/// A Fork at Event 2 of a root, with one Event of its own; every identity and
+/// time is fixed, so the sealed results of its Replay are too.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn pinned_history() -> TestResult<History> {
+    let fixed = |last: &str| serde_json::json!(format!("{last:0>26}"));
+    let parent: TimelineId = serde_json::from_value(fixed("1"))?;
+    let child: TimelineId = serde_json::from_value(fixed("2"))?;
+    let entity: EntityId = serde_json::from_value(fixed("3"))?;
+    let mut events = Vec::new();
+    for seq in 1..=3_u8 {
+        let payload = CanonicalBytes::from_vec(vec![seq]);
+        events.push(Event {
+            id: serde_json::from_value(fixed(&format!("1{seq}")))?,
+            entity,
+            event_type: Kind::new("replay.tick"),
+            wall_time: WallTime::from_micros(u64::from(seq)),
+            seq: Seq::from_u64(u64::from(seq)),
+            causation_id: None,
+            correlation_id: None,
+            schema_version: SchemaVersion::V1,
+            signature: None,
+            signature_identity: None,
+            origin: None,
+            payload_hash: Hash::from_bytes(*blake3::hash(payload.as_slice()).as_bytes()),
+            payload,
+        });
+    }
+    let meta = TimelineMeta {
+        id: child,
+        ..TimelineMeta::forked_from(parent, Seq::from_u64(2), "pinned-fork")
+    };
+    let root = TimelineMeta {
+        id: parent,
+        ..TimelineMeta::root("pinned-root")
+    };
+    Ok(History {
+        export: TimelineExport {
+            timeline: pos_core::Timeline {
+                meta: meta.clone(),
+                head: Seq::from_u64(3),
+            },
+            events,
+            parent_fork_hash: None,
+        },
+        ancestry: vec![meta, root],
+    })
+}
+
+#[test]
+fn print_pinned_vrr1() -> TestResult {
+    let history = pinned_history()?;
+    let result = created(&history, &mut projections())?;
+    for expected in [result.result_digest, [0x0d; 32]] {
+        let outcome = replay(
+            &record(&history, ReplayClaimV1::Exact)?,
+            closure(&history),
+            &history.ancestry,
+            ExportResultDisclosureV1::Plain,
+            (expected, result.history_digest),
+            &mut projections(),
+        )?;
+        let bytes = outcome.result.to_canonical_cbor()?;
+        println!(
+            "PIN|{:?}|{}",
+            outcome.result.verification_outcome,
+            blake3::hash(&bytes).to_hex()
+        );
+    }
+    Ok(())
+}
