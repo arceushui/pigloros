@@ -6,6 +6,8 @@ import { badge, problemNode, stateLine } from "../states.js";
 import { verdict } from "../requests.js";
 import { MARKS } from "../things.js";
 
+export const ID_FORM = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+
 export const thingKey = (thing) => `${thing.id}:${thing.revision ?? ""}`;
 
 export function thingText({ id, revision, mark }) {
