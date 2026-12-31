@@ -4,8 +4,7 @@
 use std::sync::Arc;
 
 use pos_core::{
-    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1, EventDraft,
-    EventStore, Kind,
+    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, Kind,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
