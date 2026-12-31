@@ -1376,7 +1376,7 @@ async fn serve_owner_store(
 
 /// What the owner-store serve of `request` composes.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
-fn owner_store_inputs<'a>(
+const fn owner_store_inputs<'a>(
     request: &ServeRequest,
     composition: GatewayServeCompositionV1,
     (sqlite_path, credential_directory): (&'a str, &'a Path),
