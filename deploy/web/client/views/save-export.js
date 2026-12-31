@@ -22,13 +22,17 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// Every page of the export; `{ answer }` that stopped the read; or `{ changed }`.
-async function listing(ctx, id) {
+// Every page of the export; `{ answer }` that stopped the read; `{ changed }`; or `{ left }`,
+// after which nothing more is asked for.
+async function listing(ctx, id, left) {
   let first = null;
   const members = [];
   let cursor = null;
   do {
     const answer = await ctx.read(requests.export(id, cursor));
+    if (left()) {
+      return { left: true };
+    }
     if (!answer.ok || answer.data === null) {
       return answer.problem?.code === "append-conflict" ? { changed: true } : { answer };
     }
@@ -50,9 +54,10 @@ const isManifest = (bytes, digest) => {
 };
 
 // One try: the files to save with the members that are not among them; `{ answer }`;
-// `{ empty }`; or `{ changed }` when member 0 is not the one the page names.
-async function collect(ctx, id) {
-  const read = await listing(ctx, id);
+// `{ empty }`; `{ contradicted }` when the page says other than it sends about its signature;
+// `{ changed }` when member 0 is not the one the page names; or `{ left }`.
+async function collect(ctx, id, left) {
+  const read = await listing(ctx, id, left);
   if (!read.first) {
     return read;
   }
@@ -61,11 +66,17 @@ async function collect(ctx, id) {
   if (!manifest || !listed.includes(0)) {
     return { empty: true };
   }
+  if (Boolean(signature) !== (manifest.signature === "signed")) {
+    return { contradicted: true };
+  }
   const files = [];
   const missing = [];
   // Member 0 is read last, so an erasure between any two reads shows in it.
   for (const index of [...listed.filter((each) => each !== 0), 0]) {
     const answer = await ctx.read(requests.exportMember(id, index));
+    if (left()) {
+      return { left: true };
+    }
     if (answer.ok) {
       files.push([`members/${index}.cbor`, new Uint8Array(await answer.data.arrayBuffer())]);
     } else if (index !== 0 && GONE.includes(answer.problem?.code)) {
@@ -106,7 +117,8 @@ export async function saveExport(ctx, id, notice, left) {
   replace(notice, h("p", {}, "Reading the export…"));
   let found;
   for (let turn = 0; turn < TRIES; turn += 1) {
-    found = await collect(ctx, id);
+    found = await collect(ctx, id, left);
+    // Also after the last bytes were read.
     if (left()) {
       return;
     }
@@ -121,9 +133,12 @@ export async function saveExport(ctx, id, notice, left) {
   } else if (found.answer) {
     replace(notice, problemNode(found.answer));
   } else {
-    const why = found.empty
-      ? "This export has no list of contents any more."
-      : "The export did not match its list of contents, or kept changing.";
+    let why = "The export did not match its list of contents, or kept changing.";
+    if (found.empty) {
+      why = "This export has no list of contents any more.";
+    } else if (found.contradicted) {
+      why = "The Gateway's answer about the export's signature contradicts itself.";
+    }
     replace(notice, h("p", { class: "problem", role: "alert" }, `${why} Nothing was saved.`));
   }
 }

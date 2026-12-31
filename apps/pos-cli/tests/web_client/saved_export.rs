@@ -208,6 +208,49 @@ fn nothing_is_saved_once_the_view_was_left() -> TestResult {
     page.browser.run(&["t.click('Author')"])?;
     release(&stub, &mut page.browser)?;
     nothing_saved(page.downloads())?;
+    // Neither of the members after the held one is asked for.
+    assert_eq!(stub.seen(&route(Some(2))).len(), 0);
+    assert_eq!(stub.seen(&route(Some(0))).len(), 0);
+    page.browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn no_later_page_is_read_once_the_view_was_left() -> TestResult {
+    let stub = Stub::start()?;
+    let export = listed()?;
+    let mut first = export.clone();
+    first["next_cursor"] = json!(format!("e1.{EXPORT}.0.2"));
+    exporting(&stub, [first.clone()])?;
+    let mut page = shown(&stub)?;
+    stub.on(&route(None), [Reply::Held(200, first)]);
+    page.browser.run(&["t.click('Save export')"])?;
+    stub.wait_for(&route(None), 2)?;
+    page.browser.run(&["t.click('Author')"])?;
+    release(&stub, &mut page.browser)?;
+    assert_eq!(stub.seen(&route(None)).len(), 2);
+    assert_eq!(stub.seen(&route(Some(1))).len(), 0);
+    nothing_saved(page.downloads())?;
+    page.browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
+fn a_signed_export_without_its_signature_is_not_saved() -> TestResult {
+    let stub = Stub::start()?;
+    let mut export = listed()?;
+    export
+        .as_object_mut()
+        .ok_or("an export")?
+        .remove("manifest_signature");
+    exporting(&stub, [export])?;
+    let mut page = shown(&stub)?;
+    page.browser.run(&[
+        "t.click('Save export')",
+        "t.sees(\"signature contradicts itself. Nothing was saved.\")",
+    ])?;
+    assert_eq!(stub.seen(&route(Some(1))).len(), 0);
+    nothing_saved(page.downloads())?;
     page.browser.assert_clean(&page.url);
     Ok(())
 }

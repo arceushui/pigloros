@@ -148,7 +148,12 @@ check the signature. Read what it says afterwards:
   completely checked;
 - "The export is unsigned" means there is no `signature.json`, and nothing proves who made the
   export. Tell the person who set the computer up;
-- "Nothing was saved" means the export could not be read as one whole. Try again.
+- "Nothing was saved" says why:
+  - the export "did not match its list of contents, or kept changing": choose **Save export** again;
+  - it "has no list of contents any more": saving again can't help. Choose **Make the export** and
+    save the new one;
+  - the answer about its signature "contradicts itself": the computer is at fault. Tell the person
+    who set it up.
 
 ## 9. Replay a Timeline of an export
 
