@@ -461,6 +461,13 @@ impl FactualPrefixReadPortV1 for Faulty<'_> {
         self.store.factual_set_counts(timeline)
     }
 
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.store.next_factual_segment(timeline)
+    }
+
     fn fold_cursor(&self, timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
         self.store.fold_cursor(timeline)
     }

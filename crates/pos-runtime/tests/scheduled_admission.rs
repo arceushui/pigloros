@@ -20,17 +20,17 @@ use pos_core::{
     DelegateClassV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId,
     ErasureContainmentGateV1, Event, EventDraft, EventStore, FactualDependencyErrorV1,
     FactualEventRefV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHostOwnerV1,
-    FactualNodeKeyV1, FactualPrefixReadPortV1, FactualTickDependenciesV1, Hash, Kind,
-    PersistedAuthorityV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1, PipelineEvidenceRefV1,
-    PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, Plugin,
-    PluginId, PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
-    Reducer, Seq, SeqRange, State, TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
-    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
-    GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    FactualNextSegmentV1, FactualNodeKeyV1, FactualPrefixReadPortV1, FactualSegmentBindingV1,
+    FactualTickDependenciesV1, Hash, Kind, PersistedAuthorityV1, PipelineAdmissionBasisDraftV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1,
+    PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1,
+    PipelineSecurityRevisionsV1, Plugin, PluginId, PrincipalRefV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Reducer, Seq, SeqRange, State,
+    TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
+    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
+    FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
     MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
     MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
     PIPELINE_CONTRACT_VERSION_V1,
@@ -817,6 +817,14 @@ impl FactualPrefixReadPortV1 for LostOutcomePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.inner.next_factual_segment(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
@@ -1359,6 +1367,14 @@ impl FactualPrefixReadPortV1 for FenceRejectingPorts<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        FactualPrefixReadPortV1::next_factual_segment(&*self.inner, timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
@@ -1895,6 +1911,14 @@ impl FactualPrefixReadPortV1 for DigestRecordingPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.inner.next_factual_segment(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
@@ -2401,8 +2425,17 @@ impl FactualPrefixReadPortV1 for CountsPorts<'_> {
 
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.reads.set(self.reads.get() + 1);
         Ok(self.counts)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        self.reads.set(self.reads.get() + 1);
+        Ok(FactualNextSegmentV1 {
+            open_counts: self.counts,
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -4596,6 +4629,14 @@ impl FactualPrefixReadPortV1 for FoldProbePort<'_> {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
         self.inner.factual_set_counts(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]

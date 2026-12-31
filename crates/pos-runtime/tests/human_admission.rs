@@ -8,11 +8,11 @@ use std::sync::{
 use pos_core::{
     ActionApprover, ActionRejected, AppendDedupKey, AppendDedupScope, AppendIdentity,
     CanonicalBytes, Capability, CoreError, EntityId, ErasureContainmentGateV1, EventDraft,
-    FactualDependencyErrorV1, Hash, Kind, PipelineAdmissionBasisV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineContractErrorV1, PipelineEvidenceRefV1,
-    PipelineObservationAnchorV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction, RecordedDependencyClassV1,
-    RecordedSetCountsV1, Seq, SeqRange, TimelineId,
+    FactualDependencyErrorV1, FactualNextSegmentV1, FactualSegmentBindingV1, Hash, Kind,
+    PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1,
+    PipelineContractErrorV1, PipelineEvidenceRefV1, PipelineObservationAnchorV1, PipelineOutcomeV1,
+    PipelineReceiptLookupV1, PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction,
+    RecordedDependencyClassV1, RecordedSetCountsV1, Seq, SeqRange, TimelineId,
 };
 use pos_runtime::{
     ActionRejectionOriginV1, ActionSubmissionError, HumanActionAdmissionErrorV1,
@@ -469,6 +469,14 @@ impl pos_core::FactualPrefixReadPortV1 for LostOutcomePort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.0.next_factual_segment(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
@@ -583,6 +591,14 @@ impl pos_core::FactualPrefixReadPortV1 for ForgetfulLookupPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.store.next_factual_segment(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
@@ -687,6 +703,18 @@ impl pos_core::FactualPrefixReadPortV1 for UnavailablePort {
         _: pos_core::TimelineId,
     ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
         Ok(pos_core::RecordedSetCountsV1::default())
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        _: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        Ok(pos_core::FactualNextSegmentV1 {
+            open_counts: pos_core::RecordedSetCountsV1::default(),
+            binding: pos_core::FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -951,6 +979,15 @@ impl pos_core::FactualPrefixReadPortV1 for SetCountsPort<'_> {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
         Ok(self.counts)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        Ok(FactualNextSegmentV1 {
+            open_counts: self.counts,
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]

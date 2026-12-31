@@ -13,8 +13,8 @@ use pos_core::{
     CounterfactualStoreErrorV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
     DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1, DependencyReadScopeV1, Event,
     EventReadBounds, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, RecordedSetCountsV1, Seq, SeqRange, Timeline,
-    TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    FactualNextSegmentV1, FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, RecordedSetCountsV1,
+    Seq, SeqRange, Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualEventReadPortV1};
 use pos_time::counterfactual::dependency_graph::{
@@ -270,6 +270,10 @@ impl FactualPrefixReadPortV1 for DryRunSnapshotV1 {
     }
 
     fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+        Err(not_captured())
+    }
+
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
         Err(not_captured())
     }
 

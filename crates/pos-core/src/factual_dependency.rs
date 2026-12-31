@@ -45,10 +45,11 @@ use crate::{
     encode_bytes, encode_hash, encode_head, is_consent_event_type, is_geographic_event_type,
     pipeline_draft_vector_digest_v1, CoreError, CounterfactualDependencyErrorV1,
     DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EventDraft,
-    FactualSegmentBindingV1, Hash, Kind, PipelineAdmissionPortV1, PipelineAttemptIdV1,
-    PipelineIngressV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
-    TickDependencyRecordV1, TimelineId, EVENT_TYPE_CONSENT_REVOKED_V1,
-    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
+    FactualNextSegmentV1, FactualSegmentBindingV1, Hash, Kind, PipelineAdmissionPortV1,
+    PipelineAttemptIdV1, PipelineIngressV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, SegmentErrorV1, Seq, TickDependencyRecordV1, TimelineId,
+    EVENT_TYPE_CONSENT_REVOKED_V1, HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_TICK_DEPENDENCY_EDGES_V1,
+    MAX_TICK_DEPENDENCY_NODES_V1,
 };
 
 /// Maximum Event inputs of one step node: forwarded this pass plus carried.
@@ -136,6 +137,19 @@ pub enum FactualDependencyErrorV1 {
     /// The record contract refused the assembled rows.
     #[error(transparent)]
     Record(#[from] CounterfactualDependencyErrorV1),
+    /// The Tick cannot be given a segment.
+    #[error(transparent)]
+    Segment(SegmentErrorV1),
+}
+
+/// A Timeline that cannot open another segment is exhausted.
+impl From<SegmentErrorV1> for FactualDependencyErrorV1 {
+    fn from(error: SegmentErrorV1) -> Self {
+        match error {
+            SegmentErrorV1::RolloverUnavailable => Self::SetExhausted,
+            SegmentErrorV1::SegmentBindingMismatch => Self::Segment(error),
+        }
+    }
 }
 
 /// One host-owned owner of the nodes at scheduler position zero.
@@ -2452,6 +2466,14 @@ pub trait FactualPrefixReadPortV1 {
     /// # Errors
     /// Returns the store's error.
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError>;
+
+    /// Return the segment the Timeline's next committing Tick declares, with
+    /// the counts it is taken against, at one read point.
+    ///
+    /// # Errors
+    /// Returns the store's error.
+    fn next_factual_segment(&self, timeline: TimelineId)
+        -> Result<FactualNextSegmentV1, CoreError>;
 
     /// Return the Timeline's fold cursor, or `None` before its first fold-head row.
     ///

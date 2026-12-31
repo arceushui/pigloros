@@ -10,7 +10,7 @@
 
 use crate::counterfactual_dependency::set_bound_exceeded;
 use crate::{
-    encode_bytes, encode_hash, encode_head, CborCursor, CborReadError,
+    encode_bytes, encode_hash, encode_head, ensure_factual_set_headroom, CborCursor, CborReadError,
     CounterfactualDependencyErrorV1, Hash, RecordedSetCountsV1, Seq, TimelineId,
 };
 
@@ -55,6 +55,51 @@ impl FactualSegmentBindingV1 {
         index: 0,
         opening_frontier_digest: Hash::from_bytes([0; 32]),
     };
+}
+
+/// Why a Tick cannot be given a segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SegmentErrorV1 {
+    /// The open segment takes no further Tick and the Timeline cannot open
+    /// another.
+    #[error("the Timeline cannot open another segment")]
+    RolloverUnavailable,
+    /// The next segment disagrees with the open segment's counts.
+    #[error("the next segment disagrees with the open segment's counts")]
+    SegmentBindingMismatch,
+}
+
+/// The segment the next committing Tick of a Timeline declares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FactualNextSegmentV1 {
+    /// The counts that Tick's record is taken against before it: the open
+    /// segment's, or those of the whole history on a Timeline that cannot
+    /// open another segment.
+    pub open_counts: RecordedSetCountsV1,
+    /// What the Tick declares.
+    pub binding: FactualSegmentBindingV1,
+    /// Whether the Tick opens the segment.
+    pub opens: bool,
+}
+
+impl FactualNextSegmentV1 {
+    /// The binding a Tick declares, once it agrees with the rollover rule:
+    /// a segment opens exactly when the open one takes no further Tick.
+    ///
+    /// # Errors
+    /// Returns `RolloverUnavailable` when the open segment takes no further
+    /// Tick and none opens, and `SegmentBindingMismatch` when a segment opens
+    /// although the open one has room.
+    pub const fn declarable(&self) -> Result<FactualSegmentBindingV1, SegmentErrorV1> {
+        match (
+            ensure_factual_set_headroom(self.open_counts).is_err(),
+            self.opens,
+        ) {
+            (true, false) => Err(SegmentErrorV1::RolloverUnavailable),
+            (false, true) => Err(SegmentErrorV1::SegmentBindingMismatch),
+            (true, true) | (false, false) => Ok(self.binding),
+        }
+    }
 }
 
 /// The fold state at a segment boundary: the latest fold-head row before it.

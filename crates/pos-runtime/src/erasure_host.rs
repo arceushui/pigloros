@@ -7943,6 +7943,13 @@ mod tests {
             pos_core::FactualPrefixReadPortV1::factual_set_counts(&self.inner, timeline)
         }
 
+        fn next_factual_segment(
+            &self,
+            timeline: TimelineId,
+        ) -> Result<pos_core::FactualNextSegmentV1, CoreError> {
+            pos_core::FactualPrefixReadPortV1::next_factual_segment(&self.inner, timeline)
+        }
+
         fn fold_cursor(
             &self,
             timeline: TimelineId,

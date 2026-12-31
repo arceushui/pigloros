@@ -42,7 +42,7 @@ use ulid::Ulid;
 
 use super::ScheduledAdmissionPortsV1;
 use crate::{
-    registry::ensure_set_headroom, HumanActionAdmissionErrorV1, HumanActionAdmissionV1,
+    registry::next_segment, HumanActionAdmissionErrorV1, HumanActionAdmissionV1,
     HumanActionReceiptV1, PluginRegistry, RuntimeError, ScheduledPassAdmissionV1,
 };
 
@@ -109,9 +109,10 @@ impl LocalScheduledAdmissionHostV1 {
     /// rejects its basis if a revision changes before commit.
     ///
     /// It also refuses every pass on a Timeline whose recorded dependency set
-    /// cannot take one more worst-case Tick, before any Driver steps and
-    /// whether or not the pass would stage a draft (ADR-064 Revision 3, R3.10).
-    /// Nothing is staged then, so the session stays healthy.
+    /// cannot take one more worst-case Tick and cannot open another segment,
+    /// before any Driver steps and whether or not the pass would stage a
+    /// draft (ADR-064 Revision 3, R3.10). Nothing is staged then, so the
+    /// session stays healthy. A Timeline that can roll over is not refused.
     ///
     /// # Errors
     /// Returns [`RuntimeError::DependencyDeclaration`] at the reserve threshold
@@ -125,8 +126,8 @@ impl LocalScheduledAdmissionHostV1 {
         store: &mut dyn ScheduledAdmissionPortsV1,
         timeline: TimelineId,
     ) -> Result<PipelineSecurityRevisionsV1, RuntimeError> {
-        ensure_set_headroom(&*store, timeline)
-            .and_then(|()| {
+        next_segment(&*store, timeline)
+            .and_then(|_| {
                 store
                     .pipeline_admission_fence(timeline)
                     .map_err(RuntimeError::Store)

@@ -39,12 +39,13 @@ use pos_core::{
     DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId,
     ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
     Event, EventDraft, EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkGenerationV1, Hash,
-    InvalidationConflictV1, Kind, PipelineContractErrorV1, PipelineDraftBatchV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
-    Timeline, TimelineId, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
-    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1, MAX_TICK_DEPENDENCY_NODES_V1,
+    FactualNextSegmentV1, FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1,
+    ForkGenerationV1, Hash, InvalidationConflictV1, Kind, PipelineContractErrorV1,
+    PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
+    RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange,
+    TickDependencyRecordV1, Timeline, TimelineId, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
+    MAX_TICK_DEPENDENCY_NODES_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1 as AdmissionError, CounterfactualAdmissionRequestV1,
@@ -562,6 +563,13 @@ impl<const MODE: u8> FactualPrefixReadPortV1 for Rigged<MODE> {
 
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
         self.store.factual_set_counts(timeline)
+    }
+
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.store.next_factual_segment(timeline)
     }
 
     fn fold_cursor(

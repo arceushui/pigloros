@@ -1077,6 +1077,14 @@ impl pos_core::FactualPrefixReadPortV1 for RecordingPort<'_> {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.inner.next_factual_segment(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
@@ -1184,6 +1192,17 @@ impl pos_core::FactualPrefixReadPortV1 for ExhaustedPort {
             nodes: 934_465,
             edges: 0,
             inputs: 0,
+        })
+    }
+
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        Ok(pos_core::FactualNextSegmentV1 {
+            open_counts: self.factual_set_counts(timeline)?,
+            binding: pos_core::FactualSegmentBindingV1::FIRST,
+            opens: false,
         })
     }
 
@@ -2619,6 +2638,14 @@ impl pos_core::FactualPrefixReadPortV1 for AckPort<'_> {
         timeline: pos_core::TimelineId,
     ) -> Result<pos_core::RecordedSetCountsV1, pos_core::CoreError> {
         self.inner.factual_set_counts(timeline)
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.inner.next_factual_segment(timeline)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]

@@ -765,6 +765,13 @@ impl pos_core::FactualPrefixReadPortV1 for SharedMemoryAdapter {
         pos_core::FactualPrefixReadPortV1::factual_set_counts(&*self.store(), timeline)
     }
 
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        pos_core::FactualPrefixReadPortV1::next_factual_segment(&*self.store(), timeline)
+    }
+
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,

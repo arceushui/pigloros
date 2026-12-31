@@ -215,10 +215,10 @@ use pos_core::{
     CounterfactualTickOutcomeV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1,
     DependencyPagedRowV1, DependencyReadScopeV1, ErasureProtectedOperationV1, Event, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, Hash, Hasher, Kind, PersonColumnV1, PersonKeyColumnV1,
-    PersonRecordRefV1, PersonRecordSaltV1, PersonTickRefV1, PersonTickRowRefV1, PersonTickTableV1,
-    PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, Hasher, Kind, PersonColumnV1,
+    PersonKeyColumnV1, PersonRecordRefV1, PersonRecordSaltV1, PersonTickRefV1, PersonTickRowRefV1,
+    PersonTickTableV1, PipelineAdmissionBasisV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
     RecordedNodeOriginV1, RecordedSetCountsV1, SegmentFrontierV1, Seq, SeqRange,
     TickDependencyRecordV1, TimelineId,
 };
@@ -236,7 +236,7 @@ use crate::edge_blocks::{
     edge_blocks, edge_spans, gather_edges, node_edges, EdgeBlockNameV1, EdgeSpanV1, LastBlockV1,
 };
 use crate::factual_segment_plan::{
-    FoldHeadRowV1, OpenSegmentV1, SegmentBoundaryV1, SegmentChainV1, SegmentInstallV1,
+    next_segment, FoldHeadRowV1, OpenSegmentV1, SegmentBoundaryV1, SegmentChainV1, SegmentInstallV1,
 };
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
@@ -2912,6 +2912,16 @@ impl FactualPrefixReadPortV1 for SqliteStore {
         self.read_prefix_counts(timeline)
     }
 
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.read_fenced(timeline, |held| {
+            let path = held.factual_path(timeline).and_then(schema_required);
+            path.and_then(|path| next_segment(&held.tick_prefix(timeline, path), timeline))
+        })
+    }
+
     fn fold_cursor(&self, timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
         self.read_factual(timeline, fold_cursor_at)
     }
@@ -3271,15 +3281,20 @@ impl SqliteStore {
         chain: &[(TimelineId, Seq)],
     ) -> Result<PlannedTickV1, CoreError> {
         path_of(&self.conn, timeline, chain).and_then(|path| {
-            let prefix = SqlitePrefixV1 {
-                read: SealedReadV1::new(&self.conn, self.sealer()),
-                sealer: self.sealer(),
-                hasher: self.hasher.as_ref(),
-                timeline,
-                path,
-            };
+            let prefix = self.tick_prefix(timeline, path);
             plan_tick(&prefix, timeline, basis, grant, first_seq)
         })
+    }
+
+    /// The prefix along `path`, as a Tick is planned against it.
+    fn tick_prefix(&self, timeline: TimelineId, path: Vec<SegmentV1>) -> SqlitePrefixV1<'_> {
+        SqlitePrefixV1 {
+            read: SealedReadV1::new(&self.conn, self.sealer()),
+            sealer: self.sealer(),
+            hasher: self.hasher.as_ref(),
+            timeline,
+            path,
+        }
     }
 
     /// Insert the seal and frontier that a checked Tick opens a segment with,

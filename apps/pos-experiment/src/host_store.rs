@@ -86,6 +86,14 @@ macro_rules! forward_factual_prefix_reads {
                 reads.factual_set_counts(timeline)
             }
 
+            fn next_factual_segment(
+                &self,
+                timeline: pos_core::TimelineId,
+            ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+                let reads = crate::FactualReadsV1::factual_reads(&self.$field);
+                reads.next_factual_segment(timeline)
+            }
+
             fn fold_cursor(
                 &self,
                 timeline: pos_core::TimelineId,
@@ -358,6 +366,14 @@ impl pos_core::FactualPrefixReadPortV1 for HostedExperimentStore {
         timeline: TimelineId,
     ) -> Result<pos_core::RecordedSetCountsV1, CoreError> {
         self.with_admission(|store| store.factual_set_counts(timeline))
+            .and_then(std::convert::identity)
+    }
+
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, CoreError> {
+        self.with_admission(|store| store.next_factual_segment(timeline))
             .and_then(std::convert::identity)
     }
 

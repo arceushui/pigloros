@@ -628,9 +628,9 @@ pub use factual_dependency::{
 };
 pub use factual_segment::{
     factual_record_chain_digest_v1, generation_graph_digest_v1, prefix_commitment_digest_v1,
-    referenced_root_closure_digest_v1, referenced_roots_digest_v1, FactualSegmentBindingV1,
-    PrefixCommitmentEntryV1, SegmentFoldBindingV1, SegmentFrontierV1, SegmentSealV1,
-    MAX_SEGMENT_FRONTIER_BYTES_V1, MAX_SEGMENT_SEAL_BYTES_V1,
+    referenced_root_closure_digest_v1, referenced_roots_digest_v1, FactualNextSegmentV1,
+    FactualSegmentBindingV1, PrefixCommitmentEntryV1, SegmentErrorV1, SegmentFoldBindingV1,
+    SegmentFrontierV1, SegmentSealV1, MAX_SEGMENT_FRONTIER_BYTES_V1, MAX_SEGMENT_SEAL_BYTES_V1,
 };
 pub use fork_admission::{
     ForkAdmissionErrorV1, ForkAdmissionOperationKindV1, ForkAdmissionOperationResultV1,

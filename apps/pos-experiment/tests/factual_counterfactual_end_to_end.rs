@@ -47,12 +47,12 @@ use pos_core::{
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
     EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
-    FactualDependencyErrorV1, FactualHeadV1, FactualHostOwnerV1, FactualNodeKeyV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAdmissionOperationResultV1, ForkGenerationV1,
-    Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
-    TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
+    FactualDependencyErrorV1, FactualHeadV1, FactualHostOwnerV1, FactualNextSegmentV1,
+    FactualNodeKeyV1, FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAdmissionOperationResultV1,
+    ForkGenerationV1, Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
+    Timeline, TimelineId, TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
     FACTUAL_STEP_SCHEMA_ID_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
@@ -684,6 +684,13 @@ impl<B: FactualPrefixReadPortV1> FactualPrefixReadPortV1 for Shared<B> {
 
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
         self.lock().factual_set_counts(timeline)
+    }
+
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.lock().next_factual_segment(timeline)
     }
 
     fn fold_cursor(

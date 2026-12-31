@@ -11,12 +11,13 @@ use pos_core::{
     factual_artifact_digest, factual_event_schema_id, factual_verified_prefix_content_digest,
     AppendDedupKey, AppendDedupScope, AppendIdentity, CoreError, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, FactualCutV1, FactualDependencyErrorV1, FactualEventRefV1,
-    FactualHeadV1, FactualNodeKeyV1, FactualPrefixReadPortV1, FactualTickDependenciesV1,
-    PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1,
-    PipelineCommitReceiptV1, PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
-    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
+    FactualHeadV1, FactualNextSegmentV1, FactualNodeKeyV1, FactualPrefixReadPortV1,
+    FactualSegmentBindingV1, FactualTickDependenciesV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineEvidenceRefV1,
+    PipelineOutcomeV1, PipelineReceiptLookupV1, PipelineSecurityRevisionsDraftV1,
+    PipelineSecurityRevisionsV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, MAX_OUTPUT_DIRECT_INPUTS_V1,
+    MAX_STEP_INPUTS_PER_DRIVER_V1,
 };
 
 use super::test_ext::{TestErrorExt, TestValueExt};
@@ -194,6 +195,14 @@ impl FactualPrefixReadPortV1 for FakePrefix {
 
     fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
         Ok(RecordedSetCountsV1::default())
+    }
+
+    fn next_factual_segment(&self, _: TimelineId) -> Result<FactualNextSegmentV1, CoreError> {
+        Ok(FactualNextSegmentV1 {
+            open_counts: RecordedSetCountsV1::default(),
+            binding: FactualSegmentBindingV1::FIRST,
+            opens: false,
+        })
     }
 
     fn fold_cursor(
@@ -398,7 +407,8 @@ fn build(
     through: u64,
 ) -> Result<FactualTickDependenciesV1, RuntimeError> {
     let anchor = (Seq::from_u64(through), hash(62));
-    let built = registry.scheduled_dependencies(port, pending, &admission(), anchor);
+    let attempt = (&admission(), FactualSegmentBindingV1::FIRST);
+    let built = registry.scheduled_dependencies(port, pending, attempt, anchor);
     // The record's nodes are paired positionally with the stepped Drivers and
     // the interned history contents, so a length mismatch would truncate.
     if let Ok(dependencies) = &built {
@@ -1251,6 +1261,13 @@ impl FactualPrefixReadPortV1 for RecordingPort {
 
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
         self.prefix.factual_set_counts(timeline)
+    }
+
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.prefix.next_factual_segment(timeline)
     }
 
     fn fold_cursor(

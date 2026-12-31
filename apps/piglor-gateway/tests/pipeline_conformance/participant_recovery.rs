@@ -146,6 +146,13 @@ impl pos_core::FactualPrefixReadPortV1 for AckPort<'_> {
         self.store.factual_set_counts(timeline)
     }
 
+    fn next_factual_segment(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<pos_core::FactualNextSegmentV1, pos_core::CoreError> {
+        self.store.next_factual_segment(timeline)
+    }
+
     fn fold_cursor(
         &self,
         timeline: pos_core::TimelineId,
