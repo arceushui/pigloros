@@ -67,6 +67,7 @@ use pos_runtime::{
     SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 use crate::{
     export_signer::ExportSignerV1,
@@ -382,7 +383,8 @@ pub(crate) struct StoredExportV1 {
 /// for, and for a stored revision the epoch it was committed under.
 struct BuiltExportMemberV1 {
     row: ExportManifestRowV1,
-    bytes: Option<Vec<u8>>,
+    /// Opened data, wiped when dropped.
+    bytes: Option<Zeroizing<Vec<u8>>>,
     epoch: Option<NonZeroU64>,
     /// The Timeline read behind the member.
     #[cfg(target_os = "linux")]
@@ -1652,7 +1654,7 @@ fn export_built_member(
                 byte_size: subject_export_bound(bytes.len()),
             }),
         },
-        bytes: Some(bytes),
+        bytes: Some(Zeroizing::new(bytes)),
         epoch,
         #[cfg(target_os = "linux")]
         read: None,
@@ -2106,7 +2108,10 @@ fn charge_export_revision(
 /// The bytes of a built member; one without bytes is refused by why.
 fn export_served_bytes(member: BuiltExportMemberV1) -> ExportResult<Vec<u8>> {
     let refusal = export_no_bytes_refusal(member.row.fact);
-    member.bytes.ok_or(refusal)
+    member
+        .bytes
+        .map(|mut bytes| std::mem::take(&mut *bytes))
+        .ok_or(refusal)
 }
 
 /// A hidden Timeline answers as the served reads answer it; any other member

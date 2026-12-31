@@ -172,6 +172,8 @@ const EVENT_SCHEMA_VERSION: u64 = 1;
 const CLAIM_FIELDS: usize = 11;
 const EVENTS_FIELDS: usize = 8;
 const REVISION_FIELDS: usize = 9;
+/// Room for what an `EXR1` record holds besides its content.
+const REVISION_FRAME_BYTES: usize = 512;
 const MANIFEST_FIELDS: usize = 10;
 const MANIFEST_ROW_FIELDS: usize = 9;
 const EVALUATOR_ROW_FIELDS: usize = 5;
@@ -887,9 +889,14 @@ pub fn encode_export_events_member_v1(
     let rows = cbor::length(member.rows.len());
     let mut writer = ExportMemberWriterV1::events(head, actor, rows, true);
     writer.push_event_rows(&member.rows);
-    writer
-        .finish()
-        .map(|written| written.bytes.unwrap_or_default())
+    writer.finish().map(export_kept_bytes)
+}
+
+/// The kept bytes of `written`, which the caller owns from here.
+fn export_kept_bytes(written: ExportWrittenMemberV1) -> Vec<u8> {
+    written
+        .bytes
+        .map_or_else(Vec::new, |mut bytes| std::mem::take(&mut *bytes))
 }
 
 /// What an `events` member says about its Timeline, before its rows.
@@ -912,8 +919,8 @@ pub struct ExportWrittenMemberV1 {
     pub byte_size: u64,
     /// Whether a row is withheld.
     pub withheld: bool,
-    /// The bytes, when the writer was told to keep them.
-    pub bytes: Option<Vec<u8>>,
+    /// The bytes, when the writer was told to keep them, wiped when dropped.
+    pub bytes: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// One `EXE2` or `EXC1` member, written as its rows are given.
@@ -928,7 +935,7 @@ pub struct ExportMemberWriterV1 {
     withheld: bool,
     size: usize,
     digest: blake3::Hasher,
-    kept: Option<Vec<u8>>,
+    kept: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl ExportMemberWriterV1 {
@@ -980,7 +987,7 @@ impl ExportMemberWriterV1 {
             withheld: false,
             size: 0,
             digest,
-            kept: keep_bytes.then(Vec::new),
+            kept: keep_bytes.then(Zeroizing::default),
         };
         writer.append(&head);
         writer
@@ -1026,7 +1033,7 @@ impl ExportMemberWriterV1 {
         self.size = self.size.saturating_add(bytes.len());
         self.digest.update(bytes);
         if let Some(kept) = &mut self.kept {
-            kept.extend_from_slice(bytes);
+            export_extend_wiped(kept, bytes);
         }
     }
 
@@ -1047,6 +1054,19 @@ impl ExportMemberWriterV1 {
             })
             .ok_or(SubjectExportErrorV1::Invalid)
     }
+}
+
+/// Append `bytes` to `kept`, moving to a larger buffer by hand so that the
+/// one left behind is wiped.
+fn export_extend_wiped(kept: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) {
+    let needed = kept.len().saturating_add(bytes.len());
+    if needed > kept.capacity() {
+        let room = needed.max(kept.capacity().saturating_mul(2));
+        let mut grown = Zeroizing::new(Vec::with_capacity(room));
+        grown.extend_from_slice(kept);
+        *kept = grown;
+    }
+    kept.extend_from_slice(bytes);
 }
 
 /// Read an `EXE2` member of `actor`'s export back.
@@ -1099,9 +1119,7 @@ pub fn encode_export_ensemble_member_v1(
     let rows = cbor::length(member.rows.len());
     let mut writer = ExportMemberWriterV1::ensemble(member.timeline_id, actor, rows, true);
     writer.push_ensemble_rows(&member.rows);
-    writer
-        .finish()
-        .map(|written| written.bytes.unwrap_or_default())
+    writer.finish().map(export_kept_bytes)
 }
 
 /// Read an `EXC1` member of `actor`'s export back.
@@ -1148,13 +1166,16 @@ pub fn encode_export_revision_member_v1(
     member: &ExportRevisionMemberV1,
     actor: EntityId,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    let mut out = Vec::new();
+    // Room for the whole record, so that no copy of the content is left
+    // behind by a reallocation.
+    let present = member.present.as_ref();
+    let content = present.map_or(0, |stored| stored.content.len());
+    let mut out = Vec::with_capacity(content.saturating_add(REVISION_FRAME_BYTES));
     cbor::array(&mut out, REVISION_FIELDS);
     cbor::text(&mut out, REVISION_MAGIC);
     cbor::unsigned(&mut out, RECORD_VERSION);
     write_export_revision_key(&mut out, member.key);
     write_export_id(&mut out, member.subject.inner());
-    let present = member.present.as_ref();
     write_export_optional(&mut out, present, |out, present| {
         cbor::bytes(out, &present.digest);
     });

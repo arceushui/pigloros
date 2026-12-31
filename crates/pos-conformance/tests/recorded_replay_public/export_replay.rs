@@ -9,9 +9,9 @@ use super::{
 use pos_conformance::recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1};
 use pos_conformance::verification_execution::{ResultHeader, VerificationExecutionOutcomeV1};
 use pos_conformance::{
-    execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
-    ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1,
-    ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineFoldV1,
+    export_manifest_signature_invalid, seal_export_replay_v1, ArtifactRevocationStatusV1,
+    DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1, ExportReplayErrorV1,
+    ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineFoldV1,
     ExportTimelineResultErrorV1, ExportTimelineResultV1, ProfileSupportStatusV1, ReplayClaimV1,
     SafeErrorCodeV1, VerificationOutcomeV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
@@ -120,13 +120,28 @@ fn lineage() -> TestResult<[History; 3]> {
     ])
 }
 
+/// The whole fold, then its Snapshot, then its result.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn folded_result(
+    projections: &mut ProjectionRegistry,
+    timeline: TimelineId,
+    ancestry: &[TimelineMeta],
+    events: &[Event],
+    mut may_continue: impl FnMut() -> bool,
+) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+    let mut fold = ExportTimelineFoldV1::new(projections, timeline, events)?;
+    fold.fold(projections, events, usize::MAX, &mut may_continue)?;
+    fold.snapshot(projections, ancestry, &mut may_continue)?
+        .result(events, &mut may_continue)
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn compute(
     history: &History,
     projections: &mut ProjectionRegistry,
     may_continue: impl FnMut() -> bool,
 ) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
-    export_timeline_result_v1(
+    folded_result(
         projections,
         history.id(),
         &history.ancestry,
@@ -184,19 +199,24 @@ fn replay(
     (expected, expected_history): ([u8; 32], [u8; 32]),
     projections: &mut ProjectionRegistry,
 ) -> TestResult<VerificationExecutionOutcomeV1> {
-    Ok(execute_export_replay_v1(
-        ExportReplayInputV1 {
-            preflight: fixture.preflight(),
-            closure,
-            replay_claim_evaluation: &evaluation_exact()?,
+    let evaluation = evaluation_exact()?;
+    let input = ExportReplayInputV1 {
+        preflight: fixture.preflight(),
+        closure,
+        replay_claim_evaluation: &evaluation,
+        disclosure,
+        expected,
+        expected_history,
+    };
+    Ok(seal_export_replay_v1(input, |export| {
+        folded_result(
+            projections,
+            export.timeline.id(),
             ancestry,
-            disclosure,
-            expected,
-            expected_history,
-        },
-        projections,
-        || true,
-    )?)
+            &export.events,
+            || true,
+        )
+    })?)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -269,7 +289,7 @@ fn a_commitment_is_the_keyed_vector_and_binds_every_input() {
 #[test]
 fn the_result_at_creation_is_the_recorded_replay_digest() -> TestResult {
     let recording = Recording::new()?;
-    let result = export_timeline_result_v1(
+    let result = folded_result(
         &mut projections(),
         recording.timeline,
         &pos_core::fork_ancestry(&recording.store, recording.timeline)?,
@@ -453,19 +473,17 @@ fn a_changed_stored_result_event_or_reducer_is_diverged() -> TestResult {
 fn a_divergence_coordinate_outside_the_report_shape_is_an_error() -> TestResult {
     let [mut root, _, _] = lineage()?;
     root.export.events[1].seq = Seq::from_u64(u64::MAX);
-    let outcome = execute_export_replay_v1(
-        ExportReplayInputV1 {
-            preflight: record(&root, ReplayClaimV1::Exact)?.preflight(),
-            closure: closure(&root),
-            replay_claim_evaluation: &evaluation_exact()?,
-            ancestry: &root.ancestry,
-            disclosure: ExportResultDisclosureV1::Plain,
-            expected: [0xee; 32],
-            expected_history: [0xdd; 32],
-        },
-        &mut projections(),
-        || true,
-    );
+    let fixture = record(&root, ReplayClaimV1::Exact)?;
+    let evaluation = evaluation_exact()?;
+    let input = ExportReplayInputV1 {
+        preflight: fixture.preflight(),
+        closure: closure(&root),
+        replay_claim_evaluation: &evaluation,
+        disclosure: ExportResultDisclosureV1::Plain,
+        expected: [0xee; 32],
+        expected_history: [0xdd; 32],
+    };
+    let outcome = seal_export_replay_v1(input, |_| compute(&root, &mut projections(), || true));
     assert!(matches!(outcome, Err(ExportReplayErrorV1::Codec(_))));
     Ok(())
 }
@@ -994,19 +1012,23 @@ fn the_host_can_stop_a_replay_before_each_step() -> TestResult {
     let run = |closure: RecordedReplayClosureV1<'_>,
                registry: &mut ProjectionRegistry,
                may_continue: &mut dyn FnMut() -> bool| {
-        execute_export_replay_v1(
-            ExportReplayInputV1 {
-                preflight: fixture.preflight(),
-                closure,
-                replay_claim_evaluation: &evaluation,
-                ancestry: &root.ancestry,
-                disclosure: ExportResultDisclosureV1::Plain,
-                expected: stored.result_digest,
-                expected_history: stored.history_digest,
-            },
-            registry,
-            may_continue,
-        )
+        let input = ExportReplayInputV1 {
+            preflight: fixture.preflight(),
+            closure,
+            replay_claim_evaluation: &evaluation,
+            disclosure: ExportResultDisclosureV1::Plain,
+            expected: stored.result_digest,
+            expected_history: stored.history_digest,
+        };
+        seal_export_replay_v1(input, |export| {
+            folded_result(
+                registry,
+                export.timeline.id(),
+                &root.ancestry,
+                &export.events,
+                may_continue,
+            )
+        })
     };
     for (stop_at, folded) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(2))] {
         let mut registry = projections();
@@ -1049,7 +1071,9 @@ fn a_fold_taken_in_parts_has_the_result_of_one_fold() -> TestResult {
             parts += 1;
         }
         assert_eq!(parts, events.len());
-        let result = fold.finish(&mut registry, &history.ancestry, events, || true)?;
+        let result = fold
+            .snapshot(&mut registry, &history.ancestry, &mut || true)?
+            .result(events, &mut || true)?;
         assert_eq!(result, created(&history, &mut projections())?);
     }
     Ok(())
@@ -1087,9 +1111,9 @@ fn a_fold_whose_inventory_generation_was_replaced_starts_again() -> TestResult {
     assert!(!fold.fold(&mut registry, events, 1, &mut ask)?);
     assert!(fold.fold(&mut registry, events, 1, &mut ask)?);
     assert_eq!(asked, 3);
-    assert_eq!(
-        fold.finish(&mut registry, &root.ancestry, events, || true)?,
-        created(&root, &mut projections())?
-    );
+    let result = fold
+        .snapshot(&mut registry, &root.ancestry, &mut || true)?
+        .result(events, &mut || true)?;
+    assert_eq!(result, created(&root, &mut projections())?);
     Ok(())
 }

@@ -238,8 +238,7 @@ impl ExportFoldEndingV1 {
     /// Take the result.
     ///
     /// # Errors
-    /// The retryable store failure for a denied Snapshot of a Timeline that
-    /// was readable at the pin, and the internal-failure arm.
+    /// The internal-failure arm.
     pub(super) fn end(self) -> ExportResult<ExportFoldEndedV1> {
         let started = Instant::now();
         let Self {
@@ -265,7 +264,6 @@ impl ExportFoldEndingV1 {
                     history_digest: result.history_digest,
                 })
             }),
-            Err(ExportTimelineResultErrorV1::Unavailable) => Err(export_changed()),
             Err(error) => export_fold_skip(&error).map(Err),
         };
         result.map(|result| ExportFoldEndedV1 {
@@ -482,11 +480,12 @@ fn export_history_is_hidden(
         })
 }
 
-/// Why a Timeline whose history gave no result has none.
+/// Why a Timeline whose history gave no result has none. Every pinned row was
+/// readable, so a denied Snapshot is a change.
 const fn export_fold_skip(error: &ExportTimelineResultErrorV1) -> ExportResult<ExportSkipReasonV1> {
     match error {
         ExportTimelineResultErrorV1::Stopped => Ok(ExportSkipReasonV1::PastLimit),
-        ExportTimelineResultErrorV1::Unavailable => Ok(ExportSkipReasonV1::AncestorUnreadable),
+        ExportTimelineResultErrorV1::Unavailable => Err(export_changed()),
         ExportTimelineResultErrorV1::NonCanonicalOrder
         | ExportTimelineResultErrorV1::Encoding(_) => Err(SubjectExportFailureV1::Internal),
     }

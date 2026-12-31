@@ -151,20 +151,16 @@ fn history_failure(error: ExportReadErrorV1) -> Verdict {
     }
 }
 
-/// End a claim whose steps kept failing: its result, if it has one, stays.
+/// End a claim whose steps kept failing: its result, if it has one, stays, and
+/// a claim its consent stops records that stop.
 pub(crate) fn give_up_replay(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> ReplayStepV1 {
-    record_unavailable(host, run).map_or_else(|step| step, ReplayStepV1::Recorded)
-}
-
-fn record_unavailable(host: &mut ErasureExecutionHostV1, run: &ReplayRunV1) -> Verdict {
-    let records = replay_records(host, &run.replay).map_err(input_step)?;
-    if let Some((stored, _)) = records.result {
-        return Ok(stored.outcome);
-    }
-    let outcome = replay_failed("temporarily-unavailable", true);
-    append_replay_result(host, &run.replay, outcome.clone(), run.max_events)
-        .map_err(write_step)
-        .map(|()| outcome)
+    replay_gate(host, run).map_or_else(
+        |step| step,
+        |_| {
+            let outcome = replay_failed("temporarily-unavailable", true);
+            record_outcome(host, run, outcome)
+        },
+    )
 }
 
 /// A Replay whose export is rebuilt, between its check and its final command.
@@ -373,7 +369,10 @@ fn refused_fold(
     error: ExportTimelineResultErrorV1,
 ) -> Result<ReplayHistoryStateV1, Verdict> {
     match error {
-        ExportTimelineResultErrorV1::Stopped => Err(Err(ReplayStepV1::Retry)),
+        // A Snapshot denied to the last step is a change, never an answer.
+        ExportTimelineResultErrorV1::Stopped | ExportTimelineResultErrorV1::Unavailable => {
+            Err(Err(ReplayStepV1::Retry))
+        }
         error => Ok(ReplayHistoryStateV1::Folded(Box::new(
             fold.timeline.refuse(error),
         ))),
@@ -749,14 +748,11 @@ fn seal_replay(
     preflight: VerificationPreflightInputV1<'_>,
     history: Option<FoldedTimelineV1>,
 ) -> Verdict {
-    let (exported, ancestry, computed) = history.map_or_else(
-        || {
-            let unread = Err(ExportTimelineResultErrorV1::Unavailable);
-            (None, Vec::new(), unread)
-        },
+    let (exported, computed) = history.map_or_else(
+        || (None, Err(ExportTimelineResultErrorV1::Unavailable)),
         |mut folded| {
             let exported = exported_timeline(folded.meta, folded.history.take());
-            (Some(exported), folded.ancestry, folded.result)
+            (Some(exported), folded.result)
         },
     );
     let closure = RecordedReplayClosureV1 {
@@ -777,7 +773,6 @@ fn seal_replay(
         preflight,
         closure,
         replay_claim_evaluation: &inputs.evaluation,
-        ancestry: &ancestry,
         disclosure,
         expected: inputs.record.expected,
         expected_history: inputs.expected_history,

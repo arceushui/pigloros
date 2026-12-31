@@ -2,10 +2,13 @@
 //! export and for a Replay.
 //!
 //! The inherited Events are read a call at a time and the history is folded at
-//! most one share per step. The end of a fold encodes the whole State, so it
-//! is left to a caller that does not hold the store worker.
+//! most one share per step. The last step reads the Snapshot under the erasure
+//! fence; encoding it is left to a caller that does not hold the store worker.
 
-use pos_conformance::{ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1};
+use pos_conformance::{
+    ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1,
+    ExportTimelineSnapshotV1,
+};
 use pos_core::TimelineMeta;
 use pos_runtime::{
     export_logical_history_v1, ErasureExecutionHostV1, ExportReadBudgetV1, ExportReadErrorV1,
@@ -37,6 +40,8 @@ pub(crate) struct TimelineFoldV1 {
     next: u64,
     reducers: ExportReplayReducersV1,
     fold: Option<Box<ExportTimelineFoldV1>>,
+    /// The Snapshot of the folded history, from the last step.
+    snapshot: Option<Box<ExportTimelineSnapshotV1>>,
 }
 
 /// A history that was folded, with its result.
@@ -70,6 +75,7 @@ impl TimelineFoldV1 {
                 next: 1,
                 reducers,
                 fold: None,
+                snapshot: None,
             })
     }
 
@@ -77,8 +83,8 @@ impl TimelineFoldV1 {
         self.meta.id
     }
 
-    /// Do one command's share: read inherited Events, then fold. Answers
-    /// whether the whole history is folded.
+    /// Do one command's share: read inherited Events, then fold, and read the
+    /// Snapshot once the whole history is folded, which the answer says.
     ///
     /// # Errors
     /// The refusal of a read or of the fold.
@@ -98,15 +104,27 @@ impl TimelineFoldV1 {
             }
             self.start(host).map_err(TimelineFoldErrorV1::Fold)?;
         }
-        let room = EXPORT_STEP_EVENTS.saturating_sub(read);
+        self.fold_share(EXPORT_STEP_EVENTS.saturating_sub(read), may_continue)
+            .map_err(TimelineFoldErrorV1::Fold)
+    }
+
+    /// Fold at most `room` Events and, with the last of them, read the
+    /// Snapshot, so no inventory change comes between the two.
+    fn fold_share(
+        &mut self,
+        room: usize,
+        may_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, ExportTimelineResultErrorV1> {
         let history = self.history.as_slice();
         let projections = &mut self.reducers.projections;
-        self.fold
-            .as_mut()
-            .map_or(Ok(false), |fold| {
-                fold.fold(projections, history, room, may_continue)
-            })
-            .map_err(TimelineFoldErrorV1::Fold)
+        let folded = self.fold.as_mut().map_or(Ok(false), |fold| {
+            fold.fold(projections, history, room, may_continue)
+        })?;
+        if let Some(fold) = self.fold.take_if(|_| folded) {
+            let snapshot = fold.snapshot(projections, &self.ancestry, may_continue)?;
+            self.snapshot = Some(Box::new(snapshot));
+        }
+        Ok(folded)
     }
 
     fn fork_seq(&self) -> u64 {
@@ -174,25 +192,17 @@ impl TimelineFoldV1 {
     }
 
     /// The result of the folded history. It reads nothing from the store.
-    pub(crate) fn finish(self, may_continue: impl FnMut() -> bool) -> FoldedTimelineV1 {
+    pub(crate) fn finish(self, mut may_continue: impl FnMut() -> bool) -> FoldedTimelineV1 {
         let Self {
             meta,
             ancestry,
             history,
-            mut reducers,
-            fold,
+            snapshot,
             ..
         } = self;
-        let result = fold
+        let result = snapshot
             .ok_or(ExportTimelineResultErrorV1::Unavailable)
-            .and_then(|fold| {
-                fold.finish(
-                    &mut reducers.projections,
-                    &ancestry,
-                    history.as_slice(),
-                    may_continue,
-                )
-            });
+            .and_then(|snapshot| snapshot.result(history.as_slice(), &mut may_continue));
         FoldedTimelineV1 {
             meta,
             ancestry,

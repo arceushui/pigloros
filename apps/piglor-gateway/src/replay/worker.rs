@@ -245,14 +245,13 @@ impl GatewayReplayHandlerV1 {
         }
     }
 
-    /// Record that the steps kept failing.
+    /// Record that the steps kept failing, or the consent stop, under the
+    /// fence.
     async fn give_up(&self, replay: &Arc<StoredReplayV1>) -> ReplayStepV1 {
         let run = self.run_of(Arc::clone(replay)).await;
-        let command = self
-            .gateway
-            .store
-            .run_on_host(move |host| give_up_replay(host, &run));
-        command.await.ok().flatten().unwrap_or(ReplayStepV1::Retry)
+        self.fenced(run, give_up_replay)
+            .await
+            .unwrap_or_else(|step| step)
     }
 
     async fn mark(&self, claim_event_id: Ulid, end: ClaimEndV1) -> ClaimOutcomeV1 {

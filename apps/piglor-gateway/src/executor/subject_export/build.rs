@@ -44,6 +44,9 @@ use crate::subject_export::SubjectExportFailureV1;
 pub(super) const EXPORT_STEP_EVENTS: usize = 2_048;
 /// The read bytes after which a step ends.
 const EXPORT_STEP_BYTES: u64 = 2 * 1024 * 1024;
+/// The least share of a step one read call counts as, so that a step holds at
+/// most 64 calls however little each reads.
+const EXPORT_CALL_EVENTS: usize = EXPORT_STEP_EVENTS / 64;
 
 /// One member a build makes, in member order.
 #[derive(Clone, Copy, Debug)]
@@ -136,8 +139,9 @@ impl ExportStepShareV1 {
         self.events < EXPORT_STEP_EVENTS && self.bytes < EXPORT_STEP_BYTES
     }
 
-    const fn add(&mut self, events: usize, bytes: u64) {
-        self.events = self.events.saturating_add(events);
+    /// Count one read call, at least as [`EXPORT_CALL_EVENTS`] Events.
+    fn add(&mut self, events: usize, bytes: u64) {
+        self.events = self.events.saturating_add(events.max(EXPORT_CALL_EVENTS));
         self.bytes = self.bytes.saturating_add(bytes);
     }
 }
@@ -403,8 +407,8 @@ impl ExportBuildV1 {
 
     /// The member of a Timeline whose rows are all written.
     ///
-    /// A writer refusal is the member's size: a member is refused only over
-    /// 8 MiB, because the rows the export computes are always disclosable.
+    /// Each call's rows were checked against the size bounds as they were
+    /// written, so a writer refusal here is an internal failure.
     fn finish_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
         let ExportTimelineWorkV1 {
             meta,
@@ -413,10 +417,7 @@ impl ExportBuildV1 {
             own,
             ..
         } = work;
-        let past = ExportBuildErrorV1::TooLarge {
-            maximum: subject_export_bound(MAX_EXPORT_MEMBER_BYTES_V1),
-        };
-        let written = writer.finish().ok().ok_or(past)?;
+        let written = writer.finish().ok().ok_or(ExportBuildErrorV1::Internal)?;
         let source = if ensemble {
             ExportDataSourceV1::Ensemble(meta.id)
         } else {

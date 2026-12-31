@@ -1919,6 +1919,19 @@ fn a_manifest_holds_one_ensemble_row_after_the_revisions() {
 }
 
 #[test]
+fn a_kept_buffer_grows_into_a_new_one_only_when_it_is_full() {
+    let mut kept = Zeroizing::default();
+    let mut capacities = Vec::new();
+    for bytes in [&[1, 2, 3][..], &[4], &[5, 6], &[7; 10]] {
+        export_extend_wiped(&mut kept, bytes);
+        capacities.push(kept.capacity());
+    }
+    assert_eq!(capacities, [3, 6, 6, 16]);
+    assert_eq!(kept.len(), 16);
+    assert_eq!(kept.get(..6), Some(&[1, 2, 3, 4, 5, 6][..]));
+}
+
+#[test]
 fn a_member_written_in_parts_is_the_encoded_member() {
     let bytes = bytes_of("exe2-root");
     let member = ok(decode_export_events_member_v1(&bytes, actor()));
@@ -1940,7 +1953,10 @@ fn a_member_written_in_parts_is_the_encoded_member() {
         assert_eq!(written.digest, export_member_digest_v1(&bytes));
         assert_eq!(written.byte_size, ok(u64::try_from(bytes.len())));
         assert!(written.withheld);
-        assert_eq!(written.bytes, keep_bytes.then(|| bytes.clone()));
+        assert_eq!(
+            written.bytes,
+            keep_bytes.then(|| Zeroizing::new(bytes.clone()))
+        );
     }
 
     let kept_only = ExportMemberWriterV1::events(head, actor(), 0, false);
