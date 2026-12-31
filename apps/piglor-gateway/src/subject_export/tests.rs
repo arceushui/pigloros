@@ -810,11 +810,11 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
             None
         };
         let path = store_path(&directory).must();
-        let pauses = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
         let paused = gateway
             .clone()
             .with_between_steps_for_test(Arc::new(move || {
-                if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     record_revocation(&path, &provision_export(true)).must();
                 }
             }));
@@ -855,8 +855,8 @@ async fn a_dropped_create_export_request_leaves_no_claim() {
     let (entered, waiting) = tokio::sync::oneshot::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let hold = Mutex::new(Some((entered, released)));
-    let pauses = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&pauses);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
     let paused = gateway
         .clone()
         .with_between_steps_for_test(Arc::new(move || {
@@ -892,7 +892,7 @@ async fn a_dropped_create_export_request_leaves_no_claim() {
     assert!(!exports_recorded(&gateway).await);
     let (status, _) = send_export_request(&app, "POST", "/v1/me/exports", Some(&body)).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     drop((app, paused));
     gateway.shutdown().await.must();
     drop(gateway);

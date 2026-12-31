@@ -55,10 +55,10 @@ async fn erasing() -> Erasing {
     }
 }
 
-async fn stop(scene: Scene, driver: LocalErasureDriverTaskV1) {
+async fn stop(scene: Scene, driver: LocalErasureDriverTaskV1, world: World) {
     driver.stop().await;
     finish(&scene.served).await;
-    drop(scene);
+    drop((scene, world));
 }
 
 /// Ask for the erasure of the actor's private subject; an exact retry wakes
@@ -149,8 +149,30 @@ async fn a_key_step_waits_for_a_member_read_of_a_revision() {
         )
     );
     key_step_finishes(&scene.served.app, &path).await;
-    stop(scene, driver).await;
-    drop(world);
+    stop(scene, driver, world).await;
+}
+
+/// The Replay of `body`, with an erasure at pause `at`, is never verified.
+async fn never_verified(scene: &Scene, body: &Value, at: usize) {
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let admitted = replay(app, "r-1", body).await;
+    if at <= 2 {
+        let unavailable = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("temporarily-unavailable"),
+        );
+        assert_eq!(answer(&admitted), unavailable, "{at}");
+        return;
+    }
+    assert_eq!(admitted.status, StatusCode::ACCEPTED, "{at}");
+    let id = export_id_of(&admitted);
+    handle(gateway, &id).await;
+    let done = read(app, &id).await.json();
+    assert_ne!(
+        done["verification_outcome"],
+        json!("verified-exact"),
+        "{at}"
+    );
 }
 
 /// An erasure at any pause of a Replay of an export larger than one step,
@@ -170,27 +192,8 @@ async fn an_erasure_at_each_pause_of_a_replay_is_never_verified() {
         let body = replay_of(&export, &scene.timeline);
         let path = world.fixture.path.clone();
         erase_at(&mut scene, &path, at);
-        let (app, gateway) = (&scene.served.app, &scene.served.gateway);
-        let admitted = replay(app, "r-1", &body).await;
-        if at <= 2 {
-            let unavailable = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!("temporarily-unavailable"),
-            );
-            assert_eq!(answer(&admitted), unavailable, "{at}");
-        } else {
-            assert_eq!(admitted.status, StatusCode::ACCEPTED, "{at}");
-            let id = export_id_of(&admitted);
-            handle(gateway, &id).await;
-            let done = read(app, &id).await.json();
-            assert_ne!(
-                done["verification_outcome"],
-                json!("verified-exact"),
-                "{at}"
-            );
-        }
-        key_step_finishes(app, &path).await;
-        stop(scene, driver).await;
-        drop(world);
+        never_verified(&scene, &body, at).await;
+        key_step_finishes(&scene.served.app, &path).await;
+        stop(scene, driver, world).await;
     }
 }
