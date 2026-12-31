@@ -2138,12 +2138,6 @@ fn schema_required(path: Option<Vec<SegmentV1>>) -> Result<Vec<SegmentV1>, CoreE
     path.ok_or_else(schema_absent)
 }
 
-/// Whether the file holds the counterfactual schema, as a fault if not.
-fn require_schema(conn: &Connection) -> Result<(), CoreError> {
-    counterfactual_schema_present(conn)
-        .and_then(|present| present.then_some(()).ok_or_else(schema_absent))
-}
-
 /// Narrow a stored integer to `u64`; a negative is a corrupt row.
 fn stored_unsigned(value: i64) -> Result<u64, CoreError> {
     stored_u64(value).map_err(factual_fault)
