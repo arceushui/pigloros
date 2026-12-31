@@ -133,7 +133,12 @@ choose **Make the export**.
 Then use each **Download member** button. The files are in a machine format (CBOR), not for
 reading in a text editor. On an Air-Gapped computer they are in the browser's own folder: ask your
 operator to copy them to you. An export is not a complete copy of everything on the computer: for
-example, Scenario Rooms and previews are not in it. It is **unsigned**: nothing proves who made it.
+example, Scenario Rooms and previews are not in it.
+
+The export shown under **Show export** says "The export manifest is signed." on a computer set up as
+the setup guide says. The signature covers the list of contents, but the page **does not save it**:
+the **Download member** buttons save the members only, so the saved files alone don't prove who made
+them. If it says "unsigned: nothing proves who made it", tell the person who set the computer up.
 
 ## 9. Replay a Timeline of an export
 

@@ -223,8 +223,11 @@ systemctl start piglor-gateway-export-signer-provision.service
 journalctl -u piglor-gateway-export-signer-provision.service
 ```
 
-The Gateway does not sign exports yet: every export says `unsigned`. The encrypted credential is
-the only copy of this key. If it is lost, the Gateway no longer starts with the drop-in of step 5.
+With the drop-in of step 5, the Gateway signs each export with this key, and the page says "The
+export manifest is signed." Give the public key line to whoever checks an export, apart from the
+export itself. The page does not save the signature with the files it downloads.
+
+The encrypted credential is the only copy of this key. If it is lost, the Gateway no longer starts with the drop-in of step 5.
 Run the first two commands above again (they make a new key and register it),
 then start the Gateway. The journal shows a new public key line, which replaces the old one.
 
