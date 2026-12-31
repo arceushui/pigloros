@@ -286,6 +286,8 @@ struct ReadV1 {
     entity: EntityId,
     resource: CounterfactualResourceV1,
     members: Vec<MemberV1>,
+    /// Whether the claim has its terminal marker.
+    marked: bool,
 }
 
 fn decoded_claim(payload: &[u8]) -> Result<ClaimRecordV1, CounterfactualReadErrorV1> {
@@ -862,6 +864,20 @@ fn hashed_provenance(items: &ProvenanceV1<'_>) -> [u8; 32] {
     *blake3::hash(&out).as_bytes()
 }
 
+/// The results a read reports. A Fork reports its result only once its claim
+/// is marked, so it is never finished before its run is.
+fn reported_results(
+    kind: CounterfactualKindV1,
+    marked: bool,
+    results: BTreeMap<u8, MemberResultV1>,
+) -> BTreeMap<u8, MemberResultV1> {
+    if marked || kind == CounterfactualKindV1::Ensemble {
+        results
+    } else {
+        BTreeMap::new()
+    }
+}
+
 fn read_resource(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
@@ -877,7 +893,7 @@ fn read_resource(
         entity: located.entity,
         record: &record,
     };
-    let mut results = member_results(host, claim)?;
+    let results = member_results(host, claim)?;
     let revoked = results
         .values()
         .filter_map(|result| result.failure.as_ref())
@@ -894,6 +910,8 @@ fn read_resource(
     }
     let content = intact_content(content, located.entity, &record)?;
     let mode_profile = mode_profile(host, located.seq, record.mode_profile_digest)?;
+    let marked = marker.is_some();
+    let mut results = reported_results(kind, marked, results);
     let requested = content.requested;
     let members = content
         .members
@@ -933,6 +951,7 @@ fn read_resource(
             provenance_digest,
         },
         members,
+        marked,
     })
 }
 
@@ -1017,10 +1036,11 @@ pub fn read_fork(
 }
 
 /// The state of an Ensemble: admitted until a Fork starts, forking until
-/// every Fork ends, and then what their results give together.
-fn ensemble_lifecycle(members: &[MemberV1]) -> LifecycleV1 {
+/// every Fork ends and the claim is marked, and then what their results give
+/// together.
+fn ensemble_lifecycle(members: &[MemberV1], marked: bool) -> LifecycleV1 {
     let ended: Option<Vec<_>> = members.iter().map(|member| member.ended).collect();
-    if let Some(ended) = ended {
+    if let Some(ended) = ended.filter(|_| marked) {
         return ensemble_state(&ended).into();
     }
     let started = members
@@ -1068,7 +1088,7 @@ pub fn read_ensemble_evidence(
     query: CounterfactualReadQueryV1,
 ) -> Result<EnsembleEvidenceReadV1, CounterfactualReadErrorV1> {
     let read = read_resource(host, timelines, CounterfactualKindV1::Ensemble, query)?;
-    let state = ensemble_lifecycle(&read.members);
+    let state = ensemble_lifecycle(&read.members, read.marked);
     let evidence = read
         .members
         .iter()
@@ -1120,6 +1140,13 @@ pub fn read_ensemble_result(
     query: CounterfactualReadQueryV1,
 ) -> Result<EnsembleResultReadV1, CounterfactualReadErrorV1> {
     let read = read_ensemble_evidence(host, timelines, query)?;
+    // A result is served only for a finished Ensemble.
+    if matches!(
+        read.view.state,
+        LifecycleV1::Admitted | LifecycleV1::Forking
+    ) {
+        return Err(CounterfactualReadErrorV1::NotFound);
+    }
     let resource = read.view.resource;
     let root = TimelineId::from_ulid(resource.claim.request_content_ref.timeline_id);
     let events = read_actor_root(host, root).map_err(CommitErrorV1::from)?;

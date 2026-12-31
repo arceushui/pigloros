@@ -782,7 +782,7 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
   paired difference under the recorded label only. It reads in the order of the other
   reads; an ensemble with no result yet is `404`. The result is written once every member has
-  ended, before the ensemble is terminal. A reader
+  ended, before the ensemble is terminal, and served only once it is terminal. A reader
   whose grant no longer covers a World
   action on the parent Timeline gets no per-member values or per-measure statistics; each
   withheld `measures` member is named in `availability` as `unauthorized`.
@@ -827,7 +827,11 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   Timeline exists and the run has not finished), `complete`, `incomplete` (a generation
   committed and the run stopped), `failed` (it stopped before any generation committed) or
   `degraded`, which is reserved: nothing produces it yet. An ensemble's `state` is derived from
-  its Forks, and a `complete` ensemble has only `complete` Forks. A Replay is `admitted`,
+  its Forks, and a `complete` ensemble has only `complete` Forks. A Fork, an ensemble and a
+  Replay reach `complete`, `incomplete` or `failed` only once the claim's host terminal marker is
+  written, after everything else the run records: until then an ensemble is `forking`, though
+  its Forks may already have ended, and a Fork or Replay reads as not yet ended. A Replay is
+  `admitted`,
   `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
   `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
   generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
@@ -845,7 +849,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   and an ensemble of `n` members from 1 to `n + 1`, one step per ended member. It never goes
   down; after an erasure the read answers `410`. The move from `admitted` to `forking`, a
   committed Tick, the sealing of the ensemble result and the host terminal marker do not change
-  it, so a client follows progress through `state` and `recomputed_through_tick`. An
+  an ensemble's `generation`; a Fork's member and a Replay count as ended once the marker is
+  written, so a client follows progress through `state` and `recomputed_through_tick`. An
   `EnsembleResult` exists only once every member has ended, so its `generation` is always the
   member count plus 1. `generation` is not `fork_generation`, the committed generation of one
   member's Fork Timeline. `provenance` is `{digest, origin}` with `origin` `host-derived`; its
