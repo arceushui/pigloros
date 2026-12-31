@@ -28,6 +28,8 @@ LISTS = ROOT / "scripts/epf1_budgets"
 PID = 4242
 ULID = "01JC0GATEWAYW9EXAMP1E00001"
 DIGEST = "ab" * 32
+LIST_NAMES = ("live", "replay", "deterministic")
+CLAIMED_REPLAY_EVENTS = 4
 
 
 def make_store(directory: Path) -> None:
@@ -60,6 +62,14 @@ class FakeGateway:
         self.fork_state = "complete"
         self.member_state = "complete"
         self.fork_count = 2
+        self.timeline = ULID
+        self.signature = "signed"
+        self.replay = {
+            "state": "complete",
+            "verification_outcome": "verified-exact",
+            "replay_claim": "exact",
+        }
+        self.replay_requests: list[dict] = []
 
     def polled(self, path: str, state: str) -> str:
         self.polls[path] = self.polls.get(path, 0) + 1
@@ -101,8 +111,11 @@ class FakeGateway:
             return 202, {"operation_id": ULID}
         if path == "/v1/me/exports":
             return 202, {"operation_id": ULID}
+        if path == "/v1/replays":
+            self.replay_requests.append(request)
+            return 202, {"operation_id": ULID}
         if path == "/v1/timelines":
-            return 201, {"id": ULID, "head": 0}
+            return 201, {"id": self.timeline, "head": 0}
         return 201, {"id": ULID, "digest": DIGEST}
 
     def read(self, path: str):
@@ -124,13 +137,37 @@ class FakeGateway:
         if "/members/" in path:
             return self.members[int(path.rsplit("/", 1)[1])]
         if path.startswith("/v1/me/exports/"):
-            return {"state": "exported", "next_cursor": None, "member_count": len(self.members)}
+            return {
+                "state": "exported",
+                "next_cursor": None,
+                "member_count": len(self.members),
+                "repro_manifest": {"digest": DIGEST, "signature": self.signature},
+            }
+        if path.startswith("/v1/replays/"):
+            return {**self.replay, "state": self.polled(path, self.replay["state"])}
         raise AssertionError(f"unexpected read {path}")
 
 
-def drop_in(row: int) -> Path:
+def exp1_member() -> tuple[bytes, dict[str, int]]:
+    """The frozen `EXP1` member with records, and the Event count of each of its Timelines."""
+    vectors = json.loads(
+        (ROOT / "crates/pos-runtime/src/subject_export/export_v2_vectors.json").read_text()
+    )
+    for record in vectors["records"]:
+        if record["record"] == "EXP1":
+            member = bytes.fromhex(record["bytes"])
+            if entries := tool.replay_records(member):
+                return member, entries
+    raise AssertionError("no EXP1 vector has a record")
+
+
+def drop_ins(row: int) -> list[Path]:
+    """The drop-ins of the row's mode: Local erasure, then positive registration."""
     prefix = "air-gapped-" if row % 2 == 0 else ""
-    return ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf"
+    return [
+        ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf",
+        LISTS / f"drop-ins/{prefix}positive-registration.conf",
+    ]
 
 
 class FakeHost(tool.Host):
@@ -158,7 +195,9 @@ class FakeHost(tool.Host):
         self.unit = units / tool.SERVICE
         shutil.copyfile(tool.AIR_GAPPED_UNIT if row % 2 == 0 else tool.LOCAL_UNIT, self.unit)
         self.drop_in = units / f"{tool.SERVICE}.d" / "local-erasure.conf"
-        shutil.copyfile(drop_in(row), self.drop_in)
+        registration = self.drop_in.with_name("positive-registration.conf")
+        for source, target in zip(drop_ins(row), (self.drop_in, registration)):
+            shutil.copyfile(source, target)
         self.gateway = FakeGateway(self.store)
         self.state = {
             "ActiveState": "inactive",
@@ -170,7 +209,7 @@ class FakeHost(tool.Host):
             "ExecMainStatus": "0",
             "FragmentPath": str(self.unit),
             "NeedDaemonReload": "no",
-            "DropInPaths": str(self.drop_in),
+            "DropInPaths": f"{self.drop_in} {registration}",
         }
         self.calls: list[str] = []
         self.namespaces: set[int | None] = set()
@@ -183,6 +222,8 @@ class FakeHost(tool.Host):
         self.answered = 0
         self.has_peak = True
         self.stop_fails = False
+        self.held = False
+        self.holds = True
 
     def write_status(self, peak_kib: int) -> None:
         (self.proc / str(PID) / "status").write_text(f"Name:\tg\nVmHWM:\t    {peak_kib} kB\n")
@@ -190,7 +231,17 @@ class FakeHost(tool.Host):
     def advance(self, seconds: float) -> None:
         self.clock += seconds
 
+    def systemd_run(self, *arguments: str) -> None:
+        self.calls.append("hold")
+        self.held = self.holds
+
     def systemctl(self, *arguments: str) -> str:
+        if arguments == ("stop", tool.HOLDER):
+            if not self.held:
+                raise subprocess.CalledProcessError(5, "systemctl stop")
+            self.calls.append("release")
+            self.held = False
+            return ""
         self.calls.append(arguments[0])
         if arguments[0] == "start":
             self.state.update(ActiveState="active", MainPID=str(PID))
@@ -201,7 +252,10 @@ class FakeHost(tool.Host):
                 self.shut_down()
             self.state.update(ActiveState="inactive", MainPID="0")
         names = arguments[-1].removeprefix("--property=").split(",")
-        return "".join(f"{name}={self.state[name]}\n" for name in names if name in self.state)
+        # systemd forgets the exit of a unit that nothing keeps loaded.
+        forgotten = {} if self.held else {"ExecMainCode": "0", "ExecMainStatus": "0"}
+        state = {**self.state, **forgotten}
+        return "".join(f"{name}={state[name]}\n" for name in names if name in state)
 
     def shut_down(self) -> None:
         """A stopping Gateway still writes, and its process status goes away."""
@@ -224,23 +278,41 @@ class FakeHost(tool.Host):
         return self.gateway.answer(method, path, body)
 
 
+def list_of(row: int) -> str:
+    return ("live", "replay", "deterministic")[(row - 1) // 2]
+
+
 class Fixture(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.base = Path(os.path.realpath(temporary.name))
 
-    def host(self, row: int) -> FakeHost:
-        return FakeHost(self.base, row)
+    def host(self, row: int, base: Path | None = None) -> FakeHost:
+        host = FakeHost(base or self.base, row)
+        if row in (3, 4):
+            member, entries = exp1_member()
+            host.gateway.members = [b"manifest", member]
+            claimed = CLAIMED_REPLAY_EVENTS
+            host.gateway.timeline = next(t for t, events in entries.items() if events == claimed)
+        return host
 
     def run_row(self, host: FakeHost, row: int, list_path: Path | None = None) -> dict:
-        list_path = list_path or LISTS / ("live.json" if row <= 2 else "deterministic.json")
+        list_path = list_path or LISTS / f"{list_of(row)}.json"
         return tool.run(host, list_path, row, host.prepared, self.base / "records", True)
 
 
 class RunTests(Fixture):
-    def test_every_row_with_a_list_passes(self) -> None:
-        for row, requests, ticks in ((1, 20, 0), (2, 20, 0), (5, 11, 360), (6, 11, 360)):
+    def test_every_row_passes(self) -> None:
+        # The execution_steps of each row: requests, Events folded or Ticks.
+        for row, steps, ticks in (
+            (1, 20, 0),
+            (2, 20, 0),
+            (3, CLAIMED_REPLAY_EVENTS, 0),
+            (4, CLAIMED_REPLAY_EVENTS, 0),
+            (5, 360, 360),
+            (6, 360, 360),
+        ):
             with self.subTest(row=row):
                 shutil.rmtree(self.base, ignore_errors=True)
                 self.base.mkdir()
@@ -250,10 +322,14 @@ class RunTests(Fixture):
                 values = record["values"]
                 self.assertEqual((2000 + host.answered) * 1024, values["memory_bytes"])
                 self.assertEqual(sum(map(len, host.gateway.counted)), values["output_bytes"])
-                self.assertEqual(ticks or requests, values["execution_steps"])
+                self.assertEqual(steps, values["execution_steps"])
                 self.assertEqual(ticks * 100 * 1_000_000, values["simulation_time_ns"])
                 self.assertEqual(0, values["host_calls"])
                 self.assertEqual(1, host.calls.count("start"))
+                # The holder is up from before the start until the exit has been read.
+                order = [c for c in host.calls if c in ("hold", "start", "stop", "show", "release")]
+                self.assertEqual(["hold", "start"], order[order.index("hold") :][:2])
+                self.assertEqual(["stop", "show", "release"], order[-3:])
                 self.assertEqual(301 if ticks else 5, values["largest_timeline_events"])
                 self.assertEqual({PID if row % 2 == 0 else None}, host.namespaces)
                 self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
@@ -328,7 +404,7 @@ class RunTests(Fixture):
         host.state["DropInPaths"] += f" {distribution / '10-default.conf'}"
         record = self.run_row(host, 1)
         self.assertEqual("passed", record["status"], record["failure"])
-        self.assertEqual(2, len(record["identity"]["drop_in_sha256"]))
+        self.assertEqual(3, len(record["identity"]["drop_in_sha256"]))
 
     def assert_failed(self, message: str, change, row: int = 1) -> dict:
         shutil.rmtree(self.base, ignore_errors=True)
@@ -339,6 +415,7 @@ class RunTests(Fixture):
         self.assertEqual("failed", record["status"])
         self.assertRegex(record["failure"], message)
         self.assertIsNone(record["values"]["host_calls"])
+        self.assertFalse(host.held, "the holder was left running")
         # Rows 1 and 2 define simulation_time_ns as 0; nothing else may stand for unread.
         measured = {**record["values"], "simulation_time_ns": None}
         self.assertNotIn(0, measured.values())
@@ -383,6 +460,37 @@ class RunTests(Fixture):
         }.items():
             with self.subTest(message):
                 self.assert_failed(message, change)
+
+    def test_a_forgotten_exit_fails(self) -> None:
+        record = self.assert_failed("did not stop cleanly", lambda h: setattr(h, "holds", False))
+        self.assertIn("'ExecMainCode': '0'", record["failure"])
+
+    def test_a_holder_left_by_an_interrupted_run_is_replaced(self) -> None:
+        host = self.host(1)
+        host.held = True
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+        holder_calls = [c for c in host.calls if c in ("hold", "release")]
+        self.assertEqual(["release", "hold", "release"], holder_calls)
+
+    def test_the_holder_is_released_when_the_run_is_interrupted(self) -> None:
+        def interrupt(method, path):
+            raise KeyboardInterrupt
+
+        host = self.host(1)
+        host.hook = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_row(host, 1)
+        self.assertFalse(host.held)
+
+    def test_the_holder_is_a_unit_ordered_after_the_service(self) -> None:
+        with mock.patch.object(tool.subprocess, "run") as run, tool.held(tool.Host()):
+            pass
+        commands = [call.args[0] for call in run.call_args_list]
+        release = ["systemctl", "stop", "epf1-budget-holder.service"]
+        hold = ["systemd-run", "--quiet", "--collect", "--unit=epf1-budget-holder.service"]
+        hold += ["--property=After=piglor-gateway.service", "sleep", "infinity"]
+        self.assertEqual([release, hold, release], commands)
 
     def test_the_service_is_checked_again_after_the_last_response(self) -> None:
         original = tool.Service.peak_memory
@@ -515,88 +623,87 @@ def at_start(**properties):
     return change
 
 
-class ReplayFormatTests(Fixture):
-    """Rows 3 and 4 have no list yet: the format must still express them."""
+class ReplayTests(Fixture):
+    """The Replay list against a Gateway whose export holds the frozen `EXP1` member."""
 
-    def replay_list(self) -> Path:
-        plan = json.loads((LISTS / "live.json").read_text())
-        plan["steps"] = [
-            {
-                "id": "page",
-                "method": "GET",
-                "path": "/v1/me/exports/e",
-                "status": 200,
-                "capture": {"member_count": "/member_count"},
-            },
-            {
-                "id": "member",
-                "method": "GET",
-                "path": "/v1/me/exports/e/members/${index}",
-                "status": 200,
-                "for_each_index": "member_count",
-            },
-            {
-                "id": "replay",
-                "method": "GET",
-                "path": "/v1/forks/replay",
-                "status": 200,
-                "until": {"pointer": "/state", "terminal": ["complete", "failed"]},
-                "replayed_timeline": "${timeline}",
-            },
-        ]
-        chosen = str(drop_in(3).relative_to(ROOT))
-        plan["rows"] = {"3": {"drop_ins": [chosen], "variables": {}}}
-        directory = self.base / "lists"
-        directory.mkdir()
-        shutil.copy(LISTS / "setup-store.sh", directory)
-        (directory / "replay.json").write_text(json.dumps(plan))
-        return directory / "replay.json"
+    def replay_run(self, change=lambda host: None, row: int = 3) -> dict:
+        shutil.rmtree(self.base, ignore_errors=True)
+        self.base.mkdir()
+        host = self.host(row)
+        change(host)
+        return self.run_row(host, row)
 
-    def test_events_folded_come_from_the_frozen_exp1_member(self) -> None:
-        vectors = json.loads(
-            (ROOT / "crates/pos-runtime/src/subject_export/export_v2_vectors.json").read_text()
+    def test_the_replay_names_the_export_it_read(self) -> None:
+        sent = []
+        record = self.replay_run(lambda host: sent.append(host.gateway))
+        self.assertEqual("passed", record["status"], record["failure"])
+        self.assertEqual(
+            {
+                "export_id": ULID,
+                "expected_manifest_digest": DIGEST,
+                "timeline_id": sent[0].timeline,
+                "reproducibility_class": "recorded-replay",
+                "profile_id": "replay-v1",
+                "minimum_replay_claim": "exact",
+            },
+            sent[0].replay_requests[0],
         )
-        member = next(
-            bytes.fromhex(record["bytes"])
-            for record in vectors["records"]
-            if record["record"] == "EXP1" and tool.replay_records(bytes.fromhex(record["bytes"]))
-        )
-        entries = tool.replay_records(member)
-        timeline, events = next(iter(entries.items()))
-        self.assertRegex(timeline, r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
-        plan = self.replay_list()
-        document = json.loads(plan.read_text())
-        document["variables"]["timeline"] = timeline
-        plan.write_text(json.dumps(document))
-        for outcome, failure in (("verified-exact", None), ("diverged", "the Replay ended")):
-            with self.subTest(outcome):
-                shutil.rmtree(self.base / "host", ignore_errors=True)
-                host = FakeHost(self.base / "host", 3)
-                host.gateway.members = [b"manifest", member]
-                replay = {"state": "complete", "verification_outcome": outcome}
-                original = host.gateway.read
-                host.gateway.read = lambda path: (
-                    replay if path == "/v1/forks/replay" else original(path)
-                )
-                record = self.run_row(host, 3, plan)
-                if failure:
-                    self.assertIn(failure, record["failure"])
-                else:
-                    self.assertEqual("passed", record["status"], record["failure"])
-                    self.assertEqual(events, record["values"]["execution_steps"])
-        shutil.rmtree(self.base / "host", ignore_errors=True)
-        host = FakeHost(self.base / "host", 3)
-        replay = {"state": "complete", "verification_outcome": "verified-exact"}
-        original = host.gateway.read
-        host.gateway.read = lambda path: replay if path == "/v1/forks/replay" else original(path)
-        with mock.patch.object(tool, "replay_records", lambda member: {timeline: 0}):
-            record = self.run_row(host, 3, plan)
-        self.assertIn("counted no execution_steps", record["failure"])
-        self.assertIsNone(record["values"]["execution_steps"])
-        with self.assertRaisesRegex(tool.RunFailed, "no Timeline"):
-            workload = tool.Workload(json.loads(plan.read_text()), 3, mock.Mock())
-            step = {"id": "replay", "replayed_timeline": "absent"}
-            workload.read(step, {"state": "complete", "verification_outcome": "verified-exact"})
+
+    def test_a_replay_that_is_not_exact_fails(self) -> None:
+        def answer(**members):
+            return lambda host: host.gateway.replay.update(members)
+
+        def other_timeline(events: int):
+            def change(host):
+                entries = exp1_member()[1]
+                host.gateway.timeline = next(t for t, n in entries.items() if n == events)
+
+            return change
+
+        longer = next(n for n in exp1_member()[1].values() if n != CLAIMED_REPLAY_EVENTS)
+        for message, change in {
+            "replay-complete: /state is 'failed'": answer(state="failed"),
+            "replay-complete: /state is 'degraded'": answer(state="degraded"),
+            "replay-complete: no terminal state": answer(state="admitted"),
+            "/verification_outcome is 'diverged'": answer(verification_outcome="diverged"),
+            "/replay_claim is": answer(replay_claim="exact-authoritative-with-redacted-views"),
+            "signature is 'unsigned'": lambda h: setattr(h.gateway, "signature", "unsigned"),
+            "has no Timeline": lambda h: setattr(h.gateway, "timeline", ULID),
+            "the EXP1 member has no Timeline": lambda h: setattr(
+                h.gateway, "members", [b"manifest"]
+            ),
+            f"has {longer} Events, not the claimed 4": other_timeline(longer),
+        }.items():
+            with self.subTest(message):
+                record = self.replay_run(change)
+                self.assertEqual("failed", record["status"])
+                self.assertIn(message, record["failure"])
+                self.assertIsNone(record["values"]["execution_steps"])
+                self.assertIsNone(record["values"]["host_calls"])
+
+    def test_a_replay_of_fewer_events_than_claimed_fails(self) -> None:
+        fewer = {t: n - 1 for t, n in exp1_member()[1].items()}
+        shortened = mock.patch.object(tool, "replay_records", lambda member: fewer)
+        self.addCleanup(mock.patch.stopall)
+        record = self.replay_run(lambda host: shortened.start())
+        self.assertEqual("failed", record["status"])
+        self.assertIn("has 3 Events, not the claimed 4", record["failure"])
+
+    def test_the_tool_requires_the_outcome_itself(self) -> None:
+        """Also for a list that states no expected outcome."""
+        plan = json.loads((LISTS / "replay.json").read_text())
+        step = {"id": "replay", "replayed_timeline": "absent"}
+        for state, outcome in (("failed", None), ("complete", "diverged")):
+            workload = tool.Workload(plan, 3, mock.Mock())
+            with self.subTest(state), self.assertRaisesRegex(tool.RunFailed, "the Replay ended"):
+                workload.read(step, {"state": state, "verification_outcome": outcome})
+
+    def test_a_replay_that_folded_nothing_is_not_counted(self) -> None:
+        plan = json.loads((LISTS / "replay.json").read_text())
+        workload = tool.Workload(plan, 3, mock.Mock())
+        workload.output_bytes = 1
+        with self.assertRaisesRegex(tool.RunFailed, "counted no execution_steps"):
+            workload.values(3)
 
     def test_cbor_outside_the_subset_is_refused(self) -> None:
         for data in (b"\xa0", b"\x1c", b"\xf9\x00\x00"):
@@ -617,7 +724,7 @@ class ListTests(unittest.TestCase):
             "member_count": 1,
             "index": 0,
         }
-        for name in ("live", "deterministic"):
+        for name in LIST_NAMES:
             plan = json.loads((LISTS / f"{name}.json").read_text())
             for row, chosen in plan["rows"].items():
                 variables = {**plan["variables"], **chosen["variables"], **sample}
@@ -628,6 +735,7 @@ class ListTests(unittest.TestCase):
                     with self.subTest(list=name, row=row, step=step["id"]):
                         path = tool.substitute(step["path"], variables)
                         _, operation = contract.operation_for(step["method"], path)
+                        self.assertEqual("served", operation["x-pigloros-status"])
                         self.assertIn(str(step["status"]), operation["responses"])
                         headers = tool.substitute(step.get("headers", {}), variables)
                         errors = parameter_errors(operation, contract, "header", headers)
@@ -641,6 +749,8 @@ class ListTests(unittest.TestCase):
 
     def test_rows_and_claimed_maxima(self) -> None:
         live = json.loads((LISTS / "live.json").read_text())
+        replay = json.loads((LISTS / "replay.json").read_text())
+        self.assertEqual({"3", "4"}, set(replay["rows"]))
         deterministic = json.loads((LISTS / "deterministic.json").read_text())
         self.assertEqual({"1", "2"}, set(live["rows"]))
         self.assertEqual({"5", "6"}, set(deterministic["rows"]))
@@ -652,17 +762,25 @@ class ListTests(unittest.TestCase):
         self.assertEqual(claimed["ensemble_forks"], len(conditions))
         self.assertIn("adversarial", [condition["condition"] for condition in conditions])
         self.assertEqual("set from the preliminary runs", claimed["timeline_events"])
-        appended = [s for s in live["steps"] if s["path"].startswith("/v1/timelines/${timeline}/")]
-        writes = [s for s in appended if s["method"] == "POST"]
-        self.assertEqual(live["claimed_maxima"]["timeline_events"], len(writes))
+        for plan in (live, replay):
+            appended = [
+                step
+                for step in plan["steps"]
+                if step["path"].startswith("/v1/timelines/${timeline}/") and step["method"] == "POST"
+            ]
+            self.assertEqual(plan["claimed_maxima"]["timeline_events"], len(appended))
+        self.assertEqual(CLAIMED_REPLAY_EVENTS, replay["claimed_maxima"]["timeline_events"])
 
     def test_lists_and_setup_script_name_the_same_entities(self) -> None:
         script = (LISTS / "setup-store.sh").read_text()
-        for name in ("live", "deterministic"):
+        for name in LIST_NAMES:
             variables = json.loads((LISTS / f"{name}.json").read_text())["variables"]
             self.assertIn(f'actor_entity_ids = ["{variables["actor"]}"]', script)
-            self.assertIn(f'governance_record_id = "{variables["governance"]}"', script)
             self.assertIn(f'bodies = ["{variables["body"]}"]', script)
+            if "governance" in variables:
+                self.assertIn(f'governance_record_id = "{variables["governance"]}"', script)
+        for operation in ("export.create", "export.member.read", "replay.create", "replay.read"):
+            self.assertIn(f'  "{operation}",\n', script)
         subprocess.run(["bash", "-n", str(LISTS / "setup-store.sh")], check=True)
 
     def test_save_leaves_no_half_copied_store(self) -> None:
@@ -708,17 +826,30 @@ class ListTests(unittest.TestCase):
             self.assertFalse((base / "prepared.partial").exists())
 
     def test_rows_use_the_shipped_unit_and_drop_in_of_their_mode(self) -> None:
-        for name in ("live", "deterministic"):
+        for name in LIST_NAMES:
             for row, chosen in json.loads((LISTS / f"{name}.json").read_text())["rows"].items():
                 with self.subTest(list=name, row=row):
                     mode = "air-gapped" if tool.air_gapped(int(row)) else "local"
                     unit = tool.AIR_GAPPED_UNIT if mode == "air-gapped" else tool.LOCAL_UNIT
                     paths = [ROOT / path for path in chosen["drop_ins"]]
-                    self.assertEqual([drop_in(int(row))], paths)
-                    for text in (unit.read_text(), paths[0].read_text()):
+                    self.assertEqual(drop_ins(int(row)), paths)
+                    erasure, registration = (path.read_text() for path in paths)
+                    for text in (unit.read_text(), erasure, registration):
                         self.assertIn(f"--profile gateway-mode-{mode}-v1 ", text)
                         self.assertNotIn("fork-", text)
-                    self.assertIn("--require-local-erasure", paths[0].read_text())
+                    self.assertIn("--require-local-erasure", erasure)
+                    # Registration is the one change to the shipped drop-in's command.
+                    (command,) = [
+                        line for line in erasure.splitlines() if line.startswith("ExecStart=/")
+                    ]
+                    self.assertEqual(
+                        ["[Service]", "ExecStart=", f"{command} --allow-positive-registration"],
+                        [
+                            line
+                            for line in registration.splitlines()
+                            if line and not line.startswith("#")
+                        ],
+                    )
 
     def test_hard_caps_match_the_source(self) -> None:
         source = (ROOT / "crates/pos-conformance/src/shared_primitives.rs").read_text()

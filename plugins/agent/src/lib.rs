@@ -273,6 +273,10 @@ impl Driver for AgentDriver {
         self.tick = self.tick.wrapping_add(1);
         Ok(StepOutput::new(vec![draft]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[cfg(test)]

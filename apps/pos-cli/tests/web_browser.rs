@@ -22,17 +22,21 @@ pub mod clean_room;
 #[path = "web_client/comparison.rs"]
 pub mod comparison;
 #[path = "web_client/failures.rs"]
-mod failures;
+pub mod failures;
 #[path = "web_client/journey.rs"]
-mod journey;
+pub mod journey;
 #[path = "web_client/keyed_client.rs"]
 mod keyed_client;
 #[path = "web_client/late.rs"]
 mod late;
 #[path = "web_client/launch_path.rs"]
 pub mod launch_path;
+#[path = "web_client/replay.rs"]
+pub mod replay;
 #[path = "web_client/rules.rs"]
 pub mod rules;
+#[path = "web_client/saved_export.rs"]
+mod saved_export;
 #[path = "web_client/sources.rs"]
 mod sources;
 #[path = "web_client/starter_worlds.rs"]

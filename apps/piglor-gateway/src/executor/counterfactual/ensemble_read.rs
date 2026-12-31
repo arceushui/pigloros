@@ -167,9 +167,7 @@ impl<'a> MemberFoldV1<'a> {
                 return Err(ReadStopV1::Inconsistent);
             }
             self.last_seq = seq;
-            if seq > self.ticks.first_tick_head
-                && event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1
-            {
+            if event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1 {
                 self.checkpoints.push(seq);
             }
             if self.entities.contains(&event.entity) {
@@ -191,7 +189,9 @@ impl<'a> MemberFoldV1<'a> {
             .len()
             .checked_sub(2)
             .and_then(|index| self.checkpoints.get(index).copied())
-            .unwrap_or(self.ticks.first_tick_head)
+            .unwrap_or_default()
+            // With fewer than two later checkpoints, the first Tick's end.
+            .max(self.ticks.first_tick_head)
     }
 
     fn values(&self) -> Vec<MeasureValueV1> {

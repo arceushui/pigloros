@@ -742,6 +742,10 @@ impl Driver for FixtureDriver {
     fn name(&self) -> &'static str {
         "output-admission-fixture-driver"
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct FullBudgetDriver;
@@ -765,6 +769,10 @@ impl Driver for FullBudgetDriver {
     fn tick_interval(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(1)
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct RejectingDriver;
@@ -783,6 +791,10 @@ impl Driver for RejectingDriver {
 
     fn name(&self) -> &'static str {
         "output-admission-rejecting-driver"
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -803,6 +815,10 @@ impl Driver for CadencedFixtureDriver {
 
     fn tick_interval(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(100)
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -827,6 +843,10 @@ impl Driver for RejectOnceDriver {
 
     fn name(&self) -> &'static str {
         "output-admission-reject-once-driver"
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -1295,6 +1315,10 @@ impl Driver for SizedPayloadDriver {
     fn name(&self) -> &'static str {
         "output-admission-sized-payload-driver"
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn declared_event_limit(source: &FixtureBinding, event_type: &str) -> Result<u32, Box<dyn Error>> {
@@ -1438,6 +1462,10 @@ impl Driver for MixedBatchDriver {
 
     fn name(&self) -> &'static str {
         "output-admission-mixed-batch-driver"
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

@@ -4,10 +4,12 @@ use pos_conformance::ReplayClaimV1;
 use pos_core::counterfactual_store::test_fixtures::{facts, frontier_frame};
 use pos_core::{
     CanonicalBytes, CounterfactualFactsV1, CounterfactualInvalidationOutcomeV1, EntityId,
-    ErasureRecoveryLimitsV1, EventDraft, EventId, Kind, RecomputationFrontierBytesV1, Timeline,
+    ErasureRecoveryLimitsV1, EventDraft, EventId, Hash, Kind, PluginId,
+    RecomputationFrontierBytesV1, Timeline,
 };
 use pos_runtime::{
-    ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, RegisteredEventSchema,
+    ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, ModelClosureV1,
+    RegisteredEventSchema, RegisteredModel,
 };
 use pos_store::StoreConfig;
 use ulid::Ulid;
@@ -79,6 +81,7 @@ pub fn composition(schema: Option<&str>) -> PluginComposition {
     PluginComposition {
         plugins: Vec::new(),
         schemas: schema.into_iter().map(registered).collect(),
+        models: Vec::new(),
     }
 }
 
@@ -87,6 +90,7 @@ fn inputs(fixture: &Fixture) -> PreForkInputsV1 {
         admission: admission_of(installed(&fixture.sources), "price"),
         installed: composition(None),
         built: composition(None),
+        models_admitted: true,
     }
 }
 
@@ -219,6 +223,29 @@ fn a_structural_composition_that_differs_is_incompatible() {
     let fixture = fork_claim();
     let given = PreForkInputsV1 {
         built: composition(Some("world.observed")),
+        ..inputs(&fixture)
+    };
+    assert_refused(fixture, given, INCOMPATIBLE);
+}
+
+#[test]
+fn a_model_that_differs_is_incompatible() {
+    let fixture = fork_claim();
+    let mut given = inputs(&fixture);
+    given.built.models.push(RegisteredModel {
+        plugin_id: PluginId::new(),
+        closure: ModelClosureV1::Hosted {
+            hmc1: Hash::from_bytes([1; 32]),
+        },
+    });
+    assert_refused(fixture, given, INCOMPATIBLE);
+}
+
+#[test]
+fn a_model_the_profile_does_not_admit_is_incompatible() {
+    let fixture = fork_claim();
+    let given = PreForkInputsV1 {
+        models_admitted: false,
         ..inputs(&fixture)
     };
     assert_refused(fixture, given, INCOMPATIBLE);
@@ -585,6 +612,14 @@ fn a_resumed_member_still_has_its_pre_fork_check() {
     };
     let mut timelines = CounterfactualTimelinesV1::default();
     let answer = structural.resume_with(&mut timelines, given);
+    assert_eq!(answer, Err(PROFILE_CHANGED));
+
+    let mut unadmitted = Resumable::changed(|_| {});
+    let given = PreForkInputsV1 {
+        models_admitted: false,
+        ..inputs(&unadmitted.fixture)
+    };
+    let answer = unadmitted.resume_with(&mut timelines, given);
     assert_eq!(answer, Err(PROFILE_CHANGED));
 
     let mut differing = Resumable::changed(|_| {});

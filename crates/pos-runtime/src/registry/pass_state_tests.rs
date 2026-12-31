@@ -67,6 +67,10 @@ impl Driver for Probe {
             .extend(events.iter().map(|event| event.seq.as_u64()));
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 pub(super) fn probe(name: &'static str, marker: u64, types: &[&str]) -> (Probe, Seen) {
@@ -443,6 +447,10 @@ impl Driver for EphemeralEmitter {
         };
         Ok(StepOutput::declared(Vec::new(), vec![output]))
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -710,6 +718,10 @@ impl Driver for PrefixReader {
         let verified = observations.verified_prefix_events().unwrap_or_default();
         log_seqs(&self.verified, verified);
         Ok(StepOutput::empty())
+    }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
     }
 }
 

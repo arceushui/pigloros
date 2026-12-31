@@ -142,6 +142,10 @@ impl Driver for ForeignDriver {
     ) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct ChangedFactory;

@@ -30,7 +30,7 @@ use pos_core::{
     event::{CanonicalBytes, EventDraft, Kind},
     ids::{EntityId, PluginId, TimelineId},
     plugin::{Capability, Plugin},
-    ErasureContainmentGateV1, Event, Reducer, State,
+    ErasureContainmentGateV1, Event, Hash, Reducer, State,
 };
 use pos_experiment::profile_recomputation::{
     execute_cross_profile_conformance_v1, execute_profile_recomputation_v1,
@@ -44,7 +44,7 @@ use pos_experiment::profile_recomputation::{
 use pos_experiment::{Experiment, ExperimentConfig, ExperimentError, StopCondition};
 use pos_runtime::{
     Driver, HumanActionAdmissionErrorV1, ManifestRegistrationErrorV1, ManifestRosterBuildErrorV1,
-    ManifestSlotV1, ObservationView, RuntimeError, StepOutput,
+    ManifestSlotV1, ModelClosureV1, ObservationView, RuntimeError, StepOutput,
 };
 use pos_state::ProjectionRegistry;
 use pos_store::StoreConfig;
@@ -130,6 +130,7 @@ struct Subject {
     operational: Operational,
     refused_profile: Option<&'static str>,
     behaviour: Behaviour,
+    model: Option<ModelClosureV1>,
 }
 
 impl Subject {
@@ -141,6 +142,7 @@ impl Subject {
             operational: Operational::new(1_000, 0),
             refused_profile: None,
             behaviour: Behaviour::Faithful,
+            model: None,
         }
     }
 
@@ -180,6 +182,7 @@ impl RecomputationSubjectV1 for Subject {
             entity: self.entity,
             tick: 0,
             operational: self.operational.clone(),
+            model: self.model,
         });
         match self.behaviour {
             Behaviour::Faithful => experiment.register_generated(&plugin, None, Some(driver)),
@@ -248,6 +251,7 @@ struct ScriptDriver {
     entity: EntityId,
     tick: u8,
     operational: Operational,
+    model: Option<ModelClosureV1>,
 }
 
 impl ScriptDriver {
@@ -265,6 +269,11 @@ impl ScriptDriver {
 }
 
 impl Driver for ScriptDriver {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<ModelClosureV1> {
+        self.model
+    }
+
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn name(&self) -> &'static str {
         PLUGIN_NAME
@@ -1058,6 +1067,38 @@ fn an_incompatible_profile_is_refused() -> TestResult {
     let outcome = run_cross(&local, &air_gapped, networked.closure(2), &expected)?;
     assert_exact(&outcome.local, &expected)?;
     assert_refused(&outcome.air_gapped, INCOMPATIBLE, Some("execution_profile"));
+    Ok(())
+}
+
+#[test]
+fn a_model_the_profile_does_not_admit_is_an_incompatible_profile() -> TestResult {
+    let expected = expected(&[1, 2], None)?;
+    let local = ModelClosureV1::Local {
+        mac1: Hash::from_bytes([0x11; 32]),
+        mee1: Hash::from_bytes([0x22; 32]),
+    };
+    let hosted = ModelClosureV1::Hosted {
+        hmc1: Hash::from_bytes([0x33; 32]),
+    };
+    let unnamed = Fixture::recomputation()?;
+    let named = Fixture::recomputation()?.with_profile(|profile| {
+        let rule = format!("model-execution-environment-v1:{}", "22".repeat(32));
+        profile.architecture_rules.push(rule);
+    })?;
+    let subject = |model| Subject {
+        model: Some(model),
+        ..Subject::new(Script::Count)
+    };
+    let recompute = |fixture: &Fixture, model| {
+        let subject = subject(model);
+        run(fixture, subject.closure(2), &expected, StoreConfig::Memory)
+    };
+
+    assert_exact(&recompute(&named, local)?, &expected)?;
+    for (fixture, model) in [(&unnamed, local), (&named, hosted)] {
+        let outcome = recompute(fixture, model)?;
+        assert_refused(&outcome, INCOMPATIBLE, Some("execution_profile"));
+    }
     Ok(())
 }
 

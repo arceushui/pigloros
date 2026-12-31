@@ -33,6 +33,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # A host installs one of the two shipped serve units, both under this name.
 SERVICE = "piglor-gateway.service"
+# Refers to the service during a run: systemd unloads a stopped unit that nothing
+# refers to, and forgets how it exited.
+HOLDER = "epf1-budget-holder.service"
 LOCAL_UNIT = ROOT / "deploy/systemd" / SERVICE
 AIR_GAPPED_UNIT = ROOT / "deploy/systemd/air-gapped" / SERVICE
 STORE_DIRECTORY = Path("/var/lib/pigloros")
@@ -103,6 +106,9 @@ class Host:
         return subprocess.run(
             ["systemctl", *arguments], check=True, capture_output=True, text=True
         ).stdout
+
+    def systemd_run(self, *arguments: str) -> None:
+        subprocess.run(["systemd-run", *arguments], check=True, capture_output=True, text=True)
 
     def properties(self, *names: str) -> dict[str, str]:
         output = self.systemctl("show", SERVICE, f"--property={','.join(names)}")
@@ -330,6 +336,30 @@ class Service:
         return int(found.group(1)) * 1024
 
 
+def release(host: Host) -> None:
+    # systemctl fails when there is no holder to stop.
+    with contextlib.suppress(subprocess.CalledProcessError):
+        host.systemctl("stop", HOLDER)
+
+
+@contextlib.contextmanager
+def held(host: Host):
+    """Keep the service loaded with a unit of its own cgroup that is ordered after it."""
+    release(host)  # An interrupted earlier run may have left one.
+    host.systemd_run(
+        "--quiet",
+        "--collect",
+        f"--unit={HOLDER}",
+        f"--property=After={SERVICE}",
+        "sleep",
+        "infinity",
+    )
+    try:
+        yield
+    finally:
+        release(host)
+
+
 def stop(host: Host) -> None:
     """Stop the service and require an exit with status 0."""
     host.systemctl("stop", SERVICE)
@@ -480,6 +510,12 @@ class Workload:
         if members != claimed:
             raise RunFailed(f"the ensemble has {members} members, not the claimed {claimed}")
 
+    def check_claimed_timeline(self, timeline: str) -> None:
+        claimed = self.plan.get("claimed_maxima", {}).get("timeline_events")
+        events = self.replay_entries[timeline]
+        if events != claimed:
+            raise RunFailed(f"the replayed Timeline has {events} Events, not the claimed {claimed}")
+
     def read(self, step: dict, document: dict) -> None:
         if step.get("ticks") == "ensemble":
             self.check_claimed_forks(document)
@@ -498,6 +534,7 @@ class Workload:
             timeline = substitute(step["replayed_timeline"], self.variables)
             if timeline not in self.replay_entries:
                 raise RunFailed(f"{step['id']}: the EXP1 member has no Timeline {timeline}")
+            self.check_claimed_timeline(timeline)
             self.folded += self.replay_entries[timeline]
 
     def counts(self, row: int) -> dict[str, int | None]:
@@ -562,18 +599,19 @@ def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> N
         raise RunFailed("the restored store differs from the prepared store")
     service = workload = None
     try:
-        host.systemctl("start", SERVICE)
-        service = Service(host, namespaced=air_gapped(row))
-        record["identity"]["binary_sha256"] = digest(host.proc / str(service.pid) / "exe")
-        workload = Workload(plan, row, service)
-        service.await_health(workload.timeout, workload.interval)
-        service.check()
-        workload.run()
-        values.update(workload.values(row))
-        check_swap_off(host)
-        values["memory_bytes"] = service.peak_memory()
-        service.check()
-        stop(host)
+        with held(host):
+            host.systemctl("start", SERVICE)
+            service = Service(host, namespaced=air_gapped(row))
+            record["identity"]["binary_sha256"] = digest(host.proc / str(service.pid) / "exe")
+            workload = Workload(plan, row, service)
+            service.await_health(workload.timeout, workload.interval)
+            service.check()
+            workload.run()
+            values.update(workload.values(row))
+            check_swap_off(host)
+            values["memory_bytes"] = service.peak_memory()
+            service.check()
+            stop(host)
         values["storage_bytes"] = tree_size(host.store)
         read_database(values, host.store, prepared)
     except Exception:
