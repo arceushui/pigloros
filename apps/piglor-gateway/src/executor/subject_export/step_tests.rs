@@ -14,6 +14,7 @@ use super::tests::{
     reopened_export_host, rotate_export_binding_elsewhere, sqlite_export_host,
     sqlite_geographic_host, stored_revision, MustV1, BOTH, EVENTS, PRINCIPAL, REVISIONS_ONLY,
 };
+use super::volume::{ExportAddedV1, ExportVolumeV1};
 use super::*;
 use crate::executor::decision_preview::tests::erase;
 
@@ -87,7 +88,10 @@ fn finish(
     admission: &ExportAdmissionV1,
     mut new: NewExportV1,
 ) -> ExportResult<AdmittedExportV1> {
-    while !new.build.step(host)? {}
+    while !new.build.step(host)? {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
     finish_new_export(host, commit, admission, new, Instant::now())
 }
 
@@ -342,10 +346,25 @@ fn large_member(last: usize) -> (StageV1, ExportResult<AdmittedExportV1>) {
     (stage, admitted)
 }
 
-/// A member of exactly 8 MiB is built and read back by both reads, and one
-/// byte more is refused.
+/// The rows and first local sequence of the `events` part at `index`.
+fn part_of(stage: &mut StageV1, export_id: EventId, index: u64) -> (u64, usize) {
+    let bytes = export_ok(member_bytes_of(
+        &mut stage.host,
+        stage.actor,
+        export_id,
+        index,
+    ))
+    .must();
+    let member = decode_export_events_member_v1(&bytes, stage.actor)
+        .map_err(|error| error.to_string())
+        .must();
+    (member.first_local_seq, member.rows.len())
+}
+
+/// A part of exactly 8 MiB is built and read back by both reads, and one byte
+/// more ends the part before the last row.
 #[test]
-fn a_member_of_exactly_8_mib_is_read_back_and_one_byte_more_is_refused() {
+fn a_part_of_exactly_8_mib_is_read_back_and_one_byte_more_splits_it() {
     let (mut probed, admitted) = large_member(200_000);
     let export_id = export_ok(admitted).must().export_id;
     let measured = member_bytes_of(&mut probed.host, probed.actor, export_id, 1);
@@ -353,7 +372,9 @@ fn a_member_of_exactly_8_mib_is_read_back_and_one_byte_more_is_refused() {
     drop(probed);
 
     let (mut exact, admitted) = large_member(last);
-    let export_id = export_ok(admitted).must().export_id;
+    let admitted = export_ok(admitted).must();
+    assert!(admitted.claim.timelines[0].later_parts.is_empty());
+    let export_id = admitted.export_id;
     let page = export_ok(read_export_page(
         &mut exact.host,
         exact.actor,
@@ -374,11 +395,12 @@ fn a_member_of_exactly_8_mib_is_read_back_and_one_byte_more_is_refused() {
     assert_eq!(content.digest, pos_runtime::export_member_digest_v1(&bytes));
     drop(exact);
 
-    let (_, over) = large_member(last + 1);
-    assert_eq!(
-        refusal_text(over),
-        "Gateway(ExportBuildTooLarge { maximum: 8388608 })"
-    );
+    let (mut over, admitted) = large_member(last + 1);
+    let admitted = export_ok(admitted).must();
+    assert_eq!(admitted.claim.timelines[0].later_parts, [35]);
+    assert_eq!(admitted.claim.series.next, None);
+    assert_eq!(part_of(&mut over, admitted.export_id, 1), (1, 34));
+    assert_eq!(part_of(&mut over, admitted.export_id, 2), (35, 1));
 }
 
 /// The answer of a build that `change` reaches after `steps` of its build
@@ -535,15 +557,15 @@ fn a_stale_mode_binding_at_the_final_step_appends_nothing() {
 }
 
 /// A refusal that comes from content is answered only for rows that did not
-/// change.
+/// change. A bound too small for one row is such a refusal.
 #[test]
-fn a_size_refusal_of_a_build_with_a_changed_row_is_the_retryable_failure() {
+fn a_content_refusal_of_a_build_with_a_changed_row_is_the_retryable_failure() {
     let small = export_admission_of(ExportLimitsV1 {
         bytes: 1,
         ..ExportLimitsV1::SERVED
     });
     for (change, expected) in [
-        (None, "Gateway(ExportBuildTooLarge { maximum: 1 })"),
+        (None, "Internal"),
         (Some(ChangeV1::EraseRevision), CHANGED),
     ] {
         let mut stage = stage(false, 1);
@@ -556,10 +578,10 @@ fn a_size_refusal_of_a_build_with_a_changed_row_is_the_retryable_failure() {
     }
 }
 
-/// The page and the member of an export are refused one byte under what they
-/// need of each byte limit.
+/// A read has no volume, so it is refused one byte under its read total and
+/// not under the byte total of a volume.
 #[test]
-fn a_read_and_a_member_read_are_refused_one_byte_under_each_limit() {
+fn a_read_and_a_member_read_are_refused_only_past_the_read_total() {
     let mut host = export_host();
     let actor = EntityId::new();
     owned_root(&mut host, actor, 2);
@@ -590,7 +612,7 @@ fn a_read_and_a_member_read_are_refused_one_byte_under_each_limit() {
                 bytes: size - 1,
                 ..served
             },
-            "Internal",
+            "",
         ),
         (
             ExportLimitsV1 {
@@ -627,24 +649,46 @@ fn a_read_and_a_member_read_are_refused_one_byte_under_each_limit() {
     }
 }
 
+/// A volume takes a member that reaches each of its bounds, and none that
+/// passes one; an epoch it holds is not counted again.
 #[test]
-fn a_member_and_the_total_are_refused_only_past_their_limits() {
+fn a_volume_admits_a_member_up_to_each_of_its_bounds() {
     let limits = ExportLimitsV1 {
-        bytes: 3,
+        data_members: 2,
+        bytes: 10,
+        read_bytes: 20,
+        mode_profiles: 1,
         ..ExportLimitsV1::SERVED
     };
-    assert_eq!(build::export_size_check(1, 2, &limits), Ok(()));
-    assert_eq!(
-        build::export_size_check(2, 2, &limits),
-        Err(ExportBuildErrorV1::TooLarge { maximum: 3 })
-    );
-    let whole = ExportLimitsV1::SERVED;
-    let member = MAX_EXPORT_MEMBER_BYTES_V1;
-    assert_eq!(build::export_size_check(0, member, &whole), Ok(()));
-    assert_eq!(
-        build::export_size_check(0, member + 1, &whole),
-        Err(ExportBuildErrorV1::TooLarge { maximum: 8_388_608 })
-    );
+    let held = NonZeroU64::MIN;
+    let mut volume = ExportVolumeV1::default();
+    volume.read = 5;
+    let exact = ExportAddedV1 {
+        members: 2,
+        total: 10,
+        cost: 15,
+        epoch: Some(held),
+    };
+    assert!(volume.admits(exact, &limits));
+    for past in [
+        ExportAddedV1 { members: 3, ..exact },
+        ExportAddedV1 { total: 11, ..exact },
+        ExportAddedV1 { cost: 16, ..exact },
+    ] {
+        assert!(!volume.admits(past, &limits), "{past:?}");
+    }
+    volume.epochs.insert(held);
+    assert!(volume.admits(exact, &limits));
+    let other = ExportAddedV1 {
+        epoch: Some(held.saturating_add(1)),
+        ..exact
+    };
+    assert!(!volume.admits(other, &limits));
+    let none = ExportAddedV1 {
+        epoch: None,
+        ..exact
+    };
+    assert!(volume.admits(none, &limits));
 }
 
 #[cfg(target_os = "linux")]
@@ -659,11 +703,11 @@ mod linux {
     use pos_conformance::{draft_execution_profile_bytes_v1, ExportTimelineFoldV1};
     use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1, Seq, TimelineMeta};
     use pos_runtime::{
-        decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
+        decode_export_claim_v3, decode_export_manifest_v3, decode_export_replay_records_v1,
         decode_export_revision_member_v1, encode_export_ensemble_member_v1,
         encode_export_events_member_v1, encode_export_revision_member_v1,
         export_ensemble_rows_from_v1, export_event_rows_v1, export_logical_history_v1,
-        export_manifest_digest_v2, export_member_digest_v1, export_member_ref_v1,
+        export_manifest_digest_v3, export_member_digest_v1, export_member_ref_v1,
         ExportEnsembleMemberV1, ExportEventsMemberV1, ExportForkPointV1, ExportMemberContentV1,
         ExportReadBudgetV1, ExportReplayReleaseV1, ExportSealResultV1, ExportSkipReasonV1,
         ExportSkippedTimelineV1,
@@ -967,8 +1011,8 @@ mod linux {
         }
     }
 
-    /// Every end of a build releases what it held: success, the quota, a size
-    /// refusal, the deadline and a build that is no longer wanted.
+    /// Every end of a build releases what it held: success, the quota, a
+    /// content refusal, the deadline and a build that is no longer wanted.
     #[test]
     fn every_end_of_a_build_releases_its_holds() {
         let mut stage = stage(false, LARGE);
@@ -995,10 +1039,10 @@ mod linux {
         export_ok(refusing.build.step(&mut stage.host)).must();
         drop(refusing);
         assert!(!held(&stage));
-        let mut too_large = pinned(&mut stage.host, &third, &small);
-        let refused = too_large.build.step(&mut stage.host);
-        assert!(refusal_text(refused).starts_with("Gateway(ExportBuildTooLarge"));
-        drop(too_large);
+        let mut refusing = pinned(&mut stage.host, &third, &small);
+        let refused = refusing.build.step(&mut stage.host);
+        assert_eq!(refusal_text(refused), "Internal");
+        drop(refusing);
         assert!(!held(&stage));
         let mut late = pinned(&mut stage.host, &third, &served());
         late.build.expire_for_test();
@@ -1022,7 +1066,10 @@ mod linux {
             ..sealing()
         };
         let mut new = pinned(&mut stage.host, &commit, &admission);
-        while !export_ok(new.build.step(&mut stage.host)).must() {}
+        while !export_ok(new.build.step(&mut stage.host)).must() {
+            new.build.hash_parts();
+        }
+        new.build.hash_parts();
         let new = export_ok(folded_new(&mut stage.host, new)).must();
         let admitted = export_ok(finish_new_export(
             &mut stage.host,
@@ -1162,6 +1209,8 @@ mod linux {
                 parent,
                 fork_seq: fork_seq.as_u64(),
             }),
+            local_head,
+            first_local_seq: 1,
             rows: export_event_rows_v1(&own, local_head, actor).must(),
         };
         let bytes = encode_export_events_member_v1(&member, actor).must();
@@ -1202,6 +1251,8 @@ mod linux {
         let rows = export_ensemble_rows_from_v1(&own, 1, &export_disclosed_record).must();
         let member = ExportEnsembleMemberV1 {
             timeline_id: root,
+            local_head,
+            first_local_seq: 1,
             rows,
         };
         encode_export_ensemble_member_v1(&member, actor).must()
@@ -1245,7 +1296,7 @@ mod linux {
         actor: EntityId,
     ) -> Vec<ExportSealResultV1> {
         let claim = exports_events(host).must();
-        let seal_id = decode_export_claim_v2(claim[0].payload.as_slice(), &is_export_results_root)
+        let seal_id = decode_export_claim_v3(claim[0].payload.as_slice(), &is_export_results_root)
             .must()
             .seal_id
             .ok_or("a sealed export")
@@ -1308,7 +1359,7 @@ mod linux {
             let mut expected = Vec::new();
             let mut members = Vec::new();
             for (timeline, local_head) in [(root, head), (fork, head - 1)] {
-                let source = ExportDataSourceV1::Timeline(timeline);
+                let source = ExportDataSourceV1::Timeline(timeline, 1);
                 let stepped = member_of(&mut host, actor, listed, source);
                 let (bytes, sealed) = whole_timeline(&mut host, actor, (timeline, local_head));
                 assert_eq!(stepped, bytes);
@@ -1318,7 +1369,7 @@ mod linux {
             expected.sort_by_key(|result| result.timeline_id);
             assert_eq!(sealed_results(&mut host, actor), expected);
 
-            let source = ExportDataSourceV1::Ensemble(results);
+            let source = ExportDataSourceV1::Ensemble(results, 1);
             let stepped = member_of(&mut host, actor, listed, source);
             let whole = whole_ensemble(&mut host, actor, (results, local_head));
             assert_eq!(stepped, whole);
@@ -1341,7 +1392,7 @@ mod linux {
     fn require_claim(
         host: &mut ErasureExecutionHostV1,
         commit: &ExportCommitV1,
-        claim: &ExportClaimV1,
+        claim: &ExportClaimV3,
         cut: [(TimelineId, u64); 3],
     ) {
         let current = export_ok(export_binding_digest(host.gateway_mode_binding())).must();
@@ -1366,8 +1417,8 @@ mod linux {
     ) {
         let (actor, export_id) = (page.claim.actor_entity_id, page.export_id);
         let bytes = export_ok(member_bytes_of(host, actor, export_id, 0)).must();
-        assert_eq!(page.manifest.digest, export_manifest_digest_v2(&bytes));
-        let manifest = decode_export_manifest_v2(&bytes)
+        assert_eq!(page.manifest.digest, export_manifest_digest_v3(&bytes));
+        let manifest = decode_export_manifest_v3(&bytes)
             .map_err(|error| error.to_string())
             .must();
         assert_eq!(manifest.export_id, export_id);
@@ -1458,8 +1509,11 @@ mod linux {
             ..sealing()
         };
         let mut new = pinned(&mut stage.host, &commit, &admission);
-        while !new.build.step(&mut stage.host)? {}
-        let mut fold = plan_export_fold(&mut new.build)?;
+        while !new.build.step(&mut stage.host)? {
+            new.build.hash_parts();
+        }
+        new.build.hash_parts();
+        let mut fold = plan_export_fold(&mut new)?;
         let steps = fold_with(&mut stage.host, &mut fold, before)?;
         new.folded = Some(fold.into_folded());
         before(&mut stage.host, None);

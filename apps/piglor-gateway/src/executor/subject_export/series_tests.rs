@@ -1,0 +1,693 @@
+//! A large export made as parts of Timelines and volumes of a series.
+
+use std::time::Instant;
+
+use pos_core::{EntityId, EventId, GatewayRevisionKindV1, Seq, TimelineId};
+use pos_runtime::{
+    decode_export_ensemble_member_v1, decode_export_events_member_v1,
+    export_successor_correlation_v1, ExportPartPositionV1, ExportPositionV1, ExportSeriesV1,
+    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1, SUBJECT_EXPORT_VOLUME_EVENT_TYPE_V1,
+};
+use ulid::Ulid;
+
+use super::tests::{
+    admit_export, append_export_event, export_admission_of, export_host, export_ok, exports_events,
+    fresh_export_commit, member_bytes_of, migrate_export_host, owned_root, pinned_export_timeline,
+    read_export_page, recorded_results_root, refusal_text, seed_records, sqlite_export_host,
+    stored_revision, MustV1, BOTH, EVENTS, REVISIONS_ONLY,
+};
+use super::*;
+use crate::host_timelines::actor_results_root;
+
+/// The read bytes of an Event of one byte of payload: the payload, the type
+/// `note` and 64.
+const ONE_EVENT: u64 = 69;
+
+/// The served limits with each part read from at most two small Events.
+const TWO_EVENT_PARTS: ExportLimitsV1 = ExportLimitsV1 {
+    part_read_bytes: 2 * ONE_EVENT,
+    ..ExportLimitsV1::SERVED
+};
+
+/// The served limits with each volume of one data member.
+const ONE_MEMBER: ExportLimitsV1 = ExportLimitsV1 {
+    data_members: 1,
+    ..ExportLimitsV1::SERVED
+};
+
+/// One `events` member: its Timeline, first sequence, head, rows and bytes.
+type PartV1 = (TimelineId, u64, u64, usize, usize);
+
+/// A root of `actor` with `events` Events, whose ID is `id`.
+fn root_at(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    id: u128,
+    events: u8,
+) -> TimelineId {
+    let root = host
+        .command_sender()
+        .must()
+        .create_owned_root_with_id(TimelineId::from_ulid(Ulid(id)), "t", actor)
+        .must()
+        .id();
+    for byte in 0..events {
+        append_export_event(host, root, actor, "note", vec![byte]);
+    }
+    root
+}
+
+/// The request of `actor` under `key` that continues `previous`.
+fn follow_on(
+    actor: EntityId,
+    key: &str,
+    include: ExportIncludeV1,
+    previous: EventId,
+) -> ExportCommitV1 {
+    ExportCommitV1 {
+        continue_from: Some(previous),
+        ..fresh_export_commit(actor, key, include)
+    }
+}
+
+/// The export `commit` admits under `limits`.
+fn admitted(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    limits: ExportLimitsV1,
+) -> AdmittedExportV1 {
+    export_ok(admit_export(host, commit, &export_admission_of(limits))).must()
+}
+
+/// The `events` members of the export, in member order.
+fn parts(host: &mut ErasureExecutionHostV1, actor: EntityId, export_id: EventId) -> Vec<PartV1> {
+    let page = export_ok(read_export_page(host, actor, export_id, None)).must();
+    (1..page.member_count)
+        .map(|index| {
+            let bytes = export_ok(member_bytes_of(host, actor, export_id, index)).must();
+            let member = decode_export_events_member_v1(&bytes, actor)
+                .map_err(|error| error.to_string())
+                .must();
+            (
+                member.timeline_id,
+                member.first_local_seq,
+                member.local_head,
+                member.rows.len(),
+                bytes.len(),
+            )
+        })
+        .collect()
+}
+
+/// `parts` without their byte lengths.
+fn rows(parts: &[PartV1]) -> Vec<(TimelineId, u64, u64, usize)> {
+    parts
+        .iter()
+        .map(|&(timeline, first, head, rows, _)| (timeline, first, head, rows))
+        .collect()
+}
+
+/// The position of the part of `timeline_id` that starts at `first`.
+const fn position(
+    timeline_id: TimelineId,
+    first_local_seq: u64,
+    local_head: Option<u64>,
+) -> ExportPositionV1 {
+    ExportPositionV1::Timeline(ExportPartPositionV1 {
+        timeline_id,
+        first_local_seq,
+        local_head,
+    })
+}
+
+/// A Timeline is split at the read bytes and at the encoded bytes of a part,
+/// each part reaching its bound exactly, and the parts hold the rows 1 to the
+/// head in order, on both stores.
+#[test]
+fn a_timeline_is_split_at_each_bound_of_a_part_on_both_stores() {
+    for sqlite in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let mut host = if sqlite {
+            sqlite_export_host(&directory)
+        } else {
+            export_host()
+        };
+        let actor = EntityId::new();
+        let root = owned_root(&mut host, actor, 6);
+        let pairs = [(root, 1, 6, 2), (root, 3, 6, 2), (root, 5, 6, 2)];
+        let single: Vec<_> = (1..=6).map(|first| (root, first, 6, 1)).collect();
+
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let exact = admitted(&mut host, &commit, TWO_EVENT_PARTS);
+        assert_eq!(exact.claim.timelines[0].later_parts, [3, 5]);
+        assert_eq!(exact.claim.series.next, None);
+        let split = parts(&mut host, actor, exact.export_id);
+        assert_eq!(rows(&split), pairs);
+        let two_rows = split[0].4;
+
+        let under = ExportLimitsV1 {
+            part_read_bytes: 2 * ONE_EVENT - 1,
+            ..ExportLimitsV1::SERVED
+        };
+        let commit = fresh_export_commit(actor, "k-2", EVENTS);
+        let under = admitted(&mut host, &commit, under);
+        assert_eq!(rows(&parts(&mut host, actor, under.export_id)), single);
+
+        for (key, part_bytes, expected) in [
+            ("k-3", two_rows, pairs.to_vec()),
+            ("k-4", two_rows - 1, single),
+        ] {
+            let limits = ExportLimitsV1 {
+                part_bytes,
+                ..ExportLimitsV1::SERVED
+            };
+            let commit = fresh_export_commit(actor, key, EVENTS);
+            let export = admitted(&mut host, &commit, limits);
+            let split = parts(&mut host, actor, export.export_id);
+            assert_eq!(rows(&split), expected, "{key}");
+            assert!(split.iter().all(|part| part.4 <= part_bytes), "{key}");
+        }
+    }
+}
+
+/// The bytes of a part are counted across the read calls that fill it.
+#[test]
+fn a_part_that_spans_read_calls_is_split_at_its_bound() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 0);
+    for byte in [1; 600] {
+        append_export_event(&mut host, root, actor, "note", vec![byte]);
+    }
+    let limits = ExportLimitsV1 {
+        part_read_bytes: 300 * ONE_EVENT,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let export = admitted(&mut host, &commit, limits);
+    assert_eq!(export.claim.timelines[0].later_parts, [301]);
+    assert_eq!(
+        rows(&parts(&mut host, actor, export.export_id)),
+        [(root, 1, 600, 300), (root, 301, 600, 300)]
+    );
+}
+
+/// The results root is split like any other Timeline, and a volume cuts it
+/// between two of its parts.
+#[test]
+fn the_results_root_is_split_into_parts_and_cut_between_them() {
+    let include = ExportIncludeV1 {
+        events: false,
+        revisions: false,
+        ensemble: true,
+    };
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = recorded_results_root(&mut host, actor);
+    for byte in [1; 6] {
+        append_export_event(&mut host, root, actor, "note", vec![byte]);
+    }
+    let limits = ExportLimitsV1 {
+        data_members: 2,
+        ..TWO_EVENT_PARTS
+    };
+    let commit = fresh_export_commit(actor, "k-1", include);
+    let first = admitted(&mut host, &commit, limits);
+    assert_eq!(first.claim.timelines[0].later_parts, [3]);
+    assert_eq!(
+        first.claim.series.next,
+        Some(ExportPositionV1::Root(ExportPartPositionV1 {
+            timeline_id: root,
+            first_local_seq: 5,
+            local_head: Some(6),
+        }))
+    );
+    let commit = follow_on(actor, "k-2", include, first.export_id);
+    let second = admitted(&mut host, &commit, limits);
+    assert_eq!(second.claim.series.next, None);
+    let bytes = export_ok(member_bytes_of(&mut host, actor, second.export_id, 1)).must();
+    let member = decode_export_ensemble_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    assert_eq!(
+        (member.first_local_seq, member.local_head, member.rows.len()),
+        (5, 6, 2)
+    );
+}
+
+/// Each bound of a volume ends it before the first Timeline that passes it,
+/// and the next volume starts there.
+#[test]
+fn each_bound_of_a_volume_ends_it_before_the_next_timeline() {
+    let mut probe = export_host();
+    let actor = EntityId::new();
+    root_at(&mut probe, actor, 1, 1);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let export = admitted(&mut probe, &commit, ExportLimitsV1::SERVED);
+    let one = parts(&mut probe, actor, export.export_id)[0].4;
+    let served = ExportLimitsV1::SERVED;
+    for limits in [
+        ExportLimitsV1 {
+            data_members: 2,
+            ..served
+        },
+        ExportLimitsV1 {
+            read_bytes: 2 * ONE_EVENT,
+            ..served
+        },
+        ExportLimitsV1 {
+            bytes: 2 * one,
+            ..served
+        },
+    ] {
+        let mut host = export_host();
+        let [a, b, c] = [1, 2, 3].map(|id| root_at(&mut host, actor, id, 1));
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let first = admitted(&mut host, &commit, limits);
+        assert_eq!(
+            first.claim.timelines,
+            [
+                pinned_export_timeline(a, 1, true),
+                pinned_export_timeline(b, 1, true)
+            ]
+        );
+        let next = position(c, 1, None);
+        assert_eq!(
+            first.claim.series,
+            ExportSeriesV1 {
+                next: Some(next),
+                ..ExportSeriesV1::first_volume(None)
+            }
+        );
+        let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+        let second = admitted(&mut host, &commit, limits);
+        assert_eq!(second.claim.timelines, [pinned_export_timeline(c, 1, true)]);
+        assert_eq!(
+            second.claim.series,
+            ExportSeriesV1 {
+                series_id: Some(first.export_id),
+                volume: 2,
+                previous_export_id: Some(first.export_id),
+                start: Some(next),
+                next: None,
+            }
+        );
+    }
+}
+
+/// An empty Timeline is a part of 46 bytes, which may pass the byte bound.
+#[test]
+fn an_empty_timeline_past_the_byte_bound_starts_the_next_volume() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let [a, b] = [1, 2].map(|id| root_at(&mut host, actor, id, 0));
+    let limits = ExportLimitsV1 {
+        bytes: 46,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, limits);
+    assert_eq!(first.claim.timelines, [pinned_export_timeline(a, 0, true)]);
+    assert_eq!(first.claim.series.next, Some(position(b, 1, None)));
+}
+
+/// A volume whose first item passes a bound is cut between two of its parts,
+/// and the next volume goes on at the next row.
+#[test]
+fn a_first_timeline_larger_than_a_volume_is_cut_between_parts() {
+    let by_read = ExportLimitsV1 {
+        read_bytes: 2 * ONE_EVENT,
+        ..ExportLimitsV1::SERVED
+    };
+    let by_members = ExportLimitsV1 {
+        data_members: 2,
+        ..TWO_EVENT_PARTS
+    };
+    for (limits, events, cut) in [(by_read, 3, 3), (by_members, 6, 5)] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        let root = owned_root(&mut host, actor, events);
+        let head = u64::from(events);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let first = admitted(&mut host, &commit, limits);
+        assert_eq!(first.claim.series.next, Some(position(root, cut, Some(head))));
+        let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+        let second = admitted(&mut host, &commit, limits);
+        assert_eq!(second.claim.series.next, None);
+        assert_eq!(second.claim.timelines[0].local_head, head);
+        let rest = parts(&mut host, actor, second.export_id);
+        let count = usize::try_from(head - cut + 1).must();
+        assert_eq!(rows(&rest), [(root, cut, head, count)]);
+    }
+}
+
+/// A later Timeline that does not fit is left out whole, with the parts built
+/// of it, though they would have fitted.
+#[test]
+fn a_later_timeline_that_does_not_fit_is_left_out_whole() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let a = root_at(&mut host, actor, 1, 1);
+    let b = root_at(&mut host, actor, 2, 6);
+    let limits = ExportLimitsV1 {
+        data_members: 3,
+        ..TWO_EVENT_PARTS
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, limits);
+    assert_eq!(first.claim.timelines, [pinned_export_timeline(a, 1, true)]);
+    assert_eq!(first.claim.series.next, Some(position(b, 1, None)));
+    let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+    let second = admitted(&mut host, &commit, limits);
+    assert_eq!(second.claim.timelines[0].later_parts, [3, 5]);
+    assert_eq!(second.claim.series.next, None);
+}
+
+/// The epochs of a Timeline that is left out are not claimed by its volume,
+/// and a volume of one epoch is cut inside the Timeline it starts with.
+#[test]
+fn the_epoch_bound_drops_a_later_timeline_and_cuts_a_first_one() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let a = root_at(&mut host, actor, 1, 1);
+    let b = root_at(&mut host, actor, 2, 1);
+    let mut host = migrate_export_host(host);
+    append_export_event(&mut host, b, actor, "note", vec![1]);
+    let limits = ExportLimitsV1 {
+        mode_profiles: 1,
+        ..ExportLimitsV1::SERVED
+    };
+    let epochs = |export: &AdmittedExportV1| -> Vec<u64> {
+        export
+            .claim
+            .produced_under_epochs
+            .iter()
+            .map(|epoch| epoch.get())
+            .collect()
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, limits);
+    assert_eq!(first.claim.timelines, [pinned_export_timeline(a, 1, true)]);
+    assert_eq!(first.claim.series.next, Some(position(b, 1, None)));
+    assert_eq!(epochs(&first), [1]);
+    let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+    let second = admitted(&mut host, &commit, limits);
+    assert_eq!(second.claim.series.next, Some(position(b, 2, Some(2))));
+    assert_eq!(epochs(&second), [1]);
+    let commit = follow_on(actor, "k-3", EVENTS, second.export_id);
+    let third = admitted(&mut host, &commit, limits);
+    assert_eq!(third.claim.series.next, None);
+    assert_eq!(epochs(&third), [2]);
+}
+
+/// A volume ends before a revision that does not fit; a first revision that
+/// does not fit is the internal-failure arm.
+#[test]
+fn a_volume_ends_before_a_revision_that_does_not_fit() {
+    let by_members = ONE_MEMBER;
+    let by_read = ExportLimitsV1 {
+        read_bytes: ONE_EVENT,
+        ..ExportLimitsV1::SERVED
+    };
+    for limits in [by_members, by_read] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        owned_root(&mut host, actor, 1);
+        stored_revision(&mut host, GatewayRevisionKindV1::Preference, actor);
+        let commit = fresh_export_commit(actor, "k-1", BOTH);
+        let first = admitted(&mut host, &commit, limits);
+        assert!(first.claim.revisions.is_empty());
+        let commit = follow_on(actor, "k-2", BOTH, first.export_id);
+        let second = admitted(&mut host, &commit, ExportLimitsV1::SERVED);
+        assert!(second.claim.timelines.is_empty());
+        let key = second.claim.revisions[0].key;
+        assert_eq!(
+            first.claim.series.next,
+            Some(ExportPositionV1::Revision(key))
+        );
+    }
+    let mut host = export_host();
+    let actor = EntityId::new();
+    stored_revision(&mut host, GatewayRevisionKindV1::Preference, actor);
+    let tiny = export_admission_of(ExportLimitsV1 {
+        bytes: 1,
+        ..ExportLimitsV1::SERVED
+    });
+    let commit = fresh_export_commit(actor, "k-1", REVISIONS_ONLY);
+    assert_eq!(
+        refusal_text(admit_export(&mut host, &commit, &tiny)),
+        "Internal"
+    );
+}
+
+/// A later volume lists from its start position: a Fork whose parent sorts
+/// before it is listed, and so is what was added after volume 1.
+#[test]
+fn a_later_volume_lists_forks_of_earlier_timelines_and_new_items() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let a = root_at(&mut host, actor, 1, 1);
+    let b = root_at(&mut host, actor, 2, 1);
+    let fork = host
+        .command_sender()
+        .must()
+        .fork_timeline(a, Seq::from_u64(1), "f")
+        .must()
+        .id();
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, ONE_MEMBER);
+    assert_eq!(first.claim.series.next, Some(position(b, 1, None)));
+    let added = root_at(&mut host, actor, 3, 1);
+    append_export_event(&mut host, a, actor, "note", vec![1]);
+    append_export_event(&mut host, b, actor, "note", vec![1]);
+    let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+    let second = admitted(&mut host, &commit, ExportLimitsV1::SERVED);
+    assert_eq!(
+        second.claim.timelines,
+        [
+            pinned_export_timeline(b, 2, true),
+            pinned_export_timeline(added, 1, true),
+            pinned_export_timeline(fork, 0, true),
+        ]
+    );
+}
+
+/// The pin step and the build steps of `commit`.
+fn built(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    admission: &ExportAdmissionV1,
+) -> NewExportV1 {
+    let pinned = export_ok(pin_new_export(host, commit, admission, Instant::now())).must();
+    let mut new = match pinned {
+        ExportPinV1::Build(new) => Some(*new),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
+    while !export_ok(new.build.step(host)).must() {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
+    new
+}
+
+/// A predecessor is checked at the pin and again at the final step, and an
+/// exact retry answers the committed volume.
+#[test]
+fn a_follow_on_is_admitted_once_for_a_volume_that_has_more() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let [_, b] = [1, 2].map(|id| root_at(&mut host, actor, id, 1));
+    let admission = export_admission_of(ONE_MEMBER);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = export_ok(admit_export(&mut host, &commit, &admission)).must();
+    let previous = first.export_id;
+    let refused = |host: &mut ErasureExecutionHostV1, commit: ExportCommitV1| {
+        refusal_text(admit_export(host, &commit, &admission))
+    };
+
+    for commit in [
+        follow_on(actor, "k-2", EVENTS, EventId::new()),
+        follow_on(EntityId::new(), "k-2", EVENTS, previous),
+        ExportCommitV1 {
+            principal_id: [9; 16],
+            ..follow_on(actor, "k-2", EVENTS, previous)
+        },
+    ] {
+        assert_eq!(refused(&mut host, commit), "NotFound");
+    }
+    let other = follow_on(actor, "k-2", BOTH, previous);
+    assert_eq!(refused(&mut host, other), "InvalidContinuation");
+
+    let kept = follow_on(actor, "k-2", EVENTS, previous);
+    let late = follow_on(actor, "k-3", EVENTS, previous);
+    let kept_new = built(&mut host, &kept, &admission);
+    let again = built(&mut host, &kept, &admission);
+    let late_new = built(&mut host, &late, &admission);
+    let now = Instant::now();
+    let second =
+        export_ok(finish_new_export(&mut host, &kept, &admission, kept_new, now)).must();
+    assert_eq!(second.claim.timelines, [pinned_export_timeline(b, 1, true)]);
+    assert_eq!(
+        export_ok(finish_new_export(&mut host, &kept, &admission, again, now)).must(),
+        second
+    );
+    let lost = finish_new_export(&mut host, &late, &admission, late_new, now);
+    assert_eq!(refusal_text(lost), "IdempotencyConflict");
+    assert_eq!(
+        export_ok(admit_export(&mut host, &kept, &admission)).must(),
+        second
+    );
+    assert_eq!(refused(&mut host, late), "IdempotencyConflict");
+
+    let past = follow_on(actor, "k-4", EVENTS, second.export_id);
+    assert_eq!(refused(&mut host, past), "InvalidContinuation");
+    let reused = fresh_export_commit(actor, "k-2", EVENTS);
+    assert_eq!(refused(&mut host, reused), "IdempotencyConflict");
+    let reused = follow_on(actor, "k-1", EVENTS, previous);
+    assert_eq!(refused(&mut host, reused), "IdempotencyConflict");
+
+    let events = exports_events(&mut host).must();
+    let types: Vec<_> = events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+            SUBJECT_EXPORT_VOLUME_EVENT_TYPE_V1
+        ]
+    );
+    assert_eq!(
+        events[1].correlation_id,
+        Some(export_successor_correlation_v1(previous))
+    );
+}
+
+/// The quota and the ceiling count series, so neither stops a later volume.
+#[test]
+fn a_later_volume_is_not_counted_against_the_quota_or_the_ceiling() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    for id in [1, 2] {
+        root_at(&mut host, actor, id, 1);
+    }
+    let limits = ExportLimitsV1 {
+        exports: 1,
+        per_minute: 1,
+        ..ONE_MEMBER
+    };
+    let admission = export_admission_of(limits);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = export_ok(admit_export(&mut host, &commit, &admission)).must();
+    let fresh = fresh_export_commit(actor, "k-2", EVENTS);
+    assert!(
+        refusal_text(admit_export(&mut host, &fresh, &admission)).starts_with("QuotaExceeded")
+    );
+    let commit = follow_on(actor, "k-3", EVENTS, first.export_id);
+    export_ok(admit_export(&mut host, &commit, &admission)).must();
+    let full = export_admission_of(limits);
+    assert_eq!(
+        refusal_text(admit_export(&mut host, &fresh, &full)),
+        "StoreFull"
+    );
+}
+
+/// A Timeline that is frozen between two volumes is listed without bytes, to
+/// the head the series reads it to.
+#[test]
+fn a_split_timeline_frozen_between_volumes_is_listed_to_its_head() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 3);
+    let limits = ExportLimitsV1 {
+        read_bytes: 2 * ONE_EVENT,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, limits);
+    host.freeze_timeline_for_test(root);
+    let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+    let second = admitted(&mut host, &commit, limits);
+    assert_eq!(
+        second.claim.timelines,
+        [pinned_export_timeline(root, 3, false)]
+    );
+    assert_eq!(second.claim.series.next, None);
+    let page = export_ok(read_export_page(&mut host, actor, second.export_id, None)).must();
+    assert_eq!(page.member_count, 2);
+    assert_eq!(page.members[1].content, None);
+}
+
+/// A freeze after creation keeps the parts of a split Timeline: their number,
+/// indexes and references.
+#[test]
+fn a_frozen_split_timeline_keeps_its_parts() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 6);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let export = admitted(&mut host, &commit, TWO_EVENT_PARTS);
+    let before = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+    host.freeze_timeline_for_test(root);
+    let after = export_ok(read_export_page(&mut host, actor, export.export_id, None)).must();
+    assert_eq!((before.member_count, after.member_count), (4, 4));
+    let listed = |page: &SubjectExportPageV1| {
+        page.members
+            .iter()
+            .map(|member| (member.index, member.member_ref))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&before), listed(&after));
+    assert!(after.members[1..]
+        .iter()
+        .all(|member| member.content.is_none()));
+}
+
+/// A results root that is no longer current when the series reaches it is
+/// listed without bytes.
+#[test]
+fn a_results_root_closed_before_its_volume_is_listed_unavailable() {
+    let include = ExportIncludeV1 {
+        events: true,
+        revisions: false,
+        ensemble: true,
+    };
+    let mut host = export_host();
+    let actor = EntityId::new();
+    host.assign_test_person_key(actor).must();
+    let root = root_at(&mut host, actor, 1, 1);
+    let old = recorded_results_root(&mut host, actor);
+    seed_records(&mut host, old);
+    let commit = fresh_export_commit(actor, "k-1", include);
+    let first = admitted(&mut host, &commit, ONE_MEMBER);
+    assert_eq!(
+        first.claim.series.next,
+        Some(ExportPositionV1::Root(ExportPartPositionV1 {
+            timeline_id: old,
+            first_local_seq: 1,
+            local_head: None,
+        }))
+    );
+    host.freeze_timeline_for_test(root);
+    host.freeze_timeline_for_test(old);
+    host.destroy_test_person_key(actor).must();
+    host.renew_test_person_key(actor).must();
+    host.command_sender()
+        .must()
+        .create_owned_root_with_id(
+            actor_results_root(actor.inner(), 2),
+            "counterfactual-results",
+            actor,
+        )
+        .must();
+    let commit = follow_on(actor, "k-2", include, first.export_id);
+    let second = admitted(&mut host, &commit, ONE_MEMBER);
+    assert_eq!(
+        second.claim.timelines,
+        [pinned_export_timeline(old, 0, false)]
+    );
+    assert_eq!(second.claim.series.next, None);
+}

@@ -8,10 +8,10 @@ use pos_core::{
     EventDraft, ExportSealErasureHostV1, Kind, Seq, TimelineMeta,
 };
 use pos_runtime::{
-    decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
-    encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
+    decode_export_claim_v3, decode_export_manifest_v3, decode_export_replay_records_v1,
+    encode_export_claim_v3, export_claim_entity_v1, export_manifest_digest_v3,
     export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
-    subject_export_claim_key_v1, ExportClaimV2, ExportExpectedFormV1, ExportReplayRecordsV1,
+    subject_export_claim_key_v1, ExportClaimV3, ExportExpectedFormV1, ExportReplayRecordsV1,
     SubjectExportClassV1, SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 
@@ -22,7 +22,7 @@ use super::super::tests::{
 };
 use super::super::{
     is_export_results_root, pin_new_export, pins::ExportRowIdV1, sign_export_page,
-    AdmittedExportV1, ExportAdmissionV1, ExportPinV1,
+    AdmittedExportV1, ExportAdmissionV1, ExportCommitV1, ExportPinV1, NewExportV1,
 };
 use super::*;
 use crate::export_signer::serve_export_signer;
@@ -64,7 +64,7 @@ fn admitted(
 /// The seal the stored claim of the one export names.
 fn named_seal(host: &mut ErasureExecutionHostV1) -> Option<[u8; 16]> {
     let events = exports_events(host).must();
-    decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
+    decode_export_claim_v3(events[0].payload.as_slice(), &is_export_results_root)
         .must()
         .seal_id
 }
@@ -128,9 +128,9 @@ fn a_sealed_export_lists_a_record_for_each_timeline_and_signs_them() {
     let manifest_bytes = export_ok(member_bytes_of(&mut host, actor, export.export_id, 0)).must();
     assert_eq!(
         page.manifest.digest,
-        export_manifest_digest_v2(&manifest_bytes)
+        export_manifest_digest_v3(&manifest_bytes)
     );
-    let manifest = decode_export_manifest_v2(&manifest_bytes).must();
+    let manifest = decode_export_manifest_v3(&manifest_bytes).must();
     let listed: Vec<_> = manifest
         .members
         .iter()
@@ -283,12 +283,32 @@ fn a_fork_folds_its_inherited_events() {
     assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
 }
 
-/// Fold every Timeline of `build` on this thread.
+/// The pinned volume of `commit`, built to its end.
+fn built_new(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    admission: &ExportAdmissionV1,
+) -> NewExportV1 {
+    let pinned = pin_new_export(host, commit, admission, Instant::now());
+    let mut new = match export_ok(pinned).must() {
+        ExportPinV1::Build(new) => Some(*new),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
+    while !export_ok(new.build.step(host)).must() {
+        new.build.hash_parts();
+    }
+    new.build.hash_parts();
+    new
+}
+
+/// Fold every Timeline of `new` on this thread.
 fn folded_of(
     host: &mut ErasureExecutionHostV1,
-    build: &mut ExportBuildV1,
+    new: &mut NewExportV1,
 ) -> ExportResult<FoldedExportV1> {
-    let mut fold = plan_export_fold(build)?;
+    let mut fold = plan_export_fold(new)?;
     loop {
         let next = fold.next_timeline()?;
         let Some(mut timeline) = next else { break };
@@ -337,25 +357,23 @@ fn a_fork_of_an_ancestor_with_a_pending_key_is_a_frozen_member() {
         }
         let commit = fresh_export_commit(actor, "k-1", EVENTS);
         let admission = sealing(ExportLimitsV1::SERVED);
-        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
-        let mut build = match export_ok(pinned).must() {
-            ExportPinV1::Build(new) => Some(new.build),
-            ExportPinV1::Retried(_) => None,
-        }
-        .ok_or("a fresh request builds")
-        .must();
-        while !export_ok(build.step(&mut host)).must() {}
-        let folded = export_ok(folded_of(&mut host, &mut build)).must();
-        let frozen = build.members().iter().any(|member| {
-            member.row.source == ExportDataSourceV1::Timeline(fork)
+        let mut new = built_new(&mut host, &commit, &admission);
+        let folded = export_ok(folded_of(&mut host, &mut new)).must();
+        let frozen = new.build.members().iter().any(|member| {
+            member.row.source == ExportDataSourceV1::Timeline(fork, 1)
                 && member.row.fact == SubjectExportMemberFactV1::TimelineFrozen
         });
+        // Another person's ancestor hides the Fork's history.
         let results: Vec<_> = folded
             .results
             .iter()
-            .map(|result| (result.timeline_id, result.event_count))
+            .map(|result| (result.timeline_id, result.event_count, result.hidden))
             .collect();
-        let expected = if pending { Vec::new() } else { vec![(fork, 1)] };
+        let expected = if pending {
+            Vec::new()
+        } else {
+            vec![(fork, 1, true)]
+        };
         assert_eq!(
             (frozen, results, folded.skipped),
             (pending, expected, Vec::new())
@@ -374,16 +392,9 @@ fn a_fork_over_an_unreadable_pinned_ancestor_is_skipped() {
     let fork = fork_at_head(&mut host, root);
     let commit = fresh_export_commit(actor, "k-1", EVENTS);
     let admission = sealing(ExportLimitsV1::SERVED);
-    let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
-    let mut build = match export_ok(pinned).must() {
-        ExportPinV1::Build(new) => Some(new.build),
-        ExportPinV1::Retried(_) => None,
-    }
-    .ok_or("a fresh request builds")
-    .must();
-    while !export_ok(build.step(&mut host)).must() {}
-    build.freeze_pinned_row(ExportRowIdV1::Timeline(root));
-    let folded = export_ok(folded_of(&mut host, &mut build)).must();
+    let mut new = built_new(&mut host, &commit, &admission);
+    new.build.freeze_pinned_row(ExportRowIdV1::Timeline(root));
+    let folded = export_ok(folded_of(&mut host, &mut new)).must();
     let mut expected = [root, fork].map(|timeline_id| ExportSkippedTimelineV1 {
         timeline_id,
         reason: ExportSkipReasonV1::AncestorUnreadable,
@@ -392,6 +403,108 @@ fn a_fork_over_an_unreadable_pinned_ancestor_is_skipped() {
     assert_eq!(
         (folded.results.len(), folded.skipped),
         (0, expected.to_vec())
+    );
+}
+
+/// The volume that follows `previous`, sealed under `limits`.
+fn next_volume(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    (key, previous): (&str, EventId),
+    limits: ExportLimitsV1,
+) -> AdmittedExportV1 {
+    let commit = ExportCommitV1 {
+        continue_from: Some(previous),
+        ..fresh_export_commit(actor, key, EVENTS)
+    };
+    export_ok(admit_export(host, &commit, &sealing(limits))).must()
+}
+
+/// The Timelines, Event counts and forms of the records that `export`
+/// serves.
+fn recorded_of(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export: &AdmittedExportV1,
+) -> Vec<(TimelineId, u64, ExportExpectedFormV1)> {
+    let page = export_ok(read_export_page(host, actor, export.export_id, None)).must();
+    records_of(host, actor, export, page.member_count - 1)
+        .entries
+        .iter()
+        .map(|entry| (entry.timeline_id, entry.event_count, entry.expected_form))
+        .collect()
+}
+
+fn root_at(host: &mut ErasureExecutionHostV1, actor: EntityId, id: u128, events: u8) -> TimelineId {
+    let root = host
+        .command_sender()
+        .must()
+        .create_owned_root_with_id(TimelineId::from_ulid(Ulid(id)), "t", actor)
+        .must()
+        .id();
+    for byte in 0..events {
+        append_export_event(host, root, actor, "note", vec![byte]);
+    }
+    root
+}
+
+/// A volume that holds no whole Timeline has no seal, and a Timeline that a
+/// volume cuts has no record.
+#[test]
+fn only_the_whole_timelines_of_a_volume_are_sealed() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    root_at(&mut host, actor, 1, 3);
+    let whole = root_at(&mut host, actor, 2, 1);
+    // Each Event is read as 69 bytes: two of them to a volume.
+    let limits = ExportLimitsV1 {
+        read_bytes: 138,
+        ..ExportLimitsV1::SERVED
+    };
+    let first = admitted(&mut host, actor, limits);
+    assert_eq!(first.claim.seal_id, None);
+    let second = next_volume(&mut host, actor, ("k-2", first.export_id), limits);
+    assert!(second.claim.seal_id.is_some());
+    assert_eq!(
+        recorded_of(&mut host, actor, &second),
+        [(whole, 1, ExportExpectedFormV1::Plain)]
+    );
+}
+
+/// A Timeline split inside one volume has one record.
+#[test]
+fn a_split_timeline_has_one_record() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 6);
+    let limits = ExportLimitsV1 {
+        part_read_bytes: 138,
+        ..ExportLimitsV1::SERVED
+    };
+    let export = admitted(&mut host, actor, limits);
+    assert_eq!(export.claim.timelines[0].later_parts, [3, 5]);
+    assert_eq!(
+        recorded_of(&mut host, actor, &export),
+        [(root, 6, ExportExpectedFormV1::Plain)]
+    );
+}
+
+/// An ancestor that is in another volume is not hidden.
+#[test]
+fn a_fork_of_a_timeline_of_an_earlier_volume_is_not_hidden() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = root_at(&mut host, actor, 1, 1);
+    let fork = fork_at_head(&mut host, root);
+    let limits = ExportLimitsV1 {
+        data_members: 1,
+        ..ExportLimitsV1::SERVED
+    };
+    let first = admitted(&mut host, actor, limits);
+    let second = next_volume(&mut host, actor, ("k-2", first.export_id), limits);
+    assert_eq!(
+        recorded_of(&mut host, actor, &second),
+        [(fork, 1, ExportExpectedFormV1::Plain)]
     );
 }
 
@@ -429,14 +542,14 @@ fn a_claim_that_names_an_absent_seal_fails_closed() {
     assert_eq!(refusal_text(read), "Internal");
 }
 
-fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1) -> EventId {
+fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV3) -> EventId {
     // An unsealed claim first, which opens the `exports` Timeline.
     raw_claim(host, claim, "open");
-    let sealed = ExportClaimV2 {
-        claim: claim.clone(),
+    let sealed = ExportClaimV3 {
         seal_id: Some(SEAL),
+        ..claim.clone()
     };
-    let payload = encode_export_claim_v2(&sealed, &is_export_results_root).must();
+    let payload = encode_export_claim_v3(&sealed, &is_export_results_root).must();
     let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
         PRINCIPAL,
         claim.actor_entity_id,
@@ -450,15 +563,6 @@ fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1)
         payload,
     )
     .id
-}
-
-#[test]
-fn a_claim_of_too_many_members_takes_no_seal() {
-    assert!(export_can_seal(1_022, 0, true));
-    assert!(export_can_seal(1_021, 1, true));
-    assert!(!export_can_seal(1_023, 0, true));
-    assert!(!export_can_seal(1_022, 1, true));
-    assert!(!export_can_seal(1, 0, false));
 }
 
 #[test]

@@ -180,7 +180,7 @@ pub struct SubjectExportPageV1 {
     pub mode_profile: GatewayModeBindingRecordV1,
     /// The `provenance.digest` of P38.
     pub provenance_digest: [u8; 32],
-    /// The digest and size of this read's `EXM2`.
+    /// The digest and size of this read's `EXM3`.
     pub manifest: ExportMemberContentV1,
     /// The export's claim.
     pub replay_claim: ErasureReplayClaimV1,

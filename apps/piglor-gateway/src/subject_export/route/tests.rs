@@ -17,8 +17,8 @@ use pos_core::{
     ResidentLoggedErasureV1, ResidentNotedFileV1, TimelineId, WallTime,
 };
 use pos_runtime::{
-    decode_export_ensemble_member_v1, export_manifest_digest_v2, export_member_digest_v1,
-    ErasureCoordinatorCompositionV1, ExportClaimV1, ExportMemberContentV1,
+    decode_export_ensemble_member_v1, export_manifest_digest_v3, export_member_digest_v1,
+    ErasureCoordinatorCompositionV1, ExportClaimV3, ExportMemberContentV1, ExportSeriesV1,
     MAX_EXPORT_MEMBER_BYTES_V1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -327,7 +327,6 @@ fn every_refusal_answers_its_problem() {
     const LIMIT: &str = "resource-limit-exceeded";
     const UNAVAILABLE: &str = "temporarily-unavailable";
     const INTERNAL: &str = "internal-safe-failure";
-    let too_large = Failure::Gateway(GatewayError::ExportBuildTooLarge { maximum: 8 });
     let late = Failure::Gateway(GatewayError::EventReadTimeExceeded {
         maximum_micros: 2_000_000,
     });
@@ -342,7 +341,13 @@ fn every_refusal_answers_its_problem() {
             false,
             None,
         ),
-        (too_large, 409, LIMIT, false, None),
+        (
+            Failure::InvalidContinuation,
+            400,
+            "invalid-request",
+            false,
+            None,
+        ),
         (late, 504, UNAVAILABLE, true, None),
         (Failure::BuildBusy, 429, LIMIT, true, None),
         (
@@ -408,7 +413,11 @@ fn every_refusal_answers_its_problem() {
 /// any number but the integer 1 is an unsupported version.
 #[test]
 fn a_create_body_is_parsed_by_its_schema() {
-    let ok = |include: Value| parse_export_request(&request_of(&include)).map_err(|p| p.code());
+    let ok = |include: Value| {
+        parse_export_request(&request_of(&include))
+            .map(|(include, _)| include)
+            .map_err(|problem| problem.code())
+    };
     assert_eq!(
         ok(json!(["events"])),
         Ok(ExportIncludeV1 {
@@ -461,8 +470,24 @@ fn a_create_body_is_parsed_by_its_schema() {
     let with = |field: &str, value: Value| {
         let mut body = request_of(&json!(["events"]));
         body[field] = value;
-        parse_export_request(&body).map_err(|problem| problem.code())
+        parse_export_request(&body)
+            .map(|(_, continue_from)| continue_from)
+            .map_err(|problem| problem.code())
     };
+    let volume = EventId::new();
+    assert_eq!(with("continue_from", json!(volume.to_string())), Ok(Some(volume)));
+    assert_eq!(
+        parse_export_request(&request_of(&json!(["events"])))
+            .map(|(_, continue_from)| continue_from)
+            .map_err(|problem| problem.code()),
+        Ok(None)
+    );
+    for text in [json!(null), json!(""), json!("x"), json!(1)] {
+        assert_eq!(
+            with("continue_from", text),
+            Err(ProblemCodeV1::InvalidRequest)
+        );
+    }
     assert_eq!(
         with("external_copy_acknowledged", json!(false)),
         Err(ProblemCodeV1::InvalidRequest)
@@ -735,7 +760,7 @@ fn content(seed: u8, byte_size: u64) -> ExportMemberContentV1 {
 fn degraded_page() -> SubjectExportPageV1 {
     SubjectExportPageV1 {
         export_id: EventId::new(),
-        claim: ExportClaimV1 {
+        claim: ExportClaimV3 {
             principal_id: [1; 16],
             actor_entity_id: EntityId::new(),
             include: ExportIncludeV1 {
@@ -749,6 +774,14 @@ fn degraded_page() -> SubjectExportPageV1 {
             produced_under_epochs: Vec::new(),
             timelines: Vec::new(),
             revisions: Vec::new(),
+            seal_id: None,
+            series: ExportSeriesV1::first_volume(None),
+        },
+        series: SubjectExportSeriesV1 {
+            series_id: EventId::from_ulid(ulid::Ulid::from_bytes([4; 16])),
+            volume: 2,
+            next_export_id: Some(EventId::from_ulid(ulid::Ulid::from_bytes([5; 16]))),
+            more: true,
         },
         generation: 3,
         mode_profile: local_record(2),
@@ -848,6 +881,15 @@ fn a_degraded_page_renders_as_the_export_resource() {
         })
     );
     assert_eq!(resource["member_count"], 8);
+    assert_eq!(
+        resource["series"],
+        json!({
+            "series_id": page.series.series_id.to_string(),
+            "volume": 2,
+            "next_export_id": page.series.next_export_id.map(|id| id.to_string()),
+            "more": true,
+        })
+    );
     assert_eq!(resource["next_cursor"], format!("e1.{id}.3.6"));
     assert_eq!(resource["replay_claim"], "unverifiable-artifacts-missing");
     assert_eq!(
@@ -1051,7 +1093,7 @@ async fn an_export_is_admitted_retried_read_and_delivered() {
         assert_eq!(delivered.headers[header::CONTENT_TYPE], "application/cbor");
         assert_eq!(delivered.headers[header::CACHE_CONTROL], "no-store");
         let digest = if index == 0 {
-            export_manifest_digest_v2(&delivered.body)
+            export_manifest_digest_v3(&delivered.body)
         } else {
             export_member_digest_v1(&delivered.body)
         };
@@ -1449,30 +1491,20 @@ async fn a_busy_build_slot_is_a_retryable_429() {
     drop(served);
 }
 
-/// The build bounds answer their problems on the wire: a passed deadline is
-/// the retryable `504` and a size refusal the permanent `409`.
+/// A passed build deadline is the retryable `504`.
 #[tokio::test]
-async fn the_build_bounds_answer_their_problems_over_http() {
+async fn a_passed_build_deadline_is_a_retryable_504() {
     let directory = tempfile::tempdir().must();
     let served = served(&directory).await;
     owned_root(&served.gateway).await;
-    let body = request_of(&json!(["events"]));
-    let limited = |limits: ExportLimitsV1| {
-        let gateway = served
-            .gateway
-            .clone()
-            .with_subject_export_limits_for_test(limits);
-        router(AppState {
-            gateway,
-            ledger_view: LedgerView::default(),
-            ledger_write: LedgerWriteMode::Disabled,
-        })
-    };
-    let late = limited(ExportLimitsV1 {
-        build_budget: Duration::ZERO,
-        ..ExportLimitsV1::SERVED
-    });
-    let timed_out = create(&late, "k-1", &body).await;
+    let late = limited(
+        &served,
+        ExportLimitsV1 {
+            build_budget: Duration::ZERO,
+            ..ExportLimitsV1::SERVED
+        },
+    );
+    let timed_out = create(&late, "k-1", &request_of(&json!(["events"]))).await;
     assert_eq!(
         (timed_out.status, timed_out.code()),
         (
@@ -1481,17 +1513,111 @@ async fn the_build_bounds_answer_their_problems_over_http() {
         )
     );
     assert_eq!(timed_out.json()["retryable"], true);
-    let small = limited(ExportLimitsV1 {
-        data_members: 0,
-        ..ExportLimitsV1::SERVED
-    });
-    let too_large = create(&small, "k-1", &body).await;
-    assert_eq!(
-        (too_large.status, too_large.code()),
-        (StatusCode::CONFLICT, json!("resource-limit-exceeded"))
+    drop(late);
+    finish(&served).await;
+    drop(served);
+}
+
+/// A router over the served Gateway with `limits` as its export limits.
+fn limited(served: &ServedRoutes, limits: ExportLimitsV1) -> Router {
+    let gateway = served
+        .gateway
+        .clone()
+        .with_subject_export_limits_for_test(limits);
+    router(AppState {
+        gateway,
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    })
+}
+
+/// A create body that continues the volume `previous`.
+fn continued(include: &Value, previous: &str) -> Value {
+    let mut body = request_of(include);
+    body["continue_from"] = json!(previous);
+    body
+}
+
+/// A bound ends a volume and `continue_from` makes the next one; the page
+/// names the place of each volume in its series, and a request that cannot
+/// continue the named volume is answered with its problem.
+#[tokio::test]
+async fn a_large_export_is_continued_volume_by_volume_over_http() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    owned_root(&served.gateway).await;
+    let small = limited(
+        &served,
+        ExportLimitsV1 {
+            data_members: 1,
+            ..ExportLimitsV1::SERVED
+        },
     );
-    assert_eq!(too_large.json()["retryable"], false);
-    drop((late, small));
+    let events = json!(["events"]);
+    let (first, page) = exported(&small, "k-1", &events).await;
+    assert_eq!(
+        page["series"],
+        json!({"series_id": first, "volume": 1, "next_export_id": null, "more": true})
+    );
+
+    let problem = |reply: Reply| (reply.status, reply.code());
+    let unknown = continued(&events, &EventId::new().to_string());
+    assert_eq!(
+        problem(create(&small, "k-x", &unknown).await),
+        (StatusCode::NOT_FOUND, json!("not-found-or-unavailable"))
+    );
+    let other = continued(&json!(["events", "revisions"]), &first);
+    assert_eq!(
+        problem(create(&small, "k-x", &other).await),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+    let used = continued(&events, &first);
+    assert_eq!(
+        problem(create(&small, "k-1", &used).await),
+        (StatusCode::CONFLICT, json!("idempotency-conflict"))
+    );
+
+    let next = create(&small, "k-2", &used).await;
+    assert_eq!(next.status, StatusCode::ACCEPTED);
+    let second = export_id_of(&next);
+    assert_eq!(create(&small, "k-2", &used).await.body, next.body);
+    assert_eq!(
+        problem(create(&small, "k-3", &used).await),
+        (StatusCode::CONFLICT, json!("idempotency-conflict"))
+    );
+    assert_eq!(
+        problem(create(&small, "k-2", &request_of(&events)).await),
+        (StatusCode::CONFLICT, json!("idempotency-conflict"))
+    );
+    let last = continued(&events, &second);
+    assert_eq!(
+        problem(create(&small, "k-4", &last).await),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+
+    let first_page = get(&small, &format!("/v1/me/exports/{first}")).await;
+    assert_eq!(first_page.json()["series"]["next_export_id"], second);
+    let second_page = get(&small, &format!("/v1/me/exports/{second}")).await;
+    assert_eq!(
+        second_page.json()["series"],
+        json!({"series_id": first, "volume": 2, "next_export_id": null, "more": false})
+    );
+    drop(small);
+    finish(&served).await;
+    drop(served);
+}
+
+/// The export of an actor that owns nothing is its manifest alone, of the
+/// length the conformance fixtures capture.
+#[tokio::test]
+async fn an_empty_export_is_a_manifest_of_84_bytes() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    let (_, page) = exported(&served.app, "k-1", &json!(["events"])).await;
+    assert_eq!(page["member_count"], 1);
+    assert_eq!(page["repro_manifest"]["byte_size"], 84);
+    assert_eq!(page["series"]["more"], false);
     finish(&served).await;
     drop(served);
 }
@@ -1506,7 +1632,7 @@ fn the_contract_limits_are_the_gateway_constants() {
     let contract: Value = serde_json::from_str(&std::fs::read_to_string(path).must()).must();
     let limit = |name: &str| contract["x-pigloros-limits"][name]["value"].clone();
     let served = ExportLimitsV1::SERVED;
-    assert_eq!(limit("export_members"), served.data_members + 1);
+    assert_eq!(limit("export_members"), served.data_members + 2);
     assert_eq!(limit("export_bytes"), served.bytes);
     assert_eq!(limit("export_member_bytes"), MAX_EXPORT_MEMBER_BYTES_V1);
     assert_eq!(limit("export_read_bytes"), served.read_bytes);
