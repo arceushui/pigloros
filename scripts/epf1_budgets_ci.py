@@ -4,12 +4,16 @@
 Usage:
   epf1_budgets_ci.py prepare --work D --signer F --row-writer F --evaluator D --notices D
   epf1_budgets_ci.py measure --work D --gateway F --signer F
+  epf1_budgets_ci.py parity --work D --gateway F --signer F
 
 ``prepare`` runs before the Gateway is built: it makes throwaway keys and trust
 records, the Air-Gapped bundle closure and a provisional release table in
 ``<work>/table``. ``measure`` installs that build in each mode, prepares the
 store with ``epf1_budgets/setup-store.sh`` and runs every row of the workload
 lists with ``epf1_budget_tool.py``; the records go to ``<work>/records``.
+``parity`` installs it again in each mode, prepares the store with
+``epf1_parity/setup-store.sh``, runs ``epf1_parity_tool.py`` and judges the two
+records in ``<work>/parity-records``; any failure fails the command.
 
 It installs programs, units and credentials, so it runs only on a throwaway CI
 runner with passwordless sudo. Its values are no release evidence.
@@ -18,6 +22,7 @@ runner with passwordless sudo. Its values are no release evidence.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -25,6 +30,7 @@ import sys
 from pathlib import Path
 
 import epf1_budget_tool as tool
+import epf1_parity_tool as parity_tool
 import package_gateway
 import release_table
 from check_epf1_budget_runs import RUNS
@@ -47,6 +53,7 @@ from check_resident_keys_systemd import (
 )
 
 LISTS = ROOT / "scripts/epf1_budgets"
+PARITY_PROGRAM = ROOT / "scripts/epf1_parity_tool.py"
 WORKLOADS = ("live", "replay", "deterministic")
 MODES = ("local", "air-gapped")
 # The first line of each dossier of the provisional table.
@@ -177,9 +184,8 @@ def systemd_creds_shim(directory: Path, program: str = "/usr/bin/systemd-creds")
     return directory
 
 
-def setup_store(shim: Path, *arguments: str) -> None:
-    script = str(LISTS / "setup-store.sh")
-    root("env", f"PATH={shim}:{SYSTEM_PATH}", "bash", script, *arguments)
+def setup_store(shim: Path, script: Path, *arguments: str) -> None:
+    root("env", f"PATH={shim}:{SYSTEM_PATH}", "bash", str(script), *arguments)
 
 
 def install(gateway: str, mode: str, closure: Path) -> None:
@@ -230,13 +236,17 @@ def rows_of(mode: str) -> list[tuple[Path, str, dict]]:
     return rows
 
 
-def prepare_store(host: Gateway, signer: str, work: Path, shim: Path, trust: dict) -> Path:
-    """The preparation of the README beside the workload lists; returns the saved store."""
+def prepare_store(
+    host: Gateway, signer: str, work: Path, shim: Path, trust: dict, script: Path, prepared: Path
+) -> Path:
+    """The preparation of the README beside the workload lists, with the setup
+    ``script``; saves the store as ``prepared``.
+    """
     directory = work / host.mode
     # The first start creates the store and binds it to the mode.
     host.start()
     host.stop()
-    setup_store(shim, "principal")
+    setup_store(shim, script, "principal")
     set_up_local_erasure(
         signer, str(directory), mode=host.mode, principal=None, trust=trust[host.mode]
     )
@@ -244,7 +254,7 @@ def prepare_store(host: Gateway, signer: str, work: Path, shim: Path, trust: dic
     seed = directory / SIGNER
     seed.write_bytes(os.urandom(32))
     credential(SIGNER, str(seed))
-    setup_store(shim, "consent")
+    setup_store(shim, script, "consent")
     path, _, chosen = rows_of(host.mode)[0]
     erasure = [each for each in chosen["drop_ins"] if each.endswith("local-erasure.conf")]
     check(len(erasure) == 1, f"{path} names no erasure drop-in")
@@ -252,19 +262,23 @@ def prepare_store(host: Gateway, signer: str, work: Path, shim: Path, trust: dic
     host.start()
     check(host.answer(200, "GET", "/v1/session")["consents"], "no consent was recorded")
     host.stop()
-    prepared = Path(f"/root/prepared-{host.mode}")
-    setup_store(shim, "save", str(prepared))
+    setup_store(shim, script, "save", str(prepared))
     return prepared
+
+
+def start_registered(host: Gateway, drop_ins: list[str]) -> None:
+    """Install the drop-ins of a list and see that they register; leaves the Gateway stopped."""
+    install_drop_ins(drop_ins)
+    # Without registration every list would be refused.
+    host.start()
+    logged(UNIT, "registration is active")
+    host.stop()
 
 
 def run_rows(host: Gateway, prepared: Path, records: Path) -> None:
     """Every row of the mode, ``RUNS`` times; the records are judged afterwards."""
     for path, row, chosen in rows_of(host.mode):
-        install_drop_ins(chosen["drop_ins"])
-        # Without registration every workload would be refused.
-        host.start()
-        logged(UNIT, "registration is active")
-        host.stop()
+        start_registered(host, chosen["drop_ins"])
         command = ["sudo", PYTHON, str(ROOT / "scripts/epf1_budget_tool.py"), "run"]
         command += ["--list", str(path), "--row", row, "--prepared", str(prepared)]
         command += ["--records", str(records), "--replace-store", "--origin", "ci"]
@@ -273,29 +287,78 @@ def run_rows(host: Gateway, prepared: Path, records: Path) -> None:
             print(f"{path.name} row {row}: exit {done.returncode}", flush=True)
 
 
-def measure(options: argparse.Namespace) -> None:
+@contextlib.contextmanager
+def installed_builds(options: argparse.Namespace, records: str, shim: str):
+    """The inputs of a command that installs the build, and its evidence afterwards.
+
+    Yields the work directory, the signer, the trust records, the new records
+    directory, the ``systemd-creds`` shim and each mode with its installed host.
+    """
     require_ci()
     work = options.work.resolve()
-    gateway, signer = str(options.gateway.resolve()), str(options.signer.resolve())
+    gateway = str(options.gateway.resolve())
     trust = json.loads((work / "trust.json").read_text(encoding="utf-8"))
-    records = work / "records"
-    records.mkdir()
-    shim = systemd_creds_shim(work / "shim")
-    # The tool refuses to measure with swap on.
-    root("swapoff", "-a")
+    made = work / records
+    made.mkdir()
+    creds = systemd_creds_shim(work / shim)
     actor = json.loads((LISTS / "live.json").read_text(encoding="utf-8"))["variables"]["actor"]
-    try:
+
+    def hosts():
         for mode in MODES:
             install(gateway, mode, work / "closure")
-            host = Gateway(mode, actor)
-            run_rows(host, prepare_store(host, signer, work, shim, trust), records)
+            yield Gateway(mode, actor)
+
+    try:
+        yield work, str(options.signer.resolve()), trust, made, creds, hosts()
     finally:
-        root("chown", "-R", f"{os.getuid()}:{os.getgid()}", str(records))
+        root("chown", "-R", f"{os.getuid()}:{os.getgid()}", str(made))
         # The serve unit logs to a journal namespace of its own.
         root(
             "journalctl", "--no-pager", "--boot", "--namespace=*", "--unit=piglor-gateway*",
             "--lines=1000",
         )
+
+
+def measure(options: argparse.Namespace) -> None:
+    with installed_builds(options, "records", "shim") as built:
+        work, signer, trust, records, shim, hosts = built
+        # The tool refuses to measure with swap on.
+        root("swapoff", "-a")
+        for host in hosts:
+            prepared = prepare_store(
+                host, signer, work, shim, trust,
+                LISTS / "setup-store.sh", Path(f"/root/prepared-{host.mode}"),
+            )
+            run_rows(host, prepared, records)
+
+
+def run_parity(host: Gateway, prepared: Path, table: Path, records: Path) -> int:
+    """The release parity program on one host; returns its exit status."""
+    plan, row = parity_tool.plans_of(host.mode)["fork"]
+    start_registered(host, plan["rows"][str(row)]["drop_ins"])
+    command = ["sudo", PYTHON, str(PARITY_PROGRAM), "run", "--mode", host.mode]
+    command += ["--prepared", str(prepared), "--release-table", str(table)]
+    command += ["--records", str(records), "--replace-store", "--origin", "ci"]
+    done = subprocess.run(command, timeout=RUN_TIMEOUT)
+    print(f"parity {host.mode}: exit {done.returncode}", flush=True)
+    return done.returncode
+
+
+def parity(options: argparse.Namespace) -> None:
+    with installed_builds(options, "parity-records", "parity-shim") as built:
+        work, signer, trust, records, shim, hosts = built
+        statuses = []
+        for host in hosts:
+            prepared = prepare_store(
+                host, signer, work, shim, trust,
+                parity_tool.ROOT / parity_tool.DIRECTORY / "setup-store.sh",
+                Path(f"/root/parity-prepared-{host.mode}"),
+            )
+            statuses.append(run_parity(host, prepared, work / "table", records))
+    # The records are the runner's own by now.
+    found = sorted(str(path) for path in records.glob("*.json"))
+    judged = subprocess.run([PYTHON, str(PARITY_PROGRAM), "judge", *found], timeout=RUN_TIMEOUT)
+    check(not any(statuses) and judged.returncode == 0, "the release parity program did not pass")
 
 
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
@@ -304,9 +367,13 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     before = commands.add_parser("prepare", help="make the build's provisional release table")
     for name in ("--work", "--signer", "--row-writer", "--evaluator", "--notices"):
         before.add_argument(name, type=Path, required=True)
-    after = commands.add_parser("measure", help="install the build and run every row")
-    for name in ("--work", "--gateway", "--signer"):
-        after.add_argument(name, type=Path, required=True)
+    for command, purpose in (
+        ("measure", "install the build and run every row"),
+        ("parity", "install the build and run the release parity program"),
+    ):
+        after = commands.add_parser(command, help=purpose)
+        for name in ("--work", "--gateway", "--signer"):
+            after.add_argument(name, type=Path, required=True)
     return parser.parse_args(arguments)
 
 
@@ -314,8 +381,10 @@ def main(arguments: list[str]) -> None:
     options = parse_arguments(arguments)
     if options.command == "prepare":
         prepare(options)
-    else:
+    elif options.command == "measure":
         measure(options)
+    else:
+        parity(options)
 
 
 if __name__ == "__main__":

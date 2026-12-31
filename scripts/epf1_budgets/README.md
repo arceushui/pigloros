@@ -83,7 +83,8 @@ service, because systemd unloads a stopped unit that nothing refers to and forge
 The `epf1-budgets` workflow runs every row twice on a hosted runner, weekly and by hand, and is not
 a required check. `scripts/epf1_budgets_ci.py` makes a provisional release table under throwaway
 keys, the workflow builds the Gateway with it, and the script then installs that build in each mode
-and runs this directory's setup script and lists.
+and runs this directory's setup script and lists. It then runs the
+[release parity program](../epf1_parity/README.md) on the same build.
 The runner has no TPM, so the script's `host+tpm2` credentials are bound to the host key there,
 through a `systemd-creds` shim on that run's `PATH`; the scripts and real hosts are unchanged.
 

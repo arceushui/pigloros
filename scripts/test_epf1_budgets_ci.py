@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -247,6 +248,71 @@ class SetupTests(unittest.TestCase):
             # A CI run marks its records, so they choose no release ceiling.
             self.assertEqual({"ci"}, {each[each.index("--origin") + 1] for each in commands})
 
+    def parity(self, *, exits=(0, 0), judged=0) -> list[list]:
+        """Run the ``parity`` command with every host action stubbed; return its programs."""
+        work = self.base / "work"
+        work.mkdir()
+        (work / "trust.json").write_text(json.dumps(dict.fromkeys(ci.MODES, {})))
+        commands: list[list] = []
+        self.prepared: list[tuple] = []
+        self.drop_ins: list[list] = []
+        codes = [*exits, judged]
+
+        def run(command, **_):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, codes[len(commands) - 1])
+
+        def prepare(host, signer, directory, shim, trust, script, prepared):
+            self.prepared.append((host.mode, script.relative_to(ROOT).as_posix(), str(prepared)))
+            return prepared
+
+        arguments = ["parity", "--work", str(work), "--gateway", "g", "--signer", "s"]
+        with (
+            mock.patch.dict(os.environ, {"CI": "true"}),
+            mock.patch.object(ci, "install"),
+            mock.patch.object(ci, "root"),
+            mock.patch.object(ci, "prepare_store", prepare),
+            mock.patch.object(ci, "start_registered", lambda _, each: self.drop_ins.append(each)),
+            mock.patch.object(ci, "Gateway", lambda mode, actor: mock.Mock(mode=mode)),
+            mock.patch.object(ci.subprocess, "run", run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ci.main(arguments)
+        return commands
+
+    def test_the_parity_program_runs_in_both_modes_and_is_judged(self) -> None:
+        local, air_gapped, judge_command = self.parity()
+        program = str(ROOT / "scripts/epf1_parity_tool.py")
+        for mode, command in zip(ci.MODES, (local, air_gapped)):
+            self.assertEqual(["sudo", ci.PYTHON, program, "run", "--mode", mode], command[:6])
+            self.assertEqual(
+                f"/root/parity-prepared-{mode}", command[command.index("--prepared") + 1]
+            )
+            self.assertEqual(
+                str((self.base / "work/table").resolve()),
+                command[command.index("--release-table") + 1],
+            )
+            self.assertEqual("ci", command[command.index("--origin") + 1])
+        self.assertEqual([ci.PYTHON, program, "judge"], judge_command[:3])
+        self.assertEqual(
+            [
+                (mode, "scripts/epf1_parity/setup-store.sh", f"/root/parity-prepared-{mode}")
+                for mode in ci.MODES
+            ],
+            self.prepared,
+        )
+        self.assertEqual(
+            [["local-erasure.conf"], ["air-gapped-local-erasure.conf"]],
+            [[Path(each[0]).name] for each in self.drop_ins],
+        )
+
+    def test_any_parity_failure_fails_the_command(self) -> None:
+        for exits, judged in (((1, 0), 0), ((0, 2), 0), ((0, 0), 1)):
+            with self.subTest(exits=exits, judged=judged):
+                shutil.rmtree(self.base / "work", ignore_errors=True)
+                with self.assertRaisesRegex(AssertionError, "did not pass"):
+                    self.parity(exits=exits, judged=judged)
+
     def test_it_runs_only_on_a_ci_runner_and_outside_the_source_tree(self) -> None:
         arguments = ["prepare", "--work", str(ROOT / "work"), "--signer", "s"]
         arguments += ["--row-writer", "w", "--evaluator", "e", "--notices", "n"]
@@ -295,6 +361,19 @@ class WorkflowTests(unittest.TestCase):
             ],
             shlex.split(judging["run"]),
         )
+
+    def test_the_parity_program_runs_after_a_failed_measurement_and_is_uploaded(self) -> None:
+        parity = self.steps["Run the release parity program in Local and Air-Gapped mode"]
+        self.assertEqual(self.JUDGED, parity["if"])
+        self.assertEqual(
+            ["python3", "scripts/epf1_budgets_ci.py", "parity", "--work", "${RUNNER_TEMP}/epf1"],
+            shlex.split(parity["run"])[:5],
+        )
+        uploaded = self.steps["Upload the run records"]["with"]["path"].split()
+        self.assertIn("parity-records", " ".join(uploaded))
+        measure = self.steps["Run every row in Local and Air-Gapped mode"]
+        spent = measure["timeout-minutes"] + parity["timeout-minutes"]
+        self.assertLessEqual(spent, self.job["timeout-minutes"] - 30)
 
     def test_a_measure_step_that_hangs_still_leaves_time_to_judge_and_upload(self) -> None:
         # A job that times out is cancelled, which skips both steps and loses the records.

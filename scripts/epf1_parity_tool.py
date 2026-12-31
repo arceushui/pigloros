@@ -470,6 +470,8 @@ def run(
         record["status"] = "failed" if failed else "passed"
     finally:
         try:
+            # An interrupted list leaves the service running.
+            host.systemctl("stop", tool.SERVICE)
             remove_state(host)
         except Exception as error:  # a host that keeps the written state does not pass
             record["status"] = "failed"

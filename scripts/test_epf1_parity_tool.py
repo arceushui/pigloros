@@ -476,6 +476,21 @@ class RunTests(Fixture):
         record = self.run_host(host)
         self.assertIn("changed between the lists", record["lists"]["replay"]["failure"])
 
+    def test_an_interrupted_run_leaves_a_failed_record_and_no_written_state(self) -> None:
+        host = self.host()
+
+        def interrupt(status, document):
+            raise KeyboardInterrupt
+
+        host.gateway.changes["fork-read"] = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_host(host)
+        self.assertEqual("inactive", host.state["ActiveState"])
+        self.assertEqual(["trust-state.db"], [path.name for path in host.store.iterdir()])
+        (written,) = (self.base / "records").glob("*.json")
+        record = json.loads(written.read_text())
+        self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
+
     def test_a_gateway_that_cannot_stop_is_not_reported_as_passed(self) -> None:
         host = self.host()
         host.stop_fails = True
