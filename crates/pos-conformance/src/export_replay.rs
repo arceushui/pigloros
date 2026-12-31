@@ -170,11 +170,14 @@ pub fn export_timeline_result_v1(
     if !in_timeline_order(events) {
         return Err(ExportTimelineResultErrorV1::NonCanonicalOrder);
     }
+    let started = std::time::Instant::now();
     let mut history = history_hasher(timeline, events);
     let folded = fold_history(projections, timeline, events, |event| {
         hash_event(&mut history, event);
         may_continue()
     });
+    measure_add(&EXPORT_FOLD_LOOP_NANOS, started);
+    let finishing = std::time::Instant::now();
     if !folded || !may_continue() {
         return Err(ExportTimelineResultErrorV1::Stopped);
     }
@@ -194,6 +197,19 @@ pub fn export_timeline_result_v1(
                 .then_some(result)
                 .ok_or(ExportTimelineResultErrorV1::Stopped)
         })
+        .inspect(|_| measure_add(&EXPORT_FOLD_FINAL_NANOS, finishing))
+}
+
+/// Throwaway timer of the export measurement: the per-Event fold loop.
+pub static EXPORT_FOLD_LOOP_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Throwaway timer: the Snapshot, the authoritative stream and the digests.
+pub static EXPORT_FOLD_FINAL_NANOS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn measure_add(slot: &std::sync::atomic::AtomicU64, started: std::time::Instant) {
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    slot.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The hasher of one Timeline's history digest, before its first Event.

@@ -78,6 +78,27 @@ use crate::{
     GatewayError,
 };
 
+/// Throwaway timers of the export measurement.
+pub(crate) mod probe {
+    use std::sync::atomic::AtomicU64;
+
+    pub(crate) use pos_store::measure_probe::timed;
+
+    pub(crate) static SCAN: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static PINS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static READ: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MEMBER: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static EPOCH: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SEAL: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static APPEND: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static RECORDS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MANIFEST: AtomicU64 = AtomicU64::new(0);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod measure;
+
 #[cfg(target_os = "linux")]
 pub mod replay;
 #[cfg(target_os = "linux")]
@@ -525,7 +546,7 @@ pub(crate) fn commit_subject_export(
     admission: &ExportAdmissionV1,
     now: Instant,
 ) -> ExportResult<AdmittedExportV1> {
-    let scan = scan_subject_exports(host)?;
+    let scan = probe::timed(&probe::SCAN, || scan_subject_exports(host))?;
     export_roots(host).and_then(|roots| {
         find_export_claim(&scan.events, commit, &roots)?.map_or_else(
             || claim_subject_export(host, &scan, commit, (admission, &roots), now),
@@ -763,7 +784,9 @@ fn claim_subject_export(
     let cut = build_export_claim(host, commit, (admission, roots), now);
     let claim = cut.and_then(|(claim, built)| {
         #[cfg(target_os = "linux")]
-        let seal_id = seal_new_export(host, &claim, &built, release, limits);
+        let seal_id = probe::timed(&probe::SEAL, || {
+            seal_new_export(host, &claim, &built, release, limits)
+        });
         #[cfg(not(target_os = "linux"))]
         let seal_id: ExportResult<Option<[u8; 16]>> = {
             let _ = (release, built);
@@ -771,10 +794,12 @@ fn claim_subject_export(
         };
         seal_id.map(|seal_id| ExportClaimV2 { claim, seal_id })
     })?;
-    let appended =
-        append_export_claim(host, scan.recorded, commit, (&claim, roots)).inspect(|_| {
-            quota.count_export_claim(commit.principal_id, now);
-        });
+    let appended = probe::timed(&probe::APPEND, || {
+        append_export_claim(host, scan.recorded, commit, (&claim, roots))
+    })
+    .inspect(|_| {
+        quota.count_export_claim(commit.principal_id, now);
+    });
     drop(quota);
     appended.map(|event| AdmittedExportV1 {
         export_id: event.id,
@@ -802,15 +827,17 @@ fn build_export_claim(
     let limits = &admission.limits;
     let mut budget = export_budget(limits, now);
     let pins = (&admission.excluded, roots, &mut budget);
-    let (cut, revisions) = export_pins(host, commit, pins, limits)?;
+    let (cut, revisions) = probe::timed(&probe::PINS, || export_pins(host, commit, pins, limits))?;
     let subject = ExportSubjectV1 {
         actor: commit.actor,
         roots,
     };
     let admitted = build_export_cut(host, subject, (&cut, &revisions), &mut budget, limits)
         .and_then(|built| {
-            export_produced_under_epochs(host, &cut, &built, &budget, limits)
-                .map(|epochs| (built, epochs))
+            probe::timed(&probe::EPOCH, || {
+                export_produced_under_epochs(host, &cut, &built, &budget, limits)
+            })
+            .map(|epochs| (built, epochs))
         })
         .map_err(|error| export_admission_failure(error, limits));
     let (built, produced_under_epochs) = admitted?;
@@ -1211,10 +1238,11 @@ fn build_timeline_member(
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    let read = host
-        .read_sender()
-        .map_err(ExportReadErrorV1::Host)
-        .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
+    let read = probe::timed(&probe::READ, || {
+        host.read_sender()
+            .map_err(ExportReadErrorV1::Host)
+            .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget))
+    });
     export_member_of_read(read, (meta, subject, local_head), limits)
 }
 
@@ -1225,8 +1253,10 @@ fn export_member_of_read(
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
     match read {
-        Ok(read) => export_read_member(meta, subject, local_head, &read, limits)
-            .map(|member| export_keep_read(member, meta, read)),
+        Ok(read) => probe::timed(&probe::MEMBER, || {
+            export_read_member(meta, subject, local_head, &read, limits)
+        })
+        .map(|member| export_keep_read(member, meta, read)),
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
             Ok(frozen_export_member(meta.id))
         }
@@ -1913,19 +1943,23 @@ fn rebuild_subject_export(
     let mut budget = export_budget(limits, now);
     let members = rebuild_export_members(host, stored, &mut budget, limits)
         .map_err(|error| export_rebuild_failure(error, limits))?;
-    let (produced_under, records) = export_manifest_inputs(host, stored, &members)?;
+    let (produced_under, records) = probe::timed(&probe::RECORDS, || {
+        export_manifest_inputs(host, stored, &members)
+    })?;
     let manifest = export_manifest(stored, produced_under, &members, records.as_ref());
-    evaluate_export_manifest_v2(&manifest)
-        .ok()
-        .zip(encode_export_manifest_v2(&manifest).ok())
-        .map(|(evaluation, manifest_bytes)| RebuiltExportV1 {
-            members,
-            produced_under: manifest.produced_under,
-            manifest_bytes,
-            evaluation,
-            records,
-        })
-        .ok_or(SubjectExportFailureV1::Internal)
+    probe::timed(&probe::MANIFEST, || {
+        evaluate_export_manifest_v2(&manifest)
+            .ok()
+            .zip(encode_export_manifest_v2(&manifest).ok())
+    })
+    .map(|(evaluation, manifest_bytes)| RebuiltExportV1 {
+        members,
+        produced_under: manifest.produced_under,
+        manifest_bytes,
+        evaluation,
+        records,
+    })
+    .ok_or(SubjectExportFailureV1::Internal)
 }
 
 /// The bindings the export was produced under and, on Linux, its records.

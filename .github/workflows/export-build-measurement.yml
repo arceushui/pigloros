@@ -1,0 +1,90 @@
+# Throwaway measurement of the Subject Export build. Never merged.
+name: export-build-measurement
+
+on:
+  push:
+    branches:
+      - diag/2035-export-measure
+
+permissions:
+  contents: read
+
+concurrency:
+  group: export-build-measurement
+  cancel-in-progress: true
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+  RUSTFLAGS: "--cap-lints=warn"
+
+jobs:
+  measure:
+    name: Export build measurement (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cut, single]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: export-build-measurement
+          save-if: ${{ matrix.suite == 'cut' }}
+          cache-on-failure: 'true'
+      - name: Build the release test binary
+        run: cargo test --release --locked -p piglor-gateway --all-features --lib --no-run
+      - name: Measure
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -uo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|L1d|L2|L3'
+          free -m
+          failed=0
+          run_case() {
+            echo "== $1 $2 events=$3 per=$4 keys=$5"
+            if ! M_CASE="$1" M_ROWS="$2" M_EVENTS="$3" M_PER="$4" M_KEYS="$5" \
+              timeout 3600 cargo test --release --locked -p piglor-gateway --all-features --lib \
+                executor::subject_export::measure::measure_2035 \
+                -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee -a measure.log
+            then
+              echo "M|FAILED|$1|$2|$3|$4|$5" | tee -a measure.log
+              failed=1
+            fi
+          }
+          if [[ "$SUITE" == cut ]]; then
+            # 8,192 Events to each Timeline.
+            for keys in sealed plain; do
+              run_case build withheld 131072 8192 "$keys"
+              run_case build kept 131072 8192 "$keys"
+              run_case build withheld 226719 8192 "$keys"
+              run_case build kept 184320 8192 "$keys"
+            done
+            # Large payloads, and a Reducer that keeps State.
+            for keys in sealed plain; do
+              run_case payload kept 256 256 "$keys"
+              run_case observation kept 8192 8192 "$keys"
+            done
+            # 1,023 members, small and large.
+            for keys in sealed plain; do
+              run_case pin withheld 1023 1 "$keys"
+              run_case pin withheld 226719 222 "$keys"
+            done
+          else
+            # The same Events on one Timeline.
+            run_case build withheld 131072 131072 sealed
+            run_case build withheld 131072 131072 plain
+            run_case build kept 90000 90000 sealed
+            run_case build withheld 226719 226719 sealed
+          fi
+          exit "$failed"
+      - name: Result lines
+        if: always()
+        run: grep -o 'M|.*' measure.log | tee -a "$GITHUB_STEP_SUMMARY" || true

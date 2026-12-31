@@ -3059,6 +3059,18 @@ impl ErasureExecutionHostV1 {
             .map_store_error()
     }
 
+    /// Throwaway: hand the store the person key service of the measurement.
+    ///
+    /// # Errors
+    /// The store's refusal.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hand_person_keys_for_measurement(
+        &mut self,
+        service: Option<std::sync::Arc<dyn pos_core::PersonSealPortV1>>,
+    ) -> Result<(), pos_core::CoreError> {
+        person_data::PersonDataStoreV1::hand_person_keys(self.store.host_store(), service)
+    }
+
     /// What the host's store does with what a person wrote.
     #[must_use]
     pub fn person_data_support(&mut self) -> PersonDataSupportV1 {
