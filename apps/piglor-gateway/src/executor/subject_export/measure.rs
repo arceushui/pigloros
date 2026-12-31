@@ -21,7 +21,7 @@ use pos_core::{
 use pos_plugin_world::{SensorKindV1, WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 use pos_store::{
     measure_probe::{
-        CIPHER_CALLS, CIPHER_NANOS, LEND_NANOS, SKIP_VISIBILITY, VISIBILITY_CALLS, VISIBILITY_NANOS,
+        CIPHER_CALLS, CIPHER_NANOS, LEND_NANOS,
     },
     person_seal_test_support::TestPersonKeyServiceV1,
     StoreConfig,
@@ -158,28 +158,6 @@ impl PersonSealSessionV1 for PlainSession {
     }
 }
 
-const VISIBILITY_PLAN: &str = "EXPLAIN QUERY PLAN SELECT EXISTS (
-    WITH RECURSIVE timeline_lineage(timeline_id) AS (
-        SELECT ?1
-        UNION
-        SELECT timelines.parent_id
-        FROM timelines
-        JOIN timeline_lineage
-          ON timelines.id = timeline_lineage.timeline_id
-        WHERE timelines.parent_id IS NOT NULL
-    )
-    SELECT 1
-    FROM geographic_presence
-    JOIN timeline_lineage
-      ON geographic_presence.timeline_id = timeline_lineage.timeline_id
-    UNION ALL
-    SELECT 1
-    FROM events
-    JOIN timeline_lineage
-      ON events.timeline_id = timeline_lineage.timeline_id
-    WHERE events.event_type IN (?2, ?3)
-)";
-
 fn say(line: &str) {
     writeln!(std::io::stderr().lock(), "{line}").must();
 }
@@ -212,7 +190,7 @@ fn reset_peak() {
     drop(std::fs::write("/proc/self/clear_refs", "5"));
 }
 
-fn probes() -> [(&'static str, &'static AtomicU64); 14] {
+fn probes() -> [(&'static str, &'static AtomicU64); 13] {
     [
         ("claim_scan", &probe::SCAN),
         ("pins_cut_listing", &probe::PINS),
@@ -227,7 +205,6 @@ fn probes() -> [(&'static str, &'static AtomicU64); 14] {
         ("claim_append", &probe::APPEND),
         ("replay_records", &probe::RECORDS),
         ("manifest", &probe::MANIFEST),
-        ("visibility_query", &VISIBILITY_NANOS),
     ]
 }
 
@@ -268,7 +245,6 @@ fn measured<T>(case: &str, operation: &str, mut work: impl FnMut(usize) -> T) ->
             slot.store(0, Ordering::Relaxed);
         }
         CIPHER_CALLS.store(0, Ordering::Relaxed);
-        VISIBILITY_CALLS.store(0, Ordering::Relaxed);
         reset_peak();
         let before = status_mib("VmRSS");
         let started = Instant::now();
@@ -284,8 +260,6 @@ fn measured<T>(case: &str, operation: &str, mut work: impl FnMut(usize) -> T) ->
         }
         let calls = CIPHER_CALLS.load(Ordering::Relaxed);
         series.add("cipher_calls", calls.to_string().parse().unwrap_or(0.0));
-        let scans = VISIBILITY_CALLS.load(Ordering::Relaxed);
-        series.add("visibility_calls", scans.to_string().parse().unwrap_or(0.0));
         series.add("rss_before_mib", before);
         series.add("rss_peak_mib", peak);
         spent += wall;
@@ -306,15 +280,13 @@ struct Bench {
 
 fn bench() -> Bench {
     let case = format!(
-        "{}-{}-{}-per{}-{}-scan_{}",
+        "{}-{}-{}-per{}-{}",
         variable("M_CASE"),
         variable("M_ROWS"),
         number("M_EVENTS"),
         number("M_PER"),
         variable("M_KEYS"),
-        variable("M_SCAN"),
     );
-    SKIP_VISIBILITY.store(variable("M_SCAN") == "skipped", Ordering::Relaxed);
     let directory = tempfile::tempdir().must();
     let path = directory.path().join("exports.db");
     let path = path.to_str().ok_or("path").must().to_owned();
@@ -478,14 +450,18 @@ impl Bench {
         .event_count
     }
 
-    /// The plan the bundled `SQLite` picks for the visibility query.
+    /// The plan the bundled `SQLite` picks for the store's visibility query.
     fn visibility_plan(&self, timeline: TimelineId) {
         let store = self.directory.path().join("exports.db");
         let connection = rusqlite::Connection::open(store).must();
-        let mut statement = connection.prepare(VISIBILITY_PLAN).must();
+        let query = format!(
+            "EXPLAIN QUERY PLAN {}",
+            pos_store::sqlite::geographic_query_for_measurement()
+        );
+        let mut statement = connection.prepare(&query).must();
         let id = timeline.to_string();
         let steps = statement
-            .query_map([id.as_str(), "a", "b"], |row| row.get::<_, String>(3))
+            .query_map([id.as_str()], |row| row.get::<_, String>(3))
             .must()
             .map(MustV1::must)
             .collect::<Vec<_>>();
@@ -495,6 +471,15 @@ impl Bench {
             rusqlite::version(),
             steps.join(" / ")
         ));
+    }
+
+    /// Read every own Event of the cut again, one Timeline at a time, as the
+    /// creation fold of a stepped build has to.
+    fn reread(&mut self, cut: &[(TimelineId, u64)]) {
+        for &(timeline, head) in cut {
+            let meta = self.meta(timeline);
+            drop(self.read(&meta, head));
+        }
     }
 
     /// One call and one step of 2,048 Events on `timeline`, part by part.
@@ -511,12 +496,16 @@ impl Bench {
             self.epochs(timeline, step)
         });
         let actor = self.actor;
-        measured(&case, &format!("encode_{step}"), |_| {
+        measured(&case, &format!("step_{step}"), |_| {
+            let read = self.read(&meta, step);
+            self.epochs(timeline, step);
             let rows = export_event_rows_v1(&read.events, step, actor).must();
-            export_rows_member(&meta, actor, rows, &LIFTED)
-                .must()
-                .bytes
-                .map_or(0, |bytes| bytes.len())
+            probe::timed(&probe::MEMBER, || {
+                export_rows_member(&meta, actor, rows, &LIFTED)
+                    .must()
+                    .bytes
+                    .map_or(0, |bytes| bytes.len())
+            })
         });
         measured(&case, &format!("fold_{step}"), |_| {
             self.fold(timeline, &read)
@@ -525,12 +514,6 @@ impl Bench {
             let whole = self.read(&meta, head);
             measured(&case, &format!("fold_timeline_{head}"), |_| {
                 self.fold(timeline, &whole)
-            });
-            let parent = meta.id;
-            measured(&case, &format!("chain_hash_{head}"), |_| {
-                self.host
-                    .read_fenced(|reads| reads.export_chain_hash_at(parent, Seq::from_u64(head)))
-                    .must()
             });
         }
     }
@@ -577,9 +560,25 @@ fn build_case() {
         page.member_count
     ));
 
+    let mut left = events;
+    let cut: Vec<(TimelineId, u64)> = timelines
+        .iter()
+        .copied()
+        .map(|timeline| {
+            let head = per.min(left);
+            left -= head;
+            (timeline, u64::try_from(head).must())
+        })
+        .collect();
+    measured(&case, "reread_cut", |_| bench.reread(&cut));
+    measured(&case, "create_and_reread", |run| {
+        drop(bench.admit(&format!("r{run}"), LIFTED, true).must());
+        bench.reread(&cut);
+    });
+
     if let Some(&first) = timelines.first() {
-        bench.step_parts(first, u64::try_from(per.min(events)).must());
         bench.visibility_plan(first);
+        bench.step_parts(first, u64::try_from(per.min(events)).must());
     }
 
     let fits = refusal_of(bench.admit("fits", DRAFT_BYTES, false));
@@ -600,7 +599,18 @@ fn pin_case() {
     let mut bench = bench();
     let case = bench.case.clone();
     let draft = bench.note("withheld");
-    drop(bench.seed(&draft, number("M_EVENTS"), number("M_PER")));
+    let events = number("M_EVENTS");
+    let per = number("M_PER");
+    let mut left = events;
+    let cut: Vec<(TimelineId, u64)> = bench
+        .seed(&draft, events, per)
+        .into_iter()
+        .map(|timeline| {
+            let head = per.min(left);
+            left -= head;
+            (timeline, u64::try_from(head).must())
+        })
+        .collect();
     measured(&case, "admit_one_claim", |run| {
         bench.admit(&format!("a{run}"), LIFTED, false).must()
     });
@@ -654,6 +664,15 @@ fn pin_case() {
     measured(&case, "admit_full_exports", |run| {
         bench.admit(&format!("f{run}"), LIFTED, false).must()
     });
+    if members <= 1_022 {
+        measured(&case, "create_and_reread", |run| {
+            drop(bench.admit(&format!("r{run}"), LIFTED, true).must());
+            bench.reread(&cut);
+        });
+    }
+    if let Some(&(first, _)) = cut.first() {
+        bench.visibility_plan(first);
+    }
 }
 
 /// One call over Events of 256 KiB, by the number of Events in it.
@@ -668,7 +687,7 @@ fn payload_case() {
     let timelines = bench.seed(&draft, 256, 256);
     let timeline = *timelines.first().ok_or("no Timeline").must();
     let meta = bench.meta(timeline);
-    for head in [1, 8, 16, 32, 64, 128, 256] {
+    for head in [8, 256] {
         measured(&case, &format!("call_{head}_of_256KiB"), |_| {
             drop(bench.read(&meta, head));
         });

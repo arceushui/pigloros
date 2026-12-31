@@ -4622,14 +4622,8 @@ impl SqliteStore {
         &self,
         timeline: TimelineId,
     ) -> Result<bool, CoreError> {
-        use crate::measure_probe::{timed, SKIP_VISIBILITY, VISIBILITY_CALLS, VISIBILITY_NANOS};
-        if SKIP_VISIBILITY.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(false);
-        }
-        VISIBILITY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        timed(&VISIBILITY_NANOS, || {
-            match self.conn.query_row(
-                "SELECT EXISTS (
+        match self.conn.query_row(
+            "SELECT EXISTS (
                 WITH RECURSIVE timeline_lineage(timeline_id) AS (
                     SELECT ?1
                     UNION
@@ -4650,17 +4644,16 @@ impl SqliteStore {
                   ON events.timeline_id = timeline_lineage.timeline_id
                 WHERE events.event_type IN (?2, ?3)
             )",
-                params![
-                    timeline.to_string(),
-                    pos_core::GEOGRAPHIC_EVENT_TYPE,
-                    pos_core::GEOGRAPHIC_CELL_EVENT_TYPE,
-                ],
-                |row| row.get(0),
-            ) {
-                Ok(contains) => Ok(contains),
-                Err(error) => Err(Self::storage_error(&error)),
-            }
-        })
+            params![
+                timeline.to_string(),
+                pos_core::GEOGRAPHIC_EVENT_TYPE,
+                pos_core::GEOGRAPHIC_CELL_EVENT_TYPE,
+            ],
+            |row| row.get(0),
+        ) {
+            Ok(contains) => Ok(contains),
+            Err(error) => Err(Self::storage_error(&error)),
+        }
     }
 
     fn ensure_generic_timeline_visibility(&self, timeline: TimelineId) -> Result<(), CoreError> {
