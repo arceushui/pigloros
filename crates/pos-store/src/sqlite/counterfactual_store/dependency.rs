@@ -1186,7 +1186,7 @@ fn edge_rows(
         .and_then(|mut statement| {
             statement.query_map(values, edge_node_row).map(|nodes| {
                 gather_edges(nodes, room, |node| {
-                    edges_of_node(read, query, &mut last, node)
+                    edges_of_node(read, query.set, query.window.cursor, &mut last, node)
                 })
             })
         })
@@ -1194,32 +1194,33 @@ fn edge_rows(
         .and_then(|gathered| gathered)
 }
 
-/// The edges after the cursor of one node that `EDGE_NODES_SQL` returned.
+/// The edges after the cursor `after` of one node row of `set`.
 fn edges_of_node(
     read: &SealedReadV1<'_>,
-    query: &PageQueryV1<'_>,
+    set: &DependencySetV1,
+    after: Option<&DependencyPageCursorV1>,
     last: &mut LastBlockV1,
     node: rusqlite::Result<EdgeNodeRowV1>,
 ) -> Staged<Vec<DependencyEdgeRecordV1>> {
     node.map_err(SqliteStore::into_storage_error)
         .and_then(|node| {
-            let tick = read.tick(query.set.owner, query.set.generation, node.6);
+            let tick = read.tick(set.owner, set.generation, node.6);
             then_staged(tick, |tick| {
-                open_node_edges(read.conn, query, &tick, last, node)
+                open_node_edges(read.conn, set, after, &tick, last, node)
             })
         })
 }
 
 fn open_node_edges(
     conn: &Connection,
-    query: &PageQueryV1<'_>,
+    set: &DependencySetV1,
+    after: Option<&DependencyPageCursorV1>,
     record: &OpenTickV1,
     last: &mut LastBlockV1,
     node: EdgeNodeRowV1,
 ) -> Staged<Vec<DependencyEdgeRecordV1>> {
     // Destructure in the `EdgeNodeRowV1` column order.
     let (tick, position, owner, ordinal, schema, digest, record_tick, first, count) = node;
-    let set = query.set;
     let consumer = record
         .key
         .open_column(PersonColumnV1::Node(set.owner), &digest)
@@ -1229,7 +1230,7 @@ fn open_node_edges(
         .and_then(|first| stored_u64(count).map(|count| EdgeSpanV1 { first, count }));
     let placed = consumer.and_then(|consumer| span.map(|span| (consumer, span)));
     then_staged(Ok(placed), |(consumer, span)| {
-        node_edges(&consumer, span, query.window.cursor, |number| {
+        node_edges(&consumer, span, after, |number| {
             last.get(record_tick, number, || {
                 let name = EdgeBlockNameV1 {
                     timeline: &set.timeline,
@@ -2930,20 +2931,10 @@ fn input_edges(
         coordinate.owner_id(),
         i64::from(coordinate.output_ordinal())
     ];
-    let after: CursorKeyV1 = (-1, 0, String::new(), 0, None);
-    let query = PageQueryV1 {
-        set,
-        window: PageWindowV1 {
-            tick_bound: i64::MAX,
-            after: &after,
-            cursor: None,
-            row_limit: i64::MAX,
-        },
-    };
     let mut last = LastBlockV1::default();
     let found = optional_row(read.conn, NODE_EDGES_SQL, values, edge_node_row);
     found.and_then(|row| {
-        row.map(|row| settle_factual(edges_of_node(read, &query, &mut last, Ok(row))))
+        row.map(|row| settle_factual(edges_of_node(read, set, None, &mut last, Ok(row))))
             .transpose()
             .map(Option::unwrap_or_default)
     })

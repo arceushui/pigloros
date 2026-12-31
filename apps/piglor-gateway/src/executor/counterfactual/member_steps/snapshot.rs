@@ -78,10 +78,12 @@ fn walk_pages<T: DependencyPagedRowV1>(
         let (request, page) = DependencyPageRequestV1::try_new(scope, after, limit)
             .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
             .and_then(|request| read(&request).map(|page| (request, page)))?;
-        after = page.next().cloned();
-        if !keep(request, page) || after.is_none() {
+        let next = page.next().cloned();
+        let wanted = keep(request, page);
+        let Some(cursor) = next.filter(|_| wanted) else {
             return Ok(());
-        }
+        };
+        after = Some(cursor);
     }
 }
 

@@ -784,6 +784,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_prefix_reads_pass_the_sealed_read_through() {
+        let store = MemoryStore::default();
+        let unknown = TimelineId::new();
+        let read = PrefixReadsV1(&store).read_sealed_prefix(unknown, 1, &[]);
+        assert!(read.is_err());
+        assert_eq!(read, store.read_sealed_prefix(unknown, 1, &[]));
+    }
+
+    #[test]
     fn the_prefix_reads_pass_the_edge_count_through() {
         let store = MemoryStore::default();
         let scope = pos_core::DependencyReadScopeV1::ParentPrefix {

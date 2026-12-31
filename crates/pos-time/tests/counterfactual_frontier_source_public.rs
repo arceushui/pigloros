@@ -2284,6 +2284,8 @@ struct SealedPort {
     legacy: Vec<Hash>,
     /// The nodes whose chain row is missing.
     missing: Vec<Hash>,
+    /// A node that a second stitched segment recorded.
+    later: Option<Hash>,
     failing: Cell<bool>,
 }
 
@@ -2299,6 +2301,30 @@ impl SealedPort {
         (!self.failing.get())
             .then_some(())
             .ok_or(StoreError::StorageFailure)
+    }
+
+    fn recorder(&self, node: &DependencyNodeRecordV1) -> TimelineId {
+        if self.later == Some(node.coordinate().artifact_digest()) {
+            other_fork_id()
+        } else {
+            root_id()
+        }
+    }
+
+    /// The root's entry, then that of the second segment if the port has one.
+    fn stitched(&self) -> Vec<PrefixCommitmentEntryV1> {
+        let mut entries = commitment();
+        if self.later.is_some() {
+            entries.extend(
+                commitment()
+                    .into_iter()
+                    .map(|entry| PrefixCommitmentEntryV1 {
+                        timeline_id: other_fork_id(),
+                        ..entry
+                    }),
+            );
+        }
+        entries
     }
 
     fn proof(&self, node: &DependencyNodeRecordV1) -> ReferencedRootProofV1 {
@@ -2347,13 +2373,13 @@ impl CounterfactualDependencyReadPortV1 for SealedPort {
                     .find(|node| node.coordinate().artifact_digest() == *digest)
             })
             .map(|node| ReferencedRootV1 {
-                timeline_id: root_id(),
+                timeline_id: self.recorder(node),
                 node: node.clone(),
                 proof: self.proof(node),
             })
             .collect();
         Ok(Some(SealedPrefixV1 {
-            commitment: commitment(),
+            commitment: self.stitched(),
             roots,
         }))
     }
@@ -2395,6 +2421,7 @@ fn sealed_port(graph: &Graph, legacy: &[usize], missing: &[usize]) -> TestResult
         port: FakePort::recorded(prefix, 1, vec![(1, fork)]),
         legacy: digests(legacy),
         missing: digests(missing),
+        later: None,
         failing: Cell::new(false),
     })
 }
@@ -2403,23 +2430,37 @@ fn sealed_source(port: SealedPort, limit: usize) -> RecordedFrontierSourceV1<Sea
     RecordedFrontierSourceV1::new(port, generation(1), BOUNDS).with_page_limit(limit)
 }
 
-/// The closure digest of `graph`, built from the core digests alone: its
-/// referenced roots are the prefix sources of the generation's edges.
-fn closure_digest(graph: &Graph) -> [u8; 32] {
-    let fork = fork_part(graph);
-    let hash = |node: &DependencyNodeV1| Hash::from_bytes(node.artifact_digest);
-    let mut roots: Vec<&DependencyNodeV1> = fork
+/// The prefix sources of the generation's edges, in coordinate order.
+fn prefix_sources(graph: &Graph) -> Vec<DependencyNodeV1> {
+    let mut sources: Vec<DependencyNodeV1> = fork_part(graph)
         .edges
-        .iter()
-        .map(|edge| &edge.source)
+        .into_iter()
+        .map(|edge| edge.source)
         .filter(|source| source.tick <= PARENT_CUT_TICK)
         .collect();
-    roots.sort();
-    roots.dedup();
-    let roots: Vec<(TimelineId, Hash)> = roots
-        .into_iter()
-        .map(|node| (root_id(), hash(node)))
+    sources.sort();
+    sources.dedup();
+    sources
+}
+
+/// The closure digest of `graph` over the root alone, built from the core
+/// digests: its referenced roots are the prefix sources of the generation's
+/// edges.
+fn closure_digest(graph: &Graph) -> [u8; 32] {
+    let roots: Vec<(TimelineId, Hash)> = prefix_sources(graph)
+        .iter()
+        .map(|node| (root_id(), Hash::from_bytes(node.artifact_digest)))
         .collect();
+    closure_digest_over(graph, &commitment(), &roots)
+}
+
+fn closure_digest_over(
+    graph: &Graph,
+    commitment: &[PrefixCommitmentEntryV1],
+    roots: &[(TimelineId, Hash)],
+) -> [u8; 32] {
+    let fork = fork_part(graph);
+    let hash = |node: &DependencyNodeV1| Hash::from_bytes(node.artifact_digest);
     let nodes: Vec<Hash> = fork.nodes.iter().map(|node| hash(&node.node)).collect();
     let edges: Vec<(Hash, Hash)> = fork
         .edges
@@ -2427,8 +2468,8 @@ fn closure_digest(graph: &Graph) -> [u8; 32] {
         .map(|edge| (hash(&edge.consumer), hash(&edge.source)))
         .collect();
     *referenced_root_closure_digest_v1(
-        prefix_commitment_digest_v1(&commitment()),
-        referenced_roots_digest_v1(&roots),
+        prefix_commitment_digest_v1(commitment),
+        referenced_roots_digest_v1(roots),
         generation_graph_digest_v1(&nodes, &edges),
     )
     .as_bytes()
@@ -2481,6 +2522,31 @@ fn a_frontier_over_a_sealed_prefix_is_the_whole_prefix_frontier_closed_over_its_
             }
         }
     }
+    Ok(())
+}
+
+/// Roots are digested in the stitching order of the segments that recorded
+/// them, and only then in coordinate order.
+#[test]
+fn a_root_of_a_later_segment_is_digested_after_the_earlier_segment_s() -> TestResult {
+    let plan = plan(|_| {})?;
+    let graph = graph_with(&plan, &[])?;
+    let sources = prefix_sources(&graph);
+    let [first, second] = &sources[..] else {
+        return Err("the generation names two prefix sources".into());
+    };
+    let [first, second] = [first, second].map(|node| Hash::from_bytes(node.artifact_digest));
+    let mut port = sealed_port(&graph, &[], &[])?;
+    port.later = Some(first);
+    let entries = port.stitched();
+    let roots = [(root_id(), second), (other_fork_id(), first)];
+
+    let source = sealed_source(port, MAX_DEPENDENCY_PAGE_ROWS_V1);
+
+    assert_eq!(
+        source.recorded_graph_digest(&plan)?,
+        closure_digest_over(&graph, &entries, &roots)
+    );
     Ok(())
 }
 

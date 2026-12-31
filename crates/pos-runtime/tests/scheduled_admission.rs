@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use pos_core::{
@@ -2694,6 +2694,17 @@ fn a_pass_at_the_bound_rolls_over_and_is_refused_without_rollover() {
     }
 }
 
+/// The Driver name and Event type of each of a hundred residents. A Driver
+/// borrows both for the program's life, which a static lends without a leak.
+static RESIDENTS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let resident = |number| {
+        let name = format!("resident-{number}");
+        let event_type = format!("agent.scheduled.resident-{number}");
+        (name, event_type)
+    };
+    (0..100).map(resident).collect()
+});
+
 /// Residents keep committing across many segments, and a Tick records no more
 /// in a late segment than in an early one.
 #[test]
@@ -2702,10 +2713,10 @@ fn a_hundred_residents_record_the_same_per_tick_across_eleven_segments() {
     for (name, mut store) in stores() {
         let mut session = Session::open(store.as_mut());
         let log = Log::default();
-        for resident in 0..100 {
+        for (resident, event_type) in RESIDENTS.iter() {
             let mut scripted = driver("observer", vec![b"a1"], &log);
-            scripted.name = format!("resident-{resident}").leak();
-            scripted.event_type = format!("agent.scheduled.resident-{resident}").leak();
+            scripted.name = resident;
+            scripted.event_type = event_type;
             register(&mut session.registry, scripted);
         }
         ok(session.pass(store.as_mut()));
