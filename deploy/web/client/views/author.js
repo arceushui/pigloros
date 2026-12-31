@@ -238,6 +238,9 @@ function roomForm(ctx) {
     "Scenario Room",
     "Save Scenario Room",
     async (status) => {
+      if (!context?.governance_record_id) {
+        throw new Error("A Scenario Room cannot be saved without the governance record of this host.");
+      }
       const descriptor = {
         schema_version: 1,
         tick_duration_ms: Number(whole(tick.value.trim(), "Tick length")),
@@ -253,7 +256,7 @@ function roomForm(ctx) {
           dimension,
           value_micro: micro(value, "An initial value"),
         })),
-        governance_ref: context?.governance_record_id,
+        governance_ref: context.governance_record_id,
         privacy_export_ref: consent.value,
       };
       const from = chosenThing(ctx, "room", source.element);
@@ -297,7 +300,7 @@ function roomForm(ctx) {
         ? "The governance record of this host is not known yet."
         : context.governance_record_id
           ? `Governance record of this host: ${context.governance_record_id}`
-          : "This host named no governance record, so it will refuse a room.",
+          : "This host named no governance record, so a room cannot be saved.",
     ),
   );
   return { element, fill };

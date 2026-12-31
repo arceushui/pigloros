@@ -1,5 +1,3 @@
-//! Exact retained CNT1; a tuple comparison never authenticates a release/owner.
-
 use pos_core::community_lifecycle::{
     ArtifactRefV1, CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error,
     CommunityMemberBindingInputV1, CommunityMemberBindingV1, CommunityProfileMemberV1,
@@ -31,18 +29,12 @@ const _: () = assert!(
         < MAX_RECORD
 );
 
-/// CNT1 bound to an actual negotiated tuple and its exact recorded profile.
-///
-/// Runtime metadata is privately staged without a permissive second serializer.
-/// This type is data, not release trust, current admission or a guest permit.
 pub struct CommunityNegotiatedTupleV1<'a> {
     negotiated: &'a NegotiatedCommunityPluginV1,
     profile_body: Zeroizing<Vec<u8>>,
 }
 
 impl<'a> CommunityNegotiatedTupleV1<'a> {
-    /// Validate retained-format bounds and exact mode/runtime/profile identity.
-    ///
     /// # Errors
     /// Rejects absent/foreign runtime/profile, zero release identities and
     /// unsupported larger metadata. Negotiation's actual PMF1/clamping and
@@ -79,18 +71,11 @@ impl<'a> CommunityNegotiatedTupleV1<'a> {
             })
     }
 
-    /// Borrow the original tuple; no cloned capabilities/features are created.
     #[must_use]
     pub const fn negotiated(&self) -> &'a NegotiatedCommunityPluginV1 {
         self.negotiated
     }
 
-    /// Bind the exact installed implementation to this complete retained CNT1.
-    ///
-    /// PMF1 and tuple identities are derived from actual negotiated data; callers
-    /// cannot substitute their hashes. State/initializer/owner arguments remain
-    /// data until the qualified owner verifies the admitted release/generation.
-    ///
     /// # Errors
     /// Rejects a foreign Plugin ID/release, invalid stable entry or zero required
     /// identity. This does not install or authorize a new member/generation.
@@ -115,13 +100,6 @@ impl<'a> CommunityNegotiatedTupleV1<'a> {
         })
     }
 
-    /// Build the profile's cycle-free roster policy from the actual full CNT1.
-    ///
-    /// This row excludes the later CMB1/COB1 identities. The installed owner
-    /// still verifies the actual State schema and admitted initializer source.
-    /// `cadence_interval_ns` is the member's identity-bound cadence interval
-    /// (ADR-129 revision 10, R10.1).
-    ///
     /// # Errors
     /// Rejects a foreign implementation, invalid entry, zero required identity
     /// or zero cadence interval.
@@ -156,9 +134,6 @@ impl<'a> CommunityNegotiatedTupleV1<'a> {
         }
     }
 
-    /// Encode exact 16-field CNT1 with all eight limits and explicit live mode.
-    /// Count the same immutable record first so private copies never need a
-    /// growing allocation, without reserving unrelated maximum-size metadata.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Zeroizing<Vec<u8>> {
         let profile_digest = profile_body_digest(&self.profile_body);
@@ -211,7 +186,6 @@ impl<'a> CommunityNegotiatedTupleV1<'a> {
         out.bytes(profile_digest.as_bytes());
     }
 
-    /// Protected logical CNT1 identity, including mode excluded by profile hash.
     #[must_use]
     pub fn digest(&self) -> Hash {
         let bytes = self.to_canonical_cbor();
@@ -221,12 +195,6 @@ impl<'a> CommunityNegotiatedTupleV1<'a> {
         Hash::from_bytes(*hasher.finalize().as_bytes())
     }
 
-    /// Compare retained bytes to the actual reconstructed tuple/profile.
-    ///
-    /// The owner reconstructs the recorded PMF1/profile, never a current default
-    /// substituted for historical execution. This does not deserialize a new
-    /// worker profile or accept claimed effective limits from wire bytes.
-    ///
     /// # Errors
     /// Rejects oversized bytes, invalid expected metadata and any exact-byte
     /// mismatch, including nonpreferred/unknown/trailing/omitted fields.
@@ -248,14 +216,6 @@ impl<'a> CommunityNegotiatedTupleV1<'a> {
     }
 }
 
-/// Each CDP1 roster row's CNT1 effective State limit in bytes, in roster order.
-///
-/// These are the CSC1 terms of the initialization CBQ1 byte maximum, the
-/// planner's installed `state_limit_bytes` (owner decision on #560, note
-/// 22891). `tuples` are the rows' actual CNT1s, in roster order; each one's
-/// digest must be its row's `CNT1_digest`, so no limit is taken from a CNT1
-/// the CDP1 does not name.
-///
 /// # Errors
 /// Returns `InvalidBinding` for a tuple count other than the roster's and for
 /// a tuple whose digest differs from its row's CNT1 digest.
