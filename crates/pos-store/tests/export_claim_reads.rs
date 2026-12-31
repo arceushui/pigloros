@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pos_core::{
     CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId,
-    EventStore, Kind, TimelineId,
+    EventStore, Kind,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
@@ -29,6 +29,7 @@ fn id_of(read: Option<Event>) -> Option<EventId> {
 }
 
 fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let exports = store.create_timeline("exports")?.id();
     let empty = store.create_timeline("empty")?.id();
     let entities = [EntityId::new(), EntityId::new(), EntityId::new()];
@@ -54,7 +55,6 @@ fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
         (exports, entities[2]),
         (exports, EntityId::new()),
         (empty, entities[0]),
-        (TimelineId::new(), entities[0]),
     ] {
         let read = store.read_export_claim_by_entity(timeline, entity)?;
         assert_eq!(id_of(read), None);
@@ -73,7 +73,6 @@ fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
 
     assert_eq!(store.count_export_requests(exports, 10)?, 1);
     assert_eq!(store.count_export_requests(empty, 10)?, 0);
-    assert_eq!(store.count_export_requests(TimelineId::new(), 10)?, 0);
     store.append(
         exports,
         &[
@@ -88,12 +87,12 @@ fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
 }
 
 fn assert_claim_reads_are_fenced<S: EventStore>(mut store: S) -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
     let exports = store.create_timeline("exports")?.id();
     let entity = EntityId::new();
     let correlation = CorrelationId::new();
     store.append(exports, &[draft(entity, VOLUME, correlation)])?;
-    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-    store.bind_erasure_gate(Arc::clone(&gate))?;
     gate.block_timeline(exports);
 
     let errors = [

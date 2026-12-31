@@ -509,7 +509,7 @@ fn a_follow_on_is_admitted_once_for_a_volume_that_has_more() {
         follow_on(actor, "k-2", EVENTS, EventId::new()),
         follow_on(EntityId::new(), "k-2", EVENTS, previous),
         ExportCommitV1 {
-            principal_id: [9; 16],
+            principal_id: [8; 16],
             ..follow_on(actor, "k-2", EVENTS, previous)
         },
     ] {

@@ -1221,9 +1221,9 @@ impl ExportMemberWriterV1 {
                 (digest, kept)
             }),
             ExportRowSinkV1::Held(held) => {
-                let head = export_part_head(&self.prefix, written);
+                let opening = export_part_head(&self.prefix, written);
                 let mut bytes = Zeroizing::new(Vec::with_capacity(size));
-                bytes.extend_from_slice(&head);
+                bytes.extend_from_slice(&opening);
                 bytes.extend_from_slice(&held);
                 Some((None, Some(bytes)))
             }
