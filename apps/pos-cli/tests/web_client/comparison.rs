@@ -12,15 +12,15 @@ use super::{
     TestResult,
 };
 
-pub(super) const ENSEMBLE: &str = "01JC0GATEWAYW90ENSEMB1E001";
+pub const ENSEMBLE: &str = "01JC0GATEWAYW90ENSEMB1E001";
 const SOCIETY: &str = "01JC0GATEWAYW90S0C1ETY0001";
-pub(super) const ORDINARY: &str = "01JC0GATEWAYW9F0RK00000001";
-pub(super) const ADVERSARIAL: &str = "01JC0GATEWAYW9F0RK00000002";
+pub const ORDINARY: &str = "01JC0GATEWAYW9F0RK00000001";
+pub const ADVERSARIAL: &str = "01JC0GATEWAYW9F0RK00000002";
 const SECOND: &str = "01JC0GATEWAYW90ENSEMB1E002";
 const ASK: &str = "t.click('Compare the Forks')";
 
 /// The example ensemble `name`, forked after the one action of the stand-in's Timeline.
-pub(super) fn ensemble(name: &str) -> TestResult<(u16, Value)> {
+pub fn ensemble(name: &str) -> TestResult<(u16, Value)> {
     let (status, mut ensemble) = response(name)?;
     ensemble["parent_cut"] = json!({ "timeline_id": TIMELINE, "seq": 1 });
     ensemble["horizon_ticks"] = json!(3);
@@ -49,7 +49,7 @@ fn comparing(stub: &Stub) -> TestResult<Page> {
     Ok(page)
 }
 
-pub(super) fn open_compare(browser: &mut Browser) -> TestResult {
+pub fn open_compare(browser: &mut Browser) -> TestResult {
     browser.run(&[
         "t.click('Compare')",
         &format!("t.pick('Decision Preview', '{PREVIEW}', 'Compare two Forks')"),
@@ -88,7 +88,7 @@ fn set_fork_routes(stub: &Stub) -> TestResult {
 }
 
 /// The request the page sends for two Forks of three Ticks after one action.
-pub(super) fn expected_request() -> Value {
+pub fn expected_request() -> Value {
     let set = |value_micro: i64| {
         json!([{
             "ordinal": 0, "effective_tick": 2, "target_entity_id": SOCIETY,
