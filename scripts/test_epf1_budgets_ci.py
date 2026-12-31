@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Tests for the scheduled EPF1 budget run: its setup and its judgment of the records."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import check_epf1_budget_runs as judge
+import check_release_table_tree
+import epf1_budgets_ci as ci
+from test_epf1_budget_tool import record
+
+ROOT = ci.ROOT
+RUN_VALUES = {"memory_bytes": 4_000_000, "output_bytes": 1000, "execution_steps": 20}
+
+
+def passing_set() -> list[dict]:
+    return [record(row, run, **RUN_VALUES) for row in range(1, 7) for run in range(ci.RUNS)]
+
+
+class JudgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.records = self.base / "records"
+        self.records.mkdir()
+        self.baseline = self.base / "ci-baseline.json"
+        self.proposed = self.base / "proposed.json"
+        self.summary = self.base / "summary.md"
+
+    def judged(self, records: list[dict]) -> tuple[int, str]:
+        for old in self.records.glob("*.json"):
+            old.unlink()
+        for index, each in enumerate(records):
+            (self.records / f"{index}.json").write_text(json.dumps(each))
+        arguments = [str(self.records), "--baseline", str(self.baseline)]
+        arguments += ["--proposed", str(self.proposed)]
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}),
+        ):
+            code = judge.main(arguments)
+        return code, output.getvalue()
+
+    def set_baseline(self, records: list[dict]) -> None:
+        self.assertEqual(0, self.judged(records)[0])
+        self.proposed.rename(self.baseline)
+
+    def assert_fails(self, message: str, records: list[dict]) -> None:
+        code, output = self.judged(records)
+        self.assertEqual(1, code, output)
+        self.assertIn(message, output)
+
+    def test_without_a_baseline_a_passing_set_says_that_no_rise_was_checked(self) -> None:
+        code, output = self.judged(passing_set())
+        self.assertEqual(0, code, output)
+        self.assertIn("::warning::No baseline is checked in", output)
+        self.assertIn("rises were NOT checked", self.summary.read_text())
+        proposal = json.loads(self.proposed.read_text())
+        self.assertEqual({str(row) for row in range(1, 7)}, set(proposal["rows"]))
+        self.assertEqual(set(judge.COMPARED), set(proposal["rows"]["1"]))
+        self.assertEqual(4_000_000, proposal["rows"]["1"]["memory_bytes"])
+
+    def test_a_set_at_its_baseline_and_at_the_threshold_passes(self) -> None:
+        records = passing_set()
+        self.set_baseline(records)
+        self.assertEqual(0, self.judged(records)[0])
+        for each in records:
+            each["values"]["memory_bytes"] = 5_000_000
+        code, output = self.judged(records)
+        self.assertEqual(0, code, output)
+        self.assertNotIn("NOT checked", output)
+
+    def test_a_rise_above_the_baseline_fails(self) -> None:
+        records = passing_set()
+        self.set_baseline(records)
+        records[1]["values"]["memory_bytes"] = 5_000_001
+        self.assert_fails("row 1 memory_bytes rose from 4000000 to 5000001", records)
+        # The set itself passes, so its values are still offered for review.
+        self.assertEqual(5_000_001, json.loads(self.proposed.read_text())["rows"]["1"]["memory_bytes"])
+
+    def test_a_rise_from_zero_fails(self) -> None:
+        records = passing_set()
+        self.set_baseline(records)
+        for each in records:
+            if each["row"] in (3, 4):
+                each["values"]["simulation_time_ns"] = 1
+        self.assert_fails("row 3 simulation_time_ns rose from 0 to 1", records)
+
+    def test_a_failed_record_fails_and_proposes_nothing(self) -> None:
+        records = passing_set()
+        records[4].update(status="failed", failure="step create-room: status 409")
+        self.assert_fails("failed: step create-room: status 409", records)
+        self.assertFalse(self.proposed.exists())
+
+    def test_missing_runs_fail(self) -> None:
+        self.assert_fails("there are no records", [])
+        records = passing_set()
+        self.assert_fails("row 6 has no record", [r for r in records if r["row"] != 6])
+        self.assert_fails("row 1 has 1 runs, not 2", records[1:])
+
+    def test_unequal_values_of_rows_3_to_6_fail(self) -> None:
+        for name in ("event_count", "execution_steps", "host_calls", "simulation_time_ns"):
+            records = passing_set()
+            records[-1]["values"][name] += 1
+            expected = "host_calls is not 0" if name == "host_calls" else f"rows 5 and 6 {name}"
+            with self.subTest(name):
+                self.assert_fails(expected, records)
+
+    def test_an_unreadable_baseline_or_record_fails(self) -> None:
+        records = passing_set()
+        self.set_baseline(records)
+        good = json.loads(self.baseline.read_text())
+        lacking = copy.deepcopy(good)
+        del lacking["rows"]["6"]["storage_bytes"]
+        for message, text in (
+            ("lacks storage_bytes of row 6", json.dumps(lacking)),
+            ("not a baseline of format 1", json.dumps({**good, "format": 2})),
+            ("can't be read", "{"),
+        ):
+            self.baseline.write_text(text)
+            with self.subTest(message):
+                self.assert_fails(message, records)
+        self.baseline.unlink()
+        self.assert_fails("can't be read", [{"row": 1}])
+
+    def test_the_checked_in_baseline_is_whole(self) -> None:
+        baseline = ROOT / "scripts/epf1_budgets/ci-baseline.json"
+        if baseline.exists():
+            judge.baseline_rows(baseline)
+
+
+class SetupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+
+    def test_the_table_names_the_files_of_the_row_writer_and_passes_the_tree_check(self) -> None:
+        writer = ROOT / "crates/pos-conformance/examples/provisional_release_rows.rs"
+        written = re.findall(r'"([a-z-]+)\.epf1"', writer.read_text())
+        self.assertEqual([name for name, _, _ in ci.TABLE_ROWS], written)
+
+        path = ci.package_gateway.FAILURE_POLICY
+        document = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "blob", f"HEAD:{path}"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        trust = {
+            mode: {
+                "policy_id": "pigloros-local",
+                "operator_public_key": digit * 64,
+                "genesis_digest": digit * 64,
+            }
+            for mode, digit in zip(ci.MODES, "ab")
+        }
+        tree = ci.git("rev-parse", "HEAD^{tree}")
+        ci.write_table(self.base, tree, ci.git("rev-parse", f"HEAD:{path}"), document, trust)
+        (self.base / Path(path).name).write_bytes(document)
+        check_release_table_tree.check(self.base, ROOT, "HEAD")
+        manifest = json.loads((self.base / "release-table.json").read_text())
+        self.assertEqual("b" * 64, manifest["air_gapped_anchor"]["operator_public_key"])
+        for row in manifest["rows"]:
+            text = (self.base / row["dossier"]).read_text()
+            self.assertEqual(1, text.count("pigloros-release-row"))
+            self.assertEqual(row["profile_id"].startswith("deterministic-"), "failure_policy" in text)
+
+    def test_the_shim_binds_to_the_host_key_only(self) -> None:
+        directory = ci.systemd_creds_shim(self.base / "shim", program="/bin/echo")
+        arguments = ["encrypt", "--name=a b", "--with-key=host+tpm2", "in", "out"]
+        done = subprocess.run(
+            [str(directory / "systemd-creds"), *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual("encrypt --name=a b --with-key=host in out\n", done.stdout)
+        script = (ROOT / "scripts/epf1_budgets/setup-store.sh").read_text()
+        self.assertIn("--with-key=host+tpm2 ", script)
+
+    def test_each_mode_runs_its_three_rows_with_both_drop_ins(self) -> None:
+        for mode, rows, prefix in (
+            ("local", ["1", "3", "5"], ""),
+            ("air-gapped", ["2", "4", "6"], "air-gapped-"),
+        ):
+            found = ci.rows_of(mode)
+            self.assertEqual(rows, [row for _, row, _ in found])
+            for _, _, chosen in found:
+                commands: list[tuple] = []
+                with mock.patch.object(ci, "root", lambda *command: commands.append(command)):
+                    ci.install_drop_ins(chosen["drop_ins"])
+                installed = [command for command in commands if command[0] == "install"]
+                self.assertEqual(
+                    ["local-erasure.conf", "positive-registration.conf"],
+                    [Path(command[-1]).name for command in installed],
+                )
+                self.assertTrue(all(Path(c[-2]).name.startswith(prefix) for c in installed))
+
+    def test_it_runs_only_on_a_ci_runner_and_outside_the_source_tree(self) -> None:
+        arguments = ["prepare", "--work", str(ROOT / "work"), "--signer", "s"]
+        arguments += ["--row-writer", "w", "--evaluator", "e", "--notices", "n"]
+        with mock.patch.dict(os.environ, {"CI": ""}):
+            with self.assertRaisesRegex(AssertionError, "CI runner"):
+                ci.main(arguments)
+        with mock.patch.dict(os.environ, {"CI": "true"}):
+            with self.assertRaisesRegex(AssertionError, "outside the source tree"):
+                ci.main(arguments)
+        self.assertFalse((ROOT / "work").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(argv=sys.argv[:1])

@@ -71,6 +71,22 @@ writes one record, failed runs included; keep them all. Exit status: 0 passed, 1
 refused (nothing changed). A failed record keeps every raw value that could still be read; the
 rest are null. A row 3 to 6 run that counts no `execution_steps` fails.
 
+## Scheduled CI runs
+
+The `epf1-budgets` workflow runs every row twice on a hosted runner, weekly and by hand, and is not
+a required check. `scripts/epf1_budgets_ci.py` builds the Gateway with a provisional release table
+under throwaway keys, installs it in each mode and runs this directory's setup script and lists.
+The runner has no TPM, so the script's `host+tpm2` credentials are bound to the host key there,
+through a `systemd-creds` shim on that run's `PATH`; the scripts and real hosts are unchanged.
+
+`scripts/check_epf1_budget_runs.py` fails the run on a failed or missing run, on values that must
+be equal and differ, and on a value more than 25 percent above `ci-baseline.json`. To set or move
+the baseline, take `proposed-baseline.json` from a run's `epf1-budget-records` artifact, review it
+and check it in here as `ci-baseline.json`. Until that file exists, a run says that no rise was
+checked.
+
+These values set no ceiling and are no release evidence: the official runs are on the release VMs.
+
 ## Ceilings and the pass rule
 
 ```bash
