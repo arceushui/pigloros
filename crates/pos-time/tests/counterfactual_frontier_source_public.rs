@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -21,8 +21,9 @@ use pos_conformance::{
 use pos_core::counterfactual_store::test_fixtures::SeededFactualTickV1;
 use pos_core::factual_dependency::BoundFactualNodeV1;
 use pos_core::{
-    ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, CanonicalBytes, CoreError, CounterfactualBasisV1,
+    generation_graph_digest_v1, prefix_commitment_digest_v1, referenced_root_closure_digest_v1,
+    referenced_roots_digest_v1, ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1,
+    ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes, CoreError, CounterfactualBasisV1,
     CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
     CounterfactualFactsV1, CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1 as StoreError,
@@ -32,9 +33,10 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
     EventReadBounds, EventStore, FactualCutV1, FactualHeadV1, FactualNextSegmentV1,
     FactualOwnerIdV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, PipelineDraftBatchV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
-    Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    PrefixCommitmentEntryV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
+    ReferencedRootProofV1, ReferencedRootV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, SealedPrefixV1, Seq, SeqRange, TickDependencyRecordV1, Timeline,
+    TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1 as AdmissionError, CounterfactualAdmissionRequestV1,
@@ -669,6 +671,15 @@ impl FakePort {
 }
 
 impl CounterfactualDependencyReadPortV1 for FakePort {
+    fn read_sealed_prefix(
+        &self,
+        _: pos_core::TimelineId,
+        _: u64,
+        _: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, StoreError> {
+        Ok(None)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -1488,6 +1499,16 @@ impl<B: ClassifiedCounterfactualStorePortV1> ClassifiedCounterfactualStorePortV1
 }
 
 impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 for Shared<B> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, StoreError> {
+        self.lock()
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -1959,6 +1980,16 @@ struct PrefixOverStore<B> {
 impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1
     for PrefixOverStore<B>
 {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, StoreError> {
+        self.store
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -2248,3 +2279,325 @@ fn declares_then_derives_the_digest_the_recorded_source_reads<B: Backend>() -> T
     Ok(())
 }
 both_backends!(declares_then_derives_the_digest_the_recorded_source_reads);
+
+/// `port` with its parent prefix sealed: the prefix is served only by the
+/// sealed read, so a row or count read of it fails.
+struct SealedPort {
+    port: FakePort,
+    /// The nodes proven by their input edges rather than by a chain row.
+    legacy: Vec<Hash>,
+    /// The nodes whose chain row is missing.
+    missing: Vec<Hash>,
+    failing: Cell<bool>,
+}
+
+impl SealedPort {
+    fn generation_only(scope: DependencyReadScopeV1) -> Result<(), StoreError> {
+        match scope {
+            DependencyReadScopeV1::ParentPrefix { .. } => Err(StoreError::CorruptState),
+            DependencyReadScopeV1::ForkGeneration(_) => Ok(()),
+        }
+    }
+
+    fn available(&self) -> Result<(), StoreError> {
+        (!self.failing.get())
+            .then_some(())
+            .ok_or(StoreError::StorageFailure)
+    }
+
+    fn proof(&self, node: &DependencyNodeRecordV1) -> ReferencedRootProofV1 {
+        let digest = node.coordinate().artifact_digest();
+        let edges = || -> Vec<DependencyEdgeRecordV1> {
+            let prefix = &self.port.prefixes[&root_id()].1;
+            let own = prefix
+                .iter()
+                .filter(|edge| edge.consumer() == node.coordinate());
+            own.cloned().collect()
+        };
+        if self.missing.contains(&digest) {
+            ReferencedRootProofV1::Missing
+        } else if self.legacy.contains(&digest) {
+            ReferencedRootProofV1::Legacy(edges())
+        } else {
+            ReferencedRootProofV1::CommitChain
+        }
+    }
+}
+
+fn commitment() -> Vec<PrefixCommitmentEntryV1> {
+    vec![PrefixCommitmentEntryV1 {
+        timeline_id: root_id(),
+        cut_tick: PARENT_CUT_TICK,
+        seal_digest: Hash::from_bytes([1; 32]),
+        chain_digest: Hash::from_bytes([2; 32]),
+    }]
+}
+
+impl CounterfactualDependencyReadPortV1 for SealedPort {
+    fn read_sealed_prefix(
+        &self,
+        timeline: TimelineId,
+        through_tick: u64,
+        digests: &[Hash],
+    ) -> Result<Option<SealedPrefixV1>, StoreError> {
+        self.available()?;
+        assert_eq!((timeline, through_tick), (root_id(), PARENT_CUT_TICK));
+        let prefix = &self.port.prefixes[&root_id()].0;
+        let roots = digests
+            .iter()
+            .filter_map(|digest| {
+                prefix
+                    .iter()
+                    .find(|node| node.coordinate().artifact_digest() == *digest)
+            })
+            .map(|node| ReferencedRootV1 {
+                timeline_id: root_id(),
+                node: node.clone(),
+                proof: self.proof(node),
+            })
+            .collect();
+        Ok(Some(SealedPrefixV1 {
+            commitment: commitment(),
+            roots,
+        }))
+    }
+
+    fn read_dependency_nodes(
+        &self,
+        request: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, StoreError> {
+        Self::generation_only(request.scope())?;
+        self.available()?;
+        self.port.read_dependency_nodes(request)
+    }
+
+    fn read_dependency_edges(
+        &self,
+        request: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, StoreError> {
+        Self::generation_only(request.scope())?;
+        self.available()?;
+        self.port.read_dependency_edges(request)
+    }
+
+    fn count_dependency_edges(&self, scope: DependencyReadScopeV1) -> Result<u64, StoreError> {
+        Self::generation_only(scope)?;
+        self.available()?;
+        self.port.count_dependency_edges(scope)
+    }
+}
+
+fn sealed_port(graph: &Graph, legacy: &[usize], missing: &[usize]) -> TestResult<SealedPort> {
+    let (prefix, fork) = split_rows(graph)?;
+    let digests = |positions: &[usize]| -> Vec<Hash> {
+        positions
+            .iter()
+            .map(|&at| Hash::from_bytes(graph.nodes[at].node.artifact_digest))
+            .collect()
+    };
+    Ok(SealedPort {
+        port: FakePort::recorded(prefix, 1, vec![(1, fork)]),
+        legacy: digests(legacy),
+        missing: digests(missing),
+        failing: Cell::new(false),
+    })
+}
+
+fn sealed_source(port: SealedPort, limit: usize) -> RecordedFrontierSourceV1<SealedPort> {
+    RecordedFrontierSourceV1::new(port, generation(1), BOUNDS).with_page_limit(limit)
+}
+
+/// The closure digest of `graph`, built from the core digests alone: its
+/// referenced roots are the prefix sources of the generation's edges.
+fn closure_digest(graph: &Graph) -> [u8; 32] {
+    let fork = fork_part(graph);
+    let hash = |node: &DependencyNodeV1| Hash::from_bytes(node.artifact_digest);
+    let mut roots: Vec<&DependencyNodeV1> = fork
+        .edges
+        .iter()
+        .map(|edge| &edge.source)
+        .filter(|source| source.tick <= PARENT_CUT_TICK)
+        .collect();
+    roots.sort();
+    roots.dedup();
+    let roots: Vec<(TimelineId, Hash)> = roots
+        .into_iter()
+        .map(|node| (root_id(), hash(node)))
+        .collect();
+    let nodes: Vec<Hash> = fork.nodes.iter().map(|node| hash(&node.node)).collect();
+    let edges: Vec<(Hash, Hash)> = fork
+        .edges
+        .iter()
+        .map(|edge| (hash(&edge.consumer), hash(&edge.source)))
+        .collect();
+    *referenced_root_closure_digest_v1(
+        prefix_commitment_digest_v1(&commitment()),
+        referenced_roots_digest_v1(&roots),
+        generation_graph_digest_v1(&nodes, &edges),
+    )
+    .as_bytes()
+}
+
+/// `whole` as derived over the sealed prefix: only the graph digest, the
+/// version and so the frontier digest differ.
+fn closed_over(
+    whole: &CounterfactualFrontierDerivationV1,
+    sealed: &CounterfactualFrontierDerivationV1,
+) -> CounterfactualFrontierDerivationV1 {
+    let mut expected = whole.clone();
+    expected.frontier.dependency_graph_digest = sealed.frontier.dependency_graph_digest;
+    expected.frontier.frontier_digest = sealed.frontier.frontier_digest;
+    expected.frontier.sealed_prefix = true;
+    expected
+}
+
+/// The graph with a root that only a legacy input names: no generation edge
+/// takes the exogenous node.
+fn input_only_graph(plan: &CounterfactualPlanV1) -> TestResult<Graph> {
+    let elsewhere = |spec: (usize, usize)| {
+        if spec == (WEATHER, EXOGENOUS) {
+            (WEATHER, FIXED)
+        } else {
+            spec
+        }
+    };
+    let specs = EDGE_SPECS.map(elsewhere);
+    Ok(connect(base_nodes(plan)?, &specs, &[]))
+}
+
+#[test]
+fn a_frontier_over_a_sealed_prefix_is_the_whole_prefix_frontier_closed_over_its_roots() -> TestResult
+{
+    let plan = plan(|_| {})?;
+    for graph in [graph_with(&plan, &[])?, input_only_graph(&plan)?] {
+        let whole = derivation!(&mut recorded_source(&graph, 4)?, &plan)?;
+        let expected = closure_digest(&graph);
+        assert_ne!(expected, whole.frontier.dependency_graph_digest);
+        // A chained root and a legacy one give the same frontier.
+        for legacy in [&[PARENT][..], &[]] {
+            for limit in [1, 3, MAX_DEPENDENCY_PAGE_ROWS_V1] {
+                let port = sealed_port(&graph, legacy, &[])?;
+                let mut source = sealed_source(port, limit);
+                let sealed = derivation!(&mut source, &plan)?;
+                assert_eq!(sealed, closed_over(&whole, &sealed));
+                assert_eq!(sealed.frontier.dependency_graph_digest, expected);
+                assert_eq!(source.recorded_graph_digest(&plan)?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_declared_generation_over_a_sealed_prefix_has_the_recorded_digest() -> TestResult {
+    let plan = plan(|_| {})?;
+    let graph = graph_with(&plan, &[])?;
+    let fork = fork_part(&graph);
+    for limit in [1, MAX_DEPENDENCY_PAGE_ROWS_V1] {
+        let port = sealed_port(&graph, &[PARENT], &[])?;
+        let source =
+            PrefixSeededFrontierSourceV1::new(port, fork.nodes.clone(), fork.edges.clone(), BOUNDS)
+                .with_page_limit(limit);
+        assert_eq!(source.recorded_graph_digest(&plan)?, closure_digest(&graph));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_legacy_root_is_checked_by_its_own_edges_and_a_chained_one_by_its_row() -> TestResult {
+    let omitted = (PARENT, EXOGENOUS);
+    let reject = plan(|_| {})?;
+    let graph = graph_with(&reject, &[omitted])?;
+    let incomplete = |missing_source_digest| {
+        Err(AdmissionError::DependencyGraphIncomplete(
+            UnknownEdgeCoordinateV1 {
+                consumer: graph.nodes[PARENT].node.clone(),
+                missing_source_digest,
+            },
+        ))
+    };
+    let mut legacy = sealed_source(sealed_port(&graph, &[PARENT], &[])?, 4);
+    let source = graph.nodes[EXOGENOUS].node.artifact_digest;
+    assert_eq!(derivation!(&mut legacy, &reject), incomplete(Some(source)));
+    let mut unproven = sealed_source(sealed_port(&graph, &[], &[PARENT])?, 4);
+    assert_eq!(derivation!(&mut unproven, &reject), incomplete(None));
+    // A chain row proves the root, whose own edges are then not loaded.
+    let mut chained = sealed_source(sealed_port(&graph, &[], &[])?, 4);
+    let proven = derivation!(&mut chained, &reject)?;
+    assert_eq!(
+        proven.frontier.dependency_graph_digest,
+        closure_digest(&graph)
+    );
+
+    let fallback = plan(|plan| plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut)?;
+    let graph = graph_with(&fallback, &[omitted])?;
+    let whole = derivation!(&mut recorded_source(&graph, 4)?, &fallback)?;
+    let mut legacy = sealed_source(sealed_port(&graph, &[PARENT], &[])?, 4);
+    let sealed = derivation!(&mut legacy, &fallback)?;
+    assert_eq!(sealed, closed_over(&whole, &sealed));
+    assert!(!sealed.frontier.unknown_edge_coordinates.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_scan_over_a_sealed_prefix_finishes_in_steps_with_the_closure_digest() -> TestResult {
+    let plan = plan(|_| {})?;
+    for graph in [graph_with(&plan, &[])?, input_only_graph(&plan)?] {
+        let expected = closure_digest(&graph);
+        for rows in [1, 2, 5, MAX_GRAPH_SCAN_ROWS_V1] {
+            for limit in [1, 3, MAX_DEPENDENCY_PAGE_ROWS_V1] {
+                let source = sealed_source(sealed_port(&graph, &[PARENT], &[])?, limit);
+                let mut scan = RecordedGraphScanV1::new(rows);
+                let mut steps = 1;
+                // Every other step fails at its first read and is taken again.
+                let digest = loop {
+                    source.port().failing.set(steps % 2 == 0);
+                    match source.scan_recorded_graph(&plan, &mut scan) {
+                        Ok(Some(digest)) => break digest,
+                        Ok(None) => {}
+                        Err(error) => {
+                            assert_eq!(*error, AdmissionError::Store(StoreError::StorageFailure))
+                        }
+                    }
+                    steps += 1;
+                    assert!(steps < 1_000);
+                };
+                assert_eq!(digest, expected);
+                assert_eq!(steps > 1, rows < MAX_GRAPH_SCAN_ROWS_V1);
+                source.port().failing.set(true);
+                assert_eq!(source.scan_recorded_graph(&plan, &mut scan)?, Some(digest));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scan_over_a_sealed_prefix_refuses_what_one_read_refuses() -> TestResult {
+    let plan = plan(|_| {})?;
+    let graph = graph_with(&plan, &[(PARENT, EXOGENOUS)])?;
+    let source = sealed_source(sealed_port(&graph, &[PARENT], &[])?, 4);
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
+    let refused = source.scan_recorded_graph(&plan, &mut scan);
+    assert!(matches!(
+        refused.map_err(|error| *error),
+        Err(AdmissionError::DependencyGraphIncomplete(_))
+    ));
+
+    // The generation alone has more edges than the bound.
+    let graph = graph_with(&plan, &[])?;
+    let bounds = Bounds {
+        max_edges: 3,
+        ..BOUNDS
+    };
+    let port = sealed_port(&graph, &[PARENT], &[])?;
+    let source = RecordedFrontierSourceV1::new(port, generation(1), bounds).with_page_limit(2);
+    let mut scan = RecordedGraphScanV1::new(MAX_GRAPH_SCAN_ROWS_V1);
+    assert_eq!(
+        source
+            .scan_recorded_graph(&plan, &mut scan)
+            .map_err(|error| *error),
+        Err(AdmissionError::DependencyGraphInvalid)
+    );
+    Ok(())
+}

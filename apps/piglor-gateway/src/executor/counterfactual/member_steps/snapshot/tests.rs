@@ -2,7 +2,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use pos_core::{
     fork_ancestry, AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1,
-    EventDraft, EventStore, Kind,
+    EventDraft, EventStore, Kind, MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
 };
 use pos_runtime::{
     LocalScheduledAdmissionHostV1, PluginRegistry, ScheduledAdmissionPortsV1,
@@ -66,7 +66,15 @@ fn restored<S: RecordingStore>(history: &History<S>) -> PluginRegistry {
     registry
 }
 
-fn history<S: RecordingStore>(mut store: S) -> History<S> {
+fn history<S: RecordingStore>(store: S) -> History<S> {
+    history_with(store, |_, _| {})
+}
+
+/// [`history`], with `between` run on the root between its two recorded passes.
+fn history_with<S: RecordingStore>(
+    mut store: S,
+    between: impl FnOnce(&mut S, TimelineId),
+) -> History<S> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     must(store.bind_erasure_gate(Arc::clone(&gate)));
     let root = must(store.create_timeline("factual")).id();
@@ -78,6 +86,7 @@ fn history<S: RecordingStore>(mut store: S) -> History<S> {
     must(store.append(root, &[input]));
     let mut recording = registry(&gate, &[INPUT_EVENT]);
     run_pass(&mut store, &mut recording, root);
+    between(&mut store, root);
     run_pass(&mut store, &mut recording, root);
     let head = must(store.last_committed_factual_tick(root));
 
@@ -244,8 +253,9 @@ fn assert_uncaptured<S: RecordingStore>(history: &History<S>) {
     }
 }
 
-/// The dry run over the snapshot is the dry run over the store.
-fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) {
+/// The dry run over the snapshot is the dry run over the store. Answers
+/// whether its frontier is over a sealed prefix.
+fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) -> bool {
     let lab = Lab::new(StoreConfig::Memory);
     let forked = ForkedMemberV1 {
         timeline_id: history.fork,
@@ -285,6 +295,7 @@ fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) {
         declared.derivation.frontier.global_frontier_tick,
         history.plan.first_tick
     );
+    declared.derivation.frontier.sealed_prefix
 }
 
 fn assert_snapshot<S: RecordingStore>(store: S) {
@@ -292,7 +303,55 @@ fn assert_snapshot<S: RecordingStore>(store: S) {
     assert_events_and_pages(&history);
     assert_factual_nodes(&history);
     assert_uncaptured(&history);
-    assert_same_dry_run(&history);
+    assert!(!assert_same_dry_run(&history));
+}
+
+/// Node counts that leave the open factual set no room for one more Tick.
+const fn full_set() -> RecordedSetCountsV1 {
+    RecordedSetCountsV1 {
+        nodes: MAX_RECORDED_DEPENDENCY_NODES_V1 - MAX_TICK_DEPENDENCY_NODES_V1 + 1,
+        edges: 0,
+        inputs: 0,
+    }
+}
+
+/// The snapshot of a sealed prefix answers as its store, and the dry run over
+/// either derives the frontier over that sealed prefix.
+fn assert_sealed_snapshot<S: RecordingStore>(history: &History<S>) {
+    let snapshot = capture(history);
+    let (root, cut) = (history.root, history.plan.parent_cut_tick);
+    let request = first_page(scope(history), MAX_DEPENDENCY_PAGE_ROWS_V1);
+    let page = must(history.store.read_dependency_nodes(&request));
+    let digests: Vec<Hash> = page
+        .items()
+        .iter()
+        .map(|node| node.coordinate().artifact_digest())
+        .collect();
+    let stored = must(history.store.read_sealed_prefix(root, cut, &digests));
+    assert!(stored.is_some());
+    assert_eq!(
+        must(snapshot.read_sealed_prefix(root, cut, &digests)),
+        stored
+    );
+    let refused = Err(CounterfactualStoreErrorV1::StorageFailure);
+    assert_eq!(snapshot.read_sealed_prefix(root, 0, &digests), refused);
+    assert_eq!(
+        snapshot.read_sealed_prefix(history.fork, cut, &digests),
+        refused
+    );
+    assert!(assert_same_dry_run(history));
+}
+
+#[test]
+fn a_snapshot_of_a_sealed_prefix_gives_the_dry_run_of_its_store() {
+    let memory = history_with(MemoryStore::new(), |store, root| {
+        store.fill_factual_set_for_test(root, full_set());
+    });
+    assert_sealed_snapshot(&memory);
+    let sqlite = history_with(must(SqliteStore::open_in_memory()), |store, root| {
+        must(store.fill_factual_set_for_test(root, full_set()));
+    });
+    assert_sealed_snapshot(&sqlite);
 }
 
 #[test]
@@ -483,6 +542,18 @@ impl FactualPrefixReadPortV1 for Faulty<'_> {
 }
 
 impl CounterfactualDependencyReadPortV1 for Faulty<'_> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.stored("sealed prefix").and_then(|()| {
+            self.store
+                .read_sealed_prefix(timeline, through_tick, digests)
+        })
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -523,6 +594,7 @@ fn a_failed_read_fails_the_capture_with_its_cause() {
         ("prefix", core("prefix")),
         ("node pages", retried),
         ("edge pages", retried),
+        ("sealed prefix", retried),
         ("event nodes", core("event nodes")),
         ("digest nodes", core("digest nodes")),
         ("step nodes", core("step nodes")),

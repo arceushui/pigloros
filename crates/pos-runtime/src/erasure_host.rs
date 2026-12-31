@@ -8195,6 +8195,21 @@ mod tests {
     }
 
     impl pos_core::CounterfactualDependencyReadPortV1 for FaultStoreV1 {
+        fn read_sealed_prefix(
+            &self,
+            timeline: pos_core::TimelineId,
+            through_tick: u64,
+            digests: &[pos_core::Hash],
+        ) -> Result<Option<pos_core::SealedPrefixV1>, pos_core::CounterfactualStoreErrorV1>
+        {
+            pos_core::CounterfactualDependencyReadPortV1::read_sealed_prefix(
+                &self.inner,
+                timeline,
+                through_tick,
+                digests,
+            )
+        }
+
         fn read_dependency_nodes(
             &self,
             request: &pos_core::DependencyPageRequestV1,

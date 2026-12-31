@@ -610,6 +610,16 @@ impl<B: ClassifiedBackend> ClassifiedBackend for Faulty<B> {
 }
 
 impl<B: RecordingBackend> CounterfactualDependencyReadPortV1 for Faulty<B> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.inner
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,

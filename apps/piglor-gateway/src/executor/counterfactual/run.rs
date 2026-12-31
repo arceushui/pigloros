@@ -572,6 +572,15 @@ struct ReadView<'a, P: ?Sized>(&'a P);
 impl<P: CounterfactualDependencyReadPortV1 + ?Sized> CounterfactualDependencyReadPortV1
     for ReadView<'_, P>
 {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.0.read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,

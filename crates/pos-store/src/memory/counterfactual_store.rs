@@ -777,6 +777,18 @@ impl MemoryStore {
             .and_then(|entries| step(&entries, drafts).map(|tick| (entries, tick)))
     }
 
+    /// Stage an invalidation's first Tick, once its frontier matches the
+    /// Fork's prefix.
+    fn staged_first_tick<E: From<CounterfactualStoreErrorV1>>(
+        &mut self,
+        command: &CounterfactualInvalidationCommandV1,
+        step: impl Fn(&ForkEntriesV1<'_>, &PipelineDraftBatchV1) -> Result<StagedTickV1, E>,
+    ) -> Result<(ForkEntriesV1<'_>, StagedTickV1), E> {
+        let fork = command.fork();
+        self.check_frontier_version(fork, command.frontier().sealed_prefix())?;
+        self.staged_tick(fork, command.first_tick_drafts(), step)
+    }
+
     /// The Fork's committed head, generation, and published facts.
     fn persisted_counterfactual_basis(
         &self,
@@ -803,7 +815,7 @@ impl MemoryStore {
                 conflict,
             ));
         }
-        let (mut entries, tick) = self.staged_tick(fork, command.first_tick_drafts(), step)?;
+        let (mut entries, tick) = self.staged_first_tick(command, step)?;
         // The receipt is built and sealed before anything is installed, so
         // even its `CorruptState` rejection commits nothing.
         command

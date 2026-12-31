@@ -106,8 +106,6 @@ use pos_core::counterfactual_dependency::{decode_row_values_v1, encode_row_value
 #[cfg(any(test, feature = "test-support"))]
 use pos_core::counterfactual_store::test_fixtures::{FactualSegmentRowsV1, SeededFactualTickV1};
 use pos_core::factual_dependency::BoundFactualNodeV1;
-#[cfg(any(test, feature = "test-support"))]
-use pos_core::SegmentSealV1;
 use pos_core::{
     CoreError, CounterfactualBasisV1, CounterfactualDependencyErrorV1,
     CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
@@ -119,7 +117,8 @@ use pos_core::{
     FactualHeadV1, FactualNextSegmentV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
     ForkGenerationV1, Hash, PersonColumnV1, PersonKeyColumnV1, PersonRecordRefV1,
     PersonTickRowRefV1, PersonTickTableV1, PipelineAdmissionBasisV1, PipelineDraftBatchV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, SegmentFrontierV1, Seq,
+    PrefixCommitmentEntryV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
+    ReferencedRootProofV1, ReferencedRootV1, SealedPrefixV1, SegmentFrontierV1, SegmentSealV1, Seq,
     SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
 };
 
@@ -295,6 +294,17 @@ impl SegmentRowsV1 {
     }
 }
 
+/// The chain digest of a record-chain row.
+fn chain_digest(
+    store: &MemoryStore,
+    owner: TimelineId,
+    tick: u64,
+    sealed: &SealedValuesV1,
+) -> Result<Hash, CoreError> {
+    let row = opened_row::<2>(store, owner, CHAIN_TABLE_NAME, tick, sealed);
+    settle_factual(then_staged(row, |[_, chain]| Ok(stored_digest(chain))))
+}
+
 /// The head of a Timeline without a recorded Tick.
 const NO_HEAD: FactualHeadV1 = FactualHeadV1 {
     tick: 0,
@@ -302,6 +312,7 @@ const NO_HEAD: FactualHeadV1 = FactualHeadV1 {
 };
 
 /// One segment of a Timeline's fork ancestry, as far as it is visible.
+#[derive(Clone, Copy)]
 struct VisibleSetV1<'a> {
     /// The Timeline that owns the segment's set.
     owner: TimelineId,
@@ -579,7 +590,8 @@ impl DependencyRowsV1 {
         owner: TimelineId,
     ) -> Result<OpenSegmentV1, CoreError> {
         let first = self.commit_ranges.values().next().map(|range| range.tick);
-        self.latest_frontier(store, owner).and_then(|frontier| {
+        let latest = self.frontier_at(store, owner, u64::MAX);
+        latest.and_then(|frontier| {
             let opening = frontier.map_or(0, |found| found.opening_tick);
             let chain = self.chain_since(store, owner, opening);
             chain.map(|chain| OpenSegmentV1 {
@@ -591,22 +603,24 @@ impl DependencyRowsV1 {
         })
     }
 
-    /// The frontier that opened the open segment; segment 0 has none.
-    fn latest_frontier(
+    /// The frontier that opens the segment holding `tick`; segment 0 has
+    /// none.
+    fn frontier_at(
         &self,
         store: &MemoryStore,
         owner: TimelineId,
+        tick: u64,
     ) -> Result<Option<SegmentFrontierV1>, CoreError> {
-        let latest = self.segments.frontiers.iter().next_back();
-        latest
-            .map(|(index, sealed)| {
-                let opened = opened_row::<2>(store, owner, FRONTIERS_TABLE_NAME, *index, sealed);
-                let frontier = then_staged(opened, |[bytes, _]| {
-                    Ok(SegmentFrontierV1::decode(&bytes).or(Err(StoreError::CorruptState)))
-                });
-                settle_factual(frontier)
-            })
-            .transpose()
+        let newest = self.segments.frontiers.iter().rev();
+        let mut opened = newest.map(|(index, sealed)| {
+            let row = opened_row::<2>(store, owner, FRONTIERS_TABLE_NAME, *index, sealed);
+            let frontier = then_staged(row, |[bytes, _]| {
+                Ok(SegmentFrontierV1::decode(&bytes).or(Err(StoreError::CorruptState)))
+            });
+            settle_factual(frontier)
+        });
+        let held = opened.find(|found| !found.as_ref().is_ok_and(|held| held.opening_tick > tick));
+        held.transpose()
     }
 
     /// The chain rows of the segment that opens at `opening`, if it has one.
@@ -620,14 +634,29 @@ impl DependencyRowsV1 {
         rows.next()
             .map(|(from_tick, first)| {
                 let (tick, sealed) = rows.next_back().unwrap_or((from_tick, first));
-                let opened = opened_row::<2>(store, owner, CHAIN_TABLE_NAME, *tick, sealed);
-                let digest = then_staged(opened, |[_, chain]| Ok(stored_digest(chain)));
-                settle_factual(digest).map(|latest| SegmentChainV1 {
+                chain_digest(store, owner, *tick, sealed).map(|latest| SegmentChainV1 {
                     from_tick: *from_tick,
                     latest,
                 })
             })
             .transpose()
+    }
+
+    /// The first Tick of the Timeline with a record-chain row, if it has one:
+    /// segment 0's seal records it once that segment is sealed.
+    fn chained_from(
+        &self,
+        store: &MemoryStore,
+        owner: TimelineId,
+    ) -> Result<Option<u64>, CoreError> {
+        let open = || Ok(self.segments.chain.keys().next().copied());
+        self.segments.seals.get(&0).map_or_else(open, |sealed| {
+            let row = opened_row::<1>(store, owner, SEALS_TABLE_NAME, 0, sealed);
+            let seal = then_staged(row, |[bytes]| {
+                Ok(SegmentSealV1::decode(&bytes).or(Err(StoreError::CorruptState)))
+            });
+            settle_factual(seal).map(|seal| Some(seal.chain_from_tick))
+        })
     }
 
     /// Index a node by its sealed artifact digest and, when its output ordinal
@@ -952,6 +981,151 @@ impl VisibleSetV1<'_> {
             })
             .transpose()
     }
+}
+
+impl VisibleSetV1<'_> {
+    /// The set as seen through `tick`.
+    fn capped(self, tick: u64) -> Self {
+        Self {
+            bound: self.bound.min(tick),
+            ..self
+        }
+    }
+
+    /// The frontier of the segment that holds the set's last visible Tick.
+    fn cut_frontier(&self, store: &MemoryStore) -> Result<Option<SegmentFrontierV1>, CoreError> {
+        self.rows.frontier_at(store, self.owner, self.bound)
+    }
+
+    /// What the set contributes to the prefix commitment, `frontier` being
+    /// its [`Self::cut_frontier`].
+    fn commitment_entry(
+        &self,
+        store: &MemoryStore,
+        frontier: Option<&SegmentFrontierV1>,
+    ) -> Result<PrefixCommitmentEntryV1, CoreError> {
+        let opening = frontier.map_or(0, |found| found.opening_tick);
+        let seal = frontier.map_or_else(Hash::zero, |found| found.previous_seal_digest);
+        let mut chained = self.rows.segments.chain.range(opening..=self.bound);
+        let latest = chained.next_back();
+        latest
+            .map(|(tick, sealed)| chain_digest(store, self.owner, *tick, sealed))
+            .transpose()
+            .map(|chain| PrefixCommitmentEntryV1 {
+                timeline_id: self.owner,
+                cut_tick: self.bound,
+                seal_digest: seal,
+                chain_digest: chain.unwrap_or_else(Hash::zero),
+            })
+    }
+
+    /// The visible node with the digest and what proves its input edges.
+    fn referenced_root(
+        &self,
+        read: &MemoryReadV1<'_>,
+        digest: &Hash,
+    ) -> Result<Option<ReferencedRootV1>, CoreError> {
+        let found = self.digest_node(read, digest);
+        found.and_then(|found| {
+            found
+                .map(|(node, _)| {
+                    self.root_proof(read, &node).map(|proof| ReferencedRootV1 {
+                        timeline_id: self.owner,
+                        node,
+                        proof,
+                    })
+                })
+                .transpose()
+        })
+    }
+
+    /// A chained Tick is proven by its chain row, and a Tick before the first
+    /// chained one by its input edges.
+    fn root_proof(
+        &self,
+        read: &MemoryReadV1<'_>,
+        node: &DependencyNodeRecordV1,
+    ) -> Result<ReferencedRootProofV1, CoreError> {
+        let tick = node.coordinate().tick();
+        if self.rows.segments.chain.contains_key(&tick) {
+            return Ok(ReferencedRootProofV1::CommitChain);
+        }
+        self.rows
+            .chained_from(read.store, self.owner)
+            .and_then(|from| {
+                if from.is_some_and(|from| tick >= from) {
+                    Ok(ReferencedRootProofV1::Missing)
+                } else {
+                    let edges = self.input_edges(read, node);
+                    edges.map(ReferencedRootProofV1::Legacy)
+                }
+            })
+    }
+
+    /// The stored input edges of a node of the set.
+    fn input_edges(
+        &self,
+        read: &MemoryReadV1<'_>,
+        node: &DependencyNodeRecordV1,
+    ) -> Result<Vec<DependencyEdgeRecordV1>, CoreError> {
+        let mut last = LastBlockV1::default();
+        let row = self.rows.nodes.get_key_value(&node.cursor()).into_iter();
+        row.map(|(key, row)| {
+            settle_factual(self.rows.open_node_edges(read, key, row, None, &mut last))
+        })
+        .collect::<Result<Vec<_>, CoreError>>()
+        .map(|edges| edges.concat())
+    }
+}
+
+/// The cut frontier of each set.
+fn cut_frontiers(
+    store: &MemoryStore,
+    sets: &[VisibleSetV1<'_>],
+) -> Result<Vec<Option<SegmentFrontierV1>>, CoreError> {
+    sets.iter().map(|set| set.cut_frontier(store)).collect()
+}
+
+/// The sealed prefix of `sets` through `through_tick`, with the node of each
+/// digest, or `None` when no set has a segment that opened at or before its
+/// cut.
+fn sealed_prefix_over(
+    read: &MemoryReadV1<'_>,
+    sets: &[VisibleSetV1<'_>],
+    through_tick: u64,
+    digests: &[Hash],
+) -> Result<Option<SealedPrefixV1>, CoreError> {
+    let capped: Vec<_> = sets.iter().map(|set| set.capped(through_tick)).collect();
+    cut_frontiers(read.store, &capped).and_then(|frontiers| {
+        let sealed = frontiers.iter().any(Option::is_some);
+        sealed
+            .then(|| closure_of(read, &capped, &frontiers, digests))
+            .transpose()
+    })
+}
+
+/// The commitment and the asked nodes of a sealed prefix.
+fn closure_of(
+    read: &MemoryReadV1<'_>,
+    sets: &[VisibleSetV1<'_>],
+    frontiers: &[Option<SegmentFrontierV1>],
+    digests: &[Hash],
+) -> Result<SealedPrefixV1, CoreError> {
+    let commitment = sets
+        .iter()
+        .zip(frontiers)
+        .map(|(set, frontier)| set.commitment_entry(read.store, frontier.as_ref()))
+        .collect::<Result<Vec<_>, CoreError>>();
+    let roots = digests
+        .iter()
+        .map(|digest| first_visible(sets, |set| set.referenced_root(read, digest)))
+        .collect::<Result<Vec<_>, CoreError>>();
+    commitment.and_then(|commitment| {
+        roots.map(|roots| SealedPrefixV1 {
+            commitment,
+            roots: roots.into_iter().flatten().collect(),
+        })
+    })
 }
 
 /// Whether a community profile binds the Timeline of the last set, on its own
@@ -1441,6 +1615,26 @@ impl MemoryStore {
         found.for_each(|(state, sealed)| state.record_dependencies(record, sealed));
     }
 
+    /// Refuse a frontier whose version does not match the Fork's inherited
+    /// prefix: version 2 is for a sealed one only.
+    pub(super) fn check_frontier_version(
+        &self,
+        fork: TimelineId,
+        sealed_frontier: bool,
+    ) -> Result<(), StoreError> {
+        let frontiers = self
+            .visible_sets(fork)
+            .and_then(|sets| cut_frontiers(self, &sets[..sets.len().saturating_sub(1)]));
+        frontiers
+            .or(Err(StoreError::StorageFailure))
+            .and_then(|frontiers| {
+                let sealed = frontiers.iter().any(Option::is_some);
+                (sealed == sealed_frontier)
+                    .then_some(())
+                    .ok_or(StoreError::FieldOutOfBounds)
+            })
+    }
+
     /// Admit and seal the first record, commit the invalidation with the
     /// caller's staging `step`, and record the rows under the new generation
     /// only if it committed.
@@ -1670,6 +1864,18 @@ impl CounterfactualDependencyRecordingPortV1 for MemoryStore {
 }
 
 impl CounterfactualDependencyReadPortV1 for MemoryStore {
+    fn read_sealed_prefix(
+        &self,
+        timeline: TimelineId,
+        through_tick: u64,
+        digests: &[Hash],
+    ) -> Result<Option<SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        let read = self.read_factual(timeline, |read, sets| {
+            sealed_prefix_over(read, sets, through_tick, digests)
+        });
+        fenced_result(read.map(Ok))
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -2028,6 +2234,14 @@ impl MemoryStore {
         let tally = rows.tallies.entry(head.map_or(0, |range| range.tick));
         let tally = tally.or_default();
         *tally = summed(*tally, counts);
+    }
+
+    /// Drop the chain row of one Tick, as a faulty store would leave it.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn drop_chain_row_for_test(&mut self, timeline: TimelineId, tick: u64) {
+        let rows = self.dependency_prefixes.entry(timeline).or_default();
+        rows.segments.chain.remove(&tick);
     }
 
     /// The segment rows held for the Timeline, read by no fence: seals,

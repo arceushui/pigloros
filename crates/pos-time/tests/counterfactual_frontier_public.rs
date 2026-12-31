@@ -431,6 +431,7 @@ fn derives_canonical_frontier_from_intervention_reachability() -> TestResult {
         classification_bundle_digest: plan.classification_bundle_digest,
         provenance_digest: FRONTIER_PROVENANCE,
         frontier_digest: frontier.frontier_digest,
+        sealed_prefix: false,
     };
     assert_eq!(frontier, expected);
     assert_eq!(frontier.frontier_digest, frontier.digest()?);
