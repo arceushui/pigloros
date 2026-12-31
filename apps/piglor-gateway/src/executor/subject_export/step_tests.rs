@@ -358,7 +358,7 @@ fn a_mode_migration_inside_a_long_timeline_is_claimed_with_both_epochs() {
             host,
             actor,
             root,
-            directory,
+            directory: _directory,
             ..
         } = stage(sqlite, 300);
         let mut host = migrate_export_host(host);
@@ -1398,7 +1398,7 @@ mod linux {
                 mut host,
                 actor,
                 root,
-                directory,
+                directory: _directory,
                 ..
             } = stage(sqlite, LARGE);
             append_many(&mut host, root, EntityId::new(), 1);
