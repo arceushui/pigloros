@@ -18,7 +18,6 @@ Needs Python 3.12 or newer, on Linux.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import os
@@ -51,7 +50,6 @@ SUITE = {
 }
 MODES = ("local", "air-gapped")
 # The resident key file, which lies in the store directory beside the database.
-KEY_FILE = "resident-keys.v1"
 # A retryable answer of one of these is no refusal: the request is sent again.
 RETRIED = (429, 503, 504)
 # The areas that commit one Event each per Tick.
@@ -59,8 +57,6 @@ AREAS = 3
 RECORD_FORMAT = 1
 # Makes the host identifier this program's own: it matches no other digest of the machine ID.
 HOST_DOMAIN = b"pigloros release parity host\0"
-# What ends a run early and must still reach the removal of the written state.
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 # The members of an execution profile, and those of them that differ from row to row.
 PROFILE = tuple(
     f"/execution_profile/{name}"
@@ -86,21 +82,6 @@ def host_identifier(machine_id: Path) -> str:
     if not re.fullmatch("[0-9a-f]{32}", value) or not value.strip("0"):
         raise tool.Refused(f"no host identifier: {machine_id} holds no machine ID")
     return hashlib.sha256(HOST_DOMAIN + value.encode()).hexdigest()
-
-
-@contextlib.contextmanager
-def handling(handler, *numbers: signal.Signals):
-    """`handler` for these signals, and the handlers of before afterwards."""
-    previous = [(number, signal.signal(number, handler)) for number in numbers]
-    try:
-        yield
-    finally:
-        for number, old in previous:
-            signal.signal(number, old)
-
-
-def interrupt(number: int, frame) -> None:
-    raise KeyboardInterrupt
 
 
 def retry_delay(status: int, headers: dict, data: bytes, interval: float) -> float | None:
@@ -574,7 +555,7 @@ def remove_state(host: tool.Host) -> None:
         raise tool.RunFailed(f"{tool.SERVICE} is {state}")
     database = f"{tool.DATABASE}-"
     for entry in host.store.iterdir():
-        if entry.name == tool.DATABASE or entry.name.startswith((database, KEY_FILE)):
+        if entry.name == tool.DATABASE or entry.name.startswith((database, tool.KEY_FILE)):
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
             else:
@@ -619,11 +600,12 @@ def run(
                 raise tool.Refused(f"{release_table} holds no {epf1.name}")
             epf1_digests[chosen["epf1"]] = blake3(epf1.read_bytes()).hex()
         tool.check_restore(host, prepared, replace_store)
-        tool.check_trial_principal(host.run, host.principal)
+        tool.check_trial_state(host.run, host.principal, host.store)
+        tool.check_only_prepared(host.store, prepared)
     except tool.RunFailed as error:
         raise tool.Refused(str(error)) from error
-    if not (prepared / KEY_FILE).is_file():
-        raise tool.Refused(f"{prepared} holds no {KEY_FILE}")
+    if not (prepared / tool.KEY_FILE).is_file():
+        raise tool.Refused(f"{prepared} holds no {tool.KEY_FILE}")
     if Path(os.path.realpath(records)).is_relative_to(host.store):
         raise tool.Refused(f"the records directory must lie outside {host.store}")
     identity.update(
@@ -660,7 +642,7 @@ def run(
         record["status"] = "failed" if failed else "passed"
     finally:
         # A second signal must not cut the removal short.
-        with handling(signal.SIG_IGN, signal.SIGINT, *STOP_SIGNALS):
+        with tool.handling(signal.SIG_IGN, signal.SIGINT, *tool.STOP_SIGNALS):
             try:
                 # An interrupted list leaves the service running.
                 host.systemctl("stop", tool.SERVICE)
@@ -920,7 +902,7 @@ def main(arguments: list[str], host: tool.Host | None = None) -> int:
     try:
         if options.command == "judge":
             return judge_files(options.records)
-        with handling(interrupt, *STOP_SIGNALS):
+        with tool.handling(tool.interrupt, *tool.STOP_SIGNALS):
             record = run(
                 host or tool.Host(),
                 options.mode,

@@ -61,8 +61,10 @@ An Air-Gapped host also takes `--closure-other DIR`: a whole bundle closure (it 
 **The run replaces and removes the host's state.** It refuses, and changes nothing, unless all of
 this holds:
 
-- the Local Principal is the one of the workload lists' setup script, as
-  `reset_trial_host.py`, the parity program and the budget runs require too;
+- the state is trial state, as `reset_trial_host.py`, the parity program and the budget runs
+  require too: the Local Principal credential is that of the workload lists' setup script, and every
+  grant the store records names its Principal and actor. A store that records none passes only
+  without a resident key file older than that credential;
 - the store has no database and no key file, or every Timeline and Event of it is also in the
   prepared store;
 - there is no trust state store, or its TPS1 is the prepared store's genesis TPS1;

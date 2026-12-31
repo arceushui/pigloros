@@ -7,6 +7,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -24,7 +25,12 @@ import epf1_acceptance_tool as acceptance
 import epf1_budget_tool as tool
 import epf1_parity_tool as parity
 from test_collect_host_facts import FakeHost as FactsHost
-from test_epf1_budget_tool import principal_document
+from test_epf1_budget_tool import (
+    OTHER_PRINCIPAL,
+    authority_state,
+    principal_document,
+    provision,
+)
 
 ROOT = acceptance.ROOT
 PID = 4242
@@ -263,7 +269,8 @@ def make_store(directory: Path) -> None:
         database.execute("CREATE TABLE events (event_id TEXT)")
         database.execute("INSERT INTO timelines VALUES ('consent')")
         database.execute("INSERT INTO events VALUES ('grant')")
-    (directory / parity.KEY_FILE).write_bytes(b"keys")
+    provision(directory)
+    (directory / tool.KEY_FILE).write_bytes(b"keys")
     (directory / acceptance.GENESIS).write_bytes(b"genesis")
 
 
@@ -828,6 +835,9 @@ class RunTests(Temporary):
         host = self.host()
         host.principal.unlink()
         self.assert_survives(host, "there is no credential pigloros.local-principal")
+        host = self.host()
+        provision(host.store, authority_state(principal=OTHER_PRINCIPAL))
+        self.assert_survives(host, "another Principal or actor")
         for table in ("events", "timelines"):
             host = self.host()
             insert(host.store, table)
@@ -835,10 +845,11 @@ class RunTests(Temporary):
                 self.assert_survives(host, "holds 1 Timelines and Events that")
         host = self.host()
         (host.store / tool.DATABASE).unlink()
-        self.assert_survives(host, "can't be compared")
+        os.utime(host.store / tool.KEY_FILE, (1, 1))
+        self.assert_survives(host, "older than the trial setup")
         host = self.host()
         (host.store / tool.DATABASE).write_bytes(b"not a database")
-        self.assert_survives(host, "can't be compared")
+        self.assert_survives(host, "can't read which Principal")
         host = self.host()
         (host.prepared / tool.DATABASE).write_bytes(b"not a database")
         self.assert_survives(host, "can't be compared")
@@ -861,7 +872,7 @@ class RunTests(Temporary):
 
     def test_a_store_without_state_is_taken(self) -> None:
         host = self.host()
-        for name in (tool.DATABASE, parity.KEY_FILE, acceptance.TRUST_DATABASE):
+        for name in (tool.DATABASE, tool.KEY_FILE, acceptance.TRUST_DATABASE):
             (host.store / name).unlink()
         self.assertEqual("passed", self.run_host(host)["status"])
 
@@ -888,7 +899,7 @@ class RunTests(Temporary):
 
     def test_an_early_failure_leaves_the_store(self) -> None:
         host = self.host()
-        (host.store / parity.KEY_FILE).write_bytes(b"its own keys")
+        (host.store / tool.KEY_FILE).write_bytes(b"its own keys")
         before = self.contents(host)
         host.scratch.write_text("a file where the scratch directory goes")
         with self.assertRaises(FileExistsError):
@@ -898,7 +909,7 @@ class RunTests(Temporary):
     def test_a_signal_before_the_first_restore_leaves_the_store(self) -> None:
         for number in (SIGTERM, SIGHUP):
             host = self.host()
-            (host.store / parity.KEY_FILE).write_bytes(b"its own keys")
+            (host.store / tool.KEY_FILE).write_bytes(b"its own keys")
             before = self.contents(host)
             systemctl = host.systemctl
 
@@ -926,7 +937,7 @@ class RunTests(Temporary):
         refused("not exactly", host)
         host = self.host()
         refused("pass --replace-store", host, replace_store=False)
-        for name in (parity.KEY_FILE, acceptance.GENESIS):
+        for name in (tool.KEY_FILE, acceptance.GENESIS):
             host = self.host()
             (host.prepared / name).unlink()
             refused(f"holds no {name}", host)

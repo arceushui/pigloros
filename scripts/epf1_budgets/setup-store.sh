@@ -13,6 +13,8 @@ umask 077
 
 readonly STORE=/var/lib/pigloros
 readonly CREDSTORE=/etc/credstore.encrypted
+# The wrappers run a copy of this script, so they say where the reviewed scripts are.
+readonly TOOLS=${EPF1_SCRIPTS:-$(dirname -- "${BASH_SOURCE[0]}")/..}
 
 die() {
   echo "setup-store.sh: $*" >&2
@@ -28,6 +30,8 @@ principal() {
   # A person's host must never get the workloads' Principal: it would pass for trial state.
   [[ ! -e ${CREDSTORE}/pigloros.local-principal.cred ]] ||
     die "this host already has a Local Principal; this stage is for a new first start"
+  python3 "${TOOLS}/epf1_budget_tool.py" check-new-store "${STORE}" ||
+    die "this stage is for a new first start"
 
   cat >"${SCRATCH}/local-principal.toml" <<'DOCUMENT'
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"

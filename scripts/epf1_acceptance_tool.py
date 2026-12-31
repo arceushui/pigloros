@@ -231,43 +231,26 @@ def checked(host: Host, approved_path: Path, records: Path) -> list[str]:
     return problems
 
 
-def store_ids(directory: Path) -> set[tuple[str, str]]:
-    """The Timeline and Event IDs of the database of a stopped store."""
-    with tool.database_copy(directory) as database:
-        return {
-            *(("Timeline", row[0]) for row in database.execute("SELECT id FROM timelines")),
-            *(("Event", row[0]) for row in database.execute("SELECT event_id FROM events")),
-        }
+def check_genesis_trust(store: Path, prepared: Path) -> None:
+    """Refuse a trust state that holds another TPS1 than the genesis TPS1 of ``prepared``.
 
-
-def check_only_prepared(store: Path, prepared: Path) -> None:
-    """Refuse a store or a trust state that holds what the prepared store lacks.
-
-    A store without a database and a key file passes, and so does one without a
-    trust state. Anything that can't be read or compared refuses.
+    A store without a trust state passes. Anything that can't be read or compared refuses.
     """
-    database_files = (f"{tool.DATABASE}-", parity.KEY_FILE)
     try:
         names = {path.name for path in store.iterdir()}
-        if any(n == tool.DATABASE or n.startswith(database_files) for n in names):
-            lacking = store_ids(store) - store_ids(prepared)
-            if lacking:
-                raise tool.Refused(
-                    f"{store} holds {len(lacking)} Timelines and Events that {prepared} lacks:"
-                    " it is not the prepared store's trial state"
-                )
-        if names & tool.TRUST_FILES:
-            if f"{TRUST_DATABASE}-journal" in names:
-                raise tool.Refused("the trust state store has a leftover journal")
-            with tool.database_copy(store, TRUST_DATABASE) as database:
-                stored = database.execute(
-                    "SELECT exact_bytes FROM deployment_trust_state"
-                ).fetchall()
-            if stored != [((prepared / GENESIS).read_bytes(),)]:
-                raise tool.Refused(
-                    f"the trust state store holds another TPS1 than the {GENESIS} of"
-                    f" {prepared}: it is not the prepared store's trial state"
-                )
+        if not names & tool.TRUST_FILES:
+            return
+        if f"{TRUST_DATABASE}-journal" in names:
+            raise tool.Refused("the trust state store has a leftover journal")
+        with tool.database_copy(store, TRUST_DATABASE) as database:
+            stored = database.execute(
+                "SELECT exact_bytes FROM deployment_trust_state"
+            ).fetchall()
+        if stored != [((prepared / GENESIS).read_bytes(),)]:
+            raise tool.Refused(
+                f"the trust state store holds another TPS1 than the {GENESIS} of"
+                f" {prepared}: it is not the prepared store's trial state"
+            )
     except (OSError, sqlite3.Error) as error:
         raise tool.Refused(
             f"{store} can't be compared with {prepared}: {type(error).__name__}: {error}"
@@ -780,7 +763,7 @@ def refuse_unfit(run: Run, records: Path, replace_store: bool) -> None:
         tool.check_restore(host, run.prepared, replace_store)
     except tool.RunFailed as error:
         raise tool.Refused(str(error)) from error
-    for name in (parity.KEY_FILE, GENESIS):
+    for name in (tool.KEY_FILE, GENESIS):
         if not (run.prepared / name).is_file():
             raise tool.Refused(f"{run.prepared} holds no {name}")
     refuse_records_in_the_store(host, records)
@@ -793,8 +776,9 @@ def refuse_unfit(run: Run, records: Path, replace_store: bool) -> None:
         closure_other is None or not (closure_other / MANIFEST).is_file()
     ):
         raise tool.Refused("an Air-Gapped run needs --closure-other with another whole closure")
-    tool.check_trial_principal(host.run, host.principal)
-    check_only_prepared(host.store, run.prepared)
+    tool.check_trial_state(host.run, host.principal, host.store)
+    tool.check_only_prepared(host.store, run.prepared)
+    check_genesis_trust(host.store, run.prepared)
     problems = run.approval()
     if problems:
         raise tool.Refused("\n".join(["this host differs from the approved record", *problems]))
@@ -850,7 +834,7 @@ def run(
     finally:
         record["binary_sha256"] = cases.binary
         # A second signal must not cut the removal short.
-        with parity.handling(signal.SIG_IGN, signal.SIGINT, *parity.STOP_SIGNALS):
+        with tool.handling(signal.SIG_IGN, signal.SIGINT, *tool.STOP_SIGNALS):
             try:
                 cases.clean_up()
             except Exception as error:  # a host that keeps the written state does not pass
@@ -893,7 +877,7 @@ def main(arguments: list[str], host: Host | None = None) -> int:
                 print("\n".join(problems))
             print("refused: this host differs" if problems else "this host is as approved")
             return 1 if problems else 0
-        with parity.handling(parity.interrupt, *parity.STOP_SIGNALS):
+        with tool.handling(tool.interrupt, *tool.STOP_SIGNALS):
             record = run(
                 host,
                 options.mode,

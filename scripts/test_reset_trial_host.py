@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import reset_trial_host as reset
+from test_epf1_budget_tool import OTHER_PRINCIPAL, authority_state, provision
 
 ROOT = Path(__file__).resolve().parent.parent
 ANCHOR = 'policy_id = "trial"\noperator_public_key = "aa"\ndeployment_scope = "local"\n'
@@ -57,8 +59,10 @@ class ResetTests(unittest.TestCase):
         self.host = FakeHost(self.base / "host")
         self.anchor = self.base / "release-trust.toml"
         self.anchor.write_text(ANCHOR, encoding="utf-8")
+        store = self.host.path("/var/lib/pigloros")
+        store.mkdir(parents=True)
+        provision(store)
         for name in (
-            "gateway.db",
             "gateway.db-wal",
             "resident-keys.v1",
             "trust-state.db",
@@ -183,6 +187,27 @@ class ResetTests(unittest.TestCase):
         credential.unlink()
         self.refused("nothing shows that this state is trial state")
         self.refused("nothing shows that this state is trial state", "--fresh-start")
+
+    def test_a_production_store_under_a_trial_credential_survives(self) -> None:
+        store = self.host.path("/var/lib/pigloros")
+        (store / "gateway.db-wal").unlink()
+        provision(store, authority_state(principal=OTHER_PRINCIPAL))
+        self.refused("another Principal or actor")
+        self.refused("another Principal or actor", "--fresh-start")
+        # A key file from before the trial setup, and no Principal that says whose it is.
+        os.utime(store / "resident-keys.v1", (1, 1))
+        provision(store, none=True)
+        self.refused("older than the trial setup")
+        (store / "gateway.db").unlink()
+        self.refused("older than the trial setup", "--fresh-start")
+
+    def test_a_run_that_lost_the_database_can_be_run_again(self) -> None:
+        store = self.host.path("/var/lib/pigloros")
+        (store / "gateway.db").unlink()
+        os.utime(self.host.credential(reset.PRINCIPAL_CREDENTIAL), (1, 1))
+        code, _, err = self.trial("--remove")
+        self.assertEqual((0, ""), (code, err))
+        self.assertEqual([], list(store.iterdir()))
 
     def test_a_credential_that_does_not_open_is_refused(self) -> None:
         self.host.failing = "decrypt"

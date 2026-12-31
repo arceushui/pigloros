@@ -21,7 +21,8 @@ the workloads need on top of those steps:
 
 1. Do the README's install and first start.
 2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists. It
-   refuses a host that already has a Local Principal.
+   refuses a host that already has a Local Principal, and a store that records one or holds a
+   Timeline.
 3. Do the README's trust state, erasure bundle and export signing key steps (Provision steps 4,
    5 and 6). The owner signs with the passphrase-encrypted keys of the signing tool those steps
    name. Without the export signing key the serve unit of step 6 does not start.
@@ -66,8 +67,10 @@ sudo python3 scripts/reset_trial_host.py --fresh-start --remove
 sudo python3 scripts/reset_trial_host.py --trial-release-trust release-trust.toml --remove
 ```
 
-It refuses unless the host's Local Principal is the one of `setup-store.sh`, so it does not touch a
-store that was set up for a person. The second form also needs an installed build with a
+It refuses unless the state is trial state, so it does not touch a store that was set up for a
+person: the host's Local Principal credential is that of `setup-store.sh`, and every grant the
+store records names its Principal and actor. A store that records none, or no database, passes only
+without a resident key file older than that credential. The second form also needs an installed build with a
 provisional release table and the trial's own anchor. `--fresh-start --saved-stores` also removes
 the stores that `save` made under `/root`, which hold resident key files. Run records stay.
 
@@ -110,9 +113,12 @@ The scheduled CI run passes `ci`. A set of records must have one origin. Final r
 origin of the runs that chose the ceilings.
 
 `--replace-store` allows the tool to replace the contents of `/var/lib/pigloros`, except
-`trust-state.db` and its companion files. It refuses while the service runs, and on a host whose
-Local Principal is not the one of the setup script: only trial state is replaced. Every started run
-writes one record, failed runs included; keep them all. Exit status: 0 passed, 1 failed, 2 refused
+`trust-state.db` and its companion files. It refuses while the service runs, and replaces only
+trial state: it asks what [the reset](#between-phases) asks, and every Timeline and Event of the
+store must also be in the prepared store. A run restores the prepared store again when it ends,
+also after a failure, an interrupt or `SIGTERM`, so the next run starts from it; a host where that
+fails records a failed run. Every started run writes one record, failed runs included; keep them
+all. Exit status: 0 passed, 1 failed, 2 refused
 (nothing changed). A failed record keeps every raw value that could still be read; the rest are
 null. A row 3 to 6 run that counts no `execution_steps` fails.
 

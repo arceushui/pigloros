@@ -16,7 +16,9 @@ saved stores, which hold resident key files.
 
 It refuses, and changes nothing, unless the state is trial state:
 
-- the Local Principal of this host is the one of the workload lists' setup script;
+- the Local Principal credential of this host is that of the workload lists' setup script;
+- every grant the store records names that Principal and actor, and a store that records none,
+  or no database, has no resident key file older than the credential;
 - for the first form also: the installed Gateway was built with a provisional release table,
   and ``pigloros.release-trust``, if there, is the anchor of the named trial file.
 
@@ -42,7 +44,7 @@ from epf1_budget_tool import (
     TRIAL_PRINCIPAL,
     TRUST_FILES,
     Refused,
-    check_trial_principal,
+    check_trial_state,
     credential_document,
 )
 from release_table import MEASUREMENT_MARKER
@@ -154,7 +156,8 @@ def planned(host: Host, fresh_start: bool, stores: bool) -> list[Path]:
 
 def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
     """``anchor_file`` is the trial release trust, and ``None`` for a fresh start."""
-    check_trial_principal(host.run, host.credential(PRINCIPAL_CREDENTIAL))
+    store = host.path(str(STORE_DIRECTORY))
+    check_trial_state(host.run, host.credential(PRINCIPAL_CREDENTIAL), store)
     if anchor_file is None:
         return
     try:

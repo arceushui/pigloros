@@ -88,8 +88,9 @@ python3 scripts/epf1_parity_tool.py judge local-record.json air-gapped-record.js
 On the Air-Gapped host pass `--mode air-gapped`; the requests are then made from inside the
 service's network namespace.
 
-The program replaces and removes the database and the key file, so it refuses a host whose Local
-Principal is not the one of the setup script, as the budget runs do.
+The program replaces and removes the database and the key file, so it refuses what the
+[budget runs](../epf1_budgets/README.md#preparing-a-vm) refuse: state that is not trial state, and
+a store with a Timeline or an Event that the prepared store lacks.
 
 Each list starts from the prepared store restored as a whole, the database and the resident key
 file together. **At the end the program removes both**, because an erasure also stays in the key

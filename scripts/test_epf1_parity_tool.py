@@ -25,7 +25,18 @@ import epf1_budget_tool as tool
 import epf1_parity_tool as parity
 from check_gateway_contract import OPENAPI, PROBLEM_TYPES, Contract, load, parameter_errors
 from generate_pmf1_golden_vectors import blake3
-from test_epf1_budget_tool import DIGEST, PID, ULID, FakeHost, drop_ins, principal_document
+from test_epf1_budget_tool import (
+    DIGEST,
+    OTHER_PRINCIPAL,
+    PID,
+    ULID,
+    FakeHost,
+    authority_state,
+    contents,
+    drop_ins,
+    principal_document,
+    provision,
+)
 
 ROOT = parity.ROOT
 LISTS = ROOT / parity.DIRECTORY
@@ -134,9 +145,11 @@ def problem(status: int, code: str, retryable: bool = False) -> tuple[int, dict]
 def make_store(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(directory / "gateway.db")) as database, database:
+        database.execute("CREATE TABLE timelines (id TEXT)")
         database.execute("CREATE TABLE events (event_id TEXT, schema_version INTEGER)")
-    (directory / parity.KEY_FILE).write_bytes(b"keys")
-    (directory / f"{parity.KEY_FILE}.lock").write_bytes(b"")
+    provision(directory)
+    (directory / tool.KEY_FILE).write_bytes(b"keys")
+    (directory / f"{tool.KEY_FILE}.lock").write_bytes(b"")
 
 
 class ParityGateway:
@@ -468,7 +481,7 @@ class RunTests(Fixture):
             host.unit.write_text("changed")
 
         def keys(host):
-            (host.prepared / parity.KEY_FILE).unlink()
+            (host.prepared / tool.KEY_FILE).unlink()
 
         def table(host):
             (self.table / "replay-local.epf1").rename(self.table / "kept")
@@ -529,6 +542,27 @@ class RunTests(Fixture):
         record = json.loads(written.read_text())
         self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
 
+    def test_a_production_store_under_a_trial_credential_survives(self) -> None:
+        def principal(host):
+            provision(host.store, authority_state(principal=OTHER_PRINCIPAL))
+
+        def events(host):
+            with contextlib.closing(sqlite3.connect(host.store / "gateway.db")) as base, base:
+                base.execute("INSERT INTO events VALUES ('its own', 1)")
+
+        for message, make in (
+            ("another Principal or actor", principal),
+            ("1 Timelines and Events that", events),
+        ):
+            host = self.host()
+            make(host)
+            before = contents(host.store)
+            with self.subTest(message), self.assertRaisesRegex(tool.Refused, message):
+                self.run_host(host)
+            self.assertEqual(before, contents(host.store))
+            self.assertEqual([], host.started)
+            self.assertFalse((self.base / "records").exists())
+
     def test_a_stop_signal_removes_the_database_and_the_key_file(self) -> None:
         arguments = ["run", "--mode", "local", "--release-table", str(self.table)]
         arguments += ["--replace-store", "--origin", "ci", "--records"]
@@ -539,7 +573,7 @@ class RunTests(Fixture):
             with self.subTest(first_signal.name):
                 host = self.host()
                 records = self.base / first_signal.name
-                previous = [getsignal(each) for each in parity.STOP_SIGNALS]
+                previous = [getsignal(each) for each in tool.STOP_SIGNALS]
                 shut_down = host.shut_down
 
                 def stopped_again() -> None:
@@ -563,7 +597,7 @@ class RunTests(Fixture):
                 (written,) = records.glob("*.json")
                 record = json.loads(written.read_text())
                 self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
-                self.assertEqual(previous, [getsignal(each) for each in parity.STOP_SIGNALS])
+                self.assertEqual(previous, [getsignal(each) for each in tool.STOP_SIGNALS])
 
     def test_a_record_names_its_machine_only_by_a_digest(self) -> None:
         record = self.run_host(self.host())
@@ -652,7 +686,7 @@ class RunTests(Fixture):
         self.assertEqual("failed", record["status"])
         self.assertIn("were not removed", record["failure"])
         self.assertIn("was not stopped", record["lists"]["fork"]["failure"])
-        self.assertTrue((host.store / parity.KEY_FILE).exists())
+        self.assertTrue((host.store / tool.KEY_FILE).exists())
 
 
 def steps_of(entry: dict) -> list[str]:

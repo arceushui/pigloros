@@ -20,4 +20,4 @@ sed 's/^  "ensemble\.read",$/&\n  "erasure.request",\n  "erasure.read",/' \
   "${HERE}/../epf1_budgets/setup-store.sh" >"${SCRIPT}"
 [[ $(grep -c '^  "erasure\.\(request\|read\)",$' "${SCRIPT}") == 2 ]] ||
   die "the budget setup script no longer lists its operations as expected"
-bash "${SCRIPT}" "$@"
+EPF1_SCRIPTS="${HERE}/.." bash "${SCRIPT}" "$@"

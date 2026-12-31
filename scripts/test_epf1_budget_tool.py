@@ -17,7 +17,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from pathlib import Path
+from signal import SIGHUP, SIGTERM, getsignal, raise_signal
 from unittest import mock
 
 import epf1_budget_tool as tool
@@ -30,6 +32,67 @@ ULID = "01JC0GATEWAYW9EXAMP1E00001"
 DIGEST = "ab" * 32
 LIST_NAMES = ("live", "replay", "deterministic")
 CLAIMED_REPLAY_EVENTS = 4
+OTHER_PRINCIPAL = "01JC0GATEWAY0THERPR1NC1PA1"
+OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
+
+
+def cbor(value) -> bytes:
+    """The CBOR of the kinds that an authority record holds."""
+    if value is None:
+        return b"\xf6"
+
+    def head(major: int, argument: int) -> bytes:
+        if argument < 24:
+            return bytes([major << 5 | argument])
+        return bytes([major << 5 | 27]) + argument.to_bytes(8, "big")
+
+    if isinstance(value, int):
+        return head(0, value)
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
+    return head(4, len(value)) + b"".join(map(cbor, value))
+
+
+def ulid_bytes(text: str) -> bytes:
+    number = 0
+    for character in text:
+        number = number * 32 + "0123456789ABCDEFGHJKMNPQRSTVWXYZ".index(character)
+    return number.to_bytes(16, "big")
+
+
+def authority_state(
+    principal: str = tool.TRIAL_PRINCIPAL, actor: str = tool.TRIAL_ACTORS[0]
+) -> bytes:
+    """The APS1 state with one root grant, in the field order of the Gateway's encoder."""
+    who = [b"PRN1", 1, ulid_bytes(principal), "local"]
+    scope = [["timeline"], ["read"], ["read"], ["gateway"], [ulid_bytes(actor)]]
+    scope += [[], [], None, [0], 1, 1, []]
+    grant = [b"CPG1", 1, bytes(32), who, [0, who], "local", scope, 1, (1 << 64) - 1]
+    grant += [None, 0, 0, [], [], bytes(32), bytes(16), 1, 0, None, bytes(32)]
+    return cbor([b"APS1", 1, [cbor(grant)], [], []])
+
+
+def provision(store: Path, state: bytes | None = None, *, none: bool = False) -> None:
+    """Record `state`, by default the trial grant, as provisioning does; with `none`, nothing."""
+    with contextlib.closing(sqlite3.connect(store / "gateway.db")) as database, database:
+        database.execute(
+            "CREATE TABLE IF NOT EXISTS authority_state"
+            " (singleton INTEGER PRIMARY KEY, schema_version INTEGER, state_cbor BLOB)"
+        )
+        database.execute("DELETE FROM authority_state")
+        if not none:
+            row = (state or authority_state(),)
+            database.execute("INSERT INTO authority_state VALUES (1, 1, ?)", row)
+
+
+def contents(directory: Path) -> dict:
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
 
 
 def make_store(directory: Path) -> None:
@@ -37,16 +100,19 @@ def make_store(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(directory / "gateway.db")) as database, database:
         database.execute("CREATE TABLE timelines (id TEXT, fork_seq INTEGER, head_seq INTEGER)")
-        database.execute("CREATE TABLE events (timeline_id TEXT, seq INTEGER)")
+        database.execute("CREATE TABLE events (event_id TEXT, timeline_id TEXT, seq INTEGER)")
         database.execute("INSERT INTO timelines VALUES ('host', NULL, 5)")
-        database.executemany("INSERT INTO events VALUES ('host', ?)", [(n,) for n in range(5)])
+        rows = [(f"event-{n}", n) for n in range(5)]
+        database.executemany("INSERT INTO events VALUES (?, 'host', ?)", rows)
+    provision(directory)
 
 
 def add_events(database: Path, timeline: str, count: int, fork_seq: int | None = None) -> None:
     with contextlib.closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("INSERT INTO timelines VALUES (?, ?, ?)", (timeline, fork_seq, count))
         connection.executemany(
-            "INSERT INTO events VALUES (?, ?)", [(timeline, n) for n in range(count)]
+            "INSERT INTO events VALUES (?, ?, ?)",
+            [(str(uuid.uuid4()), timeline, n) for n in range(count)],
         )
 
 
@@ -271,6 +337,8 @@ class FakeHost(tool.Host):
         """A stopping Gateway still writes, and its process status goes away."""
         add_events(self.store / "gateway.db", "shutdown", 2)
         (self.store / "flushed-at-stop").write_bytes(b"f" * 100_000)
+        # What the stopped store holds, before the run restores the prepared one.
+        self.stopped = (tool.tree_size(self.store), tool.database_counts(self.store)[0])
         (self.proc / str(PID) / "status").unlink(missing_ok=True)
 
     def request(self, namespace_pid, method, path, headers, body, timeout):
@@ -286,6 +354,79 @@ class FakeHost(tool.Host):
             self.write_status(2000 + self.answered)
         self.hook(method, path)
         return self.gateway.answer(method, path, body)
+
+
+class TrialStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = Path(temporary.name, "store")
+        self.store.mkdir()
+        self.credential = Path(temporary.name, "principal.cred")
+        self.credential.write_bytes(b"sealed")
+        os.utime(self.credential, (1000, 1000))
+
+    def put_keys(self, made: int) -> None:
+        keys = self.store / tool.KEY_FILE
+        keys.write_bytes(b"keys")
+        os.utime(keys, (made, made))
+
+    def refused(self, message: str) -> None:
+        before = contents(self.store)
+        with self.assertRaisesRegex(tool.Refused, message):
+            tool.check_trial_store(self.store, self.credential)
+        self.assertEqual(before, contents(self.store))
+
+    def test_the_trial_grant_and_an_empty_store_pass(self) -> None:
+        tool.check_trial_store(self.store, self.credential)
+        make_store(self.store)
+        self.put_keys(1)
+        tool.check_trial_store(self.store, self.credential)
+
+    def test_without_a_provisioned_principal_an_older_key_file_refuses(self) -> None:
+        for provisioned in ("no database", "none recorded"):
+            with self.subTest(provisioned):
+                if provisioned == "none recorded":
+                    make_store(self.store)
+                    provision(self.store, none=True)
+                self.put_keys(2000)
+                tool.check_trial_store(self.store, self.credential)
+                self.put_keys(999)
+                self.refused("older than the trial setup")
+
+    def test_what_cannot_be_read_refuses(self) -> None:
+        database = self.store / "gateway.db"
+        for state in (b"not CBOR", cbor([b"APS2", 1, []]), cbor([b"APS1", 1, [cbor([])]])):
+            make_store(self.store)
+            provision(self.store, state)
+            with self.subTest(state):
+                self.refused("can't read which Principal")
+            database.unlink()
+        database.write_bytes(b"not a database")
+        self.refused("can't read which Principal")
+        database.unlink()
+        sqlite3.connect(database).close()
+        self.refused("can't read which Principal")
+        database.unlink()
+        make_store(self.store)
+        (self.store / "gateway.db-journal").write_bytes(b"")
+        self.refused("leftover journal")
+
+    def test_a_new_store_records_no_principal_and_holds_no_timeline(self) -> None:
+        def new() -> int:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return tool.main(["check-new-store", str(self.store)])
+
+        self.assertEqual(2, new())
+        make_store(self.store)
+        self.assertEqual(2, new())
+        provision(self.store, none=True)
+        self.assertEqual(2, new())
+        with contextlib.closing(sqlite3.connect(self.store / "gateway.db")) as database, database:
+            database.execute("DELETE FROM timelines")
+        self.assertEqual(0, new())
+        provision(self.store, authority_state(principal=OTHER_PRINCIPAL))
+        self.assertEqual(2, new())
 
 
 def list_of(row: int) -> str:
@@ -340,22 +481,89 @@ class RunTests(Fixture):
                 # The holder is up from before the start until the exit has been read.
                 order = [c for c in host.calls if c in ("hold", "start", "stop", "show", "release")]
                 self.assertEqual(["hold", "start"], order[order.index("hold") :][:2])
-                self.assertEqual(["stop", "show", "release"], order[-3:])
+                # The last look at the unit is the one before the store is restored.
+                self.assertEqual(["stop", "show", "release", "show"], order[-4:])
                 self.assertEqual(301 if ticks else 5, values["largest_timeline_events"])
+                self.assertEqual(
+                    (values["storage_bytes"], values["event_count"] + 5), host.stopped
+                )
+                self.assertEqual(tool.tree_digest(host.prepared), tool.tree_digest(host.store))
                 self.assertEqual({PID if row % 2 == 0 else None}, host.namespaces)
                 self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
                 self.assertEqual(b"wal", (host.store / "trust-state.db-wal").read_bytes())
                 self.assertFalse((host.store / "stale").exists())
-                self.assertEqual(tool.tree_size(host.store), values["storage_bytes"])
-                self.assertEqual(tool.database_counts(host.store)[0] - 5, values["event_count"])
                 written = list((self.base / "records").glob(f"row{row}-*.json"))
                 self.assertEqual(record, json.loads(written[0].read_text()))
+
+    def test_a_run_that_ends_any_way_restores_the_prepared_store(self) -> None:
+        def broken(method: str, path: str) -> None:
+            raise ValueError("made up")
+
+        host = self.host(1)
+        prepared = tool.tree_digest(host.prepared)
+        host.hook = broken
+        record = self.run_row(host, 1)
+        self.assertEqual("ValueError: made up", record["failure"])
+        self.assertEqual(prepared, tool.tree_digest(host.store))
+        # So the next run does not refuse the host.
+        host.hook = lambda method, path: None
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+
+    def test_a_stop_signal_restores_the_prepared_store(self) -> None:
+        for first, second in ((SIGTERM, SIGHUP), (SIGHUP, SIGTERM)):
+            with self.subTest(first.name):
+                shutil.rmtree(self.base, ignore_errors=True)
+                self.base.mkdir()
+                host = self.host(1)
+                previous = [getsignal(each) for each in tool.STOP_SIGNALS]
+                shut_down = host.shut_down
+
+                def stopped_again(shut_down=shut_down, second=second) -> None:
+                    shut_down()
+                    raise_signal(second)
+
+                def signalled(method, path, host=host, first=first, again=stopped_again):
+                    # The second one arrives while the run is being ended.
+                    add_events(host.store / "gateway.db", "written", 1)
+                    host.shut_down = again
+                    raise_signal(first)
+
+                host.hook = signalled
+                arguments = ["run", "--list", str(LISTS / "live.json"), "--row", "1"]
+                arguments += ["--prepared", str(host.prepared), "--replace-store"]
+                arguments += ["--records", str(self.base / "records"), "--origin", "ci"]
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    code = tool.main(arguments, host)
+                self.assertEqual((1, "interrupted\n"), (code, output.getvalue()))
+                self.assertEqual(tool.tree_digest(host.prepared), tool.tree_digest(host.store))
+                (written,) = (self.base / "records").glob("*.json")
+                record = json.loads(written.read_text())
+                self.assertEqual(("failed", "interrupted"), (record["status"], record["failure"]))
+                self.assertEqual(previous, [getsignal(each) for each in tool.STOP_SIGNALS])
+
+    def test_a_store_that_cannot_be_restored_is_not_reported_as_passed(self) -> None:
+        host = self.host(1)
+        record = self.run_row(host, 1)
+        self.assertEqual("passed", record["status"], record["failure"])
+        restore, calls = tool.restore, []
+
+        def once(*arguments) -> None:
+            if calls:
+                raise OSError("made up")
+            calls.append(restore(*arguments))
+
+        with mock.patch.object(tool, "restore", once):
+            record = self.run_row(host, 1)
+        self.assertEqual("failed", record["status"])
+        self.assertEqual("the prepared store was not restored: made up", record["failure"])
+        self.assertIsInstance(record["values"]["storage_bytes"], int)
 
     def test_event_count_is_the_rows_added(self) -> None:
         host = self.host(1)
         record = self.run_row(host, 1)
-        after = tool.database_counts(host.store)[0]
-        self.assertEqual(after - 5, record["values"]["event_count"])
+        self.assertEqual(host.stopped[1] - 5, record["values"]["event_count"])
         self.assertGreater(record["values"]["event_count"], 0)
 
     def test_refusals_change_nothing(self) -> None:
@@ -387,6 +595,15 @@ class RunTests(Fixture):
             "can't open the credential": lambda h: setattr(
                 h, "run", lambda *command: (1, "", "made up")
             ),
+            "another Principal or actor": lambda h: provision(
+                h.store, authority_state(principal=OTHER_PRINCIPAL)
+            ),
+            "Principal or actor: this": lambda h: provision(
+                h.store, authority_state(actor=OTHER_ACTOR)
+            ),
+            "1 Timelines and Events that": lambda h: add_events(
+                h.store / "gateway.db", "its own", 0
+            ),
         }
         for message, change in cases.items():
             with self.subTest(message):
@@ -394,8 +611,10 @@ class RunTests(Fixture):
                 self.base.mkdir()
                 host = self.host(1)
                 change(host)
+                before = contents(host.store)
                 with self.assertRaisesRegex(tool.Refused, message):
                     self.run_row(host, 1)
+                self.assertEqual(before, contents(host.store))
                 self.assertTrue((host.store / "stale/file").exists())
                 self.assertFalse((self.base / "records").exists())
                 self.assertNotIn("start", host.calls)
@@ -428,7 +647,7 @@ class RunTests(Fixture):
     def assert_failed(self, message: str, change, row: int = 1) -> dict:
         shutil.rmtree(self.base, ignore_errors=True)
         self.base.mkdir()
-        host = self.host(row)
+        host = self.failed_host = self.host(row)
         change(host)
         record = self.run_row(host, row)
         self.assertEqual("failed", record["status"])
@@ -541,12 +760,11 @@ class RunTests(Fixture):
 
         record = self.assert_failed("status 409", refuse_signals)
         values = record["values"]
-        host_store = self.base / "store"
         self.assertEqual(4, values["execution_steps"])
         self.assertGreater(values["output_bytes"], 0)
         self.assertGreater(values["memory_bytes"], 2000 * 1024)
-        self.assertEqual(tool.tree_size(host_store), values["storage_bytes"])
-        self.assertEqual(tool.database_counts(host_store)[0] - 5, values["event_count"])
+        stopped = (values["storage_bytes"], values["event_count"] + 5)
+        self.assertEqual(stopped, self.failed_host.stopped)
         self.assertEqual(5, values["largest_timeline_events"])
 
     def test_a_failed_run_leaves_what_it_cannot_read_null(self) -> None:
@@ -882,6 +1100,61 @@ class ListTests(unittest.TestCase):
             self.assertIn("already has a Local Principal", done.stderr)
             self.assertEqual(b"a person's", credential.read_bytes())
 
+    def test_no_trial_principal_is_made_on_a_store_that_is_not_new(self) -> None:
+        for wrapper in (None, "epf1_parity", "epf1_acceptance"):
+            with self.subTest(wrapper), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                for name in ("store", "credstore", "bin", "scripts/epf1_budgets"):
+                    (base / name).mkdir(parents=True)
+                shutil.copyfile(tool.__file__, base / "scripts/epf1_budget_tool.py")
+                script = (LISTS / "setup-store.sh").read_text()
+                for old, new in (
+                    ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                    (
+                        "readonly CREDSTORE=/etc/credstore.encrypted",
+                        f"readonly CREDSTORE={base / 'credstore'}",
+                    ),
+                    ("[[ ${EUID} -eq 0 ]]", "true"),
+                ):
+                    self.assertIn(old, script)
+                    script = script.replace(old, new)
+                run = base / "scripts/epf1_budgets/setup-store.sh"
+                run.write_text(script)
+                if wrapper:
+                    (base / "scripts" / wrapper).mkdir()
+                    run = base / "scripts" / wrapper / "setup-store.sh"
+                    shutil.copyfile(ROOT / "scripts" / wrapper / "setup-store.sh", run)
+                for name, body in (
+                    ("systemctl", '[ "$1" != is-active ]'),
+                    ("systemd-creds", 'for last; do :; done; : >"$last"'),
+                ):
+                    (base / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+                    (base / "bin" / name).chmod(0o755)
+                (base / "bin/python3").symlink_to(sys.executable)
+
+                def principal(run=run, base=base) -> subprocess.CompletedProcess:
+                    return subprocess.run(
+                        ["bash", str(run), "principal"],
+                        env={**os.environ, "PATH": f"{base / 'bin'}:{os.environ['PATH']}"},
+                        capture_output=True,
+                        text=True,
+                    )
+
+                make_store(base / "store")
+                before = contents(base / "store")
+                done = principal()
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn("records a Principal or holds a Timeline", done.stderr)
+                self.assertEqual([], list((base / "credstore").iterdir()))
+                self.assertEqual(before, contents(base / "store"))
+                provision(base / "store", none=True)
+                database = sqlite3.connect(base / "store/gateway.db")
+                with contextlib.closing(database), database:
+                    database.execute("DELETE FROM timelines")
+                done = principal()
+                self.assertEqual(0, done.returncode, done.stderr)
+                self.assertTrue((base / "credstore/pigloros.local-principal.cred").exists())
+
     def test_rows_use_the_shipped_unit_and_drop_in_of_their_mode(self) -> None:
         for name in LIST_NAMES:
             for row, chosen in json.loads((LISTS / f"{name}.json").read_text())["rows"].items():
@@ -1160,7 +1433,7 @@ class HostTests(Fixture):
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA wal_autocheckpoint = 0")
         with connection:
-            connection.execute("INSERT INTO events VALUES ('host', 5)")
+            connection.execute("INSERT INTO events VALUES ('event-5', 'host', 5)")
         self.assertTrue((self.base / "live/gateway.db-wal").stat().st_size)
         self.assertEqual((6, 5), tool.database_counts(self.base / "live"))
         with connection:

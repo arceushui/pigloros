@@ -20,4 +20,4 @@ sed 's/^  "ensemble\.read",$/&\n  "consent.revoke",\n  "erasure.request",\n  "er
   "${HERE}/../epf1_budgets/setup-store.sh" >"${SCRIPT}"
 [[ $(grep -cE '^  "(consent\.revoke|erasure\.request|erasure\.read)",$' "${SCRIPT}") == 3 ]] ||
   die "the budget setup script no longer lists its operations as expected"
-bash "${SCRIPT}" "$@"
+EPF1_SCRIPTS="${HERE}/.." bash "${SCRIPT}" "$@"
