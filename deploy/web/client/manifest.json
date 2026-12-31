@@ -89,8 +89,8 @@
     },
     {
       "path": "starter-worlds/blake3.js",
-      "size": 5247,
-      "blake3": "c0233284787072ad8adfcc3428264fe6ff6d4659775d87d1750960d87d09f95a"
+      "size": 5238,
+      "blake3": "ca51d96fbae6a2d1f68e736270dead0eac41b829f976b68f0e455cb6d50720f0"
     },
     {
       "path": "starter-worlds/cbor.js",
@@ -139,8 +139,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 10595,
-      "blake3": "b7ddd5f022d45f77fcbc42d4f3da88bd890bf21d54751d37fe568cbc7fc2deac"
+      "size": 10090,
+      "blake3": "42143ec6fa7f99b91403e5f4d9c7b89d9c0c204e69e2f2b4c260e361d3582542"
     },
     {
       "path": "views/inspect.js",
@@ -158,6 +158,11 @@
       "blake3": "4773905dc72294a6c4058bce69f332585c423bd5f20afb608481afd43789af82"
     },
     {
+      "path": "views/save-export.js",
+      "size": 4807,
+      "blake3": "98888d25761ef15800afdc1495050978bec8e9ee6de92a2417799cecf85e8ae0"
+    },
+    {
       "path": "views/shared.js",
       "size": 5511,
       "blake3": "f14749f2e38cc1121d0ac1f90e7645069507b94a9b42af36c7ec0f8d17c48655"
@@ -166,6 +171,11 @@
       "path": "views/stage.js",
       "size": 11027,
       "blake3": "94db5083df6f6c22f788f5cadb9c001dd5d6cce1f7c1118467327c9490ca3928"
+    },
+    {
+      "path": "zip.js",
+      "size": 2057,
+      "blake3": "da5bc37f1e1f9db5030dfcfd002d5d76c9a85f8072c9738b2e7166a814cd63a4"
     }
   ]
 }

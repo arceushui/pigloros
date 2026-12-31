@@ -14,33 +14,31 @@ import {
   words,
 } from "../states.js";
 import { replays } from "./replay.js";
+import { saveExport } from "./save-export.js";
 import { change, chosenThing, done, readThing, thingKey, thingSelect, turns } from "./shared.js";
 
 const claim = (value) => REPLAY_CLAIMS[value] ?? value;
 const box = (props) => h("input", { type: "checkbox", ...props });
-
-function download(blob, name) {
-  const url = URL.createObjectURL(blob);
-  const link = h("a", { href: url, download: name });
-  document.body.append(link);
-  link.click();
-  link.remove();
-  // The browser has read the address by now; the bytes are not kept.
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function exports(ctx) {
   const chooser = thingSelect(ctx, "export", "Choose an export");
   const shown = h("div", { class: "export" });
   const notice = h("div", { role: "status" });
 
-  const save = (id, index) => async () => {
-    const answer = await ctx.read(requests.exportMember(id, index));
-    if (answer.ok) {
-      download(answer.data, `export-${id}-member-${index}.cbor`);
-      replace(notice, h("p", {}, `Member ${index} was saved to your downloads.`));
-    } else {
-      replace(notice, problemNode(answer));
+  let left = false;
+  ctx.onLeave(() => {
+    left = true;
+  });
+  let saving = false;
+  const save = (id) => async () => {
+    if (saving) {
+      return;
+    }
+    saving = true;
+    try {
+      await saveExport(ctx, id, notice, () => left);
+    } finally {
+      saving = false;
     }
   };
 
@@ -77,7 +75,7 @@ function exports(ctx) {
         "table",
         { tabindex: "-1" },
         h("caption", {}, `${read.member_count} members`),
-        h("tr", {}, ["Member", "Kind", "Bytes", "State", "Replay claim", ""].map((name) => h("th", { scope: "col" }, name))),
+        h("tr", {}, ["Member", "Kind", "Bytes", "State", "Replay claim"].map((name) => h("th", { scope: "col" }, name))),
         read.members.map((member) =>
           h(
             "tr",
@@ -87,18 +85,10 @@ function exports(ctx) {
             h("td", {}, member.byte_size ?? "—"),
             h("td", {}, words(MEMBER_STATES, member.state)),
             h("td", {}, claim(member.replay_claim)),
-            h(
-              "td",
-              {},
-              h(
-                "button",
-                { type: "button", class: "quiet", onclick: save(thing.id, member.index) },
-                `Download member ${member.index}`,
-              ),
-            ),
           ),
         ),
       ),
+      h("button", { type: "button", class: "quiet", onclick: save(thing.id) }, "Save export"),
       read.next_cursor &&
         h("button", { type: "button", class: "quiet", onclick: () => next(read.next_cursor) }, "Next members"),
     );

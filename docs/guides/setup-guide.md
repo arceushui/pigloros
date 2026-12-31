@@ -225,7 +225,8 @@ journalctl -u piglor-gateway-export-signer-provision.service
 
 With the drop-in of step 5, the Gateway signs each export with this key, and the page says "The
 export manifest is signed." Give the public key line to whoever checks an export, apart from the
-export itself. The page does not save the signature with the files it downloads.
+export itself. **Save export** puts the signature in `signature.json`, beside the export's parts in
+`members/`.
 
 The encrypted credential is the only copy of this key. If it is lost, the Gateway no longer starts with the drop-in of step 5.
 Run the first two commands above again (they make a new key and register it),

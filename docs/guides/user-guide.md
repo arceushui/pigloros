@@ -130,15 +130,25 @@ OptionSpec revisions** ticked. Tick **Requests and results of your Forks** too i
 Tick **I understand that copies I save cannot be recalled** and
 choose **Make the export**.
 
-Then use each **Download member** button. The files are in a machine format (CBOR), not for
-reading in a text editor. On an Air-Gapped computer they are in the browser's own folder: ask your
-operator to copy them to you. An export is not a complete copy of everything on the computer: for
-example, Scenario Rooms and previews are not in it.
+Then, with the export shown under **Show export**, choose **Save export**. Your browser downloads one
+file, `export-<id>.zip`. Unpacked, it holds:
 
-The export shown under **Show export** says "The export manifest is signed." on a computer set up as
-the setup guide says. The signature covers the list of contents, but the page **does not save it**:
-the **Download member** buttons save the members only, so the saved files alone don't prove who made
-them. If it says "unsigned: nothing proves who made it", tell the person who set the computer up.
+- `signature.json`: the computer's signature over the list of contents;
+- `members/<number>.cbor`: each part of the export. Number 0 is the list of contents.
+
+The `.cbor` files are in a machine format, not for reading in a text editor. On an Air-Gapped
+computer the download is in the browser's own folder: ask your operator to copy it to you. An export
+is not a complete copy of everything on the computer: for example, Scenario Rooms and previews are
+not in it.
+
+Before it saves, the page checks that the list of contents is the one the export names. It does not
+check the signature. Read what it says afterwards:
+
+- "Members not saved" names parts that have lost their data since; the saved export is then not
+  completely checked;
+- "The export is unsigned" means there is no `signature.json`, and nothing proves who made the
+  export. Tell the person who set the computer up;
+- "Nothing was saved" means the export could not be read as one whole. Try again.
 
 ## 9. Replay a Timeline of an export
 
@@ -178,7 +188,7 @@ what else a consent covers. On a standard setup:
 - the one that **does not allow export** covers saving rooms, preferences and options, asking for
   previews and comparing Forks. Without it, your previews can no longer be read and no simulated
   action is taken;
-- the one that **allows export** covers making an export, downloading its files and replaying it.
+- the one that **allows export** covers making an export, saving it and replaying it.
 
 Choose **Take back consent**, tick the box and choose **Take it back**. **This cannot be undone.**
 From then on, what the consent covered is refused. Taking back consent stops future use. It
