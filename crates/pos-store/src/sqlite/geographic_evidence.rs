@@ -144,4 +144,23 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn a_presence_row_alone_is_evidence_for_the_lineage() -> TestResult {
+        let store = SqliteStore::open_in_memory()?;
+        let holder = add_timeline(&store, None)?;
+        let child = add_timeline(&store, Some(holder))?;
+        let other = add_timeline(&store, None)?;
+        store.conn.execute(
+            "INSERT INTO geographic_presence (timeline_id, has_evidence) VALUES (?1, 1)",
+            params![holder.to_string()],
+        )?;
+        for (timeline, expected) in [(holder, true), (child, true), (other, false)] {
+            assert_eq!(
+                store.timeline_contains_geographic_evidence(timeline)?,
+                expected
+            );
+        }
+        Ok(())
+    }
 }
