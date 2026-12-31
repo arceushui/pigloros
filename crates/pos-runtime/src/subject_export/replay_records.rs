@@ -1,12 +1,13 @@
 //! The records of a Subject Export that can be replayed.
 //!
-//! - `EXQ2`, the claim that may name an export seal ([`ExportClaimV2`]);
+//! - `EXQ3`, the claim of one volume ([`ExportClaimV3`]);
 //! - `EXV1`, the export seal ([`ExportSealV1`]): the expected results, a
 //!   secret and the pinned inputs. No export member ever holds it;
 //! - `EXP1`, the replay-records member ([`ExportReplayRecordsV1`]);
-//! - `EXM2`, the manifest that lists a record digest per Timeline and the
-//!   `EXP1` member last ([`ExportManifestV2`]), with its digest and the
-//!   payload the export key signs;
+//! - `EXM3`, the manifest of one volume, which lists a record digest on each
+//!   part of a Timeline that has a record and the `EXP1` member last
+//!   ([`ExportManifestV3`]), with its digest and the payload the export key
+//!   signs;
 //! - the answers a Replay-input port gives: [`ExportReplayReleaseV1`] and
 //!   [`ExportReplayReducersV1`].
 //!
@@ -20,23 +21,27 @@ use std::time::Duration;
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, EntityId, ErasureArtifactClassV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, EventId, GatewayModeBindingRecordV1, RegisteredArtifactV1, TimelineId,
+    ErasureReplayClaimV1, EventId, GatewayModeBindingRecordV1, RegisteredArtifactV1,
+    ReplayClaimEvaluatorV1, TimelineId,
 };
 use pos_state::ProjectionRegistry;
 use ulid::Ulid;
 
 use super::{
-    cbor, evaluate_export_manifest_v1, export_accepts, export_claim_code_v1, export_claim_is_valid,
+    cbor, export_accepts, export_claim_code_v1, export_claim_input_v1, export_claim_is_valid,
     export_class_code_v1, export_domain_digest, export_member_evaluation, export_owner_ref_v1,
-    export_ref_of, export_state_code_v1, export_strictly_ascending, export_table_code,
-    read_export_claim, read_export_evaluator_row, read_export_manifest_head,
-    read_export_manifest_row_items, write_export_claim, write_export_evaluator_row,
-    write_export_id, write_export_manifest_head, write_export_manifest_row, write_export_optional,
-    ExportClaimV1, ExportDataSourceV1, ExportEvaluationV1, ExportEvaluatorRowV1, ExportIncludeV1,
-    ExportManifestRowV1, ExportManifestV1, ExportMemberContentV1, ExportMemberEvaluationV1,
-    ExportReaderV1, SubjectExportClassV1, SubjectExportErrorV1, CBOR_NULL, EXPORT_OPTIONALITIES_V1,
+    export_claim_series_is_valid, export_ref_of, export_row_is_valid, export_include_is_valid,
+    export_state_code_v1, export_strictly_ascending, export_table_code, read_export_claim_revision,
+    read_export_claim_timeline, read_export_event_id, read_export_evaluator_row,
+    read_export_include, read_export_manifest_row_items, read_export_mode, read_export_position,
+    read_export_series, write_export_cut, write_export_evaluator_row, write_export_event_id,
+    write_export_id, write_export_include, write_export_manifest_row, write_export_mode,
+    write_export_optional, write_export_position, write_export_series, ExportClaimV3,
+    ExportDataSourceV1, ExportEvaluationV1, ExportEvaluatorRowV1, ExportIncludeV1,
+    ExportManifestRowV1, ExportMemberContentV1, ExportMemberEvaluationV1, ExportReaderV1,
+    ExportSeriesV1, SubjectExportClassV1, SubjectExportErrorV1, CBOR_NULL, EXPORT_OPTIONALITIES_V1,
     MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MANIFEST_BYTES_V1,
-    RECORD_VERSION,
+    MAX_EXPORT_MODE_PROFILES_V1, RECORD_VERSION,
 };
 
 #[cfg(target_os = "linux")]
@@ -51,8 +56,6 @@ pub const EXPORT_REPLAY_LICENCE_V1: &[u8] =
 pub const MAX_EXPORT_REPLAY_READ_BYTES_V1: u64 = 8 * 1024 * 1024;
 /// The time all folds of one export have together.
 pub const EXPORT_REPLAY_TIME_LIMIT_V1: Duration = Duration::from_secs(1);
-/// The most data members of an export that has a seal; `EXP1` is one more.
-pub const MAX_EXPORT_SEALED_DATA_MEMBERS_V1: usize = MAX_EXPORT_DATA_MEMBERS_V1 - 1;
 /// The largest `EXV1` seal, in bytes.
 pub const MAX_EXPORT_SEAL_BYTES_V1: usize = 4 * 1024 * 1024;
 /// The largest `EXP1` member, in bytes; it does not count toward `export_bytes`.
@@ -62,21 +65,21 @@ pub const MAX_EXPORT_REPLAY_MANIFEST_BYTES_V1: usize = 16 * 1024;
 /// The most Plugin versions of one seal.
 pub const MAX_EXPORT_PLUGIN_VERSIONS_V1: usize = 256;
 
-const MANIFEST_V2_DOMAIN: &[u8] = b"PiglorOS.GatewayExportManifest.v2\0";
+const MANIFEST_V3_DOMAIN: &[u8] = b"PiglorOS.GatewayExportManifest.v3\0";
 const SIGNATURE_DOMAIN: &[u8] = b"PiglorOS.GatewayExportManifestSignature.v1\0";
 const REPRO_MANIFEST_DOMAIN: &[u8] = b"PiglorOS.ReproManifest.v1\0";
-const CLAIM_V2_MAGIC: &str = "EXQ2";
+const CLAIM_MAGIC: &str = "EXQ3";
 const SEAL_MAGIC: &str = "EXV1";
 const RECORDS_MAGIC: &str = "EXP1";
-const MANIFEST_V2_MAGIC: &str = "EXM2";
-const CLAIM_V2_FIELDS: usize = 12;
+const MANIFEST_MAGIC: &str = "EXM3";
+const CLAIM_FIELDS: usize = 13;
 const SEAL_FIELDS: usize = 11;
 const SEAL_RESULT_FIELDS: usize = 5;
 const RECORDS_FIELDS: usize = 6;
 const SHARED_FIELDS: usize = 4;
 const ENTRY_FIELDS: usize = 5;
-const MANIFEST_V2_FIELDS: usize = 9;
-const MANIFEST_V2_ROW_FIELDS: usize = 10;
+const MANIFEST_FIELDS: usize = 14;
+const MANIFEST_ROW_FIELDS: usize = 10;
 /// The second item of the `EXP1` source key, after the export ID.
 const RECORDS_SOURCE_MARK: u64 = 1;
 /// The evaluator row of the `EXP1` member.
@@ -87,15 +90,6 @@ const RECORDS_EVALUATOR: ExportEvaluatorRowV1 = ExportEvaluatorRowV1 {
     current_claim: ErasureReplayClaimV1::Exact,
     state: ArtifactStateV1::Retained,
 };
-
-/// The `EXQ2` claim: an `EXQ1` claim and the seal it names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportClaimV2 {
-    /// Fields 0 to 10, as `EXQ1` has them.
-    pub claim: ExportClaimV1,
-    /// The export seal, or `None` for an export that has none.
-    pub seal_id: Option<[u8; 16]>,
-}
 
 /// The policy before the pinned trust policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,21 +270,21 @@ pub struct ExportReplayRecordsV1 {
     pub skipped: Vec<ExportSkippedTimelineV1>,
 }
 
-/// One data-member row of an `EXM2` manifest.
+/// One data-member row of an `EXM3` manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExportManifestMemberV2 {
-    /// The member, as an `EXM1` row has it.
+pub struct ExportManifestMemberV3 {
+    /// The part or revision the row lists.
     pub row: ExportManifestRowV1,
     /// The digest of the Timeline's `ReproManifestV1`, when it has one.
     pub record_digest: Option<[u8; 32]>,
 }
 
-/// The `EXM2` export manifest, member 0 of an export.
+/// The `EXM3` export manifest, member 0 of a volume.
 ///
 /// It does not say whether it is signed: the signature is outside its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportManifestV2 {
-    /// The export, which is the ID of its claim Event.
+pub struct ExportManifestV3 {
+    /// The volume, which is the ID of its claim Event.
     pub export_id: EventId,
     /// The 16 ID bytes of the Principal.
     pub principal_id: [u8; 16],
@@ -300,46 +294,84 @@ pub struct ExportManifestV2 {
     pub include: ExportIncludeV1,
     /// The bindings of the exported commits, ascending by epoch.
     pub produced_under: Vec<GatewayModeBindingRecordV1>,
+    /// The place of the volume in its series; `series_id` is always set, and
+    /// the first volume's is its own `export_id`.
+    pub series: ExportSeriesV1,
     /// The data members, in member order.
-    pub members: Vec<ExportManifestMemberV2>,
-    /// The bytes of the `EXP1` member, the last one, in an export with a seal.
+    pub members: Vec<ExportManifestMemberV3>,
+    /// The bytes of the `EXP1` member, the last one, in a volume with a seal.
     pub replay_records: Option<ExportMemberContentV1>,
 }
 
-/// The `EXQ2` bytes of a claim.
+/// The `EXQ3` bytes of the claim of one volume.
 ///
 /// # Errors
-/// [`SubjectExportErrorV1::Invalid`] for the refusals of
-/// [`super::encode_export_claim_v1`], and for a claim that names a seal but does not
-/// include `events` or pins more than 1,022 data members.
-pub fn encode_export_claim_v2(
-    claim: &ExportClaimV2,
+/// [`SubjectExportErrorV1::Invalid`] when the claim includes no class, pins
+/// more than 64 epochs or 1,022 data members, is unordered, pins a Timeline or
+/// revision of a class it does not include or more than one results root, has
+/// a seal without `events`, has parts or a series field that do not fit its
+/// volume, or would pass 32 KiB.
+pub fn encode_export_claim_v3(
+    claim: &ExportClaimV3,
     is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let mut out = Vec::new();
-    write_export_claim(&mut out, CLAIM_V2_FIELDS, CLAIM_V2_MAGIC, &claim.claim);
+    cbor::array(&mut out, CLAIM_FIELDS);
+    cbor::text(&mut out, CLAIM_MAGIC);
+    cbor::unsigned(&mut out, RECORD_VERSION);
+    cbor::bytes(&mut out, &claim.principal_id);
+    write_export_id(&mut out, claim.actor_entity_id.inner());
+    write_export_include(&mut out, claim.include);
+    write_export_event_id(&mut out, claim.consent_ref);
+    cbor::bytes(&mut out, &claim.consent_digest);
+    cbor::bytes(&mut out, &claim.mode_profile_digest);
+    cbor::array(&mut out, claim.produced_under_epochs.len());
+    for epoch in &claim.produced_under_epochs {
+        cbor::unsigned(&mut out, epoch.get());
+    }
+    write_export_cut(&mut out, claim);
     write_export_optional(&mut out, claim.seal_id, |out, seal| cbor::bytes(out, &seal));
-    (export_claim_is_valid(&claim.claim, is_results_root) && export_seal_is_allowed(claim))
-        .then_some(out)
-        .ok_or(SubjectExportErrorV1::Invalid)
+    write_export_series(&mut out, &claim.series);
+    let valid = [
+        export_claim_is_valid(claim, is_results_root),
+        out.len() <= MAX_EXPORT_CLAIM_BYTES_V1,
+    ];
+    export_when(&valid, out)
 }
 
-/// Read a stored `EXQ2` payload back.
+/// Read a stored `EXQ3` payload back.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Corrupt`] for a payload over 32 KiB, or one that
 /// does not decode to a valid claim with exactly these bytes.
-pub fn decode_export_claim_v2(
+pub fn decode_export_claim_v3(
     payload: &[u8],
     is_results_root: &dyn Fn(EntityId, TimelineId) -> bool,
-) -> Result<ExportClaimV2, SubjectExportErrorV1> {
+) -> Result<ExportClaimV3, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(payload, MAX_EXPORT_CLAIM_BYTES_V1);
-    let claim = ExportClaimV2 {
-        claim: read_export_claim(&mut reader, CLAIM_V2_FIELDS),
-        seal_id: reader.export_optional(ExportReaderV1::export_fixed::<16>),
-    };
-    let encoded = encode_export_claim_v2(&claim, is_results_root);
+    let claim = read_export_claim(&mut reader);
+    let encoded = encode_export_claim_v3(&claim, is_results_root);
     export_accepts(claim, payload, encoded)
+}
+
+fn read_export_claim(reader: &mut ExportReaderV1<'_>) -> ExportClaimV3 {
+    reader.export_count(CLAIM_FIELDS);
+    reader.export_text();
+    reader.export_uint();
+    ExportClaimV3 {
+        principal_id: reader.export_fixed(),
+        actor_entity_id: EntityId::from_ulid(Ulid::from_bytes(reader.export_fixed())),
+        include: read_export_include(reader),
+        consent_ref: read_export_event_id(reader),
+        consent_digest: reader.export_fixed(),
+        mode_profile_digest: reader.export_fixed(),
+        produced_under_epochs: reader
+            .export_list(MAX_EXPORT_MODE_PROFILES_V1, ExportReaderV1::export_nonzero),
+        timelines: reader.export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_claim_timeline),
+        revisions: reader.export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_claim_revision),
+        seal_id: reader.export_optional(ExportReaderV1::export_fixed::<16>),
+        series: read_export_series(reader),
+    }
 }
 
 /// The `EXV1` bytes of a seal.
@@ -462,7 +494,7 @@ pub fn export_replay_records_ref_v1(export_id: EventId) -> [u8; 32] {
     )
 }
 
-/// The evaluator input the `EXM2` row of the `EXP1` member publishes.
+/// The evaluator input the `EXM3` row of the `EXP1` member publishes.
 ///
 /// It is `Required` and `Retained` under `PreserveExact`, owned as the
 /// `repro-manifest` class: a member that lost entries is itself intact.
@@ -484,44 +516,66 @@ pub fn export_replay_records_claim_input_v1(export_id: EventId) -> ArtifactClaim
     }
 }
 
-/// Evaluate the members of an `EXM2` manifest, the `EXP1` member last.
+/// Evaluate a manifest's members with [`ReplayClaimEvaluatorV1`], the `EXP1`
+/// member last.
 ///
-/// The `EXP1` member is always exact, so it never changes the export's claim.
+/// Each member's state and claim are its own evaluated `redaction_state` and
+/// `to`; the volume's claim is the weakest required claim of its data members,
+/// and `Exact` for a volume without any. The `EXP1` member is always exact.
 ///
 /// # Errors
-/// [`SubjectExportErrorV1::Invalid`] for the refusals of
-/// [`evaluate_export_manifest_v1`]; a record digest on a member that is not a
-/// Timeline with bytes, or in a manifest without `EXP1`; and an `EXP1` member
-/// over 8 MiB, beside more than 1,022 data members, or without `events`.
-pub fn evaluate_export_manifest_v2(
-    manifest: &ExportManifestV2,
+/// [`SubjectExportErrorV1::Invalid`] when the manifest includes no class,
+/// lists more than 64 or unordered bindings, more than 1,022 or unordered
+/// data members, parts of more than one results root, a member of a class it
+/// does not include, a fact of the other class, content on a frozen Timeline
+/// or no content on any other member, a byte size over 8 MiB, a series field
+/// that does not fit its volume number, a record digest on a member that is
+/// not a Timeline with bytes or in a manifest without `EXP1`, or an `EXP1`
+/// member over 8 MiB or without `events`.
+pub fn evaluate_export_manifest_v3(
+    manifest: &ExportManifestV3,
 ) -> Result<ExportEvaluationV1, SubjectExportErrorV1> {
-    let mut evaluation = evaluate_export_manifest_v1(&export_data_view(manifest))?;
+    let inputs: Vec<ArtifactClaimInputV1> = manifest
+        .members
+        .iter()
+        .map(|member| export_claim_input_v1(&member.row))
+        .collect();
     let records = manifest.replay_records.map(|_| {
         export_member_evaluation(export_replay_records_claim_input_v1(manifest.export_id))
     });
-    evaluation.members.extend(records);
-    export_manifest_v2_is_valid(manifest)
-        .then_some(evaluation)
+    let members = inputs
+        .iter()
+        .copied()
+        .map(export_member_evaluation)
+        .chain(records)
+        .collect();
+    let replay_claim = ReplayClaimEvaluatorV1::evaluate(ErasureReplayClaimV1::Exact, &inputs)
+        .map_or(ErasureReplayClaimV1::Exact, |evaluation| {
+            evaluation.replay_claim()
+        });
+    export_manifest_is_valid(manifest)
+        .then_some(ExportEvaluationV1 {
+            replay_claim,
+            members,
+        })
         .ok_or(SubjectExportErrorV1::Invalid)
 }
 
-/// The `EXM2` bytes of a manifest.
+/// The `EXM3` bytes of a manifest.
 ///
 /// # Errors
 /// The [`SubjectExportErrorV1::Invalid`] refusals of
-/// [`evaluate_export_manifest_v2`].
-pub fn encode_export_manifest_v2(
-    manifest: &ExportManifestV2,
+/// [`evaluate_export_manifest_v3`].
+pub fn encode_export_manifest_v3(
+    manifest: &ExportManifestV3,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    let evaluation = evaluate_export_manifest_v2(manifest)?;
-    let view = export_data_view(manifest);
+    let evaluation = evaluate_export_manifest_v3(manifest)?;
     let mut out = Vec::new();
-    write_export_manifest_head(&mut out, MANIFEST_V2_FIELDS, MANIFEST_V2_MAGIC, &view);
+    write_export_manifest_head(&mut out, manifest);
     cbor::unsigned(&mut out, export_claim_code_v1(evaluation.replay_claim));
     cbor::array(&mut out, evaluation.members.len());
     for (member, evaluated) in manifest.members.iter().zip(&evaluation.members) {
-        cbor::array(&mut out, MANIFEST_V2_ROW_FIELDS);
+        cbor::array(&mut out, MANIFEST_ROW_FIELDS);
         write_export_manifest_row(&mut out, &member.row, *evaluated);
         write_export_optional(&mut out, member.record_digest, |out, digest| {
             cbor::bytes(out, &digest);
@@ -534,25 +588,46 @@ pub fn encode_export_manifest_v2(
     Ok(out)
 }
 
-/// Read an `EXM2` manifest back.
+/// The array head and fields 0 to 11 of a manifest.
+fn write_export_manifest_head(out: &mut Vec<u8>, manifest: &ExportManifestV3) {
+    cbor::array(out, MANIFEST_FIELDS);
+    cbor::text(out, MANIFEST_MAGIC);
+    cbor::unsigned(out, RECORD_VERSION);
+    write_export_event_id(out, manifest.export_id);
+    cbor::bytes(out, &manifest.principal_id);
+    write_export_id(out, manifest.actor_entity_id.inner());
+    write_export_include(out, manifest.include);
+    cbor::array(out, manifest.produced_under.len());
+    for mode in &manifest.produced_under {
+        write_export_mode(out, mode);
+    }
+    let series = manifest.series;
+    write_export_optional(out, series.series_id, write_export_event_id);
+    cbor::unsigned(out, series.volume);
+    write_export_optional(out, series.previous_export_id, write_export_event_id);
+    write_export_optional(out, series.start, write_export_position);
+    write_export_optional(out, series.next, write_export_position);
+}
+
+/// Read an `EXM3` manifest back.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Corrupt`] for bytes over 256 KiB, or bytes that
 /// do not decode to a valid manifest with exactly these bytes, including its
 /// stated claims, states and evaluator rows.
-pub fn decode_export_manifest_v2(
+pub fn decode_export_manifest_v3(
     manifest_bytes: &[u8],
-) -> Result<ExportManifestV2, SubjectExportErrorV1> {
+) -> Result<ExportManifestV3, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(manifest_bytes, MAX_EXPORT_MANIFEST_BYTES_V1);
-    let manifest = read_export_manifest_v2(&mut reader);
-    let encoded = encode_export_manifest_v2(&manifest);
+    let manifest = read_export_manifest(&mut reader);
+    let encoded = encode_export_manifest_v3(&manifest);
     export_accepts(manifest, manifest_bytes, encoded)
 }
 
-/// The manifest digest of one `EXM2`.
+/// The manifest digest of one `EXM3`.
 #[must_use]
-pub fn export_manifest_digest_v2(manifest_bytes: &[u8]) -> [u8; 32] {
-    export_domain_digest(MANIFEST_V2_DOMAIN, manifest_bytes)
+pub fn export_manifest_digest_v3(manifest_bytes: &[u8]) -> [u8; 32] {
+    export_domain_digest(MANIFEST_V3_DOMAIN, manifest_bytes)
 }
 
 /// The payload the export key signs for the manifest with `manifest_digest`.
@@ -572,14 +647,6 @@ fn export_when(rules: &[bool], out: Vec<u8>) -> Result<Vec<u8>, SubjectExportErr
         .ok_or(SubjectExportErrorV1::Invalid)
 }
 
-/// Whether a claim may name the seal it names.
-const fn export_seal_is_allowed(claim: &ExportClaimV2) -> bool {
-    let cut = &claim.claim;
-    claim.seal_id.is_none()
-        || cut.include.events
-            && cut.timelines.len() + cut.revisions.len() <= MAX_EXPORT_SEALED_DATA_MEMBERS_V1
-}
-
 /// Whether the Timelines with a result or record and the skipped ones are each
 /// ascending, share none and fit an export that has a seal.
 fn export_record_timelines_are_valid(
@@ -590,42 +657,80 @@ fn export_record_timelines_are_valid(
     export_strictly_ascending(recorded)
         && export_strictly_ascending(&skipped)
         && !skipped.iter().any(|timeline| recorded.contains(timeline))
-        && recorded.len() + skipped.len() <= MAX_EXPORT_SEALED_DATA_MEMBERS_V1
+        && recorded.len() + skipped.len() <= MAX_EXPORT_DATA_MEMBERS_V1
 }
 
-/// The `EXM1` view of an `EXM2` manifest: its header and data rows.
-fn export_data_view(manifest: &ExportManifestV2) -> ExportManifestV1 {
-    ExportManifestV1 {
-        export_id: manifest.export_id,
-        principal_id: manifest.principal_id,
-        actor_entity_id: manifest.actor_entity_id,
-        include: manifest.include,
-        produced_under: manifest.produced_under.clone(),
-        members: manifest.members.iter().map(|member| member.row).collect(),
-    }
-}
-
-/// The rules `EXM2` adds to those of its data rows.
-fn export_manifest_v2_is_valid(manifest: &ExportManifestV2) -> bool {
-    let sealed = manifest.replay_records.is_some();
-    manifest
+fn export_manifest_is_valid(manifest: &ExportManifestV3) -> bool {
+    let epochs: Vec<_> = manifest
+        .produced_under
+        .iter()
+        .map(GatewayModeBindingRecordV1::binding_epoch)
+        .collect();
+    let sources: Vec<ExportDataSourceV1> = manifest
         .members
         .iter()
-        .all(|member| export_record_digest_is_allowed(member, sealed))
-        && manifest.replay_records.is_none_or(|content| {
-            manifest.include.events
-                && manifest.members.len() <= MAX_EXPORT_SEALED_DATA_MEMBERS_V1
-                && usize::try_from(content.byte_size)
-                    .is_ok_and(|size| size <= MAX_EXPORT_REPLAY_RECORDS_BYTES_V1)
-        })
+        .map(|member| member.row.source)
+        .collect();
+    let sealed = manifest.replay_records.is_some();
+    [
+        export_include_is_valid(manifest.include),
+        epochs.len() <= MAX_EXPORT_MODE_PROFILES_V1,
+        export_strictly_ascending(&epochs),
+        sources.len() <= MAX_EXPORT_DATA_MEMBERS_V1,
+        export_strictly_ascending(&sources),
+        export_has_one_root(&sources),
+        export_manifest_series_is_valid(manifest.export_id, manifest.series),
+        manifest.members.iter().all(|member| {
+            export_row_is_valid(&member.row, manifest.include)
+                && export_record_digest_is_allowed(member, sealed)
+        }),
+        export_records_are_allowed(manifest),
+    ]
+    .into_iter()
+    .all(std::convert::identity)
 }
 
-/// Only a Timeline with bytes in an export with a seal can have a record.
-const fn export_record_digest_is_allowed(member: &ExportManifestMemberV2, sealed: bool) -> bool {
+/// Whether every `ensemble` row among `sources` is a part of one root.
+fn export_has_one_root(sources: &[ExportDataSourceV1]) -> bool {
+    let mut roots: Vec<TimelineId> = sources
+        .iter()
+        .filter_map(|source| match source {
+            ExportDataSourceV1::Ensemble(root, _) => Some(*root),
+            _ => None,
+        })
+        .collect();
+    roots.dedup();
+    roots.len() <= 1
+}
+
+/// A manifest always names its series; otherwise its series field follows the
+/// rules of a claim's.
+fn export_manifest_series_is_valid(export_id: EventId, series: ExportSeriesV1) -> bool {
+    let first = series.volume == 1;
+    let claimed = ExportSeriesV1 {
+        series_id: series.series_id.filter(|_| !first),
+        ..series
+    };
+    series.series_id.is_some()
+        && (!first || series.series_id == Some(export_id))
+        && export_claim_series_is_valid(&claimed)
+}
+
+/// Only a volume with `events` can end with an `EXP1` member.
+fn export_records_are_allowed(manifest: &ExportManifestV3) -> bool {
+    manifest.replay_records.is_none_or(|content| {
+        manifest.include.events
+            && usize::try_from(content.byte_size)
+                .is_ok_and(|size| size <= MAX_EXPORT_REPLAY_RECORDS_BYTES_V1)
+    })
+}
+
+/// Only a Timeline with bytes in a volume with a seal can have a record.
+const fn export_record_digest_is_allowed(member: &ExportManifestMemberV3, sealed: bool) -> bool {
     member.record_digest.is_none()
         || sealed
             && member.row.content.is_some()
-            && matches!(member.row.source, ExportDataSourceV1::Timeline(_))
+            && matches!(member.row.source, ExportDataSourceV1::Timeline(..))
 }
 
 fn write_export_records_key(out: &mut Vec<u8>, export_id: EventId) {
@@ -640,7 +745,7 @@ fn write_export_records_row(
     content: &ExportMemberContentV1,
     evaluated: ExportMemberEvaluationV1,
 ) {
-    cbor::array(out, MANIFEST_V2_ROW_FIELDS);
+    cbor::array(out, MANIFEST_ROW_FIELDS);
     cbor::unsigned(
         out,
         export_class_code_v1(SubjectExportClassV1::ReproManifest),
@@ -765,8 +870,8 @@ fn read_export_seal(reader: &mut ExportReaderV1<'_>) -> ExportSealV1 {
             })
             .into_iter()
             .collect(),
-        results: reader.export_list(MAX_EXPORT_SEALED_DATA_MEMBERS_V1, read_export_seal_result),
-        skipped: reader.export_list(MAX_EXPORT_SEALED_DATA_MEMBERS_V1, read_export_skipped),
+        results: reader.export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_seal_result),
+        skipped: reader.export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_skipped),
     }
 }
 
@@ -799,8 +904,8 @@ fn read_export_replay_records(reader: &mut ExportReaderV1<'_>) -> ExportReplayRe
             reader.export_count(SHARED_FIELDS);
             read_export_shared_items(reader)
         }),
-        entries: reader.export_list(MAX_EXPORT_SEALED_DATA_MEMBERS_V1, read_export_replay_entry),
-        skipped: reader.export_list(MAX_EXPORT_SEALED_DATA_MEMBERS_V1, read_export_skipped),
+        entries: reader.export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_replay_entry),
+        skipped: reader.export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_skipped),
     }
 }
 
@@ -815,39 +920,58 @@ fn read_export_replay_entry(reader: &mut ExportReaderV1<'_>) -> ExportReplayEntr
     }
 }
 
-/// One `EXM2` row: a data member, or the `EXP1` member.
-type ExportRowReadV2 = (
-    Option<ExportManifestMemberV2>,
+/// One `EXM3` row: a data member, or the `EXP1` member.
+type ExportRowReadV3 = (
+    Option<ExportManifestMemberV3>,
     Option<ExportMemberContentV1>,
 );
 
-fn read_export_manifest_v2(reader: &mut ExportReaderV1<'_>) -> ExportManifestV2 {
-    let head = read_export_manifest_head(reader, MANIFEST_V2_FIELDS);
+fn read_export_manifest(reader: &mut ExportReaderV1<'_>) -> ExportManifestV3 {
+    reader.export_count(MANIFEST_FIELDS);
+    reader.export_text();
+    reader.export_uint();
+    let export_id = read_export_event_id(reader);
+    let principal_id = reader.export_fixed();
+    let actor_entity_id = EntityId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
+    let include = read_export_include(reader);
+    let produced_under = reader
+        .export_list(MAX_EXPORT_MODE_PROFILES_V1, read_export_mode)
+        .into_iter()
+        .flatten()
+        .collect();
+    let series = ExportSeriesV1 {
+        series_id: reader.export_optional(read_export_event_id),
+        volume: reader.export_uint(),
+        previous_export_id: reader.export_optional(read_export_event_id),
+        start: reader.export_optional(read_export_position),
+        next: reader.export_optional(read_export_position),
+    };
     reader.export_uint();
     let (members, records): (Vec<_>, Vec<_>) = reader
-        .export_list(MAX_EXPORT_DATA_MEMBERS_V1, read_export_manifest_v2_row)
+        .export_list(MAX_EXPORT_DATA_MEMBERS_V1 + 1, read_export_manifest_row)
         .into_iter()
         .unzip();
-    ExportManifestV2 {
-        export_id: head.export_id,
-        principal_id: head.principal_id,
-        actor_entity_id: head.actor_entity_id,
-        include: head.include,
-        produced_under: head.produced_under,
+    ExportManifestV3 {
+        export_id,
+        principal_id,
+        actor_entity_id,
+        include,
+        produced_under,
+        series,
         members: members.into_iter().flatten().collect(),
         replay_records: records.into_iter().flatten().next(),
     }
 }
 
-fn read_export_manifest_v2_row(reader: &mut ExportReaderV1<'_>) -> ExportRowReadV2 {
-    reader.export_count(MANIFEST_V2_ROW_FIELDS);
+fn read_export_manifest_row(reader: &mut ExportReaderV1<'_>) -> ExportRowReadV3 {
+    reader.export_count(MANIFEST_ROW_FIELDS);
     let class_code = reader.export_uint();
     if class_code == export_class_code_v1(SubjectExportClassV1::ReproManifest) {
         (None, read_export_records_row(reader))
     } else {
         let row = read_export_manifest_row_items(reader, class_code);
         let record_digest = reader.export_optional(ExportReaderV1::export_fixed::<32>);
-        let member = row.map(|row| ExportManifestMemberV2 { row, record_digest });
+        let member = row.map(|row| ExportManifestMemberV3 { row, record_digest });
         (member, None)
     }
 }
