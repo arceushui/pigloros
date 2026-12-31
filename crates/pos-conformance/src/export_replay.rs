@@ -426,19 +426,6 @@ pub fn execute_export_replay_v1(
     })
 }
 
-/// Whether a Replay of `closure` gets as far as its fold: no step before it
-/// refuses.
-#[must_use]
-pub fn export_replay_is_admitted_v1(
-    preflight: VerificationPreflightInputV1<'_>,
-    closure: RecordedReplayClosureV1<'_>,
-    replay_claim_evaluation: &ReplayClaimEvaluationV1,
-) -> bool {
-    admit_recorded_replay(preflight, closure, replay_claim_evaluation, None)
-        .1
-        .is_ok()
-}
-
 /// Seal a Replay whose history was folded, as `computed` answers it, which is
 /// asked only when no step before the fold refuses.
 ///

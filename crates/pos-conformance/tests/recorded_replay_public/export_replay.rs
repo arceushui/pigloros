@@ -9,12 +9,11 @@ use super::{
 use pos_conformance::recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1};
 use pos_conformance::verification_execution::{ResultHeader, VerificationExecutionOutcomeV1};
 use pos_conformance::{
-    execute_export_replay_v1, export_manifest_signature_invalid, export_replay_is_admitted_v1,
-    export_timeline_result_v1, ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1,
-    DivergenceMismatchKindV1, ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
-    ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1,
-    ProfileSupportStatusV1, ReplayClaimV1, SafeErrorCodeV1, VerificationOutcomeV1,
-    NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
+    execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
+    ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1,
+    ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineFoldV1,
+    ExportTimelineResultErrorV1, ExportTimelineResultV1, ProfileSupportStatusV1, ReplayClaimV1,
+    SafeErrorCodeV1, VerificationOutcomeV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
 use pos_core::{
     clock::{Seq, WallTime},
@@ -1092,22 +1091,5 @@ fn a_fold_whose_inventory_generation_was_replaced_starts_again() -> TestResult {
         fold.finish(&mut registry, &root.ancestry, events, || true)?,
         created(&root, &mut projections())?
     );
-    Ok(())
-}
-
-#[test]
-fn a_replay_is_admitted_only_when_nothing_refuses_before_its_fold() -> TestResult {
-    let [root, _, _] = lineage()?;
-    let fixture = record(&root, ReplayClaimV1::Exact)?;
-    let admitted =
-        export_replay_is_admitted_v1(fixture.preflight(), closure(&root), &evaluation_exact()?);
-    assert!(admitted);
-    let mut without_licence = closure(&root);
-    without_licence.licence = None;
-    assert!(!export_replay_is_admitted_v1(
-        fixture.preflight(),
-        without_licence,
-        &evaluation_exact()?,
-    ));
     Ok(())
 }

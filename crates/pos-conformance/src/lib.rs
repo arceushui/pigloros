@@ -169,10 +169,10 @@ pub use execution_profile_rules::{
     NUMERIC_DIGEST_DOMAIN_V1, SCHEDULER_DIGEST_DOMAIN_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
 pub use export_replay::{
-    execute_export_replay_v1, export_manifest_signature_invalid, export_replay_is_admitted_v1,
-    export_timeline_result_v1, seal_export_replay_v1, ExportReplayErrorV1, ExportReplayInputV1,
-    ExportResultDisclosureV1, ExportTimelineFoldV1, ExportTimelineResultErrorV1,
-    ExportTimelineResultV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
+    execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
+    seal_export_replay_v1, ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
+    ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1,
+    NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
 pub use non_interference::{
     execute_non_interference_pair, execute_wave8_non_interference_matrix,
