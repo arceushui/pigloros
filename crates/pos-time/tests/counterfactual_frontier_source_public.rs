@@ -2509,18 +2509,19 @@ fn a_legacy_root_is_checked_by_its_own_edges_and_a_chained_one_by_its_row() -> T
     let reject = plan(|_| {})?;
     let graph = graph_with(&reject, &[omitted])?;
     let incomplete = |missing_source_digest| {
-        Err(AdmissionError::DependencyGraphIncomplete(
-            UnknownEdgeCoordinateV1 {
-                consumer: graph.nodes[PARENT].node.clone(),
-                missing_source_digest,
-            },
-        ))
+        AdmissionError::DependencyGraphIncomplete(UnknownEdgeCoordinateV1 {
+            consumer: graph.nodes[PARENT].node.clone(),
+            missing_source_digest,
+        })
     };
     let mut legacy = sealed_source(sealed_port(&graph, &[PARENT], &[])?, 4);
     let source = graph.nodes[EXOGENOUS].node.artifact_digest;
-    assert_eq!(derivation!(&mut legacy, &reject), incomplete(Some(source)));
+    assert_eq!(
+        derivation!(&mut legacy, &reject),
+        Err(incomplete(Some(source)))
+    );
     let mut unproven = sealed_source(sealed_port(&graph, &[], &[PARENT])?, 4);
-    assert_eq!(derivation!(&mut unproven, &reject), incomplete(None));
+    assert_eq!(derivation!(&mut unproven, &reject), Err(incomplete(None)));
     // A chain row proves the root, whose own edges are then not loaded.
     let mut chained = sealed_source(sealed_port(&graph, &[], &[])?, 4);
     let proven = derivation!(&mut chained, &reject)?;
@@ -2556,7 +2557,7 @@ fn a_scan_over_a_sealed_prefix_finishes_in_steps_with_the_closure_digest() -> Te
                         Ok(Some(digest)) => break digest,
                         Ok(None) => {}
                         Err(error) => {
-                            assert_eq!(*error, AdmissionError::Store(StoreError::StorageFailure))
+                            assert_eq!(*error, AdmissionError::Store(StoreError::StorageFailure));
                         }
                     }
                     steps += 1;
