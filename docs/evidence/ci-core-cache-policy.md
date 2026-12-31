@@ -13,7 +13,7 @@ cache budget is shared: on 2026-10-16 per-PR writes held 10.7 GB against the
 10 GB limit, so LRU eviction removed `main`'s `test` cache and every pull
 request compiled the workspace cold.
 `assert_pull_requests_never_write_caches` in the policy test keeps every
-`ci.yml`, fuzz, ThreadSanitizer and benchmark cache write on `main`.
+`ci.yml` and benchmark cache write on `main`.
 
 The ASan archive build and the mutation, fuzz and ThreadSanitizer workflows
 keep no Rust cache. Measured 2026-12-23, the ASan build took 15m35s to 21m11s
@@ -45,11 +45,55 @@ restored `feature-matrix`, `clippy`, `coverage` and `test-nextest` entries of
 | `clippy` | `line-tables-only` | 828 MB | 340 s | 161 s |
 | `clippy` | `0` | 655 MB | 369 s | 176 s |
 
+These sizes, and the `feature-matrix` and `clippy` sizes below, are upper bounds:
+this measurement also kept outputs of workspace tests whose names a test target
+of some dependency shares, which `rust-cache` removes.
+
 The stored entries held 1883 MB and 1267 MB with default debug info, well above
 a fresh build. A changed lockfile or manifest restores the previous entry by its
-key prefix, and `rust-cache` keeps the older builds of every dependency that is
-still in the graph, so entries grow until the environment or toolchain part of
-their key changes.
+key prefix. `rust-cache` then removes only the target artifacts older than one
+week, and before it saves it keeps the rest by package name, not by hash, so up
+to a week of old builds of each dependency still in the graph went into the next
+entry.
+
+## Clean builds on `main`
+
+Every job that can save a Rust cache has one step right after the restore. On
+`main`, when the restore was not an exact match (`cache-hit` is not `true`), it
+deletes `target`, so the entry saved from `main` comes from one build of an
+empty directory. Pull requests keep the inexact restore, restore-only jobs are
+unchanged, and an exact match restores an entry built this way and saves
+nothing. `~/.cargo/registry` needs no such step: before it saves, `rust-cache`
+removes the crate files and sources the lockfile no longer names, and
+`registry/src` and `registry/cache` had the same sizes in the stored entries and
+in fresh builds. `test_every_saved_cache_entry_is_built_from_a_clean_target`
+rejects a saving job without the step.
+
+The price is that `main` builds cold after every change of a cache key, and a
+lockfile change is one. Measured 2026-12-31 on hosted runners: the build steps of
+each job run without a cache, and the archive made as above. The job estimate
+adds the other steps of a real run and the cache save.
+
+| Job | Stored entry | Entry built clean | Cold build steps | Cold job, estimated | Limit |
+| --- | --- | --- | --- | --- | --- |
+| `coverage` | 1214 MB | 1214 MB | 1504 to 1576 s | 37 to 44 min | 45 min |
+| `test-shard` | 2227 MB | 1209 MB | 1107 to 1133 s | 20 to 24 min | 30 min |
+| `reference-evaluator-release` | 517 MB | 517 MB | 567 s | 11 to 16 min | 30 min |
+| `feature-matrix` | 1883 MB | 838 MB | 398 s | 8 min | 30 min |
+| `clippy` | 1267 MB | 655 MB | 369 s | 8 min | 30 min |
+| `materialize-conformance-bundles` | 543 MB | 543 MB | 330 s | 7 min | 20 min |
+| memory store benchmark | 368 MB | 368 MB | 305 s | 6 min | 30 min |
+| `static-launcher` | 732 MB | 419 MB | 267 s | 6 min | 45 min |
+| `conformance-non-linux` | 482 MB | not measured | 187 s | 4 min | 20 min |
+
+With the Trunk and Docker caches (1224 MB together) the clean entries total
+7.5 GB, against 10.5 GB stored before. An entry that `main` saved before this
+step existed stays until its key changes.
+
+`coverage` has the least room: the upper estimate joins the slowest cold compile
+seen (890 s) with the slowest remainder of a run, and leaves less than a minute.
+A `main` run that exceeds the limit saves no entry and publishes no `cargo-crap`
+baseline, so the next one is cold again.
 
 ## Mechanism
 

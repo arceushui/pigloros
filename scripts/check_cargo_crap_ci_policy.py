@@ -78,7 +78,7 @@ MEASURED_LCOV_STEPS = (
     },
     {
         "name": "Export LCOV for cargo-crap",
-        "run": 'python3 scripts/coverage_json_to_lcov.py "${{ runner.temp }}/coverage.json" '
+        "run": 'python3 -I scripts/coverage_json_to_lcov.py "${{ runner.temp }}/coverage.json" '
                '"${{ runner.temp }}/coverage.lcov"',
     },
     {
@@ -92,6 +92,14 @@ MEASURED_LCOV_STEPS = (
         },
     },
 )
+LCOV_ARTIFACT_PREFIX = "coverage-lcov-"
+# Either environment could change what the measuring and exporting commands run.
+WORKFLOW_ENV = {"RUSTUP_AUTO_INSTALL": "0", "CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}
+COVERAGE_ENV = {
+    "RUSTC_BOOTSTRAP": "1",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+}
 SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
@@ -539,6 +547,31 @@ def check_measured_lcov(coverage_steps: list) -> None:
     )
 
 
+def may_publish_lcov(step: dict) -> bool:
+    """Whether a step could upload an artifact under the LCOV's name."""
+    if not str(step.get("uses", "")).casefold().startswith("actions/upload-"):
+        return False
+    literal, expression, _ = str(step.get("with", {}).get("name", "artifact")).partition("${{")
+    return literal.startswith(LCOV_ARTIFACT_PREFIX) or (
+        bool(expression) and LCOV_ARTIFACT_PREFIX.startswith(literal)
+    )
+
+
+def lcov_publishers(jobs: dict, root: pathlib.Path) -> list[dict]:
+    """Return every such step of these jobs and of the workflows they call."""
+    publishers = []
+    for job in jobs.values():
+        if "uses" in job:
+            require(str(job["uses"]).startswith("./"), "called workflows must be local files")
+            try:
+                called = yaml.safe_load((root / job["uses"]).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError) as error:
+                raise PolicyError(f"called workflow is unavailable: {error}") from error
+            publishers += lcov_publishers(called["jobs"], root)
+        publishers += [step for step in job.get("steps", []) if may_publish_lcov(step)]
+    return publishers
+
+
 def check_workflow(
     workflow_path: pathlib.Path,
     baseline_resolver_path: pathlib.Path | None = None,
@@ -570,9 +603,23 @@ def check_workflow(
         "coverage must skip documentation-only pull requests",
     )
 
+    require(
+        workflow.get("env") == WORKFLOW_ENV and coverage.get("env") == COVERAGE_ENV,
+        "coverage must be measured and exported in the reviewed environment",
+    )
+    require(
+        "defaults" not in workflow and "defaults" not in coverage,
+        "coverage steps must run in the default shell",
+    )
+
     coverage_steps = coverage.get("steps")
     require(isinstance(coverage_steps, list), "coverage steps must be an array")
     check_measured_lcov(coverage_steps)
+    require(
+        lcov_publishers(jobs, pathlib.Path(__file__).resolve().parents[1])
+        == [MEASURED_LCOV_STEPS[-1]],
+        "only the reviewed coverage step may publish a coverage-lcov-* artifact",
+    )
 
     job = jobs.get("cargo-crap")
     require(isinstance(job, dict), "missing visible cargo-crap job")

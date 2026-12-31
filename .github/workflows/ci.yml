@@ -485,9 +485,16 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: feature-matrix
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # An inexact restore keeps up to a week of old dependency builds, which
+      # main would save again. PRs keep them; main's entry is built clean.
+      - &build-saved-cache-from-clean-target
+        name: Build the saved cache entry from a clean target directory
+        if: ${{ github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        run: rm -rf -- target
       - name: cargo check (no default features)
         env:
           CARGO_PACKAGES: ${{ github.event_name == 'pull_request' && needs.ci_change_scope.outputs.rust_packages || '--workspace' }}
@@ -625,9 +632,11 @@ jobs:
           tool: cargo-nextest@0.9.146
           fallback: none
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: test-nextest
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install the pinned Chrome of the web client browser test
         id: setup-chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
@@ -714,9 +723,11 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: reference-evaluator-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install evaluator packaging tools
         run: |
           bash scripts/prepare-ubuntu-package-mirror.sh b3sum jq
@@ -895,9 +906,11 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: conformance-materialization
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install fixture verification tools
         run: |
           bash scripts/prepare-ubuntu-package-mirror.sh b3sum jq
@@ -968,9 +981,11 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: conformance-non-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Enforce the Linux-only secure fixture-generation boundary
         run: |
           set +e
@@ -1153,9 +1168,11 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Reject new lint suppressions
         run: bash scripts/check-no-new-lint-suppressions.sh origin/main
       - name: cargo clippy (workspace lint policy, pedantic, deny warnings)
@@ -1274,9 +1291,11 @@ jobs:
           toolchain: 1.97.1
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: static-launcher
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install the musl and aarch64 cross toolchains
         run: |
           set -euo pipefail
@@ -1405,9 +1424,11 @@ jobs:
         with:
           tool: covgate@0.2.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
         with:
           shared-key: coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *build-saved-cache-from-clean-target
       - name: Install the pinned Chrome of the web client browser test
         id: setup-chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
@@ -1458,7 +1479,7 @@ jobs:
       # `cargo llvm-cov report --lcov` would repeat the whole export of the
       # same profile data, so the line records come from the report above.
       - name: Export LCOV for cargo-crap
-        run: python3 scripts/coverage_json_to_lcov.py
+        run: python3 -I scripts/coverage_json_to_lcov.py
           "${{ runner.temp }}/coverage.json"
           "${{ runner.temp }}/coverage.lcov"
       - name: Upload LCOV for cargo-crap

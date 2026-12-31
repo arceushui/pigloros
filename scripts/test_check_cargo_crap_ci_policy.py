@@ -42,14 +42,18 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
         with (ROOT / ".github/workflows/ci.yml").open(encoding="utf-8") as stream:
             self.workflow = yaml.safe_load(stream)
 
+    def write(self, workflow: dict) -> pathlib.Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        fixture = pathlib.Path(directory.name) / "ci.yml"
+        fixture.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
+        return fixture
+
     def assert_rejected(self, mutate) -> None:
         workflow = copy.deepcopy(self.workflow)
         mutate(workflow)
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = pathlib.Path(directory) / "ci.yml"
-            fixture.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
-            with self.assertRaises(CHECKER.PolicyError):
-                CHECKER.check_workflow(fixture)
+        with self.assertRaises(CHECKER.PolicyError):
+            CHECKER.check_workflow(self.write(workflow))
 
     def assert_resolver_rejected(self, mutate) -> None:
         resolver = RESOLVER_PATH.read_text(encoding="utf-8")
@@ -589,6 +593,55 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
             steps.insert(position(steps, "Generate coverage report for changed-code gate"), step)
 
         self.assert_rejected(export_first)
+
+    def test_the_converter_must_run_isolated_from_the_scripts_directory(self) -> None:
+        def without_isolation(workflow: dict) -> None:
+            step = next(
+                step for step in workflow["jobs"]["coverage"]["steps"]
+                if step.get("name") == "Export LCOV for cargo-crap"
+            )
+            self.assertIn("python3 -I ", step["run"])
+            step["run"] = step["run"].replace("python3 -I ", "python3 ")
+
+        self.assert_rejected(without_isolation)
+
+    def test_no_other_step_or_job_may_publish_the_lcov_artifact(self) -> None:
+        for name in (
+            "coverage-lcov-${{ github.sha }}",
+            "coverage-lcov-extra",
+            "coverage-${{ 'lcov' }}-${{ github.sha }}",
+            "${{ env.ARTIFACT }}",
+        ):
+            upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {"name": name, "overwrite": True}}
+            for job in ("coverage", "cargo-crap", "fmt"):
+                with self.subTest(name=name, job=job):
+                    workflow = copy.deepcopy(self.workflow)
+                    workflow["jobs"][job]["steps"].append(upload)
+                    with self.assertRaises(CHECKER.PolicyError):
+                        CHECKER.check_workflow(self.write(workflow))
+
+    def test_a_called_workflow_may_not_publish_the_lcov_artifact(self) -> None:
+        upload = {"uses": CHECKER.UPLOAD_ACTION, "with": {"name": "coverage-lcov-${{ github.sha }}"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name, job in (("outer.yml", {"uses": "./inner.yml"}), ("inner.yml", {"steps": [upload]})):
+                (root / name).write_text(yaml.safe_dump({"jobs": {"job": job}}), encoding="utf-8")
+            self.assertEqual(CHECKER.lcov_publishers({"job": {"uses": "./outer.yml"}}, root), [upload])
+            for called, message in (("./missing.yml", "unavailable"), ("other/repo/x.yml@main", "local files")):
+                with self.subTest(called=called), self.assertRaisesRegex(CHECKER.PolicyError, message):
+                    CHECKER.lcov_publishers({"job": {"uses": called}}, root)
+
+    def test_coverage_environment_and_shell_cannot_change(self) -> None:
+        cases = {
+            "workflow env": lambda workflow: workflow["env"].update(PATH="/tmp/substituted"),
+            "job env": lambda workflow: workflow["jobs"]["coverage"]["env"].update(PATH="/tmp/substituted"),
+            "workflow shell": lambda workflow: workflow.update(defaults={"run": {"shell": "true {0}"}}),
+            "job shell": lambda workflow: workflow["jobs"]["coverage"].update(
+                defaults={"run": {"shell": "true {0}"}}),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                self.assert_rejected(mutate)
 
     def test_every_exclusion_has_a_reason_and_none_names_a_source_file(self) -> None:
         self.assertEqual(set(CHECKER.EXCLUSIONS), {"tests/**", "benches/**", "examples/**"})
