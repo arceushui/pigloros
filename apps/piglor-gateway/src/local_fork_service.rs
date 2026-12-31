@@ -172,16 +172,15 @@ pub async fn serve_managed_local_fork_admission(
     } else {
         GatewayHostStoreV1::Standard
     };
-    let composition_of_store = erasure
-        .composition()
-        .clone()
-        .with_segment_rollover(deployment.segment_rollover);
     let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: deployment.sqlite_path.to_owned(),
         },
         store,
-        &composition_of_store,
+        &erasure
+            .composition()
+            .clone()
+            .with_segment_rollover(deployment.segment_rollover),
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
     let (erasure, export_signer, ledger) = erasure

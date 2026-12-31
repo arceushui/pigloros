@@ -1481,14 +1481,13 @@ fn open_bound_host(
     ),
     RunError,
 > {
-    let composition_of_store = erasure
-        .composition()
-        .clone()
-        .with_segment_rollover(request.args.segment_rollover);
     let mut host = open_recovered_erasure_host(
         store_config(request.args.sqlite_path.as_deref()),
         host_store(owner_key),
-        &composition_of_store,
+        &erasure
+            .composition()
+            .clone()
+            .with_segment_rollover(request.args.segment_rollover),
     )?;
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
     #[cfg(target_os = "linux")]
