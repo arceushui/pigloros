@@ -594,15 +594,6 @@ impl ExportBuildV1 {
         &self.members
     }
 
-    /// Forget one pinned row, as if it had not been readable at the pin.
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(super) fn forget_pinned_row(&mut self, id: ExportRowIdV1) {
-        if let Some(pins) = Arc::get_mut(&mut self.pins) {
-            pins.forget(id);
-        }
-    }
-
     /// Pass the build deadline now.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]

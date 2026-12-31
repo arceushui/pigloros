@@ -107,12 +107,6 @@ impl ExportPinsV1 {
         })
     }
 
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(super) fn forget(&mut self, id: ExportRowIdV1) {
-        self.rows.remove(&id);
-    }
-
     pub(super) fn row(&self, id: ExportRowIdV1) -> Option<&ExportRowV1> {
         self.rows.get(&id)
     }

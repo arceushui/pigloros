@@ -3,7 +3,10 @@
 use pos_conformance::draft_execution_profile_bytes_v1;
 use std::time::Duration;
 
-use pos_core::{subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1, Seq};
+use pos_core::{
+    store::EventStore as _, subject_exports_timeline, CanonicalBytes, ConsentAuthorityErrorV1,
+    EventDraft, ExportSealErasureHostV1, Kind, Seq, TimelineMeta,
+};
 use pos_runtime::{
     decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
     encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
@@ -15,11 +18,11 @@ use pos_runtime::{
 use super::super::tests::{
     admit_export, append_export_event, claim_of, export_admission_of, export_host, export_ok,
     exports_events, fresh_export_commit, member_bytes_of, owned_root, raw_claim, read_export_page,
-    refusal_text, MustV1, EVENTS, PRINCIPAL,
+    refusal_text, seeded_export_host, MustV1, EVENTS, PRINCIPAL,
 };
 use super::super::{
-    is_export_results_root, pin_new_export, pins::ExportRowIdV1, sign_export_page,
-    AdmittedExportV1, ExportAdmissionV1, ExportPinV1,
+    is_export_results_root, pin_new_export, sign_export_page, AdmittedExportV1, ExportAdmissionV1,
+    ExportPinV1,
 };
 use super::*;
 use crate::export_signer::serve_export_signer;
@@ -280,30 +283,55 @@ fn a_fork_folds_its_inherited_events() {
     assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
 }
 
+/// The ancestor is another person's root, whose key waits for its destruction
+/// at the pin: the row is found and pinned, and may not be opened.
 #[test]
 fn a_fork_of_an_unavailable_ancestor_has_no_result() {
-    let actor = EntityId::new();
-    let mut host = keyed_host(actor);
-    let root = owned_root(&mut host, actor, 1);
-    let fork = fork_at_head(&mut host, root);
-    let commit = fresh_export_commit(actor, "k-1", EVENTS);
-    let admission = sealing(ExportLimitsV1::SERVED);
-    let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
-    let mut build = match export_ok(pinned).must() {
-        ExportPinV1::Build(new) => Some(new.build),
-        ExportPinV1::Retried(_) => None,
+    for pending in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let (actor, other) = (EntityId::new(), EntityId::new());
+        let (mut host, fork) = seeded_export_host(&directory, |store| {
+            let meta = TimelineMeta::root_owned("r", other);
+            let root = store.create_timeline_with_meta(meta).must().id();
+            let payload = CanonicalBytes::from_vec(vec![1]);
+            let draft = EventDraft::new(other, Kind::new("note"), payload);
+            store.append(root, &[draft]).must();
+            let at = Seq::from_u64(1);
+            let meta = TimelineMeta::forked_from_owned(root, at, "f", actor);
+            store.create_timeline_with_meta(meta).must().id()
+        });
+        host.assign_test_person_key(actor).must();
+        host.assign_test_person_key(other).must();
+        if pending {
+            host.pend_test_person_key(other).must();
+        }
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = sealing(ExportLimitsV1::SERVED);
+        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+        let mut build = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => Some(new.build),
+            ExportPinV1::Retried(_) => None,
+        }
+        .ok_or("a fresh request builds")
+        .must();
+        while !export_ok(build.step(&mut host)).must() {}
+        let folded = export_ok(plan_export_fold(&mut build)).must().into_folded();
+        let results: Vec<_> = folded
+            .results
+            .iter()
+            .map(|result| (result.timeline_id, result.event_count))
+            .collect();
+        let skipped = ExportSkippedTimelineV1 {
+            timeline_id: fork,
+            reason: ExportSkipReasonV1::AncestorUnreadable,
+        };
+        let expected = if pending {
+            (Vec::new(), vec![skipped])
+        } else {
+            (vec![(fork, 1)], Vec::new())
+        };
+        assert_eq!((results, folded.skipped), expected);
     }
-    .ok_or("a fresh request builds")
-    .must();
-    while !export_ok(build.step(&mut host)).must() {}
-    build.forget_pinned_row(ExportRowIdV1::Timeline(root));
-    let folded = export_ok(plan_export_fold(&mut build)).must().into_folded();
-    let skipped = |timeline_id| ExportSkippedTimelineV1 {
-        timeline_id,
-        reason: ExportSkipReasonV1::AncestorUnreadable,
-    };
-    // The forgotten root has no readable history of its own either.
-    assert_eq!(folded.skipped, [skipped(root), skipped(fork)]);
 }
 
 /// An erased seal leaves `EXP1` without shared inputs or records.
@@ -397,8 +425,8 @@ fn a_fold_without_a_result_skips_its_timeline_or_fails() {
     let skip = |error| export_ok(export_fold_skip(&error)).must();
     assert_eq!(skip(Error::Stopped), ExportSkipReasonV1::PastLimit);
     assert_eq!(
-        skip(Error::Unavailable),
-        ExportSkipReasonV1::AncestorUnreadable
+        refusal_text(export_fold_skip(&Error::Unavailable)),
+        "Store(ErasureContainmentUnavailable)"
     );
     let encoding = Error::Encoding(CoreError::CanonicalCborSerialization("x".to_owned()));
     for error in [Error::NonCanonicalOrder, encoding] {

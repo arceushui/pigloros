@@ -623,7 +623,7 @@ fn assert_pinned_unavailable(claim: &ExportClaimV1, id: TimelineId, head: u64) {
 
 /// A bound `SQLite` host over a store that `seed` filled before the host
 /// opened, and what `seed` returned.
-fn seeded_export_host<T>(
+pub(super) fn seeded_export_host<T>(
     directory: &tempfile::TempDir,
     seed: impl FnOnce(&mut SqliteStore) -> T,
 ) -> (ErasureExecutionHostV1, T) {
