@@ -15,6 +15,7 @@
 //! Preview can be served: the preview itself, the simulated actions, the Forks, their
 //! comparison and the walkthrough's own export and erasure. The export, Replay, revocation
 //! and erasure commands run on their own instead; a Replay is refused for the same reason.
+//! The commands behind a committed preview run against a keyed host in `keyed_client`.
 
 use std::{
     fs,
