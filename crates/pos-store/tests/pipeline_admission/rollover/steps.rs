@@ -246,7 +246,8 @@ fn read_steps(sealed: u8) -> [u64; 7] {
 }
 
 /// The steps of the reads that find a frontier, over `sealed` segments of one
-/// Tick each and an open segment of one Tick.
+/// Tick each and an open segment of one Tick. The fence's budget allows ten
+/// Ticks of one Event.
 fn frontier_read_steps(sealed: u8) -> [u64; 6] {
     let clock = TestClock::at(1_000);
     let mut backend = SqliteBackend::new(&clock);
@@ -293,7 +294,7 @@ fn frontier_read_steps(sealed: u8) -> [u64; 6] {
 fn the_reads_of_a_frontier_do_not_grow_with_the_segments() {
     let few = frontier_read_steps(2);
     assert!(few.iter().all(|&steps| steps > 0), "{few:?}");
-    assert_eq!(frontier_read_steps(12), few);
+    assert_eq!(frontier_read_steps(8), few);
 }
 
 #[test]
