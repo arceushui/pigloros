@@ -15,7 +15,7 @@ concurrency:
 
 env:
   RUSTUP_AUTO_INSTALL: "0"
-  RUSTFLAGS: "--cap-lints=warn"
+  RUSTFLAGS: --cap-lints=warn
 
 jobs:
   measure:
