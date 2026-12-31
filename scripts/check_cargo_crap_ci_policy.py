@@ -104,7 +104,7 @@ COVERAGE_ENV = {
 # Every coverage step before the measuring run, whole except for action
 # commits. Any of them could redirect a later step through GITHUB_ENV or
 # GITHUB_PATH or edit scripts/, so review a change for that, then update this.
-EARLIER_COVERAGE_STEPS_SHA256 = '17ae6a4412e6230dda2772ce1e6cb747e56216d7bb0b6ca5825b5dc72f4b066b'
+EARLIER_COVERAGE_STEPS_SHA256 = '7b457d770570cbaac790697e29a09874b0b94d1b6135eb3da08aef5225f1534b'
 SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
@@ -698,7 +698,7 @@ def check_workflow(
         == {
             "name": "Install cargo-crap",
             "uses": INSTALL_ACTION,
-            "with": {"tool": "cargo-crap@0.2.2"},
+            "with": {"tool": "cargo-crap@0.2.2", "fallback": "none"},
         },
         "cargo-crap installation changed",
     )

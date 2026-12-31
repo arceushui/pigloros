@@ -14,6 +14,7 @@ use pos_conformance::{
     EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
 use pos_local_erasure_loader::deployment_trust::AIR_GAPPED_DRIFT_MARGIN_SECONDS;
+use pos_plugin_society::SOCIETY_AREA_DRIVER_ORDER_V1;
 use pos_store::trust_policy_registry::{
     DeploymentClockV1, DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1,
 };
@@ -105,7 +106,7 @@ fn epf1(row: Row, closure: Option<&Closure>) -> Option<Vec<u8>> {
             reproducibility_classes,
             architecture_rules: vec!["x86_64-linux".to_owned()],
             numeric_rules: vec!["ieee754-binary64".to_owned()],
-            scheduler_driver_order: vec!["driver-a".to_owned()],
+            scheduler_driver_order: SOCIETY_AREA_DRIVER_ORDER_V1.map(str::to_owned).to_vec(),
             tick_policy: "fixed-tick".to_owned(),
             schemas_and_upcasters: vec!["schema-v1".to_owned()],
             artifact_rules,

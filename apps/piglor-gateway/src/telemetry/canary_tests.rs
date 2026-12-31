@@ -71,12 +71,14 @@ fn served(directory: &tempfile::TempDir, mode: GatewayModeProfileIdV1) -> TestRe
     )?;
     // A Preference is encrypted under its actor's person key.
     host.assign_test_person_key(EntityId::from_ulid(id(ACTOR)?))?;
-    Ok(local_gateway(
+    let mut gateway = local_gateway(
         test_attach_host(host, &binding),
         None,
         &binding,
         crate::PositiveRegistrationV1::Refused,
-    )?)
+    )?;
+    gateway.store.lift_deadlines_for_test();
+    Ok(gateway)
 }
 
 fn app_of(gateway: &Gateway) -> Router {
