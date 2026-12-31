@@ -135,7 +135,7 @@ fn export(browser: &mut Browser, downloads: &Path) -> TestResult {
 }
 
 /// Wait until the browser has written the whole of a saved export.
-pub fn wait_for_download(directory: &Path) -> TestResult<PathBuf> {
+pub(super) fn wait_for_download(directory: &Path) -> TestResult<PathBuf> {
     for _ in 0..600 {
         let done = fs::read_dir(directory)?
             .filter_map(Result::ok)

@@ -477,7 +477,7 @@ fn judge(case: &Case, client: &str, mode: &Mode, transcript: &Value) -> TestResu
 }
 
 /// The request body of the contract's example `name`.
-pub fn request(name: &str) -> TestResult<Value> {
+pub(super) fn request(name: &str) -> TestResult<Value> {
     let text = fs::read(format!("{EXAMPLES}/{name}.json"))?;
     let mut example: Value = serde_json::from_slice(&text)?;
     Ok(example["request"]["body"].take())
