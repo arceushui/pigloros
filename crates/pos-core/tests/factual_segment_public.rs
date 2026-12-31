@@ -1,7 +1,5 @@
 //! Golden vectors and rejections of the segment records and digests.
 
-use std::fmt::Write as _;
-
 use pos_core::{
     factual_record_chain_digest_v1, generation_graph_digest_v1, prefix_commitment_digest_v1,
     referenced_root_closure_digest_v1, referenced_roots_digest_v1, CounterfactualDependencyErrorV1,
@@ -43,10 +41,11 @@ const CLOSURE_DIGEST: &str = "a441cf3d1b9283a162453bbf26e51299b4bdb3088536ff6448
 const INDEX_AT: usize = 24;
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect()
 }
 
 const fn hash(byte: u8) -> Hash {

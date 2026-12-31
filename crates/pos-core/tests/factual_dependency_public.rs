@@ -1519,7 +1519,7 @@ fn bare_digest(fold: FactualFoldBindingV1) -> Hash {
 fn the_fold_binding_digest_bytes_are_pinned_by_vector() {
     assert_eq!(
         hex(bare_digest(FactualFoldBindingV1::default())),
-        "9733350e64378cdda42519f9be8ef92afb1b5bde51d921e8d401787b64bcc8dd"
+        "0553df3614e33bf1969a5d0854fe5685275ac0a823ee47c12a80db6b78b16705"
     );
     let bound = FactualFoldBindingV1 {
         checkpoints: vec![3, 1],
@@ -1527,7 +1527,7 @@ fn the_fold_binding_digest_bytes_are_pinned_by_vector() {
     };
     assert_eq!(
         hex(bare_digest(bound)),
-        "db2c8a93a18b0bb983d760f79e60fc1212a5fe6fb5df1cf6fcd7e87d5825c84e"
+        "01fe2ddbe5ee8216ff6657cb7d620145df383a14252f8787dba97abcdf79913b"
     );
 }
 

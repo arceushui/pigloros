@@ -3419,6 +3419,37 @@ fn segment_rows_of(
 
 #[cfg(any(test, feature = "test-support"))]
 impl SqliteStore {
+    /// Add `counts` to the Timeline's open segment, as if earlier Ticks had
+    /// filled it.
+    ///
+    /// The latest record row is raised behind its immutability trigger, on this
+    /// store's own connection so that a bound erasure gate stays valid.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn fill_factual_set_for_test(
+        &self,
+        timeline: TimelineId,
+        counts: RecordedSetCountsV1,
+    ) -> Result<(), CoreError> {
+        let CounterfactualSchemaObjectV1 { name, body, .. } = RECORDS_IMMUTABLE;
+        let own = format!("timeline_id = '{timeline}' AND generation = -1");
+        let sql = format!(
+            "DROP TRIGGER {name};
+             UPDATE counterfactual_dependency_records SET node_count = node_count + {},
+                 edge_count = edge_count + {}, input_count = input_count + {}
+             WHERE {own} AND record_tick =
+                 (SELECT MAX(record_tick) FROM counterfactual_dependency_records WHERE {own});
+             CREATE TRIGGER {name} {body};",
+            counts.nodes, counts.edges, counts.inputs,
+        );
+        self.conn
+            .execute_batch(&sql)
+            .map_err(Self::into_storage_error)
+    }
+
     /// The segment rows of a Timeline, under its erasure read fence.
     ///
     /// # Errors

@@ -20,12 +20,17 @@ use crate::failing_keys::{fails_whole, KeyedStoreV1};
 /// The fewest recorded nodes that leave no room for one more Tick.
 const FULL_NODES: usize = MAX_RECORDED_DEPENDENCY_NODES_V1 - MAX_TICK_DEPENDENCY_NODES_V1 + 1;
 
+/// The counts of `nodes` nodes with no edge and no input.
+const fn nodes_only(nodes: usize) -> RecordedSetCountsV1 {
+    RecordedSetCountsV1 {
+        nodes,
+        edges: 0,
+        inputs: 0,
+    }
+}
+
 /// The counts of a segment a test filled and that holds no edge.
-const FULL: RecordedSetCountsV1 = RecordedSetCountsV1 {
-    nodes: FULL_NODES,
-    edges: 0,
-    inputs: 0,
-};
+const FULL: RecordedSetCountsV1 = nodes_only(FULL_NODES);
 
 const INVALID: PipelineOutcomeV1 = PipelineOutcomeV1::InvalidDependencyDeclaration;
 
@@ -71,11 +76,7 @@ impl Segmented for MemoryBackend {
     }
 
     fn add_nodes(&mut self, timeline: TimelineId, nodes: usize) {
-        let counts = RecordedSetCountsV1 {
-            nodes,
-            edges: 0,
-            inputs: 0,
-        };
+        let counts = nodes_only(nodes);
         self.0.fill_factual_set_for_test(timeline, counts);
     }
 }
@@ -123,24 +124,9 @@ impl Segmented for SqliteBackend {
         })
     }
 
-    /// Raise the node count of the latest record row behind its immutability
-    /// trigger, which is put back as it was.
     fn add_nodes(&mut self, timeline: TimelineId, nodes: usize) {
-        let connection = ok(rusqlite::Connection::open(&self.path));
-        let name = "counterfactual_dependency_records_immutable";
-        let trigger: String = ok(connection.query_row(
-            "SELECT sql FROM sqlite_master WHERE name = ?1",
-            [name],
-            |row| row.get(0),
-        ));
-        let own = format!("timeline_id = '{timeline}' AND generation = -1");
-        ok(connection.execute_batch(&format!(
-            "DROP TRIGGER {name};
-             UPDATE counterfactual_dependency_records SET node_count = node_count + {nodes}
-             WHERE {own} AND record_tick =
-               (SELECT MAX(record_tick) FROM counterfactual_dependency_records WHERE {own});
-             {trigger};"
-        )));
+        let counts = nodes_only(nodes);
+        ok(self.store.fill_factual_set_for_test(timeline, counts));
     }
 }
 
@@ -383,12 +369,10 @@ fn three_boundaries<B: Segmented>() -> FactualSegmentRowsV1 {
         commit_in(&mut backend, &mut model, &attempt, declaration);
         previous = attempt;
     }
-    let counts = RecordedSetCountsV1 {
-        nodes: 1,
-        edges: 0,
-        inputs: 0,
-    };
-    assert_eq!(ok(backend.store().factual_set_counts(timeline)), counts);
+    assert_eq!(
+        ok(backend.store().factual_set_counts(timeline)),
+        nodes_only(1)
+    );
     assert_eq!(head_of(backend.store(), timeline), head(4, 4));
     model.rows
 }
@@ -458,12 +442,15 @@ fn sqlite_a_fault_inside_the_boundary_commit_leaves_no_seal_frontier_or_tick() {
         "events",
     ] {
         execute(&backend.path, &insert_fault(table));
+        // A store opened after the fault was installed, with no gate that the
+        // other connection's write would already refuse.
+        backend.store = open_file(&backend.path, &clock);
         let basis = basis_declaring(&attempt, declaration.clone());
+        let refused = error_text(backend.store.admit_pipeline_batch(&basis));
         assert!(
-            backend.store.admit_pipeline_batch(&basis).is_err(),
+            refused.is_some_and(|text| text.contains("injected fault")),
             "{table}"
         );
-        backend.store = open_file(&backend.path, &clock);
         assert_eq!(state_of(&backend.store, timeline), before, "{table}");
         assert_eq!(backend.kept(timeline), [0, 0, 1], "{table}");
         execute(&backend.path, "DROP TRIGGER injected_fault;");
@@ -765,11 +752,7 @@ fn a_community_bound_timeline_counts_every_segment_and_never_rolls_over() {
     roll_over(&mut backend, &mut model, &second);
     let third = next(&second, 2);
     roll_over(&mut backend, &mut model, &third);
-    let one = RecordedSetCountsV1 {
-        nodes: 1,
-        edges: 0,
-        inputs: 0,
-    };
+    let one = nodes_only(1);
     assert_eq!(ok(backend.0.factual_set_counts(timeline)), one);
 
     backend.0.bind_community_profile_for_test(timeline);
