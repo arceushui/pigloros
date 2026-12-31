@@ -17,6 +17,7 @@ use ulid::Ulid;
 use super::{
     body::{ensemble_request, fork_request},
     render::{ensemble_json, fork_json, receipt_json},
+    result_render::ensemble_result_json,
     CounterfactualErrorV1, CounterfactualReceiptV1,
 };
 use crate::{
@@ -266,11 +267,12 @@ pub async fn read_ensemble_result_route(
     ensemble_id: &str,
 ) -> Response {
     match read_permit(gateway, authority, ensemble_id).await {
-        Ok((permit, id)) => counterfactual_problem(
-            gateway
-                .read_counterfactual_ensemble_result(permit, id)
-                .await,
-        ),
+        Ok((permit, id)) => gateway
+            .read_counterfactual_ensemble_result(permit, id)
+            .await
+            .map_or_else(counterfactual_problem, |result| {
+                (StatusCode::OK, Json(ensemble_result_json(&result))).into_response()
+            }),
         Err(refused) => *refused,
     }
 }

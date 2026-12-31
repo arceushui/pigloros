@@ -21,8 +21,8 @@ use crate::{
         rebuild::{HostClaimV1, HostClassificationV1},
         records::{
             ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, FailureV1,
-            ForkContentV1, ForkRequestV1, InterventionRequestV1, MemberStateV1, ParentCutV1,
-            RequestedClaimV1, RoomRevisionRefV1,
+            ForkContentV1, ForkRequestV1, InterventionRequestV1, MemberLabelsV1, MemberStateV1,
+            ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
         },
         timelines::actor_results_root,
     },
@@ -261,6 +261,8 @@ pub fn failed(claim: &StoredClaimV1) -> MemberResultV1 {
             retryable: false,
         }),
         fork_provenance: None,
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 

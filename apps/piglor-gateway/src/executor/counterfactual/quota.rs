@@ -64,11 +64,18 @@ struct OpenClaim {
     principal: Ulid,
     actor: Ulid,
     open: u64,
+    /// Whether an Ensemble's result Event is still to be written.
+    result_due: bool,
 }
 
 impl OpenClaim {
     fn open_members(&self) -> u64 {
         u64::from(self.open.count_ones())
+    }
+
+    /// The Events that the claim has yet to write to its actor root.
+    fn unwritten_events(&self) -> u64 {
+        self.open_members() + u64::from(self.result_due)
     }
 }
 
@@ -178,8 +185,13 @@ impl CounterfactualQuotaV1 {
         members: u8,
         now: Instant,
     ) -> bool {
-        let open = all_members(members);
-        if !self.insert(claim_event_id, principal, actor, open) {
+        let claim = OpenClaim {
+            principal,
+            actor,
+            open: all_members(members),
+            result_due: members > 1,
+        };
+        if !self.insert(claim_event_id, claim) {
             return false;
         }
         self.windows.retain(|_, (opened, _)| is_live(*opened, now));
@@ -198,21 +210,19 @@ impl CounterfactualQuotaV1 {
         ended_members: &[u8],
         terminal: bool,
     ) -> bool {
-        let open = if terminal {
-            0
-        } else {
-            ended_members
-                .iter()
-                .fold(all_members(record.member_count), |open, member| {
-                    open & !member_bit(*member)
-                })
-        };
-        self.insert(
-            claim_event_id,
-            record.principal_id,
-            record.actor_entity_id,
+        let members = if terminal { 0 } else { record.member_count };
+        let open = ended_members
+            .iter()
+            .fold(all_members(members), |open, member| {
+                open & !member_bit(*member)
+            });
+        let claim = OpenClaim {
+            principal: record.principal_id,
+            actor: record.actor_entity_id,
             open,
-        )
+            result_due: members > 1,
+        };
+        self.insert(claim_event_id, claim)
     }
 
     /// Record a stored Replay claim at startup, which counts as one running
@@ -223,12 +233,13 @@ impl CounterfactualQuotaV1 {
         record: &ReplayClaimRecordV1,
         terminal: bool,
     ) -> bool {
-        self.insert(
-            claim_event_id,
-            record.principal_id,
-            record.actor_entity_id,
-            u64::from(!terminal),
-        )
+        let claim = OpenClaim {
+            principal: record.principal_id,
+            actor: record.actor_entity_id,
+            open: u64::from(!terminal),
+            result_due: false,
+        };
+        self.insert(claim_event_id, claim)
     }
 
     /// Record a claim that did not decode; it fills the host Timeline only.
@@ -252,22 +263,33 @@ impl CounterfactualQuotaV1 {
         }
     }
 
+    /// Record that an Ensemble claim wrote its result; a repeat changes
+    /// nothing.
+    pub fn result_written(&mut self, claim_event_id: Ulid) {
+        if let Some(claim) = self.claims.get_mut(&claim_event_id) {
+            claim.result_due = false;
+        }
+    }
+
+    /// [`Self::result_written`] for each of the claims.
+    pub(crate) fn results_written(&mut self, claim_event_ids: &[Ulid]) {
+        for claim_event_id in claim_event_ids {
+            self.result_written(*claim_event_id);
+        }
+    }
+
     /// Record that a claim got its terminal marker.
     pub fn claim_ended(&mut self, claim_event_id: Ulid) {
         if let Some(claim) = self.claims.get_mut(&claim_event_id) {
             claim.open = 0;
+            claim.result_due = false;
         }
     }
 
-    fn insert(&mut self, claim_event_id: Ulid, principal: Ulid, actor: Ulid, open: u64) -> bool {
+    fn insert(&mut self, claim_event_id: Ulid, claim: OpenClaim) -> bool {
         if self.claims.contains_key(&claim_event_id) || self.corrupt.contains(&claim_event_id) {
             return false;
         }
-        let claim = OpenClaim {
-            principal,
-            actor,
-            open,
-        };
         self.claims.insert(claim_event_id, claim);
         true
     }
@@ -326,8 +348,14 @@ impl CounterfactualQuotaV1 {
         members: u8,
         free_slots: u64,
     ) -> Result<(), QuotaRefusalV1> {
-        let unwritten = self.open_where(|claim| claim.actor == actor);
-        if free_slots < 1 + counted_members(members) + unwritten {
+        let unwritten: u64 = self
+            .claims
+            .values()
+            .filter(|claim| claim.actor == actor)
+            .map(OpenClaim::unwritten_events)
+            .sum();
+        let result_event = u64::from(members > 1);
+        if free_slots < 1 + counted_members(members) + result_event + unwritten {
             return Err(QuotaRefusalV1::ActorRoot);
         }
         Ok(())
