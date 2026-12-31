@@ -1088,6 +1088,14 @@ fn pinned_history() -> TestResult<History> {
 fn print_pinned_vrr1() -> TestResult {
     let history = pinned_history()?;
     let result = created(&history, &mut projections())?;
+    println!(
+        "PIN|result|{}",
+        blake3::Hash::from_bytes(result.result_digest).to_hex()
+    );
+    println!(
+        "PIN|history|{}",
+        blake3::Hash::from_bytes(result.history_digest).to_hex()
+    );
     for expected in [result.result_digest, [0x0d; 32]] {
         let outcome = replay(
             &record(&history, ReplayClaimV1::Exact)?,
