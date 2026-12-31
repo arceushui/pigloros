@@ -480,6 +480,12 @@ class Workload:
         if members != claimed:
             raise RunFailed(f"the ensemble has {members} members, not the claimed {claimed}")
 
+    def check_claimed_timeline(self, timeline: str) -> None:
+        claimed = self.plan.get("claimed_maxima", {}).get("timeline_events")
+        events = self.replay_entries[timeline]
+        if events != claimed:
+            raise RunFailed(f"the replayed Timeline has {events} Events, not the claimed {claimed}")
+
     def read(self, step: dict, document: dict) -> None:
         if step.get("ticks") == "ensemble":
             self.check_claimed_forks(document)
@@ -498,6 +504,7 @@ class Workload:
             timeline = substitute(step["replayed_timeline"], self.variables)
             if timeline not in self.replay_entries:
                 raise RunFailed(f"{step['id']}: the EXP1 member has no Timeline {timeline}")
+            self.check_claimed_timeline(timeline)
             self.folded += self.replay_entries[timeline]
 
     def counts(self, row: int) -> dict[str, int | None]:

@@ -36,6 +36,8 @@ use crate::{
     replay::worker::GatewayReplayHandlerV1,
 };
 
+mod profile;
+
 const REPLAYS: &str = "/v1/replays";
 const REPLAY_GRANTS: [GatewayOperationV1; 2] = [
     GatewayOperationV1::CREATE_REPLAY,
