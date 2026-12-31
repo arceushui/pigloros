@@ -59,6 +59,8 @@ mod manifest_owner_admission_public;
 mod manifest_owner_link_public;
 mod manifest_roster_public;
 mod manifest_slots_public;
+#[cfg(target_os = "linux")]
+mod model_closure_public;
 #[cfg(feature = "test-support")]
 mod output_admission_public;
 #[cfg(feature = "test-support")]
