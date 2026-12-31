@@ -1303,9 +1303,9 @@ fn errors_have_distinct_safe_messages() {
         })
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(messages.len(), errors.len());
-    assert!(messages
-        .iter()
-        .all(|message| message.contains("RCF1") || message.contains("SIV1")));
+    assert!(messages.iter().all(|message| {
+        message.contains("frontier artifact") || message.contains("invalidation")
+    }));
 }
 
 #[test]

@@ -24,6 +24,16 @@
 //!
 //! Every list count is checked before any per-item rule, digest, or encoding,
 //! so an oversized list is rejected without encoding any CBOR.
+//!
+//! The `RCF2` and `SIV2` schemas of seeded replicates share these rules; the
+//! module that holds them states where they differ.
+
+mod replicate;
+
+pub use replicate::{
+    InvalidArtifactV2, RecomputationFrontierV2, SuffixInvalidationReasonV2, SuffixInvalidationV2,
+    RECOMPUTATION_FRONTIER_MAGIC_V2, SUFFIX_INVALIDATION_MAGIC_V2,
+};
 
 use super::codec::{
     bytes_value, decode_canonical, decode_node, encode_value, node_value, nonzero, text_value,
@@ -85,6 +95,36 @@ const REASONS: [SuffixInvalidationReasonV1; 5] = [
     SuffixInvalidationReasonV1::RetryAfterAtomicFailure,
     SuffixInvalidationReasonV1::TrustOrErasureChange,
 ];
+
+/// What one suffix-invalidation schema fixes: its header, digest domain, and
+/// closed reason set.
+trait ReasonSet: Copy + PartialEq + 'static {
+    /// Record magic.
+    const MAGIC: &'static str;
+    /// Digest domain.
+    const DOMAIN: &'static [u8];
+    /// Every reason, indexed by its wire code.
+    const ALL: &'static [Self];
+    /// Wire code of this reason.
+    fn code(self) -> u64;
+    /// Whether a record with this reason may carry an artifact with `artifact`.
+    fn admits(self, artifact: Self) -> bool;
+}
+
+impl ReasonSet for SuffixInvalidationReasonV1 {
+    const MAGIC: &'static str = SUFFIX_INVALIDATION_MAGIC_V1;
+    const DOMAIN: &'static [u8] = INVALIDATION_DIGEST_DOMAIN_V1;
+    const ALL: &'static [Self] = &REASONS;
+
+    fn code(self) -> u64 {
+        invalidation_reason_code(self)
+    }
+
+    fn admits(self, artifact: Self) -> bool {
+        artifact == self
+    }
+}
+
 /// Nested-evidence field names of one node coordinate, by reader slot.
 const NODE_FIELD_NAMES: [&str; 7] = [
     "dependency_node",
@@ -201,7 +241,7 @@ const INVALIDATION_FIELD_NAMES: [&str; 34] = [
     "invalidation_digest",
 ];
 
-/// Closed safe errors exposed by the `RCF1` and `SIV1` contracts.
+/// Closed safe errors exposed by the frontier and suffix-invalidation contracts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontierArtifactErrorV1 {
     /// The bytes are malformed, noncanonical, or contain a forbidden CBOR type.
@@ -227,15 +267,17 @@ pub enum FrontierArtifactErrorV1 {
 impl std::fmt::Display for FrontierArtifactErrorV1 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidEncoding => "invalid RCF1/SIV1 artifact encoding",
-            Self::UnsupportedVersion => "unsupported RCF1/SIV1 artifact version",
-            Self::UnknownEnum => "RCF1/SIV1 artifact enum code is unknown",
-            Self::FieldOutOfBounds => "RCF1/SIV1 artifact field is out of bounds",
-            Self::NonCanonicalOrder => "RCF1/SIV1 artifact lists are not canonical",
-            Self::DuplicateIdentity => "RCF1/SIV1 artifact lists repeat an identity",
-            Self::FrontierOutOfRange => "RCF1/SIV1 artifact coordinate is out of range",
-            Self::PriorGenerationMismatch => "SIV1 Fork generation does not follow its prior",
-            Self::DigestMismatch => "RCF1/SIV1 artifact digest does not match",
+            Self::InvalidEncoding => "invalid frontier artifact encoding",
+            Self::UnsupportedVersion => "unsupported frontier artifact version",
+            Self::UnknownEnum => "frontier artifact enum code is unknown",
+            Self::FieldOutOfBounds => "frontier artifact field is out of bounds",
+            Self::NonCanonicalOrder => "frontier artifact lists are not canonical",
+            Self::DuplicateIdentity => "frontier artifact lists repeat an identity",
+            Self::FrontierOutOfRange => "frontier artifact coordinate is out of range",
+            Self::PriorGenerationMismatch => {
+                "invalidation Fork generation does not follow its prior"
+            }
+            Self::DigestMismatch => "frontier artifact digest does not match",
         })
     }
 }
@@ -386,19 +428,8 @@ impl SuffixInvalidationV1 {
     ///
     /// Returns a closed safe error when any field, ordering, coordinate range,
     /// generation rule, or the encoded size is invalid.
-    pub fn seal(mut self) -> Result<Self, FrontierArtifactErrorV1> {
-        validate_invalidation_fields(&self)
-            .and_then(|()| {
-                unsigned_encoding(
-                    &invalidation_fields(&self),
-                    INVALIDATION_DIGEST_DOMAIN_V1,
-                    MAX_SUFFIX_INVALIDATION_BYTES_V1,
-                )
-            })
-            .map(|(digest, _)| {
-                self.invalidation_digest = digest;
-                self
-            })
+    pub fn seal(self) -> Result<Self, FrontierArtifactErrorV1> {
+        sealed_invalidation(self)
     }
 
     /// Validate the closed `SIV1` contract, its encoded-size limit, and its digest.
@@ -408,7 +439,7 @@ impl SuffixInvalidationV1 {
     /// Returns a closed safe error when any field, ordering, coordinate range,
     /// generation rule, encoded size, or the invalidation digest is invalid.
     pub fn validate(&self) -> Result<(), FrontierArtifactErrorV1> {
-        self.verified_unsigned().map(drop)
+        verified_invalidation(self).map(drop)
     }
 
     /// Encode this invalidation as an exact 18-field deterministic-CBOR `SIV1` array.
@@ -420,24 +451,8 @@ impl SuffixInvalidationV1 {
     ///
     /// Returns a closed safe error when validation or canonical encoding fails.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, FrontierArtifactErrorV1> {
-        self.verified_unsigned()
+        verified_invalidation(self)
             .map(|unsigned| signed_encoding(unsigned, self.invalidation_digest))
-    }
-
-    /// Validate the fields and return the unsigned encoding whose digest
-    /// matches the declared `invalidation_digest`.
-    fn verified_unsigned(&self) -> Result<Vec<u8>, FrontierArtifactErrorV1> {
-        validate_invalidation_fields(self)
-            .and_then(|()| {
-                unsigned_encoding(
-                    &invalidation_fields(self),
-                    INVALIDATION_DIGEST_DOMAIN_V1,
-                    MAX_SUFFIX_INVALIDATION_BYTES_V1,
-                )
-            })
-            .and_then(|(digest, unsigned)| {
-                matching_digest(digest, self.invalidation_digest).map(|()| unsigned)
-            })
     }
 
     /// Decode and validate exact canonical `SIV1` bytes.
@@ -450,21 +465,7 @@ impl SuffixInvalidationV1 {
     /// Returns a closed safe error for oversized, malformed, noncanonical, or
     /// invalid `SIV1` records.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, FrontierArtifactErrorV1> {
-        decode_bounded(bytes, INVALIDATION_LIMITS)
-            .and_then(|value| {
-                decode_invalidation(&value).map_err(|failure| contract_error(failure.error))
-            })
-            .and_then(|invalidation| {
-                validate_invalidation_fields(&invalidation)
-                    .and_then(|()| {
-                        verify_record_digest(
-                            &invalidation_fields(&invalidation),
-                            invalidation.invalidation_digest,
-                            INVALIDATION_DIGEST_DOMAIN_V1,
-                        )
-                    })
-                    .map(|()| invalidation)
-            })
+        decoded_invalidation(bytes)
     }
 
     /// Compute the `SIV1` domain-separated digest over fields 0 through 16.
@@ -473,8 +474,69 @@ impl SuffixInvalidationV1 {
     ///
     /// Returns a closed safe error if the unsigned fields cannot be encoded.
     pub fn digest(&self) -> Result<[u8; 32], FrontierArtifactErrorV1> {
-        unsigned_digest(&invalidation_fields(self), INVALIDATION_DIGEST_DOMAIN_V1)
+        invalidation_digest(self)
     }
+}
+
+fn sealed_invalidation<R: ReasonSet>(
+    mut invalidation: SuffixInvalidationV1<R>,
+) -> Result<SuffixInvalidationV1<R>, FrontierArtifactErrorV1> {
+    validate_invalidation_fields(&invalidation)
+        .and_then(|()| {
+            unsigned_encoding(
+                &invalidation_fields(&invalidation),
+                R::DOMAIN,
+                MAX_SUFFIX_INVALIDATION_BYTES_V1,
+            )
+        })
+        .map(|(digest, _)| {
+            invalidation.invalidation_digest = digest;
+            invalidation
+        })
+}
+
+/// Validate the fields and return the unsigned encoding whose digest matches
+/// the declared `invalidation_digest`.
+fn verified_invalidation<R: ReasonSet>(
+    invalidation: &SuffixInvalidationV1<R>,
+) -> Result<Vec<u8>, FrontierArtifactErrorV1> {
+    validate_invalidation_fields(invalidation)
+        .and_then(|()| {
+            unsigned_encoding(
+                &invalidation_fields(invalidation),
+                R::DOMAIN,
+                MAX_SUFFIX_INVALIDATION_BYTES_V1,
+            )
+        })
+        .and_then(|(digest, unsigned)| {
+            matching_digest(digest, invalidation.invalidation_digest).map(|()| unsigned)
+        })
+}
+
+fn decoded_invalidation<R: ReasonSet>(
+    bytes: &[u8],
+) -> Result<SuffixInvalidationV1<R>, FrontierArtifactErrorV1> {
+    decode_bounded(bytes, INVALIDATION_LIMITS)
+        .and_then(|value| {
+            decode_invalidation(&value).map_err(|failure| contract_error(failure.error))
+        })
+        .and_then(|invalidation: SuffixInvalidationV1<R>| {
+            validate_invalidation_fields(&invalidation)
+                .and_then(|()| {
+                    verify_record_digest(
+                        &invalidation_fields(&invalidation),
+                        invalidation.invalidation_digest,
+                        R::DOMAIN,
+                    )
+                })
+                .map(|()| invalidation)
+        })
+}
+
+fn invalidation_digest<R: ReasonSet>(
+    invalidation: &SuffixInvalidationV1<R>,
+) -> Result<[u8; 32], FrontierArtifactErrorV1> {
+    unsigned_digest(&invalidation_fields(invalidation), R::DOMAIN)
 }
 
 /// Build the exact `RCF1` array shared by the standalone and nested codecs.
@@ -564,7 +626,15 @@ fn field_name(
 fn decode_frontier(value: &Value) -> Result<RecomputationFrontierV1, FieldFailure> {
     let mut fields =
         FieldReader::with_header(value, FRONTIER_FIELDS, RECOMPUTATION_FRONTIER_MAGIC_V1, 1);
-    let frontier = RecomputationFrontierV1 {
+    let mut frontier = read_frontier_body(&mut fields);
+    frontier.frontier_digest = fields.read_bytes();
+    fields.finish_at().map(|()| frontier)
+}
+
+/// Read fields 2 through 15, shared by `RCF1` and `RCF2`; the digest is left
+/// zero for the caller to read.
+fn read_frontier_body(fields: &mut FieldReader<'_>) -> RecomputationFrontierV1 {
+    RecomputationFrontierV1 {
         frontier_id: fields.read_bytes(),
         plan_digest: fields.read_bytes(),
         parent_cut_digest: fields.read_bytes(),
@@ -580,15 +650,15 @@ fn decode_frontier(value: &Value) -> Result<RecomputationFrontierV1, FieldFailur
         endogenous_suffix_end_tick: fields.read_u64(),
         classification_bundle_digest: fields.read_bytes(),
         provenance_digest: fields.read_bytes(),
-        frontier_digest: fields.read_bytes(),
-    };
-    fields.finish_at().map(|()| frontier)
+        frontier_digest: [0; 32],
+    }
 }
 
 /// Read every `SIV1` field straight-line; a failure carries its reader slot.
-fn decode_invalidation(value: &Value) -> Result<SuffixInvalidationV1, FieldFailure> {
-    let mut fields =
-        FieldReader::with_header(value, INVALIDATION_FIELDS, SUFFIX_INVALIDATION_MAGIC_V1, 1);
+fn decode_invalidation<R: ReasonSet>(
+    value: &Value,
+) -> Result<SuffixInvalidationV1<R>, FieldFailure> {
+    let mut fields = FieldReader::with_header(value, INVALIDATION_FIELDS, R::MAGIC, 1);
     let invalidation_id = fields.read_bytes();
     let plan_digest = fields.read_bytes();
     let fork_id = fields.read_bytes();
@@ -597,11 +667,11 @@ fn decode_invalidation(value: &Value) -> Result<SuffixInvalidationV1, FieldFailu
     let frontier_digest = fields.read_bytes();
     let invalid_start = fields.read_node();
     let invalid_end = fields.read_node();
-    let invalid_artifacts = fields.read_record_array(invalid_artifact_field);
+    let invalid_artifacts = fields.read_record_array(invalid_artifact_field::<R>);
     let invalid_checkpoint_digests = fields.read_bytes_list();
     let invalid_projection_digests = fields.read_bytes_list();
     let retained_exogenous_digests = fields.read_bytes_list();
-    let reason = fields.read_enum(&REASONS, SuffixInvalidationReasonV1::NewIntervention);
+    let reason = fields.read_enum(R::ALL, R::ALL[0]);
     let (commit_timeline_id, commit_seq, commit_tick) = fields
         .read_nested(COMMIT_COORDINATE_FIELDS, |commit| {
             (commit.read_bytes(), commit.read_u64(), commit.read_u64())
@@ -651,7 +721,9 @@ fn unknown_edge_field(value: &Value) -> Result<UnknownEdgeCoordinateV1, FieldFai
     fields.finish_at().map(|()| edge)
 }
 
-fn invalid_artifact_field(value: &Value) -> Result<InvalidArtifactV1, FieldFailure> {
+fn invalid_artifact_field<R: ReasonSet>(
+    value: &Value,
+) -> Result<InvalidArtifactV1<R>, FieldFailure> {
     let mut fields = FieldReader::new(value, INVALID_ARTIFACT_FIELDS);
     let artifact = InvalidArtifactV1 {
         artifact_class: fields.read_text(),
@@ -659,7 +731,7 @@ fn invalid_artifact_field(value: &Value) -> Result<InvalidArtifactV1, FieldFailu
         artifact_digest: fields.read_bytes(),
         producer: fields.read_node(),
         prior_generation: fields.read_u64(),
-        reason: fields.read_enum(&REASONS, SuffixInvalidationReasonV1::NewIntervention),
+        reason: fields.read_enum(R::ALL, R::ALL[0]),
     };
     fields.finish_at().map(|()| artifact)
 }
@@ -672,7 +744,17 @@ fn validate_frontier_fields(
         frontier.affected_nodes.len(),
         frontier.owner_frontiers.len(),
         frontier.unknown_edge_coordinates.len(),
-    ) || !frontier_identifiers_nonzero(frontier)
+    ) {
+        return Err(FrontierArtifactErrorV1::FieldOutOfBounds);
+    }
+    validate_frontier_content(frontier)
+}
+
+/// Every `RCF1` rule but the list counts, which `RCF2` bounds differently.
+fn validate_frontier_content(
+    frontier: &RecomputationFrontierV1,
+) -> Result<(), FrontierArtifactErrorV1> {
+    if !frontier_identifiers_nonzero(frontier)
         || !frontier
             .intervention_seed_nodes
             .iter()
@@ -755,8 +837,8 @@ fn validate_frontier_range(
     }
 }
 
-fn validate_invalidation_fields(
-    invalidation: &SuffixInvalidationV1,
+fn validate_invalidation_fields<R: ReasonSet>(
+    invalidation: &SuffixInvalidationV1<R>,
 ) -> Result<(), FrontierArtifactErrorV1> {
     if !invalidation_counts_within_bounds(
         invalidation.invalid_artifacts.len(),
@@ -790,7 +872,10 @@ fn validate_invalidation_fields(
 
 /// Invalid artifacts order by the full producer node, as in the nested
 /// verifier and the counterfactual coordinator, then by class and digest.
-fn compare_invalid_artifacts(left: &InvalidArtifactV1, right: &InvalidArtifactV1) -> Ordering {
+fn compare_invalid_artifacts<R>(
+    left: &InvalidArtifactV1<R>,
+    right: &InvalidArtifactV1<R>,
+) -> Ordering {
     (
         &left.producer,
         left.artifact_class.as_bytes(),
@@ -844,7 +929,7 @@ fn frontier_identifiers_nonzero(frontier: &RecomputationFrontierV1) -> bool {
 }
 
 /// Identifiers and digests, including the Fork ID, are never all zero.
-fn invalidation_identifiers_nonzero(invalidation: &SuffixInvalidationV1) -> bool {
+fn invalidation_identifiers_nonzero<R>(invalidation: &SuffixInvalidationV1<R>) -> bool {
     nonzero(&invalidation.invalidation_id)
         && nonzero(&invalidation.fork_id)
         && nonzero(&invalidation.commit_timeline_id)
@@ -882,18 +967,18 @@ fn valid_owner_frontier(owner: &OwnerFrontierV1) -> bool {
         && owner.cause_node_digests.iter().all(nonzero)
 }
 
-/// An invalid artifact carries its producer's schema and the record's reason,
-/// as in the nested verifier, and was produced in the record's prior
-/// generation.
-fn valid_invalid_artifact(
-    artifact: &InvalidArtifactV1,
-    invalidation: &SuffixInvalidationV1,
+/// An invalid artifact carries its producer's schema and a reason the record
+/// admits (for `SIV1` the record's own, as in the nested verifier), and was
+/// produced in the record's prior generation.
+fn valid_invalid_artifact<R: ReasonSet>(
+    artifact: &InvalidArtifactV1<R>,
+    invalidation: &SuffixInvalidationV1<R>,
 ) -> bool {
     counted(artifact.artifact_class.len(), MAX_ARTIFACT_CLASS_BYTES)
         && nonzero(&artifact.artifact_digest)
         && artifact.producer.is_valid_coordinate()
         && artifact.schema_id == artifact.producer.schema_id
-        && artifact.reason == invalidation.reason
+        && invalidation.reason.admits(artifact.reason)
         && artifact.prior_generation == invalidation.prior_generation
 }
 
@@ -1005,9 +1090,9 @@ fn frontier_fields(frontier: &RecomputationFrontierV1) -> Vec<Value> {
     ]
 }
 
-fn invalidation_fields(invalidation: &SuffixInvalidationV1) -> Vec<Value> {
+fn invalidation_fields<R: ReasonSet>(invalidation: &SuffixInvalidationV1<R>) -> Vec<Value> {
     vec![
-        text_value(SUFFIX_INVALIDATION_MAGIC_V1),
+        text_value(R::MAGIC),
         uint_value(1),
         bytes_value(&invalidation.invalidation_id),
         bytes_value(&invalidation.plan_digest),
@@ -1027,7 +1112,7 @@ fn invalidation_fields(invalidation: &SuffixInvalidationV1) -> Vec<Value> {
         digest_list(&invalidation.invalid_checkpoint_digests),
         digest_list(&invalidation.invalid_projection_digests),
         digest_list(&invalidation.retained_exogenous_digests),
-        uint_value(invalidation_reason_code(invalidation.reason)),
+        uint_value(invalidation.reason.code()),
         Value::Array(vec![
             bytes_value(&invalidation.commit_timeline_id),
             uint_value(invalidation.commit_seq),
@@ -1056,14 +1141,14 @@ fn unknown_edge_value(edge: &UnknownEdgeCoordinateV1) -> Value {
     ])
 }
 
-fn invalid_artifact_value(artifact: &InvalidArtifactV1) -> Value {
+fn invalid_artifact_value<R: ReasonSet>(artifact: &InvalidArtifactV1<R>) -> Value {
     Value::Array(vec![
         text_value(&artifact.artifact_class),
         uint_value(u64::from(artifact.schema_id)),
         bytes_value(&artifact.artifact_digest),
         node_value(&artifact.producer),
         uint_value(artifact.prior_generation),
-        uint_value(invalidation_reason_code(artifact.reason)),
+        uint_value(artifact.reason.code()),
     ])
 }
 

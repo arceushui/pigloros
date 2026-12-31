@@ -808,6 +808,8 @@ jobs:
         run: python3 scripts/test_derive_guest_syscall_trace.py
       - name: Independently regenerate public fixture records
         run: bash scripts/generate-conformance-fixture-records.sh
+      - name: Check the replicate artifact golden vectors
+        run: python3 crates/pos-conformance/tests/vectors/replicate_artifacts_v1.py --check
       - name: Check the Plugin conformance fixture generator and its outputs
         run: python3 scripts/generate_plugin_conformance_fixtures.py --check
       - name: Check the metric conformance fixture generator and its outputs
