@@ -223,6 +223,7 @@ mod fork_replay_suffix;
 pub mod gateway_consent_lease;
 mod gateway_mode_binding;
 mod gateway_revision;
+mod geographic_evidence;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod interval_test_support;
@@ -3031,6 +3032,11 @@ impl SqliteStore {
             .map_err(Self::into_storage_error)
             .and_then(|()| {
                 self.conn
+                    .execute_batch(&geographic_evidence::index_sql())
+                    .map_err(Self::into_storage_error)
+            })
+            .and_then(|()| {
+                self.conn
                     .execute_batch(&erasure_schema_ddl())
                     .map_err(Self::into_storage_error)
             })
@@ -4623,32 +4629,8 @@ impl SqliteStore {
         timeline: TimelineId,
     ) -> Result<bool, CoreError> {
         match self.conn.query_row(
-            "SELECT EXISTS (
-                WITH RECURSIVE timeline_lineage(timeline_id) AS (
-                    SELECT ?1
-                    UNION
-                    SELECT timelines.parent_id
-                    FROM timelines
-                    JOIN timeline_lineage
-                      ON timelines.id = timeline_lineage.timeline_id
-                    WHERE timelines.parent_id IS NOT NULL
-                )
-                SELECT 1
-                FROM geographic_presence
-                JOIN timeline_lineage
-                  ON geographic_presence.timeline_id = timeline_lineage.timeline_id
-                UNION ALL
-                SELECT 1
-                FROM events
-                JOIN timeline_lineage
-                  ON events.timeline_id = timeline_lineage.timeline_id
-                WHERE events.event_type IN (?2, ?3)
-            )",
-            params![
-                timeline.to_string(),
-                pos_core::GEOGRAPHIC_EVENT_TYPE,
-                pos_core::GEOGRAPHIC_CELL_EVENT_TYPE,
-            ],
+            &geographic_evidence::query_sql(),
+            params![timeline.to_string()],
             |row| row.get(0),
         ) {
             Ok(contains) => Ok(contains),
