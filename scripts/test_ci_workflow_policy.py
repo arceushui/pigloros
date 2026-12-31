@@ -372,6 +372,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_agent_edit_guard.py",
         },
         {
+            "name": "Test pinned tool installs",
+            "run": "python scripts/test_install_pinned_tool.py",
+        },
+        {
             "name": "Test the pre-commit lockfile check",
             "run": "python scripts/test_pre_commit_lockfile.py",
         },
@@ -460,6 +464,17 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test the scheduled EPF1 budget run scripts",
             "run": "python scripts/test_epf1_budgets_ci.py",
+        },
+        {
+            "name": "Test the release parity program",
+            "run": "python scripts/test_epf1_parity_tool.py",
+        },
+        {
+            "name": "Test the release table generator and the host facts collector",
+            "run": (
+                "python scripts/test_make_release_table.py\n"
+                "python scripts/test_collect_host_facts.py\n"
+            ),
         },
         {
             "name": "Check current community Plugin adapter documentation",

@@ -32,8 +32,9 @@ use super::super::erasure_budget::CommunityPendingReservationV1;
 use super::super::pass_planner::CommunityPassReadPortV1;
 use super::super::pass_state::CommunityPassStateV1;
 use super::{
-    CommittedInitializationV1, CommunityInitializationContextV1, CommunityInitializationReceiptV1,
-    CommunityInitializeCallV1, PreparedV1, SealedMetadataV1, StagedInitializationV1,
+    check_history_capacity, CommittedInitializationV1, CommunityInitializationContextV1,
+    CommunityInitializationReceiptV1, CommunityInitializeCallV1, PreparedV1, SealedMetadataV1,
+    StagedInitializationV1,
 };
 use crate::community::MemoryCommunityDomainV1;
 use crate::community::{
@@ -421,6 +422,25 @@ fn a_rolled_over_history_without_room_for_a_tick_is_refused() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// The initialization adds two nodes and two edges for every member of a
+/// roster of any size.
+#[test]
+fn the_headroom_check_adds_two_nodes_and_two_edges_per_member() {
+    // Three members add six, so 934,458 is the last node count that fits.
+    for (nodes, edges, expected) in [
+        (934_458, 3_737_850, Ok(())),
+        (934_459, 0, Err(Error::CapacityExhausted)),
+        (0, 3_737_851, Err(Error::CapacityExhausted)),
+    ] {
+        let history = CommunitySharedCountsV1 {
+            nodes,
+            edges,
+            ..CommunitySharedCountsV1::default()
+        };
+        assert_eq!(check_history_capacity(history, 3), expected);
+    }
 }
 
 #[test]

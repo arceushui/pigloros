@@ -1829,6 +1829,10 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
         consent_authority,
         GatewayProtection::Required(Some(Arc::new(test_local_authorization(authorization)))),
     )
+    .map(|mut gateway| {
+        gateway.store.lift_deadlines_for_test();
+        gateway
+    })
 }
 
 #[cfg(test)]
@@ -5512,7 +5516,9 @@ mod tests {
     use tokio::sync::broadcast;
 
     fn memory_gw() -> Gateway {
-        Gateway::new(open_store(StoreConfig::Memory).test_ok())
+        let mut gateway = Gateway::new(open_store(StoreConfig::Memory).test_ok());
+        gateway.store.lift_deadlines_for_test();
+        gateway
     }
 
     #[tokio::test]

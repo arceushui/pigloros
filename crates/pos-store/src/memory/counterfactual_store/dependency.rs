@@ -705,12 +705,18 @@ impl DependencyRowsV1 {
         self.bound_seqs.extend(added.bound_seqs);
         self.fold_heads.extend(added.fold_heads);
         self.tallies.extend(added.tallies);
-        // A new frontier opens a segment, which counts from zero.
-        if !added.segments.frontiers.is_empty() {
-            self.counts = RecordedSetCountsV1::default();
-        }
+        self.counts = summed(self.carried_counts(&added.segments), added.counts);
         self.segments.absorb(added.segments);
-        self.counts = summed(self.counts, added.counts);
+    }
+
+    /// The counts the rows of `added` are added to: a new frontier opens a
+    /// segment, which counts from zero.
+    fn carried_counts(&self, added: &SegmentRowsV1) -> RecordedSetCountsV1 {
+        if added.frontiers.is_empty() {
+            self.counts
+        } else {
+            RecordedSetCountsV1::default()
+        }
     }
 
     /// What opens the rows of the record of `record_tick`; rows without their

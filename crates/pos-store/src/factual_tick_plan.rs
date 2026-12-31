@@ -323,6 +323,22 @@ fn check_segment<P: TickPrefixV1>(
     planned.and_then(|plan| refuse_unless(declared == plan.binding(), invalid).map(|()| plan))
 }
 
+/// Check (xii), then the grant and the Tick, from the basis and the prefix
+/// alone.
+fn check_header<P: TickPrefixV1>(
+    prefix: &P,
+    timeline: TimelineId,
+    basis: &PipelineAdmissionBasisV1,
+    grant: Hash,
+) -> Result<SegmentPlanV1, PlanHaltV1> {
+    check_segment(prefix, timeline, basis).and_then(|segment| {
+        check_grant(basis, grant)
+            .map_err(PlanHaltV1::from)
+            .and_then(|()| check_tick(prefix, basis))
+            .map(|()| segment)
+    })
+}
+
 /// Checks (v) to (viii): the position keys and digests are new, the segment
 /// takes the record, every edge source resolves, and the shape holds. Each
 /// check runs only if the earlier ones passed.
@@ -425,9 +441,7 @@ fn judge<P: TickPrefixV1>(
     grant: Hash,
     first_seq: Seq,
 ) -> Result<FactualInstallV1, PlanHaltV1> {
-    let segment = check_segment(prefix, timeline, basis)?;
-    check_grant(basis, grant)?;
-    check_tick(prefix, basis)?;
+    let segment = check_header(prefix, timeline, basis, grant)?;
     let payloads = bound_payloads(prefix, basis)?;
     let nodes = bound_nodes(prefix, timeline, basis, first_seq, &payloads)?;
     check_rows_and_fold(prefix, timeline, basis, segment.opens_segment())?;

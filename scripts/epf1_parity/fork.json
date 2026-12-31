@@ -1,0 +1,430 @@
+{
+  "name": "fork",
+  "poll_interval_ms": 500,
+  "timeout_ms": 600000,
+  "rows": {
+    "5": {
+      "drop_ins": [
+        "deploy/systemd/drop-ins/local-erasure.conf",
+        "scripts/epf1_budgets/drop-ins/positive-registration.conf"
+      ],
+      "epf1": "deterministic-local",
+      "variables": {
+        "profile": "deterministic-local-v1"
+      }
+    },
+    "6": {
+      "drop_ins": [
+        "deploy/systemd/drop-ins/air-gapped-local-erasure.conf",
+        "scripts/epf1_budgets/drop-ins/air-gapped-positive-registration.conf"
+      ],
+      "epf1": "deterministic-air-gapped",
+      "variables": {
+        "profile": "deterministic-air-gapped-v1"
+      }
+    }
+  },
+  "variables": {
+    "actor": "01JC0GATEWAYF1XTVREACT0R00",
+    "society": "01JC0GATEWAYW90S0C1ETY0001",
+    "body": "01JC0GATEWAYF1XTVREB0DY000",
+    "governance": "01JC0GATEWAYW90G0VERN00001"
+  },
+  "steps": [
+    {
+      "id": "session",
+      "method": "GET",
+      "path": "/v1/session",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "expect": {
+        "/consents/0/state": "granted"
+      },
+      "capture": {
+        "consent": "/consents/0/consent_ref"
+      }
+    },
+    {
+      "id": "preference",
+      "method": "POST",
+      "path": "/v1/preferences",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-preference"
+      },
+      "body": {
+        "schema_version": 1,
+        "weights": [
+          {
+            "dimension": "nature",
+            "weight_micro": 800000
+          },
+          {
+            "dimension": "cost",
+            "weight_micro": -400000
+          }
+        ]
+      },
+      "status": 201,
+      "capture": {
+        "preference": "/id",
+        "preference_digest": "/digest"
+      }
+    },
+    {
+      "id": "option-spec",
+      "method": "POST",
+      "path": "/v1/option-specs",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-option-spec"
+      },
+      "body": {
+        "schema_version": 1,
+        "options": [
+          {
+            "key": "coast",
+            "label": "Move to the coast",
+            "tags": [
+              "nature",
+              "quiet"
+            ],
+            "lean_hint_micro": 200000
+          },
+          {
+            "key": "city",
+            "label": "Stay in the city",
+            "tags": [
+              "cost",
+              "culture"
+            ],
+            "coordinates": {
+              "x_micro": 1500000,
+              "z_micro": -2000000
+            }
+          }
+        ]
+      },
+      "status": 201,
+      "capture": {
+        "option_spec": "/id",
+        "option_spec_digest": "/digest"
+      }
+    },
+    {
+      "id": "room",
+      "method": "POST",
+      "path": "/v1/scenario-rooms",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-room"
+      },
+      "body": {
+        "descriptor": {
+          "schema_version": 1,
+          "tick_duration_ms": 100,
+          "max_ticks": 600,
+          "scheduler_seed": "0404040404040404040404040404040404040404040404040404040404040404",
+          "scheduler_policy": 0,
+          "intervention_policy": 1,
+          "plugins": [
+            {
+              "plugin_id": "gateway-world-actions",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-a",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-b",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-c",
+              "version": "0.1.0"
+            }
+          ],
+          "rules": [],
+          "participants": [
+            {
+              "entity_id": "${actor}",
+              "kind": "persona"
+            },
+            {
+              "entity_id": "${society}",
+              "kind": "society"
+            }
+          ],
+          "initial_conditions": [],
+          "governance_ref": "${governance}",
+          "privacy_export_ref": "${consent}"
+        }
+      },
+      "status": 201,
+      "capture": {
+        "room": "/id",
+        "room_revision": "/revision",
+        "room_digest": "/provenance/digest"
+      }
+    },
+    {
+      "id": "preview",
+      "method": "POST",
+      "path": "/v1/decision-previews",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-preview"
+      },
+      "body": {
+        "schema_version": 1,
+        "scenario_room": {
+          "id": "${room}",
+          "revision": "${room_revision}",
+          "digest": "${room_digest}"
+        },
+        "preference": {
+          "id": "${preference}",
+          "revision": 1,
+          "digest": "${preference_digest}"
+        },
+        "option_spec": {
+          "id": "${option_spec}",
+          "revision": 1,
+          "digest": "${option_spec_digest}"
+        },
+        "profile_id": "${profile}"
+      },
+      "status": 202,
+      "capture": {
+        "preview": "/operation_id"
+      }
+    },
+    {
+      "id": "preview-committed",
+      "method": "GET",
+      "path": "/v1/decision-previews/${preview}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "until": {
+        "pointer": "/state",
+        "terminal": [
+          "committed",
+          "failed",
+          "degraded"
+        ]
+      },
+      "expect": {
+        "/state": "committed"
+      }
+    },
+    {
+      "id": "simulated-action",
+      "method": "POST",
+      "path": "/v1/decision-previews/${preview}/actions",
+      "headers": {
+        "Idempotency-Key": "parity-simulated-action"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "event_type": "world.action.v1",
+        "capability": "world.action.v1.submit",
+        "payload": {
+          "actor_entity_id": "${actor}",
+          "body_entity_id": "${body}",
+          "action_kind": "impulse",
+          "params": [
+            0.5,
+            0.25
+          ],
+          "action_scope": 0,
+          "catalogue_version": 1,
+          "tick": 1
+        },
+        "observed_seq": 0
+      },
+      "status": 201,
+      "capture": {
+        "factual_timeline": "/timeline_id",
+        "factual_seq": "/seq"
+      }
+    },
+    {
+      "id": "fork",
+      "method": "POST",
+      "path": "/v1/decision-previews/${preview}/forks",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-fork"
+      },
+      "body": {
+        "parent_cut": {
+          "timeline_id": "${factual_timeline}",
+          "seq": "${factual_seq}"
+        },
+        "horizon_ticks": 3,
+        "profile_id": "${profile}",
+        "label": "Ordinary alternative",
+        "interventions": [
+          {
+            "ordinal": 0,
+            "effective_tick": 2,
+            "target_entity_id": "${society}",
+            "field": "signal_a",
+            "operation": "set",
+            "value_micro": 250000
+          }
+        ]
+      },
+      "status": 202,
+      "capture": {
+        "fork": "/operation_id"
+      }
+    },
+    {
+      "id": "fork-finished",
+      "method": "GET",
+      "path": "/v1/forks/${fork}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "until": {
+        "pointer": "/state",
+        "terminal": [
+          "complete",
+          "incomplete",
+          "failed",
+          "degraded"
+        ]
+      },
+      "expect": {
+        "/state": "complete"
+      },
+      "resource": "fork",
+      "epf1": true,
+      "capture": {
+        "fork_timeline": "/timeline_id"
+      }
+    },
+    {
+      "id": "fork-events-0",
+      "events": {
+        "timeline": "${fork_timeline}",
+        "after": "${factual_seq}",
+        "resource": "fork",
+        "member": 0
+      },
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      }
+    },
+    {
+      "id": "ensemble",
+      "method": "POST",
+      "path": "/v1/decision-previews/${preview}/ensembles",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "parity-ensemble"
+      },
+      "body": {
+        "parent_cut": {
+          "timeline_id": "${factual_timeline}",
+          "seq": "${factual_seq}"
+        },
+        "horizon_ticks": 3,
+        "profile_id": "${profile}",
+        "conditions": [
+          {
+            "label": "Ordinary alternative",
+            "condition": "ordinary",
+            "interventions": [
+              {
+                "ordinal": 0,
+                "effective_tick": 2,
+                "target_entity_id": "${society}",
+                "field": "signal_a",
+                "operation": "set",
+                "value_micro": 250000
+              }
+            ]
+          },
+          {
+            "label": "Adversarial signal shock",
+            "condition": "adversarial",
+            "interventions": [
+              {
+                "ordinal": 0,
+                "effective_tick": 2,
+                "target_entity_id": "${society}",
+                "field": "signal_a",
+                "operation": "set",
+                "value_micro": -750000
+              }
+            ]
+          }
+        ],
+        "measures": []
+      },
+      "status": 202,
+      "capture": {
+        "ensemble": "/operation_id"
+      }
+    },
+    {
+      "id": "ensemble-finished",
+      "method": "GET",
+      "path": "/v1/ensembles/${ensemble}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "until": {
+        "pointer": "/state",
+        "terminal": [
+          "complete",
+          "incomplete",
+          "failed",
+          "degraded"
+        ]
+      },
+      "expect": {
+        "/state": "complete"
+      },
+      "resource": "ensemble",
+      "epf1": true,
+      "capture": {
+        "ordinary_timeline": "/forks/0/timeline_id",
+        "adversarial_timeline": "/forks/1/timeline_id"
+      }
+    },
+    {
+      "id": "ensemble-events-0",
+      "events": {
+        "timeline": "${ordinary_timeline}",
+        "after": "${factual_seq}",
+        "resource": "ensemble",
+        "member": 0
+      },
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      }
+    },
+    {
+      "id": "ensemble-events-1",
+      "events": {
+        "timeline": "${adversarial_timeline}",
+        "after": "${factual_seq}",
+        "resource": "ensemble",
+        "member": 1
+      },
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      }
+    }
+  ]
+}
