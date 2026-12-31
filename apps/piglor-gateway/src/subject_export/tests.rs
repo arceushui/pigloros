@@ -26,7 +26,7 @@ use crate::{
     executor::subject_export::tests::{MustV1, EVENTS},
     local_principal::{
         local_gateway,
-        owner_seed::{record_revocation, seed_gateway_grants},
+        owner_seed::{revoked_view, seed_gateway_grants},
         provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
         LocalPrincipalProvisionV1,
     },
@@ -795,7 +795,7 @@ async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
 
 /// A grant revoked between two commands is a recorded denial that appends and
 /// sends nothing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
     for member in [false, true] {
         let directory = tempfile::tempdir().must();
@@ -809,13 +809,20 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
         } else {
             None
         };
-        let path = store_path(&directory).must();
+        let authorization = gateway
+            .authorization
+            .clone()
+            .ok_or("a provisioned host has an authorizer")
+            .must();
+        let view = revoked_view(&provision_export(true)).must();
+        let runtime = tokio::runtime::Handle::current();
         let calls = AtomicUsize::new(0);
         let paused = gateway
             .clone()
             .with_between_steps_for_test(Arc::new(move || {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    record_revocation(&path, &provision_export(true)).must();
+                    let replaced = authorization.replace_authority(view.clone());
+                    tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
                 }
             }));
         let refused = match export_id {

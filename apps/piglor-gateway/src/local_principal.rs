@@ -1798,21 +1798,22 @@ pub mod owner_seed {
         )?)
     }
 
-    /// Record the revocation of the Local Principal's grant, as an offline
-    /// writer would, through a separate adapter of the store.
-    pub(crate) fn record_revocation(
-        path: &str,
+    /// The authority view of the Local Principal once its grant is revoked.
+    pub(crate) fn revoked_view(
         provision: &LocalPrincipalProvisionV1,
-    ) -> SeedResult {
+    ) -> SeedResult<AuthorityViewV1> {
         let host = AuthorityPersistenceHostV1::new(&provision.registry);
-        let mut store = SqliteStore::open(path)?;
-        store.bind_authority_persistence(host.persistence_binding())?;
-        let revocation = revocation(&provision.grant)?;
-        store.revoke_capability_grant(
-            host.authorize_revocation(&provision.grant, &revocation)?,
-            &revocation,
+        let mut state = AuthorityPersistenceStateV1::new();
+        state.issue_grant(
+            host.authorize_grant(&provision.grant)?,
+            provision.grant.clone(),
         )?;
-        Ok(())
+        let revocation = revocation(&provision.grant)?;
+        state.revoke_grant(
+            host.authorize_revocation(&provision.grant, &revocation)?,
+            revocation,
+        )?;
+        Ok(state.view(provision.grant.grant_id())?)
     }
 
     /// The owner's grant of the consent `expected` at position `index`.
@@ -2004,8 +2005,8 @@ mod tests {
     use crate::{
         consent_read::fixtures::{grant_payload, signer, Signer, GATEWAY_WRITER},
         local_principal::owner_seed::{
-            consent_ledger, documented_grants, flat, record_revocation, revocation,
-            seed_gateway_grants, seed_grants,
+            consent_ledger, documented_grants, flat, revocation, revoked_view, seed_gateway_grants,
+            seed_grants,
         },
         operation::{CreateTimelineOperation, OperationAuthority, ACTOR_ENTITY_HEADER},
         router,
@@ -2065,21 +2066,6 @@ mod tests {
         let mut store = MemoryStore::new();
         provision_local_principal(&mut store, provision)?;
         load_local_principal(&store)?.ok_or_else(|| "a provisioned store recomposes".into())
-    }
-
-    fn revoked_view(provision: &LocalPrincipalProvisionV1) -> TestResult<AuthorityViewV1> {
-        let host = AuthorityPersistenceHostV1::new(&provision.registry);
-        let mut state = AuthorityPersistenceStateV1::new();
-        state.issue_grant(
-            host.authorize_grant(&provision.grant)?,
-            provision.grant.clone(),
-        )?;
-        let revocation = revocation(&provision.grant)?;
-        state.revoke_grant(
-            host.authorize_revocation(&provision.grant, &revocation)?,
-            revocation,
-        )?;
-        Ok(state.view(provision.grant.grant_id())?)
     }
 
     fn memory_host() -> TestResult<ErasureExecutionHostV1> {
@@ -2171,6 +2157,20 @@ mod tests {
             app: app_of(gateway.clone()),
             gateway,
         })
+    }
+
+    /// Record the revocation of the Local Principal's grant, as an offline
+    /// writer would, through a separate adapter of the store.
+    fn record_revocation(path: &str, provision: &LocalPrincipalProvisionV1) -> TestResult {
+        let host = AuthorityPersistenceHostV1::new(&provision.registry);
+        let mut store = SqliteStore::open(path)?;
+        store.bind_authority_persistence(host.persistence_binding())?;
+        let revocation = revocation(&provision.grant)?;
+        store.revoke_capability_grant(
+            host.authorize_revocation(&provision.grant, &revocation)?,
+            &revocation,
+        )?;
+        Ok(())
     }
 
     /// A copy of `grant` with another identity, issuance and epoch.

@@ -283,6 +283,35 @@ fn a_fork_folds_its_inherited_events() {
     assert_eq!(counted, Some((1, ExportExpectedFormV1::Plain)));
 }
 
+/// Fold every Timeline of `build` on this thread.
+fn folded_of(
+    host: &mut ErasureExecutionHostV1,
+    build: &mut ExportBuildV1,
+) -> ExportResult<FoldedExportV1> {
+    let mut fold = plan_export_fold(build)?;
+    loop {
+        let next = fold.next_timeline()?;
+        let Some(mut timeline) = next else { break };
+        loop {
+            let step = export_fold_step(host, &mut timeline, &fold.context())?;
+            fold.count(step);
+            match step.progress {
+                ExportFoldProgressV1::More => {}
+                ExportFoldProgressV1::Folded => {
+                    let ended = fold.ending(timeline).end()?;
+                    fold.add(ended);
+                    break;
+                }
+                ExportFoldProgressV1::Skipped(reason) => {
+                    fold.skip(timeline.timeline(), reason);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(fold.into_folded())
+}
+
 /// The ancestor is another person's root, whose key waits for its destruction
 /// at the pin: the row is found and pinned, and may not be opened.
 #[test]
@@ -315,7 +344,7 @@ fn a_fork_of_an_unavailable_ancestor_has_no_result() {
         .ok_or("a fresh request builds")
         .must();
         while !export_ok(build.step(&mut host)).must() {}
-        let folded = export_ok(plan_export_fold(&mut build)).must().into_folded();
+        let folded = export_ok(folded_of(&mut host, &mut build)).must();
         let results: Vec<_> = folded
             .results
             .iter()
