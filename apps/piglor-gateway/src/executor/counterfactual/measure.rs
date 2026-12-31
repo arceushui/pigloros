@@ -47,7 +47,7 @@ pub fn measure_micro_v1(value: f32) -> Result<i64, MeasureErrorV1> {
     } else {
         shifted_half_even(product, (150 - biased).min(127))
     };
-    let magnitude = i64::try_from(magnitude.min(MAX_MICRO + 1))
+    let magnitude = i64::try_from(magnitude)
         .ok()
         .filter(|_| magnitude <= MAX_MICRO)
         .ok_or(MeasureErrorV1::OutOfRange)?;
