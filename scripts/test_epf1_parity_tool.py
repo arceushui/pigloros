@@ -899,9 +899,10 @@ class ContentTests(Fixture):
         ):
             with self.subTest(name):
                 change = {name: value}
-                self.assert_diverged(
-                    "fork", f"/fork/members/0/{name}", {"fork-read": replace(**change)}
-                )
+                if name != "state":
+                    self.assert_diverged(
+                        "fork", f"/fork/members/0/{name}", {"fork-read": replace(**change)}
+                    )
                 self.assert_diverged(
                     "ensemble",
                     f"/ensemble/members/1/{name}",
@@ -932,8 +933,15 @@ class ContentTests(Fixture):
 
     def test_a_member_without_a_timeline_diverges(self) -> None:
         self.assert_diverged(
-            "fork", "/fork/members/0/", {"fork-read": replace(timeline_id=None, state="failed")}
+            "fork", "/fork/members/0/", {"fork-read": replace(timeline_id=None)}
         )
+
+    def test_a_fork_or_ensemble_that_does_not_end_complete(self) -> None:
+        for step, route in (("fork-finished", "fork-read"), ("ensemble-finished", "ensemble-read")):
+            for state in ("failed", "incomplete", "degraded"):
+                with self.subTest(step=step, state=state):
+                    message = f"{step}: /state is '{state}', expected 'complete'"
+                    self.assert_fails("fork", message, {route: replace(state=state)})
 
     def test_a_fork_that_never_ends(self) -> None:
         self.assert_fails(
@@ -965,6 +973,11 @@ class ContentTests(Fixture):
         ):
             with self.subTest(pointer):
                 self.assert_fails("replay", pointer, {"replay-read": replace(**values)})
+
+    def test_a_mismatch_names_the_placeholder_and_not_the_captured_id(self) -> None:
+        change = {"replay-read": replace(timeline_id=ULID)}
+        entry = self.assert_fails("replay", "expected '${timeline}'", change)
+        self.assertNotIn(TIMELINE, entry["failure"])
 
 
 # Each answer of the erasure list, the status it must have, and another answer.
@@ -1254,6 +1267,11 @@ class JudgeTests(Fixture):
             ("erasure", "erasure-finished", f"{positive} is False", value(positive, False)),
             ("erasure", "erasure-finished", "/state is 'complete'", value("/state", "complete")),
             ("fork", "fork-finished", "/state is 'forking'", value("/state", "forking")),
+            *(
+                ("fork", step, f"/state is '{state}'", value("/state", state))
+                for step in ("fork-finished", "ensemble-finished")
+                for state in ("failed", "incomplete", "degraded")
+            ),
             ("replay", "replay-finished", f"{digest} is", value(digest, DIGEST)),
             ("fork", "ensemble-finished", f"{profile} is", value(profile, "replay-v1")),
             ("replay", "timeline", "/code is 'x'", value("/code", "x")),
@@ -1302,6 +1320,15 @@ class JudgeTests(Fixture):
         self.assertEqual(
             "the hosts differ in the answers of the erasure list: /16/3/1/0 is 200, not 403",
             self.judged(kept),
+        )
+
+    def test_hosts_that_searched_for_another_number_of_payloads(self) -> None:
+        def fewer(records):
+            records[1]["lists"]["erasure"]["erased_search"].update(payloads=3)
+
+        self.assertEqual(
+            "the hosts differ in the answers of the erasure list: /18/0 is 3, not 4",
+            self.judged(fewer),
         )
 
     def test_a_host_difference(self) -> None:
@@ -1418,6 +1445,28 @@ class SuiteTests(unittest.TestCase):
             for found in re.findall(r"\((-?[\d.]+, -?[\d.]+, -?[\d.]+)\)", section)
         ]
         self.assertEqual([*area_values(0.25), *area_values(-0.75)], triples)
+
+    def test_every_polled_step_expects_one_of_its_terminal_states(self) -> None:
+        polled = []
+        for name in parity.LISTS:
+            for step in self.plan(name)["steps"]:
+                if "until" not in step:
+                    continue
+                with self.subTest(list=name, step=step["id"]):
+                    wanted = step.get("expect", {}).get(step["until"]["pointer"])
+                    self.assertIn(wanted, step["until"]["terminal"])
+                polled.append(step["id"])
+        self.assertEqual(
+            [
+                "preview-committed",
+                "fork-finished",
+                "ensemble-finished",
+                "replay-finished",
+                "replay-finished",
+                "erasure-finished",
+            ],
+            polled,
+        )
 
     def test_the_lists_ask_for_what_the_expected_content_holds(self) -> None:
         steps = {step["id"]: step for step in self.plan("fork")["steps"]}

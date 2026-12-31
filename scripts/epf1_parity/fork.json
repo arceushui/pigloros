@@ -302,6 +302,9 @@
           "degraded"
         ]
       },
+      "expect": {
+        "/state": "complete"
+      },
       "resource": "fork",
       "epf1": true,
       "capture": {
@@ -388,6 +391,9 @@
           "failed",
           "degraded"
         ]
+      },
+      "expect": {
+        "/state": "complete"
       },
       "resource": "ensemble",
       "epf1": true,

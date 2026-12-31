@@ -357,9 +357,10 @@ class ListRun:
         for pointer, expected in tool.substitute(step.get("expect", {}), self.variables).items():
             actual = tool.resolve(document, pointer)
             if actual != expected:
+                # The list's own words: a substituted value would be a captured ID.
                 raise tool.RunFailed(
                     f"{step['id']}: {pointer} is {recordable(pointer, actual)!r},"
-                    f" expected {expected!r}"
+                    f" expected {step['expect'][pointer]!r}"
                 )
         for name, pointer in step.get("capture", {}).items():
             self.variables[name] = tool.resolve(document, pointer)
@@ -753,7 +754,7 @@ def compared_answers(entry: dict) -> list:
         answered = outcome(answer) if members is None else [outcome(one) for one in members]
         found.append([answer.get("step"), answer.get("method"), answer.get("path"), answered])
     search = entry.get("erased_search") or {}
-    return [*found, [search.get("members"), search.get("found")]]
+    return [*found, [search.get(name) for name in ("payloads", "members", "found")]]
 
 
 def record_problems(record: dict, expected: dict) -> list[str]:
