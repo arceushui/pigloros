@@ -1305,7 +1305,7 @@ fn errors_have_distinct_safe_messages() {
     assert_eq!(messages.len(), errors.len());
     assert!(messages
         .iter()
-        .all(|message| message.contains("RCF1") || message.contains("SIV1")));
+        .all(|message| message.contains("frontier artifact")));
 }
 
 #[test]
