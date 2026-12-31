@@ -7,10 +7,9 @@ use crate::{
     executor::counterfactual::{
         read_models::{ClaimModeProfileV1, CounterfactualResourceV1, EnsembleResultReadV1},
         records::{
-            ClaimRecordV1, ConditionV1, ConsentRefsV1, CounterfactualClaimV1,
-            CounterfactualKindV1, EventRefV1, MeasureStatusV1, MemberStateV1, NonHitV1,
-            ParentCutV1, PeopleAfterCutV1, PeopleWithheldV1, ReplayTierV1, RequestedClaimV1,
-            RoomRevisionRefV1, UnavailableV1,
+            ClaimRecordV1, ConditionV1, ConsentRefsV1, CounterfactualClaimV1, CounterfactualKindV1,
+            EventRefV1, MeasureStatusV1, MemberStateV1, NonHitV1, ParentCutV1, PeopleAfterCutV1,
+            PeopleWithheldV1, ReplayTierV1, RequestedClaimV1, RoomRevisionRefV1, UnavailableV1,
         },
     },
     mode_profile::GatewayModeProfileIdV1,
@@ -113,7 +112,9 @@ fn record() -> EnsembleResultRecordV1 {
             }),
             tainted_residents: 1,
         }),
-        served_models: ["model-a", "model-b", "model-c"].map(str::to_owned).to_vec(),
+        served_models: ["model-a", "model-b", "model-c"]
+            .map(str::to_owned)
+            .to_vec(),
         measures: Vec::new(),
         measures_outcome: MeasuresOutcomeV1::Failed("input-deleted".to_owned()),
         conditions: vec![ResultConditionV1 {
@@ -222,7 +223,10 @@ fn every_optional_item_of_a_result_is_served() {
             "tainted_residents": 1,
         })
     );
-    assert_eq!(result["people_withheld"], json!({"count": 2, "from_tick": 3}));
+    assert_eq!(
+        result["people_withheld"],
+        json!({"count": 2, "from_tick": 3})
+    );
     assert_eq!(
         result["measures_outcome"],
         json!({"state": "failed", "code": "input-deleted", "retryable": false})
