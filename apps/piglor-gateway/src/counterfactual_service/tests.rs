@@ -58,6 +58,9 @@ fn room_for_sixteen(gateway: &Gateway, claim: &StoredClaimV1) -> Result<(), Quot
 
 /// Whether the claim's actor root, holding at most `free_slots` more Events,
 /// still takes a claim of one member.
+///
+/// # Errors
+/// The quota refusal of that claim.
 pub fn actor_root_takes_one(
     gateway: &Gateway,
     claim: &StoredClaimV1,
