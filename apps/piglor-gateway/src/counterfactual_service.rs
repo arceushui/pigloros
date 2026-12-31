@@ -257,7 +257,7 @@ impl Gateway {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     #[must_use]
-    pub(crate) fn with_measure_time_for_test(mut self, time: Duration) -> Self {
+    pub(crate) const fn with_measure_time_for_test(mut self, time: Duration) -> Self {
         self.counterfactual.measure_time = time;
         self
     }

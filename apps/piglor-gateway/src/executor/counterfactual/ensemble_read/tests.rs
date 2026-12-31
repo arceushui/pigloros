@@ -134,20 +134,20 @@ fn a_receipt_read_stops_on_erasure_and_staleness_and_repeats_the_rest() {
 async fn a_frozen_timeline_stops_a_chunk_read() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let served = served(&directory).await;
-    let gateway = &served.gateway;
     let timeline = TimelineId::new();
     let drafts = vec![observation(EntityId::new(), 1)];
-    root_holding(gateway, timeline, drafts).await;
+    root_holding(&served.gateway, timeline, drafts).await;
     let range = SeqRange {
         from: Seq::from_u64(1),
         to: Some(Seq::from_u64(1)),
     };
-    let read = gateway.measure_chunk(timeline, range).await;
+    let read = served.gateway.measure_chunk(timeline, range).await;
     assert_eq!(read.map(|events| events.len()), Ok(1));
-    freeze(gateway, timeline).await;
-    let read = gateway.measure_chunk(timeline, range).await;
+    freeze(&served.gateway, timeline).await;
+    let read = served.gateway.measure_chunk(timeline, range).await;
     assert_eq!(read, Err(ReadStopV1::Erased));
-    gateway.shutdown().await?;
+    served.gateway.shutdown().await?;
+    drop(served);
     Ok(())
 }
 
@@ -233,27 +233,30 @@ async fn served(directory: &tempfile::TempDir) -> Served {
 async fn a_read_is_repeated_three_times() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let served = served(&directory).await;
-    let gateway = &served.gateway;
     for fault in [FaultV1::Repeat, FaultV1::Probe] {
         let mut repeats = 0;
         for _ in 0..CHUNK_REPEATS {
-            assert_eq!(gateway.repeats_read(fault, &mut repeats).await, Ok(()));
+            assert_eq!(
+                served.gateway.repeats_read(fault, &mut repeats).await,
+                Ok(())
+            );
         }
         assert_eq!(
-            gateway.repeats_read(fault, &mut repeats).await,
+            served.gateway.repeats_read(fault, &mut repeats).await,
             Err(ReadStopV1::Unread)
         );
     }
     let stop = FaultV1::Stop(ReadStopV1::Stale);
     assert_eq!(
-        gateway.repeats_read(stop, &mut 0).await,
+        served.gateway.repeats_read(stop, &mut 0).await,
         Err(ReadStopV1::Stale)
     );
-    gateway.shutdown().await?;
+    served.gateway.shutdown().await?;
     assert_eq!(
-        gateway.repeats_read(FaultV1::Probe, &mut 0).await,
+        served.gateway.repeats_read(FaultV1::Probe, &mut 0).await,
         Err(ReadStopV1::Held)
     );
+    drop(served);
     Ok(())
 }
 
@@ -261,24 +264,26 @@ async fn a_read_is_repeated_three_times() -> Result<(), Box<dyn std::error::Erro
 async fn the_first_unobserved_measure_is_named() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let served = served(&directory).await;
-    let gateway = &served.gateway;
     let [seen, unseen] = [EntityId::new(), EntityId::new()];
     let timeline = TimelineId::new();
     let drafts = vec![observation(seen, 1), observation(unseen, 2)];
-    root_holding(gateway, timeline, drafts).await;
+    root_holding(&served.gateway, timeline, drafts).await;
     let budgets = ProjectionBudgetsV1::default();
     let both = [measure(seen, "pos_x"), measure(unseen, "pos_x")];
     let at_both = Seq::from_u64(2);
-    let found = gateway
+    let found = served
+        .gateway
         .unobserved_measure(&both, timeline, at_both, budgets)
         .await?;
     assert_eq!(found, None);
     let at_first = Seq::from_u64(1);
-    let found = gateway
+    let found = served
+        .gateway
         .unobserved_measure(&both, timeline, at_first, budgets)
         .await?;
     assert_eq!(found, Some(1));
-    let found = gateway
+    let found = served
+        .gateway
         .unobserved_measure(&[], TimelineId::new(), at_first, budgets)
         .await?;
     assert_eq!(found, None);
@@ -286,14 +291,16 @@ async fn the_first_unobserved_measure_is_named() -> Result<(), Box<dyn std::erro
         time: Duration::ZERO,
         ..budgets
     };
-    let refused = gateway
+    let refused = served
+        .gateway
         .unobserved_measure(&both, timeline, at_both, no_time)
         .await;
     assert!(
         matches!(refused, Err(GatewayError::EventReadTimeExceeded { .. })),
         "{refused:?}"
     );
-    gateway.shutdown().await?;
+    served.gateway.shutdown().await?;
+    drop(served);
     Ok(())
 }
 
@@ -318,5 +325,6 @@ async fn a_member_without_a_fork_is_not_read() -> Result<(), Box<dyn std::error:
     let read = served.gateway.member_values(&result, &[], 2).await;
     assert_eq!(read, Err(ReadStopV1::Inconsistent));
     served.gateway.shutdown().await?;
+    drop(served);
     Ok(())
 }

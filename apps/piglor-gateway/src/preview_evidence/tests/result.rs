@@ -77,6 +77,7 @@ async fn an_ensemble_that_ran_serves_its_result() -> TestResult {
     assert!(!result.to_string().contains("cfr1"));
     // The same record is served on every read.
     assert_eq!(lab.read(&result_uri(&lab)).await?, result);
+    drop(lab);
     Ok(())
 }
 
@@ -109,6 +110,7 @@ async fn a_reader_without_world_actions_gets_no_measures() -> TestResult {
         .map(|member| member["state"].clone())
         .collect();
     assert_ne!(states, ["complete", "complete"]);
+    drop(lab);
     Ok(())
 }
 
@@ -124,18 +126,20 @@ async fn measuring(lab: &LabV1) -> TestResult<String> {
         horizon,
     );
     measure_body(&mut request, lab.society);
-    let permit = lab
-        .gateway
-        .authorize_operation(
-            GatewayOperationV1::CREATE_ENSEMBLE,
-            Some(actor()?),
-            None,
-            None,
-        )
-        .await?;
     let refused = lab
         .gateway
-        .create_counterfactual(permit, "measured", request)
+        .create_counterfactual(
+            lab.gateway
+                .authorize_operation(
+                    GatewayOperationV1::CREATE_ENSEMBLE,
+                    Some(actor()?),
+                    None,
+                    None,
+                )
+                .await?,
+            "measured",
+            request,
+        )
         .await
         .map(drop);
     Ok(format!("{refused:?}"))
@@ -148,6 +152,7 @@ async fn a_measure_of_an_unobserved_entity_is_not_admissible() -> TestResult {
     assert!(refused.contains("Rejected"), "{refused}");
     assert!(refused.contains("measure 0 names an entity"), "{refused}");
     assert!(!refused.contains(&lab.society.inner().to_string()));
+    drop(lab);
     Ok(())
 }
 
@@ -158,6 +163,7 @@ async fn measures_need_the_world_actions_of_the_parent() -> TestResult {
     assert!(refused.contains("AuthorizationDenied"), "{refused}");
     let (status, ..) = refusal_on(&lab.app, "/v1/ensembles/no/result").await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    drop(lab);
     Ok(())
 }
 
@@ -184,6 +190,7 @@ async fn measured_values_come_from_each_member_fork() -> TestResult {
         assert_eq!(value["observed_in_horizon_tick"], false, "{value}");
     }
     assert_eq!(list(&result["conditions"]).len(), 2);
+    drop(lab);
     Ok(())
 }
 
@@ -202,6 +209,7 @@ async fn no_served_result_holds_a_member_result_digest() -> TestResult {
         let hex = blake3::Hash::from_bytes(digest).to_hex();
         assert!(!served.contains(hex.as_str()), "{served}");
     }
+    drop(lab);
     Ok(())
 }
 
@@ -220,6 +228,7 @@ async fn an_erased_actor_serves_no_result() -> TestResult {
         refusal_on(&lab.app, &result_uri(&lab)).await?,
         refused(StatusCode::GONE, "deleted", false)
     );
+    drop(lab);
     Ok(())
 }
 
@@ -274,5 +283,6 @@ async fn a_measure_check_over_its_time_is_a_gateway_timeout() -> TestResult {
     // With its time, the same request is admitted.
     let (status, answer) = send(&lab.app, "POST", &create, Some("late"), Some(&body)).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    drop(lab);
     Ok(())
 }

@@ -160,6 +160,7 @@ async fn append(gateway: &Gateway, claim: &Arc<StoredClaimV1>, results: [MemberR
     for result in &results {
         assert_eq!(ports.append_result(result).await, Ok(()));
     }
+    drop(ports);
 }
 
 async fn stored(ports: &GatewayClaimStoreV1<'_>) -> Option<EnsembleResultRecordV1> {
@@ -212,6 +213,7 @@ async fn only_an_ensemble_whose_members_ended_is_sealed_once() -> TestResult {
         .await;
     assert_eq!(step, ResultStepV1::Unwritten);
     fork_gateway.shutdown().await?;
+    drop(fork_gateway);
 
     let (gateway, claim) = ensemble(false)?;
     let mut sealing = ports(&gateway, &claim);
