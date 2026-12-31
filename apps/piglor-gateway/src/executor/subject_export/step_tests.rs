@@ -126,6 +126,17 @@ fn a_build_larger_than_one_step_writes_every_row() {
     }
 }
 
+/// One more Event, Timeline and revision of the stage's actor.
+fn add_beside(stage: &mut StageV1) {
+    append_many(&mut stage.host, stage.root, stage.actor, 1);
+    owned_root(&mut stage.host, stage.actor, 1);
+    stored_revision(
+        &mut stage.host,
+        GatewayRevisionKindV1::OptionSpec,
+        stage.actor,
+    );
+}
+
 #[test]
 fn what_is_added_between_two_commands_is_not_in_the_export() {
     for sqlite in [false, true] {
@@ -134,16 +145,12 @@ fn what_is_added_between_two_commands_is_not_in_the_export() {
         let mut new = pinned(&mut stage.host, &commit, &served());
         let mut steps = 0;
         let mut done = false;
+        // Also between the pin and the first build step.
+        add_beside(&mut stage);
         while !done {
             done = export_ok(new.build.step(&mut stage.host)).must();
             steps += 1;
-            append_many(&mut stage.host, stage.root, stage.actor, 1);
-            owned_root(&mut stage.host, stage.actor, 1);
-            stored_revision(
-                &mut stage.host,
-                GatewayRevisionKindV1::OptionSpec,
-                stage.actor,
-            );
+            add_beside(&mut stage);
         }
         assert_eq!(steps, 2);
         let admitted = export_ok(finish(&mut stage.host, &commit, &served(), new)).must();
@@ -279,15 +286,7 @@ fn what_is_added_between_the_commands_of_a_read_changes_no_page() {
     let (mut stage, export_id) = exported_stage();
     let before = export_ok(page_read(&mut stage, export_id, 0, |_| {})).must();
     for steps in 0..3 {
-        let page = page_read(&mut stage, export_id, steps, |stage| {
-            append_many(&mut stage.host, stage.root, stage.actor, 1);
-            owned_root(&mut stage.host, stage.actor, 1);
-            stored_revision(
-                &mut stage.host,
-                GatewayRevisionKindV1::OptionSpec,
-                stage.actor,
-            );
-        });
+        let page = page_read(&mut stage, export_id, steps, add_beside);
         assert_eq!(export_ok(page).must(), before, "{steps}");
     }
 }
@@ -694,17 +693,101 @@ mod linux {
         }
     }
 
-    /// The Timelines the records of `export_id` name as skipped.
-    fn skipped(
+    /// The Timelines with a Replay record and their Event counts, and those
+    /// skipped.
+    type RecordsV1 = (Vec<(TimelineId, u64)>, Vec<ExportSkippedTimelineV1>);
+
+    /// The Replay records of `export_id`, its last member.
+    fn records_of(
         host: &mut ErasureExecutionHostV1,
         actor: EntityId,
         export_id: EventId,
-    ) -> Vec<ExportSkippedTimelineV1> {
-        let bytes = export_ok(member_bytes_of(host, actor, export_id, 2)).must();
-        decode_export_replay_records_v1(&bytes)
+    ) -> ExportResult<RecordsV1> {
+        let page = read_export_page(host, actor, export_id, None)?;
+        let bytes = member_bytes_of(host, actor, export_id, page.member_count - 1)?;
+        let records = decode_export_replay_records_v1(&bytes)
             .map_err(|error| error.to_string())
-            .must()
-            .skipped
+            .must();
+        let entries = records
+            .entries
+            .iter()
+            .map(|entry| (entry.timeline_id, entry.event_count))
+            .collect();
+        Ok((entries, records.skipped))
+    }
+
+    /// The listed reference and content, and the bytes, of each data member.
+    type DataMembersV1 = Vec<([u8; 32], Option<ExportMemberContentV1>, Vec<u8>)>;
+
+    /// The pinned Timelines of an export and its data members.
+    type ExportDataV1 = (Vec<ExportClaimTimelineV1>, DataMembersV1);
+
+    /// The data members of `export_id`, whose members are the manifest, those
+    /// and then `records` records members.
+    fn data_members(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        export_id: EventId,
+        records: u64,
+    ) -> DataMembersV1 {
+        let page = export_ok(read_export_page(host, actor, export_id, None)).must();
+        (1..page.member_count - records)
+            .map(|index| {
+                let item = page
+                    .members
+                    .iter()
+                    .find(|item| item.index == index)
+                    .ok_or("a listed data member")
+                    .must();
+                let bytes = export_ok(member_bytes_of(host, actor, export_id, index)).must();
+                (item.member_ref, item.content, bytes)
+            })
+            .collect()
+    }
+
+    /// What `admitted`, an export with Replay records, holds, and what an
+    /// export of the same rows made without the fold holds.
+    fn beside_the_unfolded(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        admitted: AdmittedExportV1,
+    ) -> [ExportDataV1; 2] {
+        let commit = fresh_export_commit(actor, "k-plain", EVENTS);
+        let plain = export_ok(admit_export(host, &commit, &served())).must();
+        let folded = data_members(host, actor, admitted.export_id, 1);
+        let unfolded = data_members(host, actor, plain.export_id, 0);
+        [
+            (admitted.claim.timelines, folded),
+            (plain.claim.timelines, unfolded),
+        ]
+    }
+
+    /// `root` and two more Timelines of one Event, in the order of their
+    /// folds.
+    fn with_two_more_roots(
+        host: &mut ErasureExecutionHostV1,
+        actor: EntityId,
+        root: TimelineId,
+    ) -> [TimelineId; 3] {
+        let mut timelines = [root, owned_root(host, actor, 1), owned_root(host, actor, 1)];
+        timelines.sort_unstable();
+        timelines
+    }
+
+    /// The pinned rows of `timelines`, each of one Event.
+    fn pinned_of_one_event(timelines: [TimelineId; 3]) -> [ExportClaimTimelineV1; 3] {
+        timelines.map(|timeline| pinned_export_timeline(timeline, 1, true))
+    }
+
+    /// Each of `timelines` as skipped past the limit.
+    fn past_limit(timelines: &[TimelineId]) -> Vec<ExportSkippedTimelineV1> {
+        timelines
+            .iter()
+            .map(|&timeline_id| ExportSkippedTimelineV1 {
+                timeline_id,
+                reason: ExportSkipReasonV1::PastLimit,
+            })
+            .collect()
     }
 
     #[test]
@@ -729,6 +812,7 @@ mod linux {
     #[test]
     fn a_fold_past_the_build_deadline_skips_the_rest_and_the_export_succeeds() {
         let mut stage = stage(false, 1);
+        let timelines = with_two_more_roots(&mut stage.host, stage.actor, stage.root);
         let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
         let admission = sealing();
         let mut new = pinned(&mut stage.host, &commit, &admission);
@@ -743,26 +827,29 @@ mod linux {
             Instant::now(),
         ))
         .must();
+        let records = records_of(&mut stage.host, stage.actor, admitted.export_id);
         assert_eq!(
-            admitted.claim.timelines,
-            [pinned_export_timeline(stage.root, 1, true)]
+            export_ok(records).must(),
+            (Vec::new(), past_limit(&timelines))
         );
-        assert_eq!(
-            skipped(&mut stage.host, stage.actor, admitted.export_id),
-            [ExportSkippedTimelineV1 {
-                timeline_id: stage.root,
-                reason: ExportSkipReasonV1::PastLimit,
-            }]
-        );
+        let [folded, unfolded] = beside_the_unfolded(&mut stage.host, stage.actor, admitted);
+        assert_eq!(folded.0, pinned_of_one_event(timelines));
+        assert_eq!(folded.1.len(), 3);
+        assert_eq!(folded, unfolded);
     }
 
-    /// A fold step that finds the store queue full ends the folding, and the
-    /// export is made without it.
+    /// A fold step that finds the store queue full ends the folding: its
+    /// Timeline and those not yet folded are skipped, and the export is made
+    /// without them.
     #[tokio::test]
-    async fn a_fold_step_that_cannot_be_queued_skips_its_timeline() {
+    async fn a_fold_step_that_cannot_be_queued_skips_its_timeline_and_the_rest() {
         let StageV1 {
-            host, actor, root, ..
+            mut host,
+            actor,
+            root,
+            ..
         } = stage(false, 1);
+        let timelines = with_two_more_roots(&mut host, actor, root);
         let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let permit = authority.serving_append_permit().must();
         let executor = StoreExecutor::new_with_harness_host(host, permit).must();
@@ -777,12 +864,12 @@ mod linux {
         let calls = AtomicUsize::new(0);
         let held = Mutex::new(None);
         let wanted = || {
-            // The first call is before the only build step, the second
-            // before the first fold step.
-            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            // The first call is before the only build step, then one before
+            // the fold step of each Timeline.
+            if calls.fetch_add(1, Ordering::SeqCst) == 2 {
                 let all = u32::try_from(READ_CAPACITY).must();
                 let budget = Arc::clone(&executor.control.read_budget);
-                // The worker gives the build step's permit back after its
+                // The worker gives the last step's permit back after its
                 // answer.
                 while budget.available_permits() != READ_CAPACITY {
                     std::thread::yield_now();
@@ -796,27 +883,24 @@ mod linux {
             .ok_or("the export is wanted")
             .must();
         drop(held.lock().must().take());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         let done = executor
             .subject_export_command(move |host| {
                 finish_new_export(host, &commit, &admission, new, Instant::now()).map(|admitted| {
-                    let records = skipped(host, actor, admitted.export_id);
-                    (admitted, records)
+                    let records = records_of(host, actor, admitted.export_id);
+                    (records, beside_the_unfolded(host, actor, admitted))
                 })
             })
             .await
             .must();
-        let (admitted, records) = export_ok(done).must();
+        let (records, [folded, unfolded]) = export_ok(done).must();
         assert_eq!(
-            admitted.claim.timelines,
-            [pinned_export_timeline(root, 1, true)]
+            export_ok(records).must(),
+            (vec![(timelines[0], 1)], past_limit(&timelines[1..]))
         );
-        assert_eq!(
-            records,
-            [ExportSkippedTimelineV1 {
-                timeline_id: root,
-                reason: ExportSkipReasonV1::PastLimit,
-            }]
-        );
+        assert_eq!(folded.0, pinned_of_one_event(timelines));
+        assert_eq!(folded.1.len(), 3);
+        assert_eq!(folded, unfolded);
         executor.shutdown().await.must();
         drop(executor);
     }
@@ -1381,19 +1465,8 @@ mod linux {
         before(&mut stage.host, None);
         let now = Instant::now();
         let admitted = finish_new_export(&mut stage.host, &commit, &admission, new, now)?;
-        let export_id = admitted.export_id;
-        let page = read_export_page(&mut stage.host, stage.actor, export_id, None)?;
-        let index = page.member_count - 1;
-        let bytes = member_bytes_of(&mut stage.host, stage.actor, export_id, index)?;
-        let records = decode_export_replay_records_v1(&bytes)
-            .map_err(|error| error.to_string())
-            .must();
-        let entries = records
-            .entries
-            .iter()
-            .map(|entry| (entry.timeline_id, entry.event_count))
-            .collect();
-        Ok((steps, entries, records.skipped))
+        let (entries, skipped) = records_of(&mut stage.host, stage.actor, admitted.export_id)?;
+        Ok((steps, entries, skipped))
     }
 
     /// Before every fold step and before the final step a Timeline is created,
@@ -1442,12 +1515,17 @@ mod linux {
     }
 
     /// A build step that passes its command deadline is the deadline failure;
-    /// a fold step that does skips its Timeline and the export succeeds.
+    /// a fold step that does skips its Timeline and those not yet folded, and
+    /// the export succeeds.
     #[tokio::test]
     async fn a_step_past_its_command_deadline_ends_the_build_or_skips_the_fold() {
         let StageV1 {
-            host, actor, root, ..
+            mut host,
+            actor,
+            root,
+            ..
         } = stage(false, 1);
+        let timelines = with_two_more_roots(&mut host, actor, root);
         let executor = executor_of(host);
         let expiring = executor.with_command_deadline_for_test(Duration::ZERO);
         let commit = fresh_export_commit(actor, "k-1", EVENTS);
@@ -1474,18 +1552,21 @@ mod linux {
         drop(expiring);
         let done = executor
             .subject_export_command(move |host| {
-                finish_new_export(host, &commit, &admission, new, Instant::now())
-                    .map(|admitted| skipped(host, actor, admitted.export_id))
+                finish_new_export(host, &commit, &admission, new, Instant::now()).map(|admitted| {
+                    let records = records_of(host, actor, admitted.export_id);
+                    (records, beside_the_unfolded(host, actor, admitted))
+                })
             })
             .await
             .must();
+        let (records, [folded, unfolded]) = export_ok(done).must();
         assert_eq!(
-            export_ok(done).must(),
-            [ExportSkippedTimelineV1 {
-                timeline_id: root,
-                reason: ExportSkipReasonV1::PastLimit,
-            }]
+            export_ok(records).must(),
+            (Vec::new(), past_limit(&timelines))
         );
+        assert_eq!(folded.0, pinned_of_one_event(timelines));
+        assert_eq!(folded.1.len(), 3);
+        assert_eq!(folded, unfolded);
         executor.shutdown().await.must();
         drop(executor);
     }

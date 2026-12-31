@@ -7,7 +7,8 @@ use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
 use pos_core::{
     counterfactual_requests_timeline,
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, EventDraft, Kind, Seq,
+    AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1, AuthorizationOutcomeV1,
+    CanonicalBytes, EventDraft, Kind, Seq, MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::{decode_export_replay_records_v1, ExportEnsembleRowV1};
 use ulid::Ulid;
@@ -883,6 +884,7 @@ async fn a_replay_of_an_export_larger_than_one_step_is_verified_exact() {
     let admitted = replay(app, "r-1", &replay_of(&export, &scene.timeline)).await;
     assert_eq!(admitted.status, StatusCode::ACCEPTED, "{}", admitted.json());
     assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    assert!(replay_claimed(gateway).await);
     assert!(settles(gateway).await);
     assert_eq!(pauses.load(Ordering::SeqCst), 6);
     let done = read(app, &export_id_of(&admitted)).await.json();
@@ -1016,8 +1018,39 @@ async fn a_consent_withdrawn_between_the_steps_of_create_replay_refuses_it() {
     }
 }
 
+/// Whether the store records the Timeline `createReplay` appends its claims
+/// to.
+async fn replay_claimed(gateway: &Gateway) -> bool {
+    gateway
+        .store
+        .run_on_host(|host| {
+            host.command_sender().and_then(|mut commands| {
+                commands.records_timeline(counterfactual_requests_timeline())
+            })
+        })
+        .await
+        .must()
+        .ok_or("the host answered")
+        .must()
+        .must()
+}
+
+/// The ADN1 denial outcomes the store at `directory` recorded.
+fn denial_outcomes(directory: &tempfile::TempDir) -> Vec<AuthorizationOutcomeV1> {
+    SqliteStore::open(&store_path(directory).must())
+        .must()
+        .load_authorization_denials(0, MAX_AUTHORIZATION_DENIALS_PER_READ)
+        .must()
+        .into_iter()
+        .filter_map(|(_, evidence)| match evidence {
+            AuthorizationDenialEvidenceV1::Denial(record) => Some(record.outcome()),
+            AuthorizationDenialEvidenceV1::Suppressed(_) => None,
+        })
+        .collect()
+}
+
 /// The grant `createReplay` is decided on, revoked between two of its steps,
-/// refuses it.
+/// is a recorded denial that appends nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_revoked_between_the_steps_of_create_replay_refuses_it() {
     for at in [1, 2] {
@@ -1047,8 +1080,14 @@ async fn a_grant_revoked_between_the_steps_of_create_replay_refuses_it() {
         let refused = replay(&scene.served.app, "r-1", &body).await;
         let denied = (StatusCode::FORBIDDEN, json!("revoked"));
         assert_eq!(answer(&refused), denied, "{at}");
+        assert!(!replay_claimed(&scene.served.gateway).await, "{at}");
         finish(&scene.served).await;
         drop(scene);
+        assert_eq!(
+            denial_outcomes(&directory),
+            [AuthorizationOutcomeV1::RevokedAtFence],
+            "{at}"
+        );
     }
 }
 

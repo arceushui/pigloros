@@ -851,24 +851,20 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
     }
 }
 
-/// `createExport` is decided on the grant of its consent: revoked between two
-/// commands of the build, it is a recorded denial that appends nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
-    let directory = tempfile::tempdir().must();
-    let ServedExport { gateway, .. } = served_export(&directory, true).await;
-    owned_export_root(&gateway).await;
+/// `gateway` with the grant of its consent revoked at its pause numbered
+/// `at`, counting its pauses in `pauses`.
+fn revoking_consent_grant(gateway: &Gateway, at: usize, pauses: &Arc<AtomicUsize>) -> Gateway {
     let authorization = gateway
         .authorization
         .clone()
         .ok_or("a provisioned host has an authorizer")
         .must();
     let runtime = tokio::runtime::Handle::current();
-    let calls = AtomicUsize::new(0);
-    let paused = gateway
+    let counted = Arc::clone(pauses);
+    gateway
         .clone()
         .with_between_steps_for_test(Arc::new(move || {
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if counted.fetch_add(1, Ordering::SeqCst) + 1 == at {
                 let record = authorization
                     .consented_record_for_test(|registry, grant| {
                         let view = revoked_grant_view(registry, grant).must();
@@ -879,7 +875,17 @@ async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
                 let refreshed = authorization.refresh(Ok(record));
                 tokio::task::block_in_place(|| runtime.block_on(refreshed)).must();
             }
-        }));
+        }))
+}
+
+/// `createExport` is decided on the grant of its consent: revoked between two
+/// commands of the build, it is a recorded denial that appends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let paused = revoking_consent_grant(&gateway, 1, &Arc::default());
     let refused = paused
         .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
         .await;
@@ -898,6 +904,52 @@ async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
     gateway.shutdown().await.must();
     drop(gateway);
     assert_eq!(denial_outcomes(&directory).len(), 1);
+}
+
+/// The grant revoked after the last build step of `createExport`: every
+/// member is built, and the decision taken again for the final step refuses.
+/// An export with a Replay profile pauses again before its fold step, which
+/// is after that last build step.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_grant_revoked_after_the_last_build_step_refuses_create_export() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let actor = actor().must();
+    gateway
+        .store
+        .run_on_host(move |host| host.assign_test_person_key(actor).must())
+        .await
+        .must()
+        .ok_or("the host assigned the key")
+        .must();
+    let gateway = gateway.with_installed_profiles_for_test(Arc::new(Replayable));
+    let pauses = Arc::new(AtomicUsize::new(0));
+    // One pause before the only build step, one before the only fold step.
+    let paused = revoking_consent_grant(&gateway, 2, &pauses);
+    let refused = paused
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .await;
+    let refused = refused.map(drop);
+    assert!(
+        matches!(
+            refused,
+            Err(SubjectExportFailureV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    assert!(!exports_recorded(&gateway).await);
+    drop(paused);
+    gateway.shutdown().await.must();
+    drop(gateway);
+    assert_eq!(
+        denial_outcomes(&directory),
+        [AuthorizationOutcomeV1::RevokedAtFence]
+    );
 }
 
 /// A createExport request that goes away ends its build before the next step
