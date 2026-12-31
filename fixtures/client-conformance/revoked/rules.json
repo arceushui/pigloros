@@ -1,0 +1,20 @@
+{
+ "format": "pigloros.client-fixture-rules.v1",
+ "peer": "real-gateway",
+ "request_fields": {
+  "createPreference": [
+   "/weights"
+  ],
+  "createEnsemble": [
+   "/conditions",
+   "/horizon_ticks",
+   "/measures"
+  ],
+  "createExport": [
+   "/include"
+  ]
+ },
+ "drop": [],
+ "label": [],
+ "refused_reads": []
+}

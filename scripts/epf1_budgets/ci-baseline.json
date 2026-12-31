@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "source": "commit 6a8eba668dae4baac0573691675360e62a0b4922, run 52930969300",
+  "rows": {
+    "1": {
+      "memory_bytes": 27119616,
+      "host_calls": 0,
+      "event_count": 12,
+      "output_bytes": 22260,
+      "storage_bytes": 1060823,
+      "execution_steps": 23,
+      "simulation_time_ns": 0,
+      "largest_timeline_events": 4
+    },
+    "2": {
+      "memory_bytes": 27136000,
+      "host_calls": 0,
+      "event_count": 12,
+      "output_bytes": 22369,
+      "storage_bytes": 1060825,
+      "execution_steps": 23,
+      "simulation_time_ns": 0,
+      "largest_timeline_events": 4
+    },
+    "3": {
+      "memory_bytes": 26972160,
+      "host_calls": 0,
+      "event_count": 9,
+      "output_bytes": 8527,
+      "storage_bytes": 1056727,
+      "execution_steps": 4,
+      "simulation_time_ns": 0,
+      "largest_timeline_events": 4
+    },
+    "4": {
+      "memory_bytes": 26918912,
+      "host_calls": 0,
+      "event_count": 9,
+      "output_bytes": 8554,
+      "storage_bytes": 1056729,
+      "execution_steps": 4,
+      "simulation_time_ns": 0,
+      "largest_timeline_events": 4
+    },
+    "5": {
+      "memory_bytes": 60604416,
+      "host_calls": 0,
+      "event_count": 1451,
+      "output_bytes": 11938,
+      "storage_bytes": 12369879,
+      "execution_steps": 360,
+      "simulation_time_ns": 36000000000,
+      "largest_timeline_events": 480
+    },
+    "6": {
+      "memory_bytes": 60694528,
+      "host_calls": 0,
+      "event_count": 1451,
+      "output_bytes": 12023,
+      "storage_bytes": 12402649,
+      "execution_steps": 360,
+      "simulation_time_ns": 36000000000,
+      "largest_timeline_events": 480
+    }
+  }
+}

@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1574,7 +1575,7 @@ def test_owned_process_fault_authority() -> None:
         "different source": ("candidates(environment)?", "other_candidates(environment)?"),
         "indirect termination": ("TerminateProcess(handle, FAULT_EXIT)", "hidden(handle, FAULT_EXIT)"),
         "ambiguous renderer treated as absence": ("if matches.next().is_some() {\n        return Err(());", "if matches.next().is_some() {\n        return Ok(None);"),
-        "second renderer snapshot suppressed": ("select_optional(&second, COREWEBVIEW2_PROCESS_KIND_RENDERER)? != renderer", "false"),
+        "second renderer snapshot suppressed": ("if later != renderer {", "if false {"),
         "membership gate suppressed": ("select(&second, selection.kind)? != selection.pid", "false"),
         "fault call evidence suppressed": ("authority.record(crate::ProcessFaultMark::TerminationCall);", ""),
         "selected process evidence suppressed": ("authority.record(crate::ProcessFaultMark::Selected(target.0));", ""),
@@ -1629,7 +1630,7 @@ def test_owned_process_fault_authority() -> None:
         (".push(ProcessFaultMark::RecordWritten)", ".push(ProcessFaultMark::TerminationCall)"),
         ("previous.len() == usize::from(point.post() - 1) * 2", "true"),
         ("self.prior_native_wipe = true;", "self.prior_native_wipe = false;"),
-        ("pos_owner_bridge::ceremony::timing::FAST_POLL", "std::time::Duration::ZERO"),
+        ("self.driver_read == Some(state)", "true"),
         ("let completion = self.surface.pending_opening_completion();", "let completion = Some(true);"),
         ("self.surface.pending_opening_completion().is_none()", "true"),
         ("controller_held_before_exit(&crate::Native::callback_order())", "true"),
@@ -1947,6 +1948,7 @@ def test_fault_profile_bindings() -> None:
     paths = (
         f"{directory}/src/listener/fixtures.rs",
         f"{directory}/src/listener/fixture_assets.rs",
+        f"{directory}/assets/qualification/held_load.html",
         f"{directory}/assets/qualification/pending.html",
         f"{directory}/assets/qualification/delayed_delivery.html",
         f"{directory}/assets/qualification/successful_get_release_delay.html",
@@ -1971,7 +1973,25 @@ def test_fault_profile_bindings() -> None:
     for path in paths[2:]:
         if not errors({path: sources[path] + "<iframe></iframe>"}):
             raise SystemExit(f"changed fault topology was accepted: {path}")
+    catalogue = paths[0]
+    last = "    WithheldDelivery,\n}"
+    if last not in sources[catalogue]:
+        raise SystemExit("the unrowed fault variant mutation has no target")
+    one_row_each = f"{catalogue}: process fault catalogue must hold one row per variant in declaration order"
+    for comma in (",", ""):
+        unrowed = sources[catalogue].replace(last, f"    WithheldDelivery,\n    Unrowed{comma}\n}}", 1)
+        if one_row_each not in errors({catalogue: unrowed}):
+            raise SystemExit("a fault variant without a row was accepted")
+    first = "(FixtureProfile::Pending, &fixture_assets::PENDING),"
+    second = "(FixtureProfile::HeldLoad, &fixture_assets::HELD_LOAD),"
+    ordered = f"{first}\n    {second}"
+    if ordered not in sources[catalogue]:
+        raise SystemExit("the reordered fault catalogue mutation has no target")
+    reordered = sources[catalogue].replace(ordered, f"{second}\n    {first}", 1)
+    if one_row_each not in errors({catalogue: reordered}):
+        raise SystemExit("reordered fault catalogue rows were accepted")
     for variant, constant, filename in (
+        ("HeldLoad", "HELD_LOAD", "held_load"),
         ("Pending", "PENDING", "pending"),
         ("DelayedDelivery", "DELAYED_DELIVERY", "delayed_delivery"),
         ("SuccessfulGetReleaseDelay", "SUCCESSFUL_GET_RELEASE_DELAY", "successful_get_release_delay"),
@@ -1979,14 +1999,21 @@ def test_fault_profile_bindings() -> None:
         ("WithheldDelivery", "WITHHELD_DELIVERY", "withheld_delivery"),
     ):
         catalogue, responses = paths[:2]
-        mapping = f"Self::{variant} => &fixture_assets::{constant}"
-        if not errors({catalogue: sources[catalogue].replace(mapping, f"Self::{variant} => &fixture_assets::OTHER", 1)}):
-            raise SystemExit(f"redirected fault catalogue was accepted: {variant}")
-        redirected = sources[catalogue].replace(mapping, f"Self::{variant} => &fixture_assets::OTHER", 1)
-        decoy = f"std::hint::black_box(match self {{ Self::{variant} => &fixture_assets::{constant}, _ => &fixture_assets::{constant} }});"
-        for text in (redirected + "\n" + decoy, redirected.replace("match self {", decoy + "\nmatch self {", 1)):
-            expected = f"{catalogue}: process fault catalogue differs from reviewed sealed response selection"
-            if expected not in errors({catalogue: text}):
+        selection = f"{catalogue}: process fault must select the sealed {variant} response"
+        reviewed = f"{catalogue}: process fault catalogue differs from reviewed sealed response selection"
+        row = re.search(rf"FixtureProfile::{variant},\s*&fixture_assets::{constant}(?!\w)", sources[catalogue])[0]
+        redirected = sources[catalogue].replace(row, row.replace(constant, "OTHER"), 1)
+        duplicated = sources[catalogue].replace(row, f"{row}),\n    ({row}", 1)
+        other, other_constant = ("HeldLoad", "HELD_LOAD") if variant == "Pending" else ("Pending", "PENDING")
+        other_row = re.search(rf"FixtureProfile::{other},\s*&fixture_assets::{other_constant}(?!\w)", sources[catalogue])[0]
+        swapped = sources[catalogue].replace(row, "\0", 1).replace(other_row, other_row.replace(other_constant, constant), 1)
+        swapped = swapped.replace("\0", row.replace(constant, other_constant), 1)
+        for name, text in (("redirected", redirected), ("duplicated", duplicated), ("swapped", swapped)):
+            if not {selection, reviewed} <= set(errors({catalogue: text})):
+                raise SystemExit(f"{name} fault catalogue row was accepted: {variant}")
+        decoy = f"const DECOY: (FixtureProfile, &Response) = (FixtureProfile::{variant}, &fixture_assets::{constant});"
+        for text in (redirected + "\n" + decoy, redirected.replace("const RESPONSES", decoy + "\nconst RESPONSES", 1)):
+            if reviewed not in errors({catalogue: text}):
                 raise SystemExit(f"executable catalogue decoy was accepted: {variant}")
         original = sources[responses]
         wrong = original.replace(f'qualification/{filename}.html', 'qualification/other.html', 1)
@@ -2305,7 +2332,7 @@ def test_external_qualification_is_sealed() -> None:
         (f"{SHIM}/src/adapter/native_tests/readiness.rs", 'let resource = crate::Native::readiness_resource_snapshot();', 'let resource: Option<(Option<u64>, u8, bool, u8)> = None;'),
         (f"{SHIM}/src/adapter/native_tests/readiness.rs", 'timing.report(number);', ''),
         (f"{SHIM}/src/adapter/native_tests/readiness.rs", 'timing.after_receipt.last_step_return =\n                            timing.before_receipt.last_step_return;', ''),
-        (f"{SHIM}/src/adapter/native_tests/readiness.rs", 'let step = driver.step(&mut env(surface, loopback, store));', 'let step = Step::Pending;'),
+        (f"{SHIM}/src/adapter/native_tests/readiness.rs", 'let step = driver.step(&mut env(surface, loopback, store, &SystemClock));', 'let step = Step::Pending;'),
         (resource, 'if count >= 9', 'if false'),
         (resource, 'prefix: "NATIVE_RESOURCE",\n        case: super::navigation::readiness_context(),', 'prefix: "NATIVE_RESOURCE",\n        case: None,'),
         (resource, 'prefix: "NATIVE_RESOURCE",', 'prefix: "NATIVE_RESOURCE_UNIT",'),

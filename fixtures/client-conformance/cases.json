@@ -1,0 +1,128 @@
+{
+ "format": "pigloros.client-cases.v1",
+ "subject_adapter": "exported-artifact",
+ "cases": [
+  {
+   "id": "main-path",
+   "peer": "real-gateway",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "expected_outcome": "derived by the test from the ids of its setup files"
+  },
+  {
+   "id": "denied",
+   "peer": "real-gateway",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "revoked",
+   "peer": "real-gateway",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "lost-answer",
+   "peer": "real-gateway",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ]
+  },
+  {
+   "id": "unsupported-version",
+   "peer": "stand-in",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "stand_in_reason": "neither client can be told to send a version that the Gateway does not support, so only a stand-in can answer that one is not supported"
+  },
+  {
+   "id": "erased",
+   "peer": "stand-in",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "stand_in_reason": "a real Gateway can answer this, on a host with resident keys and an erasure driver; the case has not been built there, because the erasure ends on its own time and makes the web client read everything again"
+  },
+  {
+   "id": "incomplete-fork",
+   "peer": "stand-in",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "stand_in_reason": "a Fork ends incomplete only when the Fork worker cannot finish it, and the client test hosts give no way to make a real worker stop part-way"
+  },
+  {
+   "id": "missing-artifact",
+   "peer": "stand-in",
+   "clients": [
+    "command-line",
+    "web"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "stand_in_reason": "a Fork fails for a missing artifact only when a file it needs is gone from the host, and the client test hosts give no way to remove one"
+  },
+  {
+   "id": "missing-artifact-replay",
+   "peer": "stand-in",
+   "clients": [
+    "command-line"
+   ],
+   "modes": [
+    "local",
+    "air-gapped"
+   ],
+   "stand_in_reason": "the client test hosts install no replay-v1 profile, so a real Gateway there refuses the Replay before it looks for any file",
+   "not_met": {
+    "web": "the web client has no Replay view: its Finish view says that Replay is not available yet, so it cannot ask for one"
+   }
+  }
+ ],
+ "limitations": [
+  "The stand-in answers are the contract's examples, some with a failure code, a state or the mode identity of the case changed. They prove nothing about the Gateway.",
+  "The stand-in's Air-Gapped authoring context is the contract's example with a governance record id put in: the example names none, and a Scenario Room without one is not a valid request.",
+  "A stand-in case blocks no network route of a client, so it says nothing about Air-Gapped network use.",
+  "A transcript does not show what a client displays; each client's own tests cover that."
+ ]
+}

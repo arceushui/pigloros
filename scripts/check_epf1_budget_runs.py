@@ -4,9 +4,8 @@
 Usage: check_epf1_budget_runs.py <records> --baseline <file> --proposed <file>
 
 It fails on a failed or missing run, on values of rows 3 to 6 that must be equal
-and differ, and on a value more than ``RISE_PERCENT`` above the checked-in
-baseline. Without a baseline file it says that no rise was checked. It chooses no
-ceiling: the official runs are on the release VMs.
+and differ, on a value more than ``RISE_PERCENT`` above the checked-in baseline and
+on a missing baseline. It chooses no ceiling: the official runs are on the release VMs.
 
 ``--proposed`` gets the values of a set that passes apart from rises, in the
 baseline's format, for review.
@@ -71,12 +70,11 @@ def rises(found: dict, baseline: dict) -> list[str]:
     ]
 
 
-def table(found: dict, baseline: dict | None) -> str:
+def table(found: dict, baseline: dict) -> str:
     lines = ["| Row | Value | Highest | Baseline |", "| --- | --- | --- | --- |"]
     for row, values in found.items():
         for name, value in values.items():
-            before = baseline[row][name] if baseline else "none"
-            lines.append(f"| {row} | {name} | {value} | {before} |")
+            lines.append(f"| {row} | {name} | {value} | {baseline[row][name]} |")
     return "\n".join(lines) + "\n"
 
 
@@ -93,10 +91,6 @@ def judge(records_directory: Path, baseline: Path, proposed: Path) -> tuple[list
     source = f"commit {os.environ.get('GITHUB_SHA')}, run {os.environ.get('GITHUB_RUN_ID')}"
     proposal = {"format": BASELINE_FORMAT, "source": source, "rows": found}
     proposed.write_text(json.dumps(proposal, indent=2) + "\n", encoding="utf-8")
-    if not baseline.exists():
-        report = f"No baseline is checked in at {baseline}: rises were NOT checked.\n"
-        print(f"::warning::{report.strip()}")
-        return [], report + table(found, None)
     before = baseline_rows(baseline)
     return rises(found, before), table(found, before)
 

@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::driver::{CeremonyDriver, Step, StepEnv};
 use pos_owner_bridge::ceremony::plan::{CeremonyPlan, StoredGet, Verified};
+use pos_owner_bridge::ceremony::timing::RELEASE_WINDOW;
+use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::fake::signer::FIXTURE_COSE_KEY;
-use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, SystemClock};
+use pos_owner_bridge::{BridgeError, CleanupStore, LifecycleCode, MonotonicClock, SystemClock};
 use pos_owner_bridge_codec::{
     CeremonyId, CeremonyKind, CoseEs256PublicKey, OwnerUserHandle, PrfInput, WebAuthnChallenge,
 };
@@ -234,7 +236,7 @@ fn run_ceremony(
             loop {
                 trace.update("active", surface, &driver, loopback);
                 let step_started = timing.band(receipt.is_some()).enter_step();
-                let step = driver.step(&mut env(surface, loopback, store));
+                let step = driver.step(&mut env(surface, loopback, store, &SystemClock));
                 timing.band(receipt.is_some()).return_step(step_started);
                 if receipt.is_none() {
                     if let Some(observed) = driver.first_receipt_at() {
@@ -286,6 +288,7 @@ fn run_ceremony(
         store,
         driver,
         result,
+        &SystemClock,
         |surface, driver, loopback| trace.update("quarantine", surface, driver, loopback),
     );
     surface.report_readiness_timing();
@@ -347,10 +350,11 @@ pub(super) fn env<'a>(
     surface: &'a mut Surface,
     loopback: &'a mut SharedLoopback,
     store: &'a mut WindowsCleanupStore,
+    clock: &'a dyn MonotonicClock,
 ) -> StepEnv<'a> {
     StepEnv {
         surface,
-        clock: &SystemClock,
+        clock,
         loopback,
         store,
     }
@@ -360,19 +364,64 @@ pub(super) const fn step_done(step: &Step) -> bool {
     matches!(step, Step::Done)
 }
 
+/// Cancels a driver that runs on system time.
 pub(super) fn cancel_driver(
     driver: &mut CeremonyDriver,
     surface: &mut Surface,
     loopback: &mut SharedLoopback,
     store: &mut WindowsCleanupStore,
 ) -> Result<Verified, BridgeError> {
+    // System time moves while the driver waits, so nothing else has to.
+    cancel_on(driver, surface, loopback, store, &SystemClock, || {})
+}
+
+/// Cancels a driver on its own clock. `waited` runs after each pump, so a
+/// clock that does not move by itself can let the driver's windows end.
+pub(super) fn cancel_on(
+    driver: &mut CeremonyDriver,
+    surface: &mut Surface,
+    loopback: &mut SharedLoopback,
+    store: &mut WindowsCleanupStore,
+    clock: &dyn MonotonicClock,
+    mut waited: impl FnMut(),
+) -> Result<Verified, BridgeError> {
     surface.controller_lost();
     loop {
-        match driver.step(&mut env(surface, loopback, store)) {
+        match driver.step(&mut env(surface, loopback, store, clock)) {
             Step::Finished(result) => return result,
             Step::Done => return Err(BridgeError::Lifecycle(LifecycleCode::ControllerLost)),
-            Step::Pending => pump_retaining(surface),
+            Step::Pending => {
+                pump_retaining(surface);
+                waited();
+            }
         }
+    }
+}
+
+/// The wait hook for cancelling a driver on a stepped clock. Only its window
+/// releases a silent page, so the clock follows `system` time until that window
+/// has passed and then holds: the browser's exit ends the exit wait, however slow
+/// it is. From `guard` on it moves again, so a stuck cancel ends in the driver's
+/// own quarantine. The release must start by the first wait, as `cancel_on`
+/// starts it in its first step.
+pub(super) fn release_then_hold<'a>(
+    clock: &'a FakeClock,
+    guard: Instant,
+    mut system: impl FnMut() -> Instant + 'a,
+) -> impl FnMut() + 'a {
+    let mut last = system();
+    let mut release = RELEASE_WINDOW;
+    move || {
+        let now = system();
+        let passed = now.saturating_duration_since(last);
+        last = now;
+        let step = if now < guard {
+            passed.min(release)
+        } else {
+            passed
+        };
+        release = release.saturating_sub(step);
+        clock.advance(step);
     }
 }
 
@@ -409,17 +458,21 @@ pub(super) fn pump_retaining(surface: &Surface) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Write as _;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Instant;
 
+    use pos_owner_bridge::ceremony::timing::{EXIT_WINDOW, RELEASE_WINDOW};
     use pos_owner_bridge::fake::clock::FakeClock;
     use pos_owner_bridge::listener::FixtureProfile;
-    use pos_owner_bridge::{CleanupStore, SystemClock};
+    use pos_owner_bridge::{CleanupStore, MonotonicClock, SystemClock};
     use pos_owner_bridge_codec::CeremonyId;
 
-    use super::{run_ceremony, Foreground, SharedLoopback, Surface, WindowsCleanupStore};
+    use super::{
+        release_then_hold, run_ceremony, Foreground, SharedLoopback, Surface, WindowsCleanupStore,
+    };
     use crate::adapter::native_tests::FixtureRoot;
     use crate::adapter::surface::tests::native::{Creation, Factory};
     use crate::adapter::surface::tests::Runtime;
@@ -449,6 +502,31 @@ mod tests {
     impl NativeFactory for QuitTwiceFactory {
         fn session(&self) -> crate::NativeResult<Box<dyn crate::NativeOperations>> {
             self.native.session()
+        }
+    }
+
+    #[test]
+    fn a_cancel_clock_holds_after_the_release_window_until_the_hang_guard() {
+        let clock = FakeClock::start();
+        let started = clock.now();
+        let start = Instant::now();
+        let guard = start + std::time::Duration::from_mins(5);
+        let system = Cell::new(start);
+        let mut waited = release_then_hold(&clock, guard, || system.get());
+        let half = RELEASE_WINDOW / 2;
+        let held = RELEASE_WINDOW + std::time::Duration::from_mins(4);
+        for (read, moved) in [
+            (start + half, half),
+            (start + RELEASE_WINDOW * 3, RELEASE_WINDOW),
+            // A minute of system time passes while the clock holds still.
+            (start + std::time::Duration::from_mins(1), RELEASE_WINDOW),
+            // From the guard on the clock follows system time again.
+            (guard, held),
+            (guard + EXIT_WINDOW, held + EXIT_WINDOW),
+        ] {
+            system.set(read);
+            waited();
+            assert_eq!(clock.now(), started + moved);
         }
     }
 

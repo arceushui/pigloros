@@ -10,6 +10,9 @@ use super::{assets::Response, fixture_assets};
 pub enum FixtureProfile {
     /// Valid receipt and abort through real SDK buffers, pending credentials.
     Pending,
+    /// Spin in the document script, so the navigation commits and never finishes
+    /// loading. Adversarial fault scheduling; never part of normal G3 delivery.
+    HeldLoad,
     /// Attempt one popup, which the real handler must mark handled.
     Popup,
     /// Attempt a popup only after the shared protocol receives a valid pair.
@@ -39,10 +42,12 @@ pub enum FixtureProfile {
     /// Fixed public test-key assertion for the native Get plan, resolved after 100 ms.
     /// Exercises successful protocol completion; no real authenticator is used.
     SuccessfulGet,
-    /// The same assertion, with a declared 2.5 s page stall after `READY`.
-    /// Exercises release expiry and host zeroization of a nonzero reply.
+    /// The same assertion, with the page held after `READY` until the host wipes
+    /// the reply. The held page marks the reply header once it reads the release
+    /// request. Exercises release expiry and host zeroization of a nonzero reply.
     SuccessfulGetReleaseDelay,
-    /// Hold the getter for 1.5 s after the core enters `WRITING`, before encoding.
+    /// Hold the getter after the core enters `WRITING`, before encoding, until
+    /// the host moves the state on.
     /// Adversarial fault scheduling; never part of normal G3 delivery.
     SuccessfulGetWritingDelay,
     /// Retain real SDK events until teardown, exercising all real EMPTY retries.
@@ -50,26 +55,70 @@ pub enum FixtureProfile {
     WithheldDelivery,
 }
 
+/// Each variant's sealed response, in declaration order.
+const RESPONSES: [(FixtureProfile, &Response); FixtureProfile::WithheldDelivery as usize + 1] = [
+    (FixtureProfile::Pending, &fixture_assets::PENDING),
+    (FixtureProfile::HeldLoad, &fixture_assets::HELD_LOAD),
+    (FixtureProfile::Popup, &fixture_assets::POPUP),
+    (FixtureProfile::PopupReceipt, &fixture_assets::POPUP_RECEIPT),
+    (FixtureProfile::Permission, &fixture_assets::PERMISSION),
+    (FixtureProfile::External, &fixture_assets::EXTERNAL),
+    (FixtureProfile::Navigation, &fixture_assets::NAVIGATION),
+    (FixtureProfile::Download, &fixture_assets::DOWNLOAD),
+    (
+        FixtureProfile::Authentication,
+        &fixture_assets::AUTHENTICATION,
+    ),
+    (
+        FixtureProfile::ReadOnlyWrite,
+        &fixture_assets::READONLY_WRITE,
+    ),
+    (
+        FixtureProfile::ReadOnlyControl,
+        &fixture_assets::READONLY_CONTROL,
+    ),
+    (
+        FixtureProfile::DuplicateRequest,
+        &fixture_assets::DUPLICATE_REQUEST,
+    ),
+    (
+        FixtureProfile::InterleavedPair,
+        &fixture_assets::INTERLEAVED_PAIR,
+    ),
+    (
+        FixtureProfile::DelayedDelivery,
+        &fixture_assets::DELAYED_DELIVERY,
+    ),
+    (
+        FixtureProfile::SuccessfulGet,
+        &fixture_assets::SUCCESSFUL_GET,
+    ),
+    (
+        FixtureProfile::SuccessfulGetReleaseDelay,
+        &fixture_assets::SUCCESSFUL_GET_RELEASE_DELAY,
+    ),
+    (
+        FixtureProfile::SuccessfulGetWritingDelay,
+        &fixture_assets::SUCCESSFUL_GET_WRITING_DELAY,
+    ),
+    (
+        FixtureProfile::WithheldDelivery,
+        &fixture_assets::WITHHELD_DELIVERY,
+    ),
+];
+
+// `response` indexes by variant, so row `i` must hold the variant with
+// discriminant `i`.
+const _: () = {
+    let mut rows: &[(FixtureProfile, &Response)] = &RESPONSES;
+    while let [rest @ .., last] = rows {
+        assert!(last.0 as usize == rest.len());
+        rows = rest;
+    }
+};
+
 impl FixtureProfile {
     pub(super) const fn response(self) -> &'static Response {
-        match self {
-            Self::Pending => &fixture_assets::PENDING,
-            Self::Popup => &fixture_assets::POPUP,
-            Self::PopupReceipt => &fixture_assets::POPUP_RECEIPT,
-            Self::Permission => &fixture_assets::PERMISSION,
-            Self::External => &fixture_assets::EXTERNAL,
-            Self::Navigation => &fixture_assets::NAVIGATION,
-            Self::Download => &fixture_assets::DOWNLOAD,
-            Self::Authentication => &fixture_assets::AUTHENTICATION,
-            Self::ReadOnlyWrite => &fixture_assets::READONLY_WRITE,
-            Self::ReadOnlyControl => &fixture_assets::READONLY_CONTROL,
-            Self::DuplicateRequest => &fixture_assets::DUPLICATE_REQUEST,
-            Self::InterleavedPair => &fixture_assets::INTERLEAVED_PAIR,
-            Self::DelayedDelivery => &fixture_assets::DELAYED_DELIVERY,
-            Self::SuccessfulGet => &fixture_assets::SUCCESSFUL_GET,
-            Self::SuccessfulGetReleaseDelay => &fixture_assets::SUCCESSFUL_GET_RELEASE_DELAY,
-            Self::SuccessfulGetWritingDelay => &fixture_assets::SUCCESSFUL_GET_WRITING_DELAY,
-            Self::WithheldDelivery => &fixture_assets::WITHHELD_DELIVERY,
-        }
+        RESPONSES[self as usize].1
     }
 }

@@ -2,8 +2,8 @@
 # values or a large rise early. It is never a required check. Its values choose no
 # ceiling and are no release evidence: the official runs are on the release VMs.
 #
-# The Gateway it builds trusts only keys made in the job, and nothing but the run
-# records leaves the job.
+# The Gateway it builds trusts only keys made in the job. No key, table or build
+# leaves the job; only the run records, a proposed baseline, the log and the summary do.
 name: epf1-budgets
 
 on:

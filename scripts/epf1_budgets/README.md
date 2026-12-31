@@ -89,8 +89,7 @@ through a `systemd-creds` shim on that run's `PATH`; the scripts and real hosts 
 `scripts/check_epf1_budget_runs.py` fails the run on a failed or missing run, on values that must
 be equal and differ, and on a value more than 25 percent above `ci-baseline.json`. To set or move
 the baseline, take `proposed-baseline.json` from a run's `epf1-budget-records` artifact, review it
-and check it in here as `ci-baseline.json`. Until that file exists, a run says that no rise was
-checked.
+and check it in here as `ci-baseline.json`. A run without that file fails.
 
 These values set no ceiling and are no release evidence: the official runs are on the release VMs.
 The release table is made by a [separate command](../../apps/piglor-gateway/README.md#making-the-release-input),
