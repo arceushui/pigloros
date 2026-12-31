@@ -1993,7 +1993,7 @@ mod tests {
     };
     use piglor_ledger::LedgerView;
     use pos_core::{
-        AuthorityViewV1, CapabilityRevocationV1, ErasureRecoveryLimitsV1, Event, Kind, SeqRange,
+        CapabilityRevocationV1, ErasureRecoveryLimitsV1, Event, Kind, SeqRange,
         EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
