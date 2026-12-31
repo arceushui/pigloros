@@ -700,3 +700,73 @@ fn compatibility_window_uses_semantic_version_precedence() -> TestResult {
     }
     Ok(())
 }
+
+/// The `architecture_rules` entry for the `MEE1` digest of 32 `0xab` bytes.
+fn environment_rule(digit_pair: &str) -> String {
+    format!("model-execution-environment-v1:{}", digit_pair.repeat(32))
+}
+
+fn draft_profile_with_rules(rules: &[String]) -> TestResult<ExecutionProfileV1> {
+    let mut profile = ExecutionProfileV1::from_canonical_cbor(&draft_profile_bytes()?)?;
+    profile.architecture_rules.extend_from_slice(rules);
+    profile.profile_digest = profile.digest();
+    Ok(profile)
+}
+
+#[test]
+fn a_deterministic_profile_admits_only_a_named_model_environment() -> TestResult {
+    let unnamed = draft_profile_with_rules(&[])?;
+    assert!(!unnamed.admits_model_environment_v1(Some([0xab; 32])));
+    assert!(!unnamed.admits_model_environment_v1(None));
+
+    let named = draft_profile_with_rules(&[environment_rule("ab"), environment_rule("cd")])?;
+    named.validate()?;
+    assert!(named.admits_model_environment_v1(Some([0xab; 32])));
+    assert!(named.admits_model_environment_v1(Some([0xcd; 32])));
+    assert!(!named.admits_model_environment_v1(Some([0xef; 32])));
+    assert!(!named.admits_model_environment_v1(None));
+
+    let upper_case = draft_profile_with_rules(&[environment_rule("AB")])?;
+    assert!(!upper_case.admits_model_environment_v1(Some([0xab; 32])));
+    Ok(())
+}
+
+#[test]
+fn only_a_deterministic_profile_holds_a_model_to_its_environment() -> TestResult {
+    let mut profile = draft_profile_with_rules(&[])?;
+    "deterministic-air-gapped-v1".clone_into(&mut profile.profile_id);
+    assert!(!profile.admits_model_environment_v1(Some([0xab; 32])));
+    for profile_id in ["live-local-v1", "recorded-local-v1", "replay-v1"] {
+        profile_id.clone_into(&mut profile.profile_id);
+        assert!(profile.admits_model_environment_v1(Some([0xab; 32])));
+        assert!(profile.admits_model_environment_v1(None));
+    }
+    Ok(())
+}
+
+#[test]
+fn model_environment_rules_are_in_ascending_byte_order() -> TestResult {
+    let descending = draft_profile_with_rules(&[
+        environment_rule("cd"),
+        "z-other-rule".to_owned(),
+        environment_rule("ab"),
+    ])?;
+    assert_eq!(
+        descending.validate(),
+        Err(ExecutionProfileContractErrorV1::NonCanonicalOrder)
+    );
+
+    // The other rules keep their own order around the environments.
+    let ascending = draft_profile_with_rules(&[
+        "z-other-rule".to_owned(),
+        environment_rule("ab"),
+        "a-other-rule".to_owned(),
+        environment_rule("cd"),
+    ])?;
+    let encoded = ascending.to_canonical_cbor()?;
+    assert_eq!(
+        ExecutionProfileV1::from_canonical_cbor(&encoded)?,
+        ascending
+    );
+    Ok(())
+}

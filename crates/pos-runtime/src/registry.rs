@@ -42,11 +42,11 @@ use crate::output_admission::OutputPolicySourceV1;
 use crate::{
     composition::{
         AdmittedCompositionV1, AdmittedManifestPolicySourceV1, DomainImplementationKindV1,
-        ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1, PluginAvailabilityV1,
-        PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1, PluginIsolationV1,
-        PluginPinFieldV1, PluginPinV1, PluginRegistrationV1, RegisteredEventSchema,
-        RegisteredPlugin, RequiredPluginCompositionV1, RequiredPluginV1,
-        ResolvedPluginCompositionV1, ResolvedPluginV1,
+        ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1, ModelClosureV1,
+        PluginAvailabilityV1, PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1,
+        PluginIsolationV1, PluginPinFieldV1, PluginPinV1, PluginRegistrationV1,
+        RegisteredEventSchema, RegisteredModel, RegisteredPlugin, RequiredPluginCompositionV1,
+        RequiredPluginV1, ResolvedPluginCompositionV1, ResolvedPluginV1,
     },
     counterfactual::declared_observation::DeclaredDriverObservationV1,
     driver::{
@@ -1395,15 +1395,16 @@ impl PassState {
 /// One Driver's Event-observation declarations, captured once at
 /// registration (ADR-021 Revision 4 Decision 1).
 ///
-/// The host reads only this snapshot for Event delivery, consent filtering
-/// and the Event cursor rule. A later change in the Driver's answers has no
-/// effect and never fails a pass. An entry without a Driver holds the empty
-/// default.
+/// The host reads only this snapshot for Event delivery, consent filtering,
+/// the Event cursor rule and, for its model closure, the composition's models.
+/// A later change in the Driver's answers has no effect and never fails a pass.
+/// An entry without a Driver holds the empty default.
 #[derive(Default)]
 struct DriverEventObservation {
     event_subscriptions: Vec<Kind>,
     verified_prefix_required: bool,
     intervention_targets: Vec<InterventionTargetV1>,
+    model_closure: Option<ModelClosureV1>,
 }
 
 impl DriverEventObservation {
@@ -1422,6 +1423,7 @@ impl DriverEventObservation {
             event_subscriptions: driver.event_subscriptions().to_vec(),
             verified_prefix_required: driver.requires_verified_event_prefix(),
             intervention_targets: driver.intervention_targets(),
+            model_closure: driver.model_closure(),
         };
         observation
             .cursor_subscription_to_consent_sensitive_type()
@@ -2220,7 +2222,23 @@ impl PluginRegistry {
             .collect();
         schemas.sort_unstable_by(|left, right| left.event_type.cmp(&right.event_type));
 
-        PluginComposition { plugins, schemas }
+        let models = self
+            .plugins
+            .iter()
+            .filter_map(|(id, entry)| {
+                let closure = entry.event_observation.model_closure;
+                closure.map(|closure| RegisteredModel {
+                    plugin_id: *id,
+                    closure,
+                })
+            })
+            .collect();
+
+        PluginComposition {
+            plugins,
+            schemas,
+            models,
+        }
     }
 
     /// The `EPF1` digest of each Plugin, in Plugin order.
@@ -8354,6 +8372,7 @@ mod tests {
                     event_subscriptions: subscriptions,
                     verified_prefix_required: false,
                     intervention_targets: Vec::new(),
+                    model_closure: None,
                 },
                 pass_state: PassState::new(owner_id),
                 chain: StepChainV1::Lookup,

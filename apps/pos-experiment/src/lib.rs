@@ -231,14 +231,21 @@ fn hosted_open_error(error: LocalErasureOpenErrorV1) -> ExperimentError {
     }
 }
 
-// Pins do not cover `EPF1`, so a fork compares the execution profiles too.
+// Pins do not cover `EPF1`, so a fork compares the execution profiles too. A live fork only reports
+// where a model runs, so it compares each model's configuration digest and not its environment.
 fn fork_composition(
     registry: &PluginRegistry,
 ) -> (
     pos_runtime::PluginComposition,
     Vec<(pos_core::ids::PluginId, Option<Hash>)>,
+    Vec<(pos_core::ids::PluginId, Hash)>,
 ) {
-    (registry.composition(), registry.execution_profile_digests())
+    let mut composition = registry.composition();
+    let models = std::mem::take(&mut composition.models)
+        .into_iter()
+        .map(|model| (model.plugin_id, model.closure.configuration_digest()))
+        .collect();
+    (composition, registry.execution_profile_digests(), models)
 }
 
 fn bind_fork_registry_erasure_gate(

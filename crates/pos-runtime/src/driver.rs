@@ -16,6 +16,8 @@ use pos_core::{
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::composition::ModelClosureV1;
+
 /// One host-validated Timeline interval in recovery evidence.
 ///
 /// The interval owns source Events through `through`, inclusively. It conveys
@@ -807,6 +809,14 @@ pub trait Driver: Send + Sync {
     /// [`crate::PluginCompositionErrorV1::InvalidInterventionTargets`].
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
         vec![]
+    }
+
+    /// The model this Driver calls, if it is a model provider (default none).
+    ///
+    /// The host reads this answer once, at registration, and reports it in
+    /// [`crate::PluginComposition::models`].
+    fn model_closure(&self) -> Option<ModelClosureV1> {
+        None
     }
 
     /// Projection states this driver observes (default empty).

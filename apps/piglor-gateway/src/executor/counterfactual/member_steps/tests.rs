@@ -233,6 +233,7 @@ impl Lab {
             admission,
             installed: composition(None),
             built: composition(None),
+            models_admitted: true,
         };
         let timelines = RwLock::default();
         let host = &mut fixture.sources.host;

@@ -13,6 +13,8 @@ mod erasure_conformance;
 mod factual_counterfactual_end_to_end;
 #[cfg(feature = "test-support")]
 mod fork_artifacts;
+#[cfg(feature = "test-support")]
+mod model_fork_public;
 mod non_interference_air_gapped;
 #[cfg(feature = "test-support")]
 mod non_interference_evidence;
