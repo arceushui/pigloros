@@ -925,9 +925,9 @@ async fn a_consent_grant_revoked_after_the_last_build_step_refuses_create_export
         .ok_or("the host assigned the key")
         .must();
     let gateway = gateway.with_installed_profiles_for_test(Arc::new(Replayable));
-    let pauses = Arc::new(AtomicUsize::new(0));
+    let pause_count = Arc::new(AtomicUsize::new(0));
     // One pause before the only build step, one before the only fold step.
-    let paused = revoking_consent_grant(&gateway, 2, &pauses);
+    let paused = revoking_consent_grant(&gateway, 2, &pause_count);
     let refused = paused
         .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
         .await;
@@ -941,7 +941,7 @@ async fn a_consent_grant_revoked_after_the_last_build_step_refuses_create_export
         ),
         "{refused:?}"
     );
-    assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    assert_eq!(pause_count.load(Ordering::SeqCst), 2);
     assert!(!exports_recorded(&gateway).await);
     drop(paused);
     gateway.shutdown().await.must();
