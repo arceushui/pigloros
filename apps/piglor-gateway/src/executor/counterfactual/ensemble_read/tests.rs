@@ -152,6 +152,23 @@ async fn a_frozen_timeline_stops_a_chunk_read() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+fn a_chunk_holds_fifty_one_events_and_ends_at_the_head() {
+    assert_eq!(chunk_end(1, 100), 51);
+    assert_eq!(chunk_end(52, 200), 102);
+    assert_eq!(chunk_end(52, 100), 100);
+}
+
+#[test]
+fn a_fork_has_one_recomputed_tick_when_it_committed_its_first() {
+    let first = (11, Seq::from_u64(4));
+    let single = ForkTicksV1::of(Seq::from_u64(9), 2, first, Some(11));
+    assert!(single.single);
+    assert_eq!((single.head.as_u64(), single.cut), (9, 2));
+    assert_eq!(single.first_tick_head, 4);
+    assert!(!ForkTicksV1::of(Seq::from_u64(9), 2, first, Some(12)).single);
+}
+
+#[test]
 fn a_value_is_stored_in_millionths_or_as_out_of_range() {
     assert_eq!(measured_value(1.5, 3, 2), micro(1_500_000, 3, true));
     assert_eq!(measured_value(1.5, 2, 2), micro(1_500_000, 2, false));

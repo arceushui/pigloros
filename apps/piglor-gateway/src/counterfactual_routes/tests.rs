@@ -1665,3 +1665,17 @@ async fn a_fork_owner_without_the_submit_grant_sees_withheld_values() -> TestRes
     drop(forking);
     Ok(())
 }
+
+#[test]
+fn a_measure_read_of_an_erased_parent_is_not_found() {
+    let erased = GatewayError::Store(CoreError::ErasureAccessFrozen);
+    assert!(matches!(
+        measure_read_refusal(erased),
+        CounterfactualErrorV1::NotFound
+    ));
+    let stale = GatewayError::Store(CoreError::ModeBindingStale);
+    assert!(matches!(
+        measure_read_refusal(stale),
+        CounterfactualErrorV1::Gateway(_)
+    ));
+}

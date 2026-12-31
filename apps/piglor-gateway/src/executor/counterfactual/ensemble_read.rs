@@ -24,14 +24,12 @@ use super::{
 };
 use crate::{
     executor::StoreExecutorError,
-    projection::{fold_chunks, ProjectionBudgetsV1},
+    projection::{fold_chunks, ProjectionBudgetsV1, MAX_EVENT_BYTES},
     Gateway, GatewayError, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES, MAX_FORK_DEPTH,
 };
 
 /// The most Events one chunk holds.
 const CHUNK_EVENTS: u64 = 51;
-/// The most payload and type bytes one stored Event holds.
-const EVENT_BYTES: usize = MAX_EVENT_PAYLOAD_BYTES + MAX_EVENT_TYPE_BYTES;
 /// The most time one chunk takes.
 const CHUNK_MICROS: u64 = 4_000_000;
 /// The most repeats of one chunk in one pass.
@@ -110,6 +108,29 @@ struct ForkTicksV1 {
     first_tick_head: u64,
     /// Whether the first recomputed Tick is the horizon Tick.
     single: bool,
+}
+
+impl ForkTicksV1 {
+    /// The ticks of a Fork from its first recomputed Tick and that Tick's
+    /// last Event.
+    fn of(
+        head: Seq,
+        cut: u64,
+        (first_tick, first_tick_head): (u64, Seq),
+        committed_through_tick: Option<u64>,
+    ) -> Self {
+        Self {
+            head,
+            cut,
+            first_tick_head: first_tick_head.as_u64(),
+            single: committed_through_tick == Some(first_tick),
+        }
+    }
+}
+
+/// The last Event of the chunk from `from`, at most the head.
+fn chunk_end(from: u64, head: u64) -> u64 {
+    head.min(from + (CHUNK_EVENTS - 1))
 }
 
 /// The fold of one member's chunks.
@@ -287,7 +308,7 @@ impl Gateway {
             MAX_EVENT_TYPE_BYTES,
             MAX_FORK_DEPTH,
             events,
-            events.saturating_mul(EVENT_BYTES),
+            events.saturating_mul(MAX_EVENT_BYTES),
             CHUNK_MICROS,
         );
         let mut repeats = 0;
@@ -333,11 +354,9 @@ impl Gateway {
             }
         };
         head.zip(receipt)
-            .map(|((head, _), receipt)| ForkTicksV1 {
-                head,
-                cut,
-                first_tick_head: receipt.first_tick_head().as_u64(),
-                single: result.committed_through_tick == Some(receipt.first_tick()),
+            .map(|((head, _), receipt)| {
+                let first = (receipt.first_tick(), receipt.first_tick_head());
+                ForkTicksV1::of(head, cut, first, result.committed_through_tick)
             })
             .ok_or(ReadStopV1::Inconsistent)
     }
@@ -362,7 +381,7 @@ impl Gateway {
         let head = ticks.head.as_u64();
         let mut from = 1;
         while from <= head {
-            let to = head.min(from + (CHUNK_EVENTS - 1));
+            let to = chunk_end(from, head);
             let range = SeqRange {
                 from: Seq::from_u64(from),
                 to: Some(Seq::from_u64(to)),

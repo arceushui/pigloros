@@ -37,7 +37,7 @@ pub fn measure_micro_v1(value: f32) -> Result<i64, MeasureErrorV1> {
     let bits = value.to_bits();
     let exponent = (bits >> 23) & 0xff;
     let mantissa = bits & 0x007f_ffff;
-    let significand = mantissa | u32::from(exponent != 0) << 23;
+    let significand = mantissa + (u32::from(exponent != 0) << 23);
     // The value is `significand * 2^(exponent - 150)`.
     let biased = exponent.max(1);
     let product = u128::from(u64::from(significand) * MICRO);

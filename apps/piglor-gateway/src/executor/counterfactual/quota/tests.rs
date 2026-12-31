@@ -381,6 +381,18 @@ fn the_actor_root_must_hold_the_request_and_every_unwritten_result() {
 }
 
 #[test]
+fn a_single_fork_claim_keeps_no_room_for_an_ensemble_result() {
+    let mut admitted = CounterfactualQuotaV1::new(SMALL);
+    admit(&mut admitted, CLAIM, 1, Instant::now());
+    let mut restored = CounterfactualQuotaV1::new(SMALL);
+    restored.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], false);
+    for ledger in [admitted, restored] {
+        assert_eq!(actor_root(&ledger, 1, 3), Ok(()));
+        assert_eq!(actor_root(&ledger, 1, 2), Err(QuotaRefusalV1::ActorRoot));
+    }
+}
+
+#[test]
 fn a_written_result_lowers_the_actor_reservation() {
     let mut ledger = CounterfactualQuotaV1::new(SMALL);
     admit(&mut ledger, CLAIM, 2, Instant::now());

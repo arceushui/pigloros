@@ -43,7 +43,7 @@ use crate::{
         records::{ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1},
         worker::ConsentStopV1,
     },
-    projection::ProjectionBudgetsV1,
+    projection::{ProjectionBudgetsV1, MAX_PROJECTION_CHUNK_EVENTS},
     Gateway, GatewayAuthorization, GatewayError, GatewayOperationPermitV1,
 };
 
@@ -712,7 +712,7 @@ impl Gateway {
         let budgets = ProjectionBudgetsV1 {
             bytes: usize::MAX,
             time: self.counterfactual.measure_time,
-            ..ProjectionBudgetsV1::default()
+            chunk_events: MAX_PROJECTION_CHUNK_EVENTS,
         };
         let unobserved = self
             .unobserved_measure(

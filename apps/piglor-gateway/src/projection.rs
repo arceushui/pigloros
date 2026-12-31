@@ -43,7 +43,7 @@ pub(crate) const MAX_PROJECTION_FOLD_TIME: Duration =
 /// The most Events one chunk of the prefix holds.
 pub(crate) const MAX_PROJECTION_CHUNK_EVENTS: usize = 1_000;
 /// The most payload and type bytes one stored Event holds.
-const MAX_EVENT_BYTES: usize = MAX_EVENT_PAYLOAD_BYTES + MAX_EVENT_TYPE_BYTES;
+pub(crate) const MAX_EVENT_BYTES: usize = MAX_EVENT_PAYLOAD_BYTES + MAX_EVENT_TYPE_BYTES;
 
 /// The budgets of one fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
