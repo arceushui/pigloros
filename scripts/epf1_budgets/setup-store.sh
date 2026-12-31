@@ -20,7 +20,7 @@ die() {
 }
 
 encrypt() { # credential-name plaintext-file
-  systemd-creds encrypt --name="$1" --with-key=host+tpm2 "$2" "${CREDSTORE}/$1.cred"
+  systemd-creds encrypt --name="$1" --with-key=host+tpm2 --tpm2-pcrs= "$2" "${CREDSTORE}/$1.cred"
 }
 
 principal() {

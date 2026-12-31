@@ -552,8 +552,9 @@ table's anchor. It then registers, under that profile:
 
 Both are configured with the recorded [world bodies](#world-bodies). A refusal never stops `serve`:
 everything else is served as before, and standard error says whether registration is active and
-whether a World catalogue is composed, with the cause. An Air-Gapped Gateway registers nothing yet,
-because no startup check verifies the bundle closure its live profile needs.
+whether a World catalogue is composed, with the cause. An Air-Gapped Gateway installs its live
+profile only when the release table's Air-Gapped profiles name the manifest digest of the
+`--bundle` closure.
 
 Each fresh request under the registration reads the current TPS1, so any refusal of the live row
 stops it without a restart: a revocation, an expired TPS1, a dropped signing root or profile
