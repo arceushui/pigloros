@@ -1029,7 +1029,10 @@ impl MemoryCommunityDomainV1 {
 ///
 /// Without this a Timeline past the caps would be bound, could open no other
 /// segment and would be refused every later Tick.
-fn check_history_capacity(history: CommunitySharedCountsV1, members: u64) -> Result<(), Error> {
+const fn check_history_capacity(
+    history: CommunitySharedCountsV1,
+    members: u64,
+) -> Result<(), Error> {
     let [nodes, edges, inputs] = COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1;
     let added = 2 * members;
     let fits = history.nodes.saturating_add(added) <= nodes

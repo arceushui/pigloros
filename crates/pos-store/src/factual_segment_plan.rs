@@ -127,6 +127,15 @@ fn fold_binding(row: Option<FoldHeadRowV1>) -> SegmentFoldBindingV1 {
     )
 }
 
+/// Whether a full segment is closed by the next Tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SegmentRolloverV1 {
+    #[default]
+    Active,
+    /// The host turned rollover off.
+    Off,
+}
+
 /// The boundary that closes `open`, whose Ticks are `first` to `last`.
 fn boundary_of(
     timeline: TimelineId,

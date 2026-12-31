@@ -138,7 +138,7 @@ mod classified;
 mod dependency;
 pub(super) mod sealed;
 
-pub(super) use dependency::DependencyRowsV1;
+pub(super) use dependency::DependencyPrefixesV1;
 
 /// Test-only fault injected at the staged head, after staging and before
 /// installing anything.
@@ -708,7 +708,7 @@ impl MemoryStore {
     /// generation as a floor that no port read can reach, and the committed
     /// dependency prefix of a deleted parent Timeline.
     pub(super) fn purge_counterfactual_state(&mut self, timeline: TimelineId) {
-        self.dependency_prefixes.remove(&timeline);
+        self.dependency_prefixes.sets.remove(&timeline);
         if let Some(state) = self.counterfactual_forks.remove(&timeline) {
             self.counterfactual_generation_floors
                 .insert(timeline, state.generation);

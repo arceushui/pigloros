@@ -356,6 +356,9 @@ fn without_rollover_the_open_segment_is_the_bound<B: Segmented>() {
     let declaration = human_in(&third, model.binding());
     commit_in(&mut backend, &mut model, &third, declaration);
 
+    // One more node is past the segment's cap itself.
+    let room = MAX_RECORDED_DEPENDENCY_NODES_V1 - FULL_NODES;
+    backend.add_nodes(fixture.timeline, room);
     let fourth = next(&third, 3);
     let declaration = human_in(&fourth, model.binding());
     assert_refused(

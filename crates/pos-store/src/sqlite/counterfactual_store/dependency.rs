@@ -237,7 +237,8 @@ use crate::edge_blocks::{
     edge_blocks, edge_spans, gather_edges, node_edges, EdgeBlockNameV1, EdgeSpanV1, LastBlockV1,
 };
 use crate::factual_segment_plan::{
-    next_segment, FoldHeadRowV1, OpenSegmentV1, SegmentBoundaryV1, SegmentChainV1, SegmentInstallV1,
+    next_segment, FoldHeadRowV1, OpenSegmentV1, SegmentBoundaryV1, SegmentChainV1,
+    SegmentInstallV1, SegmentRolloverV1,
 };
 use crate::factual_tick_plan::{
     fold_cursor_of, fold_window_of, plan_tick, FactualInstallV1, FoldEntryV1, PlannedTickV1,
@@ -3437,7 +3438,7 @@ struct SqlitePrefixV1<'a> {
     /// The Timeline's ancestry, oldest first and its own set last.
     path: Vec<SegmentV1>,
     /// Whether the store opens further segments.
-    segment_rollover: bool,
+    segment_rollover: SegmentRolloverV1,
 }
 
 impl SqlitePrefixV1<'_> {
@@ -3493,7 +3494,7 @@ impl TickPrefixV1 for SqlitePrefixV1<'_> {
     /// Only the switch: no community profile is durable in this adapter, as
     /// the community domain keeps its Timelines in memory.
     fn rollover_unavailable(&self) -> Result<bool, CoreError> {
-        Ok(!self.segment_rollover)
+        Ok(self.segment_rollover == SegmentRolloverV1::Off)
     }
 
     fn fold_head_row(&self) -> Result<Option<FoldHeadRowV1>, CoreError> {
