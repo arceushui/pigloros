@@ -1574,7 +1574,7 @@ def test_owned_process_fault_authority() -> None:
         "different source": ("candidates(environment)?", "other_candidates(environment)?"),
         "indirect termination": ("TerminateProcess(handle, FAULT_EXIT)", "hidden(handle, FAULT_EXIT)"),
         "ambiguous renderer treated as absence": ("if matches.next().is_some() {\n        return Err(());", "if matches.next().is_some() {\n        return Ok(None);"),
-        "second renderer snapshot suppressed": ("select_optional(&second, COREWEBVIEW2_PROCESS_KIND_RENDERER)? != renderer", "false"),
+        "second renderer snapshot suppressed": ("if later != renderer {", "if false {"),
         "membership gate suppressed": ("select(&second, selection.kind)? != selection.pid", "false"),
         "fault call evidence suppressed": ("authority.record(crate::ProcessFaultMark::TerminationCall);", ""),
         "selected process evidence suppressed": ("authority.record(crate::ProcessFaultMark::Selected(target.0));", ""),

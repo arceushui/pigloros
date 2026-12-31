@@ -14,7 +14,8 @@ use pos_owner_bridge::ceremony::driver::CeremonyDriver;
 use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::listener::FixtureProfile;
 use pos_owner_bridge::{
-    BridgeError, MonotonicClock, OwnerWebSurface, ProcessIdentity, SystemClock, UnavailableCode,
+    cleanup_record_bytes, BridgeError, CleanupStore, MonotonicClock, OwnerWebSurface,
+    ProcessIdentity, SystemClock, UnavailableCode,
 };
 use pos_owner_bridge_codec::{CeremonyId, ControlState, ImagePathSha256};
 
@@ -25,8 +26,8 @@ use crate::adapter::surface::tests::native::{Creation, Factory};
 use crate::adapter::surface::tests::Runtime;
 use crate::adapter::{loopback::SharedLoopback, store::WindowsCleanupStore, surface::Surface};
 use crate::{
-    NativeEvent, NativeFactory, ProcessFaultHandle, ProcessFaultMark, ProcessFaultPhase,
-    ProcessFaultState, ProcessFaultTarget, ProcessFaultTopology,
+    NativeEvent, NativeFactory, NativeText, ProcessFaultHandle, ProcessFaultMark,
+    ProcessFaultPhase, ProcessFaultState, ProcessFaultTarget, ProcessFaultTopology,
 };
 
 const ERROR: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
@@ -900,6 +901,64 @@ fn modeled_early_renderer_observer_enforces_deadline() -> TestResult {
 }
 
 #[test]
+fn modeled_early_load_mark_requires_a_committed_navigation() -> TestResult {
+    use super::EarlyRendererPhase::{AwaitingLoad, Navigating};
+    let _port = crate::Native::fixed_port_fixture();
+    crate::Native::reset_process_failure_observations();
+    let root = FixtureRoot::new()?;
+    let (mut fixture, model) = fixture(&root)?;
+    model.preload_owners.set(true);
+    model.navigation_succeeds.set(true);
+    let selected = fixed_competing_spec(MODEL_CASE);
+    assert!(fixture.surface.open(&selected).is_pending());
+    assert!(fixture.surface.open(&selected).is_pending());
+    let Poll::Ready(Ok(browser)) = fixture.surface.open(&selected) else {
+        return Err("missing browser".into());
+    };
+    assert!(fixture.surface.navigate().is_pending());
+    // A navigating page reads no renderer: this model's read would be refused.
+    let presence = fixture.settled_early_presence(Navigating, &SystemClock);
+    assert_eq!(presence.map_err(|error| error.to_string()), Ok(None));
+    let sink = model.sink.borrow().clone().ok_or("missing sink")?;
+    let _action = sink.event(NativeEvent::Navigation {
+        uri: NativeText::fixture(crate::OWNER_URL),
+        id: 7,
+        redirected: false,
+    });
+    let record = cleanup_record_bytes(selected.ceremony_id, &selected.folder_name, &browser)?;
+    fixture.store.write_record(&record)?;
+    let driver = readiness::new_driver(CeremonyId::from_bytes([MODEL_CASE; 16]), fixture.now());
+    assert!(fixture.surface.awaiting_load_fault_ready());
+    assert_eq!(fixture.early_renderer_state(&driver, AwaitingLoad), None);
+    let _action = sink.event(NativeEvent::Content {
+        id: 7,
+        error_page: false,
+    });
+    assert_eq!(
+        fixture.early_renderer_state(&driver, AwaitingLoad),
+        Some(ProcessFaultMark::AwaitingLoad {
+            generation: 1,
+            record_count: 1,
+        })
+    );
+    fixture.store.delete_record(&record)?;
+    fixture
+        .surface
+        .close_controller()
+        .map_err(pos_owner_bridge::SurfaceError::error)?;
+    sink.event(NativeEvent::BrowserExited {
+        pid: browser.browser_pid,
+    });
+    fixture
+        .surface
+        .finish()
+        .map_err(pos_owner_bridge::SurfaceError::error)?;
+    drop(sink);
+    fixture.retire(driver, Err(ERROR), None);
+    root.remove()
+}
+
+#[test]
 fn modeled_load_phase_absence_resamples_until_the_renderer_or_deadline() -> TestResult {
     use crate::RendererPresence::{Absent, Unique};
     let _port = crate::Native::fixed_port_fixture();
@@ -927,7 +986,7 @@ fn modeled_load_phase_absence_resamples_until_the_renderer_or_deadline() -> Test
         let result = fixture
             .settled_early_presence(super::EarlyRendererPhase::AwaitingLoad, &clock)
             .map_err(|error| error.to_string());
-        assert_eq!(result, expected.map_err(str::to_owned));
+        assert_eq!(result, expected.map(Some).map_err(str::to_owned));
         fixture
             .surface
             .close_controller()

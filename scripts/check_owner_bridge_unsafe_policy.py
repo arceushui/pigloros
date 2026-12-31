@@ -1196,7 +1196,7 @@ def _check_shim_macros(label: str, scanned: Scan, found: list[str]) -> None:
 def _reviewed_fault_code(code: str) -> bool:
     """Accept only the reviewed test-only fixed process-fault implementation."""
     normalized = re.sub(r"\s+", "", code).encode()
-    return hashlib.sha256(normalized).hexdigest() == "722cca115da91a87bb9fa980b63cf9a9da4e57cd08a3bd434fb10c03a3b735f3"
+    return hashlib.sha256(normalized).hexdigest() == "4062f4d7b7d6d53d7e97d26191c24e1bd48ed78780b916335f211e2609083d83"
 
 
 def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[str]) -> ShimScan:
@@ -1629,7 +1629,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
     relative = "src/adapter/native_tests/process_fault.rs"
     item = scans.get(relative)
     code = item[0].code if item else ""
-    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "d57ed7dbc289ab5b51d6f3529805f7695c3f4795a2c3c630522d7470bacfc056":
+    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "9e32bf8b44cd74a34c1248493066ffe0f66d3f7511ffb76db4066c1d2f6611bc":
         found.append(f"{SHIM}/{relative}: process fault fixture differs from reviewed sealed caller")
 
 
@@ -1892,8 +1892,8 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 
 
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '4c3fbf532304b21893befd3383244ffdff8e012474b7d2c7411933259b8f5e21',
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': 'ae0363b66a72109d13dd3453af80545ad6ab17c092561f9764935f954fee6b0e',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'c4ca0d7e99509e01f3b0e35eb0427f8812fd8f9ba0f43d58607b884eecd23aa4',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': '808384f7accd174e53345978b8c8c1533d2e87cabf656da929b2743044d32739',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '2bb8e05fe9629c7850ffa30c6db0a0541a24dea8daeb462b5dd5d36d3c7fa463',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': 'bc9af60f1c35ff6ca47a65d7d8ac92ed73f6b2b9395ba124b68f3fd104af5885',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/pending_creation.rs': 'a1f7b119dbb611e802f89316a1f69cf271504d7c8c722839446160f19a976f74',
@@ -1913,9 +1913,9 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bf816344fc2a8528a6e5212a8b18fee306f4de2e88934c8ef9aabd703fdc9709',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '699213b727054685c7044d533c7421e0b7a46646980466b0b609e9d8fdbed72d',
     'crates/pos-owner-bridge-windows/src/adapter/surface/controller_qualification.rs': 'fefd0b9c7ddb6f9eb0c8b67c74d4c4d8bf6090c7cb5c79484505e7af767806f8',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '302d6e2ad43eee91610dff12e6b0ab8c741e1e686c86630fb1bb4f1032b140df',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '9aa8cc301c7529bb771e68b9d7f083b181e05e8082b224445fda4701b4c3c2b0',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': '354110b2126e4bff4d05579df0bac83f3e4253e607e0fa5bbfc8a86e6d4f53e2',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': 'c0ea655b10376fef0842092792cd1009bcd4e7a078607a74906fb53bde894d96',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '18da69dcb2112ca4905536509dcb3fef58f62d4442db60fb039b8f563be294a2',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': '88f65da283a3f613b9bdd8fae15fff7109139a2685704d8e2e385c7b96a4236c',
     'crates/pos-owner-bridge-windows/src/ffi/events/controls.rs': '8c53ef70d3d845bebd2a1d84976765e4a37beafb44ba3a0eb5359b2725c91d29',
     'crates/pos-owner-bridge-windows/src/ffi/events/mod.rs': 'cf9f1cb7a28dea1bce36c1c939bd0f901177e3f84dc0b020d450c43d2b4359e7',
     'crates/pos-owner-bridge-windows/src/ffi/events/denial.rs': '71f6f8d17899bb398948fada325cb478cd7e71e532c38ac305f83dc686a0ddf9',

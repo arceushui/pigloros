@@ -246,15 +246,14 @@ fn query_hosting_processes(
     result.take().ok_or(())?
 }
 
-/// Lifecycles with an owned view, whose renderer target is chosen among the
-/// renderers that host a frame. Reading those dispatches messages, so what was
-/// admitted before is checked again afterwards.
+/// Lifecycles whose renderer target is chosen among the renderers that host a
+/// frame. Reading those dispatches messages, so what was admitted before is
+/// checked again afterwards. `Navigating` is not one: dispatching would end it.
 const fn frame_hosted(lifecycle: crate::ProcessFaultLifecycle) -> bool {
     use crate::ProcessFaultLifecycle as Lifecycle;
     matches!(
         lifecycle,
         Lifecycle::BeforeRecord
-            | Lifecycle::Navigating
             | Lifecycle::AwaitingLoad
             | Lifecycle::Quarantined
             | Lifecycle::PostedReceipt
@@ -442,8 +441,16 @@ fn renderer_presence_from_observations(
     let second = snapshot()?;
     if select(&second, COREWEBVIEW2_PROCESS_KIND_BROWSER)? != expected.browser_pid
         || inspect(expected.browser_pid)?.ok_or(())? != (browser, browser_path)
-        || select_optional(&second, COREWEBVIEW2_PROCESS_KIND_RENDERER)? != renderer
     {
+        return Err(());
+    }
+    let later = select_optional(&second, COREWEBVIEW2_PROCESS_KIND_RENDERER)?;
+    // The process list fills asynchronously, so the second read may be the first
+    // to name a renderer. That is no renderer yet; any other change is refused.
+    if renderer.is_none() && later.is_some() {
+        return Ok(crate::RendererPresence::Absent);
+    }
+    if later != renderer {
         return Err(());
     }
     match (renderer, observed) {

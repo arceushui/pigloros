@@ -499,7 +499,7 @@ impl Surface {
     ///
     /// A listed renderer counts only if it hosts a frame: ending a frameless one
     /// raises no process failure. Reading that dispatches messages until
-    /// `deadline`, so the caller rechecks its phase.
+    /// `deadline`, so ask only in a phase that dispatching cannot end.
     #[cfg(test)]
     pub(in crate::adapter) fn early_renderer_presence(
         &self,

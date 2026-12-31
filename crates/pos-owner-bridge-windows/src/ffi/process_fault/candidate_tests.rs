@@ -223,6 +223,20 @@ fn modeled_renderer_presence_refuses_ambiguous_absent_or_foreign_renderer() {
 }
 
 #[test]
+fn modeled_renderer_listed_only_by_the_second_snapshot_is_not_yet_present() {
+    let browser = process_image();
+    let (result, calls) = modeled_presence(
+        vec![
+            Ok(vec![browser_entry()]),
+            Ok(vec![browser_entry(), renderer_entry()]),
+        ],
+        vec![(11, Ok(Some(browser.clone()))), (11, Ok(Some(browser)))],
+    );
+    assert_eq!(result, Ok(crate::RendererPresence::Absent));
+    assert_eq!(calls, ["snapshot", "browser", "snapshot", "browser"]);
+}
+
+#[test]
 fn modeled_renderer_presence_refuses_changed_second_observations() {
     let browser = process_image();
     let renderer = renderer_image();
@@ -480,6 +494,7 @@ fn candidate_refuses_failed_absent_or_changed_second_identity_and_image() {
 fn modeled_frame_hosts_are_read_only_with_an_owned_view() {
     use crate::ProcessFaultLifecycle as Lifecycle;
     for lifecycle in [
+        Lifecycle::Navigating,
         Lifecycle::AwaitingExitSuccess,
         Lifecycle::RecordlessOpening,
         Lifecycle::PendingOpening,
@@ -489,7 +504,6 @@ fn modeled_frame_hosts_are_read_only_with_an_owned_view() {
     for lifecycle in [
         Lifecycle::BeforeRecord,
         Lifecycle::AwaitingLoad,
-        Lifecycle::Navigating,
         Lifecycle::Quarantined,
         Lifecycle::PostedReceipt,
         Lifecycle::PostedEmpty,

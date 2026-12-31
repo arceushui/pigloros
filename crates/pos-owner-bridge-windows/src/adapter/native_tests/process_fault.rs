@@ -4265,7 +4265,7 @@ const EARLY_SNAPSHOT_REFUSED: &str = "renderer snapshot unavailable or ambiguous
 
 /// `WebView2` lists a renderer asynchronously, so a load-phase snapshot can
 /// precede the one that hosts the page. Only that transient absence is
-/// resampled; a navigating snapshot is classified as taken.
+/// resampled.
 fn renderer_start_pending(phase: EarlyRendererPhase, presence: crate::RendererPresence) -> bool {
     matches!(
         (phase, presence),
@@ -4310,9 +4310,14 @@ fn native_early_renderer_classification_and_faults() -> TestResult {
 }
 
 fn run_early_renderer_cases(runtime: &Path, root: &Path) {
-    for (number, phase) in [
-        (0x80, EarlyRendererPhase::Navigating),
-        (0x82, EarlyRendererPhase::AwaitingLoad),
+    // A navigating page has no renderer; a committed one has exactly one.
+    for (number, phase, renderer) in [
+        (0x80, EarlyRendererPhase::Navigating, None),
+        (
+            0x82,
+            EarlyRendererPhase::AwaitingLoad,
+            Some(crate::RendererPresence::Unique),
+        ),
     ] {
         let control = run_early_renderer(runtime, root, number, phase, false);
         let fault = run_early_renderer(runtime, root, number + 1, phase, true);
@@ -4320,6 +4325,7 @@ fn run_early_renderer_cases(runtime: &Path, root: &Path) {
             control, fault,
             "early renderer control and fault reached different states or observations"
         );
+        assert_eq!(fault.1, renderer, "early renderer selection differs");
     }
 }
 
@@ -4367,22 +4373,17 @@ impl Fixture {
                         Some(mark),
                         "renderer phase advanced during discovery"
                     );
-                    pass(self.record_control_observation(mark, Some(presence), &SystemClock));
-                    if inject && presence == crate::RendererPresence::Unique {
+                    pass(self.record_control_observation(mark, presence, &SystemClock));
+                    // Only a load-phase snapshot can name the page's renderer.
+                    if inject && presence == Some(crate::RendererPresence::Unique) {
                         let seal = crate::FaultSeal {
                             trace: Rc::clone(&self.trace),
                             deadline: self.deadline,
                         };
                         self.handle = Some(pass(
-                            match phase {
-                                EarlyRendererPhase::Navigating => self
-                                    .surface
-                                    .inject_navigating_fault(ProcessFaultTarget::Renderer, seal),
-                                EarlyRendererPhase::AwaitingLoad => self
-                                    .surface
-                                    .inject_awaiting_load_fault(ProcessFaultTarget::Renderer, seal),
-                            }
-                            .map_err(|()| "early renderer fault refused"),
+                            self.surface
+                                .inject_awaiting_load_fault(ProcessFaultTarget::Renderer, seal)
+                                .map_err(|()| "early renderer fault refused"),
                         ));
                         pass(self.observe_early_renderer(mark));
                     } else {
@@ -4428,20 +4429,26 @@ impl Fixture {
 
     /// Snapshot renderer presence, resampling a transient load-phase absence
     /// until the renderer appears or the fixture deadline passes (see
-    /// `renderer_start_pending`). The caller rechecks the phase afterwards, so
-    /// a mark that advanced while pumping still fails the case.
+    /// `renderer_start_pending`). The caller rechecks the phase afterwards.
+    ///
+    /// A navigating page has no renderer to name: `NavigationStarting` is still
+    /// unanswered, so none hosts it, and asking which one hosts a frame would
+    /// dispatch that event and end the phase. Nothing is read there.
     fn settled_early_presence(
         &self,
         phase: EarlyRendererPhase,
         clock: &dyn pos_owner_bridge::MonotonicClock,
-    ) -> Result<crate::RendererPresence, Box<dyn std::error::Error>> {
+    ) -> Result<Option<crate::RendererPresence>, Box<dyn std::error::Error>> {
+        if matches!(phase, EarlyRendererPhase::Navigating) {
+            return Ok(None);
+        }
         loop {
             let presence = self
                 .surface
                 .early_renderer_presence(self.deadline)
                 .map_err(|()| EARLY_SNAPSHOT_REFUSED)?;
             if !renderer_start_pending(phase, presence) || clock.now() >= self.deadline {
-                return Ok(presence);
+                return Ok(Some(presence));
             }
             pass(readiness::pump(&self.surface));
         }
@@ -4504,7 +4511,7 @@ fn run_early_renderer(
     number: u8,
     phase: EarlyRendererPhase,
     inject: bool,
-) -> (ProcessFaultMark, crate::RendererPresence) {
+) -> (ProcessFaultMark, Option<crate::RendererPresence>) {
     crate::Native::reset_process_failure_observations();
     // A load-phase case needs a page that commits and then cannot finish loading.
     let profile = match phase {
@@ -4535,10 +4542,7 @@ fn run_early_renderer(
         message: "early renderer failure, wipe, or evidence missing",
     };
     pass(fixture.finish_failed_case(driver, result, failure, finish));
-    (
-        pass(mark.ok_or("early renderer state missing")),
-        pass(presence.ok_or("early renderer snapshot missing")),
-    )
+    (pass(mark.ok_or("early renderer state missing")), presence)
 }
 
 #[derive(Clone, Copy)]
