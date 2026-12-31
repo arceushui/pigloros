@@ -849,6 +849,39 @@ class ListTests(unittest.TestCase):
             self.assertEqual(["gateway.db"], os.listdir(base / "prepared"))
             self.assertFalse((base / "prepared.partial").exists())
 
+    def test_a_host_with_a_local_principal_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            credential = base / "credstore/pigloros.local-principal.cred"
+            for path in (base / "store/gateway.db", credential):
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"a person's")
+            script = (LISTS / "setup-store.sh").read_text()
+            # The script's own principal stage, on made-up directories and without root.
+            for old, new in (
+                ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                (
+                    "readonly CREDSTORE=/etc/credstore.encrypted",
+                    f"readonly CREDSTORE={credential.parent}",
+                ),
+                ("[[ ${EUID} -eq 0 ]]", "true"),
+            ):
+                self.assertIn(old, script)
+                script = script.replace(old, new)
+            (base / "setup.sh").write_text(script)
+            (base / "bin").mkdir()
+            (base / "bin/systemctl").write_text("#!/bin/sh\nexit 3\n")
+            (base / "bin/systemctl").chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(base / "setup.sh"), "principal"],
+                env={**os.environ, "PATH": f"{base / 'bin'}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(0, done.returncode)
+            self.assertIn("already has a Local Principal", done.stderr)
+            self.assertEqual(b"a person's", credential.read_bytes())
+
     def test_rows_use_the_shipped_unit_and_drop_in_of_their_mode(self) -> None:
         for name in LIST_NAMES:
             for row, chosen in json.loads((LISTS / f"{name}.json").read_text())["rows"].items():

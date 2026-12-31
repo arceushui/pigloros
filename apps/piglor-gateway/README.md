@@ -1520,13 +1520,16 @@ python3 scripts/release_build.py build --table /var/tmp/release-table --closure 
   --notices <notices> --evaluator <evaluator> --output /var/tmp/release
 ```
 
-It checks the checkout and the table, refuses a table that names another closure, builds
-`piglor-gateway` with the table by the commands of the CI release job, packages the
+It checks the checkout and the table, refuses a table that names another closure, removes the
+program of an earlier build, builds `piglor-gateway` with the table by the commands of the CI
+release job, refuses a program that does not hold the table's records, packages the
 [release bundle](#release-bundle), refuses one whose closure differs from the first pass and runs
-`verify-bundle`. `/var/tmp/release` holds the bundle, its archive, the archive's digest and
-`provenance.json`: the commit and tree, the lock file and `.cargo/config.toml` digests, the
-toolchain, the host, the commands and the digests of the table, the closure, the program and the
-archive. Nothing signs that file, and nothing has shown that two builds give the same bytes.
+`verify-bundle`. The checkout must have no changed file and no untracked file that a `.gitignore`
+of the tree does not name. `/var/tmp/release` holds the bundle, its archive, the archive's digest
+and `provenance.json`: the commit and tree, the output of the table check, the lock file and
+`.cargo/config.toml` digests, the toolchain, the host, the commands and the digests of the table,
+the closure, the program and the archive. Nothing signs that file, and nothing has shown that two
+builds give the same bytes.
 
 ## Architecture
 

@@ -20,7 +20,8 @@ without the Local Fork socket, and copy the reviewed tree to it. `setup-store.sh
 the workloads need on top of those steps:
 
 1. Do the README's install and first start.
-2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists.
+2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists. It
+   refuses a host that already has a Local Principal.
 3. Do the README's trust state, erasure bundle and export signing key steps (Provision steps 4,
    5 and 6). The owner signs with the passphrase-encrypted keys of the signing tool those steps
    name. Without the export signing key the serve unit of step 6 does not start.

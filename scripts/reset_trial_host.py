@@ -206,9 +206,13 @@ def reset(host: Host, options: argparse.Namespace) -> None:
         return
     refuse_unless_trial(host, options.trial_release_trust)
     kept = left_in_place(host, found)
-    for path in found:
+    for index, path in enumerate(found):
         if options.remove:
-            remove(path)
+            try:
+                remove(path)
+            except OSError as error:
+                left = ", ".join(str(each) for each in found[index:])
+                raise Refused(f"can't remove {path}: {error}; not removed: {left}") from error
         print(f"{'removed' if options.remove else 'would remove'} {path}")
     for path in kept:
         print(f"left in place {path}")

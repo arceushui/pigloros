@@ -88,7 +88,9 @@ PAIR_EQUAL = ("host_calls", "event_count", "execution_steps", "simulation_time_n
 
 
 class Refused(Exception):
-    """The run did not start, and nothing was changed."""
+    """The run did not start and nothing was changed, except after a removal or a reload
+    that failed in `reset_trial_host.py`.
+    """
 
 
 class RunFailed(Exception):
