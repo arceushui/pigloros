@@ -194,7 +194,8 @@ fn a_fork_made_before_segments_declares_the_step_chain() {
 
 /// The `SQLite` virtual-machine steps that `read` takes.
 fn steps_of<T>(backend: &mut SqliteBackend, read: impl FnOnce(&SqliteStore) -> T) -> u64 {
-    ok(backend.store.counted_steps_for_test(read)).1
+    let (_, steps) = ok(backend.store.counted_steps_for_test(read));
+    steps
 }
 
 /// The steps of the reads a Tick is built and planned from, over a sealed

@@ -3729,9 +3729,10 @@ impl SqliteStore {
             .map_err(Self::into_storage_error)
     }
 
-    /// Take the edges from every node the Tick `tick` recorded, as a faulty
-    /// store would leave them, behind the immutability trigger and on this
-    /// store's own connection.
+    /// Take the edges from every node the Tick `tick` recorded.
+    ///
+    /// It leaves them as a faulty store would, behind the immutability trigger
+    /// and on this store's own connection.
     ///
     /// # Errors
     /// Returns a storage fault.
@@ -3754,8 +3755,9 @@ impl SqliteStore {
             .map_err(Self::into_storage_error)
     }
 
-    /// Run `read` and return what it answers with the number of `SQLite`
-    /// virtual-machine steps it takes on this store's own connection.
+    /// Run `read` and count the `SQLite` virtual-machine steps it takes.
+    ///
+    /// Only the steps on this store's own connection are counted.
     ///
     /// # Errors
     /// Returns a storage fault.

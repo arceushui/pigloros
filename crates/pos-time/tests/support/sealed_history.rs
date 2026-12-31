@@ -240,13 +240,14 @@ fn legacy_tick() -> TestResult<SeededFactualTickV1> {
     let graph = legacy_graph();
     let nodes = graph.nodes.iter().map(node_record);
     let edges = graph.edges.iter().map(edge_record);
+    let record = TickDependencyRecordV1::try_new(
+        1,
+        RecordedNodeOriginV1::Committed,
+        nodes.collect::<TestResult<Vec<_>>>()?,
+        edges.collect::<TestResult<Vec<_>>>()?,
+    )?;
     Ok(SeededFactualTickV1 {
-        record: TickDependencyRecordV1::try_new(
-            1,
-            RecordedNodeOriginV1::Committed,
-            nodes.collect::<TestResult<Vec<_>>>()?,
-            edges.collect::<TestResult<Vec<_>>>()?,
-        )?,
+        record,
         first_seq: Seq::from_u64(1),
         last_seq: Seq::from_u64(1),
         event_nodes: Vec::new(),
@@ -334,7 +335,8 @@ fn generation_over<S: History>(store: &S, plan: &CounterfactualPlanV1) -> TestRe
         endogenous(16, 0, "world", 9),
     ];
     let consumed = [(5, 0), (5, 1), (5, 2), (5, 3), (5, 4)];
-    Ok(fork_part(&connect(nodes, &consumed, &[])))
+    let whole = connect(nodes, &consumed, &[]);
+    Ok(fork_part(&whole))
 }
 
 type Derived = Result<CounterfactualFrontierDerivationV1, AdmissionError>;

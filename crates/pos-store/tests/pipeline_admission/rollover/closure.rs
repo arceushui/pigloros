@@ -14,20 +14,30 @@ use pos_core::{
 
 use super::*;
 
-/// A store whose chain rows a test can remove.
-trait ChainRows: Segmented {
+/// A store whose chain rows and edges a test can remove.
+trait LosableRows: Segmented {
     fn drop_chain_row(&mut self, timeline: TimelineId, tick: u64);
+
+    fn drop_record_edges(&mut self, timeline: TimelineId, tick: u64);
 }
 
-impl ChainRows for MemoryBackend {
+impl LosableRows for MemoryBackend {
     fn drop_chain_row(&mut self, timeline: TimelineId, tick: u64) {
         self.0.drop_chain_row_for_test(timeline, tick);
     }
+
+    fn drop_record_edges(&mut self, timeline: TimelineId, tick: u64) {
+        self.0.drop_record_edges_for_test(timeline, tick);
+    }
 }
 
-impl ChainRows for SqliteBackend {
+impl LosableRows for SqliteBackend {
     fn drop_chain_row(&mut self, timeline: TimelineId, tick: u64) {
         ok(self.store.drop_chain_row_for_test(timeline, tick));
+    }
+
+    fn drop_record_edges(&mut self, timeline: TimelineId, tick: u64) {
+        ok(self.store.drop_record_edges_for_test(timeline, tick));
     }
 }
 
@@ -73,7 +83,7 @@ const fn digest_of(node: &DependencyNodeRecordV1) -> Hash {
 
 /// Three human Ticks, the second of which opens segment 1, then a Fork cut at
 /// that Tick and one chain row lost.
-fn sealed_prefix_answers<B: ChainRows>() -> Vec<Option<SealedPrefixV1>> {
+fn sealed_prefix_answers<B: LosableRows>() -> Vec<Option<SealedPrefixV1>> {
     let clock = TestClock::at(1_000);
     let mut backend = B::new(&clock);
     let (fixture, first, mut model) = started(&mut backend);
@@ -169,10 +179,11 @@ fn linked_first_tick() -> (SeededFactualTickV1, DependencyEdgeRecordV1) {
     (tick, edge)
 }
 
-/// A root from before the record chain is proven by its stored input edges.
+/// A root from before the record chain is proven by its stored input edges,
+/// and by what is left of them when the store has lost them.
 fn a_legacy_root_keeps_its_edges<B, S>(seed: S)
 where
-    B: Segmented,
+    B: LosableRows,
     S: Fn(&mut B::Store, TimelineId, SeededFactualTickV1),
 {
     let clock = TestClock::at(1_000);
@@ -190,6 +201,14 @@ where
     let nodes = recorded_nodes(backend.store(), timeline);
     let found = sealed(&mut backend, timeline, 2, &[digest_of(&nodes[1])]);
     let proof = ReferencedRootProofV1::Legacy(vec![edge]);
+    assert_eq!(
+        found.map(|prefix| prefix.roots),
+        Some(vec![root(timeline, &nodes[1], proof)])
+    );
+
+    backend.drop_record_edges(timeline, 1);
+    let found = sealed(&mut backend, timeline, 2, &[digest_of(&nodes[1])]);
+    let proof = ReferencedRootProofV1::Legacy(Vec::new());
     assert_eq!(
         found.map(|prefix| prefix.roots),
         Some(vec![root(timeline, &nodes[1], proof)])

@@ -2248,8 +2248,7 @@ impl MemoryStore {
         rows.segments.chain.remove(&tick);
     }
 
-    /// Take the edges from every node the Tick `tick` recorded, as a faulty
-    /// store would leave them.
+    /// Take the edges from every node the Tick `tick` recorded.
     #[doc(hidden)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn drop_record_edges_for_test(&mut self, timeline: TimelineId, tick: u64) {
