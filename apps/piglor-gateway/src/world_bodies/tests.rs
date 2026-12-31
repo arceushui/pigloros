@@ -591,7 +591,7 @@ fn provisioned() -> Store {
 
 fn serving(path: &str, catalogue: &Recording) -> io::Result<Gateway> {
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    local_gateway_serving(
+    let mut gateway = local_gateway_serving(
         test_attach_host(host(path), &binding),
         None,
         &binding,
@@ -599,7 +599,9 @@ fn serving(path: &str, catalogue: &Recording) -> io::Result<Gateway> {
             let profile_id = binding.registration_profile_id();
             gateway.with_simulated_actions(catalogue, profile_id, bodies, gate)
         },
-    )
+    )?;
+    gateway.store.lift_deadlines_for_test();
+    Ok(gateway)
 }
 
 #[tokio::test]

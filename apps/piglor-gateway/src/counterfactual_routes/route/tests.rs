@@ -515,12 +515,9 @@ fn memory_gateway(mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
         None,
     )?;
     provision_on_host(&mut host, &provision)?;
-    Ok(local_gateway(
-        host,
-        None,
-        &mode,
-        crate::PositiveRegistrationV1::Refused,
-    )?)
+    let mut gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
+    gateway.store.lift_deadlines_for_test();
+    Ok(gateway)
 }
 
 /// Start `gateway` as `serve` does, with or without a Local erasure
