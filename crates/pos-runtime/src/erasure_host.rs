@@ -2501,6 +2501,14 @@ impl ErasureExecutionHostV1 {
         self.gate.freeze_timeline_for_test(timeline);
     }
 
+    /// Lift that freeze again, as a rejected erasure request does.
+    ///
+    /// This is available only to test targets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_timeline_freeze_for_test(&self, timeline: TimelineId) {
+        self.gate.lift_timeline_freeze_for_test(timeline);
+    }
+
     /// Borrow the owned store's ADR-106 bootstrap port.
     ///
     /// The composition root provisions FAH1 and opens the one

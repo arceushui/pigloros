@@ -169,6 +169,8 @@ impl GatewayReplayHandlerV1 {
 
     /// Whether the pinned consents still let the claim's next step run.
     fn consented(&self, run: &ReplayRunV1) -> bool {
+        #[cfg(test)]
+        self.gateway.pause_between_steps();
         let actor = EntityId::from_ulid(run.replay.claim.actor_entity_id);
         let consent_ref = EventId::from_ulid(run.replay.claim.consent_ref);
         self.gateway

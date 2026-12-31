@@ -906,7 +906,7 @@ pub struct ExportEventsHeadV1 {
 /// A Timeline member whose rows were all written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportWrittenMemberV1 {
-    /// The member digest of its bytes (ADR-142 P12).
+    /// The member digest of its bytes.
     pub digest: [u8; 32],
     /// The length of its bytes.
     pub byte_size: u64,

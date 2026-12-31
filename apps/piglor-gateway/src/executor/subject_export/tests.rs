@@ -56,7 +56,7 @@ pub(crate) const EVENTS: ExportIncludeV1 = ExportIncludeV1 {
     revisions: false,
     ensemble: false,
 };
-const BOTH: ExportIncludeV1 = ExportIncludeV1 {
+pub(super) const BOTH: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: true,
     ensemble: false,
@@ -291,7 +291,7 @@ pub(super) fn raw_claim(
     raw_export_event(host, entity, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1, payload).id
 }
 
-const fn pinned_export_timeline(
+pub(super) const fn pinned_export_timeline(
     timeline_id: TimelineId,
     local_head: u64,
     available: bool,
@@ -1084,7 +1084,7 @@ fn a_member_over_eight_mebibytes_is_refused_as_too_large() {
 }
 
 /// The migration permit from the Local to the Air-Gapped profile.
-fn migrate_export_host(host: ErasureExecutionHostV1) -> ErasureExecutionHostV1 {
+pub(super) fn migrate_export_host(host: ErasureExecutionHostV1) -> ErasureExecutionHostV1 {
     let reference = |id: &str, digest: &str| {
         GatewayModeProfileRefV1::try_new(id, export_digest_of(digest)).must()
     };
@@ -1343,7 +1343,7 @@ fn an_unbound_store_is_refused() {
 }
 
 /// The `revisions`-only request.
-const REVISIONS_ONLY: ExportIncludeV1 = ExportIncludeV1 {
+pub(super) const REVISIONS_ONLY: ExportIncludeV1 = ExportIncludeV1 {
     events: false,
     revisions: true,
     ensemble: false,
@@ -1390,7 +1390,7 @@ fn canonical_content(kind: GatewayRevisionKindV1, id: Ulid, subject: EntityId) -
 }
 
 /// Commit canonical revision 1 of a fresh `kind` resource of `subject`.
-fn stored_revision(
+pub(super) fn stored_revision(
     host: &mut ErasureExecutionHostV1,
     kind: GatewayRevisionKindV1,
     subject: EntityId,
@@ -2463,7 +2463,9 @@ fn every_build_error_maps_to_its_answer() {
         (ExportReadErrorV1::Incomplete, ExportBuildErrorV1::Internal),
         (
             ExportReadErrorV1::ReadBytesExceeded,
-            ExportBuildErrorV1::TooLarge { maximum: 8_388_608 },
+            ExportBuildErrorV1::TooLarge {
+                maximum: 16_777_216,
+            },
         ),
         (
             ExportReadErrorV1::DeadlineExceeded,
@@ -2845,7 +2847,7 @@ pub(crate) fn admit_geography(
     assert!(outcome.is_accepted());
 }
 
-fn memory_geographic_host(actor: EntityId) -> (ErasureExecutionHostV1, TimelineId) {
+pub(super) fn memory_geographic_host(actor: EntityId) -> (ErasureExecutionHostV1, TimelineId) {
     let mut store = MemoryStore::new();
     store
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
@@ -2860,7 +2862,7 @@ fn memory_geographic_host(actor: EntityId) -> (ErasureExecutionHostV1, TimelineI
     (host, root)
 }
 
-fn sqlite_geographic_host(
+pub(super) fn sqlite_geographic_host(
     directory: &tempfile::TempDir,
     actor: EntityId,
 ) -> (ErasureExecutionHostV1, TimelineId) {
@@ -3001,7 +3003,7 @@ fn geographic_evidence_after_the_cut_keeps_a_sqlite_export_readable() {
     check_geographic_evidence(host, actor, root);
 }
 
-fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
+pub(super) fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
     let path = directory
         .path()
         .join("signed.db")

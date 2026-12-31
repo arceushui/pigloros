@@ -13,7 +13,7 @@
 //! 256 Events with the `listEvents` per-call bounds, so the call's own totals
 //! are never reached, and stops after the Event that brings it to 2 MiB. It
 //! then charges the build's own read-byte total and checks the build's own
-//! deadline (ADR-142 P28). The caller asks again from the next sequence.
+//! deadline. The caller asks again from the next sequence.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -199,7 +199,7 @@ impl ErasureReadSenderV1<'_> {
     }
 
     /// Read one call of an `events` member's own segment, from local
-    /// sequence `first` up to `local_head` (ADR-142 P10).
+    /// sequence `first` up to `local_head`.
     ///
     /// The read runs inside `meta`'s `Export` ancestry fence. It never reads
     /// the parent's chain hash. The call is charged and then checks the

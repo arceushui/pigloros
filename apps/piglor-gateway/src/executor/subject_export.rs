@@ -858,7 +858,7 @@ fn export_new_claim(
 }
 
 /// The `EXQ1` field 9 of a build: each Timeline, its head and whether it was
-/// readable at creation (P19). `members` holds one member for each of
+/// readable at creation. `members` holds one member for each of
 /// `items`, in the same order.
 fn export_claim_timelines(
     items: &[ExportItemV1],
@@ -2304,3 +2304,7 @@ pub mod tests;
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod step_tests;

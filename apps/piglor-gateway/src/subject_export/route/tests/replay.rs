@@ -1,6 +1,8 @@
 //! `createReplay` and `getReplay` over an export of the served Gateway, and
 //! the worker's handler of the claim.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use pos_conformance::{DeploymentScopeV1, ReproManifestV1};
 use pos_core::{
     counterfactual_requests_timeline,
@@ -791,4 +793,138 @@ async fn a_marked_replay_without_a_result_reads_as_damage() {
     );
     finish(&scene.served).await;
     drop(scene);
+}
+
+/// The scene with `count` more notes of the actor on its Timeline, under
+/// limits that a slow runner does not meet.
+async fn grown(mut scene: Scene, count: usize) -> Scene {
+    let timeline = TimelineId::from_ulid(Ulid::from_string(&scene.timeline).must());
+    let actor = actor().must();
+    scene
+        .served
+        .gateway
+        .store
+        .run_on_host(move |host| {
+            let draft =
+                EventDraft::new(actor, Kind::new("note"), CanonicalBytes::from_vec(vec![9]));
+            for chunk in vec![draft; count].chunks(512) {
+                host.command_sender().must().append(timeline, chunk).must();
+            }
+        })
+        .await
+        .must()
+        .ok_or("the host appended the notes")
+        .must();
+    scene.served.gateway =
+        scene
+            .served
+            .gateway
+            .with_subject_export_limits_for_test(ExportLimitsV1 {
+                build_budget: Duration::from_secs(60),
+                replay_time: Duration::from_secs(60),
+                ..ExportLimitsV1::SERVED
+            });
+    scene.served.app = router_of(&scene.served.gateway);
+    scene
+}
+
+/// The scene with `pause` run between two commands of each build and fold.
+fn paused(mut scene: Scene, pause: Arc<dyn Fn() + Send + Sync>) -> Scene {
+    scene.served.gateway = scene.served.gateway.with_between_steps_for_test(pause);
+    scene.served.app = router_of(&scene.served.gateway);
+    scene
+}
+
+/// An export of more Events than one step is built, folded and verified one
+/// command at a time: two pauses in `createReplay`, and two in the build and
+/// two in the fold of the worker.
+#[tokio::test]
+async fn a_replay_of_an_export_larger_than_one_step_is_verified_exact() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let scene = installed(scene(&directory).await, &deployment);
+    let scene = grown(scene, 2_050).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&pauses);
+    let scene = paused(
+        scene,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let (app, gateway) = (&scene.served.app, &scene.served.gateway);
+    let admitted = replay(app, "r-1", &replay_of(&export, &scene.timeline)).await;
+    assert_eq!(admitted.status, StatusCode::ACCEPTED, "{}", admitted.json());
+    assert_eq!(pauses.load(Ordering::SeqCst), 2);
+    assert!(settles(gateway).await);
+    assert_eq!(pauses.load(Ordering::SeqCst), 6);
+    let done = read(app, &export_id_of(&admitted)).await.json();
+    assert_eq!(done["verification_outcome"], json!("verified-exact"));
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// Withdraw the consent `consent` through `app`.
+async fn withdraw(app: &Router, consent: &str) {
+    let revoked = call(
+        app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some("revoke"),
+        Some(json!({"consent_ref": consent}).to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::CREATED);
+}
+
+/// A scene with a large export whose consent is withdrawn at pause `at`.
+async fn withdrawn_at(
+    directory: &tempfile::TempDir,
+    deployment: &Deployment,
+    at: usize,
+) -> (Scene, Value) {
+    let scene = installed(scene(directory).await, deployment);
+    let scene = grown(scene, 2_050).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let (app, consent) = (scene.served.app.clone(), scene.served.consent.clone());
+    let pauses = AtomicUsize::new(0);
+    let runtime = tokio::runtime::Handle::current();
+    let pause = move || {
+        if pauses.fetch_add(1, Ordering::SeqCst) + 1 == at {
+            tokio::task::block_in_place(|| runtime.block_on(withdraw(&app, &consent)));
+        }
+    };
+    (paused(scene, Arc::new(pause)), body)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_between_the_steps_of_create_replay_refuses_it() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let (scene, body) = withdrawn_at(&directory, &deployment, 1).await;
+    let refused = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(answer(&refused), (StatusCode::FORBIDDEN, json!("revoked")));
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// Pause 3 is in the worker's build and pause 5 in its fold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_between_the_steps_of_the_worker_stops_the_replay() {
+    for at in [3, 5] {
+        let directory = tempfile::tempdir().must();
+        let deployment = Deployment::provisioned(LOCAL).must();
+        let (scene, body) = withdrawn_at(&directory, &deployment, at).await;
+        let admitted = replay(&scene.served.app, "r-1", &body).await;
+        assert_eq!(admitted.status, StatusCode::ACCEPTED, "{at}");
+        let id = export_id_of(&admitted);
+        let marked = handle(&scene.served.gateway, &id).await;
+        assert_eq!(marked, ClaimOutcomeV1::Marked, "{at}");
+        assert_eq!(stored_failure(&scene).await, "revoked", "{at}");
+        finish(&scene.served).await;
+        drop(scene);
+    }
 }

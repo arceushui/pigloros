@@ -198,6 +198,9 @@ pub(crate) struct SubjectExportsV1 {
     building: Arc<AtomicBool>,
     /// The export signing key of this serve, set by `Gateway::with_export_signer`.
     pub(crate) signer: Option<Arc<ExportSignerV1>>,
+    /// Runs at each pause between two commands of a build.
+    #[cfg(test)]
+    between_steps: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for SubjectExportsV1 {
@@ -207,6 +210,8 @@ impl Default for SubjectExportsV1 {
             quota: Arc::default(),
             building: Arc::default(),
             signer: None,
+            #[cfg(test)]
+            between_steps: None,
         }
     }
 }
@@ -331,10 +336,10 @@ impl Gateway {
 
     /// Read one page of the export `export_id` under its decision's `permit`.
     ///
-    /// This is ADR-142 section 8 from step 4 on: the build slot, a pin step
+    /// A read takes the build slot, then a pin step
     /// that finds the claim and checks the cursor, the build of every member
     /// in steps, then the decision again for the final command, which makes
-    /// the page. The operation is consent-exempt (D7).
+    /// the page. The operation is consent-exempt.
     ///
     /// # Errors
     /// [`SubjectExportFailureV1::BuildBusy`] while another build runs; the
@@ -374,7 +379,11 @@ impl Gateway {
             .export_command(move |host| pin_export_page(host, &read, &limits, Instant::now()))
             .await?;
         drop(permit);
-        let wanted = || !abandoned.load(Ordering::Acquire);
+        let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
+            !abandoned.load(Ordering::Acquire)
+        };
         let build = self.built_export(build, &wanted).await?;
         let permit = self
             .authorize_operation(GatewayOperationV1::READ_EXPORT, Some(actor), None, None)
@@ -442,6 +451,8 @@ impl Gateway {
             .await?;
         drop(permit);
         let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
             !abandoned.load(Ordering::Acquire)
                 && self.standing_consent(actor, consent_ref).is_some()
         };
@@ -499,6 +510,8 @@ impl Gateway {
         };
         drop(permit);
         let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
             !abandoned.load(Ordering::Acquire)
                 && self
                     .standing_consent(commit.actor, commit.consent_ref)
@@ -665,6 +678,28 @@ impl Gateway {
             .subject_export_command(operation)
             .await
             .unwrap_or_else(|error| Err(GatewayError::from(error).into()))
+    }
+
+    /// Run the pause a test set.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn pause_between_steps(&self) {
+        self.subject_exports
+            .between_steps
+            .iter()
+            .for_each(|pause| pause());
+    }
+
+    /// This Gateway with `pause` run between two commands of each build.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_between_steps_for_test(
+        mut self,
+        pause: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.subject_exports.between_steps = Some(pause);
+        self
     }
 
     /// This Gateway with `limits` as its Subject Export limits.

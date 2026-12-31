@@ -1329,6 +1329,22 @@ impl ErasureContainmentGateV1 {
         drop(fence);
     }
 
+    /// Lift the access freeze of one Timeline in a concrete containment
+    /// fixture, as a rejected erasure request does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_timeline_freeze_for_test(&self, timeline: TimelineId) {
+        self.fence_lock
+            .lock()
+            .ok()
+            .zip(self.authority.write().ok())
+            .into_iter()
+            .for_each(|(_fence, mut authority)| {
+                Arc::make_mut(&mut authority)
+                    .frozen_timelines
+                    .remove(&timeline);
+            });
+    }
+
     /// Drive one fixture erasure request over `timeline` to `Complete`.
     ///
     /// This is available only to test targets. The request's resolved scope

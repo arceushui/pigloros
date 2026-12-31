@@ -470,6 +470,8 @@ impl Gateway {
         };
         drop(permit);
         let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
             !abandoned.load(Ordering::Acquire)
                 && self.pinned_replay_stop(actor, consent_ref).is_none()
         };

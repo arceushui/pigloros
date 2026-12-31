@@ -601,6 +601,13 @@ impl ExportBuildV1 {
             .for_each(|pins| pins.forget(id));
     }
 
+    /// Pass the build deadline now.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn expire_for_test(&mut self) {
+        self.budget.deadline = Instant::now();
+    }
+
     /// The members, for a caller that gives them back or ends the build.
     pub(super) fn take_members(&mut self) -> Vec<BuiltExportMemberV1> {
         std::mem::take(&mut self.members)
@@ -649,7 +656,11 @@ fn require_present(member: &ExportRevisionMemberV1) -> BuildResult<()> {
 
 /// Refuse a member being written once it passes `export_member_bytes`, or
 /// with the finished `total` passes `export_bytes`.
-fn export_size_check(total: usize, size: usize, limits: &ExportLimitsV1) -> BuildResult<()> {
+pub(super) fn export_size_check(
+    total: usize,
+    size: usize,
+    limits: &ExportLimitsV1,
+) -> BuildResult<()> {
     let past = |maximum| {
         Err(ExportBuildErrorV1::TooLarge {
             maximum: subject_export_bound(maximum),

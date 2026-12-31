@@ -593,3 +593,19 @@ fn a_list_head_grows_at_the_cbor_boundaries() {
         .collect();
     assert_eq!(heads, [1, 1, 2, 2, 3]);
 }
+
+/// A fold step that was never run, for a full queue or a passed command
+/// deadline, ends the folding; one that ran answers as it did.
+#[test]
+fn a_fold_step_that_did_not_run_is_told_apart_from_one_that_ran() {
+    for error in [
+        StoreExecutorError::Saturated,
+        StoreExecutorError::DeadlineExceeded,
+    ] {
+        let not_run = export_ok(queued_export_step::<u8>(Err(error))).must();
+        assert_eq!(not_run, None);
+    }
+    assert_eq!(export_ok(queued_export_step(Ok(Ok(7_u8)))).must(), Some(7));
+    let refused = queued_export_step::<u8>(Ok(Err(SubjectExportFailureV1::Internal)));
+    assert_eq!(refusal_text(refused), "Internal");
+}

@@ -39,7 +39,9 @@ use crate::{
             replay::{
                 append_replay_result, replay_content,
                 run::{
-                    give_up_replay, replay_failed, run_replay, verify, ReplayRunV1, ReplayStepV1,
+                    check_replay, finish_replay_run, give_up_replay, pin_replay_run, replay_failed,
+                    replay_fold_step, replay_result, run_replay, verify, ReplayHistoryStateV1,
+                    ReplayPendingV1, ReplayRunV1, ReplayStepV1,
                 },
                 StoredReplayV1,
             },
@@ -1202,4 +1204,118 @@ fn a_frozen_requests_timeline_reads_no_replay() {
     lab.host
         .freeze_timeline_for_test(pos_core::counterfactual_requests_timeline());
     assert!(lab.view(id).is_err());
+}
+
+/// What happens at one pause between two commands of an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseV1 {
+    AfterPin,
+    AfterBuild,
+    AfterCheck,
+    AfterFold,
+}
+
+const PAUSES: [PauseV1; 4] = [
+    PauseV1::AfterPin,
+    PauseV1::AfterBuild,
+    PauseV1::AfterCheck,
+    PauseV1::AfterFold,
+];
+
+/// The commands of one attempt, with `pause` run between each two of them,
+/// then the final command of `run` under `trust`.
+fn paused_attempt(
+    host: &mut ErasureExecutionHostV1,
+    run: &ReplayRunV1,
+    trust: ReplayTrustV1,
+    mut pause: impl FnMut(&mut ErasureExecutionHostV1, PauseV1),
+) -> ReplayStepV1 {
+    let last = ReplayRunV1 {
+        trust: Some(trust),
+        ..run.clone()
+    };
+    let pinned = pin_replay_run(host, run, Instant::now()).ok();
+    let (stored, mut build) = pinned.ok_or("the export is pinned").must();
+    pause(host, PauseV1::AfterPin);
+    if build.step(host).is_err() {
+        return ReplayStepV1::Retry;
+    }
+    pause(host, PauseV1::AfterBuild);
+    let pending = match check_replay(host, run, (stored, build)) {
+        Err(step) => return step,
+        Ok(ReplayPendingV1::Open(open, mut history)) => {
+            pause(host, PauseV1::AfterCheck);
+            loop {
+                history = match history {
+                    ReplayHistoryStateV1::Folding(fold) => {
+                        match replay_fold_step(host, &open, fold) {
+                            Ok(state) => state,
+                            Err(_) => return ReplayStepV1::Retry,
+                        }
+                    }
+                    ReplayHistoryStateV1::Ready(fold) => replay_result(*fold).must(),
+                    done => break ReplayPendingV1::Open(open, done),
+                };
+            }
+        }
+        Ok(refused) => refused,
+    };
+    pause(host, PauseV1::AfterFold);
+    finish_replay_run(host, &last, pending)
+}
+
+/// An admitted Replay of a Timeline with one Event, the Timeline and its run.
+fn admitted_run(lab: &mut Lab) -> (TimelineId, ReplayRunV1) {
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let id = lab.admit(request, release).must();
+    (timeline, lab.run_of(id))
+}
+
+/// A freeze or a key step at any pause writes nothing, and the repeated
+/// attempt verifies once the freeze is lifted.
+#[test]
+fn a_freeze_or_a_key_step_between_two_commands_repeats_the_attempt_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let (timeline, run) = admitted_run(&mut lab);
+        let trust = ReplayTrustV1::Installed(lab.release.clone());
+        for at in PAUSES {
+            let freeze = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+                if pause == at {
+                    host.freeze_timeline_for_test(timeline);
+                }
+            };
+            let step = paused_attempt(&mut lab.host, &run, trust.clone(), freeze);
+            assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
+            lab.host.lift_timeline_freeze_for_test(timeline);
+            let actor = lab.actor;
+            let stop = |host: &mut ErasureExecutionHostV1, pause: PauseV1| {
+                if pause == at {
+                    assert!(host.stop_opened_data_for_test(&[timeline], actor));
+                }
+            };
+            let step = paused_attempt(&mut lab.host, &run, trust.clone(), stop);
+            assert_eq!(step, ReplayStepV1::Retry, "{at:?}");
+        }
+        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+    }
+}
+
+/// The final command reads the trust state after the fold, so a revocation
+/// published during the fold is the result.
+#[test]
+fn a_revocation_published_during_the_fold_is_never_verified_exact() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (_, run) = admitted_run(&mut lab);
+    let step = paused_attempt(&mut lab.host, &run, ReplayTrustV1::Revoked, |_, _| {});
+    assert_eq!(
+        refused(&step),
+        (
+            "InvalidManifest".to_owned(),
+            Some(SafeErrorCodeV1::ArtifactRevoked)
+        )
+    );
 }

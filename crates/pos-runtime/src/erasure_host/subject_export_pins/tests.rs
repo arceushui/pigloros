@@ -1,13 +1,17 @@
 //! The key pins of an export build, on a real host over either store.
 
 use std::num::NonZeroU64;
+#[cfg(target_os = "linux")]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use pos_core::{
     EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ExportSealDraftV1,
-    ExportSealErrorV1, ExportSealPortV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1,
-    GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
-    GatewayRevisionPortV1, TimelineId,
+    ExportSealErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
+    GatewayRevisionDraftV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, TimelineId,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::StoreConfig;
@@ -147,4 +151,33 @@ fn a_stale_sender_pins_no_timeline_key() {
         stale.export_timeline_key(TimelineId::new()),
         Err(ErasureHostErrorV1::StaleGeneration)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_step_reaches_the_holder_of_a_timeline_or_of_a_person() {
+    let host = mode_bound_host();
+    let (timeline, person) = (TimelineId::new(), EntityId::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    assert!(!host.stop_opened_data_for_test(&[timeline], person));
+    let hold = host.hold_opened_data(timeline, Arc::clone(&stop));
+    assert!(host.stop_opened_data_for_test(&[timeline], person));
+    assert!(stop.load(Ordering::SeqCst));
+    drop(hold);
+    assert!(!host.stop_opened_data_for_test(&[timeline], person));
+    let hold = host.hold_opened_person_data(person, stop);
+    assert!(host.stop_opened_data_for_test(&[], person));
+    drop(hold);
+}
+
+#[test]
+fn a_lifted_freeze_reads_the_timeline_again() {
+    let mut host = mode_bound_host();
+    let timeline = ok(ok(host.command_sender()).create_timeline("frozen"))
+        .meta
+        .id;
+    host.freeze_timeline_for_test(timeline);
+    assert!(host.read_fenced(|reads| reads.timeline(timeline)).is_err());
+    host.lift_timeline_freeze_for_test(timeline);
+    assert!(host.read_fenced(|reads| reads.timeline(timeline)).is_ok());
 }
