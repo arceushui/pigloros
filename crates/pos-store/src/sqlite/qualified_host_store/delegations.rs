@@ -22,22 +22,21 @@ use pos_core::{
     ErasureReferenceV1, ErasureStateV1, ErasureTopologyTransitionPermitV1,
     ErasureVerifiedInventoryV1, Event, EventDraft, EventId, EventReadBounds, ExportSealDraftV1,
     ExportSealErasurePermitV1, ExportSealErrorV1, ExportSealStateV1, FactualCutV1,
-    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
-    ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1, ForkAdmissionInitializeChallengeV1,
-    ForkAdmissionOpenChallengeV1, ForkAdmissionOperationResultV1, ForkAdmissionRecordV1,
-    ForkAdmissionRecoveryProofV1, ForkAppendSourceIdentityV1, ForkClassifierSourceV1,
-    ForkGenerationV1, GatewayModeBindPermitV1, GatewayModeBindingErrorV1,
-    GatewayModeBindingHistoryEntryV1, GatewayModeBindingRecordV1, GatewayModeMigrationPermitV1,
-    GatewayModeProfileRefV1, GatewayModeRotationPermitV1, GatewayRevisionCommitV1,
-    GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
-    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1,
-    OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1, PipelineOutcomeV1,
-    PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
-    PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, RecordedSetCountsV1, Seq, SeqRange,
-    Signature, StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta,
-    WallTime,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualNextSegmentV1,
+    FactualOwnerIdV1, ForkAdmissionHostCommandV1, ForkAdmissionHostRecordV1,
+    ForkAdmissionInitializeChallengeV1, ForkAdmissionOpenChallengeV1,
+    ForkAdmissionOperationResultV1, ForkAdmissionRecordV1, ForkAdmissionRecoveryProofV1,
+    ForkAppendSourceIdentityV1, ForkClassifierSourceV1, ForkGenerationV1, GatewayModeBindPermitV1,
+    GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1, GatewayModeBindingRecordV1,
+    GatewayModeMigrationPermitV1, GatewayModeProfileRefV1, GatewayModeRotationPermitV1,
+    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1,
+    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionStateV1,
+    GatewayRevisionTombstoneV1, Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistryStateV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFenceV1, PipelineAttemptIdV1, PipelineDraftBatchV1,
+    PipelineOutcomeV1, PipelineReceiptLookupV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
+    PreparedErasureRecoveryErrorV1, PublicKey, PurgeOutcome, Seq, SeqRange, Signature,
+    StoredErasureManifestV1, TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta, WallTime,
 };
 
 use pos_conformance::PluginTrustPolicyAnchorV1;
@@ -385,6 +384,7 @@ delegate! {
         shared read_dependency_nodes(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1>;
         shared read_dependency_edges(request: &DependencyPageRequestV1) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1>;
         shared count_dependency_edges(scope: pos_core::DependencyReadScopeV1) -> Result<u64, CounterfactualStoreErrorV1>;
+        shared read_sealed_prefix(timeline: TimelineId, through_tick: u64, digests: &[Hash]) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1>;
     }
     pos_core::FactualPrefixReadPortV1 => {
         shared last_committed_factual_tick(timeline: TimelineId) -> Result<FactualHeadV1, CoreError>;
@@ -392,7 +392,7 @@ delegate! {
         shared nodes_for_committed_events(timeline: TimelineId, seqs: &[Seq]) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError>;
         shared nodes_by_digest(timeline: TimelineId, digests: &[Hash]) -> Result<Vec<Option<pos_core::factual_dependency::BoundFactualNodeV1>>, CoreError>;
         shared last_step_node(timeline: TimelineId, owner: &FactualOwnerIdV1) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
-        shared factual_set_counts(timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError>;
+        shared next_factual_segment(timeline: TimelineId) -> Result<FactualNextSegmentV1, CoreError>;
         shared fold_cursor(timeline: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError>;
         shared fold_window(timeline: TimelineId, after: Seq, through: Seq) -> Result<FactualFoldWindowV1, CoreError>;
     }

@@ -525,8 +525,9 @@ impl SqliteStore {
         })
     }
 
-    /// Append the batch, then write the Tick's dependency rows, the next
-    /// fence and the receipt in the same transaction.
+    /// Insert the boundary a Tick opens a segment with, append the batch,
+    /// then write the Tick's dependency rows, the next fence and the receipt,
+    /// all in the same transaction.
     fn append_planned_batch(
         &self,
         timeline: TimelineId,
@@ -537,20 +538,23 @@ impl SqliteStore {
         install: &FactualInstallV1,
     ) -> Result<PipelineOutcomeV1, CoreError> {
         let drafts = basis.batch().drafts();
-        drafts
-            .iter()
-            .map(|draft| {
-                Self::append_one_in_transaction(
-                    &self.conn,
-                    self.hasher.as_ref(),
-                    self.mode_binding_epoch,
-                    &self.sealer(),
-                    timeline,
-                    draft.clone(),
-                )
-                .and_then(|event| Self::logical_event(position.prefix, event))
+        self.install_planned_boundary(timeline, install)
+            .and_then(|()| {
+                drafts
+                    .iter()
+                    .map(|draft| {
+                        Self::append_one_in_transaction(
+                            &self.conn,
+                            self.hasher.as_ref(),
+                            self.mode_binding_epoch,
+                            &self.sealer(),
+                            timeline,
+                            draft.clone(),
+                        )
+                        .and_then(|event| Self::logical_event(position.prefix, event))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
             })
-            .collect::<Result<Vec<_>, _>>()
             .and_then(|events| {
                 commit_epoch_at(&self.conn, timeline, position.owned_head.saturating_add(1))
                     .and_then(|epoch| committed_pipeline_receipt(basis, timeline, &events, epoch))
@@ -865,9 +869,10 @@ mod tests {
         assemble_factual_tick, AppendIdentity, CanonicalBytes, DependencyNodeCoordinateV1,
         EntityId, ErasureContainmentGateV1, Event, EventDraft, EventStore, FactualDriverStepV1,
         FactualHeadV1, FactualIngressEventV1, FactualInputV1, FactualOutputV1, FactualOwnerIdV1,
-        FactualPrefixReadPortV1, FactualPriorNodeV1, FactualScheduledTickV1, FactualTickContextV1,
-        FactualTickShapeV1, Kind, PipelineAdmissionBasisDraftV1, PipelineAttemptDraftV1,
-        PipelineAttemptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
+        FactualPrefixReadPortV1, FactualPriorNodeV1, FactualScheduledTickV1,
+        FactualSegmentBindingV1, FactualTickContextV1, FactualTickShapeV1, Kind,
+        PipelineAdmissionBasisDraftV1, PipelineAttemptDraftV1, PipelineAttemptV1,
+        PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
         PipelineObservationAnchorV1, PipelinePreconditionV1, PipelineSecurityRevisionsDraftV1,
         PipelineSecurityRevisionsV1, RecordedDependencyClassV1, RecordedSetCountsV1, SeqRange,
         TentativePipelineResultV1, TimelineMeta, PIPELINE_ADMISSION_FENCE_BYTES_V1,
@@ -1001,6 +1006,7 @@ mod tests {
             attempt_id: ok(PipelineAttemptIdV1::try_new([1; 16])),
             evidence_digest: Hash::from_bytes([5; 32]),
             authority_grant: Hash::from_bytes([7; 32]),
+            segment: FactualSegmentBindingV1::FIRST,
         };
         let shape = shape_of(declares, &drafts, stored);
         let evidence = ok(PipelineEvidenceRefV1::try_new(Hash::from_bytes([5; 32])));
@@ -1110,7 +1116,10 @@ mod tests {
             edges: 0,
             inputs: 0,
         };
-        assert_eq!(ok(reopened.factual_set_counts(timeline)), no_rows);
+        assert_eq!(
+            ok(reopened.next_factual_segment(timeline)).open_counts,
+            no_rows
+        );
 
         let retried = ok(commit_in_transaction(&reopened, timeline, &basis, 0));
         let PipelineOutcomeV1::Committed(receipt) = retried else {

@@ -118,6 +118,7 @@ use crate::person_seal::{
 };
 use counterfactual_store::sealed_row::key_columns;
 
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
     begin_initialize, begin_open, finalize_initialize, finalize_open, fork_commitment_with_context,
@@ -419,6 +420,9 @@ pub struct SqliteStore {
     person_keys: Option<Arc<dyn PersonSealPortV1>>,
     /// Whether a served host set this store up.
     serving: ServingV1,
+    /// Whether a full segment is closed by the next Tick; on unless the host
+    /// turned it off.
+    segment_rollover: SegmentRolloverV1,
 }
 
 /// Why a served host refuses a signed Event: a signature over clear bytes
@@ -2691,6 +2695,7 @@ impl SqliteStore {
             mode_binding_epoch: None,
             person_keys: crate::initial_person_keys(),
             serving: ServingV1::Unserved,
+            segment_rollover: SegmentRolloverV1::Active,
         }
     }
 
@@ -2812,6 +2817,26 @@ impl SqliteStore {
                 |row| row.get::<_, bool>(0),
             )
             .map_err(Self::into_storage_error)
+    }
+
+    /// Choose whether a full dependency segment is closed by the next Tick.
+    ///
+    /// A host switches it off while it looks into a rollover fault: a
+    /// Timeline is then refused at its open segment's bound. Stored segments
+    /// are still never counted together.
+    #[must_use]
+    pub const fn with_segment_rollover(mut self, rollover: SegmentRolloverV1) -> Self {
+        self.segment_rollover = rollover;
+        self
+    }
+
+    /// The chosen segment rollover, for a test of the host's choice.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub const fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        self.segment_rollover
     }
 
     /// Open a `SQLite` store with a trusted admission clock.
@@ -22617,7 +22642,7 @@ mod tests {
             let conn = Connection::open(file.path()).test_ok();
             conn.execute("CREATE TABLE events (unexpected_column INTEGER)", [])
                 .test_ok();
-            conn.execute_batch("PRAGMA user_version = 2").test_ok();
+            conn.execute_batch("PRAGMA user_version = 3").test_ok();
         }
 
         let result = SqliteStore::open(file.path().to_str().test_ok());
@@ -22657,7 +22682,7 @@ mod tests {
             {
                 let conn = Connection::open(file.path()).test_ok();
                 conn.execute(schema, []).test_ok();
-                conn.execute_batch("PRAGMA user_version = 2").test_ok();
+                conn.execute_batch("PRAGMA user_version = 3").test_ok();
             }
             let error = SqliteStore::open(file.path().to_str().test_ok())
                 .err()

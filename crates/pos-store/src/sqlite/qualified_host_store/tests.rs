@@ -31,6 +31,7 @@ use pos_crypto::resident::keys::ResidentKeyV1;
 use super::{
     QualifiedHostStoreV1, Refusal, RefusedV1, StoreRefusalV1, StoreRetainedV1, BACKOFF_MILLIS,
 };
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_replay::ForkReplayAuthorityReadPortV1;
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
@@ -1259,6 +1260,17 @@ fn the_baseline_question_refuses_a_counter_it_cannot_read() -> TestResult {
     );
     refuse_counter_reads(&view, false)?;
     assert_eq!(view.inventory_baseline_moved(), Ok(true));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_view_opens_admissions_with_the_chosen_rollover() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    assert_eq!(view.segment_rollover_for_test(), SegmentRolloverV1::Active);
+    let view = view.with_segment_rollover(SegmentRolloverV1::Off);
+    assert_eq!(view.segment_rollover_for_test(), SegmentRolloverV1::Off);
     view.close()?;
     Ok(())
 }

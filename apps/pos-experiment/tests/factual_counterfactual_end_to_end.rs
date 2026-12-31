@@ -47,10 +47,10 @@ use pos_core::{
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
     EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
-    FactualDependencyErrorV1, FactualHeadV1, FactualHostOwnerV1, FactualNodeKeyV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAdmissionOperationResultV1, ForkGenerationV1,
-    Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    FactualDependencyErrorV1, FactualHeadV1, FactualHostOwnerV1, FactualNextSegmentV1,
+    FactualNodeKeyV1, FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAdmissionOperationResultV1,
+    ForkGenerationV1, Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
     ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
     TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
     FACTUAL_STEP_SCHEMA_ID_V1,
@@ -624,6 +624,16 @@ impl<B: ClassifiedCounterfactualStorePortV1> ClassifiedCounterfactualStorePortV1
 }
 
 impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 for Shared<B> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, StoreError> {
+        self.lock()
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -682,8 +692,11 @@ impl<B: FactualPrefixReadPortV1> FactualPrefixReadPortV1 for Shared<B> {
         self.lock().last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.lock().factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.lock().next_factual_segment(timeline)
     }
 
     fn fold_cursor(

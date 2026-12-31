@@ -5,8 +5,8 @@ use pos_core::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
     CounterfactualStoreErrorV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
     DependencyPageCursorV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
-    DependencyReadScopeV1, ForkGenerationV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    TimelineId, MAX_DEPENDENCY_EDGE_BYTES_V1, MAX_DEPENDENCY_NODE_INPUTS_V1,
+    DependencyReadScopeV1, ForkGenerationV1, PrefixCommitmentEntryV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, TimelineId, MAX_DEPENDENCY_EDGE_BYTES_V1, MAX_DEPENDENCY_NODE_INPUTS_V1,
     MAX_DEPENDENCY_OWNER_ID_BYTES_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
@@ -16,11 +16,12 @@ use pos_runtime::counterfactual::coordinator::{
 use ulid::Ulid;
 
 use super::dependency_graph::{
-    validate_dependency_graph_v1, DependencyEdgeCheckV1, DependencyGraphBoundsV1,
-    DependencyGraphErrorV1, DependencyGraphNodeOriginV1, DependencyGraphNodeV1,
-    ValidatedDependencyGraphV1, MAX_DEPENDENCY_GRAPH_EDGES_V1, MAX_DEPENDENCY_GRAPH_NODES_V1,
+    DependencyEdgeCheckV1, DependencyGraphBoundsV1, DependencyGraphErrorV1,
+    DependencyGraphNodeOriginV1, DependencyGraphNodeV1, ValidatedDependencyGraphV1,
+    MAX_DEPENDENCY_GRAPH_EDGES_V1, MAX_DEPENDENCY_GRAPH_NODES_V1,
 };
 use super::frontier::{dependency_graph_digest_v1, derive_recomputation_frontier_v1};
+use super::sealed_closure::{plan_graph, sealed_commitment, ClosureBuilderV1, GraphRowsV1};
 
 #[derive(Clone, Debug)]
 pub struct RecordedFrontierSourceV1<P> {
@@ -61,7 +62,32 @@ pub struct RecordedGraphScanV1 {
     edges_seen: usize,
     check: Option<DependencyEdgeCheckV1>,
     digest: Option<[u8; 32]>,
+    /// Where a scan over a sealed prefix is.
+    sealed: SealedScanV1,
+    commitment: Vec<PrefixCommitmentEntryV1>,
+    /// The generation's edges, gathered before its prefix sources are read.
+    gathered: Vec<InputDependencyV1>,
 }
+
+/// A scan over a sealed prefix reads the generation's rows, then the prefix
+/// nodes their edges name, and checks that closure.
+#[derive(Default)]
+enum SealedScanV1 {
+    /// The prefix is not sealed, or the closure's nodes are being checked.
+    #[default]
+    Unsealed,
+    Gathering,
+    Loading(Box<ClosureBuilderV1>),
+    /// The closure's edges that are left to check, and its digest.
+    Checking(std::vec::IntoIter<InputDependencyV1>, [u8; 32]),
+}
+
+/// A page of edges, how many of its rows belong to the graph, and those rows.
+type EdgePageV1 = (
+    DependencyPageV1<DependencyEdgeRecordV1>,
+    usize,
+    Vec<InputDependencyV1>,
+);
 
 /// What a scan does after a page.
 enum ScanNextV1 {
@@ -87,6 +113,12 @@ struct StepReadV1 {
 }
 
 impl StepReadV1 {
+    /// Count `rows` read, of `bytes` row bytes.
+    const fn count(&mut self, rows: usize, bytes: usize) {
+        self.rows += rows;
+        self.bytes += bytes;
+    }
+
     /// Count the check of `node` in this step, unless the step has checked
     /// `check_bytes`.
     const fn take(&mut self, node: &DependencyGraphNodeV1, check_bytes: usize) -> bool {
@@ -114,6 +146,9 @@ impl RecordedGraphScanV1 {
             edges_seen: 0,
             check: None,
             digest: None,
+            sealed: SealedScanV1::Unsealed,
+            commitment: Vec::new(),
+            gathered: Vec::new(),
         }
     }
 
@@ -134,7 +169,7 @@ impl RecordedGraphScanV1 {
     }
 }
 
-fn node_bytes(node: &DependencyNodeRecordV1) -> usize {
+pub(super) fn node_bytes(node: &DependencyNodeRecordV1) -> usize {
     node.coordinate().owner_id().len() + 32 * node.input_digests().len() + NODE_ROW_BYTES
 }
 
@@ -303,26 +338,12 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         if scan.digest.is_some() {
             return Ok(scan.digest);
         }
-        let reads = scope_reads(plan, self.generation);
         if scan.edge_total.is_none() {
-            let mut total = 0_u64;
-            for read in reads {
-                let edges = self.port.count_dependency_edges(read.scope)?;
-                total = total.saturating_add(edges);
-            }
-            scan.edge_total = Some(usize::try_from(total).unwrap_or(usize::MAX));
+            self.start_scan(plan, scan)?;
         }
         let mut step = StepReadV1::default();
         loop {
-            let read = reads[scan.read % reads.len()];
-            let next = if scan.read < NODE_READS {
-                self.scan_nodes(read, scan, &mut step)?
-            } else if !scan.checked {
-                self.check_nodes(plan, scan, &mut step)?
-            } else {
-                self.scan_edges(plan, read, scan, &mut step)?
-            };
-            match next {
+            match self.scan_part(plan, scan, &mut step)? {
                 ScanNextV1::Page => {}
                 ScanNextV1::Later => return Ok(None),
                 ScanNextV1::Done(digest) => {
@@ -331,6 +352,141 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
                 }
             }
         }
+    }
+
+    /// Count the edges the scan is to check and set where it starts: at the
+    /// generation's own rows when the parent prefix is sealed.
+    fn start_scan(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+    ) -> Result<(), RecordedGraphFaultV1> {
+        let commitment = sealed_commitment(&self.port, plan)?;
+        let skipped = usize::from(commitment.is_some());
+        let mut total = 0_u64;
+        for read in scope_reads(plan, self.generation).into_iter().skip(skipped) {
+            let edges = self.port.count_dependency_edges(read.scope)?;
+            total = total.saturating_add(edges);
+        }
+        scan.edge_total = Some(usize::try_from(total).unwrap_or(usize::MAX));
+        scan.read = skipped;
+        if let Some(commitment) = commitment {
+            scan.commitment = commitment;
+            scan.sealed = SealedScanV1::Gathering;
+        }
+        Ok(())
+    }
+
+    /// Read or check the next part of the graph.
+    fn scan_part(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let reads = scope_reads(plan, self.generation);
+        let read = reads[scan.read % reads.len()];
+        if scan.read < NODE_READS {
+            return self.scan_nodes(read, scan, step);
+        }
+        match (std::mem::take(&mut scan.sealed), scan.checked) {
+            (SealedScanV1::Gathering, _) => {
+                scan.sealed = SealedScanV1::Gathering;
+                self.gather_edges(plan, scan, step)
+            }
+            (SealedScanV1::Loading(closure), _) => self.load_closure(plan, closure, scan, step),
+            (SealedScanV1::Checking(edges, digest), true) => {
+                self.check_closed_edges(plan, (edges, digest), scan, step)
+            }
+            (sealed, false) => {
+                scan.sealed = sealed;
+                self.check_nodes(plan, scan, step)
+            }
+            (SealedScanV1::Unsealed, true) => self.scan_edges(plan, read, scan, step),
+        }
+    }
+
+    /// Read one page of the generation's edges, and want their prefix sources
+    /// after the last one.
+    fn gather_edges(
+        &self,
+        plan: &CounterfactualPlanV1,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let Some(limit) = scan.page(step, self.page_limit, MAX_DEPENDENCY_EDGE_BYTES_V1) else {
+            return Ok(ScanNextV1::Later);
+        };
+        let [_, read] = scope_reads(plan, self.generation);
+        let after = scan.after.clone();
+        let held = scan.gathered.len();
+        let (page, within, edges) = self.edge_page(read, (after, limit), held, step)?;
+        scan.gathered.extend(edges);
+        advance(scan, &page, within);
+        if scan.after.is_none() {
+            let closure = ClosureBuilderV1::new(
+                std::mem::take(&mut scan.commitment),
+                std::mem::take(&mut scan.nodes),
+                std::mem::take(&mut scan.gathered),
+            );
+            scan.sealed = SealedScanV1::Loading(Box::new(closure));
+        }
+        Ok(ScanNextV1::Page)
+    }
+
+    /// Read the next of the prefix sources, and check the closure once they are
+    /// all there.
+    fn load_closure(
+        &self,
+        plan: &CounterfactualPlanV1,
+        mut closure: Box<ClosureBuilderV1>,
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let Some(limit) = scan.page(step, self.page_limit, MAX_NODE_ROW_BYTES) else {
+            scan.sealed = SealedScanV1::Loading(closure);
+            return Ok(ScanNextV1::Later);
+        };
+        let loaded = closure.load(&self.port, plan, limit).map(|read| {
+            step.count(limit, read.bytes);
+            read.last
+        });
+        if matches!(loaded, Ok(true)) {
+            let closed = closure.build();
+            scan.nodes = closed.nodes;
+            scan.edge_total = Some(closed.edges.len());
+            scan.sealed = SealedScanV1::Checking(closed.edges.into_iter(), closed.digest);
+        } else {
+            scan.sealed = SealedScanV1::Loading(closure);
+        }
+        loaded.map(|_| ScanNextV1::Page)
+    }
+
+    /// Check the next of the closure's edges, and finish after the last one.
+    fn check_closed_edges(
+        &self,
+        plan: &CounterfactualPlanV1,
+        (mut edges, digest): (std::vec::IntoIter<InputDependencyV1>, [u8; 32]),
+        scan: &mut RecordedGraphScanV1,
+        step: &mut StepReadV1,
+    ) -> Result<ScanNextV1, RecordedGraphFaultV1> {
+        let Some(limit) = scan.page(step, self.page_limit, MAX_DEPENDENCY_EDGE_BYTES_V1) else {
+            scan.sealed = SealedScanV1::Checking(edges, digest);
+            return Ok(ScanNextV1::Later);
+        };
+        let part: Vec<_> = edges.by_ref().take(limit).collect();
+        let count = part.len();
+        let mut check = self.edge_check(plan, scan)?;
+        check.edges(part)?;
+        step.count(count, 0);
+        scan.edges_seen += count;
+        if edges.as_slice().is_empty() {
+            check.finish(scan.edges_seen)?;
+            return Ok(ScanNextV1::Done(digest));
+        }
+        scan.check = Some(check);
+        scan.sealed = SealedScanV1::Checking(edges, digest);
+        Ok(ScanNextV1::Page)
     }
 
     /// Check the next of the nodes read, as many as this step may still take.
@@ -408,20 +564,8 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
             return Ok(ScanNextV1::Later);
         };
         let after = scan.after.clone();
-        let page = read_page::<P, DependencyEdgeRecordV1>(&self.port, read, after, limit)?;
-        let within = page
-            .items()
-            .partition_point(|row| row.tick() <= read.through_tick);
-        if scan.edges_seen + within > row_caps(self.bounds).1 {
-            return Err(DependencyGraphErrorV1::ResourceLimitExceeded.into());
-        }
-        step.rows += page.items().len();
-        let sizes = page.items().iter().map(|row| row.as_bytes().len());
-        step.bytes += sizes.sum::<usize>();
-        let edges = page.items()[..within]
-            .iter()
-            .map(RecordedRowV1::convert)
-            .collect::<Result<Vec<_>, _>>()?;
+        let held = scan.edges_seen;
+        let (page, within, edges) = self.edge_page(read, (after, limit), held, step)?;
         let mut check = self.edge_check(plan, scan)?;
         check.edges(edges)?;
         scan.edges_seen += within;
@@ -433,25 +577,63 @@ impl<P: CounterfactualDependencyReadPortV1> RecordedFrontierSourceV1<P> {
         Ok(ScanNextV1::Page)
     }
 
-    fn read_graph(
+    /// Read one page of edges after `after`, of which the graph already holds
+    /// `held`: the page, how many of its rows belong to the graph, and those
+    /// rows.
+    fn edge_page(
         &self,
-        plan: &CounterfactualPlanV1,
-    ) -> Result<ValidatedDependencyGraphV1, RecordedGraphFaultV1> {
+        read: ScopeReadV1,
+        (after, limit): (Option<DependencyPageCursorV1>, usize),
+        held: usize,
+        step: &mut StepReadV1,
+    ) -> Result<EdgePageV1, RecordedGraphFaultV1> {
+        let page = read_page::<P, DependencyEdgeRecordV1>(&self.port, read, after, limit)?;
+        let within = page
+            .items()
+            .partition_point(|row| row.tick() <= read.through_tick);
+        if held + within > row_caps(self.bounds).1 {
+            return Err(DependencyGraphErrorV1::ResourceLimitExceeded.into());
+        }
+        let sizes = page.items().iter().map(|row| row.as_bytes().len());
+        step.count(page.items().len(), sizes.sum());
+        let edges = page.items()[..within]
+            .iter()
+            .map(RecordedRowV1::convert)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((page, within, edges))
+    }
+
+    /// The parent's prefix commitment when its prefix is sealed, and the rows
+    /// the graph is built from: a sealed prefix is not read whole, only what
+    /// the generation names.
+    fn graph_rows(&self, plan: &CounterfactualPlanV1) -> Result<GraphRowsV1, RecordedGraphFaultV1> {
         let caps = row_caps(self.bounds);
-        let mut nodes = Vec::new();
-        let mut edges = Vec::new();
-        for read in scope_reads(plan, self.generation) {
+        let commitment = sealed_commitment(&self.port, plan)?;
+        let skipped = usize::from(commitment.is_some());
+        let mut rows = GraphRowsV1 {
+            commitment,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        for read in scope_reads(plan, self.generation).into_iter().skip(skipped) {
             read_scope(
                 &self.port,
                 self.page_limit,
                 read,
                 caps,
-                &mut nodes,
-                &mut edges,
+                &mut rows.nodes,
+                &mut rows.edges,
             )?;
         }
-        validate_dependency_graph_v1(plan, self.bounds, nodes, edges)
-            .map_err(RecordedGraphFaultV1::Graph)
+        Ok(rows)
+    }
+
+    fn read_graph(
+        &self,
+        plan: &CounterfactualPlanV1,
+    ) -> Result<ValidatedDependencyGraphV1, RecordedGraphFaultV1> {
+        let rows = self.graph_rows(plan)?;
+        plan_graph(&self.port, plan, self.bounds, self.page_limit, rows)
     }
 }
 
@@ -596,7 +778,7 @@ pub(super) fn admission_error(fault: RecordedGraphFaultV1) -> CounterfactualAdmi
     }
 }
 
-fn graph_node(record: &DependencyNodeRecordV1) -> DependencyGraphNodeV1 {
+pub(super) fn graph_node(record: &DependencyNodeRecordV1) -> DependencyGraphNodeV1 {
     let coordinate = record.coordinate();
     DependencyGraphNodeV1 {
         node: DependencyNodeV1 {
@@ -647,4 +829,17 @@ fn provisional_outputs(
             class: node.class,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StepReadV1;
+
+    #[test]
+    fn a_step_counts_what_it_reads() {
+        let mut step = StepReadV1::default();
+        step.count(2, 10);
+        step.count(3, 7);
+        assert_eq!((step.rows, step.bytes), (5, 17));
+    }
 }

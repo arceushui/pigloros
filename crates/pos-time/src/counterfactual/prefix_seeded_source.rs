@@ -8,14 +8,14 @@ use pos_runtime::counterfactual::coordinator::{
 use pos_runtime::counterfactual::declared_generation::CounterfactualDeclaredGenerationV1;
 
 use super::dependency_graph::{
-    validate_dependency_graph_v1, DependencyGraphBoundsV1, DependencyGraphNodeV1,
-    ValidatedDependencyGraphV1,
+    DependencyGraphBoundsV1, DependencyGraphNodeV1, ValidatedDependencyGraphV1,
 };
 use super::frontier::dependency_graph_digest_v1;
 use super::frontier_source::{
     admission_error, derive_validated, prefix_read, read_scope, row_caps, RecordedGraphFaultV1,
     RecordedRowV1,
 };
+use super::sealed_closure::{plan_graph, sealed_commitment, GraphRowsV1};
 
 #[derive(Clone, Debug)]
 pub struct PrefixSeededFrontierSourceV1<P> {
@@ -101,24 +101,40 @@ impl<P: CounterfactualDependencyReadPortV1> PrefixSeededFrontierSourceV1<P> {
             .map(|graph| dependency_graph_digest_v1(&graph))
     }
 
+    /// The parent's prefix commitment when its prefix is sealed, and the rows
+    /// of the whole prefix when it is not: a sealed prefix is not read whole,
+    /// only what the declared edges name.
+    fn prefix_rows(
+        &self,
+        plan: &CounterfactualPlanV1,
+    ) -> Result<GraphRowsV1, RecordedGraphFaultV1> {
+        let commitment = sealed_commitment(&self.port, plan)?;
+        let mut rows = GraphRowsV1 {
+            commitment,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        if rows.commitment.is_none() {
+            read_scope(
+                &self.port,
+                self.page_limit,
+                prefix_read(plan),
+                row_caps(self.bounds),
+                &mut rows.nodes,
+                &mut rows.edges,
+            )?;
+        }
+        Ok(rows)
+    }
+
     fn read_graph(
         &self,
         plan: &CounterfactualPlanV1,
     ) -> Result<ValidatedDependencyGraphV1, RecordedGraphFaultV1> {
-        let mut nodes = Vec::new();
-        let mut edges = Vec::new();
-        read_scope(
-            &self.port,
-            self.page_limit,
-            prefix_read(plan),
-            row_caps(self.bounds),
-            &mut nodes,
-            &mut edges,
-        )?;
-        nodes.extend(self.nodes.iter().cloned());
-        edges.extend(self.edges.iter().cloned());
-        validate_dependency_graph_v1(plan, self.bounds, nodes, edges)
-            .map_err(RecordedGraphFaultV1::Graph)
+        let mut rows = self.prefix_rows(plan)?;
+        rows.nodes.extend(self.nodes.iter().cloned());
+        rows.edges.extend(self.edges.iter().cloned());
+        plan_graph(&self.port, plan, self.bounds, self.page_limit, rows)
     }
 }
 

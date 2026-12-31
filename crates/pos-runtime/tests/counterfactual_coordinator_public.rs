@@ -39,9 +39,9 @@ use pos_core::{
     DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId,
     ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
     Event, EventDraft, EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkGenerationV1, Hash,
-    InvalidationConflictV1, Kind, PipelineContractErrorV1, PipelineDraftBatchV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
+    FactualNextSegmentV1, FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1,
+    ForkGenerationV1, Hash, InvalidationConflictV1, Kind, PipelineContractErrorV1,
+    PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
     Timeline, TimelineId, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
     MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1, MAX_TICK_DEPENDENCY_NODES_V1,
@@ -498,6 +498,16 @@ impl<const MODE: u8> ClassifiedBackend for Rigged<MODE> {
 }
 
 impl<const MODE: u8> CounterfactualDependencyReadPortV1 for Rigged<MODE> {
+    fn read_sealed_prefix(
+        &self,
+        timeline: pos_core::TimelineId,
+        through_tick: u64,
+        digests: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+        self.store
+            .read_sealed_prefix(timeline, through_tick, digests)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -560,8 +570,11 @@ impl<const MODE: u8> FactualPrefixReadPortV1 for Rigged<MODE> {
         self.store.last_step_node(timeline, owner)
     }
 
-    fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        self.store.factual_set_counts(timeline)
+    fn next_factual_segment(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<FactualNextSegmentV1, CoreError> {
+        self.store.next_factual_segment(timeline)
     }
 
     fn fold_cursor(
@@ -2123,6 +2136,21 @@ fn fork_and_parent_cut_must_match<B: RecordingBackend>() -> TestResult {
     Ok(())
 }
 both_backends!(fork_and_parent_cut_must_match);
+
+/// A parent bound to a community profile serves no counterfactual work from a
+/// cut before the Tick it is bound from. Only the Memory store holds profiles.
+#[test]
+fn an_earlier_cut_of_a_community_bound_parent_is_unavailable() -> TestResult {
+    let mut setup = setup::<MemoryStore>(&BASE)?;
+    let root = setup.fixture.root;
+    let later = seeded_tick(PARENT_CUT_TICK + 1, CUT_SEQ + 1, CUT_SEQ + 1)?;
+    setup.store.seed_factual_prefix(root, &[later])?;
+    setup.store.bind_community_profile_for_test(root);
+    let outcome = admit(&mut setup);
+    assert_rejected(&setup, &outcome, &AdmissionError::ParentUnavailable, 0)?;
+    assert_eq!(setup.source.calls, 0);
+    Ok(())
+}
 
 fn incomplete_dependency_graph_is_rejected<B: RecordingBackend>() -> TestResult {
     let mut setup = setup::<B>(&Spec {

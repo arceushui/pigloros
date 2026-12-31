@@ -1184,6 +1184,10 @@ pub struct RecomputationFrontierV1 {
     pub classification_bundle_digest: [u8; 32],
     pub provenance_digest: [u8; 32],
     pub frontier_digest: [u8; 32],
+    /// Whether the frontier is over a sealed prefix, which is written as
+    /// `RCF1` version 2 with a referenced-root closure digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_prefix: bool,
 }
 
 /// One invalidated factual artifact in the old Fork generation.
@@ -6673,6 +6677,7 @@ pub mod tests {
             classification_bundle_digest: [5; 32],
             provenance_digest: [6; 32],
             frontier_digest: [7; 32],
+            sealed_prefix: false,
         };
         let invalidation = SuffixInvalidationV1 {
             invalidation_id: [2; 16],
