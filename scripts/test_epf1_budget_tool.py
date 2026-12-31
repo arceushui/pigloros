@@ -170,12 +170,18 @@ def drop_ins(row: int) -> list[Path]:
     ]
 
 
+def principal_document(principal: str = tool.TRIAL_PRINCIPAL) -> str:
+    return f'principal_id = "{principal}"\nactor_entity_ids = ["{tool.TRIAL_ACTORS[0]}"]\n'
+
+
 class FakeHost(tool.Host):
     """A tool.Host over a temporary directory, with a fake systemd and Gateway."""
 
     def __init__(self, base: Path, row: int) -> None:
         super().__init__(base / "store", base / "proc", base / "cgroup")
         make_store(self.store)
+        self.principal = base / "principal.cred"
+        self.principal.write_text(principal_document())
         (self.store / "trust-state.db").write_bytes(b"trust")
         (self.store / "trust-state.db-wal").write_bytes(b"wal")
         (self.store / "stale").mkdir()
@@ -230,6 +236,10 @@ class FakeHost(tool.Host):
 
     def advance(self, seconds: float) -> None:
         self.clock += seconds
+
+    def run(self, *command: str) -> tuple[int, str, str]:
+        assert command[:2] == ("systemd-creds", "decrypt"), command
+        return 0, Path(command[-2]).read_text(), ""
 
     def systemd_run(self, *arguments: str) -> None:
         self.calls.append("hold")
@@ -369,6 +379,14 @@ class RunTests(Fixture):
             "answered no": lambda h: h.state.pop("FragmentPath"),
             "run systemctl daemon-reload": lambda h: h.state.update(NeedDaemonReload="yes"),
             "Python 3.12 or newer": lambda h: setattr(h, "python", (3, 11)),
+            "not the one of the workload": lambda h: h.principal.write_text(
+                principal_document("01JC0GATEWAY0THERPR1NC1PA1")
+            ),
+            "there is no credential": lambda h: h.principal.unlink(),
+            "is not TOML": lambda h: h.principal.write_text("="),
+            "can't open the credential": lambda h: setattr(
+                h, "run", lambda *command: (1, "", "made up")
+            ),
         }
         for message, change in cases.items():
             with self.subTest(message):

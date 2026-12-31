@@ -619,6 +619,7 @@ def run(
                 raise tool.Refused(f"{release_table} holds no {epf1.name}")
             epf1_digests[chosen["epf1"]] = blake3(epf1.read_bytes()).hex()
         tool.check_restore(host, prepared, replace_store)
+        tool.check_trial_principal(host.run, host.principal)
     except tool.RunFailed as error:
         raise tool.Refused(str(error)) from error
     if not (prepared / KEY_FILE).is_file():

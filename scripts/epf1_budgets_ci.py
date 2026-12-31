@@ -17,9 +17,10 @@ lists with ``epf1_budget_tool.py``; the records go to ``<work>/records``.
 records in ``<work>/parity-records``; any failure fails the command.
 ``acceptance`` installs it again in each mode, prepares the store with
 ``epf1_acceptance/setup-store.sh``, sees ``epf1_acceptance_tool.py`` accept the
-host against its own description and refuse an added drop-in, signs throwaway
-successor TPS1 files and runs the tool's negative cases and clean-room client;
-the records go to ``<work>/acceptance-records``.
+host against its own description and refuse an added drop-in, a changed program
+and a changed host fact, signs throwaway successor TPS1 files and runs the
+tool's negative cases and clean-room client; the records go to
+``<work>/acceptance-records``.
 
 It installs programs, units and credentials, so it runs only on a throwaway CI
 runner with passwordless sudo. Its values are no release evidence.
@@ -65,6 +66,8 @@ from check_resident_keys_systemd import (
 LISTS = ROOT / "scripts/epf1_budgets"
 PARITY_PROGRAM = ROOT / "scripts/epf1_parity_tool.py"
 ACCEPTANCE_PROGRAM = ROOT / "scripts/epf1_acceptance_tool.py"
+# The package that is held to change a host fact.
+HELD_PACKAGE = "coreutils"
 # How long the short successor lives, past the margin of the host's mode.
 EXPIRY_SECONDS = 90
 WORKLOADS = ("live", "replay", "deterministic")
@@ -388,31 +391,48 @@ def parity(options: argparse.Namespace) -> None:
 
 
 def check_approval(host: Gateway, records: Path) -> None:
-    """The host is accepted against its own description, and an added drop-in refused."""
+    """The host is accepted against its own description, and each change refused by name."""
     approved = records / f"approved-{host.mode}.json"
     program = ["sudo", PYTHON, str(ACCEPTANCE_PROGRAM)]
     # The Air-Gapped network facts are read from inside the running service.
     host.start()
     command = [*program, "describe", "--mode", host.mode, "--out", str(approved)]
     subprocess.run(command, check=True, timeout=RUN_TIMEOUT)
-    command = [*program, "check", "--approved", str(approved)]
-    check(
-        subprocess.run(command, timeout=RUN_TIMEOUT).returncode == 0,
-        "the host was not accepted against its own description",
-    )
+    command = [*program, "check", "--approved", str(approved), "--records", str(records)]
+
+    def accepted() -> None:
+        check(
+            subprocess.run(command, timeout=RUN_TIMEOUT).returncode == 0,
+            "the host was not accepted against its own description",
+        )
+
+    def refused(what: str, line: str) -> None:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=RUN_TIMEOUT)
+        print(done.stdout, end="", flush=True)
+        check(done.returncode == 1 and line in done.stdout, f"{what} was not refused by its name")
+
+    accepted()
     added = f"{UNITS}/{UNIT}.d/zz-unapproved.conf"
     source = records.parent / f"unapproved-{host.mode}.conf"
     source.write_text("[Service]\nNice=5\n", encoding="ascii")
     root("install", "-m", "0644", str(source), added)
     root("systemctl", "daemon-reload")
-    done = subprocess.run(command, capture_output=True, text=True, timeout=RUN_TIMEOUT)
-    print(done.stdout, end="", flush=True)
+    refused("an added drop-in", f"unit file {added} is only in the second")
     root("rm", added)
     root("systemctl", "daemon-reload")
-    check(
-        done.returncode == 1 and f"unit file {added}: on this host" in done.stdout,
-        "an added drop-in was not refused by its name",
-    )
+    program_bytes = Path(BINARY).read_bytes()
+    original = records.parent / f"program-{host.mode}"
+    original.write_bytes(program_bytes)
+    changed = records.parent / f"changed-program-{host.mode}"
+    # Bytes after the end of a program do not change what it does.
+    changed.write_bytes(program_bytes + b"\0")
+    root("install", "-m", "0755", str(changed), BINARY)
+    refused("a changed program", f"the program {BINARY}: not the approved one")
+    root("install", "-m", "0755", str(original), BINARY)
+    root("apt-mark", "hold", HELD_PACKAGE)
+    refused("a changed host fact", "fact held_packages differs")
+    root("apt-mark", "unhold", HELD_PACKAGE)
+    accepted()
     host.stop()
 
 
@@ -470,7 +490,12 @@ def acceptance(options: argparse.Namespace) -> None:
             plan, row = parity_tool.plans_of(host.mode)["replay"]
             start_registered(host, plan["rows"][str(row)]["drop_ins"])
             check_approval(host, records)
+            # Saved again: the run takes no store that holds more than the prepared one.
+            prepared = Path(f"{prepared}-served")
+            script = ROOT / "scripts/epf1_acceptance/setup-store.sh"
+            setup_store(shim, script, "save", str(prepared))
             command = ["sudo", PYTHON, str(ACCEPTANCE_PROGRAM), "run", "--mode", host.mode]
+            command += ["--approved", str(records / f"approved-{host.mode}.json")]
             command += ["--prepared", str(prepared), "--records", str(records)]
             command += ["--replace-store", "--origin", "ci"]
             if host.mode == "air-gapped":

@@ -88,6 +88,9 @@ python3 scripts/epf1_parity_tool.py judge local-record.json air-gapped-record.js
 On the Air-Gapped host pass `--mode air-gapped`; the requests are then made from inside the
 service's network namespace.
 
+The program replaces and removes the database and the key file, so it refuses a host whose Local
+Principal is not the one of the setup script, as the budget runs do.
+
 Each list starts from the prepared store restored as a whole, the database and the resident key
 file together. **At the end the program removes both**, because an erasure also stays in the key
 file's deletion log. Set both up anew before the Gateway is used again.

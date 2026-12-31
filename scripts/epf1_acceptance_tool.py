@@ -3,16 +3,17 @@
 
 Usage:
   sudo python3 epf1_acceptance_tool.py describe --mode local|air-gapped --out FILE
-  sudo python3 epf1_acceptance_tool.py check --approved FILE
-  sudo python3 epf1_acceptance_tool.py run --mode local|air-gapped --prepared DIR
-      --successors FILE [--closure-other DIR] --records DIR --replace-store
-      --origin release-host|ci
+  sudo python3 epf1_acceptance_tool.py check --approved FILE --records DIR
+  sudo python3 epf1_acceptance_tool.py run --mode local|air-gapped --approved FILE
+      --prepared DIR --successors FILE [--closure-other DIR] --records DIR
+      --replace-store --origin release-host|ci
 
 ``describe`` writes what this host has; it approves nothing. ``check`` refuses,
 by name, every difference between an approved record and this host. ``run``
-sees the installed Gateway refuse each negative case and runs the clean-room
-client against it, and at its end removes the database, the key file and the
-trust state store. ``scripts/epf1_acceptance/README.md`` describes the files.
+takes only an approved host with trial state, sees the installed Gateway refuse
+each negative case and runs the clean-room client against it, and at its end
+removes the database, the key file and the trust state store.
+``scripts/epf1_acceptance/README.md`` describes the files.
 
 Needs Python 3.12 or newer, on Linux.
 """
@@ -25,6 +26,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -45,6 +47,10 @@ ADVANCE = "piglor-gateway-trust-policy-advance.service"
 PROVISION = "piglor-gateway-trust-state-provision.service"
 GENESIS = "trust-policy-genesis.tps1"
 SUCCESSOR = "trust-policy-successor.tps1"
+TRUST_DATABASE = "trust-state.db"
+# The namespace, with a second interface, that the extra-interface case gives the unit.
+NETNS = "pigloros-acceptance"
+INTERFACE_NAME = "pigloros0"
 # Sorts after the drop-ins of a list, so its settings win.
 OVERRIDE = "zz-epf1-acceptance.conf"
 CLOSURE = "/usr/share/pigloros/closure"
@@ -64,13 +70,11 @@ INACTIVE = "registration is inactive: the execution profile live-{}-v1 is not in
 INTERFACE = "an interface other than lo or a fallback tunnel device exists"
 CAPABILITY = "the process holds a network capability"
 BUNDLE = "the Air-Gapped bundle closure is refused:"
+UNVERIFIED = (
+    "live-air-gapped-v1 is not installed: the Air-Gapped bundle closure is not verified for it"
+)
 PRODUCT_LINES = ("Error: ", "piglor-gateway: ")
 
-# Facts that are not compared as they are: the units are compared by their
-# digests, the program by its own, and the rest changes from one read to the next.
-SKIPPED = ("collected_at", "clock", "unit", "unit_sha256", "unit_properties", "gateway_sha256")
-# The files of /proc/<pid>/net that name interfaces; the rest of them count packets.
-NAMING = ("dev", "route", "ipv6_route", "if_inet6")
 APPROVED_MEMBERS = {"format", "mode", "host_sha256", "binary_sha256", "units", "facts"}
 
 
@@ -106,35 +110,6 @@ class Host(tool.Host):
         os.chown(path, owner, group)
 
 
-def interfaces(name: str, text: str) -> list[str]:
-    """The interfaces that a file of /proc/<pid>/net names."""
-    lines = text.splitlines()
-    if name == "dev":
-        return [line.split(":", 1)[0].strip() for line in lines[2:]]
-    if name == "route":
-        return [line.split()[0] for line in lines[1:]]
-    return [line.split()[-1] for line in lines]
-
-
-def stable_facts(found: dict) -> dict:
-    """The facts of ``collect_host_facts`` that one host answers the same each time."""
-    kept = {
-        name: value
-        for name, value in found.items()
-        if name not in SKIPPED and not name.startswith("net_")
-    }
-    if kept.get("swap") is not None:
-        # The name, type and size of each area; what is in use changes.
-        areas = kept["swap"].splitlines()
-        kept["swap"] = "\n".join(" ".join(line.split()[:3]) for line in areas)
-    for name in NAMING:
-        fact = f"net_{name}"
-        if fact in found:
-            text = found[fact]
-            kept[fact] = None if text is None else sorted(set(interfaces(name, text)))
-    return kept
-
-
 def unit_digests(host: Host) -> tuple[dict, list[str]]:
     """The SHA-256 of every Gateway unit and drop-in, and the units changed since loaded."""
     listed = host.systemctl("list-unit-files", UNITS, "--no-legend", "--plain")
@@ -162,7 +137,7 @@ def described(host: Host, mode: str) -> tuple[dict, list[str]]:
         "host_sha256": parity.host_identifier(host.machine_id),
         "binary_sha256": found["gateway_sha256"],
         "units": units,
-        "facts": stable_facts(found),
+        "facts": found,
     }
     return document, changed
 
@@ -182,18 +157,14 @@ def describe(host: Host, mode: str) -> dict:
     return document
 
 
-def map_differences(what: str, approved: dict, found: dict) -> list[str]:
-    problems = []
-    for name in sorted({*approved, *found}):
-        if name not in found:
-            problems.append(f"{what} {name}: in the approved record, not on this host")
-        elif name not in approved:
-            problems.append(f"{what} {name}: on this host, not in the approved record")
-        elif found[name] is None:
-            problems.append(f"{what} {name}: can't be read")
-        elif found[name] != approved[name]:
-            problems.append(f"{what} {name}: differs from the approved record")
-    return problems
+def compared(what: str, approved: dict, found: dict) -> list[str]:
+    """Every difference by name; a value that can't be read here is one."""
+    unread = {name for name, value in found.items() if value is None}
+    rest = facts.differences(
+        *({n: v for n, v in side.items() if n not in unread} for side in (approved, found))
+    )
+    lines = [f"{what} {name}: can't be read" for name in sorted(unread)]
+    return lines + [f"{what} {line}" for line in rest]
 
 
 def check(host: Host, approved: dict) -> list[str]:
@@ -211,15 +182,96 @@ def check(host: Host, approved: dict) -> list[str]:
     problems = []
     if found["host_sha256"] != approved["host_sha256"]:
         problems.append("the machine: not the approved one")
-    if found["binary_sha256"] != approved["binary_sha256"]:
+    binary = found["binary_sha256"]
+    if binary is None or binary != approved["binary_sha256"]:
         problems.append(f"the program {facts.PROGRAM}: not the approved one")
     pid = host.properties("MainPID")["MainPID"]
     if pid != "0" and tool.digest(host.proc / pid / "exe") != approved["binary_sha256"]:
         problems.append(f"the running program of {tool.SERVICE}: not the approved one")
     problems += [f"unit {name}: changed since systemd loaded it" for name in changed]
-    problems += map_differences("unit file", approved["units"], found["units"])
-    problems += map_differences("fact", approved["facts"], found["facts"])
+    problems += compared("unit file", approved["units"], found["units"])
+    problems += compared("fact", approved["facts"], found["facts"])
     return problems
+
+
+def load_approved(path: Path) -> dict:
+    try:
+        return tool.load(path)
+    except (OSError, ValueError) as error:
+        raise tool.Refused(f"{path}: {error}") from error
+
+
+def refuse_records_in_the_store(host: Host, records: Path) -> None:
+    if Path(os.path.realpath(records)).is_relative_to(host.store):
+        raise tool.Refused(f"the records directory must lie outside {host.store}")
+
+
+def record_path(records: Path, name: str, at: datetime, run_id: str) -> Path:
+    return records / f"{name}-{at:%Y%m%dT%H%M%S.%fZ}-{run_id}.json"
+
+
+def checked(host: Host, approved_path: Path, records: Path) -> list[str]:
+    """``check``, with its result written into ``records``."""
+    refuse_records_in_the_store(host, records)
+    approved = load_approved(approved_path)
+    problems = check(host, approved)
+    at = datetime.now(timezone.utc)
+    record = {
+        "format": FORMAT,
+        "mode": approved["mode"],
+        "checked_at": at.isoformat(),
+        "host_sha256": parity.host_identifier(host.machine_id),
+        "approved_sha256": tool.digest(approved_path),
+        "status": "failed" if problems else "passed",
+        "differences": problems,
+    }
+    records.mkdir(parents=True, exist_ok=True)
+    target = record_path(records, f"check-{approved['mode']}", at, uuid.uuid4().hex)
+    tool.write_record(target, record)
+    return problems
+
+
+def store_ids(directory: Path) -> set[tuple[str, str]]:
+    """The Timeline and Event IDs of the database of a stopped store."""
+    with tool.database_copy(directory) as database:
+        return {
+            *(("Timeline", row[0]) for row in database.execute("SELECT id FROM timelines")),
+            *(("Event", row[0]) for row in database.execute("SELECT event_id FROM events")),
+        }
+
+
+def check_only_prepared(store: Path, prepared: Path) -> None:
+    """Refuse a store or a trust state that holds what the prepared store lacks.
+
+    A store without a database and a key file passes, and so does one without a
+    trust state. Anything that can't be read or compared refuses.
+    """
+    database_files = (f"{tool.DATABASE}-", parity.KEY_FILE)
+    try:
+        names = {path.name for path in store.iterdir()}
+        if any(n == tool.DATABASE or n.startswith(database_files) for n in names):
+            lacking = store_ids(store) - store_ids(prepared)
+            if lacking:
+                raise tool.Refused(
+                    f"{store} holds {len(lacking)} Timelines and Events that {prepared} lacks:"
+                    " it is not the prepared store's trial state"
+                )
+        if names & tool.TRUST_FILES:
+            if f"{TRUST_DATABASE}-journal" in names:
+                raise tool.Refused("the trust state store has a leftover journal")
+            with tool.database_copy(store, TRUST_DATABASE) as database:
+                stored = database.execute(
+                    "SELECT exact_bytes FROM deployment_trust_state"
+                ).fetchall()
+            if stored != [((prepared / GENESIS).read_bytes(),)]:
+                raise tool.Refused(
+                    f"the trust state store holds another TPS1 than the {GENESIS} of"
+                    f" {prepared}: it is not the prepared store's trial state"
+                )
+    except (OSError, sqlite3.Error) as error:
+        raise tool.Refused(
+            f"{store} can't be compared with {prepared}: {type(error).__name__}: {error}"
+        ) from error
 
 
 def instant(text: str) -> float:
@@ -279,7 +331,13 @@ class Run:
     """The cases of one host, and what the current one has seen."""
 
     def __init__(
-        self, host: Host, mode: str, prepared: Path, successors: dict, closure_other: Path | None
+        self,
+        host: Host,
+        mode: str,
+        prepared: Path,
+        successors: dict,
+        closure_other: Path | None,
+        approved: dict,
     ) -> None:
         self.host = host
         self.mode = mode
@@ -288,7 +346,11 @@ class Run:
         self.closure_other = closure_other
         self.plan, self.row = parity.plans_of(mode)["replay"]
         self.drop_ins = [ROOT / name for name in self.plan["rows"][str(self.row)]["drop_ins"]]
+        self.approved = approved
         self.binary = None
+        # Set before the first restore: only then does the end of the run remove state.
+        self.restored = False
+        self.namespace_added = False
         self.steps: list[dict] = []
         self.service = None
         self.variables: dict = {}
@@ -343,6 +405,7 @@ class Run:
         """The prepared store and a trust state from the genesis TPS1."""
         self.stop()
         self.configure(None)
+        self.restored = True
         tool.restore(self.host, self.prepared)
         self.remove_trust_state()
         self.start_unit(PROVISION)
@@ -352,8 +415,8 @@ class Run:
         self.start_unit(tool.SERVICE)
         self.service = tool.Service(self.host, namespaced=tool.air_gapped(self.row))
         binary = tool.digest(self.host.proc / str(self.service.pid) / "exe")
-        if self.binary not in (None, binary):
-            raise tool.RunFailed("the program changed between the cases")
+        if binary != self.approved.get("binary_sha256"):
+            raise tool.RunFailed("the program is not the approved one")
         self.binary = binary
         self.service.await_health(TIMEOUT, 0.1)
         self.said("serve", tool.SERVICE, registration)
@@ -369,6 +432,34 @@ class Run:
             self.host.sleep(0.5)
         self.see("start", {"state": "failed"}, {"state": state})
         self.said("reason", tool.SERVICE, words)
+
+    def approval(self) -> list[str]:
+        """``check`` on this host before anything is replaced.
+
+        The Air-Gapped network facts are read from inside the running service.
+        """
+        if self.mode != "air-gapped":
+            return check(self.host, self.approved)
+        try:
+            self.start_unit(tool.SERVICE)
+            tool.Service(self.host, namespaced=True).await_health(TIMEOUT, 0.1)
+            return check(self.host, self.approved)
+        except (OSError, subprocess.CalledProcessError, tool.RunFailed) as error:
+            raise tool.Refused(f"the approved record can't be checked: {error}") from error
+        finally:
+            self.stop()
+
+    # The second interface.
+
+    def ip(self, *arguments: str) -> None:
+        code, _, err = self.host.run("ip", *arguments)
+        if code != 0:
+            raise tool.RunFailed(f"ip {' '.join(arguments)}: {err.strip()}")
+
+    def remove_namespace(self) -> None:
+        if self.namespace_added:
+            self.ip("netns", "del", NETNS)
+            self.namespace_added = False
 
     # The requests.
 
@@ -420,10 +511,10 @@ class Run:
         self.see(step, {"status": status, "code": code, "written": False}, observed)
 
     def retried(self, step: str) -> None:
-        """An exact retry of the accepted action keeps its stored answer."""
+        """An exact retry of the accepted action is answered 200 with what was stored."""
         status, document = self.action(1)
         observed = {"status": status, "same_answer": document == self.first}
-        self.see(step, {"status": 201, "same_answer": True}, observed)
+        self.see(step, {"status": 200, "same_answer": True}, observed)
 
     def advance(self, name: str, refusal: str | None = None) -> None:
         """Install a successor TPS1 through its unit, or see it refused."""
@@ -482,7 +573,13 @@ class Run:
         self.refused("new action", 2, 409, "incompatible-profile")
 
     def extra_interface(self) -> None:
-        self.refused_start("[Service]\nPrivateNetwork=no\n", INTERFACE)
+        # One that a killed run left.
+        self.host.run("ip", "netns", "del", NETNS)
+        self.ip("netns", "add", NETNS)
+        self.namespace_added = True
+        self.ip("-n", NETNS, "link", "add", INTERFACE_NAME, "type", "dummy")
+        override = "[Service]\nPrivateNetwork=no\n"
+        self.refused_start(f"{override}NetworkNamespacePath=/run/netns/{NETNS}\n", INTERFACE)
 
     def extra_capability(self) -> None:
         override = "[Service]\nCapabilityBoundingSet=CAP_NET_ADMIN\n"
@@ -503,17 +600,28 @@ class Run:
         command = command.replace(f"--bundle {CLOSURE}", f"--bundle {folder}")
         return folder, f"[Service]\nExecStart=\n{command}\n"
 
-    def closure_missing(self) -> None:
+    def served_copy(self) -> tuple[Path, str]:
+        """A copy of the installed closure that the Gateway is seen to register with."""
         folder, override = self.bundled(self.host.facts.path(CLOSURE))
-        members = sorted(
-            path for path in folder.rglob("*") if path.is_file() and path.name != MANIFEST
+        self.serve(override)
+        self.stop()
+        return folder, override
+
+    def closure_missing(self) -> None:
+        folder, override = self.served_copy()
+        member = min(
+            path.relative_to(folder).as_posix()
+            for path in folder.rglob("*")
+            if path.is_file() and path.name != MANIFEST
         )
-        members[0].unlink()
-        self.refused_start(override, BUNDLE)
+        (folder / member).unlink()
+        self.refused_start(override, f"{BUNDLE} {member}: is missing")
 
     def closure_mismatch(self) -> None:
-        _, override = self.bundled(self.closure_other)
+        _, override = self.served_copy()
+        self.bundled(self.closure_other)
         self.serve(override, registration=INACTIVE.format(self.mode))
+        self.said("closure", tool.SERVICE, UNVERIFIED)
         self.timeline()
         self.refused("new action", 1, 400, "unsupported-version")
 
@@ -559,7 +667,13 @@ class Run:
             command = ["nsenter", "--target", str(self.service.pid), "--net", "--", *command]
         command += ["--", sys.executable, "-I", str(folder / "pigloros.py"), *arguments]
         command += ["--actor", self.plan["variables"]["actor"], "--state-dir", str(state)]
-        done = self.host.execute(command, {"HOME": str(state), "PATH": "/usr/bin:/bin"})
+        try:
+            done = self.host.execute(command, {"HOME": str(state), "PATH": "/usr/bin:/bin"})
+        except subprocess.TimeoutExpired:
+            # The exception's text holds the command, with the IDs among its arguments.
+            raise tool.RunFailed(
+                f"the client's {step} did not end within {CLIENT_TIMEOUT} s"
+            ) from None
         entry = {"step": step, "exit": done.returncode}
         self.steps.append(entry)
         printed = documents(done.stdout)
@@ -641,22 +755,26 @@ class Run:
         return entry
 
     def clean_up(self) -> None:
-        """Remove what the cases wrote: the override, the state and the scratch files."""
+        """Remove what the run wrote: the override, the scratch files and the namespace,
+        and, once the prepared store was restored, the state.
+        """
         self.stop()
         self.configure(None)
-        parity.remove_state(self.host)
-        self.remove_trust_state()
-        (self.host.store / SUCCESSOR).unlink(missing_ok=True)
+        if self.restored:
+            parity.remove_state(self.host)
+            self.remove_trust_state()
+            (self.host.store / SUCCESSOR).unlink(missing_ok=True)
         shutil.rmtree(self.host.scratch, ignore_errors=True)
+        self.remove_namespace()
 
 
-def refuse_unfit(
-    run: Run, records: Path, replace_store: bool, closure_other: Path | None
-) -> None:
-    """Refuse the run before anything changes."""
-    host = run.host
+def refuse_unfit(run: Run, records: Path, replace_store: bool) -> None:
+    """Refuse the run before anything is replaced or removed."""
+    host, closure_other = run.host, run.closure_other
     if host.python < tool.MINIMUM_PYTHON:
         raise tool.Refused("Python 3.12 or newer is needed")
+    if not isinstance(run.approved, dict) or run.approved.get("mode") != run.mode:
+        raise tool.Refused(f"the approved record is not one of mode {run.mode}")
     try:
         tool.check_unit(host, run.row, run.drop_ins)
         tool.check_restore(host, run.prepared, replace_store)
@@ -665,8 +783,7 @@ def refuse_unfit(
     for name in (parity.KEY_FILE, GENESIS):
         if not (run.prepared / name).is_file():
             raise tool.Refused(f"{run.prepared} holds no {name}")
-    if Path(os.path.realpath(records)).is_relative_to(host.store):
-        raise tool.Refused(f"the records directory must lie outside {host.store}")
+    refuse_records_in_the_store(host, records)
     wait = run.successors["valid_through"] - DRIFT_MARGIN[run.mode] - host.now()
     if not 0 < wait <= MAX_WAIT:
         raise tool.Refused(
@@ -676,6 +793,11 @@ def refuse_unfit(
         closure_other is None or not (closure_other / MANIFEST).is_file()
     ):
         raise tool.Refused("an Air-Gapped run needs --closure-other with another whole closure")
+    tool.check_trial_principal(host.run, host.principal)
+    check_only_prepared(host.store, run.prepared)
+    problems = run.approval()
+    if problems:
+        raise tool.Refused("\n".join(["this host differs from the approved record", *problems]))
 
 
 def run(
@@ -687,11 +809,13 @@ def run(
     records: Path,
     replace_store: bool,
     origin: str,
+    approved_path: Path,
 ) -> dict:
     """Every negative case and the client on this host; refusals raise first."""
     found = read_successors(successors)
-    cases = Run(host, mode, prepared, found, closure_other)
-    refuse_unfit(cases, records, replace_store, closure_other)
+    approved = load_approved(approved_path)
+    cases = Run(host, mode, prepared, found, closure_other, approved)
+    refuse_unfit(cases, records, replace_store)
     records.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc)
     record = {
@@ -703,6 +827,7 @@ def run(
         "status": "failed",
         "failure": "interrupted",
         "host_sha256": parity.host_identifier(host.machine_id),
+        "approved_sha256": tool.digest(approved_path),
         "binary_sha256": None,
         "successor_sha256": {
             name: tool.digest(found[name]) for name in ("revoked", "stale", "expired")
@@ -710,7 +835,7 @@ def run(
         "cases": {},
         "client": None,
     }
-    target = records / f"acceptance-{mode}-{started:%Y%m%dT%H%M%S.%fZ}-{record['run_id']}.json"
+    target = record_path(records, f"acceptance-{mode}", started, record["run_id"])
     tool.write_record(target, record)
     try:
         host.scratch.mkdir(mode=0o755, exist_ok=True)
@@ -741,11 +866,12 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     what = commands.add_parser("describe", help="write what this host has")
     what.add_argument("--mode", choices=MODES, required=True)
     what.add_argument("--out", type=Path, required=True)
-    checked = commands.add_parser("check", help="refuse any difference from an approved record")
-    checked.add_argument("--approved", type=Path, required=True)
+    compare = commands.add_parser("check", help="refuse any difference from an approved record")
+    for name in ("--approved", "--records"):
+        compare.add_argument(name, type=Path, required=True)
     ran = commands.add_parser("run", help="see the negative cases and run the client")
     ran.add_argument("--mode", choices=MODES, required=True)
-    for name in ("--prepared", "--successors", "--records"):
+    for name in ("--approved", "--prepared", "--successors", "--records"):
         ran.add_argument(name, type=Path, required=True)
     ran.add_argument("--closure-other", type=Path)
     ran.add_argument("--replace-store", action="store_true")
@@ -761,13 +887,10 @@ def main(arguments: list[str], host: Host | None = None) -> int:
             tool.write_record(options.out, describe(host, options.mode))
             return 0
         if options.command == "check":
-            try:
-                approved = tool.load(options.approved)
-            except (OSError, ValueError) as error:
-                raise tool.Refused(f"{options.approved}: {error}") from error
-            problems = check(host, approved)
-            for problem in problems:
-                print(problem)
+            problems = checked(host, options.approved, options.records)
+            if problems:
+                print("the first is the approved record, the second this host")
+                print("\n".join(problems))
             print("refused: this host differs" if problems else "this host is as approved")
             return 1 if problems else 0
         with parity.handling(parity.interrupt, *parity.STOP_SIGNALS):
@@ -780,6 +903,7 @@ def main(arguments: list[str], host: Host | None = None) -> int:
                 options.records,
                 options.replace_store,
                 options.origin,
+                options.approved,
             )
         for name, entry in {**record["cases"], "client": record["client"]}.items():
             print(f"{name}: {entry['status']} {entry['failure'] or ''}".rstrip())

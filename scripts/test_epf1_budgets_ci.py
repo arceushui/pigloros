@@ -325,6 +325,7 @@ class SetupTests(unittest.TestCase):
         commands: list[list] = []
         self.order: list[str] = []
         self.signed: list[tuple] = []
+        self.saved: list[tuple] = []
 
         def run(command, **_):
             commands.append(command)
@@ -348,6 +349,9 @@ class SetupTests(unittest.TestCase):
                 ci, "check_approval", lambda host, _: self.order.append(f"approve {host.mode}")
             ),
             mock.patch.object(ci, "other_closure", lambda _, target: target),
+            mock.patch.object(
+                ci, "setup_store", lambda shim, script, *arguments: self.saved.append(arguments)
+            ),
             mock.patch.object(ci, "sign_successors", sign),
             mock.patch.object(ci, "Gateway", lambda mode, actor: mock.Mock(mode=mode)),
             mock.patch.object(ci.subprocess, "run", run),
@@ -363,7 +367,12 @@ class SetupTests(unittest.TestCase):
         for mode, command in zip(ci.MODES, (local, air_gapped)):
             self.assertEqual(["sudo", ci.PYTHON, program, "run", "--mode", mode], command[:6])
             self.assertEqual(
-                f"/root/acceptance-prepared-{mode}", command[command.index("--prepared") + 1]
+                f"/root/acceptance-prepared-{mode}-served",
+                command[command.index("--prepared") + 1],
+            )
+            self.assertEqual(
+                str(work / f"acceptance-records/approved-{mode}.json"),
+                command[command.index("--approved") + 1],
             )
             self.assertEqual("ci", command[command.index("--origin") + 1])
             self.assertEqual(
@@ -380,6 +389,11 @@ class SetupTests(unittest.TestCase):
             self.order,
         )
         self.assertEqual((work / "local", work / "table"), self.signed[0][:2])
+        # The store is saved again after the host was started for its approval.
+        self.assertEqual(
+            [("save", f"/root/acceptance-prepared-{mode}-served") for mode in ci.MODES],
+            self.saved,
+        )
 
     def test_any_acceptance_failure_fails_the_command(self) -> None:
         for exits in ((1, 0), (0, 2)):
@@ -388,24 +402,36 @@ class SetupTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "did not pass"):
                     self.acceptance(exits=exits)
 
-    def approval(self, *, described=0, accepted=0, refused=1, named=True) -> list[tuple]:
+    def approval(self, codes: list[int], lines: list[str] | None = None) -> list[tuple]:
+        """``check_approval`` with these exit codes of the tool; returns what it ran."""
         commands: list[tuple] = []
         records = self.base / "records"
         records.mkdir(exist_ok=True)
+        program = self.base / "piglor-gateway"
+        program.write_bytes(b"ELF")
         added = f"{ci.UNITS}/{ci.UNIT}.d/zz-unapproved.conf"
-        codes = [described, accepted, refused]
+        # What the tool prints at describe, at each check and at the last one.
+        printed = lines or [
+            "",
+            "",
+            f"unit file {added} is only in the second\n",
+            f"the program {program}: not the approved one\n",
+            "fact held_packages differs\n",
+            "",
+        ]
+        answers = iter(zip(codes, printed))
 
         def run(command, check=False, **_):
             commands.append(("run", *command))
-            code = codes.pop(0)
+            code, line = next(answers)
             if check and code:
                 raise subprocess.CalledProcessError(code, command)
-            line = f"unit file {added}: on this host, not in the approved record\n"
-            return subprocess.CompletedProcess(command, code, line if named else "other\n", "")
+            return subprocess.CompletedProcess(command, code, line, "")
 
         host = mock.Mock(mode="local")
         with (
             mock.patch.object(ci, "root", lambda *each: commands.append(each)),
+            mock.patch.object(ci, "BINARY", str(program)),
             mock.patch.object(ci.subprocess, "run", run),
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -414,23 +440,49 @@ class SetupTests(unittest.TestCase):
         host.stop.assert_called_once_with()
         return commands
 
-    def test_the_host_is_described_accepted_and_refused_with_an_added_drop_in(self) -> None:
-        commands = self.approval()
-        words = [each[4] if each[0] == "run" else each[0] for each in commands]
+    # describe, accepted, the three refusals, accepted again.
+    EXITS = (0, 0, 1, 1, 1, 0)
+
+    def test_the_host_is_accepted_and_each_change_refused(self) -> None:
+        commands = self.approval(list(self.EXITS))
+        words = [each[4] if each[0] == "run" else " ".join(each[:2]) for each in commands]
         self.assertEqual(
-            ["describe", "check", "install", "systemctl", "check", "rm", "systemctl"], words
+            [
+                "describe",
+                "check",
+                "install -m",
+                "systemctl daemon-reload",
+                "check",
+                f"rm {ci.UNITS}/{ci.UNIT}.d/zz-unapproved.conf",
+                "systemctl daemon-reload",
+                "install -m",
+                "check",
+                "install -m",
+                "apt-mark hold",
+                "check",
+                "apt-mark unhold",
+                "check",
+            ],
+            words,
         )
-        self.assertEqual(commands[2][-1], commands[5][-1])
+        # The changed program is installed, and then the program of before.
+        changed, original = (Path(commands[index][3]) for index in (7, 9))
+        self.assertEqual((b"ELF\0", b"ELF"), (changed.read_bytes(), original.read_bytes()))
+        self.assertIn("--records", commands[1])
 
     def test_a_host_that_is_not_accepted_or_not_refused_fails(self) -> None:
         with self.assertRaises(subprocess.CalledProcessError):
-            self.approval(described=1)
-        with self.assertRaisesRegex(AssertionError, "was not accepted"):
-            self.approval(accepted=1)
-        for changes in ({"refused": 0}, {"refused": 2}, {"named": False}):
-            with self.subTest(changes):
-                with self.assertRaisesRegex(AssertionError, "was not refused by its name"):
-                    self.approval(**changes)
+            self.approval([1])
+        for codes in ([0, 1], [0, 0, 1, 1, 1, 1]):
+            with self.subTest(codes), self.assertRaisesRegex(AssertionError, "was not accepted"):
+                self.approval(codes)
+        for index, what in ((2, "an added drop-in"), (3, "a changed program"), (4, "a changed host")):
+            codes = list(self.EXITS)
+            codes[index] = 0
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, what):
+                self.approval(codes)
+        with self.assertRaisesRegex(AssertionError, "an added drop-in was not refused by its name"):
+            self.approval(list(self.EXITS), ["other\n"] * 6)
 
     def test_the_successors_revoke_the_live_record_of_the_mode(self) -> None:
         table = self.base / "table"

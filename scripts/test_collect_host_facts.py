@@ -110,6 +110,9 @@ class CollectorTests(unittest.TestCase):
             self.assertIn(f"missing fact: {name}\n", err)
         self.assertIsNone(found["facts"]["gateway_version"])
 
+    def test_the_swap_fact_leaves_out_what_is_in_use(self) -> None:
+        self.assertEqual(("swapon", "--show=NAME,TYPE,SIZE,PRIO"), facts.COMMANDS["swap"])
+
     def test_no_swap_and_no_held_package_are_answers(self) -> None:
         for name in ("swap", "held_packages"):
             self.host.answers[facts.COMMANDS[name]] = (0, "")

@@ -25,7 +25,7 @@ import epf1_budget_tool as tool
 import epf1_parity_tool as parity
 from check_gateway_contract import OPENAPI, PROBLEM_TYPES, Contract, load, parameter_errors
 from generate_pmf1_golden_vectors import blake3
-from test_epf1_budget_tool import DIGEST, PID, ULID, FakeHost, drop_ins
+from test_epf1_budget_tool import DIGEST, PID, ULID, FakeHost, drop_ins, principal_document
 
 ROOT = parity.ROOT
 LISTS = ROOT / parity.DIRECTORY
@@ -575,6 +575,15 @@ class RunTests(Fixture):
         self.assertEqual(identifier, self.run_host(self.host())["identity"]["host_sha256"])
         other = self.run_host(self.host("air-gapped"), "air-gapped")["identity"]["host_sha256"]
         self.assertNotEqual(identifier, other)
+
+    def test_a_host_that_is_not_trial_state_is_refused(self) -> None:
+        host = self.host()
+        host.principal.write_text(principal_document("01JC0GATEWAY0THERPR1NC1PA1"))
+        before = tool.tree_digest(host.store)
+        with self.assertRaisesRegex(tool.Refused, "not the one of the workload"):
+            self.run_host(host)
+        self.assertEqual(before, tool.tree_digest(host.store))
+        self.assertEqual([], host.started)
 
     def test_a_host_without_a_machine_id_is_refused(self) -> None:
         for content in (None, "", "uninitialized\n", "0" * 32, "1A" * 16):

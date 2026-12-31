@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +43,11 @@ STORE_DIRECTORY = Path("/var/lib/pigloros")
 # The trust state store is provisioned once per build and never restored.
 TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal"))
 DATABASE = "gateway.db"
+CREDENTIAL_STORE = "/etc/credstore.encrypted"
+PRINCIPAL_CREDENTIAL = "pigloros.local-principal"
+# The Local Principal that epf1_budgets/setup-store.sh provisions, and no other setup.
+TRIAL_PRINCIPAL = "01JC0GATEWAYQ0CA1PR1NC1PA1"
+TRIAL_ACTORS = ["01JC0GATEWAYF1XTVREACT0R00"]
 ADDRESS = ("127.0.0.1", 8080)
 CLONE_NEWNET = 0x40000000  # linux/sched.h
 RECORD_FORMAT = 2
@@ -102,6 +108,7 @@ class Host:
         self.proc = proc
         self.cgroups = cgroups
         self.machine_id = Path("/etc/machine-id")
+        self.principal = Path(CREDENTIAL_STORE, f"{PRINCIPAL_CREDENTIAL}.cred")
         self.python = sys.version_info[:2]
         self.sleep = time.sleep
         self.monotonic = time.monotonic
@@ -110,6 +117,10 @@ class Host:
         return subprocess.run(
             ["systemctl", *arguments], check=True, capture_output=True, text=True
         ).stdout
+
+    def run(self, *command: str) -> tuple[int, str, str]:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace")
+        return done.returncode, done.stdout, done.stderr
 
     def systemd_run(self, *arguments: str) -> None:
         subprocess.run(["systemd-run", *arguments], check=True, capture_output=True, text=True)
@@ -215,13 +226,13 @@ def tree_digest(directory: Path) -> str:
 
 
 @contextlib.contextmanager
-def database_copy(directory: Path):
-    """The database of a stopped store, opened read-only on a copy with its `-wal` file."""
+def database_copy(directory: Path, database_name: str = DATABASE):
+    """A database of a stopped store, opened read-only on a copy with its `-wal` file."""
     with tempfile.TemporaryDirectory() as scratch:
-        for name in (DATABASE, f"{DATABASE}-wal"):
-            if name == DATABASE or (directory / name).exists():
+        for name in (database_name, f"{database_name}-wal"):
+            if name == database_name or (directory / name).exists():
                 shutil.copyfile(directory / name, Path(scratch, name))
-        uri = f"{Path(scratch, DATABASE).as_uri()}?mode=ro"
+        uri = f"{Path(scratch, database_name).as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
             yield database
 
@@ -245,6 +256,36 @@ def check_swap_off(host: Host) -> None:
     lines = (host.proc / "swaps").read_text(encoding="utf-8").split("\n")
     if any(line.strip() for line in lines[1:]):
         raise RunFailed("swap is on")
+
+
+def credential_document(run, credential: Path, name: str) -> dict:
+    """The TOML of the encrypted credential ``name``; ``run`` runs one command of the host."""
+    code, out, err = run("systemd-creds", "decrypt", f"--name={name}", str(credential), "-")
+    if code != 0:
+        raise Refused(f"can't open the credential {name}: {err.strip()}")
+    try:
+        return tomllib.loads(out)
+    except tomllib.TOMLDecodeError as error:
+        raise Refused(f"the credential {name} is not TOML: {error}") from error
+
+
+def check_trial_principal(run, credential: Path) -> None:
+    """Refuse a host whose state is not the workload lists' trial state.
+
+    Every tool that replaces or removes a store asks this first.
+    """
+    if not credential.exists():
+        raise Refused(
+            f"there is no credential {PRINCIPAL_CREDENTIAL}, so nothing shows that this state"
+            " is trial state; remove it by hand"
+        )
+    principal = credential_document(run, credential, PRINCIPAL_CREDENTIAL)
+    stated = (principal.get("principal_id"), principal.get("actor_entity_ids"))
+    if stated != (TRIAL_PRINCIPAL, TRIAL_ACTORS):
+        raise Refused(
+            "the Local Principal of this host is not the one of the workload lists' setup"
+            " script: this is not trial state"
+        )
 
 
 def check_restore(host: Host, prepared: Path, replace_store: bool) -> None:
@@ -690,6 +731,7 @@ def run(
         check_swap_off(host)
         identity = check_unit(host, row, drop_ins)
         check_restore(host, prepared, replace_store)
+        check_trial_principal(host.run, host.principal)
     except RunFailed as error:
         raise Refused(str(error)) from error
     if Path(os.path.realpath(records)).is_relative_to(host.store):

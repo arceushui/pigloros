@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from signal import SIGHUP, SIGTERM, getsignal, raise_signal
 from unittest import mock
@@ -23,6 +24,7 @@ import epf1_acceptance_tool as acceptance
 import epf1_budget_tool as tool
 import epf1_parity_tool as parity
 from test_collect_host_facts import FakeHost as FactsHost
+from test_epf1_budget_tool import principal_document
 
 ROOT = acceptance.ROOT
 PID = 4242
@@ -41,6 +43,9 @@ NET = {
 }
 
 
+CLOCK = "Timezone=Etc/UTC\nNTP=yes\nNTPSynchronized=yes\n"
+
+
 class ApprovedFacts(FactsHost):
     """The collector's host, with network files that name interfaces."""
 
@@ -53,7 +58,7 @@ class ApprovedFacts(FactsHost):
             self.put(f"/proc/42/net/{name}", text)
         self.put("/proc/42/status", "".join(f"{name}:\t0\n" for name in facts.STATUS_LINES))
         self.put(facts.PROGRAM, "program")
-        self.answers[facts.COMMANDS["swap"]] = (0, "NAME TYPE SIZE USED PRIO\n/s file 2G 0B -2\n")
+        self.answers[facts.COMMANDS["clock"]] = (0, CLOCK)
 
 
 class CheckedHost(acceptance.Host):
@@ -116,23 +121,17 @@ class CheckTests(Temporary):
     def test_the_host_of_the_description_is_accepted(self) -> None:
         self.assert_differs()
         # What changes from one read to the next is not compared.
-        for name in ("collected_at", "clock"):
-            self.host.facts.answers[facts.COMMANDS[name]] = (0, "later\n")
-        self.host.facts.answers[facts.COMMANDS["swap"]] = (
-            0, "NAME TYPE SIZE USED PRIO\n/s file 2G 9M -2\n"
-        )
+        self.host.facts.answers[facts.COMMANDS["collected_at"]] = (0, "later\n")
         self.host.facts.put("/proc/42/net/dev", NET["dev"].replace("10 1", "99 7"))
         self.host.running("program")
         self.assert_differs()
-        self.assertEqual(["lo"], self.approved["facts"]["net_dev"])
-        self.assertEqual([], self.approved["facts"]["net_route"])
-        self.assertNotIn("net_fib_trie", self.approved["facts"])
 
     def test_each_difference_is_refused_by_its_name(self) -> None:
         unit = f"{UNIT_DIRECTORY}/{tool.SERVICE}"
         added = f"/etc/systemd/system/{tool.SERVICE}.d/zz.conf"
+        program = f"the program {facts.PROGRAM}: not the approved one"
         self.host.facts.put(facts.PROGRAM, "another program")
-        self.assert_differs(f"the program {facts.PROGRAM}: not the approved one")
+        self.assert_differs(program, "fact gateway_sha256 differs")
         self.host.facts.put(facts.PROGRAM, "program")
         self.host.running("replaced while running")
         self.assert_differs(f"the running program of {tool.SERVICE}: not the approved one")
@@ -141,15 +140,15 @@ class CheckTests(Temporary):
         self.assert_differs("the machine: not the approved one")
         self.host.machine_id.write_text(f"{MACHINE_ID}\n")
         self.host.facts.put(unit, "[Service]\nPrivateNetwork=no\n")
-        self.assert_differs(f"unit file {unit}: differs from the approved record")
+        self.assertIn(f"unit file {unit} differs", acceptance.check(self.host, self.approved))
         self.host.facts.path(unit).unlink()
-        self.assert_differs(f"unit file {unit}: can't be read")
+        self.assertIn(f"unit file {unit}: can't be read", acceptance.check(self.host, self.approved))
         self.host.facts.put(unit, f"[Service]\n# {unit}\n")
         self.host.facts.put(added, "[Service]\n")
         self.host.units[tool.SERVICE].append(added)
-        self.assert_differs(f"unit file {added}: on this host, not in the approved record")
+        self.assert_differs(f"unit file {added} is only in the second")
         del self.host.units[tool.SERVICE][-2:]
-        self.assert_differs(f"unit file {DROP_IN}: in the approved record, not on this host")
+        self.assert_differs(f"unit file {DROP_IN} is only in the first")
         self.host.units[tool.SERVICE].append(DROP_IN)
         self.host.reload = "yes"
         self.assert_differs(
@@ -157,21 +156,36 @@ class CheckTests(Temporary):
             f"unit {tool.SERVICE}: changed since systemd loaded it",
         )
 
+    def test_a_program_that_cannot_be_read_never_matches(self) -> None:
+        self.host.facts.path(facts.PROGRAM).unlink()
+        self.approved["binary_sha256"] = None
+        self.approved["facts"]["gateway_sha256"] = None
+        self.assert_differs(
+            f"the program {facts.PROGRAM}: not the approved one",
+            "fact gateway_sha256: can't be read",
+        )
+
     def test_each_changed_fact_is_refused_by_its_name(self) -> None:
+        def answer(name: str, text: str):
+            return lambda: self.host.facts.answers.update({facts.COMMANDS[name]: (0, text)})
+
+        def table(name: str, line: str):
+            return lambda: self.host.facts.put(f"/proc/42/net/{name}", NET[name] + line)
+
         for name, change in (
-            ("uname", lambda: self.host.facts.answers.update(
-                {facts.COMMANDS["uname"]: (0, "another kernel\n")})),
-            ("swap", lambda: self.host.facts.answers.update(
-                {facts.COMMANDS["swap"]: (0, "NAME TYPE SIZE\n/t file 4G\n")})),
-            ("net_dev", lambda: self.host.facts.put(
-                "/proc/42/net/dev", NET["dev"] + "  eth0: 1 1\n")),
-            ("net_route", lambda: self.host.facts.put(
-                "/proc/42/net/route", NET["route"] + "eth0 0\n")),
+            ("uname", answer("uname", "another kernel\n")),
+            ("swap", answer("swap", "NAME TYPE SIZE PRIO\n/t file 4G -2\n")),
+            ("clock", answer("clock", CLOCK.replace("Synchronized=yes", "Synchronized=no"))),
+            ("clock", answer("clock", CLOCK.replace("NTP=yes", "NTP=no"))),
+            ("clock", answer("clock", CLOCK.replace("Etc/UTC", "Europe/Paris"))),
+            ("data_filesystem_bytes", answer("data_filesystem_bytes", "2048\n")),
+            ("net_dev", table("dev", "\n  eth0: 1 1")),
+            ("net_route", table("route", "eth0 0\n")),
         ):
             with self.subTest(name):
                 self.host = CheckedHost(Path(tempfile.mkdtemp(dir=self.base)))
                 change()
-                self.assert_differs(f"fact {name}: differs from the approved record")
+                self.assert_differs(f"fact {name} differs")
         self.host = CheckedHost(Path(tempfile.mkdtemp(dir=self.base)))
         self.host.facts.answers[facts.COMMANDS["uname"]] = (1, "")
         self.assert_differs("fact uname: can't be read")
@@ -180,22 +194,31 @@ class CheckTests(Temporary):
         approved["facts"]["gone"] = "x"
         self.host = CheckedHost(Path(tempfile.mkdtemp(dir=self.base)))
         self.approved = approved
-        self.assert_differs(
-            "fact gone: in the approved record, not on this host",
-            "fact uname: on this host, not in the approved record",
-        )
+        self.assert_differs("fact gone is only in the first", "fact uname is only in the second")
 
-    def test_the_command_line_accepts_and_refuses(self) -> None:
+    def test_the_command_line_accepts_refuses_and_records(self) -> None:
         target = self.base / "approved.json"
         described = ("describe", "--mode", "air-gapped", "--out", str(target))
         self.assertEqual((0, ""), self.command(*described))
-        checked = ("check", "--approved", str(target))
+        records = self.base / "records"
+        checked = ("check", "--approved", str(target), "--records", str(records))
         self.assertEqual((0, "this host is as approved\n"), self.command(*checked))
+        (record,) = map(tool.load, records.glob("check-air-gapped-*.json"))
+        self.assertEqual(("passed", []), (record["status"], record["differences"]))
+        self.assertEqual(tool.digest(target), record["approved_sha256"])
+        shutil.rmtree(records)
         self.host.facts.put(facts.PROGRAM, "another program")
         code, output = self.command(*checked)
         self.assertEqual(1, code)
         self.assertIn(f"the program {facts.PROGRAM}: not the approved one", output)
         self.assertIn("refused: this host differs", output)
+        (record,) = map(tool.load, records.glob("*.json"))
+        self.assertEqual("failed", record["status"])
+        self.assertIn("fact gateway_sha256 differs", record["differences"])
+        inside = str(self.host.store / "records")
+        code, output = self.command("check", "--approved", str(target), "--records", inside)
+        self.assertEqual(2, code)
+        self.assertIn("outside", output)
         for change in (
             {"format": 2},
             {"mode": "other"},
@@ -237,14 +260,61 @@ def make_store(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(directory / tool.DATABASE)) as database, database:
         database.execute("CREATE TABLE timelines (id TEXT)")
-        database.execute("CREATE TABLE events (id TEXT)")
+        database.execute("CREATE TABLE events (event_id TEXT)")
+        database.execute("INSERT INTO timelines VALUES ('consent')")
+        database.execute("INSERT INTO events VALUES ('grant')")
     (directory / parity.KEY_FILE).write_bytes(b"keys")
     (directory / acceptance.GENESIS).write_bytes(b"genesis")
 
 
-def insert(store: Path, table: str) -> None:
+def make_trust_state(store: Path, current: bytes = b"genesis") -> None:
+    path = store / acceptance.TRUST_DATABASE
+    with contextlib.closing(sqlite3.connect(path)) as database, database:
+        database.execute("CREATE TABLE deployment_trust_state (exact_bytes BLOB)")
+        database.execute("INSERT INTO deployment_trust_state VALUES (?)", (current,))
+
+
+def insert(store: Path, table: str, identifier: str | None = None) -> None:
     with contextlib.closing(sqlite3.connect(store / tool.DATABASE)) as database, database:
-        database.execute(f"INSERT INTO {table} VALUES ('x')")
+        database.execute(f"INSERT INTO {table} VALUES (?)", (identifier or str(uuid.uuid4()),))
+
+
+class GatewayFacts(ApprovedFacts):
+    """The facts of the fake release host: its units lie outside the made-up root."""
+
+    def __init__(self, base: Path, host: "GatewayHost") -> None:
+        # The base class writes its files through ``path``.
+        self.base = str(base)
+        self.host = host
+        super().__init__(base / "root")
+        for name, text in NET.items():
+            self.put(f"/proc/{PID}/net/{name}", text)
+        self.put(f"/proc/{PID}/status", "".join(f"{n}:\t0\n" for n in facts.STATUS_LINES))
+
+    def path(self, name: str) -> Path:
+        return Path(name) if name.startswith(self.base) else super().path(name)
+
+    def run(self, command: tuple[str, ...]) -> tuple[int, str]:
+        if command[-3:] == ("-p", "MainPID", "--value"):
+            return 0, f"{self.host.state['MainPID']}\n"
+        if command[-3:] == ("-p", "FragmentPath", "--value"):
+            return 0, f"{self.host.unit}\n"
+        return super().run(command)
+
+
+def action_statuses() -> tuple[int, int]:
+    """The status of a committed action and of its exact retry, as the contract states them."""
+    contract = tool.load(ROOT / "contracts/gateway/v1/openapi.json")
+    responses = contract["paths"]["/v1/timelines/{timeline_id}/actions"]["post"]["responses"]
+    found = {
+        answer["description"].startswith("An exact retry"): int(status)
+        for status, answer in responses.items()
+        if status.startswith("2")
+    }
+    return found[False], found[True]
+
+
+COMMITTED, REPEATED = action_statuses()
 
 
 def answered(status: int, code: str | None = None, **members) -> tuple[int, dict]:
@@ -264,9 +334,17 @@ class GatewayHost(acceptance.Host):
         self.row = parity.plans_of(mode)["replay"][1]
         self.faults: set[str] = set()
         make_store(self.store)
-        (self.store / "trust-state.db").write_bytes(b"trust")
+        make_trust_state(self.store)
         self.prepared = base / "prepared"
         make_store(self.prepared)
+        self.principal = base / "principal.cred"
+        self.principal.write_text(principal_document())
+        self.facts = GatewayFacts(base, self)
+        self.facts.put(facts.PROGRAM, "binary")
+        # What each provisioning of the trust state found in the store.
+        self.provisioned: list[tuple] = []
+        self.namespaces_made: dict[str, list[str]] = {}
+        self.ips: list[tuple[str, ...]] = []
         self.machine_id = base / "machine-id"
         self.machine_id.write_text(f"{MACHINE_ID}\n")
         (self.proc / str(PID)).mkdir(parents=True)
@@ -284,11 +362,12 @@ class GatewayHost(acceptance.Host):
             shutil.copyfile(ROOT / name, self.drop_ins / target)
         self.scratch = base / "scratch"
         closure = self.facts.path(acceptance.CLOSURE)
-        closure.mkdir(parents=True)
+        closure.mkdir(parents=True, exist_ok=True)
         self.closure_other = base / "closure-other"
         self.closure_other.mkdir()
         for folder, label in ((closure, "approved"), (self.closure_other, "other")):
             (folder / "manifest.json").write_text(label)
+            (folder / "LICENSE").write_text("license")
             (folder / "evaluator").write_text("evaluator")
             (folder / "evaluator").chmod(0o755)
         self.clock = 0.0
@@ -300,7 +379,7 @@ class GatewayHost(acceptance.Host):
         self.lines: dict[str, list[str]] = {}
         self.installed = None
         self.registered = False
-        self.stored: dict[str, tuple[int, dict]] = {}
+        self.stored: dict[str, dict] = {}
         self.calls: list[tuple] = []
         self.commands: list[list[str]] = []
         self.owned: list[tuple] = []
@@ -321,6 +400,10 @@ class GatewayHost(acceptance.Host):
     def systemctl(self, *arguments: str) -> str:
         self.calls.append(arguments)
         command = arguments[0]
+        if command == "list-unit-files":
+            return f"{tool.SERVICE} static -\n"
+        if command == "show" and "--property=MainPID" in arguments:
+            return f"MainPID={self.state['MainPID']}\n"
         if command == "show":
             drop_ins = " ".join(str(path) for path in sorted(self.drop_ins.iterdir()))
             shown = {
@@ -344,9 +427,31 @@ class GatewayHost(acceptance.Host):
         return ""
 
     def provision(self) -> None:
+        # The unit refuses a store that exists.
+        if (self.store / acceptance.TRUST_DATABASE).exists():
+            raise subprocess.CalledProcessError(1, "systemctl start")
+        self.provisioned.append(acceptance.written(self.store))
         self.installed = None
         self.stored = {}
-        (self.store / "trust-state.db").write_bytes(b"trust")
+        make_trust_state(self.store)
+
+    def run(self, *command: str) -> tuple[int, str, str]:
+        if command[0] == "systemd-creds":
+            return 0, self.principal.read_text(), ""
+        self.ips.append(command)
+        verb = command[1:-1] if command[1] == "netns" else command[3:5]
+        if command[1:3] == ("netns", "add"):
+            if "no-netns" in self.faults:
+                return 1, "", "no permission\n"
+            self.namespaces_made[command[3]] = []
+        elif command[1:3] == ("netns", "del"):
+            if command[3] not in self.namespaces_made or "netns-stays" in self.faults:
+                return 1, "", "cannot remove\n"
+            del self.namespaces_made[command[3]]
+        else:
+            assert verb == ("link", "add"), command
+            self.namespaces_made[command[2]].append(command[-1])
+        return 0, "", ""
 
     def advance(self) -> None:
         name = (self.store / acceptance.SUCCESSOR).read_text()
@@ -372,15 +477,21 @@ class GatewayHost(acceptance.Host):
     def serve(self) -> None:
         override = self.override()
         refusal = None
-        if "PrivateNetwork=no" in override and "serves-interface" not in self.faults:
+        # A second interface is there only in the namespace that has one.
+        joined = "NetworkNamespacePath=/run/netns/" in override and "PrivateNetwork=no" in override
+        second = joined and self.namespaces_made.get(override.strip().rsplit("/", 1)[1])
+        if second == ["dummy"] and "serves-interface" not in self.faults:
             refusal = f"air-gapped-no-route refused the Air-Gapped mode: {acceptance.INTERFACE}"
         if "CAP_NET_ADMIN" in override and "serves-capability" not in self.faults:
             refusal = f"air-gapped-no-route refused the Air-Gapped mode: {acceptance.CAPABILITY}"
         mismatched = False
         if "--bundle" in override:
             folder = self.scratch / "closure"
-            if not (folder / "evaluator").exists() and "serves-missing" not in self.faults:
-                refusal = f"{acceptance.BUNDLE} evaluator: missing"
+            if "copy-refused" in self.faults:
+                refusal = f"{acceptance.BUNDLE} manifest.json: is not a manifest record"
+            if not (folder / "LICENSE").exists() and "serves-missing" not in self.faults:
+                named = "other" if "names-another" in self.faults else "LICENSE"
+                refusal = f"{acceptance.BUNDLE} {named}: is missing or does not open without a link"
             mismatched = (folder / "manifest.json").read_text() != "approved"
         if refusal:
             self.state.update(ActiveState="failed", MainPID="0")
@@ -391,6 +502,8 @@ class GatewayHost(acceptance.Host):
         self.registered = not refused
         line = acceptance.ACTIVE if self.registered else acceptance.INACTIVE.format(self.mode)
         self.lines[tool.SERVICE] = [f"piglor-gateway: {line}"]
+        if mismatched and "no-closure-line" not in self.faults:
+            self.lines[tool.SERVICE].append(f"piglor-gateway: {acceptance.UNVERIFIED}")
         self.state.update(ActiveState="active", MainPID=str(PID))
 
     # The Gateway
@@ -405,27 +518,29 @@ class GatewayHost(acceptance.Host):
 
     def route(self, method: str, path: str, headers: dict, body: dict) -> tuple[int, dict]:
         if path == "/health":
-            return answered(200)
+            return answered(500 if "health" in self.faults else 200)
         if path == "/v1/timelines":
             insert(self.store, "timelines")
             return answered(201, id="T")
         key = headers["Idempotency-Key"]
         if key in self.stored:
-            if "retry-differs" in self.faults:
-                return answered(201, seq=99)
-            return self.stored[key]
+            late = "retry-differs-after-restart" in self.faults and not self.registered
+            if "retry-differs" in self.faults or late:
+                return answered(REPEATED, seq=99)
+            status = COMMITTED if "retry-is-new" in self.faults else REPEATED
+            return status, self.stored[key]
         if "busy" in self.faults:
             self.faults.remove("busy")
             return 503, {"code": "temporarily-unavailable", "retryable": True}
         revoked = self.installed == "revoked" and "ignores-revocation" not in self.faults
         expired = self.installed == "expired" and self.expired() and "ignores-expiry" not in self.faults
-        if not self.registered:
+        if not self.registered and "accepts-unregistered" not in self.faults:
             return self.refuse(400, "unsupported-version")
         if revoked or expired:
             return self.refuse(409, "incompatible-profile")
         insert(self.store, "events")
-        self.stored[key] = answered(201, seq=len(self.stored) + 1)
-        return self.stored[key]
+        self.stored[key] = {"seq": len(self.stored) + 1}
+        return REPEATED if "new-is-retry" in self.faults else COMMITTED, self.stored[key]
 
     def refuse(self, status: int, code: str) -> tuple[int, dict]:
         if "writes-when-refusing" in self.faults:
@@ -436,6 +551,8 @@ class GatewayHost(acceptance.Host):
 
     def execute(self, command: list[str], environment: dict) -> subprocess.CompletedProcess:
         self.commands.append(command)
+        if "timeout" in self.faults:
+            raise subprocess.TimeoutExpired(command, acceptance.CLIENT_TIMEOUT)
         at = next(i for i, each in enumerate(command) if each.endswith("pigloros.py"))
         words = command[at + 1 : command.index("--actor")]
         step = words[0] if words[0] == "golden-path" else f"{words[0]} {words[1]}"
@@ -490,7 +607,19 @@ class RunTests(Temporary):
         target.write_text(json.dumps({**document, **changes}))
         return target
 
+    def approval(self, host: GatewayHost, **changes) -> Path:
+        """The record that the owner approved, of the running host."""
+        before = dict(host.state)
+        host.state.update(ActiveState="active", MainPID=str(PID))
+        document = acceptance.describe(host, host.mode)
+        host.state = before
+        target = Path(tempfile.mkdtemp(dir=self.base)) / "approved.json"
+        target.write_text(json.dumps({**document, **changes}))
+        return target
+
     def run_host(self, host: GatewayHost, **changes) -> dict:
+        if "approved_path" not in changes:
+            changes["approved_path"] = self.approval(host)
         arguments = {
             "host": host,
             "mode": host.mode,
@@ -505,6 +634,7 @@ class RunTests(Temporary):
 
     def assert_left_clean(self, host: GatewayHost) -> None:
         self.assertEqual([acceptance.GENESIS], sorted(path.name for path in host.store.iterdir()))
+        self.assertEqual({}, host.namespaces_made)
         self.assertFalse((host.drop_ins / acceptance.OVERRIDE).exists())
         self.assertFalse(host.scratch.exists())
         self.assertEqual("inactive", host.state["ActiveState"])
@@ -523,9 +653,16 @@ class RunTests(Temporary):
                 self.assertEqual(namespace, host.namespaces)
                 self.assert_left_clean(host)
                 self.assertEqual(tool.digest(host.proc / str(PID) / "exe"), record["binary_sha256"])
+                self.assertRegex(record["approved_sha256"], "^[0-9a-f]{64}$")
+                # Every case starts from the prepared store and no trust state.
+                self.assertEqual([(1, 1)] * (names), host.provisioned[:names])
                 self.assertIn(("trust-policy-successor.tps1", host.prepared.stat().st_uid), host.owned)
                 saved = [tool.load(path) for path in (self.base / "records").glob(f"*-{mode}-*")]
                 self.assertEqual([record], saved)
+        self.assertIn(("ip", "netns", "add", acceptance.NETNS), host.ips)
+        self.assertIn(
+            ("ip", "-n", acceptance.NETNS, "link", "add", "pigloros0", "type", "dummy"), host.ips
+        )
 
     def test_the_record_holds_what_was_seen_and_no_answer(self) -> None:
         record = self.run_host(self.host())
@@ -534,7 +671,10 @@ class RunTests(Temporary):
             {"step": "new action", "status": 409, "code": "incompatible-profile", "written": False},
             revoked,
         )
-        self.assertIn({"step": "exact retry", "status": 201, "same_answer": True}, revoked)
+        self.assertEqual((201, 200), (COMMITTED, REPEATED))
+        self.assertIn({"step": "accepted", "status": 201}, revoked)
+        for step in ("exact retry", "exact retry after the restart"):
+            self.assertIn({"step": step, "status": 200, "same_answer": True}, revoked)
         self.assertIn(
             {"step": "serve", "journal": "piglor-gateway: " + acceptance.INACTIVE.format("local")},
             revoked,
@@ -581,6 +721,9 @@ class RunTests(Temporary):
             ("writes-when-refusing", "revoked-successor", "'written': True"),
             ("retry-differs", "revoked-successor", "'same_answer': False"),
             ("registers-revoked", "revoked-successor", "did not say 'registration is inactive"),
+            ("retry-differs-after-restart", "revoked-successor", "exact retry after the restart"),
+            ("retry-is-new", "revoked-successor", "exact retry: observed {'status': 201"),
+            ("new-is-retry", "expired-successor", "accepted: observed {'status': 200}"),
             ("revoked", "revoked-successor", "'advance': 'refused'"),
             ("stale-accepted", "stale-successor", "advance stale: observed"),
             ("expired-accepted", "expired-file", "advance expired: observed"),
@@ -599,7 +742,17 @@ class RunTests(Temporary):
             ("serves-interface", "extra-interface", "'state': 'active'"),
             ("serves-capability", "extra-capability", "'state': 'active'"),
             ("serves-missing", "closure-missing", "'state': 'active'"),
+            ("copy-refused", "closure-missing", "has no main process"),
+            ("copy-refused", "closure-mismatch", "has no main process"),
+            (
+                "names-another",
+                "closure-missing",
+                "the Air-Gapped bundle closure is refused: LICENSE: is missing",
+            ),
             ("registers-mismatch", "closure-mismatch", "did not say 'registration is inactive"),
+            ("no-closure-line", "closure-mismatch", "did not say 'live-air-gapped-v1 is not"),
+            ("accepts-unregistered", "closure-mismatch", "new action: observed"),
+            ("no-netns", "extra-interface", "ip netns add pigloros-acceptance: no permission"),
         ):
             with self.subTest(fault):
                 self.assert_case_fails("air-gapped", fault, case, message)
@@ -623,28 +776,147 @@ class RunTests(Temporary):
     def test_a_closure_drop_in_without_a_bundle_fails(self) -> None:
         host = self.host("air-gapped")
         (host.drop_ins / "positive-registration.conf").write_text("[Service]\nExecStart=/x\n")
-        cases = acceptance.Run(host, host.mode, host.prepared, {}, host.closure_other)
+        cases = acceptance.Run(host, host.mode, host.prepared, {}, host.closure_other, {})
         cases.drop_ins = [host.drop_ins / "positive-registration.conf"]
         with self.assertRaisesRegex(tool.RunFailed, "does not serve"):
             cases.bundled(host.closure_other)
 
-    def test_a_changed_program_fails_the_next_case(self) -> None:
+    def test_a_namespace_that_stays_fails_the_run(self) -> None:
+        host = self.host("air-gapped")
+        host.faults.add("netns-stays")
+        record = self.run_host(host)
+        self.assertEqual("failed", record["status"])
+        self.assertIn("not cleaned up: ip netns del pigloros-acceptance", record["failure"])
+
+    def test_a_client_that_does_not_end_is_recorded_without_its_command(self) -> None:
+        host = self.host()
+        host.faults.add("timeout")
+        record = self.run_host(host)
+        failure = record["client"]["failure"]
+        self.assertIn("the client's session show did not end within 600 s", failure)
+        self.assertIn("the client's golden-path did not end within 600 s", failure)
+        self.assertNotIn(host.commands[0][-3], json.dumps(record))
+        self.assertNotIn("pigloros.py", json.dumps(record))
+
+    def test_a_program_other_than_the_approved_one_fails(self) -> None:
         host = self.host()
 
         def replace(path: str) -> None:
-            (host.proc / str(PID) / "exe").write_bytes(b"replaced" + str(host.clock).encode())
+            (host.proc / str(PID) / "exe").write_bytes(b"replaced")
 
+        approved = self.approval(host)
         host.hook = replace
-        record = self.run_host(host)
+        record = self.run_host(host, approved_path=approved)
         failures = [entry["failure"] for entry in record["cases"].values() if entry["failure"]]
-        self.assertTrue(any("the program changed" in failure for failure in failures), record)
+        self.assertTrue(any("not the approved one" in each for each in failures), record)
+
+    def contents(self, host: GatewayHost) -> dict:
+        return {path.name: path.read_bytes() for path in host.store.iterdir()}
+
+    def assert_survives(self, host: GatewayHost, message: str, **changes) -> None:
+        """A refused run changes nothing, and starts no unit."""
+        before = self.contents(host)
+        with self.assertRaisesRegex(tool.Refused, message):
+            self.run_host(host, **changes)
+        self.assertEqual(before, self.contents(host))
+        self.assertNotIn("start", [call[0] for call in host.calls])
+
+    def test_a_production_store_is_refused_and_survives(self) -> None:
+        host = self.host()
+        host.principal.write_text(principal_document("01JC0GATEWAY0THERPR1NC1PA1"))
+        self.assert_survives(host, "not the one of the workload lists' setup")
+        host = self.host()
+        host.principal.unlink()
+        self.assert_survives(host, "there is no credential pigloros.local-principal")
+        for table in ("events", "timelines"):
+            host = self.host()
+            insert(host.store, table)
+            with self.subTest(table):
+                self.assert_survives(host, "holds 1 Timelines and Events that")
+        host = self.host()
+        (host.store / tool.DATABASE).unlink()
+        self.assert_survives(host, "can't be compared")
+        host = self.host()
+        (host.store / tool.DATABASE).write_bytes(b"not a database")
+        self.assert_survives(host, "can't be compared")
+        host = self.host()
+        (host.prepared / tool.DATABASE).write_bytes(b"not a database")
+        self.assert_survives(host, "can't be compared")
+
+    def test_a_trust_state_of_a_deployment_is_refused_and_survives(self) -> None:
+        host = self.host()
+        (host.store / acceptance.TRUST_DATABASE).unlink()
+        make_trust_state(host.store, b"a successor with revocations")
+        self.assert_survives(host, "another TPS1 than the trust-policy-genesis.tps1")
+        host = self.host()
+        (host.store / f"{acceptance.TRUST_DATABASE}-journal").write_bytes(b"")
+        self.assert_survives(host, "leftover journal")
+        host = self.host()
+        (host.store / acceptance.TRUST_DATABASE).write_bytes(b"not a database")
+        self.assert_survives(host, "can't be compared")
+        host = self.host()
+        (host.store / acceptance.TRUST_DATABASE).unlink()
+        (host.store / f"{acceptance.TRUST_DATABASE}-wal").write_bytes(b"")
+        self.assert_survives(host, "can't be compared")
+
+    def test_a_store_without_state_is_taken(self) -> None:
+        host = self.host()
+        for name in (tool.DATABASE, parity.KEY_FILE, acceptance.TRUST_DATABASE):
+            (host.store / name).unlink()
+        self.assertEqual("passed", self.run_host(host)["status"])
+
+    def test_a_host_that_differs_from_the_approved_record_is_refused(self) -> None:
+        for mode in ("local", "air-gapped"):
+            host = self.host(mode)
+            approved = self.approval(host, binary_sha256="0" * 64)
+            before = self.contents(host)
+            with self.subTest(mode):
+                with self.assertRaisesRegex(tool.Refused, "differs from the approved record"):
+                    self.run_host(host, approved_path=approved)
+                self.assertEqual(before, self.contents(host))
+                self.assertEqual("inactive", host.state["ActiveState"])
+        other = self.approval(self.host("air-gapped"))
+        self.assert_survives(self.host(), "not one of mode local", approved_path=other)
+        self.assert_survives(self.host(), "No such file", approved_path=self.base / "gone")
+        host = self.host("air-gapped")
+        approved = self.approval(host)
+        host.faults.add("health")
+        before = self.contents(host)
+        with self.assertRaisesRegex(tool.Refused, "can't be checked"):
+            self.run_host(host, approved_path=approved)
+        self.assertEqual(before, self.contents(host))
+
+    def test_an_early_failure_leaves_the_store(self) -> None:
+        host = self.host()
+        (host.store / parity.KEY_FILE).write_bytes(b"its own keys")
+        before = self.contents(host)
+        host.scratch.write_text("a file where the scratch directory goes")
+        with self.assertRaises(FileExistsError):
+            self.run_host(host)
+        self.assertEqual(before, self.contents(host))
+
+    def test_a_signal_before_the_first_restore_leaves_the_store(self) -> None:
+        for number in (SIGTERM, SIGHUP):
+            host = self.host()
+            (host.store / parity.KEY_FILE).write_bytes(b"its own keys")
+            before = self.contents(host)
+            systemctl = host.systemctl
+
+            def stop(*arguments: str, number=number, host=host, systemctl=systemctl) -> str:
+                if arguments[0] == "stop":
+                    host.systemctl = systemctl
+                    raise_signal(number)
+                return systemctl(*arguments)
+
+            host.systemctl = stop
+            code, output = self.command(host)
+            with self.subTest(number):
+                self.assertEqual((1, "interrupted\n"), (code, output))
+                self.assertEqual(before, self.contents(host))
 
     def test_each_unfit_host_or_input_is_refused(self) -> None:
         def refused(message: str, host: GatewayHost, **changes) -> None:
-            before = tool.tree_digest(host.store)
-            with self.assertRaisesRegex(tool.Refused, message):
-                self.run_host(host, **changes)
-            self.assertEqual(before, tool.tree_digest(host.store))
+            self.assert_survives(host, message, **changes)
 
         host = self.host()
         host.python = (3, 11)
@@ -682,6 +954,7 @@ class RunTests(Temporary):
         output = io.StringIO()
         arguments = ["run", "--mode", host.mode, "--prepared", str(host.prepared)]
         arguments += ["--successors", str(self.successors(host))]
+        arguments += ["--approved", str(self.approval(host))]
         arguments += ["--records", str(self.base / "records"), "--replace-store"]
         arguments += ["--origin", "ci"]
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):

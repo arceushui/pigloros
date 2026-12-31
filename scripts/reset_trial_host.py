@@ -34,16 +34,21 @@ import sys
 import tomllib
 from pathlib import Path
 
-from epf1_budget_tool import STORE_DIRECTORY, TRUST_FILES
+from epf1_budget_tool import (
+    CREDENTIAL_STORE,
+    PRINCIPAL_CREDENTIAL,
+    STORE_DIRECTORY,
+    TRIAL_ACTORS,
+    TRIAL_PRINCIPAL,
+    TRUST_FILES,
+    Refused,
+    check_trial_principal,
+    credential_document,
+)
 from release_table import MEASUREMENT_MARKER
 
 PROGRAM = "/usr/bin/piglor-gateway"
-CREDENTIAL_STORE = "/etc/credstore.encrypted"
-PRINCIPAL_CREDENTIAL = "pigloros.local-principal"
 TRUST_CREDENTIAL = "pigloros.release-trust"
-# The Local Principal that epf1_budgets/setup-store.sh provisions, and no other setup.
-TRIAL_PRINCIPAL = "01JC0GATEWAYQ0CA1PR1NC1PA1"
-TRIAL_ACTORS = ["01JC0GATEWAYF1XTVREACT0R00"]
 # The credentials of the setup, in the order they are removed. The two that show that the
 # state is trial state go last, so an interrupted run can be run again.
 CREDENTIALS = (
@@ -60,7 +65,13 @@ CREDENTIALS = (
     PRINCIPAL_CREDENTIAL,
 )
 DROP_IN_DIRECTORY = "/etc/systemd/system/piglor-gateway.service.d"
-DROP_INS = ("local-erasure.conf", "positive-registration.conf", "zz-previews.conf")
+DROP_INS = (
+    "local-erasure.conf",
+    "positive-registration.conf",
+    "zz-previews.conf",
+    # What an acceptance run that was killed leaves.
+    "zz-epf1-acceptance.conf",
+)
 OTHER_FILES = (
     "/etc/pigloros/resident-keys.credential",
     "/etc/pigloros/resident-keys.credential.new",
@@ -69,10 +80,6 @@ OTHER_FILES = (
 # The trust state store and the genesis record it was provisioned from.
 TRUST_STATE = TRUST_FILES | {"trust-policy-genesis.tps1"}
 UNIT_PATTERNS = ("piglor-gateway*", "epf1-budget-holder.service")
-
-
-class Refused(Exception):
-    """The state must not be touched; nothing was changed."""
 
 
 class Host:
@@ -105,19 +112,6 @@ def refuse_unless_stopped(host: Host) -> None:
     running = [line.split()[0] for line in out.splitlines() if line.strip()]
     if running:
         raise Refused(f"stop these first: {', '.join(running)}")
-
-
-def document(host: Host, name: str, text: str | None = None) -> dict:
-    """The TOML of the credential ``name``."""
-    code, out, err = host.run(
-        "systemd-creds", "decrypt", f"--name={name}", str(host.credential(name)), "-"
-    )
-    if code != 0:
-        raise Refused(f"can't open the credential {name}: {err.strip()}")
-    try:
-        return tomllib.loads(out)
-    except tomllib.TOMLDecodeError as error:
-        raise Refused(f"the credential {name} is not TOML: {error}") from error
 
 
 def saved_stores(host: Host) -> list[Path]:
@@ -160,18 +154,7 @@ def planned(host: Host, fresh_start: bool, stores: bool) -> list[Path]:
 
 def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
     """``anchor_file`` is the trial release trust, and ``None`` for a fresh start."""
-    if not host.credential(PRINCIPAL_CREDENTIAL).exists():
-        raise Refused(
-            f"there is no credential {PRINCIPAL_CREDENTIAL}, so nothing shows that this state"
-            " is trial state; remove it by hand"
-        )
-    principal = document(host, PRINCIPAL_CREDENTIAL)
-    stated = (principal.get("principal_id"), principal.get("actor_entity_ids"))
-    if stated != (TRIAL_PRINCIPAL, TRIAL_ACTORS):
-        raise Refused(
-            "the Local Principal of this host is not the one of the workload lists' setup"
-            " script: this is not trial state"
-        )
+    check_trial_principal(host.run, host.credential(PRINCIPAL_CREDENTIAL))
     if anchor_file is None:
         return
     try:
@@ -182,7 +165,10 @@ def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
     if not program.is_file() or MEASUREMENT_MARKER.encode() not in program.read_bytes():
         raise Refused(f"{PROGRAM} is not a build with a provisional release table")
     if host.credential(TRUST_CREDENTIAL).exists():
-        if document(host, TRUST_CREDENTIAL) != anchor:
+        found = credential_document(
+            host.run, host.credential(TRUST_CREDENTIAL), TRUST_CREDENTIAL
+        )
+        if found != anchor:
             raise Refused(f"{TRUST_CREDENTIAL} is not the anchor of {anchor_file}")
     elif any(host.path(f"{STORE_DIRECTORY}/{name}").exists() for name in TRUST_FILES):
         raise Refused(
