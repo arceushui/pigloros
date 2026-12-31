@@ -147,6 +147,19 @@ class Host:
         body: bytes | None,
         timeout: float,
     ) -> tuple[int, bytes]:
+        status, _, data = self.exchange(namespace_pid, method, path, headers, body, timeout)
+        return status, data
+
+    def exchange(
+        self,
+        namespace_pid: int | None,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """`request` with the response's headers, their names in lower case."""
         namespace = (
             contextlib.nullcontext()
             if namespace_pid is None
@@ -157,7 +170,8 @@ class Host:
             try:
                 connection.request(method, path, body, headers)
                 response = connection.getresponse()
-                return response.status, response.read()
+                answered = {name.lower(): value for name, value in response.getheaders()}
+                return response.status, answered, response.read()
             finally:
                 connection.close()
 
@@ -199,22 +213,28 @@ def tree_digest(directory: Path) -> str:
     return total.hexdigest()
 
 
-def database_counts(directory: Path) -> tuple[int, int]:
-    """The Event rows of a stopped store, and the Events of its longest Timeline.
-
-    The database is opened read-only on a copy that includes the `-wal` file. A
-    Timeline's length counts the Events it inherits.
-    """
+@contextlib.contextmanager
+def database_copy(directory: Path):
+    """The database of a stopped store, opened read-only on a copy with its `-wal` file."""
     with tempfile.TemporaryDirectory() as scratch:
         for name in (DATABASE, f"{DATABASE}-wal"):
             if name == DATABASE or (directory / name).exists():
                 shutil.copyfile(directory / name, Path(scratch, name))
         uri = f"{Path(scratch, DATABASE).as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
-            events = database.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            longest = database.execute(
-                "SELECT MAX(COALESCE(fork_seq, 0) + head_seq) FROM timelines"
-            ).fetchone()[0]
+            yield database
+
+
+def database_counts(directory: Path) -> tuple[int, int]:
+    """The Event rows of a stopped store, and the Events of its longest Timeline.
+
+    A Timeline's length counts the Events it inherits.
+    """
+    with database_copy(directory) as database:
+        events = database.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        longest = database.execute(
+            "SELECT MAX(COALESCE(fork_seq, 0) + head_seq) FROM timelines"
+        ).fetchone()[0]
     if longest is None:
         raise RunFailed("the store holds no Timeline")
     return events, longest
