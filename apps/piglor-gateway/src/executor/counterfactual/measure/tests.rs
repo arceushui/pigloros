@@ -52,7 +52,10 @@ fn the_integer_and_float_forms_agree() {
     let structured = (0..2_u32)
         .flat_map(|sign| (0..255_u32).map(move |exponent| sign << 31 | exponent << 23))
         .flat_map(|high| mantissas.map(|mantissa| f32::from_bits(high | mantissa)));
-    let ties = (0..4_096_u32).map(|step| f32::from_bits(0x3c00_0000 + step * 0x0010_0000));
+    // Every odd multiple of 2^-7 is halfway between two millionths.
+    let two_to_the_minus_seven = f32::from_bits(0x3c00_0000);
+    let ties =
+        (0..4_096_u16).map(move |step| f32::from(2 * step + 1) * two_to_the_minus_seven);
     let bound = 0x4e06_37bd_u32;
     let neighbours = (bound - 4..=bound + 4).map(f32::from_bits);
     for value in structured.chain(ties).chain(neighbours) {
