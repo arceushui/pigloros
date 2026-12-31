@@ -3,7 +3,8 @@
 
 Every input here is synthetic: no value is measured and no key is real. The
 source tree is a temporary repository holding copies of the files the generator
-reads and made-up claims and parity files. The row writer is a stand-in; ``release_table_writer_e2e.py`` runs the same inputs
+reads, the release parity program's among them, and made-up claims. The row
+writer is a stand-in; ``release_table_writer_e2e.py`` runs the same inputs
 against the built one.
 """
 
