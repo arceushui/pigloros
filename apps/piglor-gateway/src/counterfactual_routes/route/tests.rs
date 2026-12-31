@@ -353,7 +353,7 @@ async fn an_ensemble_is_admitted_and_read_over_the_routes() -> TestResult {
     let read = format!("/v1/ensembles/{id}");
     let answered = send(&app, "GET", &read, None, None).await?;
     assert_eq!(answered, (StatusCode::OK, expected));
-    // No Ensemble has a result yet.
+    // The claim has not run, so it has no result yet.
     let result = send(&app, "GET", &format!("{read}/result"), None, None).await?;
     let not_found = refused(StatusCode::NOT_FOUND, "not-found-or-unavailable");
     assert_eq!(summary(result), not_found);
@@ -515,12 +515,9 @@ fn memory_gateway(mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
         None,
     )?;
     provision_on_host(&mut host, &provision)?;
-    Ok(local_gateway(
-        host,
-        None,
-        &mode,
-        crate::PositiveRegistrationV1::Refused,
-    )?)
+    let mut gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
+    gateway.store.lift_deadlines_for_test();
+    Ok(gateway)
 }
 
 /// Start `gateway` as `serve` does, with or without a Local erasure

@@ -15,9 +15,7 @@ use pos_runtime::{
     ConsentSnapshotReadErrorV1, CounterfactualInterventionValueReadPortV1, ErasureExecutionHostV1,
 };
 
-use super::{
-    bound_content, content_root, plan::members_digest, read_content_event, StoredContentV1,
-};
+use super::{bound_content, content_root, read_content_event, StoredContentV1};
 use crate::executor::counterfactual::{
     host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID,
     records::{ClaimRecordV1, InterventionRequestV1},
@@ -174,7 +172,7 @@ pub(in crate::executor::counterfactual) fn load_claim_content(
                 .map_err(|_| InterventionValuesErrorV1::Corrupt)
         })
         .and_then(intact)
-        .and_then(|content| of_claim(claim, content))
+        .and_then(|content| of_claim(entity, claim, content))
 }
 
 /// A record whose request still has its stored digest.
@@ -189,8 +187,9 @@ fn intact(content: StoredContentV1) -> Result<StoredContentV1, InterventionValue
 }
 
 /// A record that asks for what its claim names and, for an ensemble, whose
-/// members still have their stored digest.
+/// plan record is the one those members give.
 fn of_claim(
+    entity: EntityId,
     claim: &ClaimRecordV1,
     content: StoredContentV1,
 ) -> Result<StoredContentV1, InterventionValuesErrorV1> {
@@ -215,8 +214,7 @@ fn of_claim(
                 request.profile_id.as_str(),
                 u8::try_from(request.forks.len()).unwrap_or_default(),
             );
-            let digest = members_digest(&ensemble.plan_digests, &request.forks);
-            (requested, ensemble.ensemble_plan_digest == digest)
+            (requested, ensemble.plan_is_intact(entity.inner()))
         }
     };
     let claimed = (

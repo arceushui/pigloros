@@ -25,9 +25,9 @@ use crate::executor::counterfactual::{
         ResumeRefusalV1,
     },
     records::{
-        fork_operation, ConsentRefsV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1,
-        EventRefV1, ForkContentV1, ForkProvenanceV1, ForkRequestV1, InterventionRequestV1,
-        ParentCutV1,
+        fork_operation, replicate_ensemble_id, ConsentRefsV1, EnsembleContentV1,
+        EnsembleForkRequestV1, EnsemblePlanRecordV1, EnsembleRequestV1, EventRefV1, ForkContentV1,
+        ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MemberLabelsV1, ParentCutV1,
     },
     worker::ClaimEndV1,
 };
@@ -108,19 +108,27 @@ fn ensemble_content(replay_claim: RequestedClaimV1) -> EnsembleContentV1 {
             ensemble_member("calm", ConditionV1::Ordinary),
             ensemble_member("shock", ConditionV1::Adversarial),
         ],
+        measures: Vec::new(),
     };
+    let record = planned(&request);
     EnsembleContentV1 {
         request_digest: must(request.request_digest()),
         request,
-        ensemble_plan_digest: ensemble_plan_digest(&[
-            (plan(), ConditionV1::Ordinary),
-            ([0x13; 32], ConditionV1::Adversarial),
-        ]),
-        plan_digests: vec![plan(), [0x13; 32]],
+        ensemble_plan_digest: record.digest(),
+        plan: record,
         consent_epoch: 42,
         consent_decision_digest: [0x77; 32],
         replay_claim,
     }
+}
+
+/// The plan record the request gives under the claim's entity.
+fn planned(request: &EnsembleRequestV1) -> EnsemblePlanRecordV1 {
+    EnsemblePlanRecordV1::launch(
+        request,
+        replicate_ensemble_id(entity().inner()),
+        &[plan(), [0x13; 32]],
+    )
 }
 
 fn fork_of(replay_claim: RequestedClaimV1) -> StoredContentV1 {
@@ -463,6 +471,8 @@ impl Fixture {
             cfr1_digest: Some([0x5b; 32]),
             failure: None,
             fork_provenance: Some(provenance()),
+            labels: MemberLabelsV1::RECOMPUTED,
+            ensemble: None,
         }
     }
 
@@ -487,6 +497,8 @@ impl Fixture {
             cfr1_digest: None,
             failure: Some(failure(code)),
             fork_provenance: None,
+            labels: MemberLabelsV1::RECOMPUTED,
+            ensemble: None,
         }
     }
 
@@ -642,9 +654,12 @@ fn assert_fork_stages(config: StoreConfig) {
         ..running("first", child)
     });
     assert_eq!(committed.resource.generation, 1);
-    assert_eq!(fixture.read_fork(), Ok(committed));
+    assert_eq!(fixture.read_fork(), Ok(committed.clone()));
     let result = fixture.complete(0, child);
     fixture.write(&result);
+    // A stored result is not reported before the claim's marker.
+    assert_eq!(fixture.read_fork(), Ok(committed));
+    fixture.mark(MemberStateV1::Complete, None);
     let complete = fixture.fork_view(ForkMemberViewV1 {
         fork_generation: Some(1),
         recomputed_through_tick: Some(TICK),
@@ -681,6 +696,9 @@ fn an_ended_fork_is_at_generation_two_with_its_result_in_the_digest() {
 
         let result = fixture.ended(0, child, state);
         fixture.write(&result);
+        let unmarked = must(fixture.read_fork()).resource;
+        assert_eq!(unmarked, forking);
+        fixture.mark(state, None);
         let ended = must(fixture.read_fork()).resource;
         assert_eq!(ended.generation, 2);
         assert_eq!(ended.provenance_digest, fixture.hand_built());
@@ -709,6 +727,7 @@ fn a_fork_keeps_its_generation_and_digest_across_a_restart() {
         if ended {
             let result = fixture.complete(0, child);
             fixture.write(&result);
+            fixture.mark(MemberStateV1::Complete, None);
         }
         let before = fixture.read_fork();
         fixture.restart(&text, child);
@@ -757,10 +776,19 @@ fn assert_ensemble_stages(config: StoreConfig) {
         failure: Some(failure("counterfactual-incomplete")),
         ..running("shock", second)
     };
+    // Every Fork ended, and the ensemble is not finished without its marker.
+    let ended = [complete, incomplete];
+    let unmarked = fixture.ensemble_view(
+        LifecycleV1::Forking,
+        RequestedClaimV1::StructuralOnly,
+        ended.clone(),
+    );
+    assert_eq!(fixture.read_ensemble(), Ok(unmarked));
+    fixture.mark(MemberStateV1::Incomplete, None);
     let expected = fixture.ensemble_view(
         LifecycleV1::Incomplete,
         RequestedClaimV1::StructuralOnly,
-        [complete, incomplete],
+        ended,
     );
     assert_eq!(fixture.read_ensemble(), Ok(expected));
 }
@@ -816,6 +844,7 @@ fn an_ensemble_whose_forks_all_completed_is_complete() {
         let result = fixture.complete(member, child);
         fixture.write(&result);
     }
+    fixture.mark(MemberStateV1::Complete, None);
     let read = fixture
         .read_ensemble()
         .map(|ensemble| (ensemble.state, ensemble.resource.replay_claim));
@@ -877,6 +906,7 @@ fn an_ensemble_of_failed_forks_is_failed_with_the_weakest_claim() {
             let result = fixture.failed(member, code);
             fixture.write(&result);
         }
+        fixture.mark(MemberStateV1::Failed, None);
         let failed = |label: &str, code: &str| ForkMemberViewV1 {
             failure: Some(failure(code)),
             ..view(label, LifecycleV1::Failed)
@@ -910,6 +940,7 @@ fn each_member_result_gives_its_replay_claim() {
         let child = fixture.start(0);
         let result = fixture.incomplete(0, child, "append-conflict");
         fixture.write(&result);
+        fixture.mark(MemberStateV1::Incomplete, None);
         let read = fixture
             .read_fork()
             .map(|fork| (fork.member.state, fork.resource.replay_claim));
@@ -925,6 +956,7 @@ fn each_member_result_gives_its_replay_claim() {
         let mut fixture = Fixture::fork();
         let result = fixture.failed(0, code);
         fixture.write(&result);
+        fixture.mark(MemberStateV1::Failed, None);
         let read = fixture
             .read_fork()
             .map(|fork| (fork.member.state, fork.resource.replay_claim));
@@ -938,6 +970,7 @@ fn each_member_result_gives_its_replay_claim() {
     let child = fixture.start(0);
     let result = fixture.complete(0, child);
     fixture.write(&result);
+    fixture.mark(MemberStateV1::Complete, None);
     let read = fixture.read_fork().map(|fork| fork.resource.replay_claim);
     assert_eq!(read, Ok(Redacted));
 }
@@ -1302,17 +1335,25 @@ fn a_recorded_fork_that_does_not_exist_is_corrupt() {
 
 #[test]
 fn a_result_that_names_another_fork_is_corrupt() {
-    let mut fixture = Fixture::fork();
-    fixture.start(0);
     let other = TimelineId::from_ulid(Ulid::from(99_u128));
-    let result = fixture.complete(0, other);
-    fixture.write(&result);
-    assert_corrupt(fixture);
+    for marked in [false, true] {
+        let mut fixture = Fixture::fork();
+        fixture.start(0);
+        let result = fixture.complete(0, other);
+        fixture.write(&result);
+        if marked {
+            fixture.mark(MemberStateV1::Complete, None);
+        }
+        assert_corrupt(fixture);
 
-    let mut fixture = Fixture::fork();
-    let result = fixture.incomplete(0, other, "append-conflict");
-    fixture.write(&result);
-    assert_corrupt(fixture);
+        let mut fixture = Fixture::fork();
+        let result = fixture.incomplete(0, other, "append-conflict");
+        fixture.write(&result);
+        if marked {
+            fixture.mark(MemberStateV1::Incomplete, None);
+        }
+        assert_corrupt(fixture);
+    }
 }
 
 #[test]
@@ -1366,10 +1407,8 @@ fn a_changed_ensemble_record_is_corrupt() {
         ensemble_member("shock", ConditionV1::Ordinary),
     ];
     content.request_digest = must(content.request.request_digest());
-    content.ensemble_plan_digest = ensemble_plan_digest(&[
-        (plan(), ConditionV1::Ordinary),
-        ([0x13; 32], ConditionV1::Ordinary),
-    ]);
+    content.plan = planned(&content.request);
+    content.ensemble_plan_digest = content.plan.digest();
     let unopposed = StoredContentV1::Ensemble(content);
     assert_corrupt(Fixture::over(StoreConfig::Memory, &unopposed));
 }

@@ -388,8 +388,9 @@ async fn a_fork_is_admitted_retried_and_read() -> TestResult {
             permit_of(&forking.gateway, GatewayOperationV1::READ_ENSEMBLE_RESULT).await?,
             receipt.claim_event_id,
         )
-        .await;
-    assert_eq!(failed(result), "NotFound");
+        .await
+        .map_err(failed);
+    assert_eq!(result, Err("NotFound".to_owned()));
     forking.served.gateway.shutdown().await?;
     drop((forking, uninstalled));
     Ok(())
@@ -1663,4 +1664,44 @@ async fn a_fork_owner_without_the_submit_grant_sees_withheld_values() -> TestRes
     forking.served.gateway.shutdown().await?;
     drop(forking);
     Ok(())
+}
+
+#[test]
+fn a_measure_read_of_an_erased_parent_is_not_found() {
+    let erased = GatewayError::Store(CoreError::ErasureAccessFrozen);
+    assert!(matches!(
+        measure_read_refusal(erased),
+        CounterfactualErrorV1::NotFound
+    ));
+    let stale = GatewayError::Store(CoreError::ModeBindingStale);
+    assert!(matches!(
+        measure_read_refusal(stale),
+        CounterfactualErrorV1::Gateway(_)
+    ));
+}
+
+#[test]
+fn each_consent_refusal_names_its_denial() {
+    use AuthorityErrorV1::{CapabilityMissing, ConsentMissing, RevokedAtFence};
+    use AuthorizationOutcomeV1 as Outcome;
+    for (refusal, evidence) in [
+        (
+            ConsentRefusalV1::Revoked,
+            (Outcome::RevokedAtFence, RevokedAtFence),
+        ),
+        (
+            ConsentRefusalV1::MeasuresUncovered,
+            (Outcome::IndeterminateFailClosed, CapabilityMissing),
+        ),
+        (
+            ConsentRefusalV1::Invalid,
+            (Outcome::ConsentMissing, ConsentMissing),
+        ),
+        (
+            ConsentRefusalV1::KnownPerson,
+            (Outcome::ConsentMissing, ConsentMissing),
+        ),
+    ] {
+        assert_eq!(refusal.evidence(), evidence);
+    }
 }

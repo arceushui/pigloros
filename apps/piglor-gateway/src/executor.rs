@@ -1605,6 +1605,19 @@ impl StoreExecutor {
         }
     }
 
+    /// Raise both deadlines of this executor, which no handle shares yet,
+    /// above what a stalled runner takes. A command queued
+    /// behind a hang, or a shutdown, still ends in an error.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn lift_deadlines_for_test(&mut self) {
+        let lifted = Arc::get_mut(&mut self.control).map(|control| {
+            control.command_deadline = Duration::from_mins(2);
+            control.shutdown_deadline = Duration::from_mins(2);
+        });
+        assert!(lifted.is_some(), "the executor is already shared");
+    }
+
     fn command_deadline(&self) -> Duration {
         self.control.command_deadline
     }

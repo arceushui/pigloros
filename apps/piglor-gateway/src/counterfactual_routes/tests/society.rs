@@ -209,7 +209,8 @@ fn composed_over(
         let closure = Some(VERIFIED_CLOSURE);
         wrap(gateway.with_table_profiles(&tuples, &deployment.path(), mode.scope, closure))
     };
-    let gateway = local_gateway_over(host, None, &binding, (registration, install))?;
+    let mut gateway = local_gateway_over(host, None, &binding, (registration, install))?;
+    gateway.store.lift_deadlines_for_test();
     Ok(gateway.with_composed_for_test())
 }
 

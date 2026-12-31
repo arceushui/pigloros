@@ -10,8 +10,7 @@ sub-case commits a Decision Preview, runs an action on it, runs a Fork and an En
 reads the Events of the factual, Fork and member Timelines, over fixture execution profiles and
 resident keys. A successful preview evidence read has no case: its body names consent ids under
 an `authorization` member, a name the conformance secret check refuses in a published bundle, so
-only the evidence refusals are pinned. `getEnsembleResult` has no success case: this Gateway
-holds no Ensemble result, so the sub-case pins its refusal. No case covers the ledger
+only the evidence refusals are pinned. No case covers the ledger
 prediction or OwnTracks operations. No case calls `createReplay` or `getReplay`, so the
 profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
 service or on the Gateway implementation as its oracle: every expected exchange is written by
@@ -234,7 +233,7 @@ fix are permitted nondeterministic operational fields:
 - a member `blind` whose value is 64 lowercase hex digits, not all zero, becomes `"<hash>"` (a
   revision's blind is random);
 - under the same rule, so do the `provenance` `digest` of a `preference-revision`,
-  `option-spec-revision`, `decision-preview`, `fork` or `ensemble` object,
+  `option-spec-revision`, `decision-preview`, `fork`, `ensemble` or `ensemble-result` object,
   and the `bound_inputs` `preview` and `request` of an admission receipt (they cover run-local
   IDs). The execution profile digest is not masked: it is captured once and every later
   response must give the same one;
@@ -383,7 +382,8 @@ are 0.
   `world.action.v1.submit`, a simulated action of a host with no installed World catalogue is
   the `409` `incompatible-profile` problem and one of `event_type` `world.action.v2` the `400`
   `unsupported-version` problem, with no fallback and nothing committed (#306); on
-  `authorized-rooms` an Ensemble request naming a measure, and one declaring `replicates`, are
+  `authorized-rooms` an Ensemble request naming a measure of a quantity that is not measured, and
+  one declaring `replicates`, are
   each the `422` `admission-rejected` problem, refused before the authority decision. On
   `authorized-keyed`, a Preference and an OptionSpec are each created and read back; a Decision
   Preview over them and the room is admitted and read until `committed`, recommending the only
@@ -392,7 +392,8 @@ are 0.
   Ensemble, are admitted and each read until `complete`; and the society Events of the Fork and
   of both members are read. Area A keeps the assigned `signal_a` (0.25, or -0.75 for the
   adversarial member), area B is half of A's value and area C three quarters of B's, each of the
-  Tick before, over three Ticks. The Ensemble result is `not-found-or-unavailable`. On `authorized-rooms`, on a host without
+  Tick before, over three Ticks. The Ensemble result holds one complete member of each
+  condition, with no control check, no measures and no served model. On `authorized-rooms`, on a host without
   person keys, a well-formed Preference and OptionSpec create and each one's exact retry are
   the `409` `incompatible-profile` problem, with nothing recorded, and one of `schema_version` 2
   is the `400` `unsupported-version` problem; a request under another API major (`GET

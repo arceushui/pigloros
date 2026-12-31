@@ -521,7 +521,9 @@ does not open the store for profiles.
 
 A tuple that fails installation is left uninstalled and named on standard error, and the other
 tuples stay installed. The Draft `replay-v1` test record passes the row rules; the build refuses it
-in a release table, and installation refuses it again. A trust state that does not open, or a table
+in a release table, and installation refuses it again. A `deterministic-*` profile is also left
+uninstalled unless its EPF1 names the Driver order this build runs, `society-area-a-driver`,
+`society-area-b-driver`, `society-area-c-driver`. A trust state that does not open, or a table
 without one anchor for the scope, leaves every tuple uninstalled. Neither stops `serve`. An
 Air-Gapped profile is also left uninstalled, and named on standard error, unless its EPF1 states the
 digest of the [bundle closure](#release-bundle) that `serve` verified.
@@ -1281,7 +1283,7 @@ The optional OwnTracks route requires its paired enrollment credential.
 - **Encrypted history:** on an SQLite store, every Event of a Timeline that an entity owns is stored encrypted under a key of that entity; clients send and receive clear payloads. A database without a resident key file answers `409` `incompatible-profile` to every request that would write such an Event or create such a Timeline, and a client writes only to a Timeline that has an owner. The name a client gives a new Timeline is in the answer and is not stored.
 - **Prediction Ledger:** `LEDGER_WRITE=1` enables `POST /v1/ledger/predictions`. The Ledger is not encrypted: it exists to be public. An entry is public, and it can't be taken back.
 - **Subject exports:** `POST /v1/me/exports` admits one export of the acting subject's own data, `GET /v1/me/exports/{export_id}` pages its members and `GET /v1/me/exports/{export_id}/members/{member_index}` answers one member's canonical CBOR (`application/cbor`). `export.create` is governed by a consent that lists the data category `export` with purpose `operation` and `export_permitted`; `export.read` is consent-exempt; `export.member.read` re-checks the consent the export was created under. An export is pinned at creation to the Timelines the subject owns (Fork descendants included) with their heads and, when `include` lists `revisions`, to the subject's Preference and OptionSpec revisions; the claim is one `export.request.v1` Event on the host Timeline `exports`, and every read rebuilds the members of that cut, so an erasure shows as a weaker member state on a later read. Builds share one store-wide slot (a second concurrent build is a retryable `429`), run in one store command under a two-second budget (`504` past it), and are bounded by 8 per minute per Principal, 1,024 per store and the export byte limits. The first export of a store publishes a new inventory generation, so outstanding Event cursors then answer `409` `append-conflict`. A build can hold the store executor long enough that another route's command waits past its executor deadline. An `include` of `revisions` pins every Preference and OptionSpec revision of the subject at creation; an erased revision is a structural-only tombstone member. See `contracts/gateway/v1/README.md`, section *Subject exports*.
-- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition admits and runs them when it serves with `--require-local-erasure`, was started with [`--allow-positive-registration`](#positive-registration) over an installed live profile and has the requested `deterministic-*` profile installed. With Local erasure but without the rest, a fresh create is `409` `incompatible-profile` and claims nothing; without `--require-local-erasure` it is `503` `temporarily-unavailable`. No Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
+- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition admits and runs them when it serves with `--require-local-erasure`, was started with [`--allow-positive-registration`](#positive-registration) over an installed live profile and has the requested `deterministic-*` profile installed. With Local erasure but without the rest, a fresh create is `409` `incompatible-profile` and claims nothing; without `--require-local-erasure` it is `503` `temporarily-unavailable`. An Ensemble's result is written once every member has ended, before the claim is terminal; without the composition that runs claims, an Ensemble with a completed member waits for it. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
 - **Preview evidence:** `GET /v1/decision-previews/{preview_id}/evidence` is registered on Linux. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and is built on every read and stored nowhere. One read of the current trust policy judges the profile of the preview or ensemble: one it no longer admits reads as not installed. The active registration and the live profile, which gate new Forks, change nothing. See `contracts/gateway/v1/README.md`, section *Preview evidence*.
 - **Host Timelines:** no client route reads, appends to or acts on a host Timeline, and a local Fork admission naming one as its parent is refused exactly as for a parent the store does not hold (`404 not-found-or-unavailable` on HTTP, code 4 on the Fork-admission socket).
 - **Event bound:** each Timeline accepts at most 10,000 **owned** Events. A Fork's inherited parent Events remain readable but do not consume its own ceiling. This bounds incremental storage per Timeline without discouraging Forks.
@@ -1430,12 +1432,70 @@ fences at the start of a line, and names `pigloros-release-row` nowhere else:
 
 Only the two deterministic dossiers carry `failure_policy`. The build also applies the table rules
 of the profiles, refuses a budget above its compiled hard cap, and refuses an EPF1 record that
-equals one of the repository's Draft test profiles. It does not read Git, so check the tree and blob
-IDs before a release build:
+equals one of the repository's Draft test profiles. It does not read Git, so before a release build
+check the tree and blob IDs, and that each deterministic EPF1 names the reviewed tree's Driver order:
 
 ```bash
 python3 scripts/check_release_table_tree.py --input "$PIGLOROS_RELEASE_TABLE_DIR" --commit <reviewed commit>
 ```
+
+It also refuses an EPF1 marked as a provisional measurement record. Only the input of a
+measurement build, which approves nothing, is checked with `--measurement`.
+
+### Making the release input
+
+`scripts/make_release_table.py` writes the whole directory. It takes every value from an input or
+from the reviewed source tree, so it refuses, by name, any value that is missing or that disagrees
+with another input or with the tree, and a refused run leaves no directory. The same inputs give
+the same bytes. All inputs are public; it reads no private key. It needs Python 3.11 or newer.
+
+1. The reviewed profile values and claim texts are
+   [`deploy/release-table/claims.json`](../../deploy/release-table/claims.json) of the reviewed
+   commit; `python3 scripts/make_release_table.py template` prints its shape. Claims that hold for
+   all six rows are under `claims.shared`, and each row states the others under `claims.rows`. A
+   `null`, a `TBD` or a stand-in value is refused. These values are still `null`, so `generate`
+   names them and writes nothing until a reviewed change states them: `air_gapped.clock_source`
+   and `budgets_page.sha256`. `parity_suite` names the files of the
+   [release parity program](../../scripts/epf1_parity/README.md); others are refused.
+2. On each host, with the final unit and drop-ins installed, collect its facts. The hosts are the
+   release VMs; the accepted texts do not approve bare hardware yet, though the script also runs
+   there. It uses the Python standard library only, so it can be copied to the host alone. It
+   changes nothing; the Air-Gapped Gateway must be running.
+
+   ```bash
+   sudo python3 collect_host_facts.py local >facts-local.json            # on the Local VM
+   sudo python3 collect_host_facts.py air-gapped >facts-air-gapped.json  # on the Air-Gapped VM
+   ```
+
+   An exit status of 1 names each fact that could not be read. Read both files before use: the
+   dossiers hold them, with the host name and the installed unit and drop-in text.
+
+3. Generate from a checkout of the reviewed commit, with no changed file and no untracked file
+   under `scripts/`:
+
+   ```bash
+   cargo build -p pos-conformance --locked --example release_table_rows
+   python3 scripts/make_release_table.py generate \
+     --ceilings ceilings.json \
+     --facts-local facts-local.json \
+     --facts-air-gapped facts-air-gapped.json \
+     --release-trust-local release-trust-local.toml \
+     --release-trust-air-gapped release-trust-airgap.toml \
+     --closure-manifest <closure directory>/manifest.json \
+     --source-tree "$(git rev-parse 'HEAD^{tree}')" \
+     --row-writer target/debug/examples/release_table_rows \
+     --output /var/tmp/release-table
+   ```
+
+`ceilings.json` is what `epf1_budget_tool.py summarize` printed for the preliminary runs made with
+`--origin release-host` ([EPF1 budgets](../../scripts/epf1_budgets/README.md)); runs of CI choose no
+ceiling. The two `release-trust` files are the [release anchors](#local-erasure-authority) the two
+hosts install, each with its own operator key, and `manifest.json` is that of the release's
+Air-Gapped closure. The script computes
+the digests of the release parity program's files from the tree, at the paths the claims name.
+Before it writes the output, it checks the result with the rules of the release build and with
+`check_release_table_tree.py`. It prints the BLAKE3 of each file for review. Keep the output out of
+Git.
 
 ## Architecture
 

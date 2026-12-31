@@ -9,7 +9,10 @@ use self::member::{GatewayMemberPortsV1, MemberRunSetupV1};
 use self::store::GatewayClaimStoreV1;
 use super::{
     claim_records::{ClaimRefV1, ParentCheckV1},
-    claim_run::{ClaimInputV1, ClaimRunPortsV1, ClaimStorePortsV1, HeldMemberV1, WriteRefusalV1},
+    claim_run::{
+        ClaimInputV1, ClaimRunPortsV1, ClaimStorePortsV1, HeldMemberV1, ResultStepV1,
+        WriteRefusalV1,
+    },
     records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1},
     worker::ConsentStopV1,
 };
@@ -103,6 +106,10 @@ impl ClaimStorePortsV1 for GatewayClaimRunV1<'_> {
 
     async fn append_result(&mut self, result: &MemberResultV1) -> Result<(), WriteRefusalV1> {
         self.store.append_result(result).await
+    }
+
+    async fn write_ensemble_result(&mut self) -> ResultStepV1 {
+        self.store.write_ensemble_result().await
     }
 
     async fn append_marker(&mut self, marker: &TerminalMarkerV1) -> Result<(), WriteRefusalV1> {
