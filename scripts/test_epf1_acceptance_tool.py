@@ -26,9 +26,14 @@ import epf1_budget_tool as tool
 import epf1_parity_tool as parity
 from test_collect_host_facts import FakeHost as FactsHost
 from test_epf1_budget_tool import (
+    KEY_FILE_ID,
+    OTHER_KEY_FILE_ID,
     OTHER_PRINCIPAL,
     authority_state,
+    copy_of,
     grant,
+    make_second_place,
+    note_key_files,
     principal_document,
     provision,
 )
@@ -282,6 +287,7 @@ def make_store(directory: Path) -> None:
         database.execute("INSERT INTO timelines VALUES ('consent')")
         database.execute("INSERT INTO events VALUES ('grant')")
     provision(directory)
+    note_key_files(directory, KEY_FILE_ID)
     (directory / tool.KEY_FILE).write_bytes(b"keys")
     (directory / acceptance.GENESIS).write_bytes(b"genesis")
 
@@ -356,6 +362,7 @@ class GatewayHost(acceptance.Host):
         make_trust_state(self.store)
         self.prepared = base / "prepared"
         make_store(self.prepared)
+        self.place = make_second_place(base / "second-place")
         self.principal = base / "principal.cred"
         self.principal.write_text(principal_document())
         self.facts = GatewayFacts(base, self)
@@ -523,6 +530,8 @@ class GatewayHost(acceptance.Host):
         self.lines[tool.SERVICE] = [f"piglor-gateway: {line}"]
         if mismatched and "no-closure-line" not in self.faults:
             self.lines[tool.SERVICE].append(f"piglor-gateway: {acceptance.UNVERIFIED}")
+        if "writes-no-copy" not in self.faults:
+            (self.place / tool.COPY).write_bytes(copy_of())
         self.state.update(ActiveState="active", MainPID=str(PID))
 
     # The Gateway
@@ -653,6 +662,8 @@ class RunTests(Temporary):
 
     def assert_left_clean(self, host: GatewayHost) -> None:
         self.assertEqual([acceptance.GENESIS], sorted(path.name for path in host.store.iterdir()))
+        # The copy went with the key file; the second place stays set up.
+        self.assertEqual([tool.MARK], os.listdir(host.place))
         self.assertEqual({}, host.namespaces_made)
         self.assertFalse((host.drop_ins / acceptance.OVERRIDE).exists())
         self.assertFalse(host.scratch.exists())
@@ -682,6 +693,38 @@ class RunTests(Temporary):
         self.assertIn(
             ("ip", "-n", acceptance.NETNS, "link", "add", "pigloros0", "type", "dummy"), host.ips
         )
+
+    def test_a_case_whose_gateway_serves_has_to_write_the_copy(self) -> None:
+        record = self.run_host(self.host("air-gapped"))
+        # A case that only sees a start refused has no Gateway to write one.
+        self.assertEqual(
+            {"extra-interface", "extra-capability"},
+            {name for name, case in record["cases"].items() if not case["copy_written"]},
+        )
+        host = self.host()
+        (host.place / tool.COPY).write_bytes(copy_of())
+        host.faults.add("writes-no-copy")
+        record = self.run_host(host)
+        case = record["cases"]["revoked-successor"]
+        self.assertEqual(("failed", False), (case["status"], case["copy_written"]), case)
+        self.assertIn("no copy of the trial's key file was written", case["failure"])
+        self.assert_left_clean(host)
+
+    def test_a_copy_that_is_not_the_trials_is_refused_and_survives(self) -> None:
+        for message, break_place in (
+            (
+                "not provably a copy of the trial's",
+                lambda place: (place / tool.COPY).write_bytes(copy_of(OTHER_KEY_FILE_ID)),
+            ),
+            ("holds no resident-keys.v1.place", lambda place: (place / tool.MARK).unlink()),
+        ):
+            host = self.host()
+            break_place(host.place)
+            before = {path.name: path.read_bytes() for path in host.place.iterdir()}
+            with self.subTest(message):
+                self.assert_survives(host, message)
+                after = {path.name: path.read_bytes() for path in host.place.iterdir()}
+                self.assertEqual(before, after)
 
     def test_the_record_holds_what_was_seen_and_no_answer(self) -> None:
         record = self.run_host(self.host())

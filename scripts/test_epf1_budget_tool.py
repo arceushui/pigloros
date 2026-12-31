@@ -34,10 +34,12 @@ LIST_NAMES = ("live", "replay", "deterministic")
 CLAIMED_REPLAY_EVENTS = 4
 OTHER_PRINCIPAL = "01JC0GATEWAY0THERPR1NC1PA1"
 OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
+KEY_FILE_ID = bytes(range(16))
+OTHER_KEY_FILE_ID = bytes(range(16, 32))
 
 
 def cbor(value) -> bytes:
-    """The CBOR of the kinds that an authority record holds."""
+    """The CBOR of the kinds that an authority record, a note or a copy holds."""
     if value is None:
         return b"\xf6"
 
@@ -52,6 +54,8 @@ def cbor(value) -> bytes:
         return head(2, len(value)) + value
     if isinstance(value, str):
         return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, dict):
+        return head(5, len(value)) + b"".join(cbor(k) + cbor(v) for k, v in value.items())
     return head(4, len(value)) + b"".join(map(cbor, value))
 
 
@@ -97,6 +101,32 @@ def provision(store: Path, state: bytes | None = None, *, none: bool = False) ->
             database.execute("INSERT INTO authority_state VALUES (1, 1, ?)", row)
 
 
+def note_key_files(store: Path, *file_ids: bytes) -> None:
+    """Note the Gateway's key files in the database, as a Gateway that served does."""
+    notes = [{"file_id": list(file_id), "number": 1} for file_id in file_ids]
+    with contextlib.closing(sqlite3.connect(store / "gateway.db")) as database, database:
+        database.execute(
+            "CREATE TABLE IF NOT EXISTS resident_records"
+            " (kind INTEGER, record_key BLOB, record BLOB, PRIMARY KEY (kind, record_key))"
+        )
+        database.execute(
+            "INSERT OR REPLACE INTO resident_records VALUES (1, x'00', ?)", (cbor(notes),)
+        )
+
+
+def copy_of(file_id: bytes = KEY_FILE_ID, *, magic: bytes = b"RKC1", holder: int = 0) -> bytes:
+    """A copy of a key file at the second place, with made-up sealed parts."""
+    header = [magic, 1, [32, 1, 3], holder, file_id, 7, bytes(32)]
+    return cbor([*header, bytes(32), b"sealed", bytes(64)])
+
+
+def make_second_place(directory: Path) -> Path:
+    """A second place that a backup was set up on."""
+    directory.mkdir()
+    (directory / tool.MARK).write_bytes(b"PiglorOS.ResidentCopyPlace.v1")
+    return directory
+
+
 def contents(directory: Path) -> dict:
     return {
         path.relative_to(directory).as_posix(): path.read_bytes()
@@ -115,6 +145,7 @@ def make_store(directory: Path) -> None:
         rows = [(f"event-{n}", n) for n in range(5)]
         database.executemany("INSERT INTO events VALUES (?, 'host', ?)", rows)
     provision(directory)
+    note_key_files(directory, KEY_FILE_ID)
 
 
 def add_events(database: Path, timeline: str, count: int, fork_seq: int | None = None) -> None:
@@ -266,6 +297,8 @@ class FakeHost(tool.Host):
         make_store(self.prepared)
         (self.prepared / "sub").mkdir()
         (self.prepared / "sub/file").write_bytes(b"x" * 10)
+        self.place = make_second_place(base / "second-place")
+        self.writes_copy = True
         (self.proc / str(PID)).mkdir(parents=True)
         (self.proc / "swaps").write_text("Filename Type Size Used Priority\n")
         self.write_status(1)
@@ -331,6 +364,9 @@ class FakeHost(tool.Host):
         self.calls.append(arguments[0])
         if arguments[0] == "start":
             self.state.update(ActiveState="active", MainPID=str(PID))
+            # A starting Gateway writes its copy to the second place.
+            if self.writes_copy:
+                (self.place / tool.COPY).write_bytes(copy_of())
         elif arguments[0] == "stop":
             if self.stop_fails:
                 raise subprocess.CalledProcessError(1, "systemctl stop")
@@ -459,6 +495,74 @@ class TrialStoreTests(unittest.TestCase):
         self.assertEqual(2, new())
 
 
+class SecondPlaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.store = self.base / "store"
+        make_store(self.store)
+        self.place = make_second_place(self.base / "second-place")
+        self.copy = self.place / tool.COPY
+
+    def test_the_trials_copies_are_named_and_only_them(self) -> None:
+        self.assertEqual([], tool.trial_copies(self.place, self.store))
+        self.copy.write_bytes(copy_of())
+        unfinished = self.place / f"{tool.COPY}.new"
+        unfinished.write_bytes(copy_of())
+        self.assertEqual([self.copy, unfinished], tool.trial_copies(self.place, self.store))
+        note_key_files(self.store, OTHER_KEY_FILE_ID, KEY_FILE_ID)
+        self.assertEqual([self.copy, unfinished], tool.trial_copies(self.place, self.store))
+
+    def test_anything_else_under_a_copys_name_is_refused_and_left(self) -> None:
+        elsewhere = self.base / "trial-copy"
+        elsewhere.write_bytes(copy_of())
+        for name, content in (
+            ("another key file", copy_of(OTHER_KEY_FILE_ID)),
+            ("another holder", copy_of(holder=1)),
+            ("another record", copy_of(magic=b"RKF1")),
+            ("a short id", copy_of(KEY_FILE_ID[:8])),
+            ("no array of ten", b"\x89" + copy_of()[1:]),
+            ("a cut header", copy_of()[:12]),
+            ("nothing", b""),
+            ("not CBOR", b"made up"),
+        ):
+            with self.subTest(name):
+                self.copy.write_bytes(content)
+                with self.assertRaisesRegex(tool.Refused, "not provably a copy"):
+                    tool.trial_copies(self.place, self.store)
+                self.assertEqual(content, self.copy.read_bytes())
+        for name, put in (
+            ("a link", lambda: self.copy.symlink_to(elsewhere)),
+            ("a directory", self.copy.mkdir),
+        ):
+            with self.subTest(name):
+                self.copy.unlink()
+                put()
+                with self.assertRaisesRegex(tool.Refused, "not provably a copy"):
+                    tool.trial_copies(self.place, self.store)
+
+    def test_without_the_notes_no_copy_is_the_trials(self) -> None:
+        self.copy.write_bytes(copy_of())
+        database = self.store / "gateway.db"
+        with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("DELETE FROM resident_records")
+        with self.assertRaisesRegex(tool.Refused, "not provably a copy"):
+            tool.trial_copies(self.place, self.store)
+        database.unlink()
+        with self.assertRaisesRegex(tool.Refused, "can't tell whose copy"):
+            tool.trial_copies(self.place, self.store)
+        self.assertEqual(copy_of(), self.copy.read_bytes())
+
+    def test_the_shipped_files_name_the_second_place(self) -> None:
+        for name in ("local-erasure.conf", "air-gapped-local-erasure.conf"):
+            drop_in = (ROOT / "deploy/systemd/drop-ins" / name).read_text()
+            self.assertIn(f" --resident-second-place {tool.SECOND_PLACE}\n", drop_in)
+        script = (LISTS / "setup-store.sh").read_text()
+        self.assertIn(f"readonly PLACE={tool.SECOND_PLACE}\n", script)
+        self.assertIn(f"${{PLACE}}/{tool.COPY}", script)
+
+
 def list_of(row: int) -> str:
     return ("live", "replay", "deterministic")[(row - 1) // 2]
 
@@ -522,6 +626,9 @@ class RunTests(Fixture):
                 self.assertEqual(b"trust", (host.store / "trust-state.db").read_bytes())
                 self.assertEqual(b"wal", (host.store / "trust-state.db-wal").read_bytes())
                 self.assertFalse((host.store / "stale").exists())
+                self.assertIs(True, record["copy_written"])
+                # The restore after the run took this run's copy away.
+                self.assertEqual([tool.MARK], os.listdir(host.place))
                 written = list((self.base / "records").glob(f"row{row}-*.json"))
                 self.assertEqual(record, json.loads(written[0].read_text()))
 
@@ -590,6 +697,37 @@ class RunTests(Fixture):
         self.assertEqual("the prepared store was not restored: made up", record["failure"])
         self.assertIsInstance(record["values"]["storage_bytes"], int)
 
+    def test_every_run_has_to_write_the_copy_anew(self) -> None:
+        host = self.host(1)
+        # What an earlier run or the setup left, of the trial's key file.
+        (host.place / tool.COPY).write_bytes(copy_of())
+        (host.place / f"{tool.COPY}.new").write_bytes(copy_of())
+        host.writes_copy = False
+        record = self.run_row(host, 1)
+        self.assertEqual("failed", record["status"])
+        self.assertIn("no copy of the trial's key file was written", record["failure"])
+        self.assertIs(False, record["copy_written"])
+        self.assertEqual([tool.MARK], os.listdir(host.place))
+        # The whole of the workload's time limit was given to the write.
+        limit = json.loads((LISTS / "live.json").read_text())["timeout_ms"]
+        self.assertGreaterEqual(host.clock, limit / 1000)
+
+    def test_a_restore_that_finds_another_copy_keeps_it_and_fails_the_run(self) -> None:
+        host = self.host(1)
+        foreign = copy_of(OTHER_KEY_FILE_ID)
+
+        def replaced(method: str, path: str) -> None:
+            (host.place / f"{tool.COPY}.new").write_bytes(foreign)
+
+        host.hook = replaced
+        record = self.run_row(host, 1)
+        self.assertEqual("failed", record["status"])
+        self.assertIn("the prepared store was not restored", record["failure"])
+        self.assertIn("not provably a copy of the trial's", record["failure"])
+        self.assertEqual(foreign, (host.place / f"{tool.COPY}.new").read_bytes())
+        # Nothing is removed while one of the two isn't the trial's.
+        self.assertEqual(copy_of(), (host.place / tool.COPY).read_bytes())
+
     def test_event_count_is_the_rows_added(self) -> None:
         host = self.host(1)
         record = self.run_row(host, 1)
@@ -617,6 +755,10 @@ class RunTests(Fixture):
             ),
             "not a plain directory": symlinked,
             "holds no gateway.db": lambda h: (h.prepared / "gateway.db").unlink(),
+            "holds no resident-keys.v1.place": lambda h: (h.place / tool.MARK).unlink(),
+            "not provably a copy of the trial's": lambda h: (h.place / tool.COPY).write_bytes(
+                copy_of(OTHER_KEY_FILE_ID)
+            ),
             "never restored": lambda h: (h.prepared / "trust-state.db").write_bytes(b"x"),
             "neither a file": lambda h: (h.prepared / "link").symlink_to("/etc/passwd"),
             "answered no": lambda h: h.state.pop("FragmentPath"),
@@ -1068,10 +1210,16 @@ class ListTests(unittest.TestCase):
             (base / "store").mkdir()
             (base / "store/gateway.db").write_bytes(b"db")
             (base / "store/trust-state.db").write_bytes(b"trust")
+            (base / "place").mkdir()
             script = (LISTS / "setup-store.sh").read_text()
             # The test runs the script's own save stage on a temporary store, without root.
             for old, new in (
                 ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                ("readonly PLACE=/mnt/keys/gateway", f"readonly PLACE={base / 'place'}"),
+                (
+                    "readonly KEYS=/usr/local/sbin/piglor-gateway-resident-keys",
+                    f"readonly KEYS={base / 'bin/keys'}",
+                ),
                 ("[[ ${EUID} -eq 0 ]]", "true"),
             ):
                 self.assertIn(old, script)
@@ -1093,6 +1241,31 @@ class ListTests(unittest.TestCase):
                 )
 
             command("systemctl", "exit 3")
+
+            def status(*lines: str) -> None:
+                command("keys", "\n".join(["cat <<'STATUS'", *lines, "STATUS"]))
+
+            def refused(reason: str) -> None:
+                done = save(str(base / "prepared"))
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn(reason, done.stderr)
+                self.assertEqual(["bin", "place", "setup.sh", "store"], sorted(os.listdir(base)))
+
+            status("Check code: entered")
+            refused("there is no copy of the key file")
+            (base / "place" / tool.COPY).write_bytes(copy_of())
+            for unproven in (
+                ("Check code: not entered, so the backup isn't proven.",),
+                ("Check code: entered", "No proven backup of the key file."),
+                ("Backup: none. Set one up with set-up-backup.",),
+            ):
+                status(*unproven)
+                refused("the backup isn't proven")
+            command("keys", "echo 'Check code: entered'\nexit 1")
+            self.assertNotEqual(0, save(str(base / "prepared")).returncode)
+            self.assertFalse((base / "prepared").exists())
+            status("Confirmed copy: number 3", "Check code: entered")
+
             command("cp", "exit 1")
             self.assertNotEqual(0, save(str(base / "prepared")).returncode)
             self.assertFalse((base / "prepared").exists())
@@ -1262,6 +1435,7 @@ def record(row: int, run: int, **values) -> dict:
         "status": "passed",
         "failure": None,
         "identity": identity,
+        "copy_written": True,
         "claimed_maxima": {"horizon_ticks": 120},
         "values": {**measured, **values},
     }

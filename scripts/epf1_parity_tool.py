@@ -505,6 +505,7 @@ def run_list(
         "status": "failed",
         "failure": None,
         "store_sha256": None,
+        "copy_written": False,
         "verdicts": {},
         "observed": {},
         "answers": [],
@@ -532,6 +533,8 @@ def run_list(
             service.check()
             requests.run()
             service.check()
+            tool.await_copy(host, prepared, requests.timeout)
+            entry["copy_written"] = True
             tool.stop(host)
         events = [event for found in requests.events.values() for event in found]
         entry["observed"] = served_content(requests, schema_versions(host.store, events))
@@ -548,11 +551,16 @@ def run_list(
     return entry
 
 
-def remove_state(host: tool.Host) -> None:
-    """Remove the database and the resident key file that the lists wrote."""
+def remove_state(host: tool.Host, prepared: Path) -> None:
+    """Remove the database, the resident key file and its copy that the lists wrote.
+
+    The copy goes only if ``prepared`` notes its key file.
+    """
     state = host.properties("ActiveState")["ActiveState"]
     if state not in ("inactive", "failed"):
         raise tool.RunFailed(f"{tool.SERVICE} is {state}")
+    for copy in tool.trial_copies(host.place, prepared):
+        copy.unlink()
     database = f"{tool.DATABASE}-"
     for entry in host.store.iterdir():
         if entry.name == tool.DATABASE or entry.name.startswith((database, tool.KEY_FILE)):
@@ -602,6 +610,7 @@ def run(
         tool.check_restore(host, prepared, replace_store)
         tool.check_trial_state(host.run, host.principal, host.store)
         tool.check_only_prepared(host.store, prepared)
+        tool.check_second_place(host, prepared)
     except tool.RunFailed as error:
         raise tool.Refused(str(error)) from error
     if not (prepared / tool.KEY_FILE).is_file():
@@ -646,11 +655,11 @@ def run(
             try:
                 # An interrupted list leaves the service running.
                 host.systemctl("stop", tool.SERVICE)
-                remove_state(host)
+                remove_state(host, prepared)
             except Exception as error:  # a host that keeps the written state does not pass
                 record["status"] = "failed"
                 record["failure"] = (
-                    "the database and the key file were not removed:"
+                    "the database, the key file and its copy were not removed:"
                     f" {error}; {record['failure']}"
                 )
             tool.write_record(target, record)
@@ -771,6 +780,8 @@ def record_problems(record: dict, expected: dict) -> list[str]:
             found.append(f"{mode}: no record of the {name} list")
         elif entry["status"] != "passed":
             found.append(f"{mode}: the {name} list failed: {entry['failure']}")
+        elif entry.get("copy_written") is not True:
+            found.append(f"{mode}: the {name} list was run without a copy of the key file")
         else:
             if entry["observed"] != expected.get(name, {}):
                 where = difference(expected.get(name, {}), entry["observed"])

@@ -70,6 +70,8 @@ this holds:
   without a resident key file older than that credential;
 - the store has no database and no key file, or every Timeline and Event of it is also in the
   prepared store;
+- the second place holds its mark, and a copy there is of a key file that the prepared store's
+  database notes;
 - there is no trust state store, or its TPS1 is the prepared store's genesis TPS1;
 - `check` against the approved record finds no difference. In Air-Gapped mode the run starts the
   service for this and stops it again.
@@ -78,8 +80,10 @@ Anything that can't be read or compared refuses. If the Gateway served requests 
 was saved, save it again.
 
 Each case starts from the prepared store and a trust state provisioned anew from the genesis
-TPS1. **At the end the program removes the database, the key file and the trust state store**,
-once a case has restored the prepared store. Set all of them up anew before the Gateway is used
+TPS1, with the copy at the second place removed. A case whose Gateway serves fails unless it wrote
+the copy anew; `copy_written` is `false` for a case that only sees a start refused. **At the end the
+program removes the database, the key file, its copy and the trust state store**, once a case has
+restored the prepared store. Set all of them up anew before the Gateway is used
 again. If a run was killed, `reset_trial_host.py` removes what it left; it keeps the trust state
 store on a host with a final release program, so remove that by hand.
 

@@ -22,6 +22,11 @@ and a changed host fact, signs throwaway successor TPS1 files and runs the
 tool's negative cases and clean-room client; the records go to
 ``<work>/acceptance-records``.
 
+Each mode has a second place of its own, a tmpfs at the directory the shipped drop-ins name,
+and each prepared store has a backup there that is proven with a throwaway recovery key.
+``measure`` ends the Local mode with the switch to production: ``reset_trial_host.py`` removes
+the trial state and its copy, and a new store proves a backup under another recovery key.
+
 It installs programs, units and credentials, so it runs only on a throwaway CI
 runner with passwordless sudo. Its values are no release evidence.
 """
@@ -54,13 +59,19 @@ from check_resident_keys_systemd import (
     ROOT,
     SCRIPT,
     SIGNER,
+    TYPE_IT,
     UNITS,
+    at_terminal,
     check,
     credential,
+    exists,
     keys,
+    line_after,
+    make_recovery_key,
     make_trust,
     root,
     set_up_local_erasure,
+    typed,
 )
 
 LISTS = ROOT / "scripts/epf1_budgets"
@@ -80,6 +91,12 @@ CLOSURE_VERSION = "0.0.0"
 PYTHON = "/usr/bin/python3"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 RUN_TIMEOUT = 3600
+PLACE = str(tool.SECOND_PLACE)
+COPY = f"{PLACE}/{tool.COPY}"
+# What the mount table names as the disk of the second place.
+PLACE_SOURCE = "piglor-epf1-keys"
+# How long a running Gateway may take to confirm its copy.
+COPY_SECONDS = 60
 
 
 def provisional_rows() -> dict:
@@ -214,11 +231,60 @@ def setup_store(shim: Path, script: Path, *arguments: str) -> None:
     root("env", f"PATH={shim}:{SYSTEM_PATH}", "bash", str(script), *arguments)
 
 
+def mount_second_place() -> None:
+    """Mount an empty file system of its own where the shipped drop-ins put the second place."""
+    options = "mode=0700,uid=pigloros,gid=pigloros"
+    root(
+        "bash",
+        "-c",
+        f"mountpoint -q {PLACE} && umount {PLACE}; mkdir -p {PLACE} && "
+        f"mount -t tmpfs -o {options} {PLACE_SOURCE} {PLACE}",
+    )
+
+
+def set_up_backup(directory: Path) -> tuple[str, str]:
+    """Set the backup up under a throwaway recovery key; returns the checking key and the
+    private key.
+    """
+    public_key, private_key = make_recovery_key(BINARY, str(directory))
+    done = keys("set-up-backup", DATABASE, public_key, PLACE, PLACE_SOURCE, PLACE)
+    return line_after(done, "Checking key: "), private_key
+
+
+def await_copy(done, failure: str) -> None:
+    """Wait until ``done`` sees what a running Gateway does with its copy."""
+    deadline = time.monotonic() + COPY_SECONDS
+    while not done():
+        check(time.monotonic() < deadline, failure)
+        time.sleep(1)
+
+
+def await_confirmed_copy() -> None:
+    """Wait until the running Gateway has written its first copy and confirmed it."""
+    await_copy(
+        lambda: "Confirmed copy: number" in said(SCRIPT, "status"),
+        "the Gateway confirmed no copy at the second place",
+    )
+
+
+def prove_backup(directory: Path, checking_key: str, private_key: str) -> None:
+    """Open the copy as the owner does on the offline machine, and enter its check code."""
+    opened_copy = directory / tool.COPY
+    root("install", "-m", "0600", "-o", str(os.getuid()), COPY, str(opened_copy))
+    code, opened = at_terminal(
+        [BINARY, "resident-keys", "open-copy", str(opened_copy), checking_key],
+        [(TYPE_IT, typed(private_key))],
+    )
+    check(code == 0, "open-copy failed")
+    keys("enter-check-code", DATABASE, line_after(opened, "Check code of this copy: "))
+
+
 def install(gateway: str, mode: str, closure: Path) -> None:
     """The install of the Gateway README, on a host without a Gateway."""
     reset_host()
     if not said("getent", "passwd", "pigloros"):
         root("useradd", "--system", "--user-group", "--no-create-home", "pigloros")
+    mount_second_place()
     units = ROOT / "deploy/systemd"
     root("install", "-m", "0755", gateway, BINARY)
     root("install", "-m", "0755", str(units / "piglor-gateway-resident-keys.sh"), SCRIPT)
@@ -264,7 +330,7 @@ def rows_of(mode: str) -> list[tuple[Path, str, dict]]:
 
 def prepare_store(
     host: Gateway, signer: str, directory: Path, shim: Path, trust: dict, script: Path,
-    prepared: Path,
+    prepared: Path, trust_state: bool = True,
 ) -> Path:
     """The preparation of the README beside the workload lists, with the setup
     ``script``; writes its files into ``directory`` and saves the store as ``prepared``.
@@ -274,20 +340,24 @@ def prepare_store(
     host.stop()
     setup_store(shim, script, "principal")
     set_up_local_erasure(
-        signer, str(directory), mode=host.mode, principal=None, trust=trust[host.mode]
+        signer, str(directory), mode=host.mode, principal=None, trust=trust[host.mode],
+        trust_state=trust_state,
     )
     keys("switch-on", DATABASE)
     seed = directory / SIGNER
     seed.write_bytes(os.urandom(32))
     credential(SIGNER, str(seed))
     setup_store(shim, script, "consent")
+    checking_key, private_key = set_up_backup(directory)
     path, _, chosen = rows_of(host.mode)[0]
     erasure = [each for each in chosen["drop_ins"] if each.endswith("local-erasure.conf")]
     check(len(erasure) == 1, f"{path} names no erasure drop-in")
     install_drop_ins(erasure)
     host.start()
     check(host.answer(200, "GET", "/v1/session")["consents"], "no consent was recorded")
+    await_confirmed_copy()
     host.stop()
+    prove_backup(directory, checking_key, private_key)
     setup_store(shim, script, "save", str(prepared))
     return prepared
 
@@ -311,6 +381,28 @@ def run_rows(host: Gateway, prepared: Path, records: Path) -> None:
         for _ in range(RUNS):
             done = subprocess.run(command, timeout=RUN_TIMEOUT)
             print(f"{path.name} row {row}: exit {done.returncode}", flush=True)
+
+
+def switch_to_production(
+    host: Gateway, signer: str, directory: Path, shim: Path, trust: dict
+) -> None:
+    """The switch after the final runs: the reset removes the trial copy with the trial state,
+    and a new store then proves a backup under another recovery key.
+    """
+    # A trial copy at the second place, as a served trial host has one. The restored key file
+    # already notes a confirmed copy, so only the file shows that this one is written.
+    host.start()
+    await_copy(lambda: exists(COPY), "the Gateway wrote no copy to the second place")
+    host.stop()
+    reset = [PYTHON, str(ROOT / "scripts/reset_trial_host.py")]
+    root(*reset, "--fresh-start", "--saved-stores", "--remove")
+    check(not exists(COPY), "the reset left the trial copy at the second place")
+    directory.mkdir()
+    prepare_store(
+        host, signer, directory, shim, trust, LISTS / "setup-store.sh",
+        Path(f"/root/switched-prepared-{host.mode}"), trust_state=False,
+    )
+    check(exists(COPY), "the new store has no copy at the second place")
 
 
 @contextlib.contextmanager
@@ -356,6 +448,8 @@ def measure(options: argparse.Namespace) -> None:
                 LISTS / "setup-store.sh", Path(f"/root/prepared-{host.mode}"),
             )
             run_rows(host, prepared, records)
+            if host.mode == "local":
+                switch_to_production(host, signer, work / "switch", shim, trust)
 
 
 def run_parity(host: Gateway, prepared: Path, table: Path, records: Path) -> int:

@@ -249,6 +249,155 @@ class SetupTests(unittest.TestCase):
             # A CI run marks its records, so they choose no release ceiling.
             self.assertEqual({"ci"}, {each[each.index("--origin") + 1] for each in commands})
 
+    def test_each_mode_gets_an_empty_second_place_of_its_own(self) -> None:
+        commands: list[tuple] = []
+        with mock.patch.object(ci, "root", lambda *command: commands.append(command)):
+            ci.mount_second_place()
+        ((shell, flag, script),) = commands
+        self.assertEqual(("bash", "-c"), (shell, flag))
+        self.assertIn("mountpoint -q /mnt/keys/gateway && umount /mnt/keys/gateway; ", script)
+        mounted = "mount -t tmpfs -o mode=0700,uid=pigloros,gid=pigloros piglor-epf1-keys"
+        self.assertTrue(script.endswith(f"{mounted} /mnt/keys/gateway"), script)
+
+    def test_the_store_is_saved_only_after_its_backup_is_proven(self) -> None:
+        order = mock.Mock()
+        order.backup.return_value = ("checking", "private")
+        order.host.mode = "local"
+        order.host.answer.return_value = {"consents": [{}]}
+        stubs = {
+            "setup_store": order.stage,
+            "set_up_local_erasure": order.erasure,
+            "keys": order.keys,
+            "credential": order.credential,
+            "set_up_backup": order.backup,
+            "install_drop_ins": order.drop_ins,
+            "await_confirmed_copy": order.written,
+            "prove_backup": order.prove,
+        }
+        shim, script = Path("/shim"), Path("/setup-store.sh")
+        with mock.patch.multiple(ci, **stubs):
+            ci.prepare_store(
+                order.host, "signer", self.base, shim, {"local": {}}, script, Path("/prepared")
+            )
+        calls = [name for name, _, _ in order.mock_calls]
+        self.assertEqual(
+            [
+                "host.start", "host.stop", "stage", "erasure", "keys", "credential", "stage",
+                "backup", "drop_ins", "host.start", "host.answer", "written", "host.stop",
+                "prove", "stage",
+            ],
+            calls,
+        )
+        self.assertEqual(
+            mock.call(["deploy/systemd/drop-ins/local-erasure.conf"]), order.drop_ins.call_args
+        )
+        self.assertEqual(mock.call(self.base, "checking", "private"), order.prove.call_args)
+        self.assertIs(True, order.erasure.call_args.kwargs["trust_state"])
+
+    def test_the_backup_is_set_up_and_proven_with_the_gateways_commands(self) -> None:
+        ran: list[tuple] = []
+
+        def keys(*arguments: str) -> str:
+            ran.append(arguments)
+            return "Checking key: CHECKING\n"
+
+        def terminal(command: list[str], answers: list) -> tuple[int, str]:
+            ran.append(tuple(command[1:3]))
+            return 0, "Check code of this copy: CODE\n"
+
+        with mock.patch.multiple(
+            ci,
+            make_recovery_key=lambda *_: ("public", "private"),
+            keys=keys,
+            at_terminal=terminal,
+            root=lambda *command: ran.append(command[:1]),
+        ):
+            checking_key, private_key = ci.set_up_backup(self.base)
+            ci.prove_backup(self.base, checking_key, private_key)
+        place = "/mnt/keys/gateway"
+        self.assertEqual(
+            [
+                ("set-up-backup", ci.DATABASE, "public", place, "piglor-epf1-keys", place),
+                ("install",),
+                ("resident-keys", "open-copy"),
+                ("enter-check-code", ci.DATABASE, "CODE"),
+            ],
+            ran,
+        )
+
+    def test_a_copy_that_is_never_confirmed_fails(self) -> None:
+        answers = iter(["Confirmed copy: none", "Confirmed copy: number 2"])
+        with (
+            mock.patch.object(ci, "said", lambda *_: next(answers)),
+            mock.patch.object(ci.time, "sleep"),
+        ):
+            ci.await_confirmed_copy()
+        with (
+            mock.patch.object(ci, "said", lambda *_: "Confirmed copy: none"),
+            mock.patch.object(ci, "COPY_SECONDS", 0),
+            self.assertRaisesRegex(AssertionError, "confirmed no copy"),
+        ):
+            ci.await_confirmed_copy()
+        with (
+            mock.patch.object(ci, "COPY_SECONDS", 0),
+            self.assertRaisesRegex(AssertionError, "wrote no copy"),
+        ):
+            ci.await_copy(lambda: False, "the Gateway wrote no copy")
+
+    def switch(self, *present: bool) -> tuple[mock.Mock, list[tuple]]:
+        """Run the switch to production; ``present`` answers each look for the copy: before
+        the trial Gateway stops, after the reset and after the new preparation.
+        """
+        host, order, commands = mock.Mock(mode="local"), mock.Mock(), []
+        with mock.patch.multiple(
+            ci,
+            root=lambda *command: commands.append(command),
+            exists=mock.Mock(side_effect=present),
+            prepare_store=order.prepare,
+        ):
+            ci.switch_to_production(host, "signer", self.base / "switch", Path("/shim"), {})
+        self.assertEqual(["start", "stop"], [name for name, _, _ in host.mock_calls])
+        return order, commands
+
+    def test_the_switch_to_production_removes_the_trial_copy_and_proves_a_new_backup(self) -> None:
+        order, commands = self.switch(True, False, True)
+        reset = str(ROOT / "scripts/reset_trial_host.py")
+        self.assertEqual(
+            [(ci.PYTHON, reset, "--fresh-start", "--saved-stores", "--remove")], commands
+        )
+        prepared = order.prepare.call_args
+        self.assertEqual(Path("/root/switched-prepared-local"), prepared.args[-1])
+        self.assertEqual({"trust_state": False}, prepared.kwargs)
+        for present, message in (
+            ((True, True), "left the trial copy"),
+            ((True, False, False), "has no copy"),
+        ):
+            shutil.rmtree(self.base / "switch", ignore_errors=True)
+            with self.subTest(message), self.assertRaisesRegex(AssertionError, message):
+                self.switch(*present)
+
+    def test_the_measurement_drills_the_switch_on_the_local_host(self) -> None:
+        work = self.base / "work"
+        work.mkdir()
+        (work / "trust.json").write_text(json.dumps(dict.fromkeys(ci.MODES, {})))
+        done: list[tuple] = []
+        with (
+            mock.patch.dict(os.environ, {"CI": "true"}),
+            mock.patch.multiple(
+                ci,
+                install=mock.DEFAULT,
+                root=mock.DEFAULT,
+                prepare_store=mock.DEFAULT,
+                Gateway=lambda mode, actor: mock.Mock(mode=mode),
+                run_rows=lambda host, *_: done.append(("rows", host.mode)),
+                switch_to_production=lambda host, *_: done.append(("switch", host.mode)),
+            ),
+        ):
+            ci.main(["measure", "--work", str(work), "--gateway", "g", "--signer", "s"])
+        self.assertEqual(
+            [("rows", "local"), ("switch", "local"), ("rows", "air-gapped")], done
+        )
+
     def parity(self, *, exits=(0, 0), judged=0) -> list[list]:
         """Run the ``parity`` command with every host action stubbed; return its programs."""
         work = self.base / "work"

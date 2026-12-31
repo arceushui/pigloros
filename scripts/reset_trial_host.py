@@ -8,11 +8,11 @@ Usage:
 Without ``--remove`` it changes nothing and shows what it would remove. Stop the Gateway first.
 
 The first form removes what a qualification build left: everything in the state directory, with
-the database, the resident key file and the trial trust state store, the credentials of the
-trial, the erasure and registration drop-ins, and the stores that ``setup-store.sh save`` made
-under ``/root``. The second form keeps the trust state store and ``pigloros.release-trust``, so
-the next start is a new first start under the same trust. ``--saved-stores`` also removes the
-saved stores, which hold resident key files.
+the database, the resident key file and the trial trust state store, the copy of the key file at
+the second place, the credentials of the trial, the erasure and registration drop-ins, and the
+stores that ``setup-store.sh save`` made under ``/root``. The second form keeps the trust state
+store and ``pigloros.release-trust``, so the next start is a new first start under the same trust.
+``--saved-stores`` also removes the saved stores, which hold resident key files.
 
 It refuses, and changes nothing, unless the state is trial state:
 
@@ -20,6 +20,7 @@ It refuses, and changes nothing, unless the state is trial state:
 - every grant the store records names that Principal and actor, and a store that records none,
   or no database, has no resident key file older than the credential;
 - ``/var/lib/pigloros-owner-store``, if there, is empty;
+- a copy at the second place names, in its clear header, a key file that the database notes;
 - for the first form also: the installed Gateway was built with a provisional release table,
   and ``pigloros.release-trust``, if there, is the anchor of the named trial file.
 
@@ -38,8 +39,10 @@ import tomllib
 from pathlib import Path
 
 from epf1_budget_tool import (
+    COPIES,
     CREDENTIAL_STORE,
     PRINCIPAL_CREDENTIAL,
+    SECOND_PLACE,
     STORE_DIRECTORY,
     TRIAL_ACTORS,
     TRIAL_PRINCIPAL,
@@ -47,6 +50,7 @@ from epf1_budget_tool import (
     Refused,
     check_trial_state,
     credential_document,
+    trial_copies,
 )
 from release_table import MEASUREMENT_MARKER
 
@@ -145,7 +149,10 @@ def state_entries(host: Host, keep: frozenset[str]) -> list[Path]:
 
 def planned(host: Host, fresh_start: bool, stores: bool) -> list[Path]:
     """What a run removes, in the order it removes it."""
-    found = saved_stores(host) if stores or not fresh_start else []
+    # The copy goes first: only the database shows that it is the trial's.
+    copies = [host.path(f"{SECOND_PLACE}/{name}") for name in COPIES]
+    found = [path for path in copies if path.exists() or path.is_symlink()]
+    found += saved_stores(host) if stores or not fresh_start else []
     found += state_entries(host, TRUST_STATE if fresh_start else frozenset())
     names = [f"{DROP_IN_DIRECTORY}/{name}" for name in DROP_INS]
     paths = [host.path(name) for name in (*names, *OTHER_FILES)]
@@ -164,6 +171,7 @@ def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
         raise Refused(f"{owner_store} is not empty: a host with an owner store is not a trial host")
     store = host.path(str(STORE_DIRECTORY))
     check_trial_state(host.run, host.credential(PRINCIPAL_CREDENTIAL), store)
+    trial_copies(host.path(str(SECOND_PLACE)), store)
     if anchor_file is None:
         return
     try:
@@ -187,12 +195,15 @@ def refuse_unless_trial(host: Host, anchor_file: Path | None) -> None:
 
 
 def left_in_place(host: Host, removed: list[Path]) -> list[Path]:
-    """Gateway files a run keeps: the trust state, other credentials and other drop-ins."""
+    """Gateway files a run keeps: the trust state, other credentials and drop-ins, and what
+    else is at the second place.
+    """
     found = []
     for name, pattern in (
         (str(STORE_DIRECTORY), "*"),
         (CREDENTIAL_STORE, "pigloros.*"),
         (DROP_IN_DIRECTORY, "*"),
+        (str(SECOND_PLACE), "*"),
     ):
         found += sorted(host.path(name).glob(pattern))
     return [path for path in found if path not in removed]

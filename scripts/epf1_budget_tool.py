@@ -4,9 +4,12 @@
 `run` is one run of one row on its release VM, as root: it restores the prepared
 store, starts the shipped serve unit, sends the workload list, stops the unit,
 restores the prepared store again and writes one JSON record. It refuses a host
-whose state is not trial state. `check-new-store` refuses a store that records a
-Principal or holds a Timeline, for `setup-store.sh`. `summarize` takes records: without `--ceilings` it chooses
-the ceilings from a preliminary set, with it it judges a final set against them.
+whose state is not trial state. Every run is made with a backup of the trial's key
+file: a restore removes the copy at the second place, and a run fails unless the
+Gateway writes it anew. `check-new-store` refuses a store that records a Principal
+or holds a Timeline, for `setup-store.sh`. `summarize` takes records: without
+`--ceilings` it chooses the ceilings from a
+preliminary set, with it it judges a final set against them.
 
 A value that cannot be read is recorded as null and fails the run; it is never 0.
 Needs Python 3.12 or newer, on Linux.
@@ -47,6 +50,12 @@ STORE_DIRECTORY = Path("/var/lib/pigloros")
 TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal"))
 DATABASE = "gateway.db"
 KEY_FILE = "resident-keys.v1"
+# The second place that the shipped erasure drop-ins name, and what a Gateway keeps there.
+SECOND_PLACE = Path("/mnt/keys/gateway")
+COPY = f"{KEY_FILE}.copy"
+# Left by setting the backup up; a Gateway writes no copy to a directory without it.
+MARK = f"{KEY_FILE}.place"
+COPIES = (COPY, f"{COPY}.new")
 CREDENTIAL_STORE = "/etc/credstore.encrypted"
 PRINCIPAL_CREDENTIAL = "pigloros.local-principal"
 # The Local Principal that epf1_budgets/setup-store.sh provisions, and no other setup.
@@ -121,6 +130,7 @@ class Host:
         self.cgroups = cgroups
         self.machine_id = Path("/etc/machine-id")
         self.principal = Path(CREDENTIAL_STORE, f"{PRINCIPAL_CREDENTIAL}.cred")
+        self.place = SECOND_PLACE
         self.python = sys.version_info[:2]
         self.sleep = time.sleep
         self.monotonic = time.monotonic
@@ -413,6 +423,91 @@ def check_new_store(store: Path) -> None:
         raise Refused(f"{store} records a Principal or holds a Timeline: it is not new")
 
 
+def noted_key_files(store: Path) -> set[bytes]:
+    """The ids of the Gateway's key files that the database of a stopped store notes."""
+    with database_copy(store) as database:
+        # The notes of the key files, under the Gateway's holder code.
+        found = database.execute(
+            "SELECT record FROM resident_records WHERE kind = 1 AND record_key = x'00'"
+        ).fetchall()
+    return {
+        bytes(note["file_id"])
+        for (record,) in found
+        for note in cbor_item(record, maps=True)[0]
+    }
+
+
+def copy_file_id(path: Path) -> bytes | None:
+    """The key file id in the clear header of the copy at `path`; None for anything else."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as copy:
+        head = copy.read(64)
+    fields, at = [], 1
+    try:
+        # An `RKC1` of the Gateway: magic, version, suite, holder and file id come first.
+        for _ in range(5):
+            field, at = cbor_item(head, at)
+            fields.append(field)
+    except UNREADABLE:
+        return None
+    magic, version, _, holder, file_id = fields
+    if (head[:1], magic, version, holder) != (b"\x8a", b"RKC1", 1, 0) or len(file_id) != 16:
+        return None
+    return file_id
+
+
+def trial_copies(place: Path, trial_store: Path) -> list[Path]:
+    """The copies at the second place, each of a key file that `trial_store` notes.
+
+    Refuses anything else under a copy's name: nothing then shows that it is the trial's.
+    """
+    found = [place / name for name in COPIES if os.path.lexists(place / name)]
+    if not found:
+        return found
+    try:
+        noted = noted_key_files(trial_store)
+        ids = [copy_file_id(path) for path in found]
+    except UNREADABLE as error:
+        raise Refused(
+            f"can't tell whose copy is at {place}: {type(error).__name__}: {error};"
+            " nothing there is removed"
+        ) from error
+    for path, file_id in zip(found, ids):
+        if file_id not in noted:
+            raise Refused(
+                f"{path} is not provably a copy of the trial's key file, so it is left;"
+                " see what it is and remove it by hand"
+            )
+    return found
+
+
+def check_second_place(host: Host, prepared: Path) -> None:
+    """Refuse a second place that isn't set up, or that holds a copy that isn't the trial's."""
+    mark = host.place / MARK
+    if mark.is_symlink() or not mark.is_file():
+        raise Refused(
+            f"{host.place} holds no {MARK}: mount the second place's disk there and set the"
+            " backup up"
+        )
+    trial_copies(host.place, prepared)
+
+
+def await_copy(host: Host, prepared: Path, timeout: float) -> None:
+    """Wait for the running Gateway's copy of the trial's key file at the second place.
+
+    The restore removed the earlier one, so the Gateway has written this one since.
+    """
+    noted = noted_key_files(prepared)
+    deadline = host.monotonic() + timeout
+    while copy_file_id(host.place / COPY) not in noted:
+        if host.monotonic() >= deadline:
+            raise RunFailed(
+                f"no copy of the trial's key file was written to {host.place} in {timeout} s"
+            )
+        host.sleep(0.1)
+
+
 def check_restore(host: Host, prepared: Path, replace_store: bool) -> None:
     """Refuse anything but replacing the stopped Gateway's own store directory."""
     if not replace_store:
@@ -434,7 +529,13 @@ def check_restore(host: Host, prepared: Path, replace_store: bool) -> None:
 
 
 def restore(host: Host, prepared: Path) -> None:
-    """Replace the store's contents, keeping the trust state store and the owner."""
+    """Replace the store's contents, keeping the trust state store and the owner.
+
+    The copy of the trial's key file goes first: it may be newer than the prepared key file,
+    which the Gateway then refuses to start with.
+    """
+    for copy in trial_copies(host.place, prepared):
+        copy.unlink()
     owner = host.store.stat()
     for entry in host.store.iterdir():
         if entry.name in TRUST_FILES:
@@ -812,6 +913,8 @@ def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> N
             service.check()
             workload.run()
             values.update(workload.values(row))
+            await_copy(host, prepared, workload.timeout)
+            record["copy_written"] = True
             check_swap_off(host)
             values["memory_bytes"] = service.peak_memory()
             service.check()
@@ -858,6 +961,7 @@ def run(
         check_restore(host, prepared, replace_store)
         check_trial_state(host.run, host.principal, host.store)
         check_only_prepared(host.store, prepared)
+        check_second_place(host, prepared)
     except RunFailed as error:
         raise Refused(str(error)) from error
     if Path(os.path.realpath(records)).is_relative_to(host.store):
@@ -875,6 +979,7 @@ def run(
         "status": "failed",
         "failure": "interrupted",
         "identity": identity,
+        "copy_written": False,
         "claimed_maxima": plan.get("claimed_maxima", {}),
         "values": dict.fromkeys((*MEASURED, "largest_timeline_events")),
     }
@@ -958,6 +1063,8 @@ def set_problems(records: list[dict], runs: int) -> list[str]:
             problems.append(f"{name}: unknown record format or row")
         if record["status"] != "passed":
             problems.append(f"{name}: failed: {record['failure']}")
+        elif record.get("copy_written") is not True:
+            problems.append(f"{name}: made without a copy of the key file")
         needed = (*MEASURED, "largest_timeline_events")
         unread = [key for key in needed if not isinstance(record["values"].get(key), int)]
         if unread:

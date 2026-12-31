@@ -25,6 +25,8 @@ mod tests {
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
     const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --bundle /usr/share/pigloros/closure";
+    /// The second place that the erasure drop-ins and the principal unit name.
+    const SECOND_PLACE: &str = "--resident-second-place /mnt/keys/gateway";
     const SERVE_UNIT: [&str; 15] = [
         "Type=exec",
         "User=pigloros",
@@ -265,8 +267,9 @@ mod tests {
     #[test]
     fn each_erasure_drop_in_keeps_its_profile_and_requires_the_export_signer() {
         let flags = "--require-local-erasure --require-export-signer";
-        let local = format!("{LOCAL_SERVE} {flags}");
+        let local = format!("{LOCAL_SERVE} {flags} {SECOND_PLACE}");
         let air_gapped = AIR_GAPPED_SERVE.replace(" --bundle", &format!(" {flags} --bundle"));
+        let air_gapped = format!("{air_gapped} {SECOND_PLACE}");
         for (drop_in, serve) in [(ERASURE, local), (AIR_GAPPED_ERASURE, air_gapped)] {
             require(drop_in, &["[Service]"]);
             require_credentials(
@@ -282,6 +285,11 @@ mod tests {
             assert_eq!(
                 starting_with(drop_in, "ExecStart"),
                 ["ExecStart=", serve.as_str()]
+            );
+            // The `-` lets the unit start on a host without the directory.
+            assert_eq!(
+                starting_with(drop_in, "ReadWritePaths"),
+                ["ReadWritePaths=-/mnt/keys/gateway"]
             );
         }
     }
@@ -349,9 +357,12 @@ mod tests {
             starting_with(PRINCIPAL_PROVISION, "Before="),
             ["Before=piglor-gateway.service"]
         );
+        let provision = format!(
+            "ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db {SECOND_PLACE}"
+        );
         assert_eq!(
             starting_with(PRINCIPAL_PROVISION, "ExecStart="),
-            ["ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db"]
+            [provision.as_str()]
         );
         assert!(starting_with(PRINCIPAL_PROVISION, "RuntimeDirectory").is_empty());
     }

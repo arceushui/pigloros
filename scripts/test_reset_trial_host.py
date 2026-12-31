@@ -13,9 +13,20 @@ from pathlib import Path
 from unittest import mock
 
 import reset_trial_host as reset
-from test_epf1_budget_tool import OTHER_PRINCIPAL, authority_state, grant, provision
+from test_epf1_budget_tool import (
+    KEY_FILE_ID,
+    OTHER_KEY_FILE_ID,
+    OTHER_PRINCIPAL,
+    authority_state,
+    copy_of,
+    grant,
+    note_key_files,
+    provision,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
+COPY = "/mnt/keys/gateway/resident-keys.v1.copy"
+MARK = "/mnt/keys/gateway/resident-keys.v1.place"
 ANCHOR = 'policy_id = "trial"\noperator_public_key = "aa"\ndeployment_scope = "local"\n'
 PRINCIPAL = (
     f'principal_id = "{reset.TRIAL_PRINCIPAL}"\n'
@@ -63,6 +74,10 @@ class ResetTests(unittest.TestCase):
         store = self.host.path("/var/lib/pigloros")
         store.mkdir(parents=True)
         provision(store)
+        note_key_files(store, KEY_FILE_ID)
+        self.host.put(MARK)
+        self.host.path(COPY).write_bytes(copy_of())
+        self.host.path(f"{COPY}.new").write_bytes(copy_of())
         for name in (
             "gateway.db-wal",
             "resident-keys.v1",
@@ -121,13 +136,22 @@ class ResetTests(unittest.TestCase):
                 "root/prepared-notes/notes.txt",
                 "root/records/record.json",
                 "usr/bin/piglor-gateway",
+                MARK[1:],
             },
             self.files(),
         )
-        for name in ("pigloros.other.cred", "zz-resident-second-place.conf"):
+        for name in (
+            "pigloros.other.cred",
+            "zz-resident-second-place.conf",
+            "resident-keys.v1.place",
+        ):
             self.assertRegex(out, f"left in place .*{name}")
         self.assertEqual(("systemctl", "daemon-reload"), self.host.ran[-1])
         removed = [line for line in out.splitlines() if line.startswith("removed ")]
+        # The copy goes first: only the database shows that it is the trial's.
+        self.assertEqual(
+            [f"removed {self.host.path(name)}" for name in (COPY, f"{COPY}.new")], removed[:2]
+        )
         self.assertTrue(removed[-1].endswith(f"{reset.PRINCIPAL_CREDENTIAL}.cred"))
         self.assertEqual((0, "nothing to remove\n"), self.trial("--remove")[:2])
 
@@ -213,8 +237,39 @@ class ResetTests(unittest.TestCase):
         owner_store.write_text("x", encoding="utf-8")
         self.refused("a host with an owner store is not a trial host")
 
+    def test_a_copy_that_is_not_the_trials_is_refused_and_survives(self) -> None:
+        for name in (COPY, f"{COPY}.new"):
+            with self.subTest(name):
+                self.host.path(name).write_bytes(copy_of(OTHER_KEY_FILE_ID))
+                self.refused("not provably a copy of the trial's key file")
+                self.refused("not provably a copy of the trial's key file", "--fresh-start")
+                self.host.path(name).write_bytes(copy_of())
+        (self.host.path("/var/lib/pigloros") / "gateway.db").unlink()
+        self.refused("can't tell whose copy is at")
+        self.refused("can't tell whose copy is at", "--fresh-start")
+
+    def test_after_the_switch_to_production_the_new_copy_is_not_removable(self) -> None:
+        self.assertEqual(0, self.run_reset("--fresh-start", "--saved-stores", "--remove")[0])
+        self.assertFalse(self.host.path(COPY).exists())
+        self.assertTrue(self.host.path(MARK).exists())
+        # The new store: another Principal, another key file and its copy.
+        store = self.host.path("/var/lib/pigloros")
+        provision(store, authority_state(grant(principal=OTHER_PRINCIPAL)))
+        note_key_files(store, OTHER_KEY_FILE_ID)
+        self.host.put("/var/lib/pigloros/resident-keys.v1")
+        self.host.path(COPY).write_bytes(copy_of(OTHER_KEY_FILE_ID))
+        self.host.put(
+            f"{reset.CREDENTIAL_STORE}/{reset.PRINCIPAL_CREDENTIAL}.cred",
+            PRINCIPAL.replace(reset.TRIAL_PRINCIPAL, OTHER_PRINCIPAL),
+        )
+        self.refused("this is not trial state", "--fresh-start")
+        self.assertEqual(copy_of(OTHER_KEY_FILE_ID), self.host.path(COPY).read_bytes())
+
     def test_a_run_that_lost_the_database_can_be_run_again(self) -> None:
         store = self.host.path("/var/lib/pigloros")
+        # The copies go before the database does.
+        for name in (COPY, f"{COPY}.new"):
+            self.host.path(name).unlink()
         (store / "gateway.db").unlink()
         os.utime(self.host.credential(reset.PRINCIPAL_CREDENTIAL), (1, 1))
         code, _, err = self.trial("--remove")

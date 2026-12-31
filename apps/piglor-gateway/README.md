@@ -269,9 +269,9 @@ holds, and runs the start check of `serve`. It is refused while the Gateway runs
 be, while an erasure is running, and while one that this Principal can ask for has to be repeated. It
 registers the signing identity if the store has none, and never replaces its key. When a backup is
 set up and no key that a confirmed copy holds is left, it is refused too: start the Gateway until it
-has confirmed a copy, stop it and run the command again. With a second place, give the command the
-same `--resident-second-place <directory>` as `serve`, in a drop-in that replaces `ExecStart` and
-names the directory in `ReadWritePaths=`.
+has confirmed a copy, stop it and run the command again. The shipped unit names the second place
+`/mnt/keys/gateway`, which the command only reads. For another directory, give the command the same
+`--resident-second-place <directory>` as `serve`, in a drop-in that replaces `ExecStart`.
 
 A run that stopped is finished by another one: the grants already recorded must be the document's
 first consents, and it goes on with the next. Anything else, such as another document or a store
@@ -637,11 +637,11 @@ the Air-Gapped unit, as `/etc/systemd/system/piglor-gateway.service.d/local-eras
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --require-export-signer
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --require-export-signer --resident-second-place /mnt/keys/gateway
 ```
 
 On an Air-Gapped host use `gateway-mode-air-gapped-v1` there and add
-`--bundle /usr/share/pigloros/closure`.
+`--bundle /usr/share/pigloros/closure`. The erasure drop-in lets the unit write the second place.
 
 ##### Resident keys
 
@@ -649,7 +649,8 @@ On a host with a [resident key file](#resident-key-commands), `serve` reads it u
 `--require-local-erasure`. Both serve units load its file key, the credential
 `pigloros.resident-keys`, from the credential store; a host without resident keys has no such
 credential and starts without it. `--resident-second-place <directory>` names the second place,
-which `ReadWritePaths=` must allow. Without `--require-local-erasure` such a host, or one that has noted a key file, refuses to start.
+which `ReadWritePaths=` must allow. The erasure drop-ins name `/mnt/keys/gateway`: mount the disk
+there. `serve` looks at it only once a backup is set up, and starts without the directory. Without `--require-local-erasure` such a host, or one that has noted a key file, refuses to start.
 
 Before it opens its routes the Gateway runs the start check of the key file against the database
 and finishes what an interrupted run left. A start that the check refuses changes nothing and says

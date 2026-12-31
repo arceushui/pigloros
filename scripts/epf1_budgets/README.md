@@ -29,9 +29,32 @@ the workloads need on top of those steps:
 4. The owner switches the resident keys on and installs `pigloros.gateway-revocation-signer`.
    This store is new and holds nothing, so the keys go on before the Serve step.
 5. `setup-store.sh consent` runs `provision-local-principal` again.
-6. Do the README's Serve step, then `systemctl stop piglor-gateway.service`.
-7. `setup-store.sh save <directory>` copies the store, without the trust state store. It copies
-   to `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
+6. The owner mounts another disk at `/mnt/keys/gateway`, for `pigloros` alone, and sets the backup
+   up there with a recovery key made for the trial: steps 1 to 3 of
+   [Setting up the backup and proving it](../../docs/resident-keys-operator-guide.md#setting-up-the-backup-and-proving-it).
+7. Do the README's Serve step, which writes the copy, then
+   `systemctl stop piglor-gateway.service`.
+8. The owner proves the copy: steps 5 and 6 of that section.
+9. `setup-store.sh save <directory>` copies the store, without the trust state store. It refuses
+   without a copy at the second place and an entered check code. It copies to
+   `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
+
+## The backup of the trial key file
+
+Every measurement and test run on a release host is made with this backup, so the units and host
+facts that are approved already name the second place. The shipped erasure drop-ins name
+`/mnt/keys/gateway`, and `storage_bytes` doesn't count what is there.
+
+Each restore of the prepared store, by this tool, the parity program and the acceptance run,
+removes `resident-keys.v1.copy` there: a copy newer than the restored key file would stop the
+start. The Gateway then writes it anew, and a run fails unless it has: a record says
+`copy_written`. The mark `resident-keys.v1.place` stays, since the Gateway writes no copy to a
+directory without it. A tool removes a copy only if its clear header names a key file that the
+database notes, and refuses otherwise.
+
+At the switch to production, `reset_trial_host.py` removes the trial copy with the trial state.
+The new store then sets the backup up again with the real recovery key, as
+[the guide](../../docs/resident-keys-operator-guide.md#setting-up-the-backup-and-proving-it) says.
 
 **The workloads need recorded consent.** Rooms, exports, Replays and Forks depend on it;
 `live.json` and `deterministic.json` start by reading it from the Session.
@@ -73,7 +96,9 @@ store records names its Principal and actor. A store that records none, or no da
 without a resident key file older than that credential. It also refuses a host whose
 `/var/lib/pigloros-owner-store` holds anything. The second form also needs an installed build with a
 provisional release table and the trial's own anchor. `--fresh-start --saved-stores` also removes
-the stores that `save` made under `/root`, which hold resident key files. Run records stay.
+the stores that `save` made under `/root`, which hold resident key files. Run records stay. Both
+forms remove the trial copy at the second place first, and refuse a copy there that the database
+doesn't name. Keep the disk mounted: the tool sees nothing of a disk that isn't.
 
 ## Qualification build for the release VMs
 

@@ -8,6 +8,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -27,14 +28,18 @@ from check_gateway_contract import OPENAPI, PROBLEM_TYPES, Contract, load, param
 from generate_pmf1_golden_vectors import blake3
 from test_epf1_budget_tool import (
     DIGEST,
+    KEY_FILE_ID,
+    OTHER_KEY_FILE_ID,
     OTHER_PRINCIPAL,
     PID,
     ULID,
     FakeHost,
     authority_state,
     contents,
+    copy_of,
     drop_ins,
     grant,
+    note_key_files,
     principal_document,
     provision,
 )
@@ -149,6 +154,7 @@ def make_store(directory: Path) -> None:
         database.execute("CREATE TABLE timelines (id TEXT)")
         database.execute("CREATE TABLE events (event_id TEXT, schema_version INTEGER)")
     provision(directory)
+    note_key_files(directory, KEY_FILE_ID)
     (directory / tool.KEY_FILE).write_bytes(b"keys")
     (directory / f"{tool.KEY_FILE}.lock").write_bytes(b"")
 
@@ -458,7 +464,29 @@ class RunTests(Fixture):
         self.assertEqual("passed", self.run_host(host)["status"])
         self.assertEqual([tool.tree_digest(host.prepared)] * len(parity.LISTS), host.started)
         self.assertEqual(["trust-state.db"], [path.name for path in host.store.iterdir()])
+        # The copy went with the key file; the second place stays set up.
+        self.assertEqual([tool.MARK], os.listdir(host.place))
         self.assertFalse(host.held)
+
+    def test_each_list_has_to_write_the_copy(self) -> None:
+        record = self.run_host(self.host())
+        self.assertEqual(
+            [True] * len(parity.LISTS),
+            [entry["copy_written"] for entry in record["lists"].values()],
+        )
+        record["lists"]["replay"]["copy_written"] = False
+        self.assertIn(
+            "local: the replay list was run without a copy of the key file",
+            parity.judge([record]),
+        )
+        host = self.host()
+        (host.place / tool.COPY).write_bytes(copy_of())
+        host.writes_copy = False
+        record = self.run_host(host)
+        self.assertEqual("failed", record["status"])
+        for entry in record["lists"].values():
+            self.assertIn("no copy of the trial's key file was written", entry["failure"])
+            self.assertIs(False, entry["copy_written"])
 
     def test_air_gapped_requests_are_made_in_the_service_namespace(self) -> None:
         for mode, expected in (("local", {None}), ("air-gapped", {PID})):
@@ -551,9 +579,17 @@ class RunTests(Fixture):
             with contextlib.closing(sqlite3.connect(host.store / "gateway.db")) as base, base:
                 base.execute("INSERT INTO events VALUES ('its own', 1)")
 
+        def copy(host):
+            (host.place / tool.COPY).write_bytes(copy_of(OTHER_KEY_FILE_ID))
+
+        def unmarked(host):
+            (host.place / tool.MARK).unlink()
+
         for message, make in (
             ("another Principal or actor", principal),
             ("1 Timelines and Events that", events),
+            ("not provably a copy of the trial's", copy),
+            ("holds no resident-keys.v1.place", unmarked),
         ):
             host = self.host()
             make(host)

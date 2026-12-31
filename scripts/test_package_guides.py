@@ -20,27 +20,63 @@ MEMBERS = (*package_guides.GUIDES, *package_guides.LINKED)
 
 ROOT = Path(__file__).resolve().parent.parent
 SECOND_PLACE = "/mnt/keys/gateway"
+OPTION = " --resident-second-place "
+ELSEWHERE = "/media/keys/gateway"
+
+
+def lines_of(path: str) -> list[str]:
+    return (ROOT / path).read_text(encoding="utf-8").splitlines()
+
+
+def serve_of(path: str) -> str:
+    """The last ``ExecStart`` of a unit file or a sample in a guide."""
+    return [line.strip() for line in lines_of(path) if line.strip().startswith("ExecStart=/")][-1]
 
 
 class SecondPlaceSampleTest(unittest.TestCase):
-    def test_each_sample_is_the_erasure_drop_in_with_the_second_place(self) -> None:
+    local = serve_of("deploy/systemd/drop-ins/local-erasure.conf")
+    air_gapped = serve_of("deploy/systemd/drop-ins/air-gapped-local-erasure.conf")
+
+    def test_each_erasure_drop_in_names_the_second_place_and_may_lack_it(self) -> None:
+        for name, serve in (
+            ("local-erasure.conf", self.local),
+            ("air-gapped-local-erasure.conf", self.air_gapped),
+        ):
+            self.assertTrue(serve.endswith(f"{OPTION}{SECOND_PLACE}"), serve)
+            self.assertIn(
+                f"ReadWritePaths=-{SECOND_PLACE}", lines_of(f"deploy/systemd/drop-ins/{name}")
+            )
+
+    def test_every_later_exec_start_keeps_the_second_place(self) -> None:
+        previews = " --allow-positive-registration"
+        erasure = " --require-local-erasure"
+        for path, expected in (
+            ("docs/guides/setup-guide.md", f"{self.local}{previews}"),
+            ("scripts/epf1_budgets/drop-ins/positive-registration.conf",
+             f"{self.local}{previews}"),
+            ("scripts/epf1_budgets/drop-ins/air-gapped-positive-registration.conf",
+             f"{self.air_gapped}{previews}"),
+            ("apps/piglor-gateway/README.md",
+             self.local.replace(erasure, f" --require-local-fork-authority{erasure}")),
+        ):
+            with self.subTest(path):
+                self.assertIn(expected, [line.strip() for line in lines_of(path)])
+
+    def test_each_sample_for_another_directory_is_the_erasure_drop_in_with_it(self) -> None:
         guide = (ROOT / "docs/resident-keys-operator-guide.md").read_text(encoding="utf-8")
         samples = [
             [line.strip() for line in block.splitlines() if line.strip()]
             for block in re.findall(r"```ini\n(.*?)```", guide, re.DOTALL)
         ]
-        expected = []
-        for name in ("local-erasure.conf", "air-gapped-local-erasure.conf"):
-            drop_in = (ROOT / "deploy/systemd/drop-ins" / name).read_text(encoding="utf-8")
-            serve = [line for line in drop_in.splitlines() if line.startswith("ExecStart=")][-1]
-            expected.append(
-                [
-                    "[Service]",
-                    "ExecStart=",
-                    f"{serve} --resident-second-place {SECOND_PLACE}",
-                    f"ReadWritePaths={SECOND_PLACE}",
-                ]
-            )
+        expected = [
+            [
+                "[Service]",
+                "ExecStart=",
+                serve.replace(SECOND_PLACE, ELSEWHERE),
+                f"ReadWritePaths=-{ELSEWHERE}",
+            ]
+            for serve in (self.local, self.air_gapped)
+        ]
         self.assertEqual(expected, samples)
 
 

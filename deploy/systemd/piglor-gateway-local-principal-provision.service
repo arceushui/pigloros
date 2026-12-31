@@ -18,7 +18,8 @@ LoadCredentialEncrypted=pigloros.resident-keys:pigloros.resident-keys.cred
 LoadCredentialEncrypted=pigloros.local-erasure-bundle:pigloros.local-erasure-bundle.cred
 LoadCredentialEncrypted=pigloros.local-erasure-bundle-signature:pigloros.local-erasure-bundle-signature.cred
 LoadCredentialEncrypted=pigloros.release-trust:pigloros.release-trust.cred
-ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db
+# Looked at only once a backup is set up, and only read: a foreign copy there refuses.
+ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db --resident-second-place /mnt/keys/gateway
 NoNewPrivileges=yes
 PrivateMounts=yes
 PrivateNetwork=yes

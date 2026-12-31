@@ -69,7 +69,9 @@ serves, and to the engine case `apps/pos-experiment/tests/fork_parity/ordinary.j
 Prepare as for the [budget runs](../epf1_budgets/README.md#preparing-a-vm), from a new first
 start, with `scripts/epf1_parity/setup-store.sh` in place of the budget `setup-store.sh`. It is
 that script with the `erasure.request` and `erasure.read` operations added; the budget store's
-grants stay as they are. Give a cloned VM its own machine ID before preparing it, or `judge`
+grants stay as they are. The store has
+[the backup of the trial key file](../epf1_budgets/README.md#the-backup-of-the-trial-key-file), as
+there. Give a cloned VM its own machine ID before preparing it, or `judge`
 refuses the pair. Save to a directory of its own, then install the positive-registration
 drop-in of the host's mode beside the Local erasure drop-in, as for the budget runs.
 
@@ -93,12 +95,14 @@ The program replaces and removes the database and the key file, so it refuses wh
 a store with a Timeline or an Event that the prepared store lacks.
 
 Each list starts from the prepared store restored as a whole, the database and the resident key
-file together. **At the end the program removes both**, because an erasure also stays in the key
-file's deletion log. Set both up anew before the Gateway is used again.
+file together, with the copy at the second place removed; the Gateway writes it anew, and the list
+fails unless it has (`copy_written`). **At the end the program removes the database, the key file
+and the copy**, because an erasure also stays in the key file's deletion log. Set them up anew
+before the Gateway is used again.
 
 A run writes one record, failed runs included. Exit status: 0 passed, 1 failed, 2 refused
-(nothing changed). `SIGINT`, `SIGTERM` and `SIGHUP` end a run as failed, and the database and the
-key file are still removed; after a `SIGKILL` or a power loss, remove them by hand.
+(nothing changed). `SIGINT`, `SIGTERM` and `SIGHUP` end a run as failed, and the database, the key
+file and the copy are still removed; after a `SIGKILL` or a power loss, remove them by hand.
 
 A record names its machine by a SHA-256 of `/etc/machine-id` under a domain of this program,
 never by the ID itself. A host without one is refused.

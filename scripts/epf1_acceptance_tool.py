@@ -334,6 +334,8 @@ class Run:
         self.binary = None
         # Set before the first restore: only then does the end of the run remove state.
         self.restored = False
+        # Whether the Gateway of the case wrote a copy of the key file.
+        self.copy_written = False
         self.namespace_added = False
         self.steps: list[dict] = []
         self.service = None
@@ -404,6 +406,8 @@ class Run:
         self.binary = binary
         self.service.await_health(TIMEOUT, 0.1)
         self.said("serve", tool.SERVICE, registration)
+        tool.await_copy(self.host, self.prepared, TIMEOUT)
+        self.copy_written = True
 
     def refused_start(self, override: str, words: str) -> None:
         self.configure(override)
@@ -729,6 +733,7 @@ class Run:
     def attempt(self, case) -> dict:
         """Run one case from a fresh host; every failure is recorded."""
         self.steps = []
+        self.copy_written = False
         entry = {"status": "failed", "failure": None, "steps": self.steps}
         try:
             self.fresh()
@@ -736,6 +741,8 @@ class Run:
             entry["status"] = "passed"
         except Exception as error:  # every failure of a case is recorded
             entry["failure"] = f"{type(error).__name__}: {error}"
+        # False for a case that only sees a start refused.
+        entry["copy_written"] = self.copy_written
         return entry
 
     def clean_up(self) -> None:
@@ -745,7 +752,7 @@ class Run:
         self.stop()
         self.configure(None)
         if self.restored:
-            parity.remove_state(self.host)
+            parity.remove_state(self.host, self.prepared)
             self.remove_trust_state()
             (self.host.store / SUCCESSOR).unlink(missing_ok=True)
         shutil.rmtree(self.host.scratch, ignore_errors=True)
@@ -779,6 +786,7 @@ def refuse_unfit(run: Run, records: Path, replace_store: bool) -> None:
         raise tool.Refused("an Air-Gapped run needs --closure-other with another whole closure")
     tool.check_trial_state(host.run, host.principal, host.store)
     tool.check_only_prepared(host.store, run.prepared)
+    tool.check_second_place(host, run.prepared)
     check_genesis_trust(host.store, run.prepared)
     problems = run.approval()
     if problems:
