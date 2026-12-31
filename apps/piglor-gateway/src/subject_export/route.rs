@@ -114,10 +114,11 @@ fn export_request(body: &Value) -> Option<ExportRequestV1> {
     if body.get("continue_from").is_some_and(Value::is_null) {
         return None;
     }
-    match request.continue_from {
-        None => Some((include, None)),
-        Some(text) => canonical_ulid(&text).map(|id| (include, Some(EventId::from_ulid(id)))),
-    }
+    request
+        .continue_from
+        .map_or(Some((include, None)), |text| {
+            canonical_ulid(&text).map(|id| (include, Some(EventId::from_ulid(id))))
+        })
 }
 
 /// The included classes of `classes`: at least one, each once.

@@ -79,7 +79,7 @@ pub(crate) fn commit_subject_export(
     now: Instant,
 ) -> ExportResult<AdmittedExportV1> {
     match pin_new_export(host, commit, admission, now)? {
-        ExportPinV1::Retried(admitted) => Ok(admitted),
+        ExportPinV1::Retried(admitted) => Ok(*admitted),
         ExportPinV1::Build(mut new) => {
             new.build = built(host, new.build)?;
             let new = folded_new(host, *new)?;

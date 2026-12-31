@@ -24,10 +24,6 @@ fn draft(entity: EntityId, event_type: &str, correlation: CorrelationId) -> Even
     draft
 }
 
-fn id_of(read: Option<Event>) -> Option<EventId> {
-    read.map(|event| event.id)
-}
-
 fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let exports = store.create_timeline("exports")?.id();
@@ -49,7 +45,7 @@ fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
 
     for (entity, event) in entities.into_iter().zip(&committed).take(2) {
         let read = store.read_export_claim_by_entity(exports, entity)?;
-        assert_eq!(id_of(read), Some(event.id));
+        assert_eq!(read.map(|event| event.id), Some(event.id));
     }
     for (timeline, entity) in [
         (exports, entities[2]),
@@ -57,18 +53,18 @@ fn assert_claim_reads<S: EventStore>(mut store: S) -> TestResult {
         (empty, entities[0]),
     ] {
         let read = store.read_export_claim_by_entity(timeline, entity)?;
-        assert_eq!(id_of(read), None);
+        assert_eq!(read.map(|event| event.id), None);
     }
 
     let read = store.read_export_claim_by_correlation(exports, correlations[1])?;
-    assert_eq!(id_of(read), Some(committed[1].id));
+    assert_eq!(read.map(|event| event.id), Some(committed[1].id));
     for (timeline, correlation) in [
         (exports, correlations[0]),
         (exports, correlations[2]),
         (empty, correlations[1]),
     ] {
         let read = store.read_export_claim_by_correlation(timeline, correlation)?;
-        assert_eq!(id_of(read), None);
+        assert_eq!(read.map(|event| event.id), None);
     }
 
     assert_eq!(store.count_export_requests(exports, 10)?, 1);

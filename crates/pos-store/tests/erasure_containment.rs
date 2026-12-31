@@ -300,7 +300,7 @@ fn subject_scope_row(
 }
 
 fn assert_subject_scope_ids(rows: &[HostTimelineScopeRowV1], fixture: &SubjectScopeFixture) {
-    let mut expected = vec![fixture.open, fixture.frozen, fixture.child];
+    let mut expected = [fixture.open, fixture.frozen, fixture.child];
     expected.sort();
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
     assert!(rows.iter().all(|row| !row.withheld));
@@ -393,7 +393,7 @@ fn assert_subject_scope_starts_from_a_timeline<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = subject_scope_fixture(&mut store)?;
-    let mut expected = vec![fixture.open, fixture.frozen, fixture.child];
+    let mut expected = [fixture.open, fixture.frozen, fixture.child];
     expected.sort();
     let permit = fixture.gate.host_timeline_read_permit();
     let rows = store.list_subject_timeline_scope_for_host(

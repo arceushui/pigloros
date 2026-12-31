@@ -532,7 +532,7 @@ impl Gateway {
             .export_command(move |host| pin_new_export(host, &commit, &pinning, Instant::now()))
             .await?;
         let new = match pinned {
-            ExportPinV1::Retried(admitted) => return Ok(admitted),
+            ExportPinV1::Retried(admitted) => return Ok(*admitted),
             ExportPinV1::Build(new) => *new,
         };
         drop(permit);

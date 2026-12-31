@@ -649,7 +649,7 @@ fn export_successor(
 /// What the pin step of a new export found.
 pub(crate) enum ExportPinV1 {
     /// A claim of this request is already committed.
-    Retried(AdmittedExportV1),
+    Retried(Box<AdmittedExportV1>),
     Build(Box<NewExportV1>),
 }
 
@@ -720,7 +720,7 @@ pub(crate) fn pin_new_export(
     now: Instant,
 ) -> ExportResult<ExportPinV1> {
     if let Some(admitted) = lookup_subject_export(host, commit)? {
-        return Ok(ExportPinV1::Retried(admitted));
+        return Ok(ExportPinV1::Retried(Box::new(admitted)));
     }
     let series = export_series_of(host, commit)?;
     if commit.continue_from.is_none() {
