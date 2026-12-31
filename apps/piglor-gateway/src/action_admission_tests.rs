@@ -1319,6 +1319,7 @@ async fn a_full_segment_rolls_over_unless_the_composition_switches_rollover_off(
             assert!(matches!(refused, GatewayError::DependencySetExhausted));
         }
         restarted.gateway.shutdown().await?;
+        drop(restarted);
     }
     Ok(())
 }

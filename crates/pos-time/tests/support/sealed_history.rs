@@ -339,7 +339,7 @@ fn generation_over<S: History>(store: &S, plan: &CounterfactualPlanV1) -> TestRe
     Ok(fork_part(&whole))
 }
 
-type Derived = Result<CounterfactualFrontierDerivationV1, AdmissionError>;
+type Derived = Result<CounterfactualFrontierDerivationV1, Box<AdmissionError>>;
 
 /// The frontier of `generation` over the store's prefix, derived twice.
 fn derive<S: History>(store: S, generation: Graph, plan: &CounterfactualPlanV1) -> Derived {
@@ -347,7 +347,7 @@ fn derive<S: History>(store: S, generation: Graph, plan: &CounterfactualPlanV1) 
         PrefixSeededFrontierSourceV1::new(store, generation.nodes, generation.edges, BOUNDS);
     let first = derivation!(&mut source, plan);
     assert_eq!(derivation!(&mut source, plan), first);
-    first
+    first.map_err(Box::new)
 }
 
 fn a_sealed_prefix_gives_the_whole_prefix_frontier<S: History>() -> TestResult {
@@ -385,14 +385,15 @@ fn a_lost_row_of_a_root_refuses_the_derivation<S: History>() -> TestResult {
     let generation = generation_over(&store, &plan)?;
     store.lose_chain_row(root_id(), 3)?;
     let refused = derive(store, generation, &plan);
-    assert_eq!(refused, Err(incomplete(chained, None)));
+    assert_eq!(refused, Err(Box::new(incomplete(chained, None))));
 
     let mut store: S = history(SegmentRolloverV1::Active)?;
     let generation = generation_over(&store, &plan)?;
     store.lose_edges(root_id(), 1)?;
     let [source, root] = [0, 1].map(|at| legacy_graph().nodes[at].node.clone());
     let refused = derive(store, generation, &plan);
-    assert_eq!(refused, Err(incomplete(root, Some(source.artifact_digest))));
+    let lost = incomplete(root, Some(source.artifact_digest));
+    assert_eq!(refused, Err(Box::new(lost)));
     Ok(())
 }
 both_backends!(a_lost_row_of_a_root_refuses_the_derivation);
