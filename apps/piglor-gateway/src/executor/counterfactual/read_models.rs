@@ -797,10 +797,10 @@ const fn provenance_kind(kind: CounterfactualKindV1) -> &'static str {
 }
 
 /// Append each member's disclosed result digest, or null until it has ended.
-fn put_disclosed_digests(out: &mut Vec<u8>, members: &[MemberV1]) {
-    cbor::array(out, members.len());
-    for member in members {
-        put_opt(out, member.disclosed_digest.as_ref(), put_digest);
+fn put_disclosed_digests(out: &mut Vec<u8>, digests: &[Option<[u8; 32]>]) {
+    cbor::array(out, digests.len());
+    for digest in digests {
+        put_opt(out, digest.as_ref(), put_digest);
     }
 }
 
@@ -820,19 +820,49 @@ fn provenance_digest(
     members: &[MemberV1],
     mode: ClaimModeProfileV1,
 ) -> [u8; 32] {
+    let digests: Vec<Option<[u8; 32]>> = members
+        .iter()
+        .map(|member| member.disclosed_digest)
+        .collect();
+    hashed_provenance(&ProvenanceV1 {
+        kind: provenance_kind(claim.kind),
+        principal_id: claim.principal_id,
+        actor_entity_id: claim.actor_entity_id,
+        claim_event_id,
+        claim_digest,
+        request_digest,
+        digests: &digests,
+        mode,
+    })
+}
+
+/// The items a resource's provenance digest hashes.
+struct ProvenanceV1<'a> {
+    kind: &'static str,
+    principal_id: Ulid,
+    actor_entity_id: Ulid,
+    claim_event_id: Ulid,
+    claim_digest: &'a [u8; 32],
+    request_digest: &'a [u8; 32],
+    /// Each member's disclosed result digest, or `None` until it has ended.
+    digests: &'a [Option<[u8; 32]>],
+    mode: ClaimModeProfileV1,
+}
+
+fn hashed_provenance(items: &ProvenanceV1<'_>) -> [u8; 32] {
     let mut out = PROVENANCE_DOMAIN.to_vec();
     cbor::array(&mut out, PROVENANCE_FIELDS);
     cbor::text(&mut out, PROVENANCE_ORIGIN);
-    cbor::text(&mut out, provenance_kind(claim.kind));
-    put_ulid(&mut out, &claim.principal_id);
-    put_ulid(&mut out, &claim.actor_entity_id);
-    put_ulid(&mut out, &claim_event_id);
-    put_digest(&mut out, claim_digest);
-    put_digest(&mut out, request_digest);
-    put_disclosed_digests(&mut out, members);
-    cbor::text(&mut out, mode.profile.as_str());
-    put_digest(&mut out, &mode.digest);
-    cbor::unsigned(&mut out, mode.binding_epoch.get());
+    cbor::text(&mut out, items.kind);
+    put_ulid(&mut out, &items.principal_id);
+    put_ulid(&mut out, &items.actor_entity_id);
+    put_ulid(&mut out, &items.claim_event_id);
+    put_digest(&mut out, items.claim_digest);
+    put_digest(&mut out, items.request_digest);
+    put_disclosed_digests(&mut out, items.digests);
+    cbor::text(&mut out, items.mode.profile.as_str());
+    put_digest(&mut out, &items.mode.digest);
+    cbor::unsigned(&mut out, items.mode.binding_epoch.get());
     *blake3::hash(&out).as_bytes()
 }
 
@@ -1087,6 +1117,8 @@ pub fn ensemble_preview(
     owned_claim(&scan.events, CounterfactualKindV1::Ensemble, query)
         .map(|(_, record)| record.preview_id)
 }
+
+pub mod replay;
 
 #[cfg(test)]
 #[cfg(target_os = "linux")]

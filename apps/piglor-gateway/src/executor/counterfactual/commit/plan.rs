@@ -39,6 +39,16 @@ pub fn request_entity(
         CounterfactualKindV1::Fork => 0x01,
         CounterfactualKindV1::Ensemble => 0x02,
     };
+    keyed_entity(tag, principal_id, actor, idempotency_key)
+}
+
+/// The entity of the claim key whose resource kind is `tag`.
+pub(super) fn keyed_entity(
+    tag: u8,
+    principal_id: [u8; 16],
+    actor: Ulid,
+    idempotency_key: &[u8],
+) -> EntityId {
     let material = [
         &[tag][..],
         &principal_id,

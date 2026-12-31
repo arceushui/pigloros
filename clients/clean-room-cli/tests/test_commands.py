@@ -208,15 +208,7 @@ class Commands(StubCase):
             self.assertIn(words, " ".join(doc["notes"]))
         self.stub.script["getFork"] = ["fork-failed-artifact-missing"]
         notes = " ".join(self.run_cli("fork", "get", FORK).doc["notes"])
-        self.assertIn("artifact-missing: A file the operation needs is absent", notes)
-
-    def test_draft_operations_are_not_served_and_do_not_fail(self):
-        for argv, name in ((["replay", "create"], "createReplay"), (["replay", "get", FORK], "getReplay")):
-            result = self.run_cli(*argv)
-            self.assertEqual(result.code, 0, result.err)
-            self.assertEqual((result.doc["operation"], result.doc["message"]), (name, "not served yet"))
-            self.assertIn("not served yet", result.err)
-        self.assertEqual({r.operation for r in self.stub.requests}, {"getSession"})
+        self.assertIn("artifact-missing: Something the operation needs is absent", notes)
 
     def test_every_served_operation_has_a_command(self):
         action = self.file("a.json", sent_body("positive-submit-action"))
@@ -246,6 +238,8 @@ class Commands(StubCase):
             ["ensemble", "create", "--preview", PREVIEW, "--file",
              self.file("e.json", sent_body("ensemble-admitted"))],
             "ensemble get " + ENSEMBLE, "ensemble result " + ENSEMBLE,
+            "replay create --export %s --timeline %s --manifest-digest %s" % (EXPORT, TIMELINE, "10" * 32),
+            "replay get " + EXPORT,
             "export create --acknowledge-external-copies", "export get " + EXPORT, "export member %s 1" % EXPORT,
             "consent revoke " + CONSENT, "erasure request --scope private-subject-data --impact-acknowledged",
             "erasure status " + ERASURE,

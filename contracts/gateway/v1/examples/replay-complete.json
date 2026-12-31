@@ -1,5 +1,5 @@
 {
-  "name": "draft-replay-failed",
+  "name": "replay-complete",
   "operation_id": "getReplay",
   "request": {
     "path": {
@@ -27,24 +27,24 @@
       },
       "execution_profile": {
         "profile_kind": "epf1",
-        "state": "unavailable",
-        "reason": "not-installed"
+        "state": "installed",
+        "profile_id": "replay-v1",
+        "profile_digest": "0101010101010101010101010101010101010101010101010101010101010101"
       },
       "availability": {
         "state": "available",
         "withheld": []
       },
-      "state": "failed",
+      "state": "complete",
       "manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
-      "reproducibility_class": "profile-recomputation",
-      "verification_outcome": null,
-      "replay_claim": "structural-only",
+      "reproducibility_class": "recorded-replay",
+      "verification_outcome": "verified-exact",
+      "replay_claim": "exact",
       "divergence_report_digest": null,
-      "result_digest": null,
-      "failure": {
-        "code": "input-changed",
-        "retryable": false
-      }
+      "result_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "failure": null,
+      "export_id": "01JC0GATEWAYW90EXP0RT00001",
+      "timeline_id": "01JC0GATEWAYF1XTVRET1ME000"
     }
   }
 }

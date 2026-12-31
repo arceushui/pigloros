@@ -7,7 +7,10 @@ use pos_core::{
 use super::*;
 use crate::executor::counterfactual::{
     quota::{QuotaLimitsV1, QuotaRefusalV1},
-    records::{ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1, RoomRevisionRefV1},
+    records::{
+        replay::ReplayClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1,
+        RequestedClaimV1, RoomRevisionRefV1,
+    },
     timelines::CounterfactualTimelinesV1,
 };
 
@@ -168,7 +171,7 @@ fn a_claim_reads_as_readable_corrupt_or_replay() {
         vec![
             HostClaimV1::Readable(Box::new(record(2))),
             HostClaimV1::Corrupt,
-            HostClaimV1::Replay,
+            HostClaimV1::Replay(None),
         ]
     );
 }
@@ -274,4 +277,35 @@ fn a_restore_stops_at_the_first_error_of_the_ended_members() {
     });
     assert_eq!(outcome, Err("unreadable"));
     assert_eq!(asked, 1);
+}
+
+fn decodable_replay(id: u8) -> Event {
+    let record = ReplayClaimRecordV1 {
+        principal_id: ulid(PRINCIPAL),
+        actor_entity_id: ulid(ACTOR),
+        export_id: ulid(ACTOR),
+        profile_id: "replay-v1".to_owned(),
+        profile_digest: [2; 32],
+        minimum_replay_claim: RequestedClaimV1::Exact,
+        consent_ref: ulid(ACTOR),
+        mode_profile_digest: [4; 32],
+        request_content_ref: EventRefV1 {
+            timeline_id: ulid(ACTOR),
+            event_id: ulid(ACTOR),
+        },
+        timeline_id: ulid(ACTOR),
+    };
+    let payload = record.to_payload().unwrap_or_default();
+    event(id, REQUEST_EVENT_TYPE, &payload, None)
+}
+
+/// A Replay counts as one running member until its marker.
+#[test]
+fn a_restored_replay_counts_as_one_member_until_its_marker() {
+    let events = [decodable_replay(1), decodable_replay(2), marker(3, Some(2))];
+    let mut quota = CounterfactualQuotaV1::new(limits(100));
+    let outcome = classified(&events).restore(&mut quota, |_, _| Ok::<_, ()>(Vec::new()));
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(check(&quota, 2), Ok(()));
+    assert_eq!(check(&quota, 3), Err(QuotaRefusalV1::Running));
 }

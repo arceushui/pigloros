@@ -71,6 +71,8 @@ OPERATIONS = {
                                 actor=False),
     "getPreviewEvidence": Op("GET", P + "/evidence", "PreviewEvidence"),
     "getProjection": Op("GET", "/v1/timelines/{timeline_id}/projection", "ProjectionView"),
+    "createReplay": Op("POST", "/v1/replays", "AdmissionReceipt", (202,), keyed=True),
+    "getReplay": Op("GET", "/v1/replays/{replay_id}", "Replay"),
     "createFork": Op("POST", P + "/forks", "AdmissionReceipt", (202,), keyed=True),
     "createEnsemble": Op("POST", P + "/ensembles", "AdmissionReceipt", (202,), keyed=True),
     "getFork": Op("GET", "/v1/forks/{fork_id}", "Fork"),
@@ -84,12 +86,17 @@ OPERATIONS = {
     "getExportMember": Op("GET", "/v1/me/exports/{export_id}/members/{member_index}", None, media="application/cbor"),
 }
 
-# Operations the contract marks as draft. To serve one: move it into
-# OPERATIONS (with its schema) and replace the command's "not_served" handler.
-DRAFT_OPERATIONS = {
-    "createReplay": ("POST", "/v1/replays"),
-    "getReplay": ("GET", "/v1/replays/{replay_id}"),
-}
+# Operations the contract marks as draft, as {name: (method, path)}; none today.
+# A command for one would use cli.not_served. To serve it, move it into OPERATIONS.
+DRAFT_OPERATIONS = {}
+
+# A Replay is named by the URL in its receipt; request_id is something else.
+REPLAY_URL = re.compile(r"/v1/replays/([0-7][0-9A-HJKMNP-TV-Z]{25})\Z")
+
+
+def replay_id(receipt):
+    found = REPLAY_URL.match(receipt["operation_url"])
+    return found[1] if found else None
 
 
 class ProblemError(ClientError):
@@ -301,6 +308,8 @@ class Client:
             # Only kind, id and revision of what the person made may be kept.
             made = {k: answer.data[k] for k in ("request_id", "id", "revision", "event_id", "seq")
                     if op.method == "POST" and k in answer.data}
+            if op.path == "/v1/replays":
+                made["replay_id"] = replay_id(answer.data)
             if made:
                 entry["made"] = made
         self.log.write(entry)
@@ -321,6 +330,8 @@ class Client:
                 if op.schema == "Problem":
                     raise shapes.ShapeError("unexpected")
                 answer.data = shapes.validate(op.schema, data)
+                if op.path == "/v1/replays" and replay_id(answer.data) is None:
+                    raise shapes.ShapeError("operation_url does not name a Replay")
                 for member, wanted in expect.items():
                     if answer.data.get(member) != wanted:
                         raise shapes.ShapeError("the answer is about something else than asked (%s)" % member)
@@ -518,7 +529,8 @@ class Client:
 
     def _export_once(self, export_id, cursor, follow):
         members, withheld, first, last, size = [], [], None, -1, 0
-        same = ("generation", "repro_manifest", "provenance", "state", "replay_claim", "member_count")
+        same = ("generation", "repro_manifest", "manifest_signature", "provenance", "state", "replay_claim",
+                "member_count")
         while True:
             result = self.call("getExport", {"export_id": export_id}, {"cursor": cursor},
                                expect={"id": export_id})

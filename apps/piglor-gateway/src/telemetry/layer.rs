@@ -62,6 +62,8 @@ pub(crate) const ROUTES: &[&str] = &[
     "/v1/decision-previews/{preview_id}/ensembles",
     "/v1/ensembles/{ensemble_id}",
     "/v1/ensembles/{ensemble_id}/result",
+    "/v1/replays",
+    "/v1/replays/{replay_id}",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
