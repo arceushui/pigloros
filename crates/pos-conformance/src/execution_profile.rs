@@ -19,6 +19,7 @@ const MAX_SCHEMAS_AND_UPCASTERS: usize = 256;
 const MAX_CAPABILITY_IDS: usize = 256;
 const MAX_ALLOWED_OPERATIONAL_DIFFERENCES: usize = 64;
 const PROFILE_FIELDS: usize = 17;
+const MODEL_ENVIRONMENT_RULE_PREFIX: &str = "model-execution-environment-v1:";
 
 /// Closed safe errors exposed by the EPF1 contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +91,21 @@ impl ExecutionProfileV1 {
     pub fn meets_minimum_version_v1(&self, minimum: &str) -> bool {
         valid_semantic_version(minimum)
             && semantic_version_precedence(&self.semantic_version, minimum) != Ordering::Less
+    }
+
+    /// Whether a model provider may run under this profile, given its `MEE1` digest.
+    ///
+    /// A `deterministic-*` profile admits only an environment that
+    /// `architecture_rules` names, so never a hosted model, which has none.
+    /// Every other profile only reports the environment and admits every model.
+    #[must_use]
+    pub fn admits_model_environment_v1(&self, environment: Option<[u8; 32]>) -> bool {
+        !self.profile_id.starts_with("deterministic-")
+            || environment.is_some_and(|digest| {
+                let hex = blake3::Hash::from_bytes(digest).to_hex();
+                let rule = format!("{MODEL_ENVIRONMENT_RULE_PREFIX}{hex}");
+                self.architecture_rules.contains(&rule)
+            })
     }
 
     /// Validate the closed EPF1 contract, its encoded-size limit, and its digest.
@@ -208,7 +224,7 @@ fn validate_profile_fields(
     }
     if !strictly_ordered(&profile.reproducibility_classes)
         || !strictly_ordered(&profile.capabilities_and_network.capability_ids)
-        || !unique_values(&profile.architecture_rules)
+        || !canonical_architecture_rules(&profile.architecture_rules)
         || !unique_values(&profile.numeric_rules)
         || !unique_values(&profile.scheduler_driver_order)
         || !unique_values(&profile.schemas_and_upcasters)
@@ -219,6 +235,15 @@ fn validate_profile_fields(
     } else {
         Ok(())
     }
+}
+
+/// Unique rules, with the model environment rules in ascending order.
+fn canonical_architecture_rules(rules: &[String]) -> bool {
+    let environments: Vec<&String> = rules
+        .iter()
+        .filter(|rule| rule.starts_with(MODEL_ENVIRONMENT_RULE_PREFIX))
+        .collect();
+    unique_values(rules) && strictly_ordered(&environments)
 }
 
 fn valid_identifier_list(values: &[String]) -> bool {

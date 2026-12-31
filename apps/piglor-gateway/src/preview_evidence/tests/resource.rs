@@ -430,6 +430,10 @@ impl Driver for Retargeted {
         });
         targets
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        self.0.model_closure()
+    }
 }
 
 /// The three areas as the room admitted them, but for what area C's Driver

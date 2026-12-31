@@ -124,6 +124,10 @@ impl Driver for HistoryDriver {
             CanonicalBytes::from_vec(payload),
         )]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// One Driver of the Fork: the names it was registered under, its owner,

@@ -440,10 +440,12 @@ impl<'a> GatewayMemberPortsV1<'a> {
             .gateway
             .store
             .run_on_host(move |host| {
+                let built = registry.registry.composition();
                 let pre_fork = PreForkInputsV1 {
                     admission: inputs.admission,
                     installed: registry.installed,
-                    built: registry.registry.composition(),
+                    models_admitted: built.models_admitted_by(&inputs.host.execution_profile),
+                    built,
                 };
                 let created = create(host, &setup.timelines, claim.claim_ref(), member, pre_fork)
                     .inspect(|forked| *locked(&child) = Some(forked.timeline_id));

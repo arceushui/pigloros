@@ -188,6 +188,10 @@ impl Driver for TestDriver {
         };
         Ok(StepOutput::declared(Vec::new(), vec![output]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn register(registry: &mut PluginRegistry, spec: &Spec, names: &Arc<AtomicBool>) -> TestResult {
@@ -1958,6 +1962,10 @@ impl Driver for ReactingDriver {
             outputs.push(self.output(Vec::new()));
         }
         Ok(StepOutput::declared(Vec::new(), outputs))
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

@@ -4,6 +4,11 @@ use std::io::Cursor;
 use thiserror::Error;
 use ulid::Ulid;
 
+pub mod content;
+pub mod model;
+pub mod recording;
+mod wire;
+
 const MAX_ACTIONS: usize = 64;
 const MAX_ACTION_ID_BYTES: usize = 64;
 const MAX_PROVIDER_ID_BYTES: usize = 64;
@@ -57,6 +62,10 @@ pub enum AgentDecisionError {
     MalformedWire,
     #[error("unsupported agent decision wire version")]
     UnsupportedWireVersion,
+    #[error("model provider record fields do not agree or exceed their bounds")]
+    InconsistentModelRecord,
+    #[error("content record breaks its closed schema")]
+    InvalidPromptContent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

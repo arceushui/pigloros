@@ -258,6 +258,10 @@ impl Driver for Scripted {
             .collect();
         Ok(StepOutput::declared(self.step_inputs.clone(), outputs))
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 struct OwnerPlugin {

@@ -8,14 +8,14 @@ use pos_core::{
 };
 use pos_plugin_agent::{
     protocol::{
-        ActionCatalogueV1, AgentProviderProvenanceV1, BoundedProviderBytes, DecisionRecordV1,
-        ProviderAttempt, ProviderFailureCode,
+        ActionCatalogueV1, AgentDecisionRequestV1, AgentProviderProvenanceV1, BoundedProviderBytes,
+        DecisionRecordV1, ProviderAttempt, ProviderFailureCode,
     },
-    AgentDecisionReplayVerifier, FixtureAgentDecisionProvider, ProviderBackedAgentDriver,
-    ReplayCheckpoint, ReplayVerificationError, EVENT_TYPE_ACTION,
+    AgentDecisionProvider, AgentDecisionReplayVerifier, FixtureAgentDecisionProvider,
+    ProviderBackedAgentDriver, ReplayCheckpoint, ReplayVerificationError, EVENT_TYPE_ACTION,
 };
 use pos_runtime::{
-    recorder::RECORDER_EVENT_TYPE, Driver, DriverRecoveryEvidence, ObservationView,
+    recorder::RECORDER_EVENT_TYPE, Driver, DriverRecoveryEvidence, ModelClosureV1, ObservationView,
     OutputPolicyBindingV1, PluginRegistry, RuntimeError, StepOutput, TimelineHistorySegment,
 };
 use std::sync::Arc;
@@ -442,6 +442,11 @@ impl Driver for PrecedingDriver {
     fn name(&self) -> &'static str {
         "preceding-replay-fixture"
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct AncestryCheckingDriver {
@@ -476,6 +481,11 @@ impl Driver for AncestryCheckingDriver {
                     name: "unexpected fixture replay failure".to_owned(),
                 },
             })
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -1046,6 +1056,40 @@ fn empty_source_has_zero_checkpoint_and_cannot_satisfy_a_later_resume() {
         .test_ok();
     assert!(host.verifier().verify(&[], Some(later)).is_err());
     assert_eq!(host.verifier().verify(&[], Some(empty)).test_ok(), empty);
+}
+
+/// A provider that names the model it calls.
+struct ModelProvider(ModelClosureV1);
+
+impl AgentDecisionProvider for ModelProvider {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn decide(&mut self, _: &AgentDecisionRequestV1) -> ProviderAttempt {
+        ProviderAttempt::NoResponse
+    }
+
+    fn model_closure(&self) -> Option<ModelClosureV1> {
+        Some(self.0)
+    }
+}
+
+#[test]
+fn provider_driver_names_the_model_of_its_provider() {
+    let host = HostFixture::new();
+    let closure = ModelClosureV1::Hosted {
+        hmc1: Hash::from_bytes([7; 32]),
+    };
+    let driver = |provider: Box<dyn AgentDecisionProvider>| {
+        ProviderBackedAgentDriver::new(
+            host.agent,
+            host.catalogue.clone(),
+            host.provenance.clone(),
+            provider,
+        )
+    };
+    let named = driver(Box::new(ModelProvider(closure)));
+    assert_eq!(named.model_closure(), Some(closure));
+    let fixture = driver(Box::new(FixtureAgentDecisionProvider::new(Vec::new())));
+    assert_eq!(fixture.model_closure(), None);
 }
 
 #[test]

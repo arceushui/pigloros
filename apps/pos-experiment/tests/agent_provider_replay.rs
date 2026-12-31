@@ -94,6 +94,10 @@ impl AgentDecisionProvider for TickRecordingProvider {
         self.ticks.lock().test_ok().push(request.driver_tick());
         ProviderAttempt::Response(self.response.clone())
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -363,6 +367,10 @@ impl Driver for ObservableProviderDriver {
     fn abort_restore_from_history(&mut self) {
         self.inner.abort_restore_from_history();
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        self.inner.model_closure()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +464,10 @@ impl Driver for BoundaryDriver {
 
     fn name(&self) -> &'static str {
         "boundary-fixture"
+    }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
