@@ -1791,6 +1791,7 @@ fn skewed(basis: &PipelineAdmissionBasisV1, skew: u64) -> PipelineAdmissionBasis
         declared.output_bindings().to_vec(),
         declared.event_nodes().to_vec(),
         declared.fold().clone(),
+        declared.segment(),
     );
     ok(PipelineAdmissionBasisV1::try_from_draft(
         PipelineAdmissionBasisDraftV1 {

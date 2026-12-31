@@ -28,9 +28,9 @@ use pos_core::{
     DependencyNodeRecordV1, Event, EventDraft, FactualDependencyErrorV1, FactualDriverStepV1,
     FactualEventRefV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHostOwnerV1,
     FactualIngressEventV1, FactualInputV1, FactualOutputV1, FactualPrefixReadPortV1,
-    FactualPriorNodeV1, FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
-    FactualTickShapeV1, Hash, Kind, PluginId, Seq, TickDependencyRecordV1, TimelineId,
-    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
+    FactualPriorNodeV1, FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualTickDependenciesV1, FactualTickShapeV1, Hash, Kind, PluginId, Seq,
+    TickDependencyRecordV1, TimelineId, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
 };
 
 use super::{
@@ -762,6 +762,7 @@ impl PluginRegistry {
             attempt_id: admission.attempt_id,
             evidence_digest: admission.provider_validation.digest(),
             authority_grant: admission.authority_grant,
+            segment: FactualSegmentBindingV1::FIRST,
         };
         let scheduled = self
             .scheduled_shape(pending, lookups, (through, snapshot_digest), fold)

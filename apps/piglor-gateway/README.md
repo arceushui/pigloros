@@ -137,6 +137,16 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   on a `GET`. A Fork-admission listener request answers FARL1 code 8 and stops the process the
   same way.
 
+### Dependency segment rollover
+
+The store is opened with dependency segment rollover on. `--no-segment-rollover` opens it with
+rollover switched off, for example while looking into a fault:
+
+```bash
+piglor-gateway serve --profile gateway-mode-local-v1 \
+  --no-segment-rollover 127.0.0.1:8080 /tmp/piglor-gw.db
+```
+
 ## Local Principal
 
 Loopback reachability is the Local trust boundary and one host-pinned Local Principal acts behind

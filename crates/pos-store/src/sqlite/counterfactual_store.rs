@@ -16,15 +16,18 @@
 //! # Schema
 //!
 //! Four additive tables (`counterfactual_forks`, `counterfactual_generations`,
-//! `counterfactual_quarantine`, `counterfactual_artifacts`), six dependency
+//! `counterfactual_quarantine`, `counterfactual_artifacts`), nine dependency
 //! record tables (`counterfactual_dependency_records`,
 //! `counterfactual_dependency_nodes`, `counterfactual_dependency_edge_blocks`,
 //! `counterfactual_dependency_commit_ranges`,
 //! `counterfactual_dependency_event_nodes`,
-//! `counterfactual_dependency_fold_heads`, see the `dependency` module), two
+//! `counterfactual_dependency_fold_heads`,
+//! `counterfactual_dependency_segment_seals`,
+//! `counterfactual_dependency_segment_frontiers`,
+//! `counterfactual_dependency_record_chain`, see the `dependency` module), two
 //! purge tables (`counterfactual_fork_tombstones`,
-//! `counterfactual_purge_fence`), three lookup indexes, and thirty-five guard
-//! triggers (fifteen on the storage and purge tables, twenty on the
+//! `counterfactual_purge_fence`), three lookup indexes, and forty-six guard
+//! triggers (fifteen on the storage and purge tables, thirty-one on the
 //! dependency tables) are created with `IF NOT EXISTS` by every writable
 //! open, so creation is additive and idempotent. This is the current
 //! normative version of the schema: a file
@@ -53,8 +56,8 @@
 //! deletion decision below). They also refuse to rewrite a
 //! quarantine row, a recorded generation, an artifact, or a dependency row.
 //! The four tables with a stored history (Forks, quarantine, generations,
-//! artifacts) and the six dependency tables each refuse an insert whose
-//! primary key already exists, before conflict resolution, so
+//! artifacts) and the nine dependency tables each refuse an insert that
+//! repeats a key, before conflict resolution, so
 //! `INSERT OR REPLACE`, `REPLACE INTO`, and an upsert cannot delete and
 //! rewrite a row past the delete and update guards. The tombstone table
 //! instead refuses an insert that would lower an existing floor, and the
@@ -466,6 +469,9 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
     dependency::COMMIT_RANGES_TABLE,
     dependency::EVENT_NODES_TABLE,
     dependency::FOLD_HEADS_TABLE,
+    dependency::SEGMENT_SEALS_TABLE,
+    dependency::SEGMENT_FRONTIERS_TABLE,
+    dependency::RECORD_CHAIN_TABLE,
 ];
 
 /// One named index or trigger and the exact body every open requires after
@@ -477,12 +483,12 @@ struct CounterfactualSchemaObjectV1 {
 }
 
 // The `WHEN NOT EXISTS (... counterfactual_purge_fence ...)` clause is
-// repeated in four trigger bodies here and in six in the `dependency`
-// module, ten copies in all, on purpose: the exact-body validation compares
-// literal text, so the ten copies must stay identical.
+// repeated in four trigger bodies here and in nine in the `dependency`
+// module, thirteen copies in all, on purpose: the exact-body validation
+// compares literal text, so the thirteen copies must stay identical.
 /// The quarantine lookup index and the guards that keep generations
 /// monotonic, quarantine permanent, and recorded bytes immutable, followed by
-/// the twenty guards and the two indexes of the dependency tables from the
+/// the thirty-one guards and the two indexes of the dependency tables from the
 /// `dependency` module.
 const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
     CounterfactualSchemaObjectV1 {
@@ -634,6 +640,17 @@ const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
     dependency::FOLD_HEADS_RETAINED,
     dependency::FOLD_HEADS_IMMUTABLE,
     dependency::FOLD_HEADS_NOT_REPLACED,
+    dependency::SEALS_RETAINED,
+    dependency::SEALS_IMMUTABLE,
+    dependency::SEALS_INDEX_NOT_REPLACED,
+    dependency::SEALS_TICK_NOT_REPLACED,
+    dependency::FRONTIERS_RETAINED,
+    dependency::FRONTIERS_IMMUTABLE,
+    dependency::FRONTIERS_INDEX_NOT_REPLACED,
+    dependency::FRONTIERS_TICK_NOT_REPLACED,
+    dependency::CHAIN_RETAINED,
+    dependency::CHAIN_IMMUTABLE,
+    dependency::CHAIN_NOT_REPLACED,
     dependency::RANGES_BY_LAST_SEQ,
     dependency::NODES_BY_OWNER,
 ];
@@ -645,7 +662,7 @@ const COUNTERFACTUAL_SCHEMA_OBJECTS: &[CounterfactualSchemaObjectV1] = &[
 /// the enclosing transaction commits. The dependency tables are keyed by the
 /// Timeline ID, which is the Fork's own for its generations' rows and a
 /// parent Timeline's for its committed prefix.
-const PURGE_COUNTERFACTUAL_STATEMENTS: [&str; 13] = [
+const PURGE_COUNTERFACTUAL_STATEMENTS: [&str; 16] = [
     "INSERT INTO counterfactual_purge_fence (fork_id) VALUES (?1)",
     "DELETE FROM counterfactual_dependency_edge_blocks WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_nodes WHERE timeline_id = ?1",
@@ -653,6 +670,9 @@ const PURGE_COUNTERFACTUAL_STATEMENTS: [&str; 13] = [
     "DELETE FROM counterfactual_dependency_event_nodes WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_commit_ranges WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_dependency_fold_heads WHERE timeline_id = ?1",
+    "DELETE FROM counterfactual_dependency_segment_seals WHERE timeline_id = ?1",
+    "DELETE FROM counterfactual_dependency_segment_frontiers WHERE timeline_id = ?1",
+    "DELETE FROM counterfactual_dependency_record_chain WHERE timeline_id = ?1",
     "DELETE FROM counterfactual_artifacts WHERE fork_id = ?1",
     "DELETE FROM counterfactual_quarantine WHERE fork_id = ?1",
     "DELETE FROM counterfactual_generations WHERE fork_id = ?1",

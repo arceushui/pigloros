@@ -35,6 +35,7 @@ pub mod event;
 pub mod executable_budget;
 pub mod export_seal;
 pub mod factual_dependency;
+pub mod factual_segment;
 pub use canonical_length::CanonicalLengthErrorV1;
 
 pub mod fork_admission;
@@ -624,6 +625,12 @@ pub use factual_dependency::{
     MAX_FACTUAL_FORWARDED_EDGES_PER_TICK_V1, MAX_FACTUAL_FORWARDED_EVENTS_PER_TICK_V1,
     MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_HOST_DERIVED_STEP_INPUTS_V1,
     MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
+};
+pub use factual_segment::{
+    factual_record_chain_digest_v1, generation_graph_digest_v1, prefix_commitment_digest_v1,
+    referenced_root_closure_digest_v1, referenced_roots_digest_v1, FactualSegmentBindingV1,
+    PrefixCommitmentEntryV1, SegmentFoldBindingV1, SegmentFrontierV1, SegmentSealV1,
+    MAX_SEGMENT_FRONTIER_BYTES_V1, MAX_SEGMENT_SEAL_BYTES_V1,
 };
 pub use fork_admission::{
     ForkAdmissionErrorV1, ForkAdmissionOperationKindV1, ForkAdmissionOperationResultV1,

@@ -21,8 +21,8 @@
 use pos_core::{
     assemble_factual_tick, pipeline_draft_vector_digest_v1, AppendIdentity, CoreError, EventDraft,
     FactualAdmissionPortV1, FactualDependencyErrorV1, FactualPrefixReadPortV1,
-    FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1, Hash,
-    PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1, PipelineAttemptDraftV1,
+    FactualSegmentBindingV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
+    Hash, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1, PipelineAttemptDraftV1,
     PipelineAttemptIdV1, PipelineAttemptV1, PipelineCommitReceiptV1, PipelineContractErrorV1,
     PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1, PipelineObservationAnchorV1,
     PipelineOutcomeV1, PipelinePreconditionV1, PipelineReceiptLookupV1,
@@ -233,6 +233,7 @@ fn human_dependencies(
                 attempt_id: admission.attempt_id,
                 evidence_digest: evidence,
                 authority_grant: admission.authority_grant,
+                segment: FactualSegmentBindingV1::FIRST,
             };
             let shape = FactualTickShapeV1::Human(drafts.to_vec());
             assemble_factual_tick(&context, &shape)

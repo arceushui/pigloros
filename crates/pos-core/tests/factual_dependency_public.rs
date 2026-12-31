@@ -27,21 +27,21 @@ use pos_core::{
     FactualFoldRestV1, FactualFoldSourceV1, FactualFoldWindowV1, FactualHeadV1, FactualHostOwnerV1,
     FactualIngressEventV1, FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1,
     FactualOwnerSourceV1, FactualPrefixReadPortV1, FactualPriorNodeV1, FactualRuleV1,
-    FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
-    Hash, Kind, OutputNodeBindingV1, PipelineAdmissionBasisV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineIngressV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
-    PurgeOutcome, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
-    TickDependencyRecordV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_FOLD_RESERVED_EDGES_V1, FACTUAL_FOLD_RESERVED_NODES_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
-    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
-    FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE,
-    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_DEPENDENCY_NODE_INPUTS_V1,
-    MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1, MAX_FACTUAL_FOLD_EVENTS_PER_CHECKPOINT_V1,
-    MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
-    MAX_FACTUAL_FORWARDED_EDGES_PER_TICK_V1, MAX_FACTUAL_FORWARDED_EVENTS_PER_TICK_V1,
-    MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_HOST_DERIVED_STEP_INPUTS_V1,
-    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_RECORDED_DEPENDENCY_EDGES_V1,
+    FactualScheduledTickV1, FactualSegmentBindingV1, FactualTickContextV1,
+    FactualTickDependenciesV1, FactualTickShapeV1, Hash, Kind, OutputNodeBindingV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineIngressV1,
+    PipelineOutcomeV1, PipelineReceiptLookupV1, PurgeOutcome, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Seq, TickDependencyRecordV1, TimelineId, WallTime,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_RESERVED_EDGES_V1,
+    FACTUAL_FOLD_RESERVED_NODES_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
+    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
+    GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    MAX_DEPENDENCY_NODE_INPUTS_V1, MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1,
+    MAX_FACTUAL_FOLD_EVENTS_PER_CHECKPOINT_V1, MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1,
+    MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1, MAX_FACTUAL_FORWARDED_EDGES_PER_TICK_V1,
+    MAX_FACTUAL_FORWARDED_EVENTS_PER_TICK_V1, MAX_FORWARDED_EVENTS_PER_DRIVER_V1,
+    MAX_HOST_DERIVED_STEP_INPUTS_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_RECORDED_DEPENDENCY_EDGES_V1,
     MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_STEP_INPUTS_PER_DRIVER_V1, MAX_TICK_DEPENDENCY_EDGES_V1,
     MAX_TICK_DEPENDENCY_NODES_V1,
 };
@@ -83,6 +83,7 @@ fn context(tick: u64) -> FactualTickContextV1 {
         attempt_id: attempt(),
         evidence_digest: hash(0x0e),
         authority_grant: hash(0x0f),
+        segment: FactualSegmentBindingV1::FIRST,
     }
 }
 
@@ -924,6 +925,7 @@ fn assembly_is_deterministic_and_the_digest_binds_every_part() {
                 bindings.to_vec(),
                 events.to_vec(),
                 FactualFoldBindingV1::default(),
+                FactualSegmentBindingV1::FIRST,
             )
         };
     assert_eq!(rebuilt(TICK, &record, &bindings, &events).digest(), digest);
@@ -1486,6 +1488,7 @@ fn the_digest_binds_the_fold_binding_list_by_list() {
                 checkpoints,
                 history,
             },
+            dependencies.segment(),
         )
         .digest()
     };
@@ -1507,7 +1510,8 @@ fn bare_digest(fold: FactualFoldBindingV1) -> Hash {
     let record = ok(Record::try_new(TICK, origin, Vec::new(), Vec::new()));
     let outputs = Vec::new();
     let events = Vec::new();
-    let declared = FactualTickDependenciesV1::new(TICK, record, outputs, events, fold);
+    let segment = FactualSegmentBindingV1::FIRST;
+    let declared = FactualTickDependenciesV1::new(TICK, record, outputs, events, fold, segment);
     declared.digest()
 }
 
@@ -1515,7 +1519,7 @@ fn bare_digest(fold: FactualFoldBindingV1) -> Hash {
 fn the_fold_binding_digest_bytes_are_pinned_by_vector() {
     assert_eq!(
         hex(bare_digest(FactualFoldBindingV1::default())),
-        "9733350e64378cdda42519f9be8ef92afb1b5bde51d921e8d401787b64bcc8dd"
+        "0553df3614e33bf1969a5d0854fe5685275ac0a823ee47c12a80db6b78b16705"
     );
     let bound = FactualFoldBindingV1 {
         checkpoints: vec![3, 1],
@@ -1523,7 +1527,7 @@ fn the_fold_binding_digest_bytes_are_pinned_by_vector() {
     };
     assert_eq!(
         hex(bare_digest(bound)),
-        "db2c8a93a18b0bb983d760f79e60fc1212a5fe6fb5df1cf6fcd7e87d5825c84e"
+        "01fe2ddbe5ee8216ff6657cb7d620145df383a14252f8787dba97abcdf79913b"
     );
 }
 

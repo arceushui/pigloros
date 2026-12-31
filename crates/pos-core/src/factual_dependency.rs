@@ -44,9 +44,9 @@ use crate::pipeline::ingress_tag;
 use crate::{
     encode_bytes, encode_hash, encode_head, is_consent_event_type, is_geographic_event_type,
     pipeline_draft_vector_digest_v1, CoreError, CounterfactualDependencyErrorV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EventDraft, Hash,
-    Kind, PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineIngressV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
+    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EventDraft,
+    FactualSegmentBindingV1, Hash, Kind, PipelineAdmissionPortV1, PipelineAttemptIdV1,
+    PipelineIngressV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
     TickDependencyRecordV1, TimelineId, EVENT_TYPE_CONSENT_REVOKED_V1,
     HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
 };
@@ -407,6 +407,8 @@ pub struct FactualTickContextV1 {
     pub evidence_digest: Hash,
     /// The authority grant of the persisted admission fence.
     pub authority_grant: Hash,
+    /// The segment the Tick belongs to.
+    pub segment: FactualSegmentBindingV1,
 }
 
 /// The position part of a node coordinate, without the digest.
@@ -674,10 +676,12 @@ pub struct FactualTickDependenciesV1 {
     output_bindings: Vec<OutputNodeBindingV1>,
     event_nodes: Vec<EventNodeBindingV1>,
     fold: FactualFoldBindingV1,
+    segment: FactualSegmentBindingV1,
 }
 
 impl FactualTickDependenciesV1 {
-    /// Gather an asserted Tick, its record, and the three binding lists.
+    /// Gather an asserted Tick, its record, the three binding lists, and the
+    /// segment the Tick belongs to.
     ///
     /// Nothing is checked here: the store checks the declaration inside the
     /// commit transaction, and [`assemble_factual_tick`] builds a consistent
@@ -689,6 +693,7 @@ impl FactualTickDependenciesV1 {
         output_bindings: Vec<OutputNodeBindingV1>,
         event_nodes: Vec<EventNodeBindingV1>,
         fold: FactualFoldBindingV1,
+        segment: FactualSegmentBindingV1,
     ) -> Self {
         Self {
             tick,
@@ -696,6 +701,7 @@ impl FactualTickDependenciesV1 {
             output_bindings,
             event_nodes,
             fold,
+            segment,
         }
     }
 
@@ -729,6 +735,12 @@ impl FactualTickDependenciesV1 {
         &self.fold
     }
 
+    /// The segment the Tick declares it belongs to.
+    #[must_use]
+    pub const fn segment(&self) -> FactualSegmentBindingV1 {
+        self.segment
+    }
+
     /// Return the digest the admission basis binds.
     #[must_use]
     pub fn digest(&self) -> Hash {
@@ -747,6 +759,8 @@ impl FactualTickDependenciesV1 {
         }
         update_indexes(&mut hasher, &self.fold.checkpoints);
         update_indexes(&mut hasher, &self.fold.history);
+        hasher.update(&self.segment.index.to_be_bytes());
+        hasher.update(self.segment.opening_frontier_digest.as_bytes());
         finish(&hasher)
     }
 }
@@ -1710,7 +1724,14 @@ impl<'a> FactualAssembly<'a> {
         )
         .map_err(FactualDependencyErrorV1::from)
         .map(|record| {
-            FactualTickDependenciesV1::new(tick, record, output_bindings, event_nodes, fold)
+            FactualTickDependenciesV1::new(
+                tick,
+                record,
+                output_bindings,
+                event_nodes,
+                fold,
+                self.context.segment,
+            )
         })
     }
 
@@ -2392,7 +2413,9 @@ pub trait FactualPrefixReadPortV1 {
     /// Locate the cut a Fork at `seq` makes in the Timeline's factual Ticks.
     ///
     /// # Errors
-    /// Returns the store's error.
+    /// Returns `ArtifactUnavailable` for a Timeline a community profile binds,
+    /// from whose cuts no counterfactual work is served, and the store's
+    /// error.
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError>;
 
     /// Resolve committed Events to their recorded nodes, one entry per `seq`.
@@ -2426,7 +2449,9 @@ pub trait FactualPrefixReadPortV1 {
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError>;
 
-    /// Return the row counts of the Timeline's own recorded set.
+    /// Return the recorded counts the Timeline's next Tick is taken against:
+    /// its open segment's, or, on a Timeline a community profile binds, those
+    /// of every segment and of the inherited prefix.
     ///
     /// # Errors
     /// Returns the store's error.
