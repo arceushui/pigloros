@@ -11,8 +11,11 @@ use crate::executor::counterfactual::{
     commit::{ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE},
     host::{open_requests_timeline, scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     records::{
-        ConsentRefsV1, CounterfactualKindV1, EventRefV1, FailureV1, ForkContentV1, ForkRequestV1,
-        InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
+        replicate_ensemble_id, ConsentRefsV1, CounterfactualKindV1, EnsembleRefV1,
+        EnsembleResultRecordV1, EventRefV1, FailureV1, ForkContentV1, ForkRequestV1,
+        InterventionRequestV1, MeasuresOutcomeV1, MemberLabelsV1, MemberStateV1, ParentCutV1,
+        PeopleAfterCutV1, ReplayTierV1, RequestedClaimV1, ResultConditionV1, ResultMemberV1,
+        RoomRevisionRefV1,
     },
 };
 use crate::host_timelines::actor_results_root;
@@ -215,6 +218,8 @@ impl Fixture {
                 retryable: false,
             }),
             fork_provenance: None,
+            labels: MemberLabelsV1::RECOMPUTED,
+            ensemble: None,
         }
     }
 
@@ -564,4 +569,153 @@ fn only_a_content_refusal_that_may_pass_is_returned() {
     for (loaded, expected) in cases {
         assert_eq!(content_answer(loaded), expected);
     }
+}
+
+#[test]
+fn a_member_of_an_ensemble_is_stored_with_its_place() {
+    let mut fixture = Fixture::new();
+    fixture.record.kind = CounterfactualKindV1::Ensemble;
+    fixture.record.member_count = 2;
+    let result = fixture.result(1);
+    assert_eq!(fixture.append(&result, ROOMY), Ok(true));
+    let placed = MemberResultV1 {
+        ensemble: Some(EnsembleRefV1 {
+            replicate_ensemble_id: replicate_ensemble_id(entity().inner()),
+            condition_index: 1,
+            replicate_index: 0,
+        }),
+        ..result
+    };
+    assert_eq!(fixture.results(), Ok(vec![placed]));
+}
+
+/// A result of two completed members of `claim` without measures.
+fn ensemble_record(claim: Ulid) -> EnsembleResultRecordV1 {
+    let condition = |condition_index| ResultConditionV1 {
+        condition_index,
+        label: "base".to_owned(),
+        condition: crate::executor::counterfactual::records::ConditionV1::Ordinary,
+        common_random_numbers: true,
+        provider_change: None,
+        complete_members: 1,
+        excluded_members: 0,
+        exclusion_rate_differs_from_control: false,
+        mixed_models: false,
+        measures: Vec::new(),
+    };
+    let member = |ordinal| ResultMemberV1 {
+        ordinal,
+        condition_index: ordinal,
+        replicate_index: 0,
+        counterfactual_claim: MemberLabelsV1::RECOMPUTED.counterfactual_claim,
+        control_check: false,
+        state: MemberStateV1::Complete,
+        reached_tick: Some(10),
+        failure: None,
+        stop_reason: None,
+        cfr1_digest: Some([0x5a; 32]),
+        model_set: Vec::new(),
+        horizon_bound_ticks: None,
+        values: Vec::new(),
+    };
+    EnsembleResultRecordV1 {
+        claim_event_id: claim,
+        tier: ReplayTierV1::Strict,
+        control_check_recorded: false,
+        people_after_cut: PeopleAfterCutV1::Absent,
+        people_withheld: None,
+        control_check: None,
+        served_models: Vec::new(),
+        measures: Vec::new(),
+        measures_outcome: MeasuresOutcomeV1::Complete,
+        conditions: vec![condition(0), condition(1)],
+        members: vec![member(0), member(1)],
+    }
+}
+
+fn append_ensemble(
+    fixture: &mut Fixture,
+    record: &EnsembleResultRecordV1,
+    max: u64,
+) -> Result<(), WriteRefusalV1> {
+    let claim = ClaimRefV1 {
+        claim_event_id: fixture.claim,
+        entity: entity(),
+        record: &fixture.record,
+    };
+    append_ensemble_result(&mut fixture.host, claim, record, max)
+}
+
+fn stored_ensemble(
+    fixture: &mut Fixture,
+) -> Result<Option<EnsembleResultRecordV1>, WriteRefusalV1> {
+    let claim = ClaimRefV1 {
+        claim_event_id: fixture.claim,
+        entity: entity(),
+        record: &fixture.record,
+    };
+    read_ensemble_result_record(&mut fixture.host, claim)
+}
+
+#[test]
+fn an_ensemble_result_is_written_once_and_read_back() {
+    let mut fixture = Fixture::new();
+    assert_eq!(stored_ensemble(&mut fixture), Ok(None));
+    let record = ensemble_record(fixture.claim);
+    assert_eq!(append_ensemble(&mut fixture, &record, ROOMY), Ok(()));
+    assert_eq!(stored_ensemble(&mut fixture), Ok(Some(record.clone())));
+    let events = fixture.root_events();
+    let written = must(events.last().ok_or("no result Event"));
+    assert_eq!(
+        written.event_type.as_str(),
+        "gateway.counterfactual.ensemble-result.v1"
+    );
+    assert_eq!(written.causation_id, Some(fixture.cause()));
+    let mut other = record.clone();
+    other.tier = ReplayTierV1::Recorded;
+    assert_eq!(append_ensemble(&mut fixture, &other, ROOMY), Ok(()));
+    assert_eq!(fixture.root_events().len(), events.len());
+}
+
+#[test]
+fn an_ensemble_result_that_is_not_the_claims_own_is_corrupt() {
+    let refused = Err(WriteRefusalV1::Refused);
+    let mut full = Fixture::new();
+    let record = ensemble_record(full.claim);
+    assert_eq!(
+        append_ensemble(&mut full, &record, 1),
+        Err(WriteRefusalV1::Refused)
+    );
+    let elsewhere = EventId::from_ulid(Ulid::from(1_u128));
+    let stranger = EntityId::from_ulid(Ulid::from(1_u128));
+    for (by, cause, names_claim, payload_ok) in [
+        (stranger, None, true, true),
+        (entity(), Some(elsewhere), true, true),
+        (entity(), None, false, true),
+        (entity(), None, true, false),
+    ] {
+        let mut fixture = Fixture::new();
+        let claim = if names_claim {
+            fixture.claim
+        } else {
+            Ulid::from(1_u128)
+        };
+        let payload = if payload_ok {
+            must(ensemble_record(claim).to_payload())
+        } else {
+            vec![0xff]
+        };
+        let cause = cause.unwrap_or_else(|| fixture.cause());
+        let event = (by, ENSEMBLE_RESULT_EVENT_TYPE, payload);
+        append_event(&mut fixture.host, root(), event, Some(cause));
+        assert_eq!(stored_ensemble(&mut fixture).map(drop), refused);
+    }
+    let mut twice = Fixture::new();
+    let payload = must(ensemble_record(twice.claim).to_payload());
+    let cause = twice.cause();
+    for _ in 0..2 {
+        let event = (entity(), ENSEMBLE_RESULT_EVENT_TYPE, payload.clone());
+        append_event(&mut twice.host, root(), event, Some(cause));
+    }
+    assert_eq!(stored_ensemble(&mut twice).map(drop), refused);
 }

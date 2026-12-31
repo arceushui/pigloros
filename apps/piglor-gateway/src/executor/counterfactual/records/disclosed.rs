@@ -9,8 +9,9 @@
 use pos_runtime::community_plugin_host::cbor;
 
 use super::{
-    put_digest, put_header, put_opt, put_uint, put_ulid, EnsembleContentV1, ForkContentV1,
-    ForkProvenanceV1, MemberResultV1, Named, RequestedClaimV1, Wire,
+    put_digest, put_header, put_header_version, put_member_labels, put_opt, put_uint, put_ulid,
+    EnsembleContentV1, ForkContentV1, ForkProvenanceV1, MemberResultV1, Named, RequestedClaimV1,
+    Wire,
 };
 
 /// The items both disclosed request content records keep, after the request.
@@ -47,7 +48,7 @@ impl EnsembleContentV1 {
     #[must_use]
     pub fn disclosed_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        put_header(&mut out, "ERD1", 6);
+        put_header_version(&mut out, "ERD1", 2, 6);
         self.request.write(&mut out);
         put_content_tail(
             &mut out,
@@ -74,7 +75,7 @@ impl MemberResultV1 {
     #[must_use]
     pub fn disclosed_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        put_header(&mut out, "CMD1", 10);
+        put_header_version(&mut out, "CMD1", 2, 15);
         put_ulid(&mut out, &self.claim_event_id);
         put_uint(&mut out, u64::from(self.member));
         cbor::text(&mut out, self.state.name());
@@ -97,6 +98,10 @@ impl MemberResultV1 {
             self.fork_provenance.as_ref(),
             put_disclosed_provenance,
         );
+        put_member_labels(&mut out, self.labels);
+        put_opt(&mut out, self.ensemble.as_ref(), |out, ensemble| {
+            ensemble.write(out);
+        });
         out
     }
 }

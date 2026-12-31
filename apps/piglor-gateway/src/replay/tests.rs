@@ -9,8 +9,8 @@ use pos_conformance::{
 };
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, EventId,
-    ExportSealErasureHostV1, Seq, TimelineId,
+    CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, Event, EventDraft, EventId,
+    ExportSealErasureHostV1, Kind, Seq, TimelineId,
 };
 use pos_runtime::{
     decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReadBudgetV1,
@@ -29,9 +29,9 @@ use crate::{
         counterfactual::{
             claim_records::RESULT_EVENT_TYPE,
             claim_run::{ClaimOutcomeV1, WriteRefusalV1},
-            host::scan_requests,
+            host::{append_terminal_marker, scan_requests},
             quota::{CounterfactualQuotaV1, QuotaLimitsV1},
-            read_models::CounterfactualReadErrorV1,
+            read_models::{replay::ReplayStateViewV1, CounterfactualReadErrorV1},
             rebuild::HostClassificationV1,
             records::{
                 replay::{ReplayOutcomeV1, ReplayResultRecordV1},
@@ -45,7 +45,7 @@ use crate::{
                 StoredReplayV1,
             },
             timelines::CounterfactualTimelinesV1,
-            worker::ClaimEndV1,
+            worker::{terminal_marker, ClaimEndV1},
         },
         subject_export::{
             commit_subject_export, is_erased_history, is_export_results_root,
@@ -327,6 +327,14 @@ impl Lab {
         };
         read_replay(&mut self.host, query)
     }
+
+    /// Mark the claim `id` with the end its last `step` gives, as the worker
+    /// does next.
+    fn mark_step(&mut self, id: Ulid, step: &ReplayStepV1) {
+        let end = step_end(step).ok().ok_or("no end").must();
+        let marker = terminal_marker(id, end);
+        append_terminal_marker(&mut self.host, &marker, 64).must();
+    }
 }
 
 /// The outcome of the `VRR1` a step recorded, or its failure code.
@@ -354,7 +362,13 @@ fn a_replay_is_created_run_and_read_on_both_stores() {
         // A claim with a result keeps it.
         assert_eq!(run_replay(&mut lab.host, &run), step);
         assert_eq!(give_up_replay(&mut lab.host, &run), step);
+        // A stored result is not reported before the claim's marker.
+        let unmarked = lab.view(id).must();
+        assert_eq!(unmarked.state, ReplayStateViewV1::Admitted);
+        assert_eq!(unmarked.generation, 1);
+        lab.mark_step(id, &step);
         let view = lab.view(id).must();
+        assert!(matches!(view.state, ReplayStateViewV1::Complete(_)));
         assert_eq!((view.generation, view.replay_claim.as_str()), (2, "exact"));
     }
 }
@@ -401,6 +415,34 @@ fn a_result_the_claim_did_not_cause_is_damage_on_both_stores() {
             record.to_payload().must(),
         );
         assert_eq!(run_replay(&mut lab.host, &run), ReplayStepV1::Corrupt);
+        assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
+    }
+}
+
+/// A result whose `VRR1` does not decode is corrupt, also before the claim's
+/// marker.
+#[test]
+fn an_unmarked_undecodable_verification_result_is_damage_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let id = lab.admitted();
+        let run = lab.run_of(id);
+        let mut payload = vec![0x87];
+        payload.extend(text_item("RRS1"));
+        payload.push(0x01);
+        payload.extend(text_item(&run.replay.claim_event_id.to_string()));
+        payload.extend(text_item("complete"));
+        payload.extend([0x41, 0x00, 0xf6, 0xf6]);
+        let mut draft = EventDraft::new(
+            run.replay.entity,
+            Kind::new(RESULT_EVENT_TYPE),
+            CanonicalBytes::from_vec(payload),
+        );
+        draft.causation_id = Some(EventId::from_ulid(run.replay.claim_event_id));
+        let root = TimelineId::from_ulid(run.replay.claim.request_content_ref.timeline_id);
+        let appended = lab.host.command_sender().must().append(root, &[draft]);
+        assert_eq!(appended.must().len(), 1);
         assert_eq!(lab.view(id), Err(CounterfactualReadErrorV1::Corrupt));
     }
 }
@@ -491,7 +533,9 @@ fn only_the_acting_subjects_erasure_is_deleted_on_both_stores() {
         let id = lab.admitted();
         let run = lab.run_of(id);
         lab.host.freeze_timeline_for_test(later);
-        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "input-changed");
+        let step = run_replay(&mut lab.host, &run);
+        assert_eq!(recorded(&step), "input-changed");
+        lab.mark_step(id, &step);
         assert_eq!(lab.view(id).must().generation, 2);
         let root = ResultsRootsV1::of_host(&mut lab.host)
             .must()
@@ -772,7 +816,9 @@ fn a_fork_chain_replays_verified_exact_with_its_claim_on_both_stores() {
                 request.minimum_replay_claim = claim;
                 let id = lab.admit_as(&key, request, release).must();
                 let run = lab.run_of(id);
-                assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+                let step = run_replay(&mut lab.host, &run);
+                assert_eq!(recorded(&step), "VerifiedExact");
+                lab.mark_step(id, &step);
                 assert_eq!(lab.view(id).must().replay_claim, claim.as_str());
             }
         }
@@ -856,6 +902,7 @@ fn the_history_digest_is_never_disclosed() {
         .iter()
         .map(|event| event.payload.as_slice().to_vec())
         .collect();
+    lab.mark_step(id, &step);
     disclosed.push(format!("{:?}", lab.view(id).must()).into_bytes());
     for index in 0..page.member_count {
         disclosed.push(member_bytes_of(&mut lab.host, lab.actor, export_id, index).must());
@@ -929,7 +976,9 @@ fn the_provenance_digest_of_a_replay_matches_a_hand_built_one_on_both_stores() {
             lab.view(id).must().provenance_digest,
             hand_built_provenance(&run, &request, None)
         );
-        assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+        let step = run_replay(&mut lab.host, &run);
+        assert_eq!(recorded(&step), "VerifiedExact");
+        lab.mark_step(id, &step);
         let root = ResultsRootsV1::of_host(&mut lab.host)
             .must()
             .current(lab.actor);

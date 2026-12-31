@@ -1174,15 +1174,18 @@ def create_fork(expect: dict, actor: bool = True, **extra) -> Exchange:
     return Exchange("loopback", "POST", path, expect, actor=actor, body=body, has_body=True)
 
 
-def create_ensemble(expect: dict, measures: int = 0, replicates: int | None = None) -> Exchange:
-    """`createEnsemble` on an unknown preview, naming the same measure `measures` times."""
+def create_ensemble(
+    expect: dict, measures: int = 0, replicates: int | None = None, field: str = "pos_x"
+) -> Exchange:
+    """`createEnsemble` on an unknown preview, naming the same measure of `field` `measures`
+    times."""
     conditions = [
         {"label": name, "condition": name, "interventions": [intervention(value)]}
         for name, value in (("ordinary", 250000), ("adversarial", -750000))
     ]
     if replicates is not None:
         conditions[0]["replicates"] = replicates
-    measure = {"state_schema_id": "world.body.v1", "entity_id": BODY, "field": "pos_x"}
+    measure = {"state_schema_id": "world.body.v1", "entity_id": BODY, "field": field}
     body = counterfactual_request(conditions=conditions, measures=[measure] * measures)
     path = f"{PREVIEWS_PATH}/{UNKNOWN_PREVIEW}/ensembles"
     return Exchange("loopback", "POST", path, expect, actor=True, body=body, has_body=True)
@@ -1750,6 +1753,60 @@ def keyed_member(label: str) -> dict:
     }
 
 
+def keyed_ensemble_result(conditions: tuple) -> dict:
+    """The result of the launch Ensemble: one run of each condition, no control and no
+    measures, and no model served, since the Forks recompute without one."""
+    return {
+        "availability": AVAILABLE,
+        "conditions": [
+            {
+                "common_random_numbers": True,
+                "complete_members": 1,
+                "condition": name,
+                "condition_index": index,
+                "excluded_members": 0,
+                "exclusion_rate_differs_from_control": False,
+                "label": label,
+                "measures": [],
+                "mixed_models": False,
+                "provider_change": None,
+            }
+            for index, (label, name, _) in enumerate(conditions)
+        ],
+        "control_check": None,
+        "control_check_recorded": False,
+        "execution_profile": INSTALLED,
+        "generation": 3,
+        "id": "{ensemble}",
+        "measures": [],
+        "measures_outcome": {"state": "complete"},
+        "members": [
+            {
+                "condition_index": index,
+                "control_check": False,
+                "counterfactual_claim": "profile-recomputation",
+                "failure": None,
+                "horizon_bound_ticks": None,
+                "measures": [],
+                "ordinal": index,
+                "reached_tick": 1 + KEYED_HORIZON,
+                "replicate_index": 0,
+                "served_models": [],
+                "state": "complete",
+                "stop_reason": None,
+            }
+            for index in range(len(conditions))
+        ],
+        "mode_profile": LOCAL_MODE_PROFILE,
+        "people_after_cut": "absent",
+        "people_withheld": None,
+        "preview_id": "{preview}",
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "schema_id": "urn:pigloros:gateway:v1:schema:ensemble-result",
+        "tier": "strict",
+    }
+
+
 def keyed_counterfactuals() -> list[Exchange]:
     """One Fork, then an ordinary and an adversarial Ensemble, each read until it completes."""
     bound = {"preview": "<hash>", "request": "<hash>", "execution_profile": "{profile_digest}"}
@@ -1808,7 +1865,7 @@ def keyed_counterfactuals() -> list[Exchange]:
             "loopback",
             "GET",
             "/v1/ensembles/{ensemble}/result",
-            problem(404, "not-found-or-unavailable", "/v1/ensembles/{ensemble_id}/result"),
+            observed(200, json_body(keyed_ensemble_result(conditions))),
             actor=True,
         ),
     ]
@@ -2531,11 +2588,13 @@ def downgrade_subcases() -> list[SubCase]:
         ),
         SubCase(
             "dgr.6",
-            "an Ensemble asking for measures or replicates is refused with no fallback",
+            "an Ensemble asking for an unmeasured quantity or replicates is refused with no fallback",
             "authorized-rooms",
             [
                 create_ensemble(
-                    problem(422, "admission-rejected", ENSEMBLES_INSTANCE), measures=1
+                    problem(422, "admission-rejected", ENSEMBLES_INSTANCE),
+                    measures=1,
+                    field="mood",
                 ),
                 create_ensemble(
                     problem(422, "admission-rejected", ENSEMBLES_INSTANCE), replicates=1
@@ -3014,7 +3073,7 @@ MASKED_DIGESTS = (
     ("urn:pigloros:gateway:v1:schema:option-spec-revision", "provenance", "digest"),
     *(
         (f"urn:pigloros:gateway:v1:schema:{schema}", "provenance", "digest")
-        for schema in ("decision-preview", "fork", "ensemble")
+        for schema in ("decision-preview", "fork", "ensemble", "ensemble-result")
     ),
     *(
         ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", field_name)

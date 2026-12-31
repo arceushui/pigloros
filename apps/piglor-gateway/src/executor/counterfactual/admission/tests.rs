@@ -151,6 +151,7 @@ pub fn ensemble_of(
         horizon_ticks: 10,
         profile_id: "deterministic-local-v1".to_owned(),
         forks,
+        measures: Vec::new(),
     })
 }
 

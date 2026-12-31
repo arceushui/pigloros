@@ -115,12 +115,13 @@ fn stored_member(content: &StoredContentV1, member: u8) -> Option<StoredMemberV1
             interventions: &fork.request.interventions,
         }),
         StoredContentV1::Ensemble(ensemble) => ensemble
-            .plan_digests
+            .plan
+            .members
             .get(usize::from(member))
             .zip(ensemble.request.forks.get(usize::from(member)))
-            .map(|(plan_digest, fork)| StoredMemberV1 {
+            .map(|(planned, fork)| StoredMemberV1 {
                 request_digest: ensemble.request_digest,
-                plan_digest: *plan_digest,
+                plan_digest: planned.plan_digest,
                 consent_epoch: ensemble.consent_epoch,
                 consent_decision_digest: ensemble.consent_decision_digest,
                 replay_claim: ensemble.replay_claim,

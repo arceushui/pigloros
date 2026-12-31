@@ -191,6 +191,10 @@ struct Store {
     stops: VecDeque<Result<Option<ConsentStopV1>, WriteRefusalV1>>,
     held: BTreeMap<u8, HeldMemberV1>,
     unheld: VecDeque<WriteRefusalV1>,
+    seals: VecDeque<ResultStepV1>,
+    /// The times the Ensemble result was asked for, and the results and
+    /// markers written before each.
+    sealed: Vec<(usize, usize)>,
     results: Vec<MemberResultV1>,
     markers: Vec<TerminalMarkerV1>,
     ran: Vec<u8>,
@@ -221,6 +225,11 @@ impl ClaimStorePortsV1 for Store {
         let answer = self.appends.pop_front().unwrap_or(Ok(()));
         self.results.extend(answer.is_ok().then(|| result.clone()));
         answer
+    }
+
+    async fn write_ensemble_result(&mut self) -> ResultStepV1 {
+        self.sealed.push((self.results.len(), self.markers.len()));
+        self.seals.pop_front().unwrap_or(ResultStepV1::Written)
     }
 
     async fn append_marker(&mut self, marker: &TerminalMarkerV1) -> Result<(), WriteRefusalV1> {
@@ -1048,4 +1057,60 @@ fn the_claim_futures_are_send_for_any_ports() {
     let mut store = Store::default();
     let mut pauses = Pauses::default();
     generic_claims_are_send(&mut dispatcher(), &mut store, &mut pauses);
+}
+
+fn sealing(step: ResultStepV1) -> Store {
+    Store {
+        seals: VecDeque::from([step]),
+        ..Store::default()
+    }
+}
+
+#[tokio::test]
+async fn an_ensemble_result_follows_the_member_results_and_precedes_the_marker() {
+    let mut ensemble = Store::default();
+    assert_eq!(run(&mut ensemble, 2).await.0, ClaimOutcomeV1::Marked);
+    assert_eq!(ensemble.sealed, [(2, 0)]);
+    assert_eq!(ensemble.markers.len(), 1);
+
+    let mut fork = Store::default();
+    assert_eq!(run(&mut fork, 1).await.0, ClaimOutcomeV1::Marked);
+    assert!(fork.sealed.is_empty());
+}
+
+#[tokio::test]
+async fn a_result_step_that_stops_leaves_the_marker_unwritten() {
+    for (step, expected) in [
+        (ResultStepV1::Unwritten, ClaimOutcomeV1::Unwritten),
+        (ResultStepV1::Stale, ClaimOutcomeV1::StaleStopped),
+        (ResultStepV1::Held, ClaimOutcomeV1::PoisonedStopped),
+    ] {
+        let mut store = sealing(step);
+        assert_eq!(run(&mut store, 2).await.0, expected);
+        assert!(store.markers.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_erased_actor_root_at_the_result_step_writes_the_marker_only() {
+    let mut store = sealing(ResultStepV1::ActorErased);
+    assert_eq!(run(&mut store, 2).await.0, ClaimOutcomeV1::Marked);
+    let expected = marker(MemberStateV1::Failed, Some("input-deleted"));
+    assert_eq!(store.markers, [expected]);
+}
+
+#[tokio::test]
+async fn a_closed_composition_waits_for_the_result_of_a_completed_member() {
+    let mut waiting = holding([written_complete(0), written(1, "revoked")]);
+    assert_eq!(close(&mut waiting, 2).await.0, ClaimOutcomeV1::Waiting);
+    assert!(waiting.sealed.is_empty());
+    assert!(waiting.markers.is_empty());
+
+    let mut ended = holding([written(0, "revoked"), written(1, "revoked")]);
+    assert_eq!(close(&mut ended, 2).await.0, ClaimOutcomeV1::Marked);
+    assert_eq!(ended.sealed.len(), 1);
+
+    let mut fork = holding([written_complete(0)]);
+    assert_eq!(close(&mut fork, 1).await.0, ClaimOutcomeV1::Marked);
+    assert!(fork.sealed.is_empty());
 }
