@@ -1765,6 +1765,8 @@ fn a_plan_record_is_bounded() {
     assert!(refusal(&wrong_control).is_some());
     let wrong_member = edited(plan_record(), |plan| plan.members[1].condition_index = 2);
     assert!(refusal(&wrong_member).is_some());
+    let past_replicate = edited(plan_record(), |plan| plan.members[1].replicate_index = 16);
+    assert!(refusal(&past_replicate).is_some());
     let one_member = edited(plan_record(), |plan| {
         plan.members.pop();
     });

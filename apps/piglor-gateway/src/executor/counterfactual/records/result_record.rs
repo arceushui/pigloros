@@ -323,7 +323,7 @@ impl Reader<'_> {
     fn model_set(&mut self) -> Vec<u8> {
         let count = self.array_in(0, u64::from(MAX_MEMBERS));
         let indices: Vec<u8> =
-            std::iter::repeat_with(|| small(self.uint_in(0, MAX_SERVED_MODELS - 1)))
+            std::iter::repeat_with(|| small(self.uint_in(0, u64::from(u8::MAX))))
                 .take(count)
                 .collect();
         self.require(indices.windows(2).all(|pair| pair[0] < pair[1]));

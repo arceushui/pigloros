@@ -303,7 +303,7 @@ fn every_item_round_trips() {
 
 #[test]
 fn items_that_disagree_are_refused() {
-    let edits: [fn(&mut EnsembleResultRecordV1); 9] = [
+    let edits: [fn(&mut EnsembleResultRecordV1); 10] = [
         |record| record.people_after_cut = PeopleAfterCutV1::HeldFixed,
         |record| {
             record.people_withheld = Some(PeopleWithheldV1 {
@@ -312,6 +312,7 @@ fn items_that_disagree_are_refused() {
             });
         },
         |record| record.served_models = vec!["b".to_owned(), "a".to_owned()],
+        |record| record.served_models = vec!["a".to_owned(), "a".to_owned()],
         |record| record.members[0].values.clear(),
         |record| record.measures_outcome = MeasuresOutcomeV1::Failed("x".to_owned()),
         |record| record.members[0].state = MemberStateV1::Failed,
@@ -321,6 +322,20 @@ fn items_that_disagree_are_refused() {
     ];
     for edit in edits {
         assert!(!round_trips(&edited(measured(), edit)));
+    }
+}
+
+#[test]
+fn an_index_reaches_the_last_member_and_no_further() {
+    let edits: [fn(&mut EnsembleResultRecordV1, u8); 2] = [
+        |record, index| record.members[0].condition_index = index,
+        |record, index| record.members[0].replicate_index = index,
+    ];
+    for edit in edits {
+        let last = edited(measured(), |record| edit(record, MAX_MEMBERS - 1));
+        assert!(round_trips(&last));
+        let past = edited(measured(), |record| edit(record, MAX_MEMBERS));
+        assert!(!round_trips(&past));
     }
 }
 
