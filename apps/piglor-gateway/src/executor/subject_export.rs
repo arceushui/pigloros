@@ -96,7 +96,6 @@ pub(crate) mod probe {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod measure;
 
 #[cfg(target_os = "linux")]

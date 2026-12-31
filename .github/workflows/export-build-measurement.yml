@@ -37,7 +37,7 @@ jobs:
         with:
           shared-key: export-build-measurement
           save-if: ${{ matrix.suite == 'cut' }}
-          cache-on-failure: 'true'
+          cache-on-failure: true
       - name: Build the release test binary
         run: cargo test --release --locked -p piglor-gateway --all-features --lib --no-run
       - name: Measure
