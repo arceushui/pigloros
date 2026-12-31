@@ -1,19 +1,21 @@
 //! The offline Subject Export check through its public function and binary.
 //!
 //! `vectors/subject_export/saved_export.json` comes from the independent
-//! Python encoder beside it: one export that passes and one variant for each
-//! rule.
+//! Python encoder beside it: one volume that passes, one variant for each rule
+//! of a volume and the volumes of each series rule.
 
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use ciborium::value::Value;
 use ed25519_dalek::{Signer, SigningKey};
 use pos_reference::subject_export::{
-    verify_saved_subject_export, SubjectExportCheckError as Failure, SubjectExportRecord,
-    SubjectExportReport, SubjectExportResult, TrustedExportKey,
+    verify_saved_subject_export, verify_saved_subject_export_series,
+    SubjectExportCheckError as Failure, SubjectExportRecord, SubjectExportReport,
+    SubjectExportResult, SubjectExportSeriesGap, SubjectExportSeriesVerdict, TrustedExportKey,
 };
 use tempfile::TempDir;
 
@@ -96,7 +98,7 @@ impl Saved {
 
     /// Sign member 0 as it is now.
     fn sign(&mut self) -> TestResult {
-        let manifest = digest(b"PiglorOS.GatewayExportManifest.v2\0", &self.member(0)?);
+        let manifest = digest(b"PiglorOS.GatewayExportManifest.v3\0", &self.member(0)?);
         let message = [
             &b"pigloros/role-signature/v1"[..],
             &14_u32.to_be_bytes(),
@@ -126,7 +128,7 @@ impl Saved {
     /// Change one field of one manifest row.
     fn edit_row(&mut self, row: usize, field: usize, value: Value) -> TestResult<&mut Self> {
         self.edit_manifest(|manifest| {
-            items(&mut items(&mut manifest[8])?[row])?[field] = value;
+            items(&mut items(&mut manifest[13])?[row])?[field] = value;
             Ok(())
         })
     }
@@ -199,6 +201,8 @@ fn report(records: bool, not_saved: &[u64]) -> SubjectExportReport {
         Vec::new()
     };
     SubjectExportReport {
+        volume: 1,
+        whole: true,
         replay_claim: 3,
         without_bytes: vec![3],
         not_saved: not_saved.to_vec(),
@@ -207,6 +211,7 @@ fn report(records: bool, not_saved: &[u64]) -> SubjectExportReport {
 }
 
 const SUMMARY: &str = "signature: verified
+volume: 1, the whole series
 results not re-computed
 replay claim: unverifiable-artifacts-missing
 members without bytes: [3]
@@ -253,6 +258,15 @@ fn case_export(corpus: &serde_json::Value, case: &serde_json::Value) -> TestResu
     Ok(directory)
 }
 
+/// What the report says of each record, as the encoder writes it.
+fn results(report: &SubjectExportReport) -> Vec<serde_json::Value> {
+    report
+        .records
+        .iter()
+        .map(|record| format!("{:?}", record.result).into())
+        .collect()
+}
+
 #[test]
 fn every_case_of_the_encoder_has_its_outcome() -> TestResult {
     let corpus: serde_json::Value = serde_json::from_str(CORPUS)?;
@@ -261,9 +275,11 @@ fn every_case_of_the_encoder_has_its_outcome() -> TestResult {
         let line = line.map_or_else(key_line, Ok)?;
         let key = TrustedExportKey::parse(&line).ok_or("key line")?;
         let directory = case_export(&corpus, case)?;
-        let outcome = verify_saved_subject_export(directory.path(), &key)
-            .err()
-            .map(|error| format!("{error:?}"));
+        let checked = verify_saved_subject_export(directory.path(), &key);
+        if let (Ok(report), Some(expected)) = (&checked, case["results"].as_array()) {
+            assert_eq!(results(report), *expected, "{}", case["name"]);
+        }
+        let outcome = checked.err().map(|error| format!("{error:?}"));
         assert_eq!(
             outcome.as_deref(),
             case["error"].as_str(),
@@ -430,11 +446,11 @@ fn a_signature_of_another_key_identity_or_digest_fails() -> TestResult {
 #[test]
 fn an_inconsistent_manifest_fails() -> TestResult {
     let header = [
-        (0, Value::Text("EXM1".into())),
+        (0, Value::Text("EXM2".into())),
         (1, uint(2)),
         (2, Value::Bytes(vec![0x51; 15])),
         (3, Value::Text("principal".into())),
-        (7, uint(2)),
+        (12, uint(2)),
     ];
     for (field, value) in header {
         let mut saved = Saved::load()?;
@@ -478,7 +494,7 @@ fn an_inconsistent_manifest_fails() -> TestResult {
 fn the_replay_records_row_is_the_last_and_names_this_export() -> TestResult {
     let mut moved = Saved::load()?;
     moved.edit_manifest(|manifest| {
-        items(&mut manifest[8])?.swap(RECORDS_ROW - 1, RECORDS_ROW);
+        items(&mut manifest[13])?.swap(RECORDS_ROW - 1, RECORDS_ROW);
         Ok(())
     })?;
     assert_eq!(moved.check()?, Err(Failure::Manifest));
@@ -494,7 +510,7 @@ fn the_replay_records_row_is_the_last_and_names_this_export() -> TestResult {
     let mut unsealed = Saved::load()?;
     unsealed.members.pop();
     unsealed.edit_manifest(|manifest| {
-        items(&mut manifest[8])?.pop();
+        items(&mut manifest[13])?.pop();
         Ok(())
     })?;
     assert_eq!(unsealed.check()?, Err(Failure::Manifest));
@@ -507,7 +523,7 @@ fn the_replay_records_row_is_the_last_and_names_this_export() -> TestResult {
 
 /// A frozen Timeline row, with the `ref` of its Timeline.
 fn frozen_row(template: &Value, number: u128) -> TestResult<Value> {
-    let source_key = Value::Array(vec![Value::Bytes(number.to_be_bytes().to_vec())]);
+    let source_key = Value::Array(vec![Value::Bytes(number.to_be_bytes().to_vec()), uint(1)]);
     let listed = encode(&Value::Array(vec![uint(1), source_key.clone()]))?;
     let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &listed);
     let mut row = template.clone();
@@ -518,17 +534,17 @@ fn frozen_row(template: &Value, number: u128) -> TestResult<Value> {
 }
 
 #[test]
-fn a_manifest_holds_at_most_1023_rows() -> TestResult {
-    for (count, passes) in [(0_u128, true), (1_023, true), (1_024, false)] {
+fn a_manifest_holds_at_most_1022_data_rows() -> TestResult {
+    for (count, passes) in [(0_u128, true), (1_022, true), (1_023, false)] {
         let mut saved = Saved::load()?;
         saved.members.truncate(1);
         saved.edit_manifest(|manifest| {
-            let frozen = items(&mut manifest[8])?[2].clone();
+            let frozen = items(&mut manifest[13])?[2].clone();
             let rows = (0..count)
                 .map(|number| frozen_row(&frozen, number))
                 .collect::<TestResult<_>>()?;
-            manifest[7] = uint(if count == 0 { 0 } else { 3 });
-            manifest[8] = Value::Array(rows);
+            manifest[12] = uint(if count == 0 { 0 } else { 3 });
+            manifest[13] = Value::Array(rows);
             Ok(())
         })?;
         assert_eq!(saved.check()?.is_ok(), passes, "{count}");
@@ -756,30 +772,205 @@ fn gateway_export(names: &[Option<&str>]) -> TestResult<Saved> {
 
 #[test]
 fn the_gateway_frozen_manifests_and_members_match() -> TestResult {
-    let mut members = gateway_export(&[
-        Some("exm2-members"),
-        Some("exe2-root"),
-        Some("exe2-fork"),
+    let members = gateway_export(&[
+        Some("exm3-members"),
+        Some("exe3-root"),
+        Some("exe3-root-part2"),
+        Some("exe3-fork"),
+        None,
+        Some("exr1-present"),
+        None,
+    ])?;
+    let passed = members.check()??;
+    assert_eq!(passed.without_bytes, [4]);
+    assert_eq!(passed.not_saved, [6]);
+
+    let mut sealed = gateway_export(&[
+        Some("exm3-sealed-members"),
+        Some("exe3-root"),
+        Some("exe3-root-part2"),
+        Some("exe3-fork"),
         None,
         Some("exr1-present"),
         Some("exr1-erased"),
         None,
     ])?;
-    let passed = members.check()??;
-    assert_eq!(passed.without_bytes, [3]);
-    assert_eq!(passed.not_saved, [6]);
+    assert_eq!(sealed.check()??.not_saved, [7]);
     // The frozen `EXP1` holds placeholder records, not `ReproManifestV1`.
-    members.members[6] = Some(gateway_record("exp1-records")?);
-    assert_eq!(members.check()?, Err(Failure::ReplayRecords));
+    sealed.members[7] = Some(gateway_record("exp1-records")?);
+    assert_eq!(sealed.check()?, Err(Failure::ReplayRecords));
 
     let ensemble = gateway_export(&[
-        Some("exm2-ensemble"),
-        Some("exe2-root"),
+        Some("exm3-ensemble"),
+        Some("exe3-root"),
+        Some("exe3-root-part2"),
         Some("exr1-present"),
-        Some("exc1-root"),
+        Some("exc2-root"),
         None,
     ])?;
-    assert_eq!(ensemble.check()??.not_saved, [4]);
+    assert_eq!(ensemble.check()??.not_saved, [5]);
+
+    let second = gateway_export(&[
+        Some("exm3-volume2"),
+        Some("exe3-root-part2"),
+        Some("exe3-fork"),
+        None,
+        Some("exr1-present"),
+    ])?;
+    let passed = second.check()??;
+    assert_eq!((passed.volume, passed.whole), (2, false));
+    assert_eq!(passed.not_saved, Vec::<u64>::new());
+
+    assert!(gateway_export(&[Some("exm3-empty")])?.check()?.is_ok());
+    Ok(())
+}
+
+/// The saved volumes of one series case of the encoder.
+struct Series {
+    directories: Vec<TempDir>,
+    keys: Vec<String>,
+}
+
+impl Series {
+    fn load(name: &str) -> TestResult<Self> {
+        let corpus: serde_json::Value = serde_json::from_str(CORPUS)?;
+        let case = corpus["series"]
+            .as_array()
+            .ok_or("series")?
+            .iter()
+            .find(|case| case["name"] == name)
+            .ok_or("case")?;
+        Self::of(&corpus, case)
+    }
+
+    fn of(corpus: &serde_json::Value, case: &serde_json::Value) -> TestResult<Self> {
+        let directories = case["volumes"]
+            .as_array()
+            .ok_or("volumes")?
+            .iter()
+            .map(|volume| case_export(corpus, volume))
+            .collect::<TestResult<_>>()?;
+        let keys = case["keys"]
+            .as_array()
+            .ok_or("keys")?
+            .iter()
+            .map(|key| key.as_str().map(str::to_owned).ok_or_else(|| "key".into()))
+            .collect::<TestResult<_>>()?;
+        Ok(Self { directories, keys })
+    }
+
+    fn trusted(&self) -> TestResult<Vec<TrustedExportKey>> {
+        self.keys
+            .iter()
+            .map(|line| TrustedExportKey::parse(line).ok_or_else(|| "key line".into()))
+            .collect()
+    }
+
+    fn paths(&self) -> Vec<&Path> {
+        self.directories.iter().map(TempDir::path).collect()
+    }
+
+    /// The command's arguments for this series.
+    fn arguments(&self) -> Vec<&OsStr> {
+        let mut arguments = vec![OsStr::new("--series")];
+        arguments.extend(self.paths().into_iter().map(Path::as_os_str));
+        arguments.push("--trusted".as_ref());
+        arguments.extend(self.keys.iter().map(OsStr::new));
+        arguments
+    }
+}
+
+#[test]
+fn every_series_of_the_encoder_has_its_outcome() -> TestResult {
+    let corpus: serde_json::Value = serde_json::from_str(CORPUS)?;
+    for case in corpus["series"].as_array().ok_or("series")? {
+        let name = &case["name"];
+        let series = Series::of(&corpus, case)?;
+        match verify_saved_subject_export_series(&series.paths(), &series.trusted()?) {
+            Ok(report) => {
+                let verdict = format!("{:?}", report.verdict());
+                let gap = report.gap.map(|gap| format!("{gap:?}"));
+                assert_eq!(Some(verdict.as_str()), case["verdict"].as_str(), "{name}");
+                assert_eq!(gap.as_deref(), case["gap"].as_str(), "{name}");
+                assert_eq!(None, case["error"].as_str(), "{name}");
+                if let Some(expected) = case["results"].as_array() {
+                    let found: Vec<serde_json::Value> = report
+                        .volumes
+                        .iter()
+                        .map(|volume| results(volume).into())
+                        .collect();
+                    assert_eq!(found, *expected, "{name}");
+                }
+            }
+            Err(failed) => {
+                let found = format!("volume directory {}: {:?}", failed.directory, failed.error);
+                assert_eq!(Some(found.as_str()), case["error"].as_str(), "{name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_volume_at_all_is_not_a_complete_series() -> TestResult {
+    let report = verify_saved_subject_export_series(&[], &[trusted()?])?;
+    assert_eq!(report.gap, Some(SubjectExportSeriesGap::Volume(1)));
+    assert_eq!(report.verdict(), SubjectExportSeriesVerdict::NotComplete);
+    assert_eq!(report.summary(), "volume 1 is missing\nseries: not complete");
+    Ok(())
+}
+
+/// The lines of an empty or bodiless volume of a series.
+fn volume_lines(volume: u64, without_bytes: &str) -> String {
+    format!(
+        "signature: verified
+volume: {volume}, of a series
+results not re-computed
+replay claim: unverifiable-artifacts-missing
+members without bytes: {without_bytes}
+members not saved: []
+all members with bytes checked"
+    )
+}
+
+#[test]
+fn a_series_lists_its_members_without_bytes() -> TestResult {
+    let series = Series::load("a split Timeline frozen")?;
+    let report = verify_saved_subject_export_series(&series.paths(), &series.trusted()?)?;
+    let expected = format!(
+        "{}\n{}\nseries: complete, with members without bytes: \
+         volume 1 member 1, volume 2 member 1, volume 2 member 2",
+        volume_lines(1, "[1]"),
+        volume_lines(2, "[1, 2]")
+    );
+    assert_eq!(report.summary(), expected);
+    Ok(())
+}
+
+#[test]
+fn a_series_names_why_it_is_not_complete() -> TestResult {
+    for (name, gap) in [
+        ("the last volume missing", "volume 2 is missing"),
+        (
+            "link: another series",
+            "volume 2 does not link to the series: SeriesId",
+        ),
+        (
+            "a cut Timeline not carried on",
+            "the parts of a Timeline do not carry on into volume 2",
+        ),
+    ] {
+        let series = Series::load(name)?;
+        let report = verify_saved_subject_export_series(&series.paths(), &series.trusted()?)?;
+        let ending = format!("\n{gap}\nseries: not complete");
+        assert!(report.summary().ends_with(&ending), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_trusted_key_states_its_epoch() -> TestResult {
+    assert_eq!(trusted()?.epoch(), 1);
     Ok(())
 }
 
@@ -824,6 +1015,56 @@ fn the_command_reports_by_text_and_exit_code() -> TestResult {
         assert_eq!(code, Some(2));
         assert!(text.starts_with("usage: "));
     }
+    Ok(())
+}
+
+#[test]
+fn the_command_checks_a_series() -> TestResult {
+    let complete = Series::load("two key epochs")?;
+    let (code, text) = run(&complete.arguments())?;
+    assert_eq!(code, Some(0));
+    assert!(text.ends_with("\nseries: complete\n"));
+
+    let frozen = Series::load("a split Timeline frozen")?;
+    assert_eq!(run(&frozen.arguments())?.0, Some(0));
+
+    let partial = Series::load("a member not saved")?;
+    let (code, text) = run(&partial.arguments())?;
+    assert_eq!(code, Some(3));
+    assert!(text.ends_with("\nseries: not complete\n"));
+
+    let failed = Series::load("a key epoch without its key")?;
+    assert_eq!(
+        run(&failed.arguments())?,
+        (
+            Some(1),
+            "check failed: volume directory 1: the signature is not of the trusted key\n"
+                .to_owned()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_series_command_needs_volumes_and_one_key_per_epoch() -> TestResult {
+    let line = key_line()?;
+    let directory = Saved::load()?.write()?;
+    let volume = directory.path().as_os_str();
+    let (series, trusted) = (OsStr::new("--series"), OsStr::new("--trusted"));
+    let key = OsStr::new(&line);
+    for arguments in [
+        &[series][..],
+        &[series, volume][..],
+        &[series, volume, trusted][..],
+        &[series, trusted, key][..],
+        &[series, volume, trusted, volume][..],
+        &[series, volume, trusted, key, key][..],
+    ] {
+        let (code, text) = run(arguments)?;
+        assert_eq!(code, Some(2), "{arguments:?}");
+        assert!(text.starts_with("usage: "));
+    }
+    assert_eq!(run(&[series, volume, trusted, key])?.0, Some(0));
     Ok(())
 }
 
