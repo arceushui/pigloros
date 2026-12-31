@@ -324,16 +324,14 @@ fn restore_quota(
                 entity: event.entity,
                 record,
             };
-            if has_ensemble_result(host, claim) {
-                written.push(claim_event_id);
-            }
+            written.extend(has_ensemble_result(host, claim).then_some(claim_event_id));
             ended_members(host, claim)
         });
         Ok::<_, Infallible>(ended.unwrap_or_default())
     });
-    for claim_event_id in written {
-        quota.result_written(claim_event_id);
-    }
+    written
+        .into_iter()
+        .for_each(|claim_event_id| quota.result_written(claim_event_id));
 }
 
 /// Whether the claim wrote its Ensemble result; not when it does not read, so

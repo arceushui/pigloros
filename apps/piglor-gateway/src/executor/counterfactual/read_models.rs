@@ -33,8 +33,9 @@ use super::{
     host::{scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     records::{
         is_replay_claim, put_digest, put_opt, put_ulid, ClaimRecordV1, ConditionV1,
-        CounterfactualKindV1, EnsembleResultRecordV1, FailureV1, MemberResultV1, MemberStateV1,
-        ParentCutV1, RequestedClaimV1, RoomRevisionRefV1, TerminalMarkerV1,
+        CounterfactualKindV1, EnsembleRequestV1, EnsembleResultRecordV1, FailureV1,
+        MemberResultV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
+        TerminalMarkerV1,
     },
     timelines::CounterfactualTimelinesV1,
     worker::ensemble_state,
@@ -462,6 +463,23 @@ fn asks_as_claimed(
         && claim.profile_id == profile_id
 }
 
+/// Whether an Ensemble request has its stored digest and asks what its claim
+/// says.
+fn ensemble_asks_as_claimed(
+    claim: &ClaimRecordV1,
+    request: &EnsembleRequestV1,
+    stored: [u8; 32],
+) -> bool {
+    request.request_digest() == Ok(stored)
+        && asks_as_claimed(
+            claim,
+            request.preview_id,
+            &request.parent_cut,
+            request.horizon_ticks,
+            &request.profile_id,
+        )
+}
+
 /// Whether an Ensemble's members declare the adversarial condition it needs.
 fn declares_adversarial(members: &[ContentMemberV1]) -> bool {
     members
@@ -503,14 +521,7 @@ fn intact_content(
         StoredContentV1::Ensemble(ensemble) => {
             let planned = ensemble.plan_is_intact(entity.inner());
             let request = ensemble.request;
-            let asked = request.request_digest() == Ok(ensemble.request_digest)
-                && asks_as_claimed(
-                    claim,
-                    request.preview_id,
-                    &request.parent_cut,
-                    request.horizon_ticks,
-                    &request.profile_id,
-                );
+            let asked = ensemble_asks_as_claimed(claim, &request, ensemble.request_digest);
             let members: Vec<_> = request
                 .forks
                 .into_iter()
@@ -864,6 +875,19 @@ fn hashed_provenance(items: &ProvenanceV1<'_>) -> [u8; 32] {
     *blake3::hash(&out).as_bytes()
 }
 
+/// The claim's terminal marker, if it has one that agrees with its results.
+fn checked_marker(
+    located: Result<Option<TerminalMarkerV1>, CounterfactualReadErrorV1>,
+    results: &BTreeMap<u8, MemberResultV1>,
+    member_count: u8,
+) -> Result<Option<TerminalMarkerV1>, CounterfactualReadErrorV1> {
+    let marker = located?;
+    if let Some(marker) = &marker {
+        check_marker(marker, results, member_count)?;
+    }
+    Ok(marker)
+}
+
 /// The results a read reports. A Fork reports its result only once its claim
 /// is marked, so it is never finished before its run is.
 fn reported_results(
@@ -901,10 +925,7 @@ fn read_resource(
     if revoked {
         return Err(CounterfactualReadErrorV1::Revoked);
     }
-    let marker = located.marker?;
-    if let Some(marker) = &marker {
-        check_marker(marker, &results, record.member_count)?;
-    }
+    let marker = checked_marker(located.marker, &results, record.member_count)?;
     if located.missing_fork {
         return Err(CounterfactualReadErrorV1::Corrupt);
     }
