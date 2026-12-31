@@ -264,3 +264,7 @@ pub(super) fn ensemble_result_json(view: &EnsembleResultViewV1) -> Value {
     });
     joined(envelope_json(RESULT_SCHEMA_ID, &view.read.resource), result)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
