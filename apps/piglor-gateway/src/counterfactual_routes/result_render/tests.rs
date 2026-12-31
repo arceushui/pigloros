@@ -9,7 +9,8 @@ use crate::{
         records::{
             ClaimRecordV1, ConditionV1, ConsentRefsV1, CounterfactualClaimV1, CounterfactualKindV1,
             EventRefV1, MeasureStatusV1, MemberStateV1, NonHitV1, ParentCutV1, PeopleAfterCutV1,
-            PeopleWithheldV1, ReplayTierV1, RequestedClaimV1, ResultMeasureV1, RoomRevisionRefV1, UnavailableV1,
+            PeopleWithheldV1, ReplayTierV1, RequestedClaimV1, ResultMeasureV1, RoomRevisionRefV1,
+            UnavailableV1,
         },
     },
     mode_profile::GatewayModeProfileIdV1,
