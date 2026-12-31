@@ -34,6 +34,7 @@ from test_epf1_budget_tool import (
     authority_state,
     contents,
     drop_ins,
+    grant,
     principal_document,
     provision,
 )
@@ -544,7 +545,7 @@ class RunTests(Fixture):
 
     def test_a_production_store_under_a_trial_credential_survives(self) -> None:
         def principal(host):
-            provision(host.store, authority_state(principal=OTHER_PRINCIPAL))
+            provision(host.store, authority_state(grant(principal=OTHER_PRINCIPAL)))
 
         def events(host):
             with contextlib.closing(sqlite3.connect(host.store / "gateway.db")) as base, base:

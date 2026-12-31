@@ -1474,7 +1474,9 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
    An exit status of 1 names each fact that could not be read. Read both files before use: the
    dossiers hold them, with the host name and the installed unit and drop-in text.
    `python3 collect_host_facts.py compare <first> <second>` shows whether a host still is what it
-   was: it names each difference but the time of collection, and exits with 1 if there is one.
+   was: it names each difference and exits with 1 if there is one. It does not compare the time of
+   collection, nor `NTPSynchronized` of the clock fact, which changes with no change of
+   configuration, after a boot or on a host without a time source.
 
 3. Write the Air-Gapped bundle closure, which the table names. `--notices` is the
    `third-party-notices` artifact of the reviewed commit and `--evaluator` the folder that

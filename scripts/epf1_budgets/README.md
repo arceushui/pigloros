@@ -70,7 +70,8 @@ sudo python3 scripts/reset_trial_host.py --trial-release-trust release-trust.tom
 It refuses unless the state is trial state, so it does not touch a store that was set up for a
 person: the host's Local Principal credential is that of `setup-store.sh`, and every grant the
 store records names its Principal and actor. A store that records none, or no database, passes only
-without a resident key file older than that credential. The second form also needs an installed build with a
+without a resident key file older than that credential. It also refuses a host whose
+`/var/lib/pigloros-owner-store` holds anything. The second form also needs an installed build with a
 provisional release table and the trial's own anchor. `--fresh-start --saved-stores` also removes
 the stores that `save` made under `/root`, which hold resident key files. Run records stay.
 

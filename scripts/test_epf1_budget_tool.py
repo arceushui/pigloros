@@ -62,16 +62,26 @@ def ulid_bytes(text: str) -> bytes:
     return number.to_bytes(16, "big")
 
 
-def authority_state(
-    principal: str = tool.TRIAL_PRINCIPAL, actor: str = tool.TRIAL_ACTORS[0]
+def grant(
+    principal: str = tool.TRIAL_PRINCIPAL,
+    actor: str = tool.TRIAL_ACTORS[0],
+    grantee: str | None = None,
 ) -> bytes:
-    """The APS1 state with one root grant, in the field order of the Gateway's encoder."""
-    who = [b"PRN1", 1, ulid_bytes(principal), "local"]
+    """One root grant, in the field order of the Gateway's encoder."""
+
+    def reference(identifier: str) -> list:
+        return [b"PRN1", 1, ulid_bytes(identifier), "local"]
+
     scope = [["timeline"], ["read"], ["read"], ["gateway"], [ulid_bytes(actor)]]
     scope += [[], [], None, [0], 1, 1, []]
-    grant = [b"CPG1", 1, bytes(32), who, [0, who], "local", scope, 1, (1 << 64) - 1]
-    grant += [None, 0, 0, [], [], bytes(32), bytes(16), 1, 0, None, bytes(32)]
-    return cbor([b"APS1", 1, [cbor(grant)], [], []])
+    fields = [b"CPG1", 1, bytes(32), reference(principal), [0, reference(grantee or principal)]]
+    fields += ["local", scope, 1, (1 << 64) - 1, None, 0, 0, [], [], bytes(32), bytes(16), 1, 0]
+    return cbor([*fields, None, bytes(32)])
+
+
+def authority_state(*grants: bytes) -> bytes:
+    """The APS1 state that records `grants`, by default the trial grant alone."""
+    return cbor([b"APS1", 1, list(grants or (grant(),)), [], []])
 
 
 def provision(store: Path, state: bytes | None = None, *, none: bool = False) -> None:
@@ -383,6 +393,26 @@ class TrialStoreTests(unittest.TestCase):
         self.put_keys(1)
         tool.check_trial_store(self.store, self.credential)
 
+    def test_every_recorded_grant_must_be_the_trial_grant(self) -> None:
+        make_store(self.store)
+        provision(self.store, authority_state(grant(), grant()))
+        tool.check_trial_store(self.store, self.credential)
+        other = grant(principal=OTHER_PRINCIPAL)
+        for name, grants in (
+            ("a second grant", (grant(), other)),
+            ("a first grant", (other, grant())),
+            ("another grantee", (grant(grantee=OTHER_PRINCIPAL),)),
+        ):
+            with self.subTest(name):
+                provision(self.store, authority_state(*grants))
+                self.refused("another Principal or actor")
+
+    def test_a_key_file_with_a_suffix_is_a_key_file(self) -> None:
+        keys = self.store / f"{tool.KEY_FILE}.new"
+        keys.write_bytes(b"keys")
+        os.utime(keys, (999, 999))
+        self.refused("older than the trial setup")
+
     def test_without_a_provisioned_principal_an_older_key_file_refuses(self) -> None:
         for provisioned in ("no database", "none recorded"):
             with self.subTest(provisioned):
@@ -425,7 +455,7 @@ class TrialStoreTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.store / "gateway.db")) as database, database:
             database.execute("DELETE FROM timelines")
         self.assertEqual(0, new())
-        provision(self.store, authority_state(principal=OTHER_PRINCIPAL))
+        provision(self.store, authority_state(grant(principal=OTHER_PRINCIPAL)))
         self.assertEqual(2, new())
 
 
@@ -567,6 +597,11 @@ class RunTests(Fixture):
         self.assertGreater(record["values"]["event_count"], 0)
 
     def test_refusals_change_nothing(self) -> None:
+        def extra_event(host):
+            database = sqlite3.connect(host.store / "gateway.db")
+            with contextlib.closing(database), database:
+                database.execute("INSERT INTO events VALUES ('its-own', 'host', 5)")
+
         def symlinked(host):
             real = host.store.rename(self.base / "real")
             host.store.symlink_to(real)
@@ -596,14 +631,16 @@ class RunTests(Fixture):
                 h, "run", lambda *command: (1, "", "made up")
             ),
             "another Principal or actor": lambda h: provision(
-                h.store, authority_state(principal=OTHER_PRINCIPAL)
+                h.store, authority_state(grant(principal=OTHER_PRINCIPAL))
             ),
             "Principal or actor: this": lambda h: provision(
-                h.store, authority_state(actor=OTHER_ACTOR)
+                h.store, authority_state(grant(actor=OTHER_ACTOR))
             ),
             "1 Timelines and Events that": lambda h: add_events(
                 h.store / "gateway.db", "its own", 0
             ),
+            # One Event more on a Timeline that the prepared store also has.
+            "holds 1 Timelines and Events": extra_event,
         }
         for message, change in cases.items():
             with self.subTest(message):

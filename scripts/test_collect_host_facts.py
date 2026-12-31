@@ -191,8 +191,10 @@ class CollectorTests(unittest.TestCase):
         first = self.collect("local")[1]
         second = json.loads(json.dumps(first))
         second["facts"]["collected_at"] = "another time"
-        self.assertEqual((0, "the two collections differ in collected_at at most\n"),
-                         self.compare(first, second)[:2])
+        self.assertEqual(
+            (0, "the two collections differ in collected_at and NTPSynchronized at most\n"),
+            self.compare(first, second)[:2],
+        )
         second["facts"]["cpus"] = "another"
         second["facts"]["data_filesystem_bytes"] = "another"
         del second["facts"]["glibc"]
@@ -210,6 +212,30 @@ class CollectorTests(unittest.TestCase):
             ],
             out.splitlines(),
         )
+
+    def test_of_the_clock_only_the_synchronisation_state_is_not_compared(self) -> None:
+        answer = {
+            "Timezone": "Etc/UTC",
+            "LocalRTC": "no",
+            "CanNTP": "yes",
+            "NTP": "no",
+            "NTPSynchronized": "no",
+        }
+        self.assertEqual(tuple(answer), facts.CLOCK_PROPERTIES)
+
+        def collected(**changed: str) -> dict:
+            clock = "".join(f"{key}={value}\n" for key, value in {**answer, **changed}.items())
+            self.host.answers[facts.COMMANDS["clock"]] = (0, clock)
+            return self.collect("local")[1]["facts"]
+
+        first = collected()
+        second = collected(NTPSynchronized="yes")
+        self.assertIn("NTPSynchronized=yes", second["clock"])
+        self.assertEqual([], facts.differences(first, second))
+        for name in ("Timezone", "LocalRTC", "CanNTP", "NTP"):
+            with self.subTest(name):
+                changed = collected(**{name: "other"})
+                self.assertEqual(["clock differs"], facts.differences(first, changed))
 
     def test_compare_refuses_what_it_cannot_read(self) -> None:
         good = self.collect("local")[1]

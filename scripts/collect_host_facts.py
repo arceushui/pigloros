@@ -14,8 +14,10 @@ A fact that can't be read is ``null``, is named on standard error, with the
 command that gave no answer, and makes the exit status 1. ``make_release_table.py`` refuses such a file.
 
 A value that changes on a host that has not changed, such as the time of day, a
-process ID or a traffic counter, is left out, so ``compare`` ignores only
-``collected_at``. It names every other difference and exits with 1.
+process ID or a traffic counter, is left out. ``compare`` ignores ``collected_at``
+and the ``NTPSynchronized`` line of ``clock``, which changes with no change of
+configuration, after a boot or on a host without a time source. It names every
+other difference and exits with 1.
 """
 
 from __future__ import annotations
@@ -83,8 +85,9 @@ FACTS = (
     *COMMANDS, *ANSWERS, "os_release", "memory", "unit_properties", "unit_sha256",
 )
 AIR_GAPPED_FACTS = (*(f"net_{name}" for name in NET_FILES), "ipv6", "process_status")
-# The one fact that differs between two collections of an unchanged host.
+# The fact and the clock line that can differ between two collections of an unchanged host.
 NOT_COMPARED = "collected_at"
+NOT_COMPARED_CLOCK = "NTPSynchronized="
 # What ``systemctl show`` says of one run of a command, not of the unit.
 RUN_STATE = re.compile(
     r" ; start_time=\[[^\]]*\] ; stop_time=\[[^\]]*\] ; pid=\d+ ; code=\S+ ; status=\S+"
@@ -222,15 +225,25 @@ def collect(host: Host, mode: str) -> dict:
     return {"format": FORMAT, "mode": mode, "facts": facts}
 
 
+def comparable(name: str, value: object) -> object:
+    """``value`` of the fact ``name`` without what is recorded and not compared."""
+    if name != "clock" or not isinstance(value, str):
+        return value
+    return [line for line in value.splitlines() if not line.startswith(NOT_COMPARED_CLOCK)]
+
+
 def differences(first: dict, second: dict) -> list[str]:
-    """Where two sets of facts, each by name, differ. ``collected_at`` is ignored."""
+    """Where two sets of facts, each by name, differ.
+
+    ``collected_at`` and the ``NTPSynchronized`` line of ``clock`` are ignored.
+    """
     found = []
     for name in sorted((set(first) | set(second)) - {NOT_COMPARED}):
         if name not in second:
             found.append(f"{name} is only in the first")
         elif name not in first:
             found.append(f"{name} is only in the second")
-        elif first[name] != second[name]:
+        elif comparable(name, first[name]) != comparable(name, second[name]):
             found.append(f"{name} differs")
     return found
 
@@ -252,7 +265,7 @@ def compare(first: Path, second: Path) -> int:
     for line in found:
         print(line)
     if not found:
-        print(f"the two collections differ in {NOT_COMPARED} at most")
+        print(f"the two collections differ in {NOT_COMPARED} and NTPSynchronized at most")
     return 1 if found else 0
 
 

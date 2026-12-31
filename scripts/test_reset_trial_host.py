@@ -6,13 +6,14 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import reset_trial_host as reset
-from test_epf1_budget_tool import OTHER_PRINCIPAL, authority_state, provision
+from test_epf1_budget_tool import OTHER_PRINCIPAL, authority_state, grant, provision
 
 ROOT = Path(__file__).resolve().parent.parent
 ANCHOR = 'policy_id = "trial"\noperator_public_key = "aa"\ndeployment_scope = "local"\n'
@@ -191,7 +192,7 @@ class ResetTests(unittest.TestCase):
     def test_a_production_store_under_a_trial_credential_survives(self) -> None:
         store = self.host.path("/var/lib/pigloros")
         (store / "gateway.db-wal").unlink()
-        provision(store, authority_state(principal=OTHER_PRINCIPAL))
+        provision(store, authority_state(grant(principal=OTHER_PRINCIPAL)))
         self.refused("another Principal or actor")
         self.refused("another Principal or actor", "--fresh-start")
         # A key file from before the trial setup, and no Principal that says whose it is.
@@ -200,6 +201,17 @@ class ResetTests(unittest.TestCase):
         self.refused("older than the trial setup")
         (store / "gateway.db").unlink()
         self.refused("older than the trial setup", "--fresh-start")
+
+    def test_a_host_with_an_owner_store_is_refused_and_survives(self) -> None:
+        owner_store = self.host.path("/var/lib/pigloros-owner-store")
+        owner_store.mkdir()
+        self.assertEqual(0, self.trial()[0])
+        self.host.put("/var/lib/pigloros-owner-store/gateway.db")
+        self.refused("a host with an owner store is not a trial host")
+        self.refused("a host with an owner store is not a trial host", "--fresh-start")
+        shutil.rmtree(owner_store)
+        owner_store.write_text("x", encoding="utf-8")
+        self.refused("a host with an owner store is not a trial host")
 
     def test_a_run_that_lost_the_database_can_be_run_again(self) -> None:
         store = self.host.path("/var/lib/pigloros")

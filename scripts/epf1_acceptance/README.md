@@ -34,7 +34,10 @@ The release table, and with it each dossier and tuple, is compiled into the prog
 `binary_sha256` covers them.
 
 The facts are compared as `collect_host_facts.py compare` compares them: the collector leaves out
-what changes on an unchanged host, and only `collected_at` is ignored. A value that can't be read
+what changes on an unchanged host. Two values are recorded and not compared: `collected_at`, the
+time of the collection, and the `NTPSynchronized` line of `clock`, which changes with no change of
+configuration, after a boot or on an Air-Gapped host without a time source. `Timezone`,
+`LocalRTC`, `CanNTP` and `NTP` of the clock are compared. A value that can't be read
 matches nothing. In Air-Gapped mode the service must be running, because the network facts are
 read from inside its namespace; without it they are reported as unreadable.
 

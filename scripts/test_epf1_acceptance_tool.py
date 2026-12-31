@@ -28,6 +28,7 @@ from test_collect_host_facts import FakeHost as FactsHost
 from test_epf1_budget_tool import (
     OTHER_PRINCIPAL,
     authority_state,
+    grant,
     principal_document,
     provision,
 )
@@ -132,6 +133,18 @@ class CheckTests(Temporary):
         self.host.running("program")
         self.assert_differs()
 
+    def test_the_synchronisation_state_of_the_clock_is_not_compared(self) -> None:
+        def answer(timezone: str, synchronised: str) -> None:
+            clock = f"Timezone={timezone}\nNTPSynchronized={synchronised}\n"
+            self.host.facts.answers[facts.COMMANDS["clock"]] = (0, clock)
+
+        answer("Etc/UTC", "no")
+        self.approved = acceptance.describe(self.host, "air-gapped")
+        answer("Etc/UTC", "yes")
+        self.assert_differs()
+        answer("Asia/Singapore", "no")
+        self.assert_differs("fact clock differs")
+
     def test_each_difference_is_refused_by_its_name(self) -> None:
         unit = f"{UNIT_DIRECTORY}/{tool.SERVICE}"
         added = f"/etc/systemd/system/{tool.SERVICE}.d/zz.conf"
@@ -181,7 +194,6 @@ class CheckTests(Temporary):
         for name, change in (
             ("uname", answer("uname", "another kernel\n")),
             ("swap", answer("swap", "NAME TYPE SIZE PRIO\n/t file 4G -2\n")),
-            ("clock", answer("clock", CLOCK.replace("Synchronized=yes", "Synchronized=no"))),
             ("clock", answer("clock", CLOCK.replace("NTP=yes", "NTP=no"))),
             ("clock", answer("clock", CLOCK.replace("Etc/UTC", "Europe/Paris"))),
             ("data_filesystem_bytes", answer("data_filesystem_bytes", "2048\n")),
@@ -836,7 +848,7 @@ class RunTests(Temporary):
         host.principal.unlink()
         self.assert_survives(host, "there is no credential pigloros.local-principal")
         host = self.host()
-        provision(host.store, authority_state(principal=OTHER_PRINCIPAL))
+        provision(host.store, authority_state(grant(principal=OTHER_PRINCIPAL)))
         self.assert_survives(host, "another Principal or actor")
         for table in ("events", "timelines"):
             host = self.host()
