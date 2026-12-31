@@ -38,6 +38,10 @@ impl Events {
     pub(super) const fn loaded(&self) -> Option<NavigationId> {
         self.loaded.get()
     }
+    #[cfg(test)]
+    pub(super) const fn content_seen(&self) -> bool {
+        self.content_seen.get()
+    }
     pub(super) const fn invalid(&self) -> bool {
         self.invalid.get()
     }

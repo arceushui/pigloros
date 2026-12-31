@@ -1,8 +1,3 @@
-//! ADR-105 `FAI1` issuer identities and the `FIP1` issuer policy.
-//!
-//! Both are exact portable values only. Neither installs, pins, or advances
-//! local issuer trust; the operator-pinned policy floor is a separate seam.
-
 use crate::crypto::{CanonicalEmit, CanonicalSink};
 
 use std::collections::BTreeSet;
@@ -13,22 +8,13 @@ use super::{
 };
 use crate::{Hash, PublicKey};
 
-/// Maximum accepted canonical `FAI1` bytes, as carried by `FAE1` field 3 and
-/// each `FIP1` entry.
 pub const MAX_FORK_ATTRIBUTION_ISSUER_BYTES_V1: usize = 512;
-/// Maximum exact UTF-8 bytes in an issuer ID or an issuer-policy scope.
 pub const MAX_FORK_ATTRIBUTION_ISSUER_ID_BYTES_V1: usize = 128;
-/// Maximum accepted canonical `FIP1` bytes.
 pub const MAX_FORK_ATTRIBUTION_ISSUER_POLICY_BYTES_V1: usize = 20_480;
-/// Maximum issuer identities in one `FIP1`; this is a V1 lifetime ceiling.
 pub const MAX_FORK_ATTRIBUTION_ISSUER_POLICY_ENTRIES_V1: usize = 32;
 
 const POLICY_DOMAIN: &[u8] = b"pigloros/fork-attribution-issuer-policy/v1";
 
-/// One exact `FAI1` attribution-import issuer identity.
-///
-/// The public key is carried exactly; Ed25519 point validity is checked by
-/// the `pos-crypto` verification seam, never assumed here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkAttributionIssuerV1 {
     issuer_id: String,
@@ -37,8 +23,6 @@ pub struct ForkAttributionIssuerV1 {
 }
 
 impl ForkAttributionIssuerV1 {
-    /// Construct one issuer identity.
-    ///
     /// # Errors
     /// Rejects an issuer ID outside 1..=128 exact UTF-8 bytes or a zero epoch.
     pub fn new(
@@ -60,25 +44,21 @@ impl ForkAttributionIssuerV1 {
         })
     }
 
-    /// `FAI1` field 2: the exact, unnormalized issuer ID.
     #[must_use]
     pub const fn issuer_id(&self) -> &str {
         self.issuer_id.as_str()
     }
 
-    /// `FAI1` field 3: the nonzero issuer epoch.
     #[must_use]
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// `FAI1` field 4: the Ed25519 public key, carried exactly.
     #[must_use]
     pub const fn public_key(&self) -> PublicKey {
         self.public_key
     }
 
-    /// Encode the exact five-field deterministic-CBOR `FAI1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(192);
@@ -86,16 +66,12 @@ impl ForkAttributionIssuerV1 {
         out
     }
 
-    /// Measure these exact canonical bytes without allocating an encoding buffer.
-    ///
     /// # Errors
     /// Returns `LengthOverflow` if checked arithmetic cannot fit the target's `usize`.
     pub fn canonical_cbor_len(&self) -> Result<usize, crate::CanonicalLengthErrorV1> {
         crate::crypto::measure(self)
     }
 
-    /// Decode exact canonical `FAI1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, or noncanonical bytes.
     pub fn from_canonical_cbor(bytes_in: &[u8]) -> Result<Self, Error> {
@@ -112,25 +88,19 @@ impl ForkAttributionIssuerV1 {
         Ok(record)
     }
 
-    /// The `FIP1` entry order: exact issuer-ID bytes, then numeric epoch.
     const fn order_key(&self) -> (&[u8], u64) {
         (self.issuer_id.as_bytes(), self.epoch)
     }
 }
 
-/// Closed `FIP1` issuer states.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForkAttributionIssuerStateV1 {
-    /// May authorize a new absent import operation.
     Active,
-    /// May verify only an already committed operation.
     Retired,
-    /// Terminal; authorizes no new operation or uncommitted retry.
     Revoked,
 }
 
 impl ForkAttributionIssuerStateV1 {
-    /// Return the closed wire code.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -140,8 +110,6 @@ impl ForkAttributionIssuerStateV1 {
         }
     }
 
-    /// Decode a closed wire code.
-    ///
     /// # Errors
     /// Rejects every code other than 1, 2, or 3.
     pub const fn from_code(code: u8) -> Result<Self, Error> {
@@ -154,39 +122,24 @@ impl ForkAttributionIssuerStateV1 {
     }
 }
 
-/// One `FIP1` entry: an exact issuer identity and its state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkAttributionIssuerPolicyEntryV1 {
-    /// Entry field 0: the exact `FAI1` identity.
     pub issuer: ForkAttributionIssuerV1,
-    /// Entry field 1: the identity's state.
     pub state: ForkAttributionIssuerStateV1,
 }
 
-/// Construction fields for one `FIP1` issuer policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkAttributionIssuerPolicyInputV1 {
-    /// `FIP1` field 2: the exact policy scope.
     pub scope: String,
-    /// `FIP1` field 3: the generation, 1 for genesis.
     pub generation: u64,
-    /// `FIP1` field 4: the predecessor's complete digest; `None` only at genesis.
     pub previous_policy_digest: Option<Hash>,
-    /// `FIP1` field 5: entries strictly ordered by `(issuer_id, epoch)`.
     pub entries: Vec<ForkAttributionIssuerPolicyEntryV1>,
 }
 
-/// Strict portable `FIP1` bytes.
-///
-/// This value validates only its own structure. Continuity with a
-/// predecessor, legal state transitions, the operator pin, and the durable
-/// floor belong to the policy installation seam.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkAttributionIssuerPolicyV1(ForkAttributionIssuerPolicyInputV1);
 
 impl ForkAttributionIssuerPolicyV1 {
-    /// Validate one structurally complete issuer policy.
-    ///
     /// # Errors
     /// Returns `FieldOutOfBounds` for an invalid scope, generation,
     /// predecessor shape, or entry count; `NonCanonical` for entries
@@ -198,13 +151,11 @@ impl ForkAttributionIssuerPolicyV1 {
         Ok(Self(input))
     }
 
-    /// Return the validated `FIP1` fields.
     #[must_use]
     pub const fn input(&self) -> &ForkAttributionIssuerPolicyInputV1 {
         &self.0
     }
 
-    /// Return the state of an exact issuer identity, if the policy names it.
     #[must_use]
     pub fn issuer_state(
         &self,
@@ -217,13 +168,11 @@ impl ForkAttributionIssuerPolicyV1 {
             .map(|entry| entry.state)
     }
 
-    /// Return the domain-separated digest over complete canonical `FIP1` bytes.
     #[must_use]
     pub fn digest(&self) -> Hash {
         domain_digest(POLICY_DOMAIN, &self.to_canonical_cbor())
     }
 
-    /// Encode the exact six-field deterministic-CBOR `FIP1` array.
     #[must_use]
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let value = &self.0;
@@ -243,8 +192,6 @@ impl ForkAttributionIssuerPolicyV1 {
         out
     }
 
-    /// Decode exact canonical `FIP1` bytes.
-    ///
     /// # Errors
     /// Rejects malformed, out-of-bounds, unsupported-version, unordered, or
     /// noncanonical bytes.
@@ -281,8 +228,6 @@ fn read_policy_entry(wire: &mut Reader<'_>) -> Result<ForkAttributionIssuerPolic
     Ok(ForkAttributionIssuerPolicyEntryV1 { issuer, state })
 }
 
-/// Genesis is generation 1 with no predecessor; every successor names a
-/// nonzero predecessor digest.
 fn validate_policy_header(input: &ForkAttributionIssuerPolicyInputV1) -> Result<(), Error> {
     let genesis = input.generation == 1;
     if input.scope.is_empty()

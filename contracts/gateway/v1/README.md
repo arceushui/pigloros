@@ -1289,8 +1289,8 @@ routes `POST /v1/scenario-rooms`, `POST /v1/scenario-rooms/{room_id}/revisions`,
 `POST /v1/preferences`, `POST /v1/option-specs`, `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
 `POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews`,
 `POST /v1/decision-previews/{preview_id}/actions`,
-`POST /v1/decision-previews/{preview_id}/forks` and
-`POST /v1/decision-previews/{preview_id}/ensembles` do. A
+`POST /v1/decision-previews/{preview_id}/forks`,
+`POST /v1/decision-previews/{preview_id}/ensembles` and `POST /v1/replays` do. A
 consent revocation is monotonic: revoking a revoked consent returns its original revocation
 (`200`) whatever its key, and the revocation Event records the key (with the Principal and the
 acting entity), so reusing it for another consent is `409 idempotency-conflict`, also after a
