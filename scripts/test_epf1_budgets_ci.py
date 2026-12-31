@@ -263,6 +263,9 @@ class SetupTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, codes[len(commands) - 1])
 
         def prepare(host, signer, directory, shim, trust, script, prepared):
+            # ``measure`` has written into ``work/<mode>``, which cannot be used twice.
+            self.assertEqual(f"parity-{host.mode}", directory.name)
+            self.assertEqual([], list(directory.iterdir()))
             self.prepared.append((host.mode, script.relative_to(ROOT).as_posix(), str(prepared)))
             return prepared
 

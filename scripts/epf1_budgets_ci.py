@@ -237,12 +237,12 @@ def rows_of(mode: str) -> list[tuple[Path, str, dict]]:
 
 
 def prepare_store(
-    host: Gateway, signer: str, work: Path, shim: Path, trust: dict, script: Path, prepared: Path
+    host: Gateway, signer: str, directory: Path, shim: Path, trust: dict, script: Path,
+    prepared: Path,
 ) -> Path:
     """The preparation of the README beside the workload lists, with the setup
-    ``script``; saves the store as ``prepared``.
+    ``script``; writes its files into ``directory`` and saves the store as ``prepared``.
     """
-    directory = work / host.mode
     # The first start creates the store and binds it to the mode.
     host.start()
     host.stop()
@@ -326,7 +326,7 @@ def measure(options: argparse.Namespace) -> None:
         root("swapoff", "-a")
         for host in hosts:
             prepared = prepare_store(
-                host, signer, work, shim, trust,
+                host, signer, work / host.mode, shim, trust,
                 LISTS / "setup-store.sh", Path(f"/root/prepared-{host.mode}"),
             )
             run_rows(host, prepared, records)
@@ -349,8 +349,11 @@ def parity(options: argparse.Namespace) -> None:
         work, signer, trust, records, shim, hosts = built
         statuses = []
         for host in hosts:
+            # The signer refuses to replace the bundle signature that ``measure`` wrote.
+            directory = work / f"parity-{host.mode}"
+            directory.mkdir()
             prepared = prepare_store(
-                host, signer, work, shim, trust,
+                host, signer, directory, shim, trust,
                 parity_tool.ROOT / parity_tool.DIRECTORY / "setup-store.sh",
                 Path(f"/root/parity-prepared-{host.mode}"),
             )
