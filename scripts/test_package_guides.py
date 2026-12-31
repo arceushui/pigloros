@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import os
+import re
 import tarfile
 import tempfile
 import unittest
@@ -15,6 +16,32 @@ from pathlib import Path
 import package_guides
 
 MEMBERS = (*package_guides.GUIDES, *package_guides.LINKED)
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SECOND_PLACE = "/mnt/keys/gateway"
+
+
+class SecondPlaceSampleTest(unittest.TestCase):
+    def test_each_sample_is_the_erasure_drop_in_with_the_second_place(self) -> None:
+        guide = (ROOT / "docs/resident-keys-operator-guide.md").read_text(encoding="utf-8")
+        samples = [
+            [line.strip() for line in block.splitlines() if line.strip()]
+            for block in re.findall(r"```ini\n(.*?)```", guide, re.DOTALL)
+        ]
+        expected = []
+        for name in ("local-erasure.conf", "air-gapped-local-erasure.conf"):
+            drop_in = (ROOT / "deploy/systemd/drop-ins" / name).read_text(encoding="utf-8")
+            serve = [line for line in drop_in.splitlines() if line.startswith("ExecStart=")][-1]
+            expected.append(
+                [
+                    "[Service]",
+                    "ExecStart=",
+                    f"{serve} --resident-second-place {SECOND_PLACE}",
+                    f"ReadWritePaths={SECOND_PLACE}",
+                ]
+            )
+        self.assertEqual(expected, samples)
 
 
 class PackageGuidesTest(unittest.TestCase):

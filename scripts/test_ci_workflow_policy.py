@@ -455,6 +455,14 @@ PREFLIGHT_POLICY_STEPS = {
             ),
         },
         {
+            "name": "Test the release VM tools and the release build command",
+            "run": (
+                "python scripts/test_make_provisional_table.py\n"
+                "python scripts/test_reset_trial_host.py\n"
+                "python scripts/test_release_build.py\n"
+            ),
+        },
+        {
             "name": "Check current community Plugin adapter documentation",
             "run": (
                 "python scripts/check_plugin_adapter_docs.py\n"

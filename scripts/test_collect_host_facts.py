@@ -55,7 +55,8 @@ class CollectorTests(unittest.TestCase):
         self.host.put(UNIT_PATH, "[Service]\n")
         self.host.put("/proc/sys/net/ipv6/conf", "")
         for name in facts.NET_FILES:
-            self.host.put(f"/proc/{PID}/net/{name}", f"{name} table\n")
+            table = f"{name} table\n"
+            self.host.put(f"/proc/{PID}/net/{name}", table)
         self.host.put(f"/proc/{PID}/status", STATUS)
 
     def collect(self, mode: str) -> tuple[int, dict, str]:
@@ -138,6 +139,86 @@ class CollectorTests(unittest.TestCase):
         code, _, err = self.collect("air-gapped")
         self.assertEqual(1, code)
         self.assertIn("missing fact: net_if_inet6\n", err)
+
+    def test_what_changes_on_an_unchanged_host_is_left_out(self) -> None:
+        show = ("systemctl", "show", facts.UNIT, "-p", facts.UNIT_PROPERTIES)
+        route = "00 80 00 00 00 00000400 {} {} 00200200 lo\n"
+
+        def state(when: str, count: str) -> None:
+            run = f"start_time=[{when}] ; stop_time=[n/a] ; pid={count} ; code=(null) ; status=0/0"
+            line = f"ExecStart={{ path=/a ; argv[]=/a b ; ignore_errors=no ; {run} }}\n"
+            self.host.answers[show] = (0, line)
+            table = f"Inter-| Receive\n face |bytes packets\n    lo: {count} {count}\n"
+            self.host.put(f"/proc/{PID}/net/dev", table)
+            self.host.put(f"/proc/{PID}/net/ipv6_route", route.format(count, count))
+
+        state("Mon 2026-01-05 10:00:00 UTC", "11")
+        first = self.collect("air-gapped")[1]["facts"]
+        state("Tue 2026-01-06 11:00:00 UTC", "22")
+        second = self.collect("air-gapped")[1]["facts"]
+        self.assertEqual([], facts.differences(first, second))
+        self.assertEqual("Inter-| Receive\n face |bytes packets\nlo:", second["net_dev"])
+        self.assertEqual("00 80 00 00 00 00000400 00200200 lo", second["net_ipv6_route"])
+        self.assertEqual(
+            "ExecStart={ path=/a ; argv[]=/a b ; ignore_errors=no }", second["unit_properties"]
+        )
+
+    def test_the_clock_fact_holds_no_time_of_day(self) -> None:
+        command = facts.COMMANDS["clock"]
+        self.assertEqual(("timedatectl", "show", "-p"), command[:3])
+        self.assertNotIn("TimeUSec", command[3])
+
+    def test_compare_names_every_difference_but_the_time_of_collection(self) -> None:
+        first = self.collect("local")[1]
+        second = json.loads(json.dumps(first))
+        second["facts"]["collected_at"] = "another time"
+        self.assertEqual((0, "the two collections differ in collected_at at most\n"),
+                         self.compare(first, second)[:2])
+        second["facts"]["cpus"] = "another"
+        second["facts"]["data_filesystem_bytes"] = "another"
+        del second["facts"]["glibc"]
+        second["facts"]["extra"] = ""
+        second["mode"] = "air-gapped"
+        code, out, _ = self.compare(first, second)
+        self.assertEqual(1, code)
+        self.assertEqual(
+            [
+                "cpus differs",
+                "data_filesystem_bytes differs",
+                "extra is only in the second",
+                "glibc is only in the first",
+                "mode differs",
+            ],
+            out.splitlines(),
+        )
+
+    def test_compare_refuses_what_it_cannot_read(self) -> None:
+        good = self.collect("local")[1]
+        for bad in ([], {"facts": 1}):
+            code, out, err = self.compare(good, bad)
+            self.assertEqual((2, ""), (code, out))
+            self.assertIn("can't compare: not a file of this collector", err)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = facts.main(["compare", "/no/such/file", "/no/such/file"])
+        self.assertEqual(2, code)
+        self.assertIn("can't compare", err.getvalue())
+
+    def test_compare_takes_two_files_and_a_mode_none(self) -> None:
+        for arguments in (["compare", "one"], ["local", "one"]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    facts.main(arguments, self.host)
+            self.assertIn("compare takes two facts files", err.getvalue())
+
+    def compare(self, first: object, second: object) -> tuple[int, str, str]:
+        paths = []
+        for name, content in (("first", first), ("second", second)):
+            paths.append(self.host.root / f"{name}.json")
+            paths[-1].write_text(json.dumps(content), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = facts.main(["compare", *map(str, paths)])
+        return code, out.getvalue(), err.getvalue()
 
     def test_the_real_host_takes_a_failing_command_as_it_is(self) -> None:
         host = facts.Host()

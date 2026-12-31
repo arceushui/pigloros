@@ -1003,9 +1003,13 @@ connect anywhere.
 
 ### Switch on resident keys
 
-Do this once the Gateway serves under Local erasure: from then on a start without
-`--require-local-erasure` is refused. Stop the Gateway and switch the keys on with the shipped
-script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
+`switch-on` needs the Gateway stopped and the store's erasure identity, so Provision step 5 comes
+first. It cannot be undone: from then on a start without `--require-local-erasure` is refused. On a
+store that holds anything of value, do the [Serve](#serve) step and check `/health` before it, so
+that a fault in the erasure setup shows while the Gateway still starts without it. A store prepared
+from a new first start, as for a [measurement run](../../scripts/epf1_budgets/README.md), may
+switch the keys on before Serve. Stop the Gateway and switch the keys on with the shipped script,
+which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -1467,8 +1471,19 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
 
    An exit status of 1 names each fact that could not be read. Read both files before use: the
    dossiers hold them, with the host name and the installed unit and drop-in text.
+   `python3 collect_host_facts.py compare <first> <second>` shows whether a host still is what it
+   was: it names each difference but the time of collection, and exits with 1 if there is one.
 
-3. Generate from a checkout of the reviewed commit, with no changed file and no untracked file
+3. Write the Air-Gapped bundle closure, which the table names. `--notices` is the
+   `third-party-notices` artifact of the reviewed commit and `--evaluator` the folder that
+   `scripts/package-reference-evaluator.sh` writes:
+
+   ```bash
+   python3 scripts/release_build.py closure --notices <notices> --evaluator <evaluator> \
+     --output /var/tmp/closure
+   ```
+
+4. Generate from a checkout of the reviewed commit, with no changed file and no untracked file
    under `scripts/`:
 
    ```bash
@@ -1479,7 +1494,7 @@ the same bytes. All inputs are public; it reads no private key. It needs Python 
      --facts-air-gapped facts-air-gapped.json \
      --release-trust-local release-trust-local.toml \
      --release-trust-air-gapped release-trust-airgap.toml \
-     --closure-manifest <closure directory>/manifest.json \
+     --closure-manifest /var/tmp/closure/manifest.json \
      --source-tree "$(git rev-parse 'HEAD^{tree}')" \
      --row-writer target/debug/examples/release_table_rows \
      --output /var/tmp/release-table
@@ -1494,6 +1509,24 @@ the digests of the release parity program's files from the tree, at the paths th
 Before it writes the output, it checks the result with the rules of the release build and with
 `check_release_table_tree.py`. It prints the BLAKE3 of each file for review. Keep the output out of
 Git.
+
+`target/debug/examples/release_table_rows show /var/tmp/release-table` loads a table by the same
+rules and prints the semantic version and profile digest of each row's EPF1.
+
+### Building the release
+
+```bash
+python3 scripts/release_build.py build --table /var/tmp/release-table --closure /var/tmp/closure \
+  --notices <notices> --evaluator <evaluator> --output /var/tmp/release
+```
+
+It checks the checkout and the table, refuses a table that names another closure, builds
+`piglor-gateway` with the table by the commands of the CI release job, packages the
+[release bundle](#release-bundle), refuses one whose closure differs from the first pass and runs
+`verify-bundle`. `/var/tmp/release` holds the bundle, its archive, the archive's digest and
+`provenance.json`: the commit and tree, the lock file and `.cargo/config.toml` digests, the
+toolchain, the host, the commands and the digests of the table, the closure, the program and the
+archive. Nothing signs that file, and nothing has shown that two builds give the same bytes.
 
 ## Architecture
 

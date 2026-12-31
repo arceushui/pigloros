@@ -79,13 +79,12 @@ DOCUMENT
 
   cat <<'OWNER'
 OWNER STEPS, in this order:
-1. "Installing on a host", Provision steps 4 (trust state) and 5 (erasure bundle) of the
-   Gateway README. Sign the TPS1 and the ELB1 on your own computer, with the
-   passphrase-encrypted keys of the signing tool those steps name (trust-snapshot,
+1. "Installing on a host", Provision steps 4 (trust state), 5 (erasure bundle) and 6 (export
+   signing key) of the Gateway README. Sign the TPS1 and the ELB1 on your own computer, with
+   the passphrase-encrypted keys of the signing tool those steps name (trust-snapshot,
    sign-erasure-bundle).
 2. Switch the resident keys on (resident-keys switch-on).
 3. Install the pigloros.gateway-revocation-signer credential.
-4. Register the export signing key: Provision step 6 of the same README section.
 Then run: setup-store.sh consent
 OWNER
 }

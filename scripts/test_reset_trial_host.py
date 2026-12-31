@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Tests for `reset_trial_host.py`, on a made-up host."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import reset_trial_host as reset
+
+ROOT = Path(__file__).resolve().parent.parent
+ANCHOR = 'policy_id = "trial"\noperator_public_key = "aa"\ndeployment_scope = "local"\n'
+PRINCIPAL = (
+    f'principal_id = "{reset.TRIAL_PRINCIPAL}"\n'
+    f'actor_entity_ids = ["{reset.TRIAL_ACTORS[0]}"]\n'
+)
+
+
+class FakeHost(reset.Host):
+    """Credentials hold their plain text; systemd answers from fields."""
+
+    root_user = True
+    units = ""
+    failing: str | None = None
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.ran: list[tuple[str, ...]] = []
+
+    def is_root(self) -> bool:
+        return self.root_user
+
+    def run(self, *command: str) -> tuple[int, str, str]:
+        self.ran.append(command)
+        if self.failing in command:
+            return 1, "", "made-up failure\n"
+        if command[0] == "systemd-creds":
+            return 0, Path(command[-2]).read_text(encoding="utf-8"), ""
+        return 0, self.units if "list-units" in command else "", ""
+
+    def put(self, name: str, text: str = "x") -> Path:
+        path = self.path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+
+class ResetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.host = FakeHost(self.base / "host")
+        self.anchor = self.base / "release-trust.toml"
+        self.anchor.write_text(ANCHOR, encoding="utf-8")
+        for name in (
+            "gateway.db",
+            "gateway.db-wal",
+            "resident-keys.v1",
+            "trust-state.db",
+            "trust-state.db-wal",
+            "trust-policy-genesis.tps1",
+        ):
+            self.host.put(f"/var/lib/pigloros/{name}")
+        for name in reset.CREDENTIALS:
+            self.host.put(f"{reset.CREDENTIAL_STORE}/{name}.cred")
+        self.host.put(f"{reset.CREDENTIAL_STORE}/{reset.PRINCIPAL_CREDENTIAL}.cred", PRINCIPAL)
+        self.host.put(f"{reset.CREDENTIAL_STORE}/{reset.TRUST_CREDENTIAL}.cred", ANCHOR)
+        self.host.put(f"{reset.CREDENTIAL_STORE}/pigloros.other.cred")
+        for name in (*reset.DROP_INS, "zz-resident-second-place.conf"):
+            self.host.put(f"{reset.DROP_IN_DIRECTORY}/{name}")
+        for name in reset.OTHER_FILES:
+            self.host.put(name)
+        self.host.put("/root/prepared/gateway.db")
+        self.host.put("/root/final-prepared.partial/resident-keys.v1")
+        self.host.put("/root/prepared-notes/notes.txt")
+        self.host.put("/root/records/record.json")
+        self.host.put(reset.PROGRAM, f"ELF {reset.MEASUREMENT_MARKER} ELF")
+
+    def run_reset(self, *arguments: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = reset.main(list(arguments), self.host)
+        return code, out.getvalue(), err.getvalue()
+
+    def trial(self, *flags: str) -> tuple[int, str, str]:
+        return self.run_reset("--trial-release-trust", str(self.anchor), *flags)
+
+    def files(self) -> set[str]:
+        return {
+            path.relative_to(self.host.root).as_posix()
+            for path in self.host.root.rglob("*")
+            if path.is_file()
+        }
+
+    def test_without_remove_it_only_shows(self) -> None:
+        before = self.files()
+        code, out, err = self.trial()
+        self.assertEqual((0, ""), (code, err))
+        self.assertEqual(before, self.files())
+        self.assertIn(f"would remove {self.host.path('/var/lib/pigloros/gateway.db')}\n", out)
+        self.assertIn("nothing was changed", out)
+        self.assertNotIn(("systemctl", "daemon-reload"), self.host.ran)
+
+    def test_the_trial_form_removes_the_trial_state_and_names_what_it_keeps(self) -> None:
+        code, out, err = self.trial("--remove")
+        self.assertEqual((0, ""), (code, err))
+        self.assertEqual(
+            {
+                "etc/credstore.encrypted/pigloros.other.cred",
+                f"{reset.DROP_IN_DIRECTORY[1:]}/zz-resident-second-place.conf",
+                "root/prepared-notes/notes.txt",
+                "root/records/record.json",
+                "usr/bin/piglor-gateway",
+            },
+            self.files(),
+        )
+        for name in ("pigloros.other.cred", "zz-resident-second-place.conf"):
+            self.assertRegex(out, f"left in place .*{name}")
+        self.assertEqual(("systemctl", "daemon-reload"), self.host.ran[-1])
+        removed = [line for line in out.splitlines() if line.startswith("removed ")]
+        self.assertTrue(removed[-1].endswith(f"{reset.PRINCIPAL_CREDENTIAL}.cred"))
+        self.assertEqual((0, "nothing to remove\n"), self.trial("--remove")[:2])
+
+    def test_a_fresh_start_keeps_the_trust_store_and_the_saved_stores(self) -> None:
+        self.host.path(reset.PROGRAM).write_text("a release build", encoding="utf-8")
+        code, out, err = self.run_reset("--fresh-start", "--remove")
+        self.assertEqual((0, ""), (code, err))
+        left = self.files()
+        for name in ("trust-state.db", "trust-state.db-wal", "trust-policy-genesis.tps1"):
+            self.assertIn(f"var/lib/pigloros/{name}", left)
+        self.assertIn(f"etc/credstore.encrypted/{reset.TRUST_CREDENTIAL}.cred", left)
+        self.assertIn("root/prepared/gateway.db", left)
+        for name in ("gateway.db", "gateway.db-wal", "resident-keys.v1"):
+            self.assertNotIn(f"var/lib/pigloros/{name}", left)
+        self.assertNotIn(f"etc/credstore.encrypted/{reset.PRINCIPAL_CREDENTIAL}.cred", left)
+        self.assertRegex(out, "left in place .*trust-state.db\n")
+
+    def test_saved_stores_go_with_the_flag(self) -> None:
+        self.assertEqual(0, self.run_reset("--fresh-start", "--saved-stores", "--remove")[0])
+        left = self.files()
+        self.assertNotIn("root/prepared/gateway.db", left)
+        self.assertNotIn("root/final-prepared.partial/resident-keys.v1", left)
+        self.assertIn("root/records/record.json", left)
+
+    def refused(self, reason: str, *arguments: str) -> None:
+        before = self.files()
+        code, _, err = (
+            self.run_reset(*arguments, "--remove") if arguments else self.trial("--remove")
+        )
+        self.assertEqual(2, code, err)
+        self.assertIn(reason, err)
+        self.assertEqual(before, self.files())
+
+    def test_it_needs_root_and_a_stopped_gateway(self) -> None:
+        self.host.root_user = False
+        self.refused("run it as root")
+        self.host.root_user = True
+        self.host.units = "piglor-gateway.service loaded active running Piglor Gateway\n"
+        self.refused("stop these first: piglor-gateway.service")
+        self.host.units = ""
+        self.host.failing = "list-units"
+        self.refused("can't list the Gateway's units: made-up failure")
+
+    def test_another_principal_is_not_trial_state(self) -> None:
+        other = PRINCIPAL.replace(reset.TRIAL_ACTORS[0], "01JC0GATEWAYQ0CA1ACT0R0000")
+        credential = self.host.credential(reset.PRINCIPAL_CREDENTIAL)
+        for reason, text in (
+            ("this is not trial state", other),
+            ("this is not trial state", ""),
+            ("is not TOML", "{"),
+        ):
+            credential.write_text(text, encoding="utf-8")
+            with self.subTest(reason):
+                self.refused(reason)
+                self.refused(reason, "--fresh-start")
+        credential.unlink()
+        self.refused("nothing shows that this state is trial state")
+        self.refused("nothing shows that this state is trial state", "--fresh-start")
+
+    def test_a_credential_that_does_not_open_is_refused(self) -> None:
+        self.host.failing = "decrypt"
+        self.refused(f"can't open the credential {reset.PRINCIPAL_CREDENTIAL}")
+
+    def test_the_trial_form_needs_a_provisional_build(self) -> None:
+        program = self.host.path(reset.PROGRAM)
+        program.write_text("a release build", encoding="utf-8")
+        self.refused("is not a build with a provisional release table")
+        program.unlink()
+        self.refused("is not a build with a provisional release table")
+
+    def test_the_trial_form_needs_the_trial_anchor(self) -> None:
+        self.anchor.write_text(ANCHOR.replace("aa", "bb"), encoding="utf-8")
+        self.refused(f"{reset.TRUST_CREDENTIAL} is not the anchor of")
+        self.anchor.write_text("{", encoding="utf-8")
+        self.refused("can't be read")
+        self.anchor.unlink()
+        self.refused("can't be read")
+
+    def test_a_trust_store_without_its_anchor_credential_is_refused(self) -> None:
+        self.host.credential(reset.TRUST_CREDENTIAL).unlink()
+        self.refused("there is a trust state store and no credential")
+        for name in ("trust-state.db", "trust-state.db-wal"):
+            self.host.path(f"/var/lib/pigloros/{name}").unlink()
+        self.assertEqual(0, self.trial("--remove")[0])
+
+    def test_a_linked_state_directory_is_refused(self) -> None:
+        store = self.host.path("/var/lib/pigloros")
+        store.rename(store.with_name("elsewhere"))
+        store.symlink_to(store.with_name("elsewhere"))
+        self.refused("is a symlink")
+
+    def test_a_link_in_the_state_is_removed_and_not_followed(self) -> None:
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "file").write_text("x", encoding="utf-8")
+        self.host.path("/var/lib/pigloros/link").symlink_to(outside)
+        self.assertEqual(0, self.trial("--remove")[0])
+        self.assertTrue((outside / "file").exists())
+        self.assertFalse(self.host.path("/var/lib/pigloros/link").is_symlink())
+
+    def test_a_host_without_state_has_nothing_to_remove(self) -> None:
+        host = FakeHost(self.base / "empty")
+        self.host = host
+        self.assertEqual((0, "nothing to remove\n", ""), self.trial("--remove"))
+
+    def test_a_failed_reload_is_reported(self) -> None:
+        self.host.failing = "daemon-reload"
+        code, _, err = self.trial("--remove")
+        self.assertEqual(2, code)
+        self.assertIn("removed, but systemctl daemon-reload failed", err)
+
+    def test_the_real_host_runs_commands(self) -> None:
+        host = reset.Host()
+        self.assertEqual((0, "a\n", ""), host.run("echo", "a"))
+        with mock.patch.object(reset.os, "geteuid", return_value=1000):
+            self.assertFalse(host.is_root())
+
+    def test_the_trial_principal_is_the_setup_scripts(self) -> None:
+        script = (ROOT / "scripts/epf1_budgets/setup-store.sh").read_text(encoding="utf-8")
+        self.assertIn(f'principal_id = "{reset.TRIAL_PRINCIPAL}"', script)
+        self.assertIn(f'actor_entity_ids = ["{reset.TRIAL_ACTORS[0]}"]', script)
+        for credential in ("local-principal", "world-bodies", "gateway-revocation-signer"):
+            self.assertIn(f"pigloros.{credential}", script)
+
+
+if __name__ == "__main__":
+    unittest.main()

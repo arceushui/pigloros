@@ -582,16 +582,22 @@ def parity_suite(source: SourceTree, stated: dict) -> dict:
     }
 
 
-def host_problems(inputs: dict) -> list[str]:
+def anchor_problems(anchors: dict) -> list[str]:
+    """Where the two scopes' release trust files, by scope, break a rule."""
     found = [
         f"{mode} release trust is for the scope {anchor['deployment_scope']!r}"
-        for mode, anchor in inputs["anchors"].items()
+        for mode, anchor in anchors.items()
         if anchor["deployment_scope"] != mode
     ]
-    if len({anchor["operator_public_key"] for anchor in inputs["anchors"].values()}) == 1:
+    if len({anchor["operator_public_key"] for anchor in anchors.values()}) == 1:
         found.append("the two release trust files name one operator key; each scope has its own")
-    if inputs["anchors"]["air-gapped"]["drift_margin_seconds"] != 86400:
+    if anchors["air-gapped"]["drift_margin_seconds"] != 86400:
         found.append("air-gapped release trust: drift_margin_seconds is not 86400")
+    return found
+
+
+def host_problems(inputs: dict) -> list[str]:
+    found = anchor_problems(inputs["anchors"])
     machines = {inputs["facts"][mode]["facts"]["machine"] for mode in MODES}
     if len(machines) != 1:
         found.append(f"the two hosts have different architectures: {sorted(machines)}")
