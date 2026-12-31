@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -311,7 +312,14 @@ pub(super) struct Page {
     pub(super) browser: Browser,
     pub(super) url: String,
     _web: Web,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
+}
+
+impl Page {
+    /// The folder the browser saves downloads into.
+    pub(super) fn downloads(&self) -> &Path {
+        self.directory.path()
+    }
 }
 
 pub(super) fn signed_in(stub: &Stub) -> TestResult<Page> {
@@ -345,7 +353,7 @@ fn opened_at(address: SocketAddr) -> TestResult<Page> {
         browser,
         url,
         _web: web,
-        _directory: directory,
+        directory,
     })
 }
 

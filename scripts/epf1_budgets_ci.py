@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Prepare and run the EPF1 budget workloads on a throwaway CI runner.
+
+Usage:
+  epf1_budgets_ci.py prepare --work D --signer F --row-writer F --evaluator D --notices D
+  epf1_budgets_ci.py measure --work D --gateway F --signer F
+
+``prepare`` runs before the Gateway is built: it makes throwaway keys and trust
+records, the Air-Gapped bundle closure and a provisional release table in
+``<work>/table``. ``measure`` installs that build in each mode, prepares the
+store with ``epf1_budgets/setup-store.sh`` and runs every row of the workload
+lists with ``epf1_budget_tool.py``; the records go to ``<work>/records``.
+
+It installs programs, units and credentials, so it runs only on a throwaway CI
+runner with passwordless sudo. Its values are no release evidence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import epf1_budget_tool as tool
+import package_gateway
+from check_epf1_budget_runs import RUNS
+from check_gateway_restore_systemd import SERVE_UNITS, UNIT, Gateway, logged, reset_host, said
+from check_resident_keys_systemd import (
+    BINARY,
+    CLOSURE_HOME,
+    CREDENTIALS,
+    DATABASE,
+    ROOT,
+    SCRIPT,
+    SIGNER,
+    UNITS,
+    check,
+    credential,
+    keys,
+    make_trust,
+    root,
+    set_up_local_erasure,
+)
+
+LISTS = ROOT / "scripts/epf1_budgets"
+WORKLOADS = ("live", "replay", "deterministic")
+MODES = ("local", "air-gapped")
+# The file name, profile ID and scope of each release table row, as the row writer names them.
+TABLE_ROWS = (
+    ("live-local", "live-local-v1", "local"),
+    ("live-air-gapped", "live-air-gapped-v1", "air-gapped"),
+    ("replay-local", "replay-v1", "local"),
+    ("replay-air-gapped", "replay-v1", "air-gapped"),
+    ("deterministic-local", "deterministic-local-v1", "local"),
+    ("deterministic-air-gapped", "deterministic-air-gapped-v1", "air-gapped"),
+)
+# A label of the throwaway closure, which proves nothing.
+CLOSURE_VERSION = "0.0.0"
+# The tool needs Python 3.12, which is the system's on the runner.
+PYTHON = "/usr/bin/python3"
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+RUN_TIMEOUT = 3600
+
+
+def write_table(table: Path, tree: str, blob: str, document: bytes, trust: dict) -> None:
+    """Write the manifest and the six dossiers of the table that names the EPF1 files."""
+    anchors = {
+        mode: {
+            "policy_id": trust[mode]["policy_id"],
+            "operator_public_key": trust[mode]["operator_public_key"],
+            "genesis_tps1_digest": trust[mode]["genesis_digest"],
+        }
+        for mode in MODES
+    }
+    failure_policy = {
+        "path": package_gateway.FAILURE_POLICY,
+        "git_blob_id": blob,
+        "blake3": package_gateway.blake3(document).hex(),
+    }
+    rows = []
+    for name, profile_id, scope in TABLE_ROWS:
+        item = {
+            "profile_id": profile_id,
+            "scope": scope,
+            "signing_key_id": "deployment-operator",
+            "signing_root_version": 1,
+            "operator_public_key": anchors[scope]["operator_public_key"],
+        }
+        if profile_id.startswith("deterministic-"):
+            item["failure_policy"] = failure_policy
+        (table / f"{name}.md").write_text(
+            "A provisional record of a measurement run. It approves nothing.\n\n"
+            f"```pigloros-release-row\n{json.dumps(item, indent=2)}\n```\n",
+            encoding="utf-8",
+        )
+        rows.append(
+            {"profile_id": profile_id, "scope": scope, "epf1": f"{name}.epf1", "dossier": f"{name}.md"}
+        )
+    manifest = {
+        "source_tree_id": tree,
+        "local_anchor": anchors["local"],
+        "air_gapped_anchor": anchors["air-gapped"],
+        "failure_policy": {
+            "file": Path(package_gateway.FAILURE_POLICY).name,
+            "path": package_gateway.FAILURE_POLICY,
+            "git_mode": "100644",
+        },
+        "rows": rows,
+    }
+    (table / "release-table.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def git(*arguments: str) -> str:
+    done = subprocess.run(
+        ["git", "-C", str(ROOT), *arguments], check=True, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+def require_ci() -> None:
+    check(os.environ.get("CI") == "true", "this runs only on a throwaway CI runner")
+
+
+def prepare(options: argparse.Namespace) -> None:
+    require_ci()
+    work = options.work.resolve()
+    # The evaluator is packaged and the Gateway built from a source tree without these files.
+    check(not work.is_relative_to(ROOT), "the work directory must be outside the source tree")
+    work.mkdir(mode=0o700)
+    tree = git("rev-parse", "HEAD^{tree}")
+    blob = git("rev-parse", f"HEAD:{package_gateway.FAILURE_POLICY}")
+    trust = {}
+    for mode in MODES:
+        (work / mode).mkdir()
+        trust[mode] = make_trust(str(options.signer.resolve()), str(work / mode), mode)
+    closure = work / "closure"
+    package_gateway.copy_members(ROOT, options.notices, options.evaluator, closure)
+    package_gateway.write_manifest(closure, CLOSURE_VERSION)
+    table = work / "table"
+    table.mkdir()
+    policy = table / Path(package_gateway.FAILURE_POLICY).name
+    shutil.copyfile(ROOT / package_gateway.FAILURE_POLICY, policy)
+    writer = [str(options.row_writer.resolve()), str(table), tree]
+    subprocess.run([*writer, str(closure / "manifest.json"), str(policy)], check=True)
+    write_table(table, tree, blob, policy.read_bytes(), trust)
+    (work / "trust.json").write_text(json.dumps(trust), encoding="utf-8")
+
+
+def systemd_creds_shim(directory: Path, program: str = "/usr/bin/systemd-creds") -> Path:
+    """A ``systemd-creds`` for setup-store.sh that binds to the host key only.
+
+    The hosted runner has no TPM. The script and the hosts it prepares keep
+    ``host+tpm2``: the shim is on the PATH of the script's run here and nowhere else.
+    """
+    directory.mkdir()
+    shim = directory / "systemd-creds"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'exec {program} "${{@/#--with-key=host+tpm2/--with-key=host}}"\n',
+        encoding="ascii",
+    )
+    shim.chmod(0o755)
+    return directory
+
+
+def setup_store(shim: Path, *arguments: str) -> None:
+    script = str(LISTS / "setup-store.sh")
+    root("env", f"PATH={shim}:{SYSTEM_PATH}", "bash", script, *arguments)
+
+
+def install(gateway: str, mode: str, closure: Path) -> None:
+    """The install of the Gateway README, on a host without a Gateway."""
+    reset_host()
+    if not said("getent", "passwd", "pigloros"):
+        root("useradd", "--system", "--user-group", "--no-create-home", "pigloros")
+    units = ROOT / "deploy/systemd"
+    root("install", "-m", "0755", gateway, BINARY)
+    root("install", "-m", "0755", str(units / "piglor-gateway-resident-keys.sh"), SCRIPT)
+    root("install", "-d", "-m", "0700", CREDENTIALS)
+    provisioning = sorted(str(path) for path in units.glob("piglor-gateway-*.service"))
+    root("install", "-m", "0644", *provisioning, UNITS)
+    root("install", "-m", "0644", str(units / SERVE_UNITS[mode][0]), f"{UNITS}/{UNIT}")
+    root("install", "-m", "0644", str(units / "journald@pigloros.conf"), "/etc/systemd/")
+    if mode == "air-gapped":
+        installed = f"{CLOSURE_HOME}/closure"
+        root("install", "-d", "-m", "0755", CLOSURE_HOME)
+        root("cp", "-r", str(closure), installed)
+        root("chmod", "-R", "u=rwX,go=rX", installed)
+        root(BINARY, "verify-bundle", installed)
+    root("systemctl", "daemon-reload")
+
+
+def install_drop_ins(paths: list[str]) -> None:
+    """Install the serve unit's drop-ins that a workload list names for a row."""
+    directory = f"{UNITS}/{UNIT}.d"
+    root("rm", "-rf", directory)
+    root("mkdir", "-p", directory)
+    for path in paths:
+        # The Air-Gapped files are installed under the names of the Local ones.
+        name = Path(path).name.removeprefix("air-gapped-")
+        root("install", "-m", "0644", str(ROOT / path), f"{directory}/{name}")
+    root("systemctl", "daemon-reload")
+
+
+def rows_of(mode: str) -> list[tuple[Path, str, dict]]:
+    """Each workload list with each of its rows that runs on a host in ``mode``."""
+    rows = []
+    for workload in WORKLOADS:
+        path = LISTS / f"{workload}.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        rows += [
+            (path, row, chosen)
+            for row, chosen in document["rows"].items()
+            if tool.air_gapped(int(row)) == (mode == "air-gapped")
+        ]
+    return rows
+
+
+def prepare_store(host: Gateway, signer: str, work: Path, shim: Path, trust: dict) -> Path:
+    """The preparation of the README beside the workload lists; returns the saved store."""
+    directory = work / host.mode
+    # The first start creates the store and binds it to the mode.
+    host.start()
+    host.stop()
+    setup_store(shim, "principal")
+    set_up_local_erasure(
+        signer, str(directory), mode=host.mode, principal=None, trust=trust[host.mode]
+    )
+    keys("switch-on", DATABASE)
+    seed = directory / SIGNER
+    seed.write_bytes(os.urandom(32))
+    credential(SIGNER, str(seed))
+    setup_store(shim, "consent")
+    path, _, chosen = rows_of(host.mode)[0]
+    erasure = [each for each in chosen["drop_ins"] if each.endswith("local-erasure.conf")]
+    check(len(erasure) == 1, f"{path} names no erasure drop-in")
+    install_drop_ins(erasure)
+    host.start()
+    check(host.answer(200, "GET", "/v1/session")["consents"], "no consent was recorded")
+    host.stop()
+    prepared = Path(f"/root/prepared-{host.mode}")
+    setup_store(shim, "save", str(prepared))
+    return prepared
+
+
+def run_rows(host: Gateway, prepared: Path, records: Path) -> None:
+    """Every row of the mode, ``RUNS`` times; the records are judged afterwards."""
+    for path, row, chosen in rows_of(host.mode):
+        install_drop_ins(chosen["drop_ins"])
+        # Without registration every workload would be refused.
+        host.start()
+        logged(UNIT, "registration is active")
+        host.stop()
+        command = ["sudo", PYTHON, str(ROOT / "scripts/epf1_budget_tool.py"), "run"]
+        command += ["--list", str(path), "--row", row, "--prepared", str(prepared)]
+        command += ["--records", str(records), "--replace-store"]
+        for _ in range(RUNS):
+            done = subprocess.run(command, timeout=RUN_TIMEOUT)
+            print(f"{path.name} row {row}: exit {done.returncode}", flush=True)
+
+
+def measure(options: argparse.Namespace) -> None:
+    require_ci()
+    work = options.work.resolve()
+    gateway, signer = str(options.gateway.resolve()), str(options.signer.resolve())
+    trust = json.loads((work / "trust.json").read_text(encoding="utf-8"))
+    records = work / "records"
+    records.mkdir()
+    shim = systemd_creds_shim(work / "shim")
+    # The tool refuses to measure with swap on.
+    root("swapoff", "-a")
+    actor = json.loads((LISTS / "live.json").read_text(encoding="utf-8"))["variables"]["actor"]
+    try:
+        for mode in MODES:
+            install(gateway, mode, work / "closure")
+            host = Gateway(mode, actor)
+            run_rows(host, prepare_store(host, signer, work, shim, trust), records)
+    finally:
+        root("chown", "-R", f"{os.getuid()}:{os.getgid()}", str(records))
+        # The serve unit logs to a journal namespace of its own.
+        root(
+            "journalctl", "--no-pager", "--boot", "--namespace=*", "--unit=piglor-gateway*",
+            "--lines=1000",
+        )
+
+
+def parse_arguments(arguments: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    before = commands.add_parser("prepare", help="make the build's provisional release table")
+    for name in ("--work", "--signer", "--row-writer", "--evaluator", "--notices"):
+        before.add_argument(name, type=Path, required=True)
+    after = commands.add_parser("measure", help="install the build and run every row")
+    for name in ("--work", "--gateway", "--signer"):
+        after.add_argument(name, type=Path, required=True)
+    return parser.parse_args(arguments)
+
+
+def main(arguments: list[str]) -> None:
+    options = parse_arguments(arguments)
+    if options.command == "prepare":
+        prepare(options)
+    else:
+        measure(options)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

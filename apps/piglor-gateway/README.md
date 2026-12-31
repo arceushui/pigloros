@@ -552,8 +552,9 @@ table's anchor. It then registers, under that profile:
 
 Both are configured with the recorded [world bodies](#world-bodies). A refusal never stops `serve`:
 everything else is served as before, and standard error says whether registration is active and
-whether a World catalogue is composed, with the cause. An Air-Gapped Gateway registers nothing yet,
-because no startup check verifies the bundle closure its live profile needs.
+whether a World catalogue is composed, with the cause. An Air-Gapped Gateway installs its live
+profile only when the release table's Air-Gapped profiles name the manifest digest of the
+`--bundle` closure.
 
 Each fresh request under the registration reads the current TPS1, so any refusal of the live row
 stops it without a restart: a revocation, an expired TPS1, a dropped signing root or profile
@@ -1045,8 +1046,10 @@ only in the encrypted credential.
 The erasure drop-ins pass `--require-export-signer`: `serve` then refuses to start when the
 credential is missing, unreadable or not the store's active export key. `serve` never registers a
 key for a database. Without the flag, `serve` loads no export key for a database: it still serves
-exports, but their manifests say `unsigned` and a Replay of one ends `invalid-manifest`. A Gateway
-without a database file makes a key in memory, which ends with the process.
+exports, but their manifests say `unsigned` and a Replay of one ends `invalid-manifest`. A serve
+that holds the key signs the export manifest on each read, and the web client saves that signature
+as `signature.json` beside the members. A Gateway without a database file makes a key in memory,
+which ends with the process.
 
 To replace the key, make a new seed with the command of step 6, start the provision unit again (it
 stops a running Gateway), then start the Gateway. The new key gets the next epoch and prints a new
