@@ -84,6 +84,11 @@ REVIEWED_LINES = {
         SMOKE_RUN + "${{ inputs.environment }}",
         "docker stop pigloros-smoke",
     },
+    "deploy/systemd/piglor-gateway-resident-keys.sh": {
+        # Paths that the unit hides; nothing runs or pulls an image.
+        '"InaccessiblePaths=-/run/docker.sock -/run/docker -/run/cri-dockerd.sock'
+        ' -/run/containerd -/run/buildkit -/run/podman -/run/crio -/run/k3s"',
+    },
     "scripts/check-gateway-image-notices.sh": {
         'docker run --rm --entrypoint sh "${image}" -c "${inspect}" sh'
         ' "${dir}/THIRD-PARTY-NOTICES.txt" "${dir}/third-party-notices.json"',

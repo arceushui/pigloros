@@ -942,6 +942,62 @@ systemctl enable --now piglor-gateway.service
 Check `/health` as after the [first start](#first-start). Later changes of the TPS1 are in
 [Trust policy operations](#trust-policy-operations).
 
+### Connections of a Local Gateway
+
+The Local serve units let the Gateway exchange IP traffic with `127.0.0.1` and `::1` only, so it
+can't connect to another computer. They also hide the sockets of the host's DNS resolver, D-Bus,
+container and snap services, which could look up a name or connect for it. This limits what a bug
+or a hacked library in the Gateway can send out. It does not stop:
+
+- a person with root on the host, who can change the unit;
+- data handed to any other program on the host that listens on loopback or has a Unix socket of its
+  own, for example a proxy;
+- the browser and the web client's own server, which are other programs with their own units.
+
+A daemon that is installed or restarted while the Gateway runs can make its socket visible again, so
+restart the Gateway afterwards.
+
+The units that run one setup command have no network at all and hide the same sockets.
+
+Another computer can't connect to the Gateway directly. A reverse proxy or an SSH tunnel on the host
+still lets it in.
+
+systemd starts the unit without the address rule on a system that can't enforce it, so check the
+host once. Use the address of another computer that serves HTTP:
+
+```bash
+systemctl show piglor-gateway.service -p IPAddressDeny -p IPAddressAllow
+curl --noproxy '*' --max-time 5 http://<address>/
+systemd-run --wait --pipe -p IPAddressDeny=any -p 'IPAddressAllow=127.0.0.1 ::1' \
+  curl --noproxy '*' --max-time 5 http://<address>/
+```
+
+The first command shows that the installed unit has the rule. The first `curl` must answer. The
+second runs under the same rule and must time out, with `curl` error 28; if it answers, the host
+does not enforce the rule.
+
+A Gateway that serves the public Prediction Ledger to other computers needs its own host or its own
+unit, user and database, apart from the Gateway that holds your data. Its unit names an address of
+the host, grants public reading and lets the readers in. As a drop-in on a host of its own, for
+example:
+
+```ini
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 --network-grant public-read-only 192.168.1.10:8080 /var/lib/pigloros/gateway.db
+IPAddressAllow=192.168.1.0/24
+```
+
+Check `/health` there at that address, not at `127.0.0.1`.
+
+The rule works in both directions, so that Gateway can also connect to those addresses. An empty
+`IPAddressDeny=` line removes the rule: every computer can then read the Ledger, and the Gateway can
+connect anywhere.
+
 ### Switch on resident keys
 
 Do this once the Gateway serves under Local erasure: from then on a start without
@@ -988,9 +1044,9 @@ only in the encrypted credential.
 
 The erasure drop-ins pass `--require-export-signer`: `serve` then refuses to start when the
 credential is missing, unreadable or not the store's active export key. `serve` never registers a
-key for a database. Without the flag, exports still work. The Gateway doesn't sign an export yet:
-every export manifest says `unsigned`. A Gateway without a database file makes a key in memory, which
-ends with the process.
+key for a database. Without the flag, `serve` loads no export key for a database: it still serves
+exports, but their manifests say `unsigned` and a Replay of one ends `invalid-manifest`. A Gateway
+without a database file makes a key in memory, which ends with the process.
 
 To replace the key, make a new seed with the command of step 6, start the provision unit again (it
 stops a running Gateway), then start the Gateway. The new key gets the next epoch and prints a new
