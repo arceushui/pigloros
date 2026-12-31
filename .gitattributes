@@ -14,3 +14,4 @@ fixtures/conformance/trust/*.tps1 binary
 # The manifest holds the digest of these exact bytes.
 deploy/web/client/** text eol=lf
 apps/pos-cli/tests/web_client/stand_in/* text eol=lf
+fixtures/client-conformance/*/*.cbor binary
