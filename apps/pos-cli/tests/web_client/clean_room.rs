@@ -206,7 +206,7 @@ pub struct Cli {
 
 /// One run of the client.
 pub struct Ran {
-    code: Option<i32>,
+    pub(super) code: Option<i32>,
     lines: usize,
     pub(super) documents: Vec<Value>,
     pub(super) report: String,
@@ -308,7 +308,7 @@ impl Cli {
         Ok(())
     }
 
-    fn run(&self, arguments: &[&str]) -> TestResult<Ran> {
+    pub(super) fn run(&self, arguments: &[&str]) -> TestResult<Ran> {
         let log = self.path("requests.log");
         let output = self
             .python(&["/client/pigloros.py"])?

@@ -265,20 +265,28 @@ fn erase(cli: &Cli) -> TestResult {
     let id = text(&receipt["request_id"])?;
     let deadline = Instant::now() + Duration::from_mins(1);
     loop {
-        let ran = cli.expect(0, &["erasure", "status", id])?;
-        let erasure = &ran.documents.last().ok_or("an erasure")?["data"];
-        let state = text(&erasure["state"])?;
-        if matches!(state, "complete" | "partial-failure") {
-            // A Local host keeps records on its own Timelines, so it cannot prove them gone.
-            assert_eq!(state, "partial-failure", "{}", ran.report);
-            let claim = text(&erasure["replay_claim"])?;
-            assert_ne!(claim, "exact", "{}", ran.report);
-            assert!(
-                noted(&ran.documents, &format!("Replay claim: {claim}")),
-                "{}",
-                ran.report
-            );
-            return Ok(());
+        let ran = cli.run(&["erasure", "status", id])?;
+        let last = ran.documents.last().ok_or("an erasure")?;
+        let problem = &last["problem"];
+        // A retryable 503 says the host cannot answer yet, so the state is read again.
+        let not_yet =
+            ran.code == Some(4) && problem["status"] == 503 && problem["retryable"] == true;
+        if !not_yet {
+            assert_eq!(ran.code, Some(0), "{}", ran.report);
+            let erasure = &last["data"];
+            let state = text(&erasure["state"])?;
+            if matches!(state, "complete" | "partial-failure") {
+                // Local erasure keeps records on the host's own Timelines, so it cannot
+                // prove them gone.
+                assert_eq!(state, "partial-failure", "{}", ran.report);
+                assert_eq!(erasure["replay_claim"], WEAKENED, "{}", ran.report);
+                assert!(
+                    noted(&ran.documents, &format!("Replay claim: {WEAKENED}")),
+                    "{}",
+                    ran.report
+                );
+                return Ok(());
+            }
         }
         assert!(Instant::now() < deadline, "{}", ran.report);
         thread::sleep(Duration::from_millis(200));
@@ -308,7 +316,7 @@ fn weakened(
     );
     let after = cli.data(&["export", "get", &export.id])?;
     assert_eq!(after["state"], "degraded", "{after}");
-    assert_ne!(after["replay_claim"], "exact", "{after}");
+    assert_eq!(after["replay_claim"], WEAKENED, "{after}");
     cli.refused(3, "deleted", &["ensemble", "result", ensemble])?;
     cli.refused(3, "deleted", &["replay", "get", replay])
 }
