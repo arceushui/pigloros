@@ -203,9 +203,9 @@ def check_connections(pid: str) -> None:
             check(not answers(url, group), f"the unit reaches {host}")
     for path in HIDDEN_SOCKETS:
         check(exists(path), f"the runner has no {path}")
-        inside = ["sudo", "nsenter", "--target", pid, "--mount", "test", "-e", path]
+        inside = ["sudo", "nsenter", "--target", pid, "--mount", "test", "!", "-e", path]
         found = subprocess.run(inside, timeout=TIMEOUT).returncode
-        check(found == 1, f"{path} inside the unit: test gave {found}")
+        check(found == 0, f"{path} is not hidden in the unit: {found}")
 
 
 def serve_and_check(what: str, fork: bool, local: bool) -> None:

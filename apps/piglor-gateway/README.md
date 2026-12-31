@@ -953,6 +953,11 @@ or a hacked library in the Gateway can send out. It does not stop:
   own, for example a proxy;
 - the browser and the web client's own server, which are other programs with their own units.
 
+A daemon that is installed or restarted while the Gateway runs can make its socket visible again, so
+restart the Gateway afterwards.
+
+The units that run one setup command have no network at all and hide the same sockets.
+
 Another computer can't connect to the Gateway directly. A reverse proxy or an SSH tunnel on the host
 still lets it in.
 
@@ -976,11 +981,17 @@ the host, grants public reading and lets the readers in. As a drop-in on a host 
 example:
 
 ```ini
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
 [Service]
 ExecStart=
 ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 --network-grant public-read-only 192.168.1.10:8080 /var/lib/pigloros/gateway.db
 IPAddressAllow=192.168.1.0/24
 ```
+
+Check `/health` there at that address, not at `127.0.0.1`.
 
 The rule works in both directions, so that Gateway can also connect to those addresses. An empty
 `IPAddressDeny=` line removes the rule: every computer can then read the Ledger, and the Gateway can

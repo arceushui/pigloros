@@ -19,6 +19,8 @@ mod tests {
         include_str!("../../../deploy/systemd/piglor-gateway-local-principal-provision.service");
     const EXPORT_SIGNER_PROVISION: &str =
         include_str!("../../../deploy/systemd/piglor-gateway-export-signer-provision.service");
+    const RESIDENT_KEYS_SCRIPT: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-resident-keys.sh");
     const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
@@ -168,6 +170,38 @@ mod tests {
             .collect()
     }
 
+    /// The sockets of daemons that would look up a name or connect for a
+    /// process are files, so a private network alone doesn't close them.
+    #[test]
+    fn every_unit_of_the_program_hides_the_same_host_daemons() -> std::io::Result<()> {
+        let hidden = starting_with(AIR_GAPPED, "InaccessiblePaths");
+        assert_eq!(hidden.len(), 3);
+        for path in &hidden {
+            assert!(
+                RESIDENT_KEYS_SCRIPT.contains(&format!("\"{path}\"")),
+                "{path}"
+            );
+        }
+        let mut units = 0;
+        for (name, text) in shipped()? {
+            let settings = service_settings(&text);
+            assert!(!settings.contains(&"InaccessiblePaths="), "{name}");
+            let runs_the_program = settings
+                .iter()
+                .any(|line| line.starts_with("ExecStart=/usr/bin/piglor-gateway "));
+            if runs_the_program && !text.contains("\nExecStart=\n") {
+                let found = settings
+                    .into_iter()
+                    .filter(|line| line.starts_with("InaccessiblePaths"))
+                    .collect::<Vec<_>>();
+                assert_eq!(found, hidden, "{name}");
+                units += 1;
+            }
+        }
+        assert_eq!(units, 14);
+        Ok(())
+    }
+
     /// No other shipped file, a drop-in included, may touch the address rule.
     #[test]
     fn each_local_serve_unit_reaches_no_other_computer() -> std::io::Result<()> {
@@ -179,8 +213,8 @@ mod tests {
                 .extension()
                 .is_some_and(|extension| extension == "service")
                 && settings.iter().any(|line| {
-                    line.starts_with("ExecStart=")
-                        && line.contains(" serve --profile gateway-mode-local-v1 ")
+                    line.starts_with("ExecStart=/usr/bin/piglor-gateway serve ")
+                        && line.contains(" gateway-mode-local-v1 ")
                 });
             if !is_local_serve {
                 assert_eq!(rules.count(), 0, "{name}");
@@ -190,8 +224,6 @@ mod tests {
             for rule in ["IPAddressDeny=any", "IPAddressAllow=127.0.0.1 ::1"] {
                 assert!(settings.contains(&rule), "{name}: {rule}");
             }
-            let hidden = starting_with(AIR_GAPPED, "InaccessiblePaths");
-            assert_eq!(starting_with(&text, "InaccessiblePaths"), hidden, "{name}");
             let daemons = starting_with(AIR_GAPPED, "After=");
             require(&text, &daemons);
             guarded.push(name);
