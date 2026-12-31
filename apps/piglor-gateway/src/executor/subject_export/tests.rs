@@ -913,7 +913,7 @@ fn a_frozen_member_contributes_no_commit_epoch() {
     let actor = EntityId::new();
     let root = owned_root(&mut host, actor, 1);
     let admission = export_admission_of(ExportLimitsV1::SERVED);
-    let mut epochs = |host: &mut ErasureExecutionHostV1, key: &str| {
+    let epochs = |host: &mut ErasureExecutionHostV1, key: &str| {
         let commit = fresh_export_commit(actor, key, EVENTS);
         export_ok(admit_export(host, &commit, &admission))
             .must()

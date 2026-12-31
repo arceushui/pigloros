@@ -45,7 +45,9 @@ pub(super) fn fold_all(
     host: &mut ErasureExecutionHostV1,
     fold: &mut ExportFoldV1,
 ) -> ExportResult<()> {
-    while let Some(mut timeline) = fold.next_timeline()? {
+    loop {
+        let next = fold.next_timeline()?;
+        let Some(mut timeline) = next else { break };
         loop {
             let step = export_fold_step(host, &mut timeline, &fold.context())?;
             fold.count(step);

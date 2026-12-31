@@ -55,7 +55,7 @@ use crate::{
                 append_export_event, export_admission_of, exports_events, fresh_export_commit,
                 member_bytes_of, owned_root, read_export_page, MustV1, EVENTS, PRINCIPAL,
             },
-            ExportAdmissionV1, ExportKeepV1, ReplayExportRecordV1,
+            ExportAdmissionV1, ExportKeepV1, ExportLimitsV1, ReplayExportRecordV1,
         },
     },
     export_signer::{serve_export_signer, ExportSignerV1},
@@ -1248,10 +1248,10 @@ fn paused_attempt(
             loop {
                 history = match history {
                     ReplayHistoryStateV1::Folding(fold) => {
-                        match replay_fold_step(host, &open, fold) {
-                            Ok(state) => state,
-                            Err(_) => return ReplayStepV1::Retry,
-                        }
+                        let Ok(state) = replay_fold_step(host, &open, fold) else {
+                            return ReplayStepV1::Retry;
+                        };
+                        state
                     }
                     ReplayHistoryStateV1::Ready(fold) => replay_result(*fold).must(),
                     done => break ReplayPendingV1::Open(open, done),

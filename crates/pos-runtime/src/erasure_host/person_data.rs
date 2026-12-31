@@ -390,16 +390,17 @@ impl OpenedDataHoldsV1 {
     /// under the key of `owner`, to stop. Returns whether there is such a run.
     #[cfg(target_os = "linux")]
     pub(super) fn ask_to_stop(&self, timelines: &[TimelineId], owner: OwnerIdV1) -> bool {
-        let held = self.held();
-        let taken = held.iter().filter(|(data, _)| match data {
-            OpenedDataV1::Timeline(timeline) => timelines.contains(timeline),
-            OpenedDataV1::Person(person) => person_owner(*person) == Some(owner),
-        });
-        taken
+        let asked = self
+            .held()
+            .iter()
+            .filter(|(data, _)| match data {
+                OpenedDataV1::Timeline(timeline) => timelines.contains(timeline),
+                OpenedDataV1::Person(person) => person_owner(*person) == Some(owner),
+            })
             .flat_map(|(_, runs)| runs)
             .map(|stop| stop.store(true, Ordering::SeqCst))
-            .count()
-            > 0
+            .count();
+        asked > 0
     }
 
     fn release(&self, data: OpenedDataV1, stop: &Arc<AtomicBool>) {
