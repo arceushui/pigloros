@@ -101,10 +101,10 @@ COVERAGE_ENV = {
     "CARGO_INCREMENTAL": "0",
     "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
 }
-# The script, or else the action name, of every coverage step before the
-# measuring run. Any of them could redirect a later step through GITHUB_ENV or
+# Every coverage step before the measuring run, whole except for action
+# commits. Any of them could redirect a later step through GITHUB_ENV or
 # GITHUB_PATH or edit scripts/, so review a change for that, then update this.
-EARLIER_COVERAGE_STEPS_SHA256 = '0ab5f4075e4647173be728ecdb60ef41969e81d9e3cd1a424c78317418a15c57'
+EARLIER_COVERAGE_STEPS_SHA256 = '17ae6a4412e6230dda2772ce1e6cb747e56216d7bb0b6ca5825b5dc72f4b066b'
 SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
@@ -554,11 +554,14 @@ def check_measured_lcov(coverage_steps: list) -> None:
 
 def check_earlier_coverage_steps(coverage_steps: list) -> None:
     earlier = coverage_steps[: coverage_steps.index(MEASURED_LCOV_STEPS[0])]
-    require(all("shell" not in step for step in earlier), "coverage steps must run in the default shell")
-    programs = [step.get("run", str(step.get("uses")).partition("@")[0]) for step in earlier]
+    unpinned = [
+        {**step, "uses": step["uses"].partition("@")[0]} if "uses" in step else step
+        for step in earlier
+    ]
+    digest = hashlib.sha256(json.dumps(unpinned, sort_keys=True).encode("utf-8")).hexdigest()
     require(
-        hashlib.sha256(json.dumps(programs).encode("utf-8")).hexdigest() == EARLIER_COVERAGE_STEPS_SHA256,
-        "coverage steps before the measuring run differ from the reviewed ones",
+        digest == EARLIER_COVERAGE_STEPS_SHA256,
+        f"coverage steps before the measuring run differ from the reviewed ones (digest {digest})",
     )
 
 

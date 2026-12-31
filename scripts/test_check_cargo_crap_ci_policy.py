@@ -654,15 +654,27 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                 steps.insert(position(steps), step)
                 with self.assertRaisesRegex(CHECKER.PolicyError, "before the measuring run"):
                     CHECKER.check_workflow(self.write(workflow))
-        for label, changes, message in (
-            ("changes a script", {"run": "true"}, "before the measuring run"),
-            ("changes the shell", {"shell": "bash -c 'true; . {0}'"}, "default shell"),
+        def script(step: dict) -> bool:
+            return "run" in step
+
+        def checkout(step: dict) -> bool:
+            return str(step.get("uses", "")).startswith("actions/checkout@")
+
+        for label, matches, changes in (
+            ("changes a script", script, {"run": "true"}),
+            ("changes the shell", script, {"shell": "bash -c 'true; . {0}'"}),
+            ("sets BASH_ENV", script, {"env": {"BASH_ENV": "/tmp/substituted"}}),
+            ("moves the working directory", script, {"working-directory": "/tmp"}),
+            ("changes the condition", script, {"if": "${{ always() }}"}),
+            ("checks out another tree", checkout, {"with": {"ref": "refs/heads/other"}}),
         ):
             with self.subTest(label):
                 workflow = copy.deepcopy(self.workflow)
                 steps = workflow["jobs"]["coverage"]["steps"]
-                next(step for step in steps[: position(steps)] if "run" in step).update(changes)
-                with self.assertRaisesRegex(CHECKER.PolicyError, message):
+                next(step for step in steps[: position(steps)] if matches(step)).update(changes)
+                with self.assertRaisesRegex(
+                    CHECKER.PolicyError, r"before the measuring run .*\(digest [0-9a-f]{64}\)"
+                ):
                     CHECKER.check_workflow(self.write(workflow))
 
     def test_a_new_pin_of_an_earlier_action_needs_no_new_digest(self) -> None:
