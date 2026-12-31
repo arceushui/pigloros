@@ -10,9 +10,9 @@ Linux LCOV lacks, a record outside that source tree, a wrong checkout or a
 tampered digest is refused; missing observations are never invented.
 
 cargo-crap derives each function's coverage from the DA records alone, so adding
-to those is the whole merge: the FN, FNDA, BRDA and BRF/BRH records keep the
-hosted Linux run's values. A U-tier line that was executed but that the Linux
-record does not list would be observed and then dropped, so it is refused.
+to those is the whole merge, and the hosted LCOV holds only line records. A
+U-tier line that was executed but that the Linux record does not list would be
+observed and then dropped, so it is refused.
 """
 
 from __future__ import annotations
