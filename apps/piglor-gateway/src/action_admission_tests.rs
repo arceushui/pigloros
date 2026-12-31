@@ -13,9 +13,12 @@ use pos_core::{
     AuthorizationDenialRecordV1, AuthorizationDenialScopeV1, AuthorizationDenialSuppressionV1,
     CanonicalBytes, CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1,
     CapabilityRevocationV1, CapabilityScopeDraftV1, CapabilityScopeV1, EntityId,
-    ErasureRecoveryLimitsV1, Hash, Kind, PrincipalRefV1, ProposedAction, Seq, TimelineId, WallTime,
+    ErasureRecoveryLimitsV1, Hash, Kind, PrincipalRefV1, ProposedAction, RecordedSetCountsV1, Seq,
+    TimelineId, WallTime,
 };
 use pos_runtime::ErasureExecutionHostV1;
+use pos_store::factual_segment_plan::SegmentRolloverV1;
+use pos_store::sqlite::SqliteStore;
 use pos_store::StoreConfig;
 use tokio::sync::broadcast;
 
@@ -1255,6 +1258,51 @@ fn only_denial(
         [(1, AuthorizationDenialEvidenceV1::Denial(record))] => Ok(*record),
         other => Err(format!("expected exactly one denial record, got {other:?}").into()),
     }
+}
+
+/// A human action over a full dependency segment opens the next one, unless
+/// the host's composition switched rollover off.
+#[tokio::test]
+async fn a_full_segment_rolls_over_unless_the_composition_switches_rollover_off() -> TestResult {
+    for (rollover, rolls) in [
+        (SegmentRolloverV1::Active, true),
+        (SegmentRolloverV1::Off, false),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let config = sqlite_config(&directory, "rollover.sqlite")?;
+        let StoreConfig::Sqlite { path } = &config else {
+            return Err("not a file store".into());
+        };
+        let composition =
+            pos_runtime::ErasureCoordinatorCompositionV1::closed().with_segment_rollover(rollover);
+        let opened = ErasureExecutionHostV1::open_with_authority(
+            config.clone(),
+            &composition,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )?;
+        let actor = EntityId::new();
+        let authorization = test_authorization_for(actor);
+        let fixture = fixture_with(opened, authorization, actor, EntityId::new()).await?;
+        admitted(submit(&fixture, 1, None, Some(0)).await?)?;
+        // The first node count that has no room for one more Tick.
+        let full = RecordedSetCountsV1 {
+            nodes: 934_465,
+            edges: 0,
+            inputs: 0,
+        };
+        SqliteStore::open(path)?.fill_factual_set_for_test(fixture.timeline, full)?;
+
+        let second = submit(&fixture, 2, None, Some(1)).await?;
+
+        if rolls {
+            assert_eq!(admitted(second)?.event().seq, Seq::from_u64(2));
+        } else {
+            let refused = rejected(second)?;
+            assert!(matches!(refused, GatewayError::DependencySetExhausted));
+        }
+        fixture.gateway.shutdown().await?;
+    }
+    Ok(())
 }
 
 fn sqlite_config(directory: &tempfile::TempDir, name: &str) -> TestResult<StoreConfig> {
