@@ -19,6 +19,7 @@ use super::*;
 use crate::failing_keys::{fails_whole, KeyedStoreV1};
 
 mod closure;
+mod steps;
 
 /// The fewest recorded nodes that leave no room for one more Tick.
 const FULL_NODES: usize = MAX_RECORDED_DEPENDENCY_NODES_V1 - MAX_TICK_DEPENDENCY_NODES_V1 + 1;

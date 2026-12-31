@@ -2598,3 +2598,6 @@ fn a_scan_over_a_sealed_prefix_refuses_what_one_read_refuses() -> TestResult {
     );
     Ok(())
 }
+
+#[path = "support/sealed_history.rs"]
+mod sealed_history;

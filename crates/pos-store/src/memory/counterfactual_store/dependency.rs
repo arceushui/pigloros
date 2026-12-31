@@ -2248,6 +2248,19 @@ impl MemoryStore {
         rows.segments.chain.remove(&tick);
     }
 
+    /// Take the edges from every node the Tick `tick` recorded, as a faulty
+    /// store would leave them.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn drop_record_edges_for_test(&mut self, timeline: TimelineId, tick: u64) {
+        let rows = self.dependency_prefixes.sets.entry(timeline).or_default();
+        for node in rows.nodes.values_mut() {
+            if node.record_tick == tick {
+                node.edges.count = 0;
+            }
+        }
+    }
+
     /// The segment rows held for the Timeline, read by no fence: seals,
     /// frontiers, then chain rows.
     #[must_use]

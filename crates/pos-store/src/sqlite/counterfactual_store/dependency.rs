@@ -2075,13 +2075,16 @@ const DIGEST_NODES_SQL: &str = "SELECT n.tick, n.scheduler_position, n.owner_id,
 /// The latest step node (output ordinal zero) of an owner (`?3`) in the prefix
 /// set (`?2`) at or below the bound (`?4`).
 ///
+/// The by-owner index is named because the primary key also serves the order,
+/// by scanning the set back to the owner's Tick.
+///
 /// `ORDER BY tick DESC, scheduler_position DESC` equals the in-memory
 /// adapter's last write wins over the canonical node order. If slice 8 adds a
 /// `scheduler_position >= 1` filter to the step lookup, it must be applied to
 /// both adapters.
 const STEP_NODE_SQL: &str = "SELECT tick, scheduler_position, owner_id, output_ordinal,
             schema_id, artifact_digest, class, origin, sealed, record_tick, record_position
-     FROM counterfactual_dependency_nodes
+     FROM counterfactual_dependency_nodes INDEXED BY counterfactual_dependency_nodes_by_owner
      WHERE timeline_id = ?1 AND generation = ?2 AND owner_id = ?3
        AND output_ordinal = 0 AND tick <= ?4
      ORDER BY tick DESC, scheduler_position DESC LIMIT 1";
@@ -3726,6 +3729,61 @@ impl SqliteStore {
             .map_err(Self::into_storage_error)
     }
 
+    /// Take the edges from every node the Tick `tick` recorded, as a faulty
+    /// store would leave them, behind the immutability trigger and on this
+    /// store's own connection.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn drop_record_edges_for_test(
+        &self,
+        timeline: TimelineId,
+        tick: u64,
+    ) -> Result<(), CoreError> {
+        let CounterfactualSchemaObjectV1 { name, body, .. } = NODES_IMMUTABLE;
+        let sql = format!(
+            "DROP TRIGGER {name};
+             UPDATE counterfactual_dependency_nodes SET edge_count = 0
+             WHERE timeline_id = '{timeline}' AND record_tick = {tick};
+             CREATE TRIGGER {name} {body};"
+        );
+        self.conn
+            .execute_batch(&sql)
+            .map_err(Self::into_storage_error)
+    }
+
+    /// Run `read` and return what it answers with the number of `SQLite`
+    /// virtual-machine steps it takes on this store's own connection.
+    ///
+    /// # Errors
+    /// Returns a storage fault.
+    #[doc(hidden)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn counted_steps_for_test<T>(
+        &mut self,
+        read: impl FnOnce(&Self) -> T,
+    ) -> Result<(T, u64), CoreError> {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = std::sync::Arc::clone(&steps);
+        self.conn
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .and_then(|()| {
+                let found = read(self);
+                self.conn
+                    .progress_handler(0, None::<fn() -> bool>)
+                    .map(|()| (found, steps.load(std::sync::atomic::Ordering::Relaxed)))
+            })
+            .map_err(Self::into_storage_error)
+    }
+
     /// The segment rows of a Timeline, under its erasure read fence.
     ///
     /// # Errors
@@ -3846,6 +3904,29 @@ mod tests {
             [],
             |row| row.get::<_, i64>(0),
         ))
+    }
+
+    /// The latest step node of an owner is one seek of the by-owner index
+    /// and reads no edge row.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn the_step_node_of_an_owner_is_a_seek_of_the_by_owner_index() {
+        let (store, _) = published_store();
+        let explain = format!("EXPLAIN QUERY PLAN {STEP_NODE_SQL}");
+        let values = params!["timeline", PREFIX_GENERATION, "owner", 1_i64];
+        let mut statement = ok(store.conn.prepare(&explain));
+        let rows = statement.query_map(values, |row| row.get::<_, String>(3));
+        let steps = ok(ok(rows).collect::<rusqlite::Result<Vec<_>>>());
+
+        let seek = "SEARCH counterfactual_dependency_nodes USING INDEX \
+                    counterfactual_dependency_nodes_by_owner";
+        assert!(steps[0].starts_with(seek), "{steps:?}");
+        assert!(
+            !steps
+                .iter()
+                .any(|step| step.contains("SCAN") || step.contains("edge")),
+            "{steps:?}"
+        );
     }
 
     /// An in-doubt invalidation with a record is `OutcomeUnknown`, records
