@@ -327,19 +327,19 @@ impl ExportBuildV1 {
             .pins
             .row(ExportRowIdV1::Timeline(id))
             .ok_or(ExportBuildErrorV1::Internal)?;
-        let meta = row.meta.clone().filter(|_| available && row.readable());
-        let Some(meta) = meta else {
-            let member = match row.state {
-                ExportRowStateV1::Hidden => hidden_export_member(id),
-                _ => frozen_export_member(id),
-            };
+        let unread = match row.state {
+            ExportRowStateV1::Hidden => Some(hidden_export_member(id)),
+            _ => (!available || !row.readable()).then(|| frozen_export_member(id)),
+        };
+        if let Some(member) = unread {
             let member = if ensemble {
                 export_as_ensemble(member, id)
             } else {
                 member
             };
             return self.push_member(member);
-        };
+        }
+        let meta = row.meta.clone().ok_or(ExportBuildErrorV1::Internal)?;
         let keep_bytes = self.keep == ExportKeepV1::Bytes;
         let writer = if ensemble {
             ExportMemberWriterV1::ensemble(id, self.actor, local_head, keep_bytes)
@@ -524,7 +524,7 @@ impl ExportBuildV1 {
         timeline: TimelineId,
         (first, next): (u64, u64),
     ) -> BuildResult<()> {
-        let Some(epochs) = self.epochs.as_mut() else {
+        let Some(epochs) = self.epochs.as_mut().filter(|_| next > first) else {
             return Ok(());
         };
         export_call_epochs(
@@ -717,21 +717,26 @@ mod tests {
     };
     use super::*;
 
+    /// The build of a fresh request for one Event of an owned root.
+    fn fresh_build(host: &mut ErasureExecutionHostV1) -> ExportBuildV1 {
+        let actor = EntityId::new();
+        owned_root(host, actor, 1);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let admission = export_admission_of(ExportLimitsV1::SERVED);
+        let pinned = pin_new_export(host, &commit, &admission, Instant::now());
+        let new = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => Some(*new),
+            ExportPinV1::Retried(_) => None,
+        };
+        new.ok_or("a fresh request builds").must().build
+    }
+
     /// A change and a freeze that a step met are answered as a change, whatever
     /// the pinned rows answer now.
     #[test]
     fn a_change_or_a_freeze_met_by_a_step_is_answered_as_a_change() {
         let mut host = export_host();
-        let actor = EntityId::new();
-        owned_root(&mut host, actor, 1);
-        let commit = fresh_export_commit(actor, "k-1", EVENTS);
-        let admission = export_admission_of(ExportLimitsV1::SERVED);
-        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
-        let new = match export_ok(pinned).must() {
-            ExportPinV1::Build(new) => Some(*new),
-            ExportPinV1::Retried(_) => None,
-        };
-        let build = new.ok_or("a fresh request builds").must().build;
+        let build = fresh_build(&mut host);
         let frozen = ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen);
         for error in [ExportBuildErrorV1::Changed, frozen] {
             let answer = export_ok(build.step_refusal(&mut host, error)).must();
@@ -740,6 +745,22 @@ mod tests {
                 "Store(ErasureContainmentUnavailable)"
             );
         }
+    }
+
+    /// A read call that answers no Event looks up no epoch, so it meets no
+    /// deadline either; one that answers an Event meets the passed deadline.
+    #[test]
+    fn a_call_without_events_looks_up_no_epoch() {
+        let mut host = export_host();
+        let mut build = fresh_build(&mut host);
+        build.budget.deadline = Instant::now();
+        let timeline = TimelineId::new();
+        assert!(build.note_call_epochs(&mut host, timeline, (1, 1)).is_ok());
+        let looked_up = build.note_call_epochs(&mut host, timeline, (1, 2));
+        assert!(matches!(
+            looked_up,
+            Err(ExportBuildErrorV1::DeadlineExceeded)
+        ));
     }
 
     /// The wipe that runs when opened Events are dropped empties their payload
