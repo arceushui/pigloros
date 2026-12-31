@@ -14,7 +14,7 @@ const REPLAY: &str = "01JC0GATEWAYW90REP1AY00001";
 const FORM: &str = "Replay a Timeline";
 
 /// Ask under Finish for a Replay of `timeline` of the export `export`.
-pub(super) fn ask_to_replay(browser: &mut Browser, export: &str, timeline: &str) -> TestResult {
+pub fn ask_to_replay(browser: &mut Browser, export: &str, timeline: &str) -> TestResult {
     browser.run(&[
         "t.click('Finish')",
         &format!("t.fill('Export', '{export}', '{FORM}')"),

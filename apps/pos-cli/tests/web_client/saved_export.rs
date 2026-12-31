@@ -60,7 +60,7 @@ fn shown(stub: &Stub) -> TestResult<Page> {
 fn saved(downloads: &Path) -> TestResult<BTreeMap<String, String>> {
     let archive = wait_for_download(downloads)?;
     let name = format!("export-{EXPORT}.zip");
-    assert!(archive.ends_with(name), "{archive:?}");
+    assert!(archive.ends_with(name), "{}", archive.display());
     let folder = tempfile::tempdir()?;
     let unpacked = Command::new("python3")
         .args(["-m", "zipfile", "-e"])
@@ -86,7 +86,7 @@ fn nothing_saved(downloads: &Path) -> TestResult {
     for entry in fs::read_dir(downloads)? {
         let path = entry?.path();
         let extension = path.extension().unwrap_or_default();
-        assert_ne!(extension, "zip", "{path:?}");
+        assert_ne!(extension, "zip", "{}", path.display());
     }
     Ok(())
 }
@@ -216,7 +216,7 @@ fn nothing_is_saved_once_the_view_was_left() -> TestResult {
 fn no_later_page_is_read_once_the_view_was_left() -> TestResult {
     let stub = Stub::start()?;
     let export = listed()?;
-    let mut first = export.clone();
+    let mut first = export;
     first["next_cursor"] = json!(format!("e1.{EXPORT}.0.2"));
     exporting(&stub, [first.clone()])?;
     let mut page = shown(&stub)?;
