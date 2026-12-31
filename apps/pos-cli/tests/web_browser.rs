@@ -29,6 +29,8 @@ mod journey;
 mod late;
 #[path = "web_client/launch_path.rs"]
 pub mod launch_path;
+#[path = "web_client/replay.rs"]
+mod replay;
 #[path = "web_client/rules.rs"]
 pub mod rules;
 #[path = "web_client/sources.rs"]

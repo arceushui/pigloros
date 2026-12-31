@@ -1,4 +1,4 @@
-// Export first, then taking back consent, then erasure.
+// Export and Replay first, then taking back consent, then erasure.
 
 import { append, check, field, form, h, replace, select } from "../dom.js";
 import { requests } from "../gateway.js";
@@ -13,6 +13,7 @@ import {
   withheldNode,
   words,
 } from "../states.js";
+import { replays } from "./replay.js";
 import { change, chosenThing, done, readThing, thingKey, thingSelect, turns } from "./shared.js";
 
 const claim = (value) => REPLAY_CLAIMS[value] ?? value;
@@ -315,14 +316,9 @@ export function render(root, ctx, { erasure } = {}) {
     h("h2", { tabindex: "-1" }, "Finish"),
     h("p", {}, "Export first. Then take back consent. Then erase."),
     exports(ctx),
+    replays(ctx),
     consents(ctx),
     erased.element,
-    h(
-      "section",
-      {},
-      h("h3", {}, "Replay"),
-      h("p", { class: "unavailable" }, "Not available yet. Replay is still a draft in the Gateway's contract."),
-    ),
   );
   if (erasure) {
     erased.chooser.value = thingKey({ id: erasure, revision: null });

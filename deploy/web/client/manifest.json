@@ -54,8 +54,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 19504,
-      "blake3": "26e3a8b3113079dee7884b05f7514c78b7f72c00c55afdf7fcb7846c5bcfcc3c"
+      "size": 19609,
+      "blake3": "e1adfae6d4d44bbba4e23ea226ca5d7067af756bf794abb917ae4ee886ef8ec3"
     },
     {
       "path": "dom.js",
@@ -69,8 +69,8 @@
     },
     {
       "path": "gateway.js",
-      "size": 5146,
-      "blake3": "cb6b5e19a2ff51a2bb437f19794024e511c7cfcf5609fd165eae9dd7e7a9d54b"
+      "size": 5720,
+      "blake3": "da67bf2658d5c3e09154db820bd044f0f2904fc505a3d424ba8380f52e702cc9"
     },
     {
       "path": "index.html",
@@ -104,8 +104,8 @@
     },
     {
       "path": "states.js",
-      "size": 11403,
-      "blake3": "1e275eff4f1a50709789bcef4b5de7489eb9486d53b8bcf0e4450b2316065970"
+      "size": 11861,
+      "blake3": "2b9c15be0c523d6ade73eea43860bc0467e7e8cc045bbebd9ff5acc6a28d45dd"
     },
     {
       "path": "style.css",
@@ -129,8 +129,8 @@
     },
     {
       "path": "views/author.js",
-      "size": 14709,
-      "blake3": "d3a46db9dc98729c7b03f7c3cd89056bd3d5881058e1d2416d25a97ee1b42c9b"
+      "size": 14865,
+      "blake3": "41c18dea47c5225ff040f1a85df719241741e6f8fd9090bad354e56ed4be188c"
     },
     {
       "path": "views/compare.js",
@@ -139,8 +139,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 10710,
-      "blake3": "051ae591f28deeee11ea8cbac4a6e9b4a7ce460d7709177135c6f8b61e371397"
+      "size": 10595,
+      "blake3": "b7ddd5f022d45f77fcbc42d4f3da88bd890bf21d54751d37fe568cbc7fc2deac"
     },
     {
       "path": "views/inspect.js",
@@ -153,9 +153,14 @@
       "blake3": "0da8b87253a88209dcdbf11af455e56777d1f38d73d1698ba8a5b9ca4888d153"
     },
     {
+      "path": "views/replay.js",
+      "size": 4284,
+      "blake3": "5f417bd2de81a4a853d10ab1ab862ed83070d3ccad8de6848e86c374a53b4735"
+    },
+    {
       "path": "views/shared.js",
-      "size": 5454,
-      "blake3": "35ca0021cc196780faa07a8d1430343da16c4be9837bb4152f1d40cb7c9ab68c"
+      "size": 5511,
+      "blake3": "f14749f2e38cc1121d0ac1f90e7645069507b94a9b42af36c7ec0f8d17c48655"
     },
     {
       "path": "views/stage.js",
