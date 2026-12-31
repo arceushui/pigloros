@@ -138,6 +138,26 @@ def git(*arguments: str) -> str:
     return done.stdout.strip()
 
 
+def write_measurement_input(
+    work: Path, writer: str, notices: Path, evaluator: Path, trust: dict
+) -> None:
+    """Write ``<work>/closure``, the Air-Gapped bundle closure, and ``<work>/table``, the
+    provisional release table of this checkout that names it.
+
+    ``trust`` holds, by mode, the public values of that mode's anchor.
+    """
+    tree = git("rev-parse", "HEAD^{tree}")
+    blob = git("rev-parse", f"HEAD:{package_gateway.FAILURE_POLICY}")
+    closure = work / "closure"
+    package_gateway.copy_members(ROOT, notices, evaluator, closure)
+    package_gateway.write_manifest(closure, CLOSURE_VERSION)
+    table = work / "table"
+    table.mkdir()
+    document = (ROOT / package_gateway.FAILURE_POLICY).read_bytes()
+    manifest = (closure / "manifest.json").read_bytes()
+    write_provisional_table(writer, table, manifest, tree, blob, document, trust)
+
+
 def require_ci() -> None:
     check(os.environ.get("CI") == "true", "this runs only on a throwaway CI runner")
 
@@ -148,22 +168,12 @@ def prepare(options: argparse.Namespace) -> None:
     # The evaluator is packaged and the Gateway built from a source tree without these files.
     check(not work.is_relative_to(ROOT), "the work directory must be outside the source tree")
     work.mkdir(mode=0o700)
-    tree = git("rev-parse", "HEAD^{tree}")
-    blob = git("rev-parse", f"HEAD:{package_gateway.FAILURE_POLICY}")
     trust = {}
     for mode in MODES:
         (work / mode).mkdir()
         trust[mode] = make_trust(str(options.signer.resolve()), str(work / mode), mode)
-    closure = work / "closure"
-    package_gateway.copy_members(ROOT, options.notices, options.evaluator, closure)
-    package_gateway.write_manifest(closure, CLOSURE_VERSION)
-    table = work / "table"
-    table.mkdir()
-    document = (ROOT / package_gateway.FAILURE_POLICY).read_bytes()
     writer = str(options.row_writer.resolve())
-    write_provisional_table(
-        writer, table, (closure / "manifest.json").read_bytes(), tree, blob, document, trust
-    )
+    write_measurement_input(work, writer, options.notices, options.evaluator, trust)
     (work / "trust.json").write_text(json.dumps(trust), encoding="utf-8")
 
 

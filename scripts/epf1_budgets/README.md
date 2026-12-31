@@ -21,9 +21,11 @@ the workloads need on top of those steps:
 
 1. Do the README's install and first start.
 2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists.
-3. Do the README's trust state and erasure bundle steps. The owner signs with the
-   passphrase-encrypted keys of the signing tool those steps name.
+3. Do the README's trust state, erasure bundle and export signing key steps (Provision steps 4,
+   5 and 6). The owner signs with the passphrase-encrypted keys of the signing tool those steps
+   name. Without the export signing key the serve unit of step 6 does not start.
 4. The owner switches the resident keys on and installs `pigloros.gateway-revocation-signer`.
+   This store is new and holds nothing, so the keys go on before the Serve step.
 5. `setup-store.sh consent` runs `provision-local-principal` again.
 6. Do the README's Serve step, then `systemctl stop piglor-gateway.service`.
 7. `setup-store.sh save <directory>` copies the store, without the trust state store. It copies
@@ -50,6 +52,43 @@ the same name.
 
 Prepare from a new first start: a store that has run a workload holds its writes. The trust state
 store stays, and its README step is skipped when it exists.
+
+## Between phases
+
+`scripts/reset_trial_host.py` removes the state of a measurement VM. Stop the Gateway first. It
+shows what it would remove, and removes it only with `--remove`:
+
+```bash
+# A new first start under the same trust, which keeps the trust state store and its anchor.
+sudo python3 scripts/reset_trial_host.py --fresh-start --remove
+# Everything a qualification build left, before the real trust state store is made.
+sudo python3 scripts/reset_trial_host.py --trial-release-trust release-trust.toml --remove
+```
+
+It refuses unless the host's Local Principal is the one of `setup-store.sh`, so it does not touch a
+store that was set up for a person. The second form also needs an installed build with a
+provisional release table and the trial's own anchor. `--fresh-start --saved-stores` also removes
+the stores that `save` made under `/root`, which hold resident key files. Run records stay.
+
+## Qualification build for the release VMs
+
+The first runs on the release VMs use a build with a provisional release table under the owner's
+trial keys. On the build computer, from a clean checkout, with the two trial release trust files:
+
+```bash
+cargo build -p pos-conformance --locked --example release_table_rows
+python3 scripts/make_provisional_table.py \
+  --release-trust-local release-trust-local.toml \
+  --release-trust-air-gapped release-trust-airgap.toml \
+  --row-writer target/debug/examples/release_table_rows \
+  --evaluator <evaluator> --notices <notices> --output /var/tmp/trial
+python3 scripts/release_build.py build --measurement --table /var/tmp/trial/table \
+  --closure /var/tmp/trial/closure --evaluator <evaluator> --notices <notices> \
+  --output /var/tmp/trial-release
+```
+
+The tool reads the two public anchors and no private key. Every record is marked provisional, so
+`make_release_table.py` and `check_release_table_tree.py` without `--measurement` refuse it.
 
 ## Before a run
 
