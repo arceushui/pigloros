@@ -19,7 +19,8 @@ Each Fork, ensemble and Replay must report the digest of the row's EPF1.
 **Forks and ensembles.** The Gateway returns no verdict for them. The program compares, per Tick,
 each recomputed Event's type, schema version, entity, order and payload bytes, and each member's
 state, last committed Tick and failure, and `replay_claim`. Equal content is recorded as
-`VerifiedExact`, any other as `Diverged`. A Tick is one group of the three area Events in list
+`VerifiedExact`, any other as `Diverged`. A Fork or an ensemble that does not end
+`complete` fails its step and records no verdict. A Tick is one group of the three area Events in list
 order. The schema versions are read from a copy of the store after the stop, because
 `listEvents` does not state them. The program attests no trust, revocation or closure.
 
