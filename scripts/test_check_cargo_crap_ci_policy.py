@@ -540,6 +540,56 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
             with self.assertRaises(CHECKER.PolicyError):
                 CHECKER.check_coverage_merger(path)
 
+    def test_coverage_converter_is_pinned_as_a_complete_program(self) -> None:
+        source = (ROOT / CHECKER.COVERAGE_CONVERTER).read_text(encoding="utf-8")
+        workflow = ROOT / ".github/workflows/ci.yml"
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "coverage_json_to_lcov.py"
+            path.write_bytes(source.replace("\n", "\r\n").encode("utf-8"))
+            CHECKER.check_workflow(workflow, coverage_converter_path=path)
+            path.write_text(source + "\nraise SystemExit(0)\n", encoding="utf-8")
+            with self.assertRaisesRegex(CHECKER.PolicyError, "reviewed program"):
+                CHECKER.check_workflow(workflow, coverage_converter_path=path)
+            path.unlink()
+            with self.assertRaisesRegex(CHECKER.PolicyError, "unavailable"):
+                CHECKER.check_coverage_converter(path)
+
+    def test_lcov_cannot_come_from_anything_but_the_measured_report(self) -> None:
+        for name in (step["name"] for step in CHECKER.MEASURED_LCOV_STEPS):
+            for key, value in (
+                ("run", "echo fabricated coverage"),
+                ("if", "${{ false }}"),
+                ("continue-on-error", True),
+                ("env", {"PYTHONPATH": "/tmp/substituted-program"}),
+            ):
+                with self.subTest(step=name, control=key):
+                    self.assert_rejected(
+                        lambda workflow: next(
+                            step for step in workflow["jobs"]["coverage"]["steps"]
+                            if step.get("name") == name
+                        ).update({key: value})
+                    )
+
+    def test_no_step_may_rewrite_the_report_or_the_lcov_before_upload(self) -> None:
+        def position(steps: list, name: str) -> int:
+            return next(index for index, step in enumerate(steps) if step.get("name") == name)
+
+        for name in (step["name"] for step in CHECKER.MEASURED_LCOV_STEPS[1:]):
+            with self.subTest(before=name):
+                self.assert_rejected(
+                    lambda workflow: workflow["jobs"]["coverage"]["steps"].insert(
+                        position(workflow["jobs"]["coverage"]["steps"], name),
+                        {"run": "cp /tmp/other.json \"${{ runner.temp }}/coverage.json\""},
+                    )
+                )
+
+        def export_first(workflow: dict) -> None:
+            steps = workflow["jobs"]["coverage"]["steps"]
+            step = steps.pop(position(steps, "Export LCOV for cargo-crap"))
+            steps.insert(position(steps, "Generate coverage report for changed-code gate"), step)
+
+        self.assert_rejected(export_first)
+
     def test_every_exclusion_has_a_reason_and_none_names_a_source_file(self) -> None:
         self.assertEqual(set(CHECKER.EXCLUSIONS), {"tests/**", "benches/**", "examples/**"})
         for pattern, reason in CHECKER.EXCLUSIONS.items():

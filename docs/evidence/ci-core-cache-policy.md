@@ -8,19 +8,50 @@ save-if: ${{ github.ref == 'refs/heads/main' }}
 ```
 
 Every other Rust cache in `ci.yml`, the Docker layer cache (`cache-to` is
-empty off `main`), and the fuzz, benchmark and ThreadSanitizer caches
-follow the same rule. The repository cache budget is shared: on 2026-10-16
-per-PR writes held 10.7 GB against the 10 GB limit, so LRU eviction removed
-`main`'s `test` cache and every pull request compiled the workspace cold.
+empty off `main`), and the benchmark cache follow the same rule. The repository
+cache budget is shared: on 2026-10-16 per-PR writes held 10.7 GB against the
+10 GB limit, so LRU eviction removed `main`'s `test` cache and every pull
+request compiled the workspace cold.
 `assert_pull_requests_never_write_caches` in the policy test keeps every
-`ci.yml`, fuzz, ThreadSanitizer and benchmark cache write on `main`. The ASan
-archive build and the mutation workflow keep no Rust cache. Measured
-2026-12-23, the ASan build took 15m35s to 21m11s without its 1.4 GB cache and
-15m42s to 21m07s with it, and the mutation cache, saved only per pull request,
-left the baseline jobs read cold. The ASan and mutation policy tests reject a
-cache step in those jobs. The
-`workflow_dispatch` deploy workflow writes its Docker cache from whichever ref
-an operator dispatches, normally `main`.
+`ci.yml`, fuzz, ThreadSanitizer and benchmark cache write on `main`.
+
+The ASan archive build and the mutation, fuzz and ThreadSanitizer workflows
+keep no Rust cache. Measured 2026-12-23, the ASan build took 15m35s to 21m11s
+without its 1.4 GB cache and 15m42s to 21m07s with it, and the mutation cache,
+saved only per pull request, left the baseline jobs read cold. The nightly fuzz
+and ThreadSanitizer caches, about 2.2 GB a night, were gone before the next
+night: the sampled scheduled runs, of ThreadSanitizer from 2026-12-25 and of
+fuzz from 2026-12-23, both to 2026-12-30, found no cache, apart from one fuzz
+job on 2026-12-27. The ASan, mutation and CI workflow policy tests reject a
+cache step in those jobs. The `workflow_dispatch` deploy workflow writes its
+Docker cache from whichever ref an operator dispatches, normally `main`.
+
+## Debug info
+
+`feature-matrix` and `clippy` build with `CARGO_PROFILE_DEV_DEBUG: "0"`, and
+`modules-structure`, which restores the `clippy` entry, sets the same value
+because it is part of the cache key. Measured 2026-12-31 on hosted runners, one
+cold build from an empty target directory each, archived with `zstd` after the
+removals `rust-cache` makes before it saves. The same archiving, applied to the
+restored `feature-matrix`, `clippy`, `coverage` and `test-nextest` entries of
+`main`, reproduced their stored sizes within 0.1%.
+
+| Job | Debug info | Archive | Cold build | Build on its own cache |
+| --- | --- | --- | --- | --- |
+| `feature-matrix` | default | 1143 MB | 548 s | 230 s |
+| `feature-matrix` | `line-tables-only` | 1105 MB | 555 s | 226 s |
+| `feature-matrix` | `0` | 838 MB | 398 s | 179 s |
+| `clippy` | default | 836 MB | 356 s | 168 s |
+| `clippy` | `line-tables-only` | 828 MB | 340 s | 161 s |
+| `clippy` | `0` | 655 MB | 369 s | 176 s |
+
+The stored entries held 1883 MB and 1267 MB with default debug info, well above
+a fresh build. A changed lockfile or manifest restores the previous entry by its
+key prefix, and `rust-cache` keeps the older builds of every dependency that is
+still in the graph, so entries grow until the environment or toolchain part of
+their key changes.
+
+## Mechanism
 
 This is the runtime mechanism, not a convention enforced by a wrapper. The
 pinned `Swatinem/rust-cache` action documents `save-if: false` as

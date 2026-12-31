@@ -50,6 +50,12 @@ NO_PR_CACHE_WRITE_WORKFLOW_PATHS = (
     ROOT / ".github" / "workflows" / "sim1-proof-risk.yml",
     ROOT / ".github" / "workflows" / "thread-sanitizer.yml",
 )
+# Nightly workflows whose caches were evicted before the next run read them.
+NO_BUILD_CACHE_WORKFLOW_PATHS = (
+    ROOT / ".github" / "workflows" / "fuzz.yml",
+    ROOT / ".github" / "workflows" / "thread-sanitizer.yml",
+)
+BUILD_CACHE_ACTIONS = ("Swatinem/rust-cache@", "actions/cache")
 TRUSTED_MAIN_DOCKER_CACHE_TO = (
     "${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}"
 )
@@ -63,6 +69,11 @@ CORE_CACHE_KEYS = {
 REPORT_RESTORE_ONLY_CACHE_KEYS = {
     "modules-structure": "clippy",
 }
+# These jobs build no debug info, which keeps their cache entries in the shared
+# budget. The environment is part of the cache key, so a report job that
+# restores an entry must carry its writer's.
+NO_DEBUG_INFO_ENV = {"CARGO_PROFILE_DEV_DEBUG": "0"}
+NO_DEBUG_INFO_JOBS = ("feature-matrix", "clippy", "modules-structure")
 COVERAGE_GENERATE_STEP = {
     "name": "Generate coverage report for changed-code gate",
     "run": (
@@ -414,6 +425,7 @@ PREFLIGHT_POLICY_STEPS = {
                 "python scripts/test_check_cargo_crap_ci_policy.py\n"
                 "python scripts/test_check_cargo_crap_report.py\n"
                 "python scripts/test_cargo_crap_test_sources.py\n"
+                "python scripts/test_coverage_json_to_lcov.py\n"
             ),
         },
         {
@@ -995,6 +1007,17 @@ def assert_core_rust_cache_contract(workflow: dict) -> None:
             raise AssertionError(f"{job_name} cache must remain reachable on pull requests")
 
 
+def assert_cache_entries_without_debug_info(workflow: dict) -> None:
+    for job_name in NO_DEBUG_INFO_JOBS:
+        job = workflow["jobs"][job_name]
+        if job.get("env") != NO_DEBUG_INFO_ENV or any(
+            name.startswith("CARGO_PROFILE_")
+            for step in job["steps"]
+            for name in step.get("env", {})
+        ):
+            raise AssertionError(f"{job_name} must build without debug info, as its cache entry is keyed")
+
+
 def assert_report_restore_only_rust_cache_contract(workflow: dict) -> None:
     """Require main-only reporting jobs to restore existing core caches without writing."""
     for job_name, shared_key in REPORT_RESTORE_ONLY_CACHE_KEYS.items():
@@ -1048,6 +1071,14 @@ def assert_test_shards_gate(workflow: dict) -> None:
             raise AssertionError(f"shard count must agree everywhere: missing {fragment}")
     if "test-shards" not in jobs["ci-gate"]["needs"]:
         raise AssertionError("ci-gate must wait for test-shards")
+
+
+def assert_no_build_cache(workflow: dict) -> None:
+    """Keep caches that are evicted unread out of the shared repository budget."""
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            if str(step.get("uses", "")).startswith(BUILD_CACHE_ACTIONS):
+                raise AssertionError(f"{job_name} must not restore or save a build cache")
 
 
 def assert_pull_requests_never_write_caches(workflow: dict) -> None:
@@ -4107,6 +4138,37 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for workflow_path in NO_PR_CACHE_WRITE_WORKFLOW_PATHS:
             with self.subTest(workflow=workflow_path.name):
                 assert_pull_requests_never_write_caches(load_workflow(workflow_path))
+
+    def test_check_and_lint_caches_hold_no_debug_info(self) -> None:
+        workflow = load_workflow(CI_WORKFLOW_PATH)
+        assert_cache_entries_without_debug_info(workflow)
+        for job_name in NO_DEBUG_INFO_JOBS:
+            for label, mutate in (
+                ("default debug info", lambda job: job.pop("env")),
+                ("line tables", lambda job: job.update(env={"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"})),
+                ("step override", lambda job: job["steps"][-1].update(env={"CARGO_PROFILE_DEV_DEBUG": "2"})),
+            ):
+                with self.subTest(job=job_name, case=label):
+                    mutated = copy.deepcopy(workflow)
+                    mutate(mutated["jobs"][job_name])
+                    with self.assertRaisesRegex(AssertionError, "without debug info"):
+                        assert_cache_entries_without_debug_info(mutated)
+
+    def test_fuzz_and_thread_sanitizer_keep_no_build_cache(self) -> None:
+        for workflow_path in NO_BUILD_CACHE_WORKFLOW_PATHS:
+            workflow = load_workflow(workflow_path)
+            assert_no_build_cache(workflow)
+            for job_name in workflow["jobs"]:
+                for action in (
+                    RUST_CACHE_ACTION,
+                    "actions/cache@0000000000000000000000000000000000000000",
+                    "actions/cache/restore@0000000000000000000000000000000000000000",
+                ):
+                    with self.subTest(workflow=workflow_path.name, job=job_name, action=action):
+                        mutated = copy.deepcopy(workflow)
+                        mutated["jobs"][job_name]["steps"].insert(1, {"uses": action})
+                        with self.assertRaisesRegex(AssertionError, "build cache"):
+                            assert_no_build_cache(mutated)
 
     def test_cache_write_contract_rejects_pull_request_rust_cache_write(self) -> None:
         for label, value in (
