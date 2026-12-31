@@ -40,6 +40,7 @@ use pos_runtime::{
     PluginRegistry, ProjectionKey, RuntimeError, ScheduledAdmissionStoreV1,
     ScheduledDriverBindingV1, ScheduledPassAdmissionV1, StepOutput, TimelineHistorySegment,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use ulid::Ulid;
 
@@ -2656,8 +2657,8 @@ impl Session {
 /// Both adapters, with rollover and without it.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn rolling_stores() -> Vec<(&'static str, bool, Box<dyn Harness>)> {
-    let memory = MemoryStore::new().without_segment_rollover();
-    let sqlite = ok(SqliteStore::open(":memory:")).without_segment_rollover();
+    let memory = MemoryStore::new().with_segment_rollover(SegmentRolloverV1::Off);
+    let sqlite = ok(SqliteStore::open(":memory:")).with_segment_rollover(SegmentRolloverV1::Off);
     let mut all: Vec<(&'static str, bool, Box<dyn Harness>)> = stores()
         .into_iter()
         .map(|(name, store)| (name, true, store))

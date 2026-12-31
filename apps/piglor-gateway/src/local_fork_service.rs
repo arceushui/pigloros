@@ -14,6 +14,7 @@ use std::{
 use piglor_ledger::LedgerView;
 use pos_core::{EntityId, ForkAdmissionHostRecordV1};
 use pos_runtime::ErasureExecutionHostV1;
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::{
     sqlite::SqliteStore, ForkAdmissionAuthoritySessionV1, ForkEventAuthorityErrorV1,
     ForkEventPermitIssuerV1, StoreConfig,
@@ -114,6 +115,8 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     pub resident_second_place: Option<&'a Path>,
     /// Refuse to serve without the export signing key of the credential directory.
     pub require_export_signer: bool,
+    /// Whether a full dependency segment is closed by the next Tick.
+    pub segment_rollover: SegmentRolloverV1,
 }
 
 /// Read the managed Fork-admission credentials and select the erasure
@@ -169,12 +172,16 @@ pub async fn serve_managed_local_fork_admission(
     } else {
         GatewayHostStoreV1::Standard
     };
+    let composition_of_store = erasure
+        .composition()
+        .clone()
+        .with_segment_rollover(deployment.segment_rollover);
     let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: deployment.sqlite_path.to_owned(),
         },
         store,
-        erasure.composition(),
+        &composition_of_store,
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
     let (erasure, export_signer, ledger) = erasure
@@ -1123,6 +1130,7 @@ pub mod tests {
             registration: PositiveRegistrationV1::Refused,
             resident_second_place: None,
             require_export_signer: false,
+            segment_rollover: SegmentRolloverV1::Active,
         };
         let (LocalForkAdmissionCredentialsV1 { profile, .. }, erasure) =
             managed_credentials_and_erasure(&deployment).map_err(io::Error::other)?;
@@ -2735,6 +2743,7 @@ pub mod tests {
                 registration: PositiveRegistrationV1::Refused,
                 resident_second_place: None,
                 require_export_signer: false,
+                segment_rollover: SegmentRolloverV1::Active,
             },
             shutdown,
         )
@@ -2818,6 +2827,7 @@ pub mod tests {
                     registration: PositiveRegistrationV1::Refused,
                     resident_second_place: None,
                     require_export_signer: true,
+                    segment_rollover: SegmentRolloverV1::Active,
                 },
                 async {},
             )
@@ -3354,6 +3364,7 @@ pub mod tests {
                 registration: PositiveRegistrationV1::Refused,
                 resident_second_place: None,
                 require_export_signer: false,
+                segment_rollover: SegmentRolloverV1::Active,
             },
             async {},
         )
@@ -3384,6 +3395,7 @@ pub mod tests {
                 registration: PositiveRegistrationV1::Refused,
                 resident_second_place: None,
                 require_export_signer: false,
+                segment_rollover: SegmentRolloverV1::Active,
             },
             async {},
         )

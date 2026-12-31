@@ -14,10 +14,10 @@ use pos_core::community_lifecycle::{
     COMMUNITY_ERASURE_TARGET_LINE_V1,
 };
 use pos_core::store::EventStore;
+use pos_core::{ensure_factual_set_headroom, FactualPrefixReadPortV1, RecordedSetCountsV1};
 use pos_core::{
     ArtifactDataClassV1, AuthorityTrustRootSealV1, EntityId, Hash, Seq, TimelineId, TimelineMeta,
 };
-use pos_core::{FactualPrefixReadPortV1, RecordedSetCountsV1};
 use std::collections::{BTreeMap, BTreeSet};
 
 use zeroize::Zeroizing;
@@ -372,20 +372,23 @@ fn the_commit_binds_the_timeline_from_the_tick_after_its_head() -> TestResult {
     Ok(())
 }
 
-/// The cumulative caps count every segment: a Timeline whose sealed segments
-/// leave no room for the initialization's two nodes and edges per member is
-/// refused, and binds nothing, although its open segment is empty.
+/// The cumulative caps count every segment: a Timeline whose sealed segments,
+/// with the initialization's two nodes and edges per member, leave no room for
+/// one more Tick is refused and stages nothing, although its open segment is
+/// empty. One that leaves exactly that room is bound, and the next pass has
+/// headroom.
 #[test]
-fn a_rolled_over_history_past_the_caps_is_refused() -> TestResult {
+fn a_rolled_over_history_without_room_for_a_tick_is_refused() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let over = Some(Error::CapacityExhausted);
-    // Two members add four nodes and four edges.
+    // Two members add four nodes and four edges. A Tick takes at most 65,536
+    // nodes, 262,144 edges and 262,144 inputs.
     for (nodes, edges, inputs, refused) in [
-        (999_996, 3_999_996, 4_000_000, None),
-        (999_997, 0, 0, over),
-        (0, 3_999_997, 0, over),
-        (0, 0, 4_000_001, over),
+        (934_460, 3_737_852, 3_737_856, None),
+        (934_461, 0, 0, over),
+        (0, 3_737_853, 0, over),
+        (0, 0, 3_737_857, over),
     ] {
         let mut case = Case::new(&roster, true)?;
         let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
@@ -402,17 +405,20 @@ fn a_rolled_over_history_past_the_caps_is_refused() -> TestResult {
 
         assert_eq!(case.initialize(&profile, OPERATION)?.err(), refused);
 
-        let bound = case
-            .domain
-            .world
-            .domain
-            .store
-            .community_binding_for_test(target());
+        let domain = &case.domain.world.domain;
+        let bound = domain.store.community_binding_for_test(target());
+        let kept = domain.initializations.contains_key(&(target(), OPERATION));
         assert_eq!(
-            bound.is_some(),
-            refused.is_none(),
+            (bound.is_some(), kept),
+            (refused.is_none(), refused.is_none()),
             "{nodes} {edges} {inputs}"
         );
+        if refused.is_none() {
+            // What the next pass reads before it steps a Driver.
+            let counted = domain.store.next_factual_segment(target())?.open_counts;
+            assert_eq!(counted, sealed);
+            assert!(ensure_factual_set_headroom(counted).is_ok());
+        }
     }
     Ok(())
 }

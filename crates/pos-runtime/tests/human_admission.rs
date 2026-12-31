@@ -19,6 +19,7 @@ use pos_runtime::{
     HumanActionAdmissionV1, HumanActionReceiptV1, LocalScheduledAdmissionHostV1, PluginRegistry,
     ScheduledAdmissionStoreV1,
 };
+use pos_store::factual_segment_plan::SegmentRolloverV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use ulid::Ulid;
 
@@ -1091,8 +1092,9 @@ fn the_submitted_basis_declares_one_human_ingress_node_per_draft() {
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn a_human_action_at_the_bound_rolls_over_or_is_refused() {
-    let without_memory = MemoryStore::new().without_segment_rollover();
-    let without_sqlite = ok(SqliteStore::open(":memory:")).without_segment_rollover();
+    let without_memory = MemoryStore::new().with_segment_rollover(SegmentRolloverV1::Off);
+    let without_sqlite =
+        ok(SqliteStore::open(":memory:")).with_segment_rollover(SegmentRolloverV1::Off);
     let refusing = harnesses_over(vec![
         ("memory without rollover", Box::new(without_memory)),
         ("sqlite without rollover", Box::new(without_sqlite)),
