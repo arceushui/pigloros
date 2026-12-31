@@ -1892,7 +1892,7 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 
 
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'c4ca0d7e99509e01f3b0e35eb0427f8812fd8f9ba0f43d58607b884eecd23aa4',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': 'a8b2188f705c82f721bacb0ce31f08c67df5490788ce155860dc602018d74281',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': '808384f7accd174e53345978b8c8c1533d2e87cabf656da929b2743044d32739',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '2bb8e05fe9629c7850ffa30c6db0a0541a24dea8daeb462b5dd5d36d3c7fa463',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': 'bc9af60f1c35ff6ca47a65d7d8ac92ed73f6b2b9395ba124b68f3fd104af5885',

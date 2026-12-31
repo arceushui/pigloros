@@ -4310,7 +4310,7 @@ fn native_early_renderer_classification_and_faults() -> TestResult {
 }
 
 fn run_early_renderer_cases(runtime: &Path, root: &Path) {
-    // A navigating page has no renderer; a committed one has exactly one.
+    // No renderer hosts a navigating page; exactly one hosts a committed page.
     for (number, phase, renderer) in [
         (0x80, EarlyRendererPhase::Navigating, None),
         (
