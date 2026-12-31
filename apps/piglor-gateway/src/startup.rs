@@ -297,7 +297,7 @@ mod tests {
         let database = directory.path().join("gateway.db");
         let path = database.to_str().ok_or("non-UTF-8 path")?.to_owned();
         drop(pos_store::sqlite::SqliteStore::open(&path)?);
-        rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 3")?;
+        rusqlite::Connection::open(&database)?.execute_batch("PRAGMA user_version = 4")?;
         let error = open_recovered_erasure_host(
             StoreConfig::Sqlite { path },
             GatewayHostStoreV1::Standard,

@@ -173,7 +173,7 @@ mod hosted_cli_store_tests {
             path: path.to_string_lossy().into_owned(),
         };
         drop(HostedCliStore::open(config.clone())?);
-        rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 3")?;
+        rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version = 4")?;
         let error = HostedCliStore::open(config)
             .err()
             .ok_or("the newer database opened")?;

@@ -2396,7 +2396,8 @@ const fn dependency_declaration_error(error: FactualDependencyErrorV1) -> Gatewa
         FactualDependencyErrorV1::UndeclarableInput
         | FactualDependencyErrorV1::UnresolvedInput
         | FactualDependencyErrorV1::ClassRuleViolation
-        | FactualDependencyErrorV1::Record(_) => GatewayError::ActionAdmissionUnavailable,
+        | FactualDependencyErrorV1::Record(_)
+        | FactualDependencyErrorV1::Segment(_) => GatewayError::ActionAdmissionUnavailable,
     }
 }
 

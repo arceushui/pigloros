@@ -1405,6 +1405,15 @@ impl CounterfactualDependencyRecordingPortV1 for FakeStore {
 }
 
 impl CounterfactualDependencyReadPortV1 for FakeStore {
+    fn read_sealed_prefix(
+        &self,
+        _: pos_core::TimelineId,
+        _: u64,
+        _: &[pos_core::Hash],
+    ) -> Result<Option<pos_core::SealedPrefixV1>, StoreError> {
+        Ok(None)
+    }
+
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,

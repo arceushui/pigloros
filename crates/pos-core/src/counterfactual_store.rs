@@ -158,10 +158,16 @@ const SKIPPED_INVALIDATION_FIELDS: usize = 7;
 /// Field 10 nests invalid artifacts, each holding a producer node.
 const MAX_SKIPPED_ARRAY_DEPTH: u8 = 3;
 
+/// The `RCF1` version of a frontier over a sealed prefix, and where the
+/// version sits after the array head and the magic.
+const SEALED_FRONTIER_VERSION: u8 = 0x02;
+const VERSION_AT: usize = 6;
+
 const FRONTIER_FRAMING: ArtifactFramingV1 = ArtifactFramingV1 {
     array_head: 0x91,
     unsigned_head: 0x90,
-    prefix: [0x64, b'R', b'C', b'F', b'1', 0x01],
+    magic: [0x64, b'R', b'C', b'F', b'1'],
+    versions: &[0x01, SEALED_FRONTIER_VERSION],
     domain: b"PiglorOS.RecomputationFrontier.v1",
     max_bytes: MAX_COUNTERFACTUAL_FRONTIER_BYTES_V1,
 };
@@ -169,7 +175,8 @@ const FRONTIER_FRAMING: ArtifactFramingV1 = ArtifactFramingV1 {
 const INVALIDATION_FRAMING: ArtifactFramingV1 = ArtifactFramingV1 {
     array_head: 0x92,
     unsigned_head: 0x91,
-    prefix: [0x64, b'S', b'I', b'V', b'1', 0x01],
+    magic: [0x64, b'S', b'I', b'V', b'1'],
+    versions: &[0x01],
     domain: b"PiglorOS.SuffixInvalidation.v1",
     max_bytes: MAX_COUNTERFACTUAL_INVALIDATION_BYTES_V1,
 };
@@ -268,7 +275,8 @@ impl CounterfactualAdapterSealV1 {
 struct ArtifactFramingV1 {
     array_head: u8,
     unsigned_head: u8,
-    prefix: [u8; 6],
+    magic: [u8; 5],
+    versions: &'static [u8],
     domain: &'static [u8],
     max_bytes: usize,
 }
@@ -286,7 +294,10 @@ impl ArtifactFramingV1 {
             .strip_prefix(&[self.array_head])
             .ok_or(CounterfactualStoreErrorV1::InvalidEncoding)?;
         let fields = unsigned_fields
-            .strip_prefix(&self.prefix)
+            .strip_prefix(&self.magic)
+            .and_then(<[u8]>::split_first)
+            .filter(|(version, _)| self.versions.contains(version))
+            .map(|(_, fields)| fields)
             .ok_or(CounterfactualStoreErrorV1::UnsupportedVersion)?;
         if self.unsigned_digest(unsigned_fields) == digest {
             Ok((fields, digest))
@@ -387,6 +398,7 @@ pub struct RecomputationFrontierBytesV1 {
     parent_cut_digest: Hash,
     dependency_graph_digest: Hash,
     suffix_binding: Option<FrontierSuffixBindingV1>,
+    sealed_prefix: bool,
 }
 
 /// The `RCF1` fields past the node lists that a resumed Fork reads.
@@ -413,6 +425,7 @@ impl RecomputationFrontierBytesV1 {
         let [plan_digest, parent_cut_digest, dependency_graph_digest] =
             frontier_header(&mut cursor).or(Err(CounterfactualStoreErrorV1::InvalidEncoding))?;
         let suffix_binding = read_suffix_binding(&mut cursor).ok();
+        let sealed_prefix = bytes.get(VERSION_AT) == Some(&SEALED_FRONTIER_VERSION);
         Ok(Self {
             bytes,
             digest,
@@ -420,7 +433,14 @@ impl RecomputationFrontierBytesV1 {
             parent_cut_digest,
             dependency_graph_digest,
             suffix_binding,
+            sealed_prefix,
         })
+    }
+
+    /// Return whether the frontier is over a sealed prefix (version 2).
+    #[must_use]
+    pub const fn sealed_prefix(&self) -> bool {
+        self.sealed_prefix
     }
 
     /// Borrow the exact canonical `RCF1` bytes.

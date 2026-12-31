@@ -38,6 +38,7 @@ use super::consent_revocation_writers::{
 use super::erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1};
 use super::owner_store_binding::{OwnerStoreSpanV1, QualifiedSqliteStoreV1};
 use super::SqliteStore;
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::owner_store_binding::OwnerStoreBindingErrorV1;
 #[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
@@ -272,6 +273,28 @@ impl QualifiedHostStoreV1 {
             }),
             sleep: Box::new(sleep),
         }
+    }
+
+    /// Open later admissions with `rollover` for factual dependency segments.
+    #[must_use]
+    pub fn with_segment_rollover(mut self, rollover: SegmentRolloverV1) -> Self {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.store.set_segment_rollover(rollover);
+        self
+    }
+
+    /// The chosen segment rollover, for a test of the host's choice.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.store.segment_rollover_for_test()
     }
 
     /// Refuse every guard acquisition from the `from_call`th one on with

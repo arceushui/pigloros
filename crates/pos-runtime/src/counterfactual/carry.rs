@@ -425,6 +425,15 @@ mod tests {
     }
 
     impl CounterfactualDependencyReadPortV1 for Port {
+        fn read_sealed_prefix(
+            &self,
+            _: pos_core::TimelineId,
+            _: u64,
+            _: &[pos_core::Hash],
+        ) -> Result<Option<pos_core::SealedPrefixV1>, CounterfactualStoreErrorV1> {
+            Ok(None)
+        }
+
         fn read_dependency_nodes(
             &self,
             request: &DependencyPageRequestV1,

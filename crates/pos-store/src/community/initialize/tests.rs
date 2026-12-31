@@ -14,7 +14,7 @@ use pos_core::community_lifecycle::{
     COMMUNITY_ERASURE_TARGET_LINE_V1,
 };
 use pos_core::store::EventStore;
-use pos_core::RecordedSetCountsV1;
+use pos_core::{ensure_factual_set_headroom, FactualPrefixReadPortV1, RecordedSetCountsV1};
 use pos_core::{
     ArtifactDataClassV1, AuthorityTrustRootSealV1, EntityId, Hash, Seq, TimelineId, TimelineMeta,
 };
@@ -32,8 +32,9 @@ use super::super::erasure_budget::CommunityPendingReservationV1;
 use super::super::pass_planner::CommunityPassReadPortV1;
 use super::super::pass_state::CommunityPassStateV1;
 use super::{
-    CommittedInitializationV1, CommunityInitializationContextV1, CommunityInitializationReceiptV1,
-    CommunityInitializeCallV1, PreparedV1, SealedMetadataV1, StagedInitializationV1,
+    check_history_capacity, CommittedInitializationV1, CommunityInitializationContextV1,
+    CommunityInitializationReceiptV1, CommunityInitializeCallV1, PreparedV1, SealedMetadataV1,
+    StagedInitializationV1,
 };
 use crate::community::MemoryCommunityDomainV1;
 use crate::community::{
@@ -359,6 +360,90 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
 }
 
 #[test]
+fn the_commit_binds_the_timeline_from_the_tick_after_its_head() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+
+    case.initialize(&profile, OPERATION)??;
+
+    let store = &case.domain.world.domain.store;
+    assert_eq!(store.community_binding_for_test(target()), Some(0));
+    Ok(())
+}
+
+/// The cumulative caps count every segment: a Timeline whose sealed segments,
+/// with the initialization's two nodes and edges per member, leave no room for
+/// one more Tick is refused and stages nothing, although its open segment is
+/// empty. One that leaves exactly that room is bound, and the next pass has
+/// headroom.
+#[test]
+fn a_rolled_over_history_without_room_for_a_tick_is_refused() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let over = Some(Error::CapacityExhausted);
+    // Two members add four nodes and four edges. A Tick takes at most 65,536
+    // nodes, 262,144 edges and 262,144 inputs.
+    for (nodes, edges, inputs, refused) in [
+        (934_460, 3_737_852, 3_737_856, None),
+        (934_461, 0, 0, over),
+        (0, 3_737_853, 0, over),
+        (0, 0, 3_737_857, over),
+    ] {
+        let mut case = Case::new(&roster, true)?;
+        let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+        let store = &mut case.domain.world.domain.store;
+        let sealed = RecordedSetCountsV1 {
+            nodes,
+            edges,
+            inputs,
+        };
+        store.fill_factual_set_for_test(target(), sealed);
+        store.restart_segment_counts(target());
+        let open = store.next_factual_segment(target())?.open_counts;
+        assert_eq!(open, RecordedSetCountsV1::default());
+
+        assert_eq!(case.initialize(&profile, OPERATION)?.err(), refused);
+
+        let domain = &case.domain.world.domain;
+        let bound = domain.store.community_binding_for_test(target());
+        let kept = domain.initializations.contains_key(&(target(), OPERATION));
+        assert_eq!(
+            (bound.is_some(), kept),
+            (refused.is_none(), refused.is_none()),
+            "{nodes} {edges} {inputs}"
+        );
+        if refused.is_none() {
+            // What the next pass reads before it steps a Driver.
+            let counted = domain.store.next_factual_segment(target())?.open_counts;
+            assert_eq!(counted, sealed);
+            assert!(ensure_factual_set_headroom(counted).is_ok());
+        }
+    }
+    Ok(())
+}
+
+/// The initialization adds two nodes and two edges for every member of a
+/// roster of any size.
+#[test]
+fn the_headroom_check_adds_two_nodes_and_two_edges_per_member() {
+    // Three members add six, so 934,458 is the last node count that fits.
+    for (nodes, edges, expected) in [
+        (934_458, 3_737_850, Ok(())),
+        (934_459, 0, Err(Error::CapacityExhausted)),
+        (0, 3_737_851, Err(Error::CapacityExhausted)),
+    ] {
+        let history = CommunitySharedCountsV1 {
+            nodes,
+            edges,
+            ..CommunitySharedCountsV1::default()
+        };
+        assert_eq!(check_history_capacity(history, 3), expected);
+    }
+}
+
+#[test]
 fn an_initialize_during_another_call_gives_15_before_the_shape() -> TestResult {
     let roster = Roster::release_one()?;
     let mut case = Case::new(&roster, true)?;
@@ -552,6 +637,8 @@ fn a_catalogued_row_refuses_the_commit() -> TestResult {
     assert_eq!(domain.inventory_generation, 0);
     assert!(domain.selection.is_none());
     assert!(domain.initializations.is_empty());
+    // An initialization that is not admitted binds nothing.
+    assert_eq!(domain.store.community_binding_for_test(target()), None);
     Ok(())
 }
 

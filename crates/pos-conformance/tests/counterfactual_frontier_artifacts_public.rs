@@ -104,6 +104,7 @@ fn unsigned_frontier() -> RecomputationFrontierV1 {
         classification_bundle_digest: [5; 32],
         provenance_digest: [6; 32],
         frontier_digest: [0; 32],
+        sealed_prefix: false,
     }
 }
 
@@ -1015,13 +1016,17 @@ fn invalid_artifacts_belong_to_the_prior_generation() -> TestResult {
 fn record_header_is_checked_before_the_field_count() -> TestResult {
     let frontier_fields = root_fields(&frontier()?.to_canonical_cbor()?)?;
     let invalidation_fields = root_fields(&invalidation()?.to_canonical_cbor()?)?;
-    for (fields, magic) in [(frontier_fields, "RCF2"), (invalidation_fields, "SIV2")] {
+    let records = [
+        (frontier_fields, "RCF2", 3),
+        (invalidation_fields, "SIV2", 2),
+    ];
+    for (fields, magic, version) in records {
         let mut short = fields;
         short.truncate(10);
         let mut future_magic = short.clone();
         future_magic[0] = text(magic);
         let mut future_version = short.clone();
-        future_version[1] = uint(2);
+        future_version[1] = uint(version);
         for (record, expected) in [
             (future_magic, FrontierArtifactErrorV1::UnsupportedVersion),
             (future_version, FrontierArtifactErrorV1::UnsupportedVersion),
@@ -1180,7 +1185,8 @@ fn frontier_decoder_rejects_each_malformed_header_and_scalar() -> TestResult {
     let cases: Vec<(Vec<usize>, Value, FrontierArtifactErrorV1)> = vec![
         (vec![0], uint(1), ENCODING),
         (vec![0], text("RCF2"), unsupported),
-        (vec![1], uint(2), unsupported),
+        (vec![1], uint(3), unsupported),
+        (vec![1], uint(2), FrontierArtifactErrorV1::DigestMismatch),
         (vec![1], text("1"), ENCODING),
         (vec![2], bytes(&[1; 15]), ENCODING),
         (vec![3], text("digest"), ENCODING),
@@ -1422,5 +1428,23 @@ fn invalid_artifacts_order_by_the_full_producer_node() -> TestResult {
             UNORDERED,
         ),
     ]);
+    Ok(())
+}
+
+#[test]
+fn a_frontier_over_a_sealed_prefix_is_version_two() -> TestResult {
+    let mut unsigned = unsigned_frontier();
+    unsigned.sealed_prefix = true;
+    let sealed = unsigned.seal()?;
+    let unsealed = frontier()?;
+    assert_ne!(sealed.frontier_digest, unsealed.frontier_digest);
+
+    let encoded = sealed.to_canonical_cbor()?;
+    assert_eq!(root_fields(&encoded)?[1], uint(2));
+    assert_eq!(root_fields(&unsealed.to_canonical_cbor()?)?[1], uint(1));
+    assert_eq!(
+        RecomputationFrontierV1::from_canonical_cbor(&encoded)?,
+        sealed
+    );
     Ok(())
 }

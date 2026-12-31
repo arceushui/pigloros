@@ -193,6 +193,7 @@ async fn start_at(
         credential_directory: fixture.credentials.path(),
         profile: GatewayModeProfileIdV1::Local,
         composition: composition(),
+        segment_rollover: SegmentRolloverV1::Active,
     })
     .await
 }
@@ -280,12 +281,32 @@ async fn an_unusable_credential_directory_refuses_before_the_store_is_touched() 
         credential_directory: &fixture.directory.path().join("missing"),
         profile: GatewayModeProfileIdV1::Local,
         composition: composition(),
+        segment_rollover: SegmentRolloverV1::Active,
     })
     .await
     .err();
     assert!(matches!(missing, Some(ProfileServeErrorV1::Credential(_))));
     write_credential(&fixture.credentials, SEED)?;
     serve_and_shutdown(&fixture).await?;
+    Ok(())
+}
+
+#[test]
+fn the_host_over_the_owner_store_takes_the_chosen_rollover() -> TestResult {
+    let fixture = fixture(&Options::complete())?;
+    for rollover in [SegmentRolloverV1::Off, SegmentRolloverV1::Active] {
+        let PreparedHostV1 { host, .. } = prepare_host(ProfileServeInputsV1 {
+            sqlite_path: &fixture.path,
+            credential_directory: fixture.credentials.path(),
+            profile: GatewayModeProfileIdV1::Local,
+            composition: composition(),
+            segment_rollover: rollover,
+        })
+        .map_err(|error| error.to_string())?;
+        assert_eq!(host.segment_rollover_for_test(), rollover);
+        host.close().map_err(|_| "close refused")?;
+        fixture.release.run();
+    }
     Ok(())
 }
 

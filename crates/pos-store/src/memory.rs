@@ -88,6 +88,7 @@ use pos_core::{
     GEOGRAPHIC_EVENT_TYPE,
 };
 
+use crate::factual_segment_plan::SegmentRolloverV1;
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
     begin_initialize, begin_open, finalize_initialize, finalize_open, fork_commitment_with_context,
@@ -304,7 +305,7 @@ pub struct MemoryStore {
     /// Last generation of each deleted generic Fork, so a re-created id never resumes lower.
     counterfactual_generation_floors: HashMap<TimelineId, u64>,
     /// ADR-064 committed dependency prefix of each parent Timeline.
-    dependency_prefixes: HashMap<TimelineId, counterfactual_store::DependencyRowsV1>,
+    dependency_prefixes: counterfactual_store::DependencyPrefixesV1,
     /// Retained ADR-021 admitted-batch receipts keyed by opaque idempotency key.
     pipeline_admission_receipts:
         HashMap<AppendDedupKey, pipeline_admission::PipelineReceiptRecordV1>,
@@ -1039,6 +1040,7 @@ impl MemoryStore {
         self.new_key_epoch(timeline.id(), timeline.meta.owner)
             .map(|epoch| {
                 self.note_key_epoch(timeline.id(), epoch);
+                self.inherit_community_binding(&timeline);
                 self.timelines.insert(
                     timeline.id(),
                     TimelineState::new(timeline.clone(), chain_head),
@@ -1145,7 +1147,7 @@ impl MemoryStore {
             pipeline_admission_fences: HashMap::new(),
             counterfactual_forks: HashMap::new(),
             counterfactual_generation_floors: HashMap::new(),
-            dependency_prefixes: HashMap::new(),
+            dependency_prefixes: counterfactual_store::DependencyPrefixesV1::default(),
             pipeline_admission_receipts: HashMap::new(),
             authority_persistence_binding: None,
             fork_admission_authority: ForkAdmissionAuthorityStateV1::default(),
@@ -1224,6 +1226,26 @@ impl MemoryStore {
     /// (ADR-129 revision 9, R9.3 and R9.6).
     pub(crate) fn event_hasher(&self) -> &dyn Hasher {
         self.hasher.as_ref()
+    }
+
+    /// Choose whether a full dependency segment is closed by the next Tick.
+    ///
+    /// A host switches it off while it looks into a rollover fault: a
+    /// Timeline is then refused at its open segment's bound. Stored segments
+    /// are still never counted together.
+    #[must_use]
+    pub const fn with_segment_rollover(mut self, rollover: SegmentRolloverV1) -> Self {
+        self.dependency_prefixes.rollover = rollover;
+        self
+    }
+
+    /// The chosen segment rollover, for a test of the host's choice.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub const fn segment_rollover_for_test(&self) -> SegmentRolloverV1 {
+        self.dependency_prefixes.rollover
     }
 
     /// Construct a store with a deterministic or host-provided admission clock.
@@ -3832,6 +3854,7 @@ impl MemoryStore {
                 admission_digest: admission.digest(),
             };
             self.note_key_epoch(receipt.child_id, epoch);
+            self.inherit_community_binding(&child);
             self.timelines
                 .insert(child.id(), TimelineState::new(child, chain_head));
             self.fork_admissions.insert(receipt.child_id, admission);
@@ -4549,6 +4572,7 @@ impl MemoryStore {
             );
         }
         self.note_key_epoch(timeline.id(), epoch);
+        self.inherit_community_binding(&timeline);
         self.timelines
             .insert(timeline.id(), TimelineState::new(timeline, chain_head));
         let result = admission.recovery_result()?;
@@ -18078,7 +18102,7 @@ mod admitted_fork_deletion {
             store.pipeline_admission_receipts.len(),
             store.counterfactual_forks.len(),
             store.counterfactual_generation_floors.len(),
-            store.dependency_prefixes.len(),
+            store.dependency_prefixes.sets.len(),
             store.fork_admissions.len(),
             store.fork_admission_operations.len(),
             store.fork_classifier_sources.len(),
