@@ -9,18 +9,21 @@ use super::{
 use pos_conformance::recorded_replay::{ExportedTimelineMemberV1, RecordedReplayClosureV1};
 use pos_conformance::verification_execution::{ResultHeader, VerificationExecutionOutcomeV1};
 use pos_conformance::{
-    execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
-    ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1,
-    ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
-    ExportTimelineResultErrorV1, ExportTimelineResultV1, ProfileSupportStatusV1, ReplayClaimV1,
-    SafeErrorCodeV1, VerificationOutcomeV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
+    execute_export_replay_v1, export_manifest_signature_invalid, export_replay_is_admitted_v1,
+    export_timeline_result_v1, ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1,
+    DivergenceMismatchKindV1, ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
+    ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1,
+    ProfileSupportStatusV1, ReplayClaimV1, SafeErrorCodeV1, VerificationOutcomeV1,
+    NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
 use pos_core::{
     clock::{Seq, WallTime},
     store::{EventStore, SeqRange},
-    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId,
-    EventOriginV1, Hash, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Reducer, SchemaVersion,
-    Signature, State, TimelineExport, TimelineId, TimelineMeta,
+    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1,
+    ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1,
+    ErasureVerifiedEmptyInventoryQueryV1, ErasureVerifiedInventoryQueryV1, Event, EventDraft,
+    EventId, EventOriginV1, Hash, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Reducer,
+    SchemaVersion, Signature, State, TimelineExport, TimelineId, TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 use pos_store::memory::MemoryStore;
@@ -1033,5 +1036,78 @@ fn the_host_can_stop_a_replay_before_each_step() -> TestResult {
         false
     })?;
     assert_eq!(asked, 0);
+    Ok(())
+}
+
+#[test]
+fn a_fold_taken_in_parts_has_the_result_of_one_fold() -> TestResult {
+    for history in lineage()? {
+        let events = &history.export.events;
+        let mut registry = projections();
+        let mut fold = ExportTimelineFoldV1::new(&registry, history.id(), events)?;
+        let mut parts = 1;
+        while !fold.fold(&mut registry, events, 1, &mut || true)? {
+            parts += 1;
+        }
+        assert_eq!(parts, events.len());
+        let result = fold.finish(&mut registry, &history.ancestry, events, || true)?;
+        assert_eq!(result, created(&history, &mut projections())?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fold_whose_inventory_generation_was_replaced_starts_again() -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let timeline = store.create_timeline("export-generation")?.id();
+    let entity = EntityId::new();
+    append(&mut store, timeline, entity, 1)?;
+    append(&mut store, timeline, entity, 2)?;
+    let root = history(&store, timeline)?;
+    let events = &root.export.events;
+    let mut registry = ProjectionRegistry::new().with_erasure_gate(Arc::clone(&gate) as _);
+    registry.register(REDUCER, Box::new(super::CountReducer));
+    let mut fold = ExportTimelineFoldV1::new(&registry, timeline, events)?;
+    let mut asked = 0;
+    let mut ask = || {
+        asked += 1;
+        true
+    };
+    assert!(!fold.fold(&mut registry, events, 1, &mut ask)?);
+
+    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+    let snapshot = store.complete_erasure_inventory_snapshot_with_limits(limits)?;
+    let mut query = ErasureVerifiedEmptyInventoryQueryV1::new(snapshot);
+    gate.install_verified_inventory(
+        Arc::new(query.verified_inventory_with_limits(limits)?),
+        limits,
+    )?;
+
+    assert!(!fold.fold(&mut registry, events, 1, &mut ask)?);
+    assert!(fold.fold(&mut registry, events, 1, &mut ask)?);
+    assert_eq!(asked, 3);
+    assert_eq!(
+        fold.finish(&mut registry, &root.ancestry, events, || true)?,
+        created(&root, &mut projections())?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_replay_is_admitted_only_when_nothing_refuses_before_its_fold() -> TestResult {
+    let [root, _, _] = lineage()?;
+    let fixture = record(&root, ReplayClaimV1::Exact)?;
+    let admitted =
+        export_replay_is_admitted_v1(fixture.preflight(), closure(&root), &evaluation_exact()?);
+    assert!(admitted);
+    let mut without_licence = closure(&root);
+    without_licence.licence = None;
+    assert!(!export_replay_is_admitted_v1(
+        fixture.preflight(),
+        without_licence,
+        &evaluation_exact()?,
+    ));
     Ok(())
 }
