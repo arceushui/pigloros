@@ -1,18 +1,3 @@
-//! ADR-105 typed strict decode and pure cross-record validation of one `FAE1`
-//! authority closure (#518).
-//!
-//! Per ADR-105 r6 erratum E1 the envelope codec carries the ADR-099 records as
-//! exact bounded bytes. This module decodes every one of them strictly, then
-//! checks every store-independent equality of import steps 2, 5, 5a, 6, and 8:
-//! the code-2 origins, `POB1` creator ownership, the `FAR1`, `FTI1`, `FRM1`,
-//! and `FSM1` coordinates, the `FPO1` source table with `FPB1` and `FPA1`,
-//! the retained `IKR1`/`IKT1` evidence, the per-Fork rows G1–G8, and the
-//! per-Event rows P1–P8 with the total `EOR1`/`FIA1` classification.
-//!
-//! A validated closure is not authority. The issuer signature and policy, the
-//! `FSM1` signature, #202 Event and #411 range verification, the parent
-//! Timeline, and every occupancy rule belong to the import port.
-
 use std::collections::BTreeSet;
 
 use crate::{
@@ -25,20 +10,10 @@ use crate::{
     ImportedKeyTombstoneV1, ImportedPrincipalOwnerBindingV1, SignedForkReproManifestV1,
 };
 
-/// Closed failures of the typed decode and pure closure validation.
-///
-/// Each variant is the ADR-105 public import error of the same name. Per
-/// ADR-105 r6 erratum E9, every failure while decoding a carried ADR-099
-/// record is `InvalidEncoding`, including an unsupported version, an
-/// out-of-range or zero field, and a record over its own byte bound;
-/// `BoundsExceeded` is reserved for the envelope-level limits that the `FAE1`
-/// codec enforces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ForkAttributionImportClosureErrorV1 {
-    /// A carried record does not decode strictly, or a list is out of order.
     #[error("Fork attribution import record encoding is invalid")]
     InvalidEncoding,
-    /// The carried records do not form one consistent authority closure.
     #[error("Fork attribution import closure is inconsistent")]
     InvalidAuthorityClosure,
 }
@@ -46,13 +21,6 @@ pub enum ForkAttributionImportClosureErrorV1 {
 type Error = ForkAttributionImportClosureErrorV1;
 
 impl From<ForkAttributionCodecErrorV1> for ForkAttributionImportClosureErrorV1 {
-    /// Map an ADR-099 or ADR-105 codec failure.
-    ///
-    /// `FieldMismatch` covers the step-1 structural rules, which ADR-105 r6
-    /// erratum E5 maps to `InvalidAuthorityClosure`, a nested `FSM1` record ID
-    /// that `FPA1` contradicts, and a local code-1 origin, which step 2
-    /// forbids inside `FAE1`. Every other failure is a nested-record decode
-    /// failure, so erratum E9 makes it `InvalidEncoding`.
     fn from(error: ForkAttributionCodecErrorV1) -> Self {
         match error {
             ForkAttributionCodecErrorV1::FieldMismatch => Self::InvalidAuthorityClosure,
@@ -67,12 +35,6 @@ impl From<ForkAttributionCodecErrorV1> for ForkAttributionImportClosureErrorV1 {
 }
 
 impl From<ForkEventProvenanceErrorV1> for ForkAttributionImportClosureErrorV1 {
-    /// Map an ADR-099 provenance codec or classification failure.
-    ///
-    /// A source route absent from `FCT1` is a classification failure of the
-    /// closure. Every other failure, including an impossible `(0,1)` `EOR1`
-    /// pair, arises while decoding a carried record, so erratum E9 makes it
-    /// `InvalidEncoding`.
     fn from(error: ForkEventProvenanceErrorV1) -> Self {
         match error {
             ForkEventProvenanceErrorV1::SourceRejected => Self::InvalidAuthorityClosure,
@@ -87,7 +49,6 @@ impl From<ForkEventProvenanceErrorV1> for ForkAttributionImportClosureErrorV1 {
     }
 }
 
-/// Require one closure equality.
 const fn closure_rule(holds: bool) -> Result<(), Error> {
     if holds {
         Ok(())
@@ -96,8 +57,6 @@ const fn closure_rule(holds: bool) -> Result<(), Error> {
     }
 }
 
-/// Require strictly increasing logical sequences, so that a list is ordered
-/// and repeats no sequence.
 fn strictly_increasing<T>(records: &[T], sequence: fn(&T) -> u64) -> bool {
     records
         .windows(2)
@@ -116,7 +75,6 @@ const fn operation_seq(record: &ForkAppendOperationV1) -> u64 {
     record.input().logical_seq
 }
 
-/// Decode every carried record of one list with its strict decoder.
 fn decode_list<T, E>(
     records: &[Vec<u8>],
     decode: fn(&[u8]) -> Result<T, E>,
@@ -130,18 +88,10 @@ where
         .collect()
 }
 
-/// `FAE1` fields 18–20, strictly decoded.
-///
-/// This is a plain decoded `FCS1`/`FCT1`/`FCR1` triple. Its fields are public
-/// so that tests can build variants; the validated graph of a closure is
-/// exposed only by shared reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportedForkClassifierGraphV1 {
-    /// Field 18: the imported `FCS1`, kept apart from local source custody.
     pub source: ForkClassifierSourceV1,
-    /// Field 19: the child's `FCT1`.
     pub table: ForkClassifierTableV1,
-    /// Field 20: the child's `FCR1`.
     pub registration: ForkClassifierRegistrationV1,
 }
 
@@ -154,11 +104,6 @@ impl ImportedForkClassifierGraphV1 {
         })
     }
 
-    /// Check ADR-105 r6 R6.5 rows G1–G7 against one `FAR1`, given as its
-    /// fields and ADR-099 digest; the `FCR1` decoder already proved G8.
-    ///
-    /// The import validation and the code-2 trusted read (R6.9 b) both call
-    /// this one check, so their per-Fork rules cannot drift apart.
     #[must_use]
     pub fn matches_admission(
         &self,
@@ -183,18 +128,12 @@ impl ImportedForkClassifierGraphV1 {
     }
 }
 
-/// The `FIA1` records and `FRM1` sequences that the classified Events imply.
 #[derive(Default)]
 struct DerivedInterventionsV1 {
     sequences: Vec<u64>,
     admissions: Vec<ForkInterventionAdmissionV1>,
 }
 
-/// One strictly decoded `FAE1` closure whose store-independent ADR-105
-/// cross-record equalities all hold.
-///
-/// It proves no issuer trust, no `FSM1` signature, no #202 or #411
-/// verification, and no occupancy; it is never authority by itself.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkAttributionImportClosureV1 {
     principal_owner_binding: ImportedPrincipalOwnerBindingV1,
@@ -210,9 +149,6 @@ pub struct ForkAttributionImportClosureV1 {
 }
 
 impl ForkAttributionImportClosureV1 {
-    /// Strictly decode every carried ADR-099 record, then check every
-    /// store-independent closure equality.
-    ///
     /// # Errors
     /// Returns `InvalidEncoding` for a record that does not decode strictly
     /// or a list that is not in strict logical-sequence order, and
@@ -223,8 +159,6 @@ impl ForkAttributionImportClosureV1 {
         closure.check(envelope).map(|()| closure)
     }
 
-    /// ADR-105 import step 1, typed part: decode (the strict decoders enforce
-    /// canonical form) and order.
     fn decode(envelope: &ForkAttributionAuthorityEnvelopeV1) -> Result<Self, Error> {
         let input = envelope.unsigned().input();
         let records = &input.records;
@@ -266,7 +200,6 @@ impl ForkAttributionImportClosureV1 {
         closure.check_order().map(|()| closure)
     }
 
-    /// Require `EOR1`, `FIA1`, and `FOP1` in strict logical-sequence order.
     fn check_order(&self) -> Result<(), Error> {
         if strictly_increasing(&self.event_origins, origin_seq)
             && strictly_increasing(&self.intervention_admissions, intervention_seq)
@@ -293,9 +226,6 @@ impl ForkAttributionImportClosureV1 {
         self.check_events(&input.event_evidence)
     }
 
-    /// Import step 2: every carried origin is exactly the envelope's `FAO1`
-    /// digest, and `FTI1` names exactly the `FAR1` parent, child, cut, and
-    /// parent chain hash (erratum E4).
     fn origins_match(&self, envelope: &ForkAttributionAuthorityEnvelopeV1) -> bool {
         let unsigned = envelope.unsigned();
         let origin = unsigned.authority_origin_digest();
@@ -310,8 +240,6 @@ impl ForkAttributionImportClosureV1 {
             && fork.parent_chain_hash == admission.parent_chain_head_hash
     }
 
-    /// Import step 5: `POB1` establishes the `FAR1` creator, and `FRM1` and
-    /// `FSM1` agree with `FAR1` and the `FTI1` final head.
     fn admission_matches(&self, final_logical_head: u64) -> bool {
         let admission = self.fork_admission.fields();
         let binding = &self.principal_owner_binding;
@@ -325,9 +253,6 @@ impl ForkAttributionImportClosureV1 {
             && manifest.final_fork_logical_head == final_logical_head
     }
 
-    /// An empty child segment ends exactly at the parent cut, so its final
-    /// chain hash is the `FAR1` parent chain hash. `FPO1` field 5 then equals
-    /// it too, through the source-table check.
     fn empty_segment_matches(&self, final_logical_head: u64) -> bool {
         let admission = self.fork_admission.fields();
         let manifest = self.signed_manifest().manifest().input();
@@ -335,8 +260,6 @@ impl ForkAttributionImportClosureV1 {
             || manifest.final_fork_chain_head_hash == admission.parent_chain_head_hash
     }
 
-    /// The ADR-099 `FPO1` source table, with `FPB1` and `FPA1` duplicating
-    /// exactly the same operation, Fork, head, and record ID.
     fn publication_matches(&self) -> bool {
         let operation = self.publication_operation.fields();
         let binding = self.publication_binding.input();
@@ -357,9 +280,6 @@ impl ForkAttributionImportClosureV1 {
             && artifact.operation_id == operation.operation_id
     }
 
-    /// Import step 8 equalities: the retained identity and public key equal
-    /// `FPO1`, and so `FSM1`, and the live material digest or the tombstone's
-    /// destroyed digest equals `FPO1` field 10.
     fn key_evidence_matches(
         &self,
         key: &ImportedKeyRecordV1,
@@ -373,7 +293,6 @@ impl ForkAttributionImportClosureV1 {
             && material == Some(operation.private_material_digest)
     }
 
-    /// Import step 5a: G1–G8 hold whenever `FAE1` fields 18–20 are present.
     fn classifier_matches(&self) -> bool {
         let admission = self.fork_admission.fields();
         let digest = self.fork_admission_digest;
@@ -382,12 +301,6 @@ impl ForkAttributionImportClosureV1 {
             .is_none_or(|graph| graph.matches_admission(admission, digest))
     }
 
-    /// Import step 6: P1–P8 for every Event, exactly the implied `FIA1` set,
-    /// and the `FRM1` intervention list.
-    ///
-    /// Without the classifier triple there is nothing to classify: the `FAE1`
-    /// codec's all-or-none rule (`validate_structure`) admits a null triple
-    /// only with no `FEE1`, `EOR1`, `FIA1`, or `FOP1`.
     fn check_events(&self, evidence: &[ForkEventEvidenceV1]) -> Result<(), Error> {
         let derived = self.classifier.as_ref().map_or_else(
             || Ok(DerivedInterventionsV1::default()),
@@ -400,10 +313,6 @@ impl ForkAttributionImportClosureV1 {
         )
     }
 
-    /// Derive the interventions the Events imply while checking P1–P8 for
-    /// each Event and the P1 distinct `FOP1` operation IDs.
-    ///
-    /// The order check makes this index join a logical-sequence join.
     fn derive_and_check_events(
         &self,
         graph: &ImportedForkClassifierGraphV1,
@@ -412,8 +321,7 @@ impl ForkAttributionImportClosureV1 {
         let classifier = ForkEventClassifierV1::from_table(&graph.table);
         let table_digest = graph.table.digest();
         let mut derived = DerivedInterventionsV1::default();
-        // `zip` stops at the shortest list; the `FAE1` codec's
-        // `validate_structure` proved one `EOR1` and one `FOP1` per `FEE1`.
+        // `validate_structure` already proved one `EOR1` and one `FOP1` per `FEE1`.
         let events = evidence
             .iter()
             .zip(&self.event_origins)
@@ -435,7 +343,6 @@ impl ForkAttributionImportClosureV1 {
                 derived.admissions.push(admission);
             }
         }
-        // Order does not matter: this and every per-Event failure are `InvalidAuthorityClosure`.
         let operation_ids = self
             .append_operations
             .iter()
@@ -445,8 +352,6 @@ impl ForkAttributionImportClosureV1 {
         Ok(derived)
     }
 
-    /// P1–P4 and P8: one `FOP1` names exactly its Event, the child, `FAR1`,
-    /// and `FCT1`.
     fn event_matches(
         &self,
         event: &ForkEventEvidenceV1,
@@ -464,68 +369,56 @@ impl ForkAttributionImportClosureV1 {
             && operation.wall_time == fields.wall_time
     }
 
-    /// `FAE1` field 7: the code-2 `POB1`.
     #[must_use]
     pub const fn principal_owner_binding(&self) -> &ImportedPrincipalOwnerBindingV1 {
         &self.principal_owner_binding
     }
 
-    /// `FAE1` field 8: the code-2 `FAR1`.
     #[must_use]
     pub const fn fork_admission(&self) -> &ImportedForkAdmissionRecordV1 {
         &self.fork_admission
     }
 
-    /// The ADR-099 digest of the exact code-2 `FAR1` bytes.
     #[must_use]
     pub const fn fork_admission_digest(&self) -> Hash {
         self.fork_admission_digest
     }
 
-    /// `FAE1` field 9: every `EOR1`, in logical-sequence order.
     #[must_use]
     pub const fn event_origins(&self) -> &[EventOriginRecordV1] {
         self.event_origins.as_slice()
     }
 
-    /// `FAE1` field 10: exactly the implied `FIA1` set, in logical-sequence order.
     #[must_use]
     pub const fn intervention_admissions(&self) -> &[ForkInterventionAdmissionV1] {
         self.intervention_admissions.as_slice()
     }
 
-    /// `FAE1` fields 18–20, when the source registered a classifier.
     #[must_use]
     pub const fn classifier(&self) -> Option<&ImportedForkClassifierGraphV1> {
         self.classifier.as_ref()
     }
 
-    /// `FAE1` field 21: one `FOP1` per Event, in logical-sequence order.
     #[must_use]
     pub const fn append_operations(&self) -> &[ForkAppendOperationV1] {
         self.append_operations.as_slice()
     }
 
-    /// `FAE1` field 11: the code-2 `FPO1`.
     #[must_use]
     pub const fn publication_operation(&self) -> &ImportedForkPublicationOperationV1 {
         &self.publication_operation
     }
 
-    /// `FAE1` field 12: the `FPB1`.
     #[must_use]
     pub const fn publication_binding(&self) -> &ForkPublicationBindingV1 {
         &self.publication_binding
     }
 
-    /// `FAE1` field 13: the `FPA1`.
     #[must_use]
     pub const fn publication_artifact(&self) -> &ForkPublicationArtifactV1 {
         &self.publication_artifact
     }
 
-    /// The only `FSM1` copy, nested in `FPA1` field 4; its signature is not
-    /// verified here.
     #[must_use]
     pub const fn signed_manifest(&self) -> &SignedForkReproManifestV1 {
         self.publication_artifact.signed_manifest()
