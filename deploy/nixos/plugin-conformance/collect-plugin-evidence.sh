@@ -10,8 +10,8 @@ smoke_root="/run/plugin-conformance-smoke-root"
 _active_work=""
 _active_stage_pid=""
 _active_selector_pid=""
-_active_mode=""
-_active_since=""
+_active_mode="none"
+_active_since=0
 _collector_done=0
 runtime_units='pigloros-provider-runtime-*.service'
 
@@ -37,7 +37,6 @@ stop_active_runtime() {
 
 # Records why a hosted mode failed, before the cleanup stops the units.
 record_failure_diagnostics() {
-  [[ -n ${_active_since} ]] || return 0
   {
     printf 'mode %s\n' "${_active_mode}"
     systemctl show "${runtime_units}" --all \
@@ -52,7 +51,7 @@ record_failure_diagnostics() {
 }
 
 # Waits for the runtime's reconciliation outcome. It fails as soon as the runtime reports a
-# failure or is gone; the host's VM timeout bounds a runtime that does neither.
+# failure or is gone; the unit's start timeout bounds a runtime that does neither.
 wait_for_reconciliation() {
   local active log
   while true; do
