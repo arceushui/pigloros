@@ -1430,17 +1430,6 @@ pub struct EnsembleRefV1 {
     pub replicate_index: u8,
 }
 
-impl MemberLabelsV1 {
-    /// A strict profile recomputation with no person after the cut that ran
-    /// to its end.
-    pub const RECOMPUTED: Self = Self {
-        counterfactual_claim: CounterfactualClaimV1::ProfileRecomputation,
-        tier: ReplayTierV1::Strict,
-        people_after_cut: PeopleAfterCutV1::Absent,
-        stop_reason: None,
-    };
-}
-
 impl Wire for EnsembleRefV1 {
     fn read(reader: &mut Reader<'_>) -> Self {
         reader.array(3);

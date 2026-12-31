@@ -3441,7 +3441,7 @@ fn result_record() -> MemberResultV1 {
             retryable: false,
         }),
         fork_provenance: None,
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }

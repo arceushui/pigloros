@@ -56,7 +56,7 @@ fn result(member: u8, state: MemberStateV1) -> MemberResultV1 {
             retryable: false,
         }),
         fork_provenance: None,
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }

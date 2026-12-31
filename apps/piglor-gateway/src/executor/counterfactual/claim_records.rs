@@ -15,7 +15,7 @@ use super::{
     host::{append_terminal_marker, RequestsErrorV1},
     records::{
         replicate_ensemble_id, ClaimRecordV1, CounterfactualKindV1, EnsembleRefV1,
-        EnsembleResultRecordV1, MemberResultV1, TerminalMarkerV1,
+        EnsembleResultRecordV1, MemberLabelsV1, MemberResultV1, ReplayTierV1, TerminalMarkerV1,
     },
 };
 
@@ -235,16 +235,23 @@ fn append_record(
         .and_then(|appended| appended.map(drop).ok_or(WriteRefusalV1::Refused))
 }
 
-/// `result` with its member's place in the claim's Ensemble, which a single
-/// Fork has none of. Each condition has one member, whose ordinal is its
+/// `result` with what its claim fixes: the tier and claim of the claim's
+/// execution profile, and the member's place in the claim's Ensemble, which a
+/// single Fork has none of. Each condition has one member, whose ordinal is its
 /// condition index.
 fn placed(claim: ClaimRefV1<'_>, result: &MemberResultV1) -> MemberResultV1 {
+    let tier = ReplayTierV1::of_profile(&claim.record.profile_id);
     let ensemble = (claim.record.kind == CounterfactualKindV1::Ensemble).then(|| EnsembleRefV1 {
         replicate_ensemble_id: replicate_ensemble_id(claim.entity.inner()),
         condition_index: result.member,
         replicate_index: 0,
     });
     MemberResultV1 {
+        labels: MemberLabelsV1 {
+            counterfactual_claim: tier.claim(),
+            tier,
+            ..result.labels
+        },
         ensemble,
         ..result.clone()
     }

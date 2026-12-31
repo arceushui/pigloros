@@ -791,7 +791,7 @@ fn complete_result() -> MemberResultV1 {
         cfr1_digest: Some(digest(0xb2)),
         failure: None,
         fork_provenance: Some(provenance()),
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }

@@ -514,7 +514,7 @@ fn a_failed_result_has_no_generation_and_round_trips() -> TestResult {
             cfr1_digest: None,
             failure: Some(failure("input-deleted", false)),
             fork_provenance: None,
-            labels: MemberLabelsV1::RECOMPUTED,
+            labels: MemberLabelsV1::default(),
             ensemble: None,
         }
     );
@@ -553,7 +553,7 @@ fn an_incomplete_result_carries_the_generation_and_the_tick() -> TestResult {
             cfr1_digest: Some([14; 32]),
             failure: Some(failure("counterfactual-incomplete", false)),
             fork_provenance: Some(provenance()),
-            labels: MemberLabelsV1::RECOMPUTED,
+            labels: MemberLabelsV1::default(),
             ensemble: None,
         }
     );
@@ -593,7 +593,7 @@ fn a_complete_result_takes_its_digests_from_the_sealed_result() -> TestResult {
             cfr1_digest: Some([14; 32]),
             failure: None,
             fork_provenance: Some(provenance()),
-            labels: MemberLabelsV1::RECOMPUTED,
+            labels: MemberLabelsV1::default(),
             ensemble: None,
         }
     );

@@ -317,7 +317,7 @@ pub struct CommittedGenerationV1 {
 
 /// The result of a member that ended before any generation committed.
 #[must_use]
-pub const fn failed_result(
+pub fn failed_result(
     claim_event_id: Ulid,
     member: u8,
     timeline_id: Option<Ulid>,
@@ -334,7 +334,7 @@ pub const fn failed_result(
         cfr1_digest: None,
         failure: Some(failure),
         fork_provenance: None,
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }
@@ -363,7 +363,7 @@ pub fn incomplete_result(
         cfr1_digest,
         failure: Some(failure),
         fork_provenance: Some(committed.provenance.clone()),
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     }
 }
@@ -403,7 +403,7 @@ pub fn complete_result(
         cfr1_digest: Some(result.result_digest),
         failure: None,
         fork_provenance: Some(committed.provenance.clone()),
-        labels: MemberLabelsV1::RECOMPUTED,
+        labels: MemberLabelsV1::default(),
         ensemble: None,
     })
 }

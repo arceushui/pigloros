@@ -7,7 +7,7 @@ use pos_store::StoreConfig;
 
 use super::*;
 use crate::executor::counterfactual::{
-    claim_records::{ClaimRefV1, RESULT_EVENT_TYPE},
+    claim_records::{append_member_result, read_member_results, ClaimRefV1, RESULT_EVENT_TYPE},
     commit::{
         sources::{
             tests::{must, parent, Sources},
@@ -15,6 +15,7 @@ use crate::executor::counterfactual::{
         },
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
+    ensemble_result::{ensemble_result, MeasureReadingV1},
     held_member::tests::{
         admission_provenance, fork_host, invalidation, invalidation_of, rcf1_fields, Admitted,
     },
@@ -28,6 +29,7 @@ use crate::executor::counterfactual::{
         fork_operation, replicate_ensemble_id, ConsentRefsV1, EnsembleContentV1,
         EnsembleForkRequestV1, EnsemblePlanRecordV1, EnsembleRequestV1, EventRefV1, ForkContentV1,
         ForkProvenanceV1, ForkRequestV1, InterventionRequestV1, MemberLabelsV1, ParentCutV1,
+        PeopleAfterCutV1,
     },
     worker::ClaimEndV1,
 };
@@ -489,7 +491,7 @@ impl Fixture {
             cfr1_digest: Some([0x5b; 32]),
             failure: None,
             fork_provenance: Some(provenance()),
-            labels: MemberLabelsV1::RECOMPUTED,
+            labels: MemberLabelsV1::default(),
             ensemble: None,
         }
     }
@@ -515,9 +517,25 @@ impl Fixture {
             cfr1_digest: None,
             failure: Some(failure(code)),
             fork_provenance: None,
-            labels: MemberLabelsV1::RECOMPUTED,
+            labels: MemberLabelsV1::default(),
             ensemble: None,
         }
+    }
+
+    /// Write `result` as the worker does, and read back every written result.
+    fn append(&mut self, result: &MemberResultV1) -> Vec<MemberResultV1> {
+        let claim = ClaimRefV1 {
+            claim_event_id: self.claim,
+            entity: entity(),
+            record: &self.record,
+        };
+        must(append_member_result(
+            &mut self.sources.host,
+            claim,
+            result,
+            100,
+        ));
+        must(read_member_results(&mut self.sources.host, claim))
     }
 
     fn ended(&self, member: u8, child: TimelineId, state: MemberStateV1) -> MemberResultV1 {
@@ -686,6 +704,98 @@ fn an_ensemble_under_a_recording_profile_reads_as_a_recorded_counterfactual() {
         .map(|fork| fork.member.counterfactual_claim)
         .collect();
     assert_eq!(claims, ["recorded-counterfactual"; 2]);
+}
+
+/// What a written result of a claim under a recording profile is labelled.
+const RECORDED_LABELS: MemberLabelsV1 = MemberLabelsV1 {
+    counterfactual_claim: CounterfactualClaimV1::RecordedCounterfactual,
+    tier: ReplayTierV1::Recorded,
+    people_after_cut: PeopleAfterCutV1::Absent,
+    stop_reason: None,
+};
+
+/// A completed, a stopped and a failed member.
+const ENDS: [MemberStateV1; 3] = [
+    MemberStateV1::Complete,
+    MemberStateV1::Incomplete,
+    MemberStateV1::Failed,
+];
+
+#[test]
+fn an_ended_fork_under_a_recording_profile_stays_a_recorded_counterfactual() {
+    for state in ENDS {
+        let mut fixture = under_recording_profile(&recorded_fork());
+        let child = fixture.start(0);
+        let result = fixture.ended(0, child, state);
+        let written = fixture.append(&result);
+        let labels: Vec<_> = written.iter().map(|result| result.labels).collect();
+        assert_eq!(labels, [RECORDED_LABELS]);
+        fixture.mark(state, None);
+        let view = must(fixture.read_fork());
+        assert_eq!(
+            (
+                view.member.state,
+                view.resource.tier,
+                view.member.counterfactual_claim
+            ),
+            (
+                LifecycleV1::from(state),
+                "recorded",
+                "recorded-counterfactual"
+            )
+        );
+    }
+}
+
+#[test]
+fn an_ended_ensemble_under_a_recording_profile_stays_a_recorded_counterfactual() {
+    for state in ENDS {
+        let content = recorded_ensemble();
+        let StoredContentV1::Ensemble(stored) = &content else {
+            std::panic::resume_unwind(Box::new("expected an ensemble"));
+        };
+        let mut fixture = under_recording_profile(&content);
+        let mut written = Vec::new();
+        for member in [0, 1] {
+            let child = fixture.start(member);
+            let result = fixture.ended(member, child, state);
+            written = fixture.append(&result);
+        }
+        let labels: Vec<_> = written.iter().map(|result| result.labels).collect();
+        assert_eq!(labels, [RECORDED_LABELS; 2]);
+        fixture.mark(state, None);
+        let view = must(fixture.read_ensemble());
+        assert_eq!(
+            (view.resource.tier, view.counterfactual_claim),
+            ("recorded", "recorded-counterfactual")
+        );
+        let forks: Vec<_> = view
+            .forks
+            .iter()
+            .map(|fork| (fork.member.state, fork.member.counterfactual_claim))
+            .collect();
+        assert_eq!(
+            forks,
+            [(LifecycleV1::from(state), "recorded-counterfactual"); 2]
+        );
+
+        let results = written
+            .into_iter()
+            .map(|result| (result.member, result))
+            .collect();
+        let reading = MeasureReadingV1::Values(BTreeMap::new());
+        let summary = ensemble_result(fixture.claim, &stored.plan, &results, &reading);
+        let labelled = summary.map(|summary| {
+            let claims: Vec<_> = summary
+                .members
+                .iter()
+                .map(|member| member.counterfactual_claim)
+                .collect();
+            (summary.tier, claims)
+        });
+        let claims = vec![CounterfactualClaimV1::RecordedCounterfactual; 2];
+        assert_eq!(labelled, Some((ReplayTierV1::Recorded, claims)));
+    }
 }
 
 #[test]
