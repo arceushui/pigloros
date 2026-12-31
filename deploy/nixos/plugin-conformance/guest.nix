@@ -192,6 +192,9 @@ in
     };
     serviceConfig = {
       Type = "oneshot";
+      # A diagnostic backstop for a hang, inside the host's VM timeout: the collector's
+      # exit trap records why before the guest powers off.
+      TimeoutStartSec = "1800s";
       ExecStart = "${lib.getExe collector} /tmp/xchg/guest";
       StandardOutput = "journal+console";
       StandardError = "journal+console";
