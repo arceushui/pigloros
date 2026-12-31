@@ -50,6 +50,12 @@ NO_PR_CACHE_WRITE_WORKFLOW_PATHS = (
     ROOT / ".github" / "workflows" / "sim1-proof-risk.yml",
     ROOT / ".github" / "workflows" / "thread-sanitizer.yml",
 )
+# Nightly workflows whose caches were evicted before the next run read them.
+NO_BUILD_CACHE_WORKFLOW_PATHS = (
+    ROOT / ".github" / "workflows" / "fuzz.yml",
+    ROOT / ".github" / "workflows" / "thread-sanitizer.yml",
+)
+BUILD_CACHE_ACTIONS = ("Swatinem/rust-cache@", "actions/cache")
 TRUSTED_MAIN_DOCKER_CACHE_TO = (
     "${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}"
 )
@@ -63,6 +69,21 @@ CORE_CACHE_KEYS = {
 REPORT_RESTORE_ONLY_CACHE_KEYS = {
     "modules-structure": "clippy",
 }
+# An inexact restore carries old dependency builds, so main drops it and saves
+# an entry built from an empty target directory.
+CLEAN_TARGET_STEP = {
+    "name": "Build the saved cache entry from a clean target directory",
+    "if": "${{ github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}",
+    "run": "rm -rf -- target",
+}
+# The one saving job that keeps the inexact restore on main: a cold run there
+# takes most of the time limit.
+INEXACT_RESTORE_JOB = "coverage"
+# These jobs build no debug info, which keeps their cache entries in the shared
+# budget. The environment is part of the cache key, so a report job that
+# restores an entry must carry its writer's.
+NO_DEBUG_INFO_ENV = {"CARGO_PROFILE_DEV_DEBUG": "0"}
+NO_DEBUG_INFO_JOBS = ("feature-matrix", "clippy", "modules-structure")
 COVERAGE_GENERATE_STEP = {
     "name": "Generate coverage report for changed-code gate",
     "run": (
@@ -414,6 +435,7 @@ PREFLIGHT_POLICY_STEPS = {
                 "python scripts/test_check_cargo_crap_ci_policy.py\n"
                 "python scripts/test_check_cargo_crap_report.py\n"
                 "python scripts/test_cargo_crap_test_sources.py\n"
+                "python scripts/test_coverage_json_to_lcov.py\n"
             ),
         },
         {
@@ -434,6 +456,10 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test the EPF1 budget measurement tool",
             "run": "python scripts/test_epf1_budget_tool.py",
+        },
+        {
+            "name": "Test the scheduled EPF1 budget run scripts",
+            "run": "python scripts/test_epf1_budgets_ci.py",
         },
         {
             "name": "Check current community Plugin adapter documentation",
@@ -995,6 +1021,70 @@ def assert_core_rust_cache_contract(workflow: dict) -> None:
             raise AssertionError(f"{job_name} cache must remain reachable on pull requests")
 
 
+def is_saving_cache_step(step: dict) -> bool:
+    return (
+        str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        and step.get("with", {}).get("save-if") != RESTORE_ONLY_SAVE_IF
+    )
+
+
+def is_clean_target_step(step: dict) -> bool:
+    return step.get("name") == CLEAN_TARGET_STEP["name"] or step.get("run") == CLEAN_TARGET_STEP["run"]
+
+
+def saving_cache_jobs(workflow: dict) -> list[tuple[str, int]]:
+    """Return (job name, step index) of every Rust cache step that may save."""
+    return [
+        (job_name, index)
+        for job_name, job in workflow["jobs"].items()
+        for index, step in enumerate(job.get("steps", []))
+        if is_saving_cache_step(step)
+    ]
+
+
+def assert_saved_cache_entries_start_clean(workflow: dict) -> None:
+    for job_name, index in saving_cache_jobs(workflow):
+        job = workflow["jobs"][job_name]
+        steps = job["steps"]
+        if job_name == INEXACT_RESTORE_JOB:
+            continue
+        target_directories = {
+            scope.get("env", {}).get("CARGO_TARGET_DIR", "target")
+            for scope in (workflow, job, *steps)
+        }
+        if (
+            steps[index].get("id") != "rust-cache"
+            or set(steps[index].get("with", {})) != {"shared-key", "save-if"}
+            or target_directories != {"target"}
+        ):
+            raise AssertionError(f"{job_name} must cache the default target directory under the id rust-cache")
+    for job_name, job in workflow["jobs"].items():
+        steps = job.get("steps", [])
+        slots = [
+            index + 1 for index, step in enumerate(steps)
+            if job_name != INEXACT_RESTORE_JOB and is_saving_cache_step(step)
+        ]
+        found = [index for index, step in enumerate(steps) if is_clean_target_step(step)]
+        if found == slots and all(steps[slot] == CLEAN_TARGET_STEP for slot in slots):
+            continue
+        if job_name == INEXACT_RESTORE_JOB:
+            raise AssertionError(f"{job_name} must keep its inexact restore on main")
+        if not slots:
+            raise AssertionError(f"{job_name} must not empty target without a saving cache")
+        raise AssertionError(f"{job_name} must drop an inexact restore on main right after it, and only there")
+
+
+def assert_cache_entries_without_debug_info(workflow: dict) -> None:
+    for job_name in NO_DEBUG_INFO_JOBS:
+        job = workflow["jobs"][job_name]
+        if job.get("env") != NO_DEBUG_INFO_ENV or any(
+            name.startswith("CARGO_PROFILE_")
+            for step in job["steps"]
+            for name in step.get("env", {})
+        ):
+            raise AssertionError(f"{job_name} must build without debug info, as its cache entry is keyed")
+
+
 def assert_report_restore_only_rust_cache_contract(workflow: dict) -> None:
     """Require main-only reporting jobs to restore existing core caches without writing."""
     for job_name, shared_key in REPORT_RESTORE_ONLY_CACHE_KEYS.items():
@@ -1048,6 +1138,14 @@ def assert_test_shards_gate(workflow: dict) -> None:
             raise AssertionError(f"shard count must agree everywhere: missing {fragment}")
     if "test-shards" not in jobs["ci-gate"]["needs"]:
         raise AssertionError("ci-gate must wait for test-shards")
+
+
+def assert_no_build_cache(workflow: dict) -> None:
+    """Keep caches that are evicted unread out of the shared repository budget."""
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            if str(step.get("uses", "")).startswith(BUILD_CACHE_ACTIONS):
+                raise AssertionError(f"{job_name} must not restore or save a build cache")
 
 
 def assert_pull_requests_never_write_caches(workflow: dict) -> None:
@@ -4108,6 +4206,157 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             with self.subTest(workflow=workflow_path.name):
                 assert_pull_requests_never_write_caches(load_workflow(workflow_path))
 
+    def test_saved_cache_entries_are_built_from_a_clean_target_except_coverage(self) -> None:
+        saving = set()
+        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            workflow = load_workflow(path)
+            assert_saved_cache_entries_start_clean(workflow)
+            saving.update((path.name, job_name) for job_name, _ in saving_cache_jobs(workflow))
+        self.assertEqual(saving, {
+            ("ci.yml", job_name) for job_name in (
+                "feature-matrix", "test-shard", "reference-evaluator-release",
+                "materialize-conformance-bundles", "conformance-non-linux", "clippy",
+                "static-launcher", "coverage",
+            )
+        } | {("memory-store-benchmark.yml", "benchmark")})
+
+    def test_clean_cache_contract_rejects_a_missing_or_changed_step(self) -> None:
+        condition = CLEAN_TARGET_STEP["if"]
+        # Aliased YAML steps share one mapping, so each case replaces the entry.
+        def with_step(**changes):
+            def mutate(steps: list, index: int) -> None:
+                steps[index + 1] = {**CLEAN_TARGET_STEP, **changes}
+            return mutate
+
+        def with_cache(**changes):
+            def mutate(steps: list, index: int) -> None:
+                steps[index] = {**steps[index], **changes}
+            return mutate
+
+        def drop(steps: list, index: int) -> None:
+            del steps[index + 1]
+
+        def delay(steps: list, index: int) -> None:
+            steps.insert(index + 1, {"run": "true"})
+
+        def without_id(steps: list, index: int) -> None:
+            steps[index] = {key: value for key, value in steps[index].items() if key != "id"}
+
+        def moved_target(steps: list, index: int) -> None:
+            steps[-1] = {**steps[-1], "env": {"CARGO_TARGET_DIR": "elsewhere"}}
+
+        def other_workspace(steps: list, index: int) -> None:
+            steps[index] = {**steps[index], "with": {**steps[index]["with"], "workspaces": "fuzz"}}
+
+        cases = {
+            "no step": (drop, "drop an inexact restore"),
+            "another step first": (delay, "drop an inexact restore"),
+            "no condition": (with_step(**{"if": "${{ true }}"}), "drop an inexact restore"),
+            "any ref": (with_step(**{"if": "${{ steps.rust-cache.outputs.cache-hit != 'true' }}"}),
+                        "drop an inexact restore"),
+            "exact hits too": (with_step(**{"if": "${{ github.ref == 'refs/heads/main' }}"}),
+                               "drop an inexact restore"),
+            "exact hits only": (with_step(**{"if": condition.replace("!=", "==")}), "drop an inexact restore"),
+            "another directory": (with_step(run="rm -rf -- target/debug"), "drop an inexact restore"),
+            "ignored failure": (with_step(**{"continue-on-error": True}), "drop an inexact restore"),
+            "no id": (without_id, "under the id rust-cache"),
+            "another id": (with_cache(id="cache"), "under the id rust-cache"),
+            "another target": (moved_target, "under the id rust-cache"),
+            "another workspace": (other_workspace, "under the id rust-cache"),
+        }
+        for name in ("ci.yml", "memory-store-benchmark.yml"):
+            workflow = load_workflow(ROOT / ".github" / "workflows" / name)
+            for job_name, index in saving_cache_jobs(workflow):
+                if job_name == INEXACT_RESTORE_JOB:
+                    continue
+                for label, (mutate, message) in cases.items():
+                    with self.subTest(job=job_name, case=label):
+                        mutated = copy.deepcopy(workflow)
+                        steps = list(mutated["jobs"][job_name]["steps"])
+                        mutate(steps, index)
+                        mutated["jobs"][job_name]["steps"] = steps
+                        with self.assertRaisesRegex(AssertionError, f"{job_name} .*{message}"):
+                            assert_saved_cache_entries_start_clean(mutated)
+
+    def test_clean_cache_contract_rejects_the_step_on_coverage(self) -> None:
+        workflow = load_workflow(CI_WORKFLOW_PATH)
+        index = dict(saving_cache_jobs(workflow))[INEXACT_RESTORE_JOB]
+        cases = {
+            "the reviewed step": CLEAN_TARGET_STEP,
+            "another condition": {**CLEAN_TARGET_STEP, "if": "${{ true }}"},
+            "another name": {"run": CLEAN_TARGET_STEP["run"]},
+            "another command": {**CLEAN_TARGET_STEP, "run": "rm -rf target"},
+        }
+        for label, step in cases.items():
+            with self.subTest(label):
+                mutated = copy.deepcopy(workflow)
+                mutated["jobs"][INEXACT_RESTORE_JOB]["steps"].insert(index + 1, step)
+                with self.assertRaisesRegex(AssertionError, "coverage must keep its inexact restore"):
+                    assert_saved_cache_entries_start_clean(mutated)
+
+    def test_clean_cache_contract_rejects_a_second_copy_of_the_step(self) -> None:
+        workflow = load_workflow(CI_WORKFLOW_PATH)
+        cases = {
+            "clippy": "clippy must drop an inexact restore on main right after it, and only there",
+            "fmt": "fmt must not empty target without a saving cache",
+            "test": "test must not empty target without a saving cache",
+            "modules-structure": "modules-structure must not empty target without a saving cache",
+        }
+        for job_name, message in cases.items():
+            with self.subTest(job_name):
+                mutated = copy.deepcopy(workflow)
+                steps = mutated["jobs"][job_name]["steps"]
+                mutated["jobs"][job_name]["steps"] = [*steps, CLEAN_TARGET_STEP]
+                with self.assertRaisesRegex(AssertionError, message):
+                    assert_saved_cache_entries_start_clean(mutated)
+
+    def test_only_the_step_after_a_saving_cache_may_depend_on_the_ref(self) -> None:
+        def cache(save_if: str) -> dict:
+            return {"uses": "Swatinem/rust-cache@pin", "with": {"save-if": save_if}}
+
+        saving = cache(TRUSTED_MAIN_SAVE_IF)
+        dependency = [f"if of {CLEAN_TARGET_STEP['name']}"]
+        self.assertEqual(event_dependencies({"steps": [saving, CLEAN_TARGET_STEP]}), [])
+        for steps in (
+            [CLEAN_TARGET_STEP],
+            [cache(RESTORE_ONLY_SAVE_IF), CLEAN_TARGET_STEP],
+            [saving, {"run": "true"}, CLEAN_TARGET_STEP],
+            [saving, CLEAN_TARGET_STEP, CLEAN_TARGET_STEP],
+        ):
+            with self.subTest(steps=steps):
+                self.assertEqual(event_dependencies({"steps": steps}), dependency)
+
+    def test_check_and_lint_caches_hold_no_debug_info(self) -> None:
+        workflow = load_workflow(CI_WORKFLOW_PATH)
+        assert_cache_entries_without_debug_info(workflow)
+        for job_name in NO_DEBUG_INFO_JOBS:
+            for label, mutate in (
+                ("default debug info", lambda job: job.pop("env")),
+                ("line tables", lambda job: job.update(env={"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"})),
+                ("step override", lambda job: job["steps"][-1].update(env={"CARGO_PROFILE_DEV_DEBUG": "2"})),
+            ):
+                with self.subTest(job=job_name, case=label):
+                    mutated = copy.deepcopy(workflow)
+                    mutate(mutated["jobs"][job_name])
+                    with self.assertRaisesRegex(AssertionError, "without debug info"):
+                        assert_cache_entries_without_debug_info(mutated)
+
+    def test_fuzz_and_thread_sanitizer_keep_no_build_cache(self) -> None:
+        for workflow_path in NO_BUILD_CACHE_WORKFLOW_PATHS:
+            workflow = load_workflow(workflow_path)
+            assert_no_build_cache(workflow)
+            for job_name in workflow["jobs"]:
+                for action in (
+                    RUST_CACHE_ACTION,
+                    "actions/cache@0000000000000000000000000000000000000000",
+                    "actions/cache/restore@0000000000000000000000000000000000000000",
+                ):
+                    with self.subTest(workflow=workflow_path.name, job=job_name, action=action):
+                        mutated = copy.deepcopy(workflow)
+                        mutated["jobs"][job_name]["steps"].insert(1, {"uses": action})
+                        with self.assertRaisesRegex(AssertionError, "build cache"):
+                            assert_no_build_cache(mutated)
+
     def test_cache_write_contract_rejects_pull_request_rust_cache_write(self) -> None:
         for label, value in (
             ("missing save-if", None),
@@ -4184,8 +4433,13 @@ STATIC_LAUNCHER_JOB = {'name': 'static-launcher',
             'with': {'toolchain': '1.97.1',
                      'targets': 'x86_64-unknown-linux-musl,aarch64-unknown-linux-musl'}},
            {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+            'id': 'rust-cache',
             'with': {'shared-key': 'static-launcher',
                      'save-if': "${{ github.ref == 'refs/heads/main' }}"}},
+           {'name': 'Build the saved cache entry from a clean target directory',
+            'if': "${{ github.ref == 'refs/heads/main' && "
+                  "steps.rust-cache.outputs.cache-hit != 'true' }}",
+            'run': 'rm -rf -- target'},
            {'name': 'Install the musl and aarch64 cross toolchains',
             'run': 'set -euo pipefail\n'
                    'bash scripts/prepare-ubuntu-package-mirror.sh '
@@ -4406,7 +4660,8 @@ def event_dependencies(job: dict) -> list[str]:
     """Where a job's steps could tell a main push from a queue run.
 
     A cache-write input may differ, so other inputs are only checked for the
-    index syntax and, on a called workflow, for what they pass in.
+    index syntax and, on a called workflow, for what they pass in. The reviewed
+    step right after a saving cache changes only what main rebuilds.
     """
     found = [] if "github[" not in json.dumps(job) else ["index syntax"]
     if "uses" in job and EVENT_OR_REF.search(json.dumps(job.get("with", {}))):
@@ -4415,7 +4670,11 @@ def event_dependencies(job: dict) -> list[str]:
         for name, value in place.get("env", {}).items():
             if EVENT_OR_REF.search(str(value)) and (name, value) not in HARMLESS_ENV:
                 found.append(f"env {name}")
-    for step in job.get("steps", []):
+    steps = job.get("steps", [])
+    reviewed = {index + 1 for index, step in enumerate(steps) if is_saving_cache_step(step)}
+    for index, step in enumerate(steps):
+        if index in reviewed and step == CLEAN_TARGET_STEP:
+            continue
         found.extend(
             f"{key} of {step.get('name')}" for key in ("if", "run")
             if EVENT_OR_REF.search(str(step.get(key, ""))))
@@ -5112,7 +5371,7 @@ class StaticLauncherPolicyTests(unittest.TestCase):
         changed("injected job", lambda w: w["jobs"].update({"fabricate": {"runs-on": "ubuntu-24.04", "steps": [{"run": "true"}]}}))
         changed("reordered checks", lambda w: w["jobs"]["static-launcher"]["steps"].reverse())
         changed("missing architecture", lambda w: w["jobs"]["static-launcher"]["steps"][1]["with"].update(targets="x86_64-unknown-linux-musl"))
-        changed("missing ELF inspection", lambda w: w["jobs"]["static-launcher"]["steps"].pop(5))
+        changed("missing ELF inspection", lambda w: w["jobs"]["static-launcher"]["steps"].pop(6))
         changed("missing smoke check", lambda w: w["jobs"]["static-launcher"]["steps"].pop())
         changed("removed producer", lambda w: w["jobs"].pop("static-launcher"))
         changed("removed fan-in dependency", lambda w: w["jobs"]["ci-gate"]["needs"].remove("static-launcher"))

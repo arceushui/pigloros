@@ -264,6 +264,28 @@ fn unread_host_settings_are_said_and_can_be_read_again() -> TestResult {
 }
 
 #[test]
+fn a_room_is_not_saved_without_a_governance_record() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    let (status, mut context) = response("authoring-context-local")?;
+    context["governance_record_id"] = Value::Null;
+    stub.on(
+        "GET /v1/authoring-context",
+        [Reply::Answer(status, context)],
+    );
+    let mut page = signed_in(&stub)?;
+    let browser = &mut page.browser;
+    browser.run(&[
+        "t.sees('This host named no governance record, so a room cannot be saved.')",
+        "t.click('Save Scenario Room', 'Scenario Room')",
+        "t.sees('cannot be saved without the governance record', 'Scenario Room')",
+    ])?;
+    assert_eq!(stub.seen("POST /v1/scenario-rooms").len(), 0);
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
+#[test]
 fn the_keyboard_keeps_its_place() -> TestResult {
     let stub = Stub::start()?;
     set_routes(&stub)?;

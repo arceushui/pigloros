@@ -179,12 +179,7 @@ STAND_IN_REASONS = {
     "real Gateway there refuses the Replay before it looks for any file",
 }
 # Why a client that a case leaves out cannot meet it.
-NOT_MET = {
-    "missing-artifact-replay": {
-        "web": "the web client has no Replay view: its Finish view says that Replay is not "
-        "available yet, so it cannot ask for one"
-    }
-}
+NOT_MET: dict[str, dict[str, str]] = {}
 
 
 def case(name: str, operations: list, **seen: list) -> tuple[str, dict]:
@@ -224,6 +219,8 @@ CASES = [
     case(
         "missing-artifact-replay",
         [operation("createReplay", 409, code="artifact-missing")],
+        # Both clients read the export for its manifest digest before they ask.
+        claims=[{"operation": "getExport", "of": None, "state": "exported", "replay_claim": "exact"}],
     ),
 ]
 

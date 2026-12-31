@@ -33,6 +33,21 @@ the workloads need on top of those steps:
 `live.json` and `deterministic.json` start by reading it from the Session.
 Step 4 switches the resident keys on and step 5 records the consent; a run fails without either.
 
+The serve unit of the runs also needs
+[positive registration](../../apps/piglor-gateway/README.md#positive-registration), which the
+shipped units and drop-ins keep off: without it every workload is refused. Each list names the
+drop-in of its row in `drop-ins/`. Install it beside the erasure drop-in, after `save`, and remove
+it when the runs are done:
+
+```bash
+install -o root -g root -m 0644 scripts/epf1_budgets/drop-ins/positive-registration.conf \
+  /etc/systemd/system/piglor-gateway.service.d/positive-registration.conf
+systemctl daemon-reload
+```
+
+On an Air-Gapped VM the file is `drop-ins/air-gapped-positive-registration.conf`, installed under
+the same name.
+
 Prepare from a new first start: a store that has run a workload holds its writes. The trust state
 store stays, and its README step is skipped when it exists.
 
@@ -40,8 +55,8 @@ store stays, and its README step is skipped when it exists.
 
 - The VM has no swap, no other service load and the other VM is shut down; nothing else runs on
   the physical host. The tool checks swap; the rest is the operator's to keep.
-- The installed serve unit is the shipped one of the row's mode, with exactly the erasure drop-in
-  the list names, and `systemctl daemon-reload` has run since either file changed.
+- The installed serve unit is the shipped one of the row's mode, with exactly the drop-ins the list
+  names, and `systemctl daemon-reload` has run since any of these files changed.
 
 ## Runs
 
@@ -55,6 +70,25 @@ sudo python3 scripts/epf1_budget_tool.py run --list scripts/epf1_budgets/live.js
 writes one record, failed runs included; keep them all. Exit status: 0 passed, 1 failed, 2
 refused (nothing changed). A failed record keeps every raw value that could still be read; the
 rest are null. A row 3 to 6 run that counts no `execution_steps` fails.
+
+During a run the tool keeps a transient unit, `epf1-budget-holder.service`, ordered after the
+service, because systemd unloads a stopped unit that nothing refers to and forgets how it exited.
+
+## Scheduled CI runs
+
+The `epf1-budgets` workflow runs every row twice on a hosted runner, weekly and by hand, and is not
+a required check. `scripts/epf1_budgets_ci.py` makes a provisional release table under throwaway
+keys, the workflow builds the Gateway with it, and the script then installs that build in each mode
+and runs this directory's setup script and lists.
+The runner has no TPM, so the script's `host+tpm2` credentials are bound to the host key there,
+through a `systemd-creds` shim on that run's `PATH`; the scripts and real hosts are unchanged.
+
+`scripts/check_epf1_budget_runs.py` fails the run on a failed or missing run, on values that must
+be equal and differ, and on a value more than 25 percent above `ci-baseline.json`. To set or move
+the baseline, take `proposed-baseline.json` from a run's `epf1-budget-records` artifact, review it
+and check it in here as `ci-baseline.json`. A run without that file fails.
+
+These values set no ceiling and are no release evidence: the official runs are on the release VMs.
 
 ## Ceilings and the pass rule
 

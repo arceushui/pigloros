@@ -9,7 +9,8 @@
   "rows": {
     "1": {
       "drop_ins": [
-        "deploy/systemd/drop-ins/local-erasure.conf"
+        "deploy/systemd/drop-ins/local-erasure.conf",
+        "scripts/epf1_budgets/drop-ins/positive-registration.conf"
       ],
       "variables": {
         "profile": "live-local-v1"
@@ -17,7 +18,8 @@
     },
     "2": {
       "drop_ins": [
-        "deploy/systemd/drop-ins/air-gapped-local-erasure.conf"
+        "deploy/systemd/drop-ins/air-gapped-local-erasure.conf",
+        "scripts/epf1_budgets/drop-ins/air-gapped-positive-registration.conf"
       ],
       "variables": {
         "profile": "live-air-gapped-v1"
