@@ -279,6 +279,10 @@ impl Driver for ProbeDriver {
             })
             .collect()
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// A host policy that lets a Driver draft a type the public may not read.

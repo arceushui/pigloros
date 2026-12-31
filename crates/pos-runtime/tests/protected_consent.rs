@@ -226,6 +226,11 @@ impl Driver for ProtectedEventDriver {
             CanonicalBytes::from_static(b"protected"),
         )]))
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct SensitiveEventDriver {
@@ -244,6 +249,11 @@ impl Driver for SensitiveEventDriver {
             Kind::new(self.event_type),
             CanonicalBytes::from_static(b"sensitive"),
         )]))
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -267,6 +277,11 @@ impl Driver for MismatchedRetentionDriver {
             CanonicalBytes::from_static(b"protected"),
         )]))
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 impl Driver for MismatchedSubjectDriver {
@@ -280,6 +295,11 @@ impl Driver for MismatchedSubjectDriver {
             Kind::new("geo.position.v1"),
             CanonicalBytes::from_static(b"protected"),
         )]))
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -297,6 +317,11 @@ impl Driver for EmptyDriver {
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct AnchoredEmptyDriver;
@@ -312,6 +337,11 @@ impl Driver for AnchoredEmptyDriver {
 
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -449,6 +479,11 @@ impl Driver for RestoreTrackingDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct RestoreFailureDriver {
@@ -479,6 +514,11 @@ impl Driver for RestoreFailureDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct PanickingRestoreDriver;
@@ -495,6 +535,11 @@ impl Driver for PanickingRestoreDriver {
     fn commit_restore_from_history(&mut self) {
         std::panic::resume_unwind(Box::new("public restore commit panic"));
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct FailingStepDriver;
@@ -508,6 +553,11 @@ impl Driver for FailingStepDriver {
         Err(RuntimeError::InvalidRecoveryEvidence {
             reason: "public step failure",
         })
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -529,6 +579,11 @@ impl Driver for PanickingAbortDriver {
     fn abort_step(&mut self) {
         std::panic::resume_unwind(Box::new("public abort panic"));
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct PanickingCommitDriver;
@@ -545,6 +600,11 @@ impl Driver for PanickingCommitDriver {
     fn commit_step(&mut self) {
         std::panic::resume_unwind(Box::new("public commit panic"));
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct OverflowCadencedDriver;
@@ -560,6 +620,11 @@ impl Driver for OverflowCadencedDriver {
 
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -579,6 +644,11 @@ impl Driver for CadencedDraftDriver {
             CanonicalBytes::from_static(b"cadence"),
         )]))
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 impl Driver for SubscribedDriver {
@@ -592,6 +662,11 @@ impl Driver for SubscribedDriver {
 
     fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
         Ok(StepOutput::empty())
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -2353,6 +2428,11 @@ impl Driver for ReservedDraftDriver {
             Kind::new(self.event_type),
             CanonicalBytes::from_static(b"activation"),
         )]))
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 

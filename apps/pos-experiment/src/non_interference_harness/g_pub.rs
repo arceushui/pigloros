@@ -414,6 +414,10 @@ impl Driver for GPubDriver {
                 .collect(),
         ))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 fn g_pub_registry(signals: Vec<SocietySignal>) -> Result<PluginRegistry, RuntimeError> {

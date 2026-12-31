@@ -48,7 +48,10 @@
 //!    and so is a composition the host itself refused: a host that is no
 //!    longer in the manifest's mode, or one that refused a mode-gated
 //!    operation ([`Experiment::refused_mode_gated_operation`]), even when the
-//!    subject ignored the refusal. A registration error
+//!    subject ignored the refusal. So is a composition with a model the EPF1
+//!    does not admit
+//!    ([`PluginComposition::models_admitted_by`](pos_runtime::PluginComposition::models_admitted_by)).
+//!    A registration error
 //!    ([`RecomputationComposeErrorV1::Registration`]) is not a profile
 //!    refusal: it is the run's typed failure, with no Events.
 //! 7. The host applies the manifest `resource_limit` as its per-Tick Event
@@ -84,7 +87,8 @@
 //!   the order of `pos_conformance::DeterministicBudgetV1`.
 //!
 //! It does not enforce `scheduler_driver_order`, `schemas_and_upcasters`,
-//! `capability_ids`, the numeric and architecture rules, or the memory,
+//! `capability_ids`, the numeric rules, the architecture rules other than the
+//! model environments of step 6, or the memory,
 //! fuel, host-call, output, storage and Simulation Time budgets. Until the
 //! Sandbox Provider runs Air-Gapped, results are Local-relaxation
 //! engineering evidence.
@@ -706,9 +710,7 @@ fn compose(
             events: Vec::new(),
             failure: Some(HostFailureV1::from(&ExperimentError::Runtime(error))),
         })),
-        Ok(())
-            if experiment.execution_mode() != mode || experiment.refused_mode_gated_operation() =>
-        {
+        Ok(()) if host_refused(&experiment, mode, preflight.execution_profile) => {
             Err(Halt::Refused(profile_unsupported()))
         }
         Ok(()) => {
@@ -716,6 +718,21 @@ fn compose(
             Ok(Composed::Host(Box::new(experiment)))
         }
     }
+}
+
+/// Whether the composed host left `mode`, refused a mode-gated operation or
+/// holds a model the profile does not admit.
+fn host_refused(
+    experiment: &Experiment,
+    mode: PluginExecutionModeV1,
+    profile: &ExecutionProfileV1,
+) -> bool {
+    experiment.execution_mode() != mode
+        || experiment.refused_mode_gated_operation()
+        || !experiment
+            .registry
+            .composition()
+            .models_admitted_by(profile)
 }
 
 /// Run the composed host for `ticks` Ticks and cap its Events at

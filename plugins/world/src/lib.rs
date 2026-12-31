@@ -1945,6 +1945,10 @@ impl Driver for WorldDriver {
         }
         result
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 #[cfg(test)]

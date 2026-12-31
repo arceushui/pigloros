@@ -155,6 +155,10 @@ impl Driver for PairDriver {
     fn name(&self) -> &'static str {
         "evidence-pair"
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 struct Fixture {

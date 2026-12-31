@@ -111,6 +111,10 @@ impl Driver for TwinDriver {
         let drafts = 1 + usize::from(self.burst.load(Ordering::SeqCst));
         Ok(StepOutput::new(vec![self.draft.clone(); drafts]))
     }
+
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 /// What the test keeps of a registered first-party Driver.

@@ -57,10 +57,11 @@ pub use authorization_cache::AuthorizationCacheKeyV1;
 pub use composition::{
     community_pin_v1, AdmittedCompositionV1, AdmittedManifestPolicySourceV1,
     DomainImplementationKindV1, ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1,
-    PluginAvailabilityV1, PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1,
-    PluginIsolationV1, PluginPinFieldV1, PluginPinV1, PluginRegistrationV1, RegisteredEventSchema,
-    RegisteredPlugin, RequiredPluginCompositionV1, RequiredPluginV1, ResolvedPluginCompositionV1,
-    ResolvedPluginV1, MAX_MANIFEST_SLOT_BYTES_V1, MAX_REQUIRED_PLUGINS_V1,
+    ModelClosureV1, PluginAvailabilityV1, PluginComposition, PluginCompositionErrorV1,
+    PluginExecutionModeV1, PluginIsolationV1, PluginPinFieldV1, PluginPinV1, PluginRegistrationV1,
+    RegisteredEventSchema, RegisteredModel, RegisteredPlugin, RequiredPluginCompositionV1,
+    RequiredPluginV1, ResolvedPluginCompositionV1, ResolvedPluginV1, MAX_MANIFEST_SLOT_BYTES_V1,
+    MAX_REQUIRED_PLUGINS_V1,
 };
 pub use composition_fallback::{
     FallbackCandidateFactsV1, FallbackDeclarationV1, FallbackDeclareErrorV1,

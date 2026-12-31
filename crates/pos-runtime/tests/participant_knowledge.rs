@@ -547,6 +547,11 @@ impl Driver for RejectedDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .aborts += 1;
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
+    }
 }
 
 impl Driver for ParticipantDriver {
@@ -608,6 +613,11 @@ impl Driver for ParticipantDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .aborts += 1;
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        None
     }
 }
 
@@ -2929,6 +2939,11 @@ impl Driver for ChangingSubscriptionDriver {
 
     fn abort_step(&mut self) {
         self.inner.abort_step();
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn model_closure(&self) -> Option<pos_runtime::ModelClosureV1> {
+        self.inner.model_closure()
     }
 }
 

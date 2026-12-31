@@ -107,6 +107,10 @@ impl Driver for StagingDriver {
         });
         Ok(StepOutput::new(draft.into_iter().collect()))
     }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
+    }
 }
 
 /// A reachable commit fault poisons the registry without private-state injection.
@@ -123,6 +127,10 @@ impl Driver for CommitPanickingDriver {
 
     fn commit_step(&mut self) {
         std::panic::resume_unwind(Box::new("injected Driver commit panic"));
+    }
+
+    fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+        None
     }
 }
 

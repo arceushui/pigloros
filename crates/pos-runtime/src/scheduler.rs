@@ -187,6 +187,11 @@ mod tests {
         fn tick_interval(&self) -> Duration {
             self.interval
         }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
+        }
     }
 
     struct FastDriver {
@@ -221,6 +226,11 @@ mod tests {
                 Kind::new("fast.tick"),
                 CanonicalBytes::from_vec(vec![]),
             )]))
+        }
+
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn model_closure(&self) -> Option<crate::ModelClosureV1> {
+            None
         }
     }
 
