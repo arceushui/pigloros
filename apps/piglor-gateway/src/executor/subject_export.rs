@@ -948,10 +948,23 @@ fn export_chosen_items(
     }
 }
 
-/// Pin the cut of `stored`'s claim for a build that starts at `started`.
+/// Pin the row of a claimed revision.
 ///
-/// Every row the build may open is pinned, whichever members are made. A
-/// revision unavailable at creation is never read again, so it has no row.
+/// A row the store does not find is left out, because one unavailable at
+/// creation is never read again. A member that needs it fails when it is built.
+fn pin_claim_revision(
+    host: &mut ErasureExecutionHostV1,
+    pins: &mut ExportPinsV1,
+    key: GatewayRevisionKeyV1,
+) -> ExportResult<()> {
+    match pins.pin_row(host, ExportRowIdV1::Revision(key)) {
+        Err(SubjectExportFailureV1::Internal) => Ok(()),
+        pinned => pinned,
+    }
+}
+
+/// Pin the cut of `stored`'s claim for a build that starts at `started`.
+/// Every row of the cut is pinned, whichever members are made.
 fn pin_stored_export(
     host: &mut ErasureExecutionHostV1,
     stored: &StoredExportV1,
@@ -963,13 +976,11 @@ fn pin_stored_export(
     for pinned in &claim.timelines {
         pins.pin_timeline(host, pinned.timeline_id)?;
     }
-    let revisions = claim
-        .revisions
-        .iter()
-        .filter(|pinned| pinned.available_at_creation)
-        .map(|pinned| ExportRowIdV1::Revision(pinned.key));
-    for row in revisions.chain(stored.seal_id.map(ExportRowIdV1::Seal)) {
-        pins.pin_row(host, row)?;
+    for pinned in &claim.revisions {
+        pin_claim_revision(host, &mut pins, pinned.key)?;
+    }
+    if let Some(seal_id) = stored.seal_id {
+        pins.pin_row(host, ExportRowIdV1::Seal(seal_id))?;
     }
     export_chosen_items(stored, choice).map(|items| {
         let plan = ExportPlanV1 {
