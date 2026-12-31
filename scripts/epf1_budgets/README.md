@@ -62,8 +62,12 @@ store stays, and its README step is skipped when it exists.
 
 ```bash
 sudo python3 scripts/epf1_budget_tool.py run --list scripts/epf1_budgets/live.json --row 1 \
-  --prepared /root/prepared-local --records /root/records --replace-store
+  --prepared /root/prepared-local --records /root/records --replace-store --origin release-host
 ```
+
+`--origin` says where the run is made and has no default: `release-host` on the row's release VM.
+The scheduled CI run passes `ci`. A set of records must have one origin. Final runs must have the
+origin of the runs that chose the ceilings.
 
 `--replace-store` allows the tool to replace the contents of `/var/lib/pigloros`, except
 `trust-state.db` and its companion files. It refuses while the service runs. Every started run
@@ -79,7 +83,8 @@ service, because systemd unloads a stopped unit that nothing refers to and forge
 The `epf1-budgets` workflow runs every row twice on a hosted runner, weekly and by hand, and is not
 a required check. `scripts/epf1_budgets_ci.py` makes a provisional release table under throwaway
 keys, the workflow builds the Gateway with it, and the script then installs that build in each mode
-and runs this directory's setup script and lists.
+and runs this directory's setup script and lists. It then runs the
+[release parity program](../epf1_parity/README.md) on the same build.
 The runner has no TPM, so the script's `host+tpm2` credentials are bound to the host key there,
 through a `systemd-creds` shim on that run's `PATH`; the scripts and real hosts are unchanged.
 
@@ -89,6 +94,8 @@ the baseline, take `proposed-baseline.json` from a run's `epf1-budget-records` a
 and check it in here as `ci-baseline.json`. A run without that file fails.
 
 These values set no ceiling and are no release evidence: the official runs are on the release VMs.
+The release table is made by a [separate command](../../apps/piglor-gateway/README.md#making-the-release-input),
+which refuses a ceilings file of CI runs and the artifact rule that marks a provisional record.
 
 ## Ceilings and the pass rule
 
@@ -100,8 +107,8 @@ python3 scripts/epf1_budget_tool.py summarize --ceilings ceilings.json final/*.j
 Give one set of records at a time: a failed record fails its set, and so does a run given twice.
 `cpu_fuel` is not measured; its ceiling is the hard cap.
 
-The ceilings file also holds, per row, the digests of the workload list, setup script, unit and
-drop-ins and the claimed maxima. A final run must have the same ones; its binary and prepared
+The ceilings file holds the preliminary runs' binary digest and origin and, per row, the digests
+of the workload list, setup script, unit and drop-ins and the claimed maxima. A final run must have the same ones; its binary and prepared
 store may differ. For rows 5 and 6 it holds `claimed_largest_timeline_events`, the claim that
 `deterministic.json` leaves as "set from the preliminary runs", and a final run whose longest
 Timeline is above the `event_count` ceiling fails.

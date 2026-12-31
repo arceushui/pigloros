@@ -44,7 +44,10 @@ TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-s
 DATABASE = "gateway.db"
 ADDRESS = ("127.0.0.1", 8080)
 CLONE_NEWNET = 0x40000000  # linux/sched.h
-RECORD_FORMAT = 1
+RECORD_FORMAT = 2
+# Where a run was made: a row's release VM, or the scheduled CI run, whose values
+# choose no release ceiling.
+ORIGINS = ("release-host", "ci")
 # `os.setns` arrived in 3.12.
 MINIMUM_PYTHON = (3, 12)
 
@@ -98,6 +101,7 @@ class Host:
         self.store = store
         self.proc = proc
         self.cgroups = cgroups
+        self.machine_id = Path("/etc/machine-id")
         self.python = sys.version_info[:2]
         self.sleep = time.sleep
         self.monotonic = time.monotonic
@@ -144,6 +148,19 @@ class Host:
         body: bytes | None,
         timeout: float,
     ) -> tuple[int, bytes]:
+        status, _, data = self.exchange(namespace_pid, method, path, headers, body, timeout)
+        return status, data
+
+    def exchange(
+        self,
+        namespace_pid: int | None,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """`request` with the response's headers, their names in lower case."""
         namespace = (
             contextlib.nullcontext()
             if namespace_pid is None
@@ -154,7 +171,8 @@ class Host:
             try:
                 connection.request(method, path, body, headers)
                 response = connection.getresponse()
-                return response.status, response.read()
+                answered = {name.lower(): value for name, value in response.getheaders()}
+                return response.status, answered, response.read()
             finally:
                 connection.close()
 
@@ -196,22 +214,28 @@ def tree_digest(directory: Path) -> str:
     return total.hexdigest()
 
 
-def database_counts(directory: Path) -> tuple[int, int]:
-    """The Event rows of a stopped store, and the Events of its longest Timeline.
-
-    The database is opened read-only on a copy that includes the `-wal` file. A
-    Timeline's length counts the Events it inherits.
-    """
+@contextlib.contextmanager
+def database_copy(directory: Path):
+    """The database of a stopped store, opened read-only on a copy with its `-wal` file."""
     with tempfile.TemporaryDirectory() as scratch:
         for name in (DATABASE, f"{DATABASE}-wal"):
             if name == DATABASE or (directory / name).exists():
                 shutil.copyfile(directory / name, Path(scratch, name))
         uri = f"{Path(scratch, DATABASE).as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
-            events = database.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            longest = database.execute(
-                "SELECT MAX(COALESCE(fork_seq, 0) + head_seq) FROM timelines"
-            ).fetchone()[0]
+            yield database
+
+
+def database_counts(directory: Path) -> tuple[int, int]:
+    """The Event rows of a stopped store, and the Events of its longest Timeline.
+
+    A Timeline's length counts the Events it inherits.
+    """
+    with database_copy(directory) as database:
+        events = database.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        longest = database.execute(
+            "SELECT MAX(COALESCE(fork_seq, 0) + head_seq) FROM timelines"
+        ).fetchone()[0]
     if longest is None:
         raise RunFailed("the store holds no Timeline")
     return events, longest
@@ -399,11 +423,11 @@ def resolve(document, pointer: str):
 
 
 def cbor_item(data: bytes, at: int = 0):
-    """Decode the CBOR item at `at`: the subset an `EXP1` member uses."""
+    """Decode the CBOR item at `at`: the subset an `EXP1` member or an EPF1 record uses."""
     major, info = data[at] >> 5, data[at] & 31
     at += 1
     if info >= 28:
-        raise RunFailed("unsupported CBOR in the EXP1 member")
+        raise RunFailed("unsupported CBOR")
     size = 0 if info < 24 else 1 << (info - 24)
     argument = int.from_bytes(data[at : at + size], "big") if size else info
     at += size
@@ -420,7 +444,7 @@ def cbor_item(data: bytes, at: int = 0):
         return items, at
     if major == 7 and argument in (20, 21, 22):
         return (False, True, None)[argument - 20], at
-    raise RunFailed("unsupported CBOR in the EXP1 member")
+    raise RunFailed("unsupported CBOR")
 
 
 def ulid_text(identifier: bytes) -> str:
@@ -633,7 +657,13 @@ def write_record(target: Path, record: dict) -> None:
 
 
 def run(
-    host: Host, list_path: Path, row: int, prepared: Path, records: Path, replace_store: bool
+    host: Host,
+    list_path: Path,
+    row: int,
+    prepared: Path,
+    records: Path,
+    replace_store: bool,
+    origin: str,
 ) -> dict:
     """One run. Refusals raise before anything changes; a started run is recorded."""
     if host.python < MINIMUM_PYTHON:
@@ -658,6 +688,7 @@ def run(
         "format": RECORD_FORMAT,
         "run_id": uuid.uuid4().hex,
         "row": row,
+        "origin": origin,
         "started_at": started.isoformat(),
         "status": "failed",
         "failure": "interrupted",
@@ -744,6 +775,7 @@ def set_problems(records: list[dict], runs: int) -> list[str]:
     if problems:
         return problems
     problems += same(records, lambda r: r["identity"]["binary_sha256"], "binary_sha256")
+    problems += same(records, lambda r: r["origin"], "origin")
     by_row = {row: [r for r in records if r["row"] == row] for row in ROWS}
     for row, group in by_row.items():
         if group and len(group) != runs:
@@ -775,6 +807,11 @@ def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
     chosen = ceilings
     if ceilings is None:
         chosen = choose_ceilings(records)
+    origin = records[0]["origin"]
+    if origin != chosen["origin"]:
+        problems.append(
+            f"the runs are of origin {origin!r}, the ceilings of {chosen['origin']!r}"
+        )
     for first, second in PAIRS:
         pair = [chosen["ceilings"].get(str(row)) for row in (first, second)]
         if None not in pair and pair[0] != pair[1]:
@@ -804,6 +841,8 @@ def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
 def choose_ceilings(records: list[dict]) -> dict:
     """The ceilings of a preliminary set, with what each row's runs were made of."""
     chosen = {"ceilings": {}, "inputs": {}, "claimed_largest_timeline_events": {}}
+    chosen["binary_sha256"] = records[0]["identity"]["binary_sha256"]
+    chosen["origin"] = records[0]["origin"]
     for row in sorted({record["row"] for record in records}):
         group_rows = next((pair for pair in PAIRS if row in pair), (row,))
         group = [record for record in records if record["row"] in group_rows]
@@ -848,6 +887,12 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     one.add_argument(
         "--replace-store", action="store_true", help=f"allow replacing {STORE_DIRECTORY}"
     )
+    one.add_argument(
+        "--origin",
+        required=True,
+        choices=ORIGINS,
+        help="where this run is made: the row's release VM, or the scheduled CI run",
+    )
     summary = commands.add_parser("summarize", help="choose ceilings, or judge a final set")
     summary.add_argument("--ceilings", type=Path, help="judge 10 runs per row against these")
     summary.add_argument("records", type=Path, nargs="+")
@@ -889,6 +934,7 @@ def main(arguments: list[str], host: Host | None = None) -> int:
                 options.prepared,
                 options.records,
                 options.replace_store,
+                options.origin,
             )
             print(f"row {record['row']}: {record['status']} {record['failure'] or ''}".rstrip())
             return 0 if record["status"] == "passed" else 1

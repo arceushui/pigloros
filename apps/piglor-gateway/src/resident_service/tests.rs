@@ -457,7 +457,8 @@ impl Host {
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let mut host = self.world.host(erasure.composition())?;
         let started = erasure.hold_resident_keys(&mut host)?.start(&mut host);
-        let gateway = compose(host, &binding)?;
+        let mut gateway = compose(host, &binding)?;
+        gateway.store.lift_deadlines_for_test();
         Ok((gateway, started, binding))
     }
 

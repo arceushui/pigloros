@@ -14,6 +14,7 @@ use pos_conformance::{
     EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
 use pos_core::{decision_previews_timeline, EntityId, TimelineId};
+use pos_plugin_society::SOCIETY_AREA_DRIVER_ORDER_V1;
 use pos_runtime::{ExportReplayReleaseV1, ExportTrustContinuityV1, PreviewRequestV1};
 use ulid::Ulid;
 
@@ -107,7 +108,12 @@ fn epf1(row: Row, unknown_edges: &str) -> TestResult<Vec<u8>> {
         reproducibility_classes,
         architecture_rules: vec!["x86_64-linux".to_owned()],
         numeric_rules: vec!["ieee754-binary64".to_owned()],
-        scheduler_driver_order: vec!["driver-a".to_owned()],
+        scheduler_driver_order: match row {
+            Row::DeterministicLocal | Row::DeterministicAirGapped => {
+                SOCIETY_AREA_DRIVER_ORDER_V1.map(str::to_owned).to_vec()
+            }
+            _ => vec!["driver-a".to_owned()],
+        },
         tick_policy: "fixed-tick".to_owned(),
         schemas_and_upcasters: vec!["schema-v1".to_owned()],
         artifact_rules,
@@ -124,6 +130,14 @@ fn epf1(row: Row, unknown_edges: &str) -> TestResult<Vec<u8>> {
         previous_profile_digest: None,
         profile_digest: [0; 32],
     };
+    profile.profile_digest = profile.digest();
+    Ok(profile.to_canonical_cbor()?)
+}
+
+/// The record `bytes`, under the Driver order `drivers`.
+fn reordered(bytes: &[u8], drivers: &[&str]) -> TestResult<Vec<u8>> {
+    let mut profile = ExecutionProfileV1::from_canonical_cbor(bytes)?;
+    profile.scheduler_driver_order = drivers.iter().map(|&driver| driver.to_owned()).collect();
     profile.profile_digest = profile.digest();
     Ok(profile.to_canonical_cbor()?)
 }
@@ -423,6 +437,40 @@ fn no_draft_or_gmp1_bytes_are_installed() -> TestResult {
         assert!(port.installed_epf1(row.profile_id()).is_none());
         // The live row and the untouched one.
         assert_eq!(port.installed.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deterministic_row_under_another_driver_order_is_not_installed() -> TestResult {
+    let [first, second, third] = SOCIETY_AREA_DRIVER_ORDER_V1;
+    for (scope, row) in [
+        (LOCAL, Row::DeterministicLocal),
+        (AIR_GAPPED, Row::DeterministicAirGapped),
+    ] {
+        let deployment = Deployment::provisioned(scope)?;
+        for drivers in [
+            &[second, first, third][..],
+            &[first, second],
+            &[first, second, third, "driver-a"],
+        ] {
+            let bytes = reordered(deployment.bytes(row), drivers)?;
+            let mut tuples = deployment.tuples(&Row::ALL);
+            for tuple in &mut tuples {
+                if tuple.profile_id == row.profile_id() {
+                    tuple.epf1 = bytes.as_slice().into();
+                }
+            }
+            let (port, refused) = deployment.compose(&tuples, Some(VERIFIED_CLOSURE));
+            let port = port.ok_or("nothing was composed")?;
+            assert_eq!(
+                refused,
+                texts(&[InstallErrorV1::DriverOrder(row.profile_id())])
+            );
+            assert!(port.installed_epf1(row.profile_id()).is_none());
+            // The live row and the Replay row.
+            assert_eq!(port.installed.len(), 2);
+        }
     }
     Ok(())
 }

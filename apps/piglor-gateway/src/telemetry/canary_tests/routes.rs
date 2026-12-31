@@ -491,6 +491,7 @@ fn home(telemetry: &TelemetryV1) -> TestResult<Home> {
     // The revision canaries are encrypted under the actor's person key.
     host.assign_test_person_key(EntityId::from_ulid(id(ACTOR)?))?;
     let mut gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
+    gateway.store.lift_deadlines_for_test();
     gateway.telemetry = telemetry.clone();
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, started);
     Ok(Home {
