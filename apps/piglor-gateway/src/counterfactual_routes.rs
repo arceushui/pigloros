@@ -21,7 +21,7 @@ use ulid::Ulid;
 
 use crate::{
     authorization::{GatewayAuthorizationDecision, GatewayConsentsV1, PendingAuthorityDenial},
-    counterfactual_service::CounterfactualStateV1,
+    counterfactual_service::{CounterfactualSlotV1, CounterfactualStateV1},
     decision_preview::{DecisionPreviewErrorV1, InstalledEpf1V1},
     executor::counterfactual::{
         admission::{
@@ -453,11 +453,7 @@ impl Gateway {
         request: CommitRequestV1,
     ) -> Result<CounterfactualReceiptV1, CounterfactualErrorV1> {
         let acting = acting(&permit)?;
-        let _slot = self
-            .counterfactual
-            .take_slot(Ulid::from_bytes(acting.principal_id))
-            .map_err(CounterfactualErrorV1::Quota)?;
-        self.require_person_counterfactuals()?;
+        let _slot = self.person_slot(acting.principal_id)?;
         // Boxed: held inline, admission makes every caller's future too large.
         let (permit, committed) = Box::pin(self.claimed_or_admitted(
             self.measures_covered(permit, &request).await?,
@@ -470,6 +466,20 @@ impl Gateway {
             .admission_receipt(permit, &acting, idempotency_key, committed)
             .await?;
         Ok(receipt)
+    }
+
+    /// An in-flight slot of a Principal, on a Gateway that takes what a person
+    /// writes.
+    fn person_slot(
+        &self,
+        principal_id: [u8; 16],
+    ) -> Result<CounterfactualSlotV1, CounterfactualErrorV1> {
+        let slot = self
+            .counterfactual
+            .take_slot(Ulid::from_bytes(principal_id))
+            .map_err(CounterfactualErrorV1::Quota)?;
+        self.require_person_counterfactuals()?;
+        Ok(slot)
     }
 
     /// The receipt of a stored claim, under the permit that admitted it.

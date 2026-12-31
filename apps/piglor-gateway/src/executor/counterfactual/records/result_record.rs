@@ -745,9 +745,13 @@ impl EnsembleResultRecordV1 {
         put_list(out, &self.measures);
         self.measures_outcome.write(out);
         put_list(out, &self.conditions);
-        cbor::array(out, self.members.len());
-        for member in &self.members {
-            member.write_form(out, disclosed);
+        if disclosed {
+            cbor::array(out, self.members.len());
+            for member in &self.members {
+                member.write_form(out, true);
+            }
+        } else {
+            put_list(out, &self.members);
         }
     }
 
