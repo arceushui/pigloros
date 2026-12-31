@@ -13,8 +13,7 @@ use pos_core::{
     ExportSealErasureHostV1, Kind, Seq, TimelineId,
 };
 use pos_runtime::{
-    decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReadBudgetV1,
-    ExportReplayReleaseV1,
+    decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReplayReleaseV1,
 };
 use pos_store::StoreConfig;
 use ulid::Ulid;
@@ -38,7 +37,7 @@ use crate::{
                 MemberStateV1,
             },
             replay::{
-                append_replay_result, replay_content, replay_records,
+                append_replay_result, replay_content,
                 run::{
                     give_up_replay, replay_failed, run_replay, verify, ReplayRunV1, ReplayStepV1,
                 },
@@ -48,13 +47,13 @@ use crate::{
             worker::{terminal_marker, ClaimEndV1},
         },
         subject_export::{
-            commit_subject_export, is_erased_history, is_export_results_root,
+            commit_subject_export, is_export_results_root, pin_replay_export,
             rebuild_replay_export,
             tests::{
                 append_export_event, export_admission_of, exports_events, fresh_export_commit,
                 member_bytes_of, owned_root, read_export_page, MustV1, EVENTS, PRINCIPAL,
             },
-            ExportAdmissionV1, ReplayExportRecordV1,
+            ExportAdmissionV1, ExportKeepV1, ReplayExportRecordV1,
         },
     },
     export_signer::{serve_export_signer, ExportSignerV1},
@@ -229,7 +228,6 @@ impl Lab {
             release,
             profile_digest,
             stop: None,
-            export_limits: ExportLimitsV1::SERVED,
             limits: CommitLimitsV1 {
                 max_roots: 64,
                 host_roots: HostTimelinesV1::of_host(&mut self.host).must().roots(),
@@ -241,7 +239,14 @@ impl Lab {
             quota: &self.quota,
             timelines: &self.timelines,
         };
-        admit_replay(&mut self.host, &ledger, &admit).map(|admitted| match admitted {
+        let limits = (ExportKeepV1::Nothing, &ExportLimitsV1::SERVED);
+        let built = pin_replay_export(&mut self.host, query, limits, Instant::now())
+            .and_then(|(stored, mut build)| {
+                while !build.step(&mut self.host)? {}
+                Ok((stored, build))
+            })
+            .map_err(source_failure)?;
+        admit_replay(&mut self.host, &ledger, &admit, built).map(|admitted| match admitted {
             AdmittedV1::Fresh(committed) | AdmittedV1::Retried(committed) => {
                 committed.claim_event_id
             }
@@ -1115,7 +1120,6 @@ fn a_run_without_an_export_or_record_fails_on_both_stores() {
         let mut lab = Lab::new(config);
         let id = lab.admitted();
         let run = lab.run_of(id);
-        let content = replay_records(&mut lab.host, &run.replay).must().content;
         let mut unowned = (*run.replay).clone();
         unowned.claim.principal_id = Ulid::generate();
         let mut unrecorded = (*run.replay).clone();
@@ -1126,7 +1130,7 @@ fn a_run_without_an_export_or_record_fails_on_both_stores() {
                 ..run.clone()
             };
             assert_eq!(
-                verify(&mut lab.host, &other, &content),
+                verify(&mut lab.host, &other),
                 Ok(replay_failed("internal-safe-failure", false))
             );
         }
@@ -1156,15 +1160,19 @@ fn an_unreadable_history_is_told_apart_on_both_stores() {
         .must();
         let unknown = TimelineId::new();
         assert!(export.record(unknown).is_none());
-        let mut budget = ExportReadBudgetV1 {
-            deadline: Instant::now() + ExportLimitsV1::SERVED.replay_time,
-            remaining_read_bytes: ExportLimitsV1::SERVED.replay_read_bytes,
+        let limits = ExportLimitsV1::SERVED;
+        let pinned = |host: &mut ErasureExecutionHostV1| {
+            let keep = ExportKeepV1::TimelineEvents(timeline);
+            pin_replay_export(host, query, (keep, &limits), Instant::now())
+                .must()
+                .1
         };
-        let missing = export.history(&mut lab.host, unknown, &mut budget);
-        assert!(missing.is_err_and(is_erased_history));
+        let build = pinned(&mut lab.host);
+        assert!(build.ancestry(unknown).is_none());
+        assert!(build.ancestry(timeline).is_some());
         lab.host.freeze_timeline_for_test(timeline);
-        let frozen = export.history(&mut lab.host, timeline, &mut budget);
-        assert!(frozen.is_err_and(is_erased_history));
+        assert!(build.require_unchanged(&mut lab.host).is_err());
+        assert!(pinned(&mut lab.host).ancestry(timeline).is_none());
     }
 }
 

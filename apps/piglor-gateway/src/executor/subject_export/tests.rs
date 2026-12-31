@@ -2,7 +2,7 @@
 //! test plan). The fixtures are shared with the Gateway-level tests of
 //! [`crate::subject_export`].
 
-use std::{cell::Cell, fmt::Debug, io::Write};
+use std::{cell::Cell, collections::BTreeSet, fmt::Debug, io::Write};
 
 use pos_core::{
     geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
@@ -22,9 +22,9 @@ use pos_crypto::{
 use pos_runtime::{
     decode_export_ensemble_member_v1, decode_export_events_member_v1, decode_export_manifest_v2,
     decode_export_revision_member_v1, export_claim_entity_v1, subject_export_claim_key_v1,
-    ErasureCoordinatorCompositionV1, ExportEnsembleWithheldV1, ExportWithheldReasonV1,
-    PreviewRevisionRefV1, SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1,
-    MAX_EXPORT_MEMBER_BYTES_V1,
+    ErasureCoordinatorCompositionV1, ExportEnsembleRowV1, ExportEnsembleWithheldV1,
+    ExportEventRowV1, ExportWithheldReasonV1, PreviewRevisionRefV1, SubjectExportLifecycleV1,
+    EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use serde::Serialize;
@@ -880,32 +880,30 @@ fn a_readable_scope_row_of_an_unrecorded_timeline_fails_closed() {
     );
 }
 
-/// A Timeline that freezes between the cut and its read is built as a
-/// frozen member.
+/// A Timeline pinned readable that freezes before it is read ends the build
+/// with a retryable refusal; the next export records it unavailable.
 #[test]
-fn a_timeline_frozen_after_the_cut_is_built_as_a_frozen_member() {
+fn a_timeline_frozen_after_the_pin_ends_the_build() {
     let mut host = export_host();
     let actor = EntityId::new();
     let root = owned_root(&mut host, actor, 1);
-    let meta = host
-        .read_sender()
-        .must()
-        .timeline(root)
-        .must()
-        .ok_or("the root")
-        .must()
-        .meta;
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+    let mut new = match export_ok(pinned).must() {
+        ExportPinV1::Build(new) => Some(new),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
     host.freeze_timeline_for_test(root);
-    let limits = ExportLimitsV1::SERVED;
-    let mut budget = export_budget(&limits, Instant::now());
-    let roots = ResultsRootsV1::default();
-    let subject = ExportSubjectV1 {
-        actor,
-        roots: &roots,
-    };
-    let member = build_timeline_member(&mut host, subject, &meta, 1, &mut budget, &limits).must();
-    assert_eq!(member.row.fact, SubjectExportMemberFactV1::TimelineFrozen);
-    assert!(member.bytes.is_none());
+    assert_eq!(refusal_text(new.build.step(&mut host)), UNAVAILABLE_BINDING);
+    assert!(exports_events(&mut host).must().is_empty());
+    let admitted = export_ok(admit_export(&mut host, &commit, &admission)).must();
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(root, 0, false)]
+    );
 }
 
 /// A frozen member contributes no commit epoch, a readable one does.
@@ -914,27 +912,17 @@ fn a_frozen_member_contributes_no_commit_epoch() {
     let mut host = export_host();
     let actor = EntityId::new();
     let root = owned_root(&mut host, actor, 1);
-    let cut = ExportCutV1 {
-        events: vec![ExportCutTimelineV1 {
-            local_head: 1,
-            ..export_unavailable_entry(root)
-        }],
-        ensemble: None,
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let mut epochs = |host: &mut ErasureExecutionHostV1, key: &str| {
+        let commit = fresh_export_commit(actor, key, EVENTS);
+        export_ok(admit_export(host, &commit, &admission))
+            .must()
+            .claim
+            .produced_under_epochs
     };
-    let limits = ExportLimitsV1::SERVED;
-    let budget = export_budget(&limits, Instant::now());
-    let frozen = [frozen_export_member(root)];
-    let readable = [export_built_member(
-        ExportDataSourceV1::Timeline(root),
-        SubjectExportMemberFactV1::TimelineReadable,
-        vec![1],
-        None,
-    )];
-    let mut epochs = |built: &[BuiltExportMemberV1]| {
-        export_produced_under_epochs(&mut host, &cut, built, &budget, &limits).must()
-    };
-    assert!(epochs(&frozen).is_empty());
-    assert_eq!(epochs(&readable), [NonZeroU64::MIN]);
+    assert_eq!(epochs(&mut host, "k-1"), [NonZeroU64::MIN]);
+    host.freeze_timeline_for_test(root);
+    assert!(epochs(&mut host, "k-2").is_empty());
 }
 
 /// P19: a member unavailable at creation is never read again, even when
@@ -1852,7 +1840,12 @@ fn stub_pin(
         loads: Cell::new(0),
     };
     let limits = ExportLimitsV1::SERVED;
-    let pinned = pin_subject_revisions(&port, EntityId::new(), (4, 4), (budget, &limits));
+    let actor = EntityId::new();
+    let pinned = export_revision_keys(&port, actor, (4, 4)).and_then(|keys| {
+        keys.into_iter()
+            .map(|key| build::open_revision(&port, actor, (key, true), budget, &limits))
+            .collect::<BuildResult<Vec<_>>>()
+    });
     (pinned.map(|members| members.len()), port.loads.get())
 }
 
@@ -2491,15 +2484,13 @@ fn every_build_error_maps_to_its_answer() {
 fn the_served_limits_are_the_adr_values() {
     let served = ExportLimitsV1::SERVED;
     assert_eq!(served.data_members, 1_023);
-    assert_eq!(served.bytes, 8_388_608);
-    assert_eq!(served.read_bytes, 8_388_608);
+    assert_eq!(served.bytes, 16_777_216);
+    assert_eq!(served.read_bytes, 16_777_216);
     assert_eq!(served.mode_profiles, 64);
     assert_eq!(served.exports, 1_024);
     assert_eq!(served.per_minute, 8);
-    assert_eq!(served.build_budget, Duration::from_secs(2));
-    assert_eq!(served.export_budget_micros(), 2_000_000);
-    // `export_bytes` never exceeds `export_member_bytes`.
-    assert_eq!(served.bytes.min(MAX_EXPORT_MEMBER_BYTES_V1), served.bytes);
+    assert_eq!(served.build_budget, Duration::from_secs(8));
+    assert_eq!(served.export_budget_micros(), 8_000_000);
     assert_eq!(SCAN_TOTAL_BYTES, 33_554_432);
     assert_eq!(EXPORT_QUOTA_WINDOW, Duration::from_mins(1));
     assert_eq!((EXPORT_PAGE_ITEMS, EXPORT_WITHHELD_MEMBERS), (100, 64));
@@ -2513,58 +2504,7 @@ fn the_served_limits_are_the_adr_values() {
     assert_eq!(crate::MAX_FORK_DEPTH, 64);
     assert_eq!(crate::MAX_EVENTS_READ_TIME_MICROS, 5_000_000);
     assert_eq!(EXPORT_READ_CHUNK_EVENTS_V1, 256);
-    assert_eq!((EXPORT_EPOCH_CHUNK, EXPORT_EPOCH_SPAN), (256, 255));
-}
-
-/// P28 step 7.5: the commit-epoch lookups check the build's deadline after
-/// every 256 lookups, so an overrun is at most one chunk.
-#[test]
-fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
-    let mut host = export_host();
-    let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 0);
-    for byte in 0..257_u16 {
-        append_export_event(&mut host, root, actor, "note", byte.to_be_bytes().to_vec());
-    }
-    let meta = host
-        .read_sender()
-        .must()
-        .timeline(root)
-        .must()
-        .ok_or("the root")
-        .must()
-        .meta;
-    let now = Instant::now();
-    let deadline = now + Duration::from_secs(1);
-    let calls = std::cell::Cell::new(0);
-    let clock = || {
-        calls.set(calls.get() + 1);
-        now
-    };
-    let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
-    for (local_head, checks) in [(0, 0), (256, 1), (257, 2)] {
-        calls.set(0);
-        let timeline = ExportCutTimelineV1 {
-            id: meta.id,
-            meta: Some(meta.clone()),
-            local_head,
-        };
-        let mut epochs = BTreeSet::new();
-        let looked_up = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &clock));
-        assert_eq!(looked_up, Ok(()));
-        assert_eq!(calls.get(), checks, "head {local_head}");
-        assert_eq!(epochs.len(), usize::from(local_head > 0));
-    }
-    // A clock at the deadline stops the lookups after the first chunk.
-    let timeline = ExportCutTimelineV1 {
-        id: meta.id,
-        meta: Some(meta),
-        local_head: 257,
-    };
-    let late = || deadline;
-    let mut epochs = BTreeSet::new();
-    let stopped = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &late));
-    assert_eq!(stopped, Err(ExportBuildErrorV1::DeadlineExceeded));
+    assert_eq!(build::EXPORT_STEP_EVENTS, 2_048);
 }
 
 /// A bound `SQLite` host in `directory`, and its store path.
@@ -2586,32 +2526,9 @@ fn sqlite_host(directory: &tempfile::TempDir) -> (ErasureExecutionHostV1, String
 }
 
 /// A binding port whose calls fail with one error, as a store that cannot
-/// read its binding tables answers, except that `load_commit_epoch` answers
-/// `epoch` and records every sequence it was asked about.
+/// read its binding tables answers.
 struct ScriptedBindingV1 {
     error: GatewayModeBindingErrorV1,
-    epoch: Result<Option<NonZeroU64>, GatewayModeBindingErrorV1>,
-    seen: std::cell::RefCell<Vec<u64>>,
-}
-
-impl ScriptedBindingV1 {
-    /// A port every call of which fails with `error`.
-    fn failing_binding_port(error: GatewayModeBindingErrorV1) -> Self {
-        Self {
-            error,
-            epoch: Err(error),
-            seen: std::cell::RefCell::default(),
-        }
-    }
-
-    /// A port that answers epoch 1 for every sequence.
-    fn recording_binding_port() -> Self {
-        Self {
-            error: GatewayModeBindingErrorV1::Unavailable,
-            epoch: Ok(Some(NonZeroU64::MIN)),
-            seen: std::cell::RefCell::default(),
-        }
-    }
 }
 
 impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
@@ -2658,10 +2575,18 @@ impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
     fn load_commit_epoch(
         &self,
         _timeline: TimelineId,
-        local_seq: Seq,
+        _local_seq: Seq,
     ) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1> {
-        self.seen.borrow_mut().push(local_seq.as_u64());
-        self.epoch
+        Err(self.error)
+    }
+
+    fn load_commit_epochs(
+        &self,
+        _timeline: TimelineId,
+        _first: Seq,
+        _last: Seq,
+    ) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1> {
+        Err(self.error)
     }
 }
 
@@ -2670,19 +2595,7 @@ impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
 /// store is stale, an unreadable one unavailable.
 #[test]
 fn a_failing_binding_port_is_a_store_failure() {
-    let mut host = export_host();
-    let meta = host
-        .command_sender()
-        .must()
-        .create_owned_timeline("t", EntityId::new())
-        .must()
-        .meta;
-    let timeline = ExportCutTimelineV1 {
-        id: meta.id,
-        meta: Some(meta),
-        local_head: 1,
-    };
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let timeline = TimelineId::new();
     for (error, expected) in [
         (
             GatewayModeBindingErrorV1::Unbound,
@@ -2690,10 +2603,9 @@ fn a_failing_binding_port_is_a_store_failure() {
         ),
         (GatewayModeBindingErrorV1::Unavailable, UNAVAILABLE_BINDING),
     ] {
-        let port = ScriptedBindingV1::failing_binding_port(error);
+        let port = ScriptedBindingV1 { error };
         let mut epochs = BTreeSet::new();
-        let lookup =
-            export_timeline_epochs(&port, &timeline, &mut epochs, (deadline, &Instant::now));
+        let lookup = build::export_call_epochs(&port, timeline, (1, 1), &mut epochs);
         assert_eq!(lookup, Err(ExportBuildErrorV1::Binding(error)));
         let answers = [
             refusal_text(export_binding_digest(&port)),
@@ -2707,7 +2619,7 @@ fn a_failing_binding_port_is_a_store_failure() {
 /// The largest export the served limits admit, about
 /// 8 MiB of reads on the `SQLite` store, is built whole under a deadline
 /// passed as an injected instant, so the test never depends on the wall
-/// clock; the 2-second figure is the pinned `build_budget`.
+/// clock; the served deadline is the pinned `build_budget`.
 #[test]
 fn the_largest_export_is_built_whole_under_an_injected_deadline() {
     let directory = tempfile::tempdir().must();
@@ -2750,30 +2662,6 @@ fn the_largest_export_is_built_whole_under_an_injected_deadline() {
     let content = read.members[1].content.ok_or("the member has bytes").must();
     assert!(content.byte_size > 31 * 256 * 1024);
     assert!(content.byte_size <= u64::try_from(MAX_EXPORT_MEMBER_BYTES_V1).must());
-}
-
-/// Every local sequence of a timeline is looked up exactly once, across
-/// chunk edges, so the chunk span cannot drift by one.
-#[test]
-fn every_local_sequence_is_looked_up_exactly_once() {
-    let mut host = export_host();
-    let meta = host
-        .command_sender()
-        .must()
-        .create_owned_timeline("t", EntityId::new())
-        .must()
-        .meta;
-    let timeline = ExportCutTimelineV1 {
-        id: meta.id,
-        meta: Some(meta),
-        local_head: 600,
-    };
-    let port = ScriptedBindingV1::recording_binding_port();
-    let mut epochs = BTreeSet::new();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    export_timeline_epochs(&port, &timeline, &mut epochs, (deadline, &Instant::now)).must();
-    assert_eq!(*port.seen.borrow(), (1..=600).collect::<Vec<u64>>());
-    assert_eq!(epochs.len(), 1);
 }
 
 /// A malformed stored record is the internal-failure arm; an unavailable
@@ -2852,24 +2740,6 @@ fn an_append_without_an_event_is_the_internal_failure_arm() {
         refusal_text(first_appended_export_event(Vec::new())),
         "Internal"
     );
-}
-
-#[test]
-fn a_fenced_read_error_is_a_build_error_of_its_kind() {
-    let busy = ConsentAuthorityErrorV1::Busy;
-    let frozen = ErasureHostErrorV1::AccessFrozen;
-    assert!(matches!(
-        export_build_read_error(FencedReadErrorV1::Authority(busy)),
-        ExportBuildErrorV1::Consent(ConsentAuthorityErrorV1::Busy)
-    ));
-    assert!(matches!(
-        export_build_read_error(FencedReadErrorV1::Read(frozen)),
-        ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
-    ));
-    assert!(matches!(
-        export_build_read_error(FencedReadErrorV1::Host(frozen)),
-        ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
-    ));
 }
 
 #[test]

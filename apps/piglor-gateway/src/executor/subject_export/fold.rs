@@ -1,0 +1,203 @@
+//! The fold of one Timeline's full history, in steps, for the results of a new
+//! export and for a Replay.
+//!
+//! The inherited Events are read a call at a time and the history is folded at
+//! most one share per step. The end of a fold encodes the whole State, so it
+//! is left to a caller that does not hold the store worker.
+
+use pos_conformance::{ExportTimelineFoldV1, ExportTimelineResultErrorV1, ExportTimelineResultV1};
+use pos_core::TimelineMeta;
+use pos_runtime::{
+    export_logical_history_v1, ErasureExecutionHostV1, ExportReadBudgetV1, ExportReadErrorV1,
+    ExportReplayReducersV1, EXPORT_READ_CALL_BYTES_V1,
+};
+
+use super::{
+    build::{OpenedEventsV1, EXPORT_STEP_EVENTS},
+    ExportResult,
+};
+use crate::subject_export::SubjectExportFailureV1;
+
+/// Why a step of a fold has no result.
+#[derive(Debug)]
+pub(crate) enum TimelineFoldErrorV1 {
+    Read(ExportReadErrorV1),
+    Fold(ExportTimelineResultErrorV1),
+}
+
+/// The fold of one Timeline between two of its steps.
+pub(crate) struct TimelineFoldV1 {
+    meta: TimelineMeta,
+    ancestry: Vec<TimelineMeta>,
+    /// The inherited Events while they are read, then the full history.
+    history: OpenedEventsV1,
+    /// The Timeline's own Events, until the history is whole.
+    own: OpenedEventsV1,
+    /// The logical sequence of the next inherited Event.
+    next: u64,
+    reducers: ExportReplayReducersV1,
+    fold: Option<ExportTimelineFoldV1>,
+}
+
+/// A history that was folded, with its result.
+pub(crate) struct FoldedTimelineV1 {
+    pub(crate) meta: TimelineMeta,
+    pub(crate) ancestry: Vec<TimelineMeta>,
+    pub(crate) history: OpenedEventsV1,
+    pub(crate) result: Result<ExportTimelineResultV1, ExportTimelineResultErrorV1>,
+}
+
+impl TimelineFoldV1 {
+    /// The fold of the Timeline `ancestry` starts at, whose own Events are
+    /// `own`.
+    ///
+    /// # Errors
+    /// The internal-failure arm for an empty ancestry.
+    pub(crate) fn new(
+        ancestry: Vec<TimelineMeta>,
+        own: OpenedEventsV1,
+        reducers: ExportReplayReducersV1,
+    ) -> ExportResult<Self> {
+        ancestry
+            .first()
+            .cloned()
+            .ok_or(SubjectExportFailureV1::Internal)
+            .map(|meta| Self {
+                meta,
+                ancestry,
+                history: OpenedEventsV1::default(),
+                own,
+                next: 1,
+                reducers,
+                fold: None,
+            })
+    }
+
+    pub(crate) const fn timeline(&self) -> pos_core::TimelineId {
+        self.meta.id
+    }
+
+    /// Do one command's share: read inherited Events, then fold. Answers
+    /// whether the whole history is folded.
+    ///
+    /// # Errors
+    /// The refusal of a read or of the fold.
+    pub(crate) fn step(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        budget: &mut ExportReadBudgetV1,
+        may_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, TimelineFoldErrorV1> {
+        let mut read = 0;
+        if self.fold.is_none() {
+            read = self
+                .read_inherited(host, budget)
+                .map_err(TimelineFoldErrorV1::Read)?;
+            if self.next <= self.fork_seq() {
+                return Ok(false);
+            }
+            self.start(host).map_err(TimelineFoldErrorV1::Fold)?;
+        }
+        let room = EXPORT_STEP_EVENTS.saturating_sub(read);
+        let history = self.history.as_slice();
+        let projections = &mut self.reducers.projections;
+        self.fold
+            .as_mut()
+            .map_or(Ok(false), |fold| {
+                fold.fold(projections, history, room, may_continue)
+            })
+            .map_err(TimelineFoldErrorV1::Fold)
+    }
+
+    fn fork_seq(&self) -> u64 {
+        self.meta
+            .fork_point
+            .map_or(0, |(_, fork_seq)| fork_seq.as_u64())
+    }
+
+    /// Read inherited Events until the step's share is used or none is left,
+    /// and answer how many were read.
+    fn read_inherited(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        budget: &mut ExportReadBudgetV1,
+    ) -> Result<usize, ExportReadErrorV1> {
+        let before = budget.remaining_read_bytes;
+        let mut read = 0;
+        while self.next <= self.fork_seq()
+            && read < EXPORT_STEP_EVENTS
+            && before - budget.remaining_read_bytes
+                < u64::try_from(EXPORT_READ_CALL_BYTES_V1).unwrap_or(u64::MAX)
+        {
+            let page = host
+                .read_sender()
+                .map_err(ExportReadErrorV1::Host)
+                .and_then(|mut reads| {
+                    reads.read_export_inherited_history(&self.meta, self.next, budget)
+                })?;
+            read += page.len();
+            self.next += u64::try_from(page.len()).unwrap_or(u64::MAX);
+            self.history.append(OpenedEventsV1::new(page));
+        }
+        Ok(read)
+    }
+
+    /// Join the inherited and own Events and start the result.
+    fn start(&mut self, host: &ErasureExecutionHostV1) -> Result<(), ExportTimelineResultErrorV1> {
+        let history = export_logical_history_v1(&self.meta, self.history.take(), self.own.take());
+        self.history = OpenedEventsV1::new(history);
+        self.reducers
+            .projections
+            .bind_erasure_gate(host.containment_gate());
+        ExportTimelineFoldV1::new(
+            &self.reducers.projections,
+            self.meta.id,
+            self.history.as_slice(),
+        )
+        .map(|fold| self.fold = Some(fold))
+    }
+
+    /// The history read so far, with the refusal of its fold.
+    pub(crate) fn refuse(self, error: ExportTimelineResultErrorV1) -> FoldedTimelineV1 {
+        let Self {
+            meta,
+            ancestry,
+            history,
+            ..
+        } = self;
+        FoldedTimelineV1 {
+            meta,
+            ancestry,
+            history,
+            result: Err(error),
+        }
+    }
+
+    /// The result of the folded history. It reads nothing from the store.
+    pub(crate) fn finish(self, may_continue: impl FnMut() -> bool) -> FoldedTimelineV1 {
+        let Self {
+            meta,
+            ancestry,
+            history,
+            mut reducers,
+            fold,
+            ..
+        } = self;
+        let result = fold
+            .ok_or(ExportTimelineResultErrorV1::Unavailable)
+            .and_then(|fold| {
+                fold.finish(
+                    &mut reducers.projections,
+                    &ancestry,
+                    history.as_slice(),
+                    may_continue,
+                )
+            });
+        FoldedTimelineV1 {
+            meta,
+            ancestry,
+            history,
+            result,
+        }
+    }
+}

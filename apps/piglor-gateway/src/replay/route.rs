@@ -19,6 +19,7 @@ use crate::{
     operation::{CreateReplayOperation, OperationAuthority, ReadReplayOperation},
     problem::{ProblemCodeV1, ProblemV1},
     revision::canonical_ulid,
+    subject_export::route::AbandonOnDropV1,
     Gateway,
 };
 
@@ -222,9 +223,12 @@ pub(crate) async fn create_replay_route(
         Err(error) => return error.into_response(),
     };
     let gateway = gateway.clone();
+    // Set when this request is dropped, which ends its build.
+    let abandoned = AbandonOnDropV1::default();
+    let flag = abandoned.flag();
     tokio::spawn(async move {
         gateway
-            .create_replay(permit, &idempotency_key, request, served)
+            .create_replay_unless(permit, &idempotency_key, request, served, &flag)
             .await
     })
     .await

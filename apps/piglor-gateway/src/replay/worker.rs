@@ -1,12 +1,19 @@
 //! The worker's handler of Replay claims.
 //!
-//! Each step brings the consent authority current and runs one store command
-//! under the shared authority fence. A step that could not run is repeated, and
-//! after the bound the Replay fails as temporarily unavailable.
+//! Each attempt reads the claim under the shared authority fence, builds its
+//! export and folds its Timeline in short commands without the fence, and takes
+//! the fence again for the command that writes the result. An attempt that
+//! could not run is repeated, and after the bound the Replay fails as
+//! temporarily unavailable.
 
-use std::{iter, sync::Arc, time::Duration};
+use std::{
+    iter,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use pos_core::{EntityId, EventId};
+use pos_runtime::ErasureExecutionHostV1;
 use ulid::Ulid;
 
 use crate::{
@@ -16,11 +23,16 @@ use crate::{
         host::scan_requests,
         records::{replay::ReplayOutcomeV1, MemberStateV1},
         replay::{
-            run::{give_up_replay, run_replay, ReplayRunV1, ReplayStepV1},
+            run::{
+                check_replay, export_failure, finish_replay_run, give_up_replay, pin_replay_run,
+                replay_fold_step, replay_gate, replay_refusal, replay_result, ReplayHistoryStateV1,
+                ReplayOpenV1, ReplayPendingV1, ReplayRunV1, ReplayStepV1,
+            },
             StoredReplayV1,
         },
         worker::{terminal_marker, ClaimEndV1, ConsentStopV1, RETRY_BOUND},
     },
+    executor::subject_export::{ExportBuildV1, StoredExportV1},
     Gateway,
 };
 
@@ -101,23 +113,130 @@ impl GatewayReplayHandlerV1 {
         }
     }
 
-    /// One step under the authority fence, which is held until the store
-    /// command ended.
+    /// One attempt at the claim's result.
     async fn step(&self, replay: &Arc<StoredReplayV1>) -> ReplayStepV1 {
-        let mut run = self.run_of(Arc::clone(replay)).await;
-        let actor = EntityId::from_ulid(replay.claim.actor_entity_id);
-        let consent_ref = EventId::from_ulid(replay.claim.consent_ref);
+        let run = self.run_of(Arc::clone(replay)).await;
+        self.attempt(run).await.unwrap_or_else(|step| step)
+    }
+
+    /// The steps of one attempt, which ends early with how it ended.
+    async fn attempt(&self, run: ReplayRunV1) -> Result<ReplayStepV1, ReplayStepV1> {
+        self.fenced(run.clone(), |host, run| replay_gate(host, run).map(drop))
+            .await??;
+        let pinning = run.clone();
+        let pinned = self
+            .gateway
+            .store
+            .run_on_host(move |host| pin_replay_run(host, &pinning, Instant::now()))
+            .await
+            .ok()
+            .flatten()
+            .ok_or(ReplayStepV1::Retry)?;
+        let pending = match pinned {
+            Err(verdict) => replay_refusal(verdict, None)?,
+            Ok((stored, build)) => self.folded(&run, stored, build).await?,
+        };
+        let trust = self.gateway.replay_trust().await;
+        let last = ReplayRunV1 {
+            trust: Some(trust.ok_or(ReplayStepV1::Retry)?),
+            ..run
+        };
+        self.fenced(last, move |host, run| finish_replay_run(host, run, pending))
+            .await
+    }
+
+    /// Run `operation` under the shared authority fence, with how the claim's
+    /// consent stops it; the fence is held until the store command ended.
+    async fn fenced<T: Send + 'static>(
+        &self,
+        mut run: ReplayRunV1,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1, &ReplayRunV1) -> T + Send + 'static,
+    ) -> Result<T, ReplayStepV1> {
+        let actor = EntityId::from_ulid(run.replay.claim.actor_entity_id);
+        let consent_ref = EventId::from_ulid(run.replay.claim.consent_ref);
         let Some((fence, stop)) = self.gateway.guard_replay_step(actor, consent_ref).await else {
-            return ReplayStepV1::Retry;
+            return Err(ReplayStepV1::Retry);
         };
         run.stop = stop;
         let command = self
             .gateway
             .store
-            .run_on_host(move |host| run_replay(host, &run));
+            .run_on_host(move |host| operation(host, &run));
         let outcome = command.await.ok().flatten();
         drop(fence);
-        outcome.unwrap_or(ReplayStepV1::Retry)
+        outcome.ok_or(ReplayStepV1::Retry)
+    }
+
+    /// Whether the pinned consents still let the claim's next step run.
+    fn consented(&self, run: &ReplayRunV1) -> bool {
+        let actor = EntityId::from_ulid(run.replay.claim.actor_entity_id);
+        let consent_ref = EventId::from_ulid(run.replay.claim.consent_ref);
+        self.gateway
+            .pinned_replay_stop(actor, consent_ref)
+            .is_none()
+    }
+
+    /// Build the export, check it and fold the claim's Timeline, without the
+    /// authority fence.
+    async fn folded(
+        &self,
+        run: &ReplayRunV1,
+        stored: StoredExportV1,
+        build: ExportBuildV1,
+    ) -> Result<ReplayPendingV1, ReplayStepV1> {
+        let wanted = || self.consented(run);
+        let built = self.gateway.store.run_export_build(build, &wanted).await;
+        let build = match built {
+            Ok(build) => build.ok_or(ReplayStepV1::Retry)?,
+            Err(failure) => return replay_refusal(export_failure(&failure), None),
+        };
+        let checking = run.clone();
+        let checked = self
+            .gateway
+            .store
+            .run_read_step(move |host| check_replay(host, &checking, (stored, build)))
+            .await
+            .ok_or(ReplayStepV1::Retry)??;
+        match checked {
+            ReplayPendingV1::Open(open, history) => self.fold(run, open, history).await,
+            refused @ ReplayPendingV1::Refused(..) => Ok(refused),
+        }
+    }
+
+    /// Fold the Timeline one command at a time, then take its result off the
+    /// store worker.
+    async fn fold(
+        &self,
+        run: &ReplayRunV1,
+        mut open: Box<ReplayOpenV1>,
+        mut history: ReplayHistoryStateV1,
+    ) -> Result<ReplayPendingV1, ReplayStepV1> {
+        loop {
+            history = match history {
+                ReplayHistoryStateV1::Folding(fold) => {
+                    if !self.consented(run) {
+                        return Err(ReplayStepV1::Retry);
+                    }
+                    let step = move |host: &mut ErasureExecutionHostV1| {
+                        let stepped = replay_fold_step(host, &open, fold);
+                        (open, stepped)
+                    };
+                    let ran = self.gateway.store.run_read_step(step).await;
+                    let (kept, stepped) = ran.ok_or(ReplayStepV1::Retry)?;
+                    open = kept;
+                    match stepped {
+                        Ok(state) => state,
+                        Err(verdict) => return replay_refusal(verdict, Some(open.into_build())),
+                    }
+                }
+                ReplayHistoryStateV1::Ready(fold) => {
+                    tokio::task::spawn_blocking(move || replay_result(*fold))
+                        .await
+                        .unwrap_or(Err(ReplayStepV1::Retry))?
+                }
+                done => return Ok(ReplayPendingV1::Open(open, done)),
+            };
+        }
     }
 
     /// Record that the steps kept failing.

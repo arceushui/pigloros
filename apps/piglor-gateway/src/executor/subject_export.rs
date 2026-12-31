@@ -8,19 +8,21 @@
 //! so an admission scans the Timeline once, at most `exports_per_store`
 //! Events; a read finds its claim with one `event_by_id` lookup.
 //!
-//! Each `pub(crate)` function runs inside one store command on the store
-//! worker, so a lookup and the append it guards are one serialized step:
+//! An export is built in short store commands: a pin step, build steps and a
+//! final step. The pin step names the rows the build reads and opens nothing.
+//! Each build step reads its share of them, so that the worker serves other
+//! commands in between. The final step checks every pinned row again before it
+//! answers or writes:
 //!
 //! - `lookup_subject_export` finds the claim of a key (section 7 step 5);
-//! - `commit_subject_export` re-runs the lookup, checks the per-minute quota
-//!   and the ceiling, pins the cut, builds every member under the `Export`
-//!   fence within the build's own byte totals and deadline, aggregates the
-//!   produced-under epochs, opens the Timeline and appends the claim (step 7);
-//! - `read_subject_export_page` rebuilds the members of the pinned cut and
-//!   answers one page of them (section 8);
-//! - `lookup_subject_export_member` and `build_subject_export_member` find
-//!   a member by its index and build it alone, or the whole manifest for
-//!   index 0 (section 9).
+//! - `pin_new_export` and `finish_new_export` re-run the lookup and check the
+//!   per-minute quota and the ceiling; the first pins the cut, the second
+//!   opens the Timeline and appends the claim (step 7);
+//! - `pin_export_page` and `finish_export_page` rebuild the members of the
+//!   pinned cut and answer one page of them (section 8);
+//! - `lookup_subject_export_member`, `pin_export_member` and
+//!   `finish_export_member` find a member by its index and build it alone, or
+//!   the whole manifest for index 0 (section 9).
 //!
 //! The counterfactual Timelines are no `events` members. When a request
 //! includes `ensemble`, the actor's results root is the last member, an
@@ -33,7 +35,7 @@
 //! show is the closed internal-failure arm (P32), which appends nothing.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     num::NonZeroU64,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -48,23 +50,21 @@ use pos_core::{
     Kind, Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
-    decode_export_claim_v2, encode_export_claim_v2, encode_export_ensemble_member_v1,
-    encode_export_events_member_v1, encode_export_manifest_v2, encode_export_revision_member_v1,
-    evaluate_export_manifest_v2, export_claim_entity_v1, export_ensemble_rows_v1,
-    export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v2, export_manifest_ref_v1,
+    decode_export_claim_v2, encode_export_claim_v2, encode_export_manifest_v2,
+    encode_export_revision_member_v1, evaluate_export_manifest_v2, export_claim_entity_v1,
+    export_lifecycle_v1, export_manifest_digest_v2, export_manifest_ref_v1,
     export_member_digest_v1, export_member_ref_v1, export_record_digest_v1,
     export_replay_records_ref_v1, export_source_class_v1, subject_export_provenance_digest_v1,
     subject_export_request_digest_v1, ErasureExecutionHostV1, ErasureReadSenderV1,
     ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1, ExportClaimV2, ExportDataSourceV1,
-    ExportEnsembleMemberV1, ExportEnsembleRowV1, ExportEvaluationV1, ExportEventRowV1,
-    ExportEventsMemberV1, ExportForkPointV1, ExportIncludeV1, ExportManifestMemberV2,
-    ExportManifestRowV1, ExportManifestV2, ExportMemberContentV1, ExportProvenanceInputV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportReplayRecordsV1, ExportReplayReleaseV1,
-    ExportRevisionMemberV1, ExportTimelineReadV1, SubjectExportClassV1, SubjectExportErrorV1,
-    SubjectExportMemberFactV1, EXPORT_READ_EVENT_OVERHEAD_V1, EXPORT_REPLAY_TIME_LIMIT_V1,
-    MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1,
-    MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1, MAX_EXPORT_REPLAY_READ_BYTES_V1,
-    MAX_EXPORT_REPLAY_RECORDS_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    ExportEvaluationV1, ExportIncludeV1, ExportManifestMemberV2, ExportManifestRowV1,
+    ExportManifestV2, ExportMemberContentV1, ExportProvenanceInputV1, ExportReadBudgetV1,
+    ExportReadErrorV1, ExportReplayRecordsV1, ExportReplayReleaseV1, ExportRevisionMemberV1,
+    SubjectExportClassV1, SubjectExportErrorV1, SubjectExportMemberFactV1,
+    EXPORT_READ_EVENT_OVERHEAD_V1, EXPORT_REPLAY_TIME_LIMIT_V1, MAX_EXPORT_BYTES_V1,
+    MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MODE_PROFILES_V1,
+    MAX_EXPORT_READ_BYTES_V1, MAX_EXPORT_REPLAY_READ_BYTES_V1, MAX_EXPORT_REPLAY_RECORDS_BYTES_V1,
+    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 use tokio::sync::oneshot;
 
@@ -78,18 +78,38 @@ use crate::{
     GatewayError,
 };
 
+mod build;
+#[cfg(target_os = "linux")]
+mod fold;
+mod pins;
+#[cfg(target_os = "linux")]
+pub(crate) use build::OpenedEventsV1;
+pub(crate) use build::{ExportBuildV1, ExportKeepV1};
+use build::{ExportItemV1, ExportPlanV1};
+#[cfg(target_os = "linux")]
+pub(crate) use fold::{FoldedTimelineV1, TimelineFoldErrorV1, TimelineFoldV1};
+use pins::{ExportPinsV1, ExportRowIdV1, ExportRowV1};
 #[cfg(target_os = "linux")]
 pub mod replay;
 #[cfg(target_os = "linux")]
-use replay::{export_built_records, export_manifest_signature, seal_new_export};
+use replay::{
+    commit_export_fold, export_built_records, export_can_seal, export_manifest_signature,
+    FoldedExportV1,
+};
 #[cfg(target_os = "linux")]
 pub mod replayed;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use drivers::rebuild_replay_export;
+#[cfg(test)]
+pub(crate) use drivers::{
+    build_subject_export_member, commit_subject_export, read_subject_export_page,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use replay::{export_manifest_signed, world_reducers};
 #[cfg(target_os = "linux")]
 pub(crate) use replayed::{
-    is_erased_history, rebuild_replay_export, replay_export_claim, ReplayExportQueryV1,
-    ReplayExportRecordV1, ReplayExportV1, ReplayHistoryV1,
+    is_erased_history, replay_export_claim, ReplayExportQueryV1, ReplayExportRecordV1,
+    ReplayExportV1,
 };
 
 use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
@@ -120,10 +140,6 @@ const EXPORT_QUOTA_WINDOW: Duration = Duration::from_mins(1);
 const EXPORT_PAGE_ITEMS: usize = 100;
 /// The most withheld entries one page carries (`withheld_members`, P45).
 const EXPORT_WITHHELD_MEMBERS: usize = 64;
-/// The commit-epoch lookups between two deadline checks: one read chunk.
-const EXPORT_EPOCH_CHUNK: usize = 256;
-/// The local sequences one epoch chunk spans after its first.
-const EXPORT_EPOCH_SPAN: u64 = 255;
 
 type ExportResult<T> = Result<T, SubjectExportFailureV1>;
 
@@ -155,7 +171,8 @@ pub(crate) struct ExportLimitsV1 {
     pub(crate) exports: usize,
     /// The most new claims of one Principal per window (`exports_per_minute`).
     pub(crate) per_minute: u32,
-    /// The time one build may take, below the five-second command deadline.
+    /// The time the member work of one build may take, from the start of its
+    /// pin step.
     pub(crate) build_budget: Duration,
     /// The most bytes of inherited Events one export folds for its results.
     pub(crate) replay_read_bytes: u64,
@@ -174,7 +191,7 @@ impl ExportLimitsV1 {
         mode_profiles: MAX_EXPORT_MODE_PROFILES_V1,
         exports: 1_024,
         per_minute: 8,
-        build_budget: Duration::from_secs(2),
+        build_budget: Duration::from_secs(8),
         replay_read_bytes: MAX_EXPORT_REPLAY_READ_BYTES_V1,
         replay_time: EXPORT_REPLAY_TIME_LIMIT_V1,
         replay_records_bytes: MAX_EXPORT_REPLAY_RECORDS_BYTES_V1,
@@ -361,22 +378,10 @@ impl ExportCutV1 {
     fn export_cut_len(&self) -> usize {
         self.events.len() + usize::from(self.ensemble.is_some())
     }
-
-    /// Each pinned Timeline with its member among `built`, which holds the
-    /// `events` members first and the `ensemble` member last.
-    fn export_cut_members<'a>(
-        &'a self,
-        built: &'a [BuiltExportMemberV1],
-    ) -> impl Iterator<Item = (&'a ExportCutTimelineV1, &'a BuiltExportMemberV1)> {
-        self.events
-            .iter()
-            .zip(built)
-            .chain(self.ensemble.iter().zip(built.last()))
-    }
 }
 
 /// One stored claim, as a read finds it.
-struct StoredExportV1 {
+pub(crate) struct StoredExportV1 {
     export_id: EventId,
     seq: Seq,
     claim: ExportClaimV1,
@@ -395,22 +400,23 @@ impl StoredExportV1 {
     }
 }
 
-/// One built data member: its manifest row, its bytes unless its evidence
-/// is missing, and for a stored revision the epoch it was committed under.
+/// One built data member: its manifest row, its bytes when they are asked
+/// for, and for a stored revision the epoch it was committed under.
 struct BuiltExportMemberV1 {
     row: ExportManifestRowV1,
     bytes: Option<Vec<u8>>,
     epoch: Option<NonZeroU64>,
-    /// The Timeline read behind the member, which a fold reads again.
+    /// The Timeline read behind the member.
     #[cfg(target_os = "linux")]
     read: Option<ExportMemberReadBackV1>,
 }
 
-/// The metadata and own-segment Events one Timeline member was built from.
+/// The metadata one Timeline member was built from, with its own-segment
+/// Events while a fold will read them.
 #[cfg(target_os = "linux")]
 struct ExportMemberReadBackV1 {
     meta: TimelineMeta,
-    events: Vec<Event>,
+    events: OpenedEventsV1,
 }
 
 /// The rebuilt `EXP1` member and its bytes.
@@ -443,6 +449,8 @@ enum ExportBuildErrorV1 {
     DeadlineExceeded,
     /// The binding port failed a commit-epoch lookup.
     Binding(GatewayModeBindingErrorV1),
+    /// A pinned row no longer answers as it did at the pin.
+    Changed,
 }
 
 type BuildResult<T> = Result<T, ExportBuildErrorV1>;
@@ -490,6 +498,84 @@ impl StoreExecutor {
             }
         )))
     }
+
+    /// Run `operation` on the store worker as one Read-class command; `None`
+    /// when it did not run.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn run_read_step<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> T + Send + 'static,
+    ) -> Option<T> {
+        let command = self.subject_export_step(move |host| Ok(operation(host)));
+        command.await.ok().and_then(Result::ok)
+    }
+
+    /// Run one build step on the store worker, as a Read-class command.
+    async fn subject_export_step<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> ExportResult<T> + Send + 'static,
+    ) -> Result<ExportResult<T>, StoreExecutorError> {
+        submit!(self, |reply| super::Command::ReadAction(Box::new(
+            ExportCommandV1 {
+                operation: Box::new(operation),
+                reply
+            }
+        )))
+    }
+
+    /// Do the member work of `build`, one command at a time, while `wanted`
+    /// says so before each of them; `None` once it says no, with everything
+    /// the build held dropped.
+    ///
+    /// # Errors
+    /// The refusal of a step, and the store failures of a command that did
+    /// not run.
+    pub(crate) async fn run_export_build(
+        &self,
+        mut build: ExportBuildV1,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> ExportResult<Option<ExportBuildV1>> {
+        while wanted() {
+            let step =
+                self.subject_export_step(move |host| build.step(host).map(|done| (build, done)));
+            let (next, done) = export_ran(step.await)?;
+            if done {
+                return Ok(Some(next));
+            }
+            build = next;
+        }
+        Ok(None)
+    }
+
+    /// The member work of a new export, then its fold, one command at a
+    /// time while `wanted` says so before each; `None` once it says no.
+    ///
+    /// # Errors
+    /// As [`Self::run_export_build`], and the refusals of a fold step.
+    pub(crate) async fn build_new_export(
+        &self,
+        mut new: NewExportV1,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> ExportResult<Option<NewExportV1>> {
+        let Some(build) = self.run_export_build(new.build, wanted).await? else {
+            return Ok(None);
+        };
+        new.build = build;
+        #[cfg(target_os = "linux")]
+        {
+            self.fold_new_export(new, wanted).await
+        }
+        // Only Linux builds fold.
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Some(new))
+        }
+    }
+}
+
+/// The answer of a command that ran, or the failure of one that did not.
+fn export_ran<T>(command: Result<ExportResult<T>, StoreExecutorError>) -> ExportResult<T> {
+    command.unwrap_or_else(|error| Err(GatewayError::from(error).into()))
 }
 
 /// The claim of `commit`'s key, if one committed (section 7 step 5).
@@ -507,55 +593,577 @@ pub(crate) fn lookup_subject_export(
     })
 }
 
-/// The commit command of section 7 step 7.
+/// What the pin step of a new export found.
+pub(crate) enum ExportPinV1 {
+    /// A claim of this request is already committed.
+    Retried(AdmittedExportV1),
+    Build(Box<NewExportV1>),
+}
+
+/// A new export between its pin step and its final step.
+pub(crate) struct NewExportV1 {
+    pub(crate) build: ExportBuildV1,
+    /// What the installed release answers, for an export whose Timelines are
+    /// folded for its results.
+    release: Option<ExportReplayReleaseV1>,
+    #[cfg(target_os = "linux")]
+    folded: Option<FoldedExportV1>,
+}
+
+/// The pin step of `createExport`.
 ///
-/// It re-runs the claim lookup first: a claim of the same request is the
-/// exact retry, one of another request a conflict. A fresh request is
-/// checked against the per-minute quota and the ceiling, its cut is pinned
-/// and built under its own totals and a deadline `build_budget` after `now`,
-/// the Timeline is opened if it is absent, the claim is appended, and only
-/// then is the claim counted.
+/// It runs the claim lookup first: a claim of the same request is the exact
+/// retry, one of another request a conflict. A fresh request is checked
+/// against the per-minute quota and the ceiling, then its cut is pinned under
+/// a deadline `build_budget` after `now`. No content is opened.
 ///
 /// # Errors
 /// The refusals of section 7, the internal-failure arm and the store
-/// failures; nothing is appended on any of them.
-pub(crate) fn commit_subject_export(
+/// failures.
+pub(crate) fn pin_new_export(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
     admission: &ExportAdmissionV1,
     now: Instant,
-) -> ExportResult<AdmittedExportV1> {
+) -> ExportResult<ExportPinV1> {
     let scan = scan_subject_exports(host)?;
-    export_roots(host).and_then(|roots| {
-        find_export_claim(&scan.events, commit, &roots)?.map_or_else(
-            || claim_subject_export(host, &scan, commit, (admission, &roots), now),
-            Ok,
-        )
+    let roots = export_roots(host)?;
+    if let Some(admitted) = find_export_claim(&scan.events, commit, &roots)? {
+        return Ok(ExportPinV1::Retried(admitted));
+    }
+    require_export_admission(admission, commit, &scan.events, now)?;
+    pin_new_cut(host, commit, (admission, &roots), now).map(|new| ExportPinV1::Build(Box::new(new)))
+}
+
+/// Whether one more claim of `commit` is within its quota and the ceiling.
+fn require_export_admission(
+    admission: &ExportAdmissionV1,
+    commit: &ExportCommitV1,
+    events: &[Event],
+    now: Instant,
+) -> ExportResult<()> {
+    admission
+        .quota
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .check_export_quota(commit.principal_id, now, admission.limits.per_minute)
+        .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })
+        .and_then(|()| require_export_headroom(events, admission.limits.exports))
+}
+
+/// Pin the cut of a fresh request: its Timelines, the keys of its revisions
+/// and its `ensemble` pin, in member order.
+fn pin_new_cut(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    (admission, roots): (&ExportAdmissionV1, &ResultsRootsV1),
+    now: Instant,
+) -> ExportResult<NewExportV1> {
+    let limits = admission.limits;
+    let cut = export_full_cut(host, commit, (&admission.excluded, roots), &limits)?;
+    let keys = export_revision_pins(host, commit, cut.export_cut_len(), &limits)?;
+    let mut pins = ExportPinsV1::new(commit.actor);
+    let mut items = Vec::new();
+    for timeline in &cut.events {
+        items.push(pin_cut_timeline(host, &mut pins, timeline, false)?);
+    }
+    let readable = items.iter().any(|item| export_item_readable(&pins, item));
+    let revisions = keys.len();
+    for key in keys {
+        items.push(pin_cut_revision(host, &mut pins, key)?);
+    }
+    for root in &cut.ensemble {
+        items.push(pin_cut_timeline(host, &mut pins, root, true)?);
+    }
+    #[cfg(target_os = "linux")]
+    let release = admission
+        .release
+        .clone()
+        .filter(|_| export_can_seal(cut.export_cut_len(), revisions, readable));
+    #[cfg(not(target_os = "linux"))]
+    let release: Option<ExportReplayReleaseV1> = {
+        let _ = (readable, revisions);
+        None
+    };
+    let plan = ExportPlanV1 {
+        limits,
+        actor: commit.actor,
+        started: now,
+        keep: export_creation_keep(release.is_some()),
+        pins,
+        items,
+        admits: true,
+    };
+    Ok(NewExportV1 {
+        build: ExportBuildV1::new(host, plan),
+        release,
+        #[cfg(target_os = "linux")]
+        folded: None,
     })
 }
 
-/// One page of the export `read` names (section 8 steps 5 to 7).
+const fn export_creation_keep(folds: bool) -> ExportKeepV1 {
+    if folds {
+        ExportKeepV1::FoldEvents
+    } else {
+        ExportKeepV1::Nothing
+    }
+}
+
+/// Pin one Timeline of a fresh cut.
+fn pin_cut_timeline(
+    host: &mut ErasureExecutionHostV1,
+    pins: &mut ExportPinsV1,
+    timeline: &ExportCutTimelineV1,
+    ensemble: bool,
+) -> ExportResult<ExportItemV1> {
+    pins.pin_timeline(host, timeline.id)
+        .map(|()| ExportItemV1::Timeline {
+            id: timeline.id,
+            local_head: timeline.local_head,
+            ensemble,
+            available: timeline.meta.is_some(),
+        })
+}
+
+/// Pin one revision of a fresh cut; it is available when it may be opened.
+fn pin_cut_revision(
+    host: &mut ErasureExecutionHostV1,
+    pins: &mut ExportPinsV1,
+    key: GatewayRevisionKeyV1,
+) -> ExportResult<ExportItemV1> {
+    let row = ExportRowIdV1::Revision(key);
+    pins.pin_row(host, row).map(|()| ExportItemV1::Revision {
+        key,
+        available: pins.row(row).is_some_and(ExportRowV1::readable),
+    })
+}
+
+/// Whether the build will read `item`'s Timeline.
+fn export_item_readable(pins: &ExportPinsV1, item: &ExportItemV1) -> bool {
+    matches!(
+        *item,
+        ExportItemV1::Timeline {
+            id,
+            available: true,
+            ..
+        } if pins
+            .row(ExportRowIdV1::Timeline(id))
+            .is_some_and(ExportRowV1::readable)
+    )
+}
+
+/// The keys of the revisions of `commit`'s actor, erased ones included; none
+/// when revisions are not requested.
+///
+/// The members of the cut and the revisions together stay within
+/// `limits.data_members`; `cut_members` Timelines are already pinned.
+fn export_revision_pins(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    cut_members: usize,
+    limits: &ExportLimitsV1,
+) -> ExportResult<Vec<GatewayRevisionKeyV1>> {
+    if !commit.include.revisions {
+        return Ok(Vec::new());
+    }
+    let room = limits.data_members.saturating_sub(cut_members);
+    read_revisions(host, |port| {
+        export_revision_keys(port, commit.actor, (room, limits.data_members))
+    })
+    .map_err(|error| export_admission_failure(error, limits))
+}
+
+/// Every revision key of `actor` in key order; more than `room` of them is
+/// past the member bound `maximum`.
+fn export_revision_keys(
+    port: &dyn GatewayRevisionPortV1,
+    actor: EntityId,
+    (room, maximum): (usize, usize),
+) -> BuildResult<Vec<GatewayRevisionKeyV1>> {
+    let keys = port
+        .gateway_revisions_of_subject(actor, room)
+        .map_err(export_revision_failure)?;
+    if keys.len() > room {
+        return Err(ExportBuildErrorV1::TooLarge {
+            maximum: subject_export_bound(maximum),
+        });
+    }
+    Ok(keys)
+}
+
+/// The final step of `createExport`.
+///
+/// It looks the claim up and checks the quota and the ceiling again, then
+/// the row check; then it writes the seal, opens the `exports` Timeline if it
+/// is absent, appends the claim and only then counts it.
+///
+/// # Errors
+/// The retryable store failure when a pinned row changed, the refusals of
+/// section 7, the internal-failure arm and the store failures; nothing is
+/// appended on any of them.
+pub(crate) fn finish_new_export(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    admission: &ExportAdmissionV1,
+    mut new: NewExportV1,
+    now: Instant,
+) -> ExportResult<AdmittedExportV1> {
+    let scan = scan_subject_exports(host)?;
+    let roots = export_roots(host)?;
+    if let Some(admitted) = find_export_claim(&scan.events, commit, &roots)? {
+        return Ok(admitted);
+    }
+    let mut quota = admission
+        .quota
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    quota
+        .check_export_quota(commit.principal_id, now, admission.limits.per_minute)
+        .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
+    require_export_headroom(&scan.events, admission.limits.exports)?;
+    new.build.require_unchanged(host)?;
+    let claim = export_binding_digest(host.gateway_mode_binding())
+        .map(|digest| export_new_claim(commit, digest, &new.build))?;
+    let seal_id = commit_new_export_seal(host, &claim, &mut new, &admission.limits)?;
+    let claim = ExportClaimV2 { claim, seal_id };
+    let appended =
+        append_export_claim(host, scan.recorded, commit, (&claim, &roots)).inspect(|_| {
+            quota.count_export_claim(commit.principal_id, now);
+        });
+    drop(quota);
+    appended.map(|event| AdmittedExportV1 {
+        export_id: event.id,
+        claim: claim.claim,
+    })
+}
+
+/// The claim of a finished build.
+fn export_new_claim(
+    commit: &ExportCommitV1,
+    mode_profile_digest: [u8; 32],
+    build: &ExportBuildV1,
+) -> ExportClaimV1 {
+    ExportClaimV1 {
+        principal_id: commit.principal_id,
+        actor_entity_id: commit.actor,
+        include: commit.include,
+        consent_ref: commit.consent_ref,
+        consent_digest: commit.consent_digest,
+        mode_profile_digest,
+        produced_under_epochs: build.produced_under_epochs(),
+        timelines: export_claim_timelines(build.items(), build.members()),
+        revisions: export_claim_revisions(build.items()),
+    }
+}
+
+/// The `EXQ1` field 9 of a build: each Timeline, its head and whether it was
+/// readable at creation (P19). `members` holds one member for each of
+/// `items`, in the same order.
+fn export_claim_timelines(
+    items: &[ExportItemV1],
+    members: &[BuiltExportMemberV1],
+) -> Vec<ExportClaimTimelineV1> {
+    let mut pinned: Vec<ExportClaimTimelineV1> = items
+        .iter()
+        .zip(members)
+        .filter_map(|(item, member)| match *item {
+            ExportItemV1::Timeline { id, local_head, .. } => Some(ExportClaimTimelineV1 {
+                timeline_id: id,
+                local_head,
+                available_at_creation: member.row.content.is_some(),
+            }),
+            ExportItemV1::Revision { .. } => None,
+        })
+        .collect();
+    pinned.sort_by_key(|timeline| timeline.timeline_id);
+    pinned
+}
+
+/// The revision pins of a claim, in key order.
+fn export_claim_revisions(items: &[ExportItemV1]) -> Vec<ExportClaimRevisionV1> {
+    items
+        .iter()
+        .filter_map(|item| match *item {
+            ExportItemV1::Revision { key, available } => Some(ExportClaimRevisionV1 {
+                key,
+                available_at_creation: available,
+            }),
+            ExportItemV1::Timeline { .. } => None,
+        })
+        .collect()
+}
+
+/// Write the seal of the results `new` folded, if it folded any.
+fn commit_new_export_seal(
+    host: &mut ErasureExecutionHostV1,
+    claim: &ExportClaimV1,
+    new: &mut NewExportV1,
+    limits: &ExportLimitsV1,
+) -> ExportResult<Option<[u8; 16]>> {
+    #[cfg(target_os = "linux")]
+    {
+        new.release
+            .as_ref()
+            .zip(new.folded.take())
+            .map_or(Ok(None), |sealed| {
+                commit_export_fold(host, claim, new.build.members(), sealed, limits)
+            })
+    }
+    // Only Linux builds fold.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (host, claim, new, limits);
+        Ok(None)
+    }
+}
+
+/// Which members of a claim a build makes.
+#[derive(Clone, Copy)]
+enum ExportChoiceV1 {
+    All,
+    /// The data member at this place in member order.
+    One(u64),
+}
+
+/// The data members of `stored`'s claim: the pinned Timelines, the pinned
+/// revisions, then the `ensemble` member.
+fn export_claim_items(stored: &StoredExportV1) -> impl Iterator<Item = ExportItemV1> + '_ {
+    let timeline = |pinned: &ExportClaimTimelineV1, ensemble| ExportItemV1::Timeline {
+        id: pinned.timeline_id,
+        local_head: pinned.local_head,
+        ensemble,
+        available: pinned.available_at_creation,
+    };
+    export_pinned_events(&stored.claim, &stored.roots)
+        .map(move |pinned| timeline(pinned, false))
+        .chain(
+            stored
+                .claim
+                .revisions
+                .iter()
+                .map(|pinned| ExportItemV1::Revision {
+                    key: pinned.key,
+                    available: pinned.available_at_creation,
+                }),
+        )
+        .chain(
+            export_pinned_root(&stored.claim, &stored.roots)
+                .into_iter()
+                .map(move |pinned| timeline(pinned, true)),
+        )
+}
+
+/// The members `choice` names; one past the export is the internal-failure
+/// arm, which the lookup refused before.
+fn export_chosen_items(
+    stored: &StoredExportV1,
+    choice: ExportChoiceV1,
+) -> ExportResult<Vec<ExportItemV1>> {
+    let mut items = export_claim_items(stored);
+    match choice {
+        ExportChoiceV1::All => Ok(items.collect()),
+        ExportChoiceV1::One(index) => items
+            .nth(usize::try_from(index).unwrap_or(usize::MAX))
+            .map(|item| vec![item])
+            .ok_or(SubjectExportFailureV1::Internal),
+    }
+}
+
+/// Pin the cut of `stored`'s claim for a build that starts at `started`.
+/// Every row of the cut is pinned, whichever members are made.
+fn pin_stored_export(
+    host: &mut ErasureExecutionHostV1,
+    stored: &StoredExportV1,
+    (choice, keep): (ExportChoiceV1, ExportKeepV1),
+    (limits, started): (&ExportLimitsV1, Instant),
+) -> ExportResult<ExportBuildV1> {
+    let claim = &stored.claim;
+    let mut pins = ExportPinsV1::new(claim.actor_entity_id);
+    for pinned in &claim.timelines {
+        pins.pin_timeline(host, pinned.timeline_id)?;
+    }
+    let revisions = claim
+        .revisions
+        .iter()
+        .map(|pinned| ExportRowIdV1::Revision(pinned.key));
+    for row in revisions.chain(stored.seal_id.map(ExportRowIdV1::Seal)) {
+        pins.pin_row(host, row)?;
+    }
+    export_chosen_items(stored, choice).map(|items| {
+        let plan = ExportPlanV1 {
+            limits: *limits,
+            actor: claim.actor_entity_id,
+            started,
+            keep,
+            pins,
+            items,
+            admits: false,
+        };
+        ExportBuildV1::new(host, plan)
+    })
+}
+
+/// The pin step of a page read: the claim, the cursor and the cut.
 ///
 /// # Errors
 /// [`SubjectExportFailureV1::NotFound`] for no claim or another caller's,
 /// [`SubjectExportFailureV1::StaleCursor`] for a cursor of another
 /// redaction generation, [`SubjectExportFailureV1::CursorOutOfRange`] for an
-/// index past the export, a passed build deadline, the internal-failure arm
-/// and the store failures.
-pub(crate) fn read_subject_export_page(
+/// index past the export, the internal-failure arm and the store failures.
+pub(crate) fn pin_export_page(
     host: &mut ErasureExecutionHostV1,
     read: &ExportPageReadV1,
     limits: &ExportLimitsV1,
     now: Instant,
+) -> ExportResult<(StoredExportV1, ExportBuildV1)> {
+    export_page_origin(host, read).and_then(|(stored, ..)| {
+        let chosen = (ExportChoiceV1::All, ExportKeepV1::Nothing);
+        pin_stored_export(host, &stored, chosen, (limits, now)).map(|build| (stored, build))
+    })
+}
+
+/// The final step of a page read (section 8 steps 5 to 7).
+///
+/// # Errors
+/// The retryable store failure when a pinned row changed, the cursor
+/// refusals of the pin step, the internal-failure arm and the store failures.
+pub(crate) fn finish_export_page(
+    host: &mut ErasureExecutionHostV1,
+    read: &ExportPageReadV1,
+    stored: &StoredExportV1,
+    mut build: ExportBuildV1,
 ) -> ExportResult<SubjectExportPageV1> {
-    let (stored, generation, start) = export_page_origin(host, read)?;
-    let rebuilt = rebuild_subject_export(host, &stored, limits, now)?;
+    build.require_unchanged(host)?;
+    let member_count = export_stored_member_count(stored);
+    let (generation, start) = export_generation(host).and_then(|generation| {
+        export_page_start(read.cursor, generation, member_count).map(|start| (generation, start))
+    })?;
+    let rebuilt = assemble_export(host, stored, build.take_members())?;
     export_claim_binding(
         host.gateway_mode_binding(),
         stored.seq,
         stored.claim.mode_profile_digest,
     )
-    .map(|mode| export_page(&stored, generation, start, &rebuilt, mode))
+    .map(|mode| export_page(stored, generation, start, &rebuilt, mode))
+}
+
+/// What a read of member `index` builds: every member for the manifest and
+/// for `EXP1`, which is last in an export with a seal, else that member only.
+fn export_member_choice(stored: &StoredExportV1, index: u64) -> (ExportChoiceV1, ExportKeepV1) {
+    let all = (ExportChoiceV1::All, ExportKeepV1::Nothing);
+    let records = stored.seal_id.is_some() && index == export_member_count(&stored.claim);
+    index
+        .checked_sub(1)
+        .filter(|_| !records)
+        .map_or(all, |data| (ExportChoiceV1::One(data), ExportKeepV1::Bytes))
+}
+
+/// The pin step of a member read.
+///
+/// # Errors
+/// As [`pin_export_page`], and the internal-failure arm for an index past the
+/// export, which the lookup refused before.
+pub(crate) fn pin_export_member(
+    host: &mut ErasureExecutionHostV1,
+    read: &ExportMemberReadV1,
+    limits: &ExportLimitsV1,
+    now: Instant,
+) -> ExportResult<(StoredExportV1, ExportBuildV1)> {
+    stored_subject_export(host, read.export_id, read.principal_id, read.actor).and_then(|stored| {
+        let chosen = export_member_choice(&stored, read.index);
+        pin_stored_export(host, &stored, chosen, (limits, now)).map(|build| (stored, build))
+    })
+}
+
+/// The final step of a member read (section 9 step 6): the bytes of the
+/// member `index` names.
+///
+/// # Errors
+/// The retryable store failure when a pinned row changed,
+/// [`SubjectExportFailureV1::MemberDeleted`] for a member whose evidence is
+/// missing, [`SubjectExportFailureV1::NotFound`] for a hidden Timeline, the
+/// internal-failure arm and the store failures.
+pub(crate) fn finish_export_member(
+    host: &mut ErasureExecutionHostV1,
+    stored: &StoredExportV1,
+    index: u64,
+    mut build: ExportBuildV1,
+) -> ExportResult<Vec<u8>> {
+    build.require_unchanged(host)?;
+    let members = build.take_members();
+    if let (ExportChoiceV1::One(_), _) = export_member_choice(stored, index) {
+        return members
+            .into_iter()
+            .next()
+            .ok_or(SubjectExportFailureV1::Internal)
+            .and_then(export_served_bytes);
+    }
+    assemble_export(host, stored, members).and_then(|built| {
+        if index == 0 {
+            Ok(built.manifest_bytes)
+        } else {
+            built
+                .records
+                .map(|records| records.bytes)
+                .ok_or(SubjectExportFailureV1::Internal)
+        }
+    })
+}
+
+/// The pin step of a Replay of the export `query` names.
+///
+/// # Errors
+/// The failures of the lookup and of the pin.
+pub(crate) fn pin_replay_export(
+    host: &mut ErasureExecutionHostV1,
+    query: ReplayExportQueryV1,
+    (keep, limits): (ExportKeepV1, &ExportLimitsV1),
+    now: Instant,
+) -> ExportResult<(StoredExportV1, ExportBuildV1)> {
+    stored_subject_export(host, query.export_id, query.principal_id, query.actor).and_then(
+        |stored| {
+            let chosen = (ExportChoiceV1::All, keep);
+            pin_stored_export(host, &stored, chosen, (limits, now)).map(|build| (stored, build))
+        },
+    )
+}
+
+/// The export a finished Replay build rebuilt, after its row check. The build
+/// stays, with what it holds.
+///
+/// # Errors
+/// The retryable store failure when a pinned row changed, the
+/// internal-failure arm and the store failures.
+pub(crate) fn finish_replay_export(
+    host: &mut ErasureExecutionHostV1,
+    stored: StoredExportV1,
+    build: &mut ExportBuildV1,
+) -> ExportResult<ReplayExportV1> {
+    build.require_unchanged(host)?;
+    assemble_export(host, &stored, build.take_members())
+        .map(|rebuilt| ReplayExportV1::new(stored, rebuilt))
+}
+
+/// The manifest of the rebuilt `members` of `stored`.
+fn assemble_export(
+    host: &mut ErasureExecutionHostV1,
+    stored: &StoredExportV1,
+    members: Vec<BuiltExportMemberV1>,
+) -> ExportResult<RebuiltExportV1> {
+    let (produced_under, records) = export_manifest_inputs(host, stored, &members)?;
+    let manifest = export_manifest(stored, produced_under, &members, records.as_ref());
+    evaluate_export_manifest_v2(&manifest)
+        .ok()
+        .zip(encode_export_manifest_v2(&manifest).ok())
+        .map(|(evaluation, manifest_bytes)| RebuiltExportV1 {
+            members,
+            produced_under: manifest.produced_under,
+            manifest_bytes,
+            evaluation,
+            records,
+        })
+        .ok_or(SubjectExportFailureV1::Internal)
 }
 
 /// The consent reference of the export `read` names, when `read.index` is
@@ -574,50 +1182,6 @@ pub(crate) fn lookup_subject_export_member(
             .then_some(stored.claim.consent_ref)
             .ok_or(SubjectExportFailureV1::NotFound)
     })
-}
-
-/// The bytes of the member `read.index` names (section 9 step 6): the
-/// manifest for index 0, which rebuilds every member, else that member only.
-///
-/// # Errors
-/// [`SubjectExportFailureV1::MemberDeleted`] for a member whose evidence is
-/// missing, [`SubjectExportFailureV1::NotFound`] as the lookup answers it, a
-/// passed build deadline, the internal-failure arm (also for an index past
-/// the export, which the lookup refused before) and the store failures.
-pub(crate) fn build_subject_export_member(
-    host: &mut ErasureExecutionHostV1,
-    read: &ExportMemberReadV1,
-    limits: &ExportLimitsV1,
-    now: Instant,
-) -> ExportResult<Vec<u8>> {
-    let stored = stored_subject_export(host, read.export_id, read.principal_id, read.actor)?;
-    match read.index.checked_sub(1) {
-        None => {
-            rebuild_subject_export(host, &stored, limits, now).map(|built| built.manifest_bytes)
-        }
-        Some(data_index) => export_later_bytes(host, &stored, data_index, limits, now),
-    }
-}
-
-/// The bytes of member `data_index + 1`: the `EXP1` member, the last one of
-/// an export with a seal, which rebuilds every member, else that member only.
-fn export_later_bytes(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
-    data_index: u64,
-    limits: &ExportLimitsV1,
-    now: Instant,
-) -> ExportResult<Vec<u8>> {
-    if stored.seal_id.is_some() && data_index + 1 == export_member_count(&stored.claim) {
-        rebuild_subject_export(host, stored, limits, now).and_then(|built| {
-            built
-                .records
-                .map(|records| records.bytes)
-                .ok_or(SubjectExportFailureV1::Internal)
-        })
-    } else {
-        export_data_member_bytes(host, stored, data_index, limits, now)
-    }
 }
 
 /// `page` with the signature of its manifest, when the serve holds the
@@ -742,46 +1306,6 @@ fn find_export_claim(
         .transpose()
 }
 
-/// Commit a fresh request (section 7 steps 7.2 to 7.9).
-fn claim_subject_export(
-    host: &mut ErasureExecutionHostV1,
-    scan: &ExportScanV1,
-    commit: &ExportCommitV1,
-    (admission, roots): (&ExportAdmissionV1, &ResultsRootsV1),
-    now: Instant,
-) -> ExportResult<AdmittedExportV1> {
-    let limits = &admission.limits;
-    let mut quota = admission
-        .quota
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    quota
-        .check_export_quota(commit.principal_id, now, limits.per_minute)
-        .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
-    require_export_headroom(&scan.events, limits.exports)?;
-    let release = admission.release.as_ref();
-    let cut = build_export_claim(host, commit, (admission, roots), now);
-    let claim = cut.and_then(|(claim, built)| {
-        #[cfg(target_os = "linux")]
-        let seal_id = seal_new_export(host, &claim, &built, release, limits);
-        #[cfg(not(target_os = "linux"))]
-        let seal_id: ExportResult<Option<[u8; 16]>> = {
-            let _ = (release, built);
-            Ok(None)
-        };
-        seal_id.map(|seal_id| ExportClaimV2 { claim, seal_id })
-    })?;
-    let appended =
-        append_export_claim(host, scan.recorded, commit, (&claim, roots)).inspect(|_| {
-            quota.count_export_claim(commit.principal_id, now);
-        });
-    drop(quota);
-    appended.map(|event| AdmittedExportV1 {
-        export_id: event.id,
-        claim: claim.claim,
-    })
-}
-
 /// The ceiling of P23: one more claim must fit `exports_per_store`.
 const fn require_export_headroom(events: &[Event], maximum: usize) -> ExportResult<()> {
     if events.len() < maximum {
@@ -789,67 +1313,6 @@ const fn require_export_headroom(events: &[Event], maximum: usize) -> ExportResu
     } else {
         Err(SubjectExportFailureV1::StoreFull)
     }
-}
-
-/// Pin and build the cut of a fresh request and the claim that records it
-/// (section 7 steps 7.4 to 7.6, and field 7 read inside this command).
-fn build_export_claim(
-    host: &mut ErasureExecutionHostV1,
-    commit: &ExportCommitV1,
-    (admission, roots): (&ExportAdmissionV1, &ResultsRootsV1),
-    now: Instant,
-) -> ExportResult<(ExportClaimV1, Vec<BuiltExportMemberV1>)> {
-    let limits = &admission.limits;
-    let mut budget = export_budget(limits, now);
-    let pins = (&admission.excluded, roots, &mut budget);
-    let (cut, revisions) = export_pins(host, commit, pins, limits)?;
-    let subject = ExportSubjectV1 {
-        actor: commit.actor,
-        roots,
-    };
-    let admitted = build_export_cut(host, subject, (&cut, &revisions), &mut budget, limits)
-        .and_then(|built| {
-            export_produced_under_epochs(host, &cut, &built, &budget, limits)
-                .map(|epochs| (built, epochs))
-        })
-        .map_err(|error| export_admission_failure(error, limits));
-    let (built, produced_under_epochs) = admitted?;
-    export_binding_digest(host.gateway_mode_binding()).map(|mode_profile_digest| {
-        let claim = ExportClaimV1 {
-            principal_id: commit.principal_id,
-            actor_entity_id: commit.actor,
-            include: commit.include,
-            consent_ref: commit.consent_ref,
-            consent_digest: commit.consent_digest,
-            mode_profile_digest,
-            produced_under_epochs,
-            timelines: export_claim_timelines(&cut, &built),
-            revisions: revisions.iter().map(export_claim_revision).collect(),
-        };
-        (claim, built)
-    })
-}
-
-/// The pin a loaded revision records in the claim.
-const fn export_claim_revision(member: &ExportRevisionMemberV1) -> ExportClaimRevisionV1 {
-    ExportClaimRevisionV1 {
-        key: member.key,
-        available_at_creation: member.present.is_some(),
-    }
-}
-
-/// The cut of `commit`'s actor and the revisions loaded beside it, which
-/// the pinning charged to `budget`.
-fn export_pins(
-    host: &mut ErasureExecutionHostV1,
-    commit: &ExportCommitV1,
-    (excluded, roots, budget): (&ExportExcludedV1, &ResultsRootsV1, &mut ExportReadBudgetV1),
-    limits: &ExportLimitsV1,
-) -> ExportResult<(ExportCutV1, Vec<ExportRevisionMemberV1>)> {
-    export_full_cut(host, commit, (excluded, roots), limits).and_then(|cut| {
-        export_revision_pins(host, commit, (cut.export_cut_len(), budget), limits)
-            .map(|revisions| (cut, revisions))
-    })
 }
 
 /// The `events` cut and the `ensemble` pin of `commit`, together within the
@@ -965,80 +1428,6 @@ fn export_cut(
     .and_then(|rows| export_cut_entries(host, &rows, limits))
 }
 
-/// The revisions of `commit`'s actor as stored, an erased one without
-/// content; none when revisions are not requested.
-///
-/// A revision pinned available is rebuilt from its current state on read.
-///
-/// The members of the cut and the revisions together stay within
-/// `limits.data_members`; `cut_members` Timelines are already pinned. Each
-/// loaded revision is charged to `budget`.
-fn export_revision_pins(
-    host: &mut ErasureExecutionHostV1,
-    commit: &ExportCommitV1,
-    (cut_members, budget): (usize, &mut ExportReadBudgetV1),
-    limits: &ExportLimitsV1,
-) -> ExportResult<Vec<ExportRevisionMemberV1>> {
-    if !commit.include.revisions {
-        return Ok(Vec::new());
-    }
-    let room = limits.data_members.saturating_sub(cut_members);
-    host.command_sender()
-        .and_then(|mut commands| {
-            commands.with_gateway_revisions(|port| {
-                pin_subject_revisions(
-                    port,
-                    commit.actor,
-                    (room, limits.data_members),
-                    (budget, limits),
-                )
-            })
-        })
-        .map_err(SubjectExportFailureV1::from)
-        .and_then(|pinned| pinned.map_err(|error| export_admission_failure(error, limits)))
-}
-
-/// Every revision of `actor`, erased ones included, in key order; more than
-/// `room` of them is past the member bound `maximum`. Pinning stops at the
-/// first revision that passes the read total or the deadline.
-fn pin_subject_revisions(
-    port: &dyn GatewayRevisionPortV1,
-    actor: EntityId,
-    (room, maximum): (usize, usize),
-    (budget, limits): (&mut ExportReadBudgetV1, &ExportLimitsV1),
-) -> BuildResult<Vec<ExportRevisionMemberV1>> {
-    let keys = port
-        .gateway_revisions_of_subject(actor, room)
-        .map_err(export_revision_failure)?;
-    if keys.len() > room {
-        return Err(ExportBuildErrorV1::TooLarge {
-            maximum: subject_export_bound(maximum),
-        });
-    }
-    keys.into_iter()
-        .map(|key| pin_revision(port, key, budget, limits))
-        .collect()
-}
-
-/// Revision `key` as stored, stored or erased, charged to `budget` and
-/// checked against its deadline.
-fn pin_revision(
-    port: &dyn GatewayRevisionPortV1,
-    key: GatewayRevisionKeyV1,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<ExportRevisionMemberV1> {
-    port.load_gateway_revision(key)
-        .map_err(export_revision_failure)
-        .and_then(|state| state.ok_or(ExportBuildErrorV1::Internal))
-        .map(|state| ExportRevisionMemberV1::from(&state))
-        .and_then(|member| {
-            charge_export_revision(budget, &member, limits)
-                .and_then(|()| export_deadline_check(budget.deadline, Instant::now()))
-                .map(|()| member)
-        })
-}
-
 /// The cut entries of the scope `rows`, refused when they pass the member
 /// bound.
 fn export_cut_entries(
@@ -1082,59 +1471,6 @@ fn subject_export_bound(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// Build every Timeline of a fresh cut, each under the `Export` fence, then
-/// the already loaded `revisions`, under one running total.
-fn build_export_cut(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    (cut, revisions): (&ExportCutV1, &[ExportRevisionMemberV1]),
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<Vec<BuiltExportMemberV1>> {
-    let mut total = 0;
-    let members = cut
-        .events
-        .iter()
-        .map(|timeline| {
-            build_cut_member(host, subject, timeline, budget, limits)
-                .and_then(|member| charge_export_member(&mut total, member, budget, limits))
-        })
-        .collect::<BuildResult<Vec<_>>>();
-    members
-        .and_then(|members| {
-            build_revision_members(
-                members,
-                subject.actor,
-                revisions,
-                (&mut total, &*budget),
-                limits,
-            )
-        })
-        .and_then(|members| {
-            build_ensemble_member(host, subject, (members, cut), (&mut total, budget), limits)
-        })
-}
-
-/// `members` followed by the `ensemble` member of `cut`, if it pins one,
-/// charged to `total`.
-fn build_ensemble_member(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    (mut members, cut): (Vec<BuiltExportMemberV1>, &ExportCutV1),
-    (total, budget): (&mut usize, &mut ExportReadBudgetV1),
-    limits: &ExportLimitsV1,
-) -> BuildResult<Vec<BuiltExportMemberV1>> {
-    cut.ensemble
-        .iter()
-        .try_for_each(|root| {
-            build_cut_member(host, subject, root, budget, limits)
-                .map(|member| export_as_ensemble(member, root.id))
-                .and_then(|member| charge_export_member(total, member, budget, limits))
-                .map(|member| members.push(member))
-        })
-        .map(|()| members)
-}
-
 /// The member of the results root `root` as the `ensemble` member.
 const fn export_as_ensemble(
     mut member: BuiltExportMemberV1,
@@ -1142,39 +1478,6 @@ const fn export_as_ensemble(
 ) -> BuiltExportMemberV1 {
     member.row.source = ExportDataSourceV1::Ensemble(root);
     member
-}
-
-/// `members` followed by the members of the loaded `revisions`, each charged
-/// to `total`; their read cost was charged when they were loaded.
-fn build_revision_members(
-    members: Vec<BuiltExportMemberV1>,
-    actor: EntityId,
-    revisions: &[ExportRevisionMemberV1],
-    (total, budget): (&mut usize, &ExportReadBudgetV1),
-    limits: &ExportLimitsV1,
-) -> BuildResult<Vec<BuiltExportMemberV1>> {
-    revisions.iter().try_fold(members, |mut members, revision| {
-        built_revision_member(actor, revision)
-            .and_then(|member| charge_export_member(total, member, budget, limits))
-            .map(|member| {
-                members.push(member);
-                members
-            })
-    })
-}
-
-/// The member of one cut entry: unavailable ones are never read.
-fn build_cut_member(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    timeline: &ExportCutTimelineV1,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    timeline.meta.as_ref().map_or_else(
-        || Ok(frozen_export_member(timeline.id)),
-        |meta| build_timeline_member(host, subject, meta, timeline.local_head, budget, limits),
-    )
 }
 
 /// Add `member`'s bytes to the build's running total, then check the total
@@ -1185,7 +1488,8 @@ fn charge_export_member(
     budget: &ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    *total = total.saturating_add(member.bytes.as_ref().map_or(0, Vec::len));
+    let size = member.row.content.map_or(0, |content| content.byte_size);
+    *total = total.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
     if *total > limits.bytes {
         return Err(ExportBuildErrorV1::TooLarge {
             maximum: subject_export_bound(limits.bytes),
@@ -1199,61 +1503,6 @@ fn export_deadline_check(deadline: Instant, now: Instant) -> BuildResult<()> {
     (now < deadline)
         .then_some(())
         .ok_or(ExportBuildErrorV1::DeadlineExceeded)
-}
-
-/// Build the `events` member of `meta` up to `local_head` (P10, P17): a
-/// frozen fence is `evidence-missing`, any withheld row `redacted-views`.
-fn build_timeline_member(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    meta: &TimelineMeta,
-    local_head: u64,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    let read = host
-        .read_sender()
-        .map_err(ExportReadErrorV1::Host)
-        .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
-    export_member_of_read(read, (meta, subject, local_head), limits)
-}
-
-/// The member of `meta` from its read: a frozen fence is `evidence-missing`.
-fn export_member_of_read(
-    read: Result<ExportTimelineReadV1, ExportReadErrorV1>,
-    (meta, subject, local_head): (&TimelineMeta, ExportSubjectV1<'_>, u64),
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    match read {
-        Ok(read) => export_read_member(meta, subject, local_head, &read, limits)
-            .map(|member| export_keep_read(member, meta, read)),
-        Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
-            Ok(frozen_export_member(meta.id))
-        }
-        Err(error) => Err(subject_export_read_error(error, limits)),
-    }
-}
-
-/// `member` with the read it was built from; only Linux builds fold it.
-fn export_keep_read(
-    member: BuiltExportMemberV1,
-    meta: &TimelineMeta,
-    read: ExportTimelineReadV1,
-) -> BuiltExportMemberV1 {
-    #[cfg(target_os = "linux")]
-    {
-        let mut member = member;
-        member.read = Some(ExportMemberReadBackV1 {
-            meta: meta.clone(),
-            events: read.events,
-        });
-        member
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (meta, read);
-        member
-    }
 }
 
 /// A read error of the build: a host error stays one, a store with fewer
@@ -1313,36 +1562,6 @@ const fn unread_export_member(
         #[cfg(target_os = "linux")]
         read: None,
     }
-}
-
-/// The member of `meta` from the Events `read` found: a results root of the
-/// subject is the `ensemble` member, any other Timeline an `events` member.
-fn export_read_member(
-    meta: &TimelineMeta,
-    subject: ExportSubjectV1<'_>,
-    local_head: u64,
-    read: &ExportTimelineReadV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    if subject.is_results_root(meta.id) {
-        export_ensemble_member(meta.id, subject.actor, local_head, read, limits)
-    } else {
-        export_events_member(meta, subject.actor, local_head, read, limits)
-    }
-}
-
-/// The `ensemble` member of the results root from the Events `read` found.
-fn export_ensemble_member(
-    root: TimelineId,
-    actor: EntityId,
-    local_head: u64,
-    read: &ExportTimelineReadV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    export_ensemble_rows_v1(&read.events, local_head, &export_disclosed_record)
-        .ok()
-        .ok_or(ExportBuildErrorV1::Internal)
-        .and_then(|rows| export_ensemble_rows_member(root, actor, rows, limits))
 }
 
 /// The disclosed form of a counterfactual record Event, `None` for an Event
@@ -1409,33 +1628,6 @@ fn export_disclosed_ensemble_result(payload: &[u8]) -> Result<Vec<u8>, SubjectEx
         .map_err(|_| SubjectExportErrorV1::Corrupt)
 }
 
-/// The `ensemble` member holding `rows`.
-///
-/// An encoder refusal is the member's size: `EXC1` refuses only a member over
-/// 8 MiB, because no disclosed row the export computes is subject-controlled.
-fn export_ensemble_rows_member(
-    root: TimelineId,
-    actor: EntityId,
-    rows: Vec<ExportEnsembleRowV1>,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    let withheld = rows
-        .iter()
-        .any(|row| matches!(row, ExportEnsembleRowV1::Withheld(_)));
-    let member = ExportEnsembleMemberV1 {
-        timeline_id: root,
-        rows,
-    };
-    let too_large = export_bytes_too_large(limits);
-    encode_export_ensemble_member_v1(&member, actor)
-        .ok()
-        .ok_or(too_large)
-        .map(|bytes| {
-            let source = ExportDataSourceV1::Ensemble(root);
-            export_built_member(source, export_readable_fact(withheld), bytes, None)
-        })
-}
-
 /// The fact of a readable Timeline member, by whether it withholds a row.
 const fn export_readable_fact(withheld: bool) -> SubjectExportMemberFactV1 {
     if withheld {
@@ -1443,57 +1635,6 @@ const fn export_readable_fact(withheld: bool) -> SubjectExportMemberFactV1 {
     } else {
         SubjectExportMemberFactV1::TimelineReadable
     }
-}
-
-/// The build refusal of a member past `export_bytes`.
-fn export_bytes_too_large(limits: &ExportLimitsV1) -> ExportBuildErrorV1 {
-    ExportBuildErrorV1::TooLarge {
-        maximum: subject_export_bound(limits.bytes),
-    }
-}
-
-/// The member of `meta` from the Events `read` found.
-///
-/// An encoder refusal is the member's size: `EXE2` refuses only a member
-/// over 8 MiB, because the rows the export computes are always disclosable.
-fn export_events_member(
-    meta: &TimelineMeta,
-    actor: EntityId,
-    local_head: u64,
-    read: &ExportTimelineReadV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    export_event_rows_v1(&read.events, local_head, actor)
-        .ok()
-        .ok_or(ExportBuildErrorV1::Internal)
-        .and_then(|rows| export_rows_member(meta, actor, rows, limits))
-}
-
-/// The member of `meta` holding `rows`, with its Fork point.
-fn export_rows_member(
-    meta: &TimelineMeta,
-    actor: EntityId,
-    rows: Vec<ExportEventRowV1>,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    let withheld = rows
-        .iter()
-        .any(|row| matches!(row, ExportEventRowV1::Withheld(_)));
-    let member = ExportEventsMemberV1 {
-        timeline_id: meta.id,
-        actor_owned: meta.owner == Some(actor),
-        fork: meta.fork_point.map(|(parent, fork_seq)| ExportForkPointV1 {
-            parent,
-            fork_seq: fork_seq.as_u64(),
-        }),
-        rows,
-    };
-    let fact = export_readable_fact(withheld);
-    let too_large = export_bytes_too_large(limits);
-    encode_export_events_member_v1(&member, actor)
-        .ok()
-        .ok_or(too_large)
-        .map(|bytes| export_built_member(ExportDataSourceV1::Timeline(meta.id), fact, bytes, None))
 }
 
 /// A built member with its bytes and their content address (P12).
@@ -1517,70 +1658,6 @@ fn export_built_member(
         #[cfg(target_os = "linux")]
         read: None,
     }
-}
-
-/// The distinct epochs of every exported commit, ascending (section 6).
-///
-/// Each Event of each `events` member readable at creation counts, kept or
-/// withheld, up to its pinned head; each stored revision its own commit. A
-/// commit with no epoch record (written while the store was unbound) and a
-/// frozen or hidden member contribute nothing (C20).
-fn export_produced_under_epochs(
-    host: &mut ErasureExecutionHostV1,
-    cut: &ExportCutV1,
-    built: &[BuiltExportMemberV1],
-    budget: &ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<Vec<NonZeroU64>> {
-    let mut epochs = BTreeSet::new();
-    let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
-    cut.export_cut_members(built)
-        .filter(|(_, member)| member.row.content.is_some())
-        .try_for_each(|(timeline, _)| {
-            export_timeline_epochs(
-                binding,
-                timeline,
-                &mut epochs,
-                (budget.deadline, &Instant::now),
-            )
-        })?;
-    epochs.extend(built.iter().filter_map(|member| member.epoch));
-    let epochs: Vec<NonZeroU64> = epochs.into_iter().collect();
-    if epochs.len() > limits.mode_profiles {
-        Err(ExportBuildErrorV1::TooLarge {
-            maximum: subject_export_bound(limits.mode_profiles),
-        })
-    } else {
-        Ok(epochs)
-    }
-}
-
-/// Add the commit epoch of every local sequence of `timeline` to `epochs`.
-///
-/// The lookups run in chunks of 256 sequences, and the build's deadline is
-/// checked with `clock` after each chunk, so a deadline overrun is at most
-/// one chunk (P28 step 7.5).
-fn export_timeline_epochs(
-    binding: &dyn GatewayModeBindingPortV1,
-    timeline: &ExportCutTimelineV1,
-    epochs: &mut BTreeSet<NonZeroU64>,
-    (deadline, clock): (Instant, &dyn Fn() -> Instant),
-) -> BuildResult<()> {
-    (1..=timeline.local_head)
-        .step_by(EXPORT_EPOCH_CHUNK)
-        .try_for_each(|first| {
-            let last = timeline
-                .local_head
-                .min(first.saturating_add(EXPORT_EPOCH_SPAN));
-            (first..=last)
-                .try_for_each(|seq| {
-                    binding
-                        .load_commit_epoch(timeline.id, Seq::from_u64(seq))
-                        .map(|found| epochs.extend(found))
-                        .map_err(ExportBuildErrorV1::Binding)
-                })
-                .and_then(|()| export_deadline_check(deadline, clock()))
-        })
 }
 
 /// A failure of the binding port: an unbound or rebound store makes the
@@ -1609,24 +1686,6 @@ fn export_binding_digest(binding: &dyn GatewayModeBindingPortV1) -> ExportResult
                 .map(|record| record.profile().profile_digest())
                 .ok_or(SubjectExportFailureV1::Store(CoreError::ModeBindingStale))
         })
-}
-
-/// The `EXQ1` field 9 of a built cut: each Timeline, its head and whether
-/// it was readable at creation (P19).
-fn export_claim_timelines(
-    cut: &ExportCutV1,
-    built: &[BuiltExportMemberV1],
-) -> Vec<ExportClaimTimelineV1> {
-    let mut pinned: Vec<ExportClaimTimelineV1> = cut
-        .export_cut_members(built)
-        .map(|(timeline, member)| ExportClaimTimelineV1 {
-            timeline_id: timeline.id,
-            local_head: timeline.local_head,
-            available_at_creation: member.row.content.is_some(),
-        })
-        .collect();
-    pinned.sort_by_key(|timeline| timeline.timeline_id);
-    pinned
 }
 
 /// The pinned results root of `claim`, its `ensemble` member: the one of the
@@ -1671,29 +1730,6 @@ fn export_availability<'a>(
                 .into_iter()
                 .map(|pinned| pinned.available_at_creation),
         )
-}
-
-/// The `ensemble` member of the pinned results root, rebuilt as any pinned
-/// Timeline is.
-fn pinned_ensemble_member(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    pinned: &ExportClaimTimelineV1,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    pinned_timeline_member(host, subject, pinned, budget, limits)
-        .map(|member| export_as_ensemble(member, pinned.timeline_id))
-}
-
-/// The build error of a refused fenced read.
-const fn export_build_read_error(error: FencedReadErrorV1) -> ExportBuildErrorV1 {
-    match error {
-        FencedReadErrorV1::Host(error) | FencedReadErrorV1::Read(error) => {
-            ExportBuildErrorV1::Host(error)
-        }
-        FencedReadErrorV1::Authority(refusal) => ExportBuildErrorV1::Consent(refusal),
-    }
 }
 
 /// A build refusal at admission (P30): a size is the permanent `409`
@@ -1912,31 +1948,6 @@ const fn export_cursor_index(
     }
 }
 
-/// Rebuild every member of `stored`'s pinned cut and its manifest.
-fn rebuild_subject_export(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
-    limits: &ExportLimitsV1,
-    now: Instant,
-) -> ExportResult<RebuiltExportV1> {
-    let mut budget = export_budget(limits, now);
-    let members = rebuild_export_members(host, stored, &mut budget, limits)
-        .map_err(|error| export_rebuild_failure(error, limits))?;
-    let (produced_under, records) = export_manifest_inputs(host, stored, &members)?;
-    let manifest = export_manifest(stored, produced_under, &members, records.as_ref());
-    evaluate_export_manifest_v2(&manifest)
-        .ok()
-        .zip(encode_export_manifest_v2(&manifest).ok())
-        .map(|(evaluation, manifest_bytes)| RebuiltExportV1 {
-            members,
-            produced_under: manifest.produced_under,
-            manifest_bytes,
-            evaluation,
-            records,
-        })
-        .ok_or(SubjectExportFailureV1::Internal)
-}
-
 /// The bindings the export was produced under and, on Linux, its records.
 fn export_manifest_inputs(
     host: &mut ErasureExecutionHostV1,
@@ -2003,131 +2014,6 @@ fn export_records_content(records: &ExportBuiltRecordsV1) -> ExportMemberContent
         digest: export_member_digest_v1(&records.bytes),
         byte_size: subject_export_bound(records.bytes.len()),
     }
-}
-
-/// Rebuild the pinned Timelines, then the pinned revisions, then the
-/// `ensemble` member, under one running total.
-fn rebuild_export_members(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<Vec<BuiltExportMemberV1>> {
-    let claim = &stored.claim;
-    let actor = claim.actor_entity_id;
-    let mut total = 0;
-    let members = export_pinned_events(claim, &stored.roots)
-        .map(|pinned| {
-            pinned_timeline_member(host, stored.subject(), pinned, budget, limits)
-                .and_then(|member| charge_export_member(&mut total, member, budget, limits))
-        })
-        .collect::<BuildResult<Vec<_>>>()?;
-    // One port for all of them looks the person key up once.
-    let revisions = read_revisions(host, |port| {
-        claim
-            .revisions
-            .iter()
-            .map(|pinned| pinned_revision(port, actor, *pinned, budget, limits))
-            .collect::<BuildResult<Vec<_>>>()
-    });
-    revisions
-        .and_then(|revisions| {
-            build_revision_members(members, actor, &revisions, (&mut total, &*budget), limits)
-        })
-        .and_then(|members| {
-            rebuild_ensemble_member(host, stored, members, (&mut total, budget), limits)
-        })
-}
-
-/// `members` followed by the `ensemble` member of `claim`, if it pins one,
-/// charged to `total`.
-fn rebuild_ensemble_member(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
-    mut members: Vec<BuiltExportMemberV1>,
-    (total, budget): (&mut usize, &mut ExportReadBudgetV1),
-    limits: &ExportLimitsV1,
-) -> BuildResult<Vec<BuiltExportMemberV1>> {
-    export_pinned_root(&stored.claim, &stored.roots)
-        .into_iter()
-        .try_for_each(|pinned| {
-            pinned_ensemble_member(host, stored.subject(), pinned, budget, limits)
-                .and_then(|member| charge_export_member(total, member, budget, limits))
-                .map(|member| members.push(member))
-        })
-        .map(|()| members)
-}
-
-/// One pinned Timeline, from what the store answers for it now: a freeze
-/// refuses it, and any other answer is [`recorded_timeline_member`].
-fn pinned_timeline_member(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    pinned: &ExportClaimTimelineV1,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    let recorded = host.read_fenced(|reads| reads.timeline(pinned.timeline_id));
-    if is_frozen(&recorded) {
-        return Ok(frozen_export_member(pinned.timeline_id));
-    }
-    recorded
-        .map_err(export_build_read_error)
-        .and_then(|found| recorded_timeline_member(host, subject, (pinned, found), budget, limits))
-}
-
-/// The member of a pinned Timeline the fence does not refuse.
-///
-/// A pinned Timeline is never deleted, so one the store no longer finds is
-/// hidden for geographic evidence. A member unavailable at creation is never
-/// read again; any other is built from its recorded metadata.
-fn recorded_timeline_member(
-    host: &mut ErasureExecutionHostV1,
-    subject: ExportSubjectV1<'_>,
-    (pinned, found): (&ExportClaimTimelineV1, Option<Timeline>),
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    match found {
-        None => Ok(hidden_export_member(pinned.timeline_id)),
-        Some(_) if !pinned.available_at_creation => Ok(frozen_export_member(pinned.timeline_id)),
-        Some(timeline) => build_timeline_member(
-            host,
-            subject,
-            &timeline.meta,
-            pinned.local_head,
-            budget,
-            limits,
-        ),
-    }
-}
-
-/// One pinned revision (P11, P17): a revision unavailable at creation is
-/// never read again and keeps its structural record; a pinned revision the
-/// store no longer finds is the internal-failure arm (P32). Its stored
-/// content and 64 bytes are charged to the read total (P15), and it is
-/// checked against the deadline.
-fn pinned_revision(
-    port: &dyn GatewayRevisionPortV1,
-    actor: EntityId,
-    pinned: ExportClaimRevisionV1,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<ExportRevisionMemberV1> {
-    let member = if pinned.available_at_creation {
-        load_export_revision(port, pinned.key)
-    } else {
-        Ok(ExportRevisionMemberV1 {
-            key: pinned.key,
-            subject: actor,
-            present: None,
-        })
-    };
-    member.and_then(|member| {
-        charge_export_revision(budget, &member, limits)
-            .and_then(|()| export_deadline_check(budget.deadline, Instant::now()))
-            .map(|()| member)
-    })
 }
 
 /// Run `read` on one revision port of `host`.
@@ -2216,56 +2102,6 @@ fn charge_export_revision(
         .ok_or(ExportBuildErrorV1::TooLarge {
             maximum: limits.read_bytes,
         })
-}
-
-/// The bytes of data member `data_index` of `claim`, built alone.
-fn export_data_member_bytes(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
-    data_index: u64,
-    limits: &ExportLimitsV1,
-    now: Instant,
-) -> ExportResult<Vec<u8>> {
-    let mut budget = export_budget(limits, now);
-    let mut total = 0;
-    let index = usize::try_from(data_index).unwrap_or(usize::MAX);
-    let events: Vec<&ExportClaimTimelineV1> =
-        export_pinned_events(&stored.claim, &stored.roots).collect();
-    let built = if let Some(pinned) = events.get(index) {
-        pinned_timeline_member(host, stored.subject(), pinned, &mut budget, limits)
-    } else {
-        let index = index.saturating_sub(events.len());
-        export_later_member(host, stored, index, &mut budget, limits)
-    };
-    built
-        .and_then(|member| charge_export_member(&mut total, member, &budget, limits))
-        .map_err(|error| export_rebuild_failure(error, limits))
-        .and_then(export_served_bytes)
-}
-
-/// The member `index` places after the `events` members of `claim`: a
-/// revision, or the `ensemble` member after the last one.
-fn export_later_member(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
-    index: usize,
-    budget: &mut ExportReadBudgetV1,
-    limits: &ExportLimitsV1,
-) -> BuildResult<BuiltExportMemberV1> {
-    let claim = &stored.claim;
-    let actor = claim.actor_entity_id;
-    match claim.revisions.get(index) {
-        Some(pinned) => read_revisions(host, |port| {
-            pinned_revision(port, actor, *pinned, budget, limits)
-        })
-        .and_then(|member| built_revision_member(actor, &member)),
-        None => export_pinned_root(claim, &stored.roots)
-            .filter(|_| index == claim.revisions.len())
-            .ok_or(ExportBuildErrorV1::Internal)
-            .and_then(|pinned| {
-                pinned_ensemble_member(host, stored.subject(), pinned, budget, limits)
-            }),
-    }
 }
 
 /// The bytes of a built member; one without bytes is refused by why.
@@ -2454,6 +2290,10 @@ fn export_page(
         signature: None,
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod drivers;
 
 // Public so the Gateway-level tests share its fixtures, as
 // `executor::decision_preview::tests` is.

@@ -5,9 +5,10 @@
 //!   unacknowledged disclosure, an `include` outside the served classes and a
 //!   `schema_version` other than 1 are `400` before the authority decision,
 //!   like the missing or malformed `Idempotency-Key`. The admission runs on
-//!   its own task, which owns the permit until it settles. The `202` receipt
-//!   is a function of the stored claim and the presented key alone, so an
-//!   exact retry answers the same bytes.
+//!   its own task, which owns the permit and the build slot until it
+//!   settles; a dropped request ends its build before the next step. The
+//!   `202` receipt is a function of the stored claim and the presented key
+//!   alone, so an exact retry answers the same bytes.
 //! - `GET /v1/me/exports/{export_id}` (`getExport`, grant `export.read`): one
 //!   page of the subject's own export, resumable through `cursor`, with
 //!   `manifest_signature` when the serve holds the export key. The operation
@@ -19,7 +20,13 @@
 //! Every refusal is one problem of the contract. Every response carries
 //! `Cache-Control: no-store` (see `http::finish`).
 
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use axum::{
     http::{header, HeaderValue, StatusCode},
@@ -482,13 +489,35 @@ pub(crate) fn export_problem(error: SubjectExportFailureV1) -> Response {
     }
 }
 
+/// The flag of one request's build, set when its route future is dropped.
+#[derive(Default)]
+pub(crate) struct AbandonOnDropV1(Arc<AtomicBool>);
+
+impl AbandonOnDropV1 {
+    /// The flag a detached build reads.
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for AbandonOnDropV1 {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Run `work` on its own task, which owns the permit and the build slot it
 /// captured until it settles, so a cancelled request never releases either
-/// early.
-async fn run_detached<T: Send + 'static>(
-    work: impl Future<Output = Result<T, SubjectExportFailureV1>> + Send + 'static,
-) -> Result<T, SubjectExportFailureV1> {
-    tokio::spawn(work)
+/// early. A cancelled request sets the flag `work` is given, which ends a
+/// build before its next step.
+async fn run_detached<T: Send + 'static, F>(
+    work: impl FnOnce(Arc<AtomicBool>) -> F,
+) -> Result<T, SubjectExportFailureV1>
+where
+    F: Future<Output = Result<T, SubjectExportFailureV1>> + Send + 'static,
+{
+    let abandoned = AbandonOnDropV1::default();
+    tokio::spawn(work(abandoned.flag()))
         .await
         .unwrap_or(Err(SubjectExportFailureV1::Gateway(
             GatewayError::StoreExecutorUnhealthy,
@@ -510,9 +539,9 @@ pub(crate) async fn create_export_route(
     match authority.authorize(gateway, None).await {
         Ok(permit) => {
             let gateway = gateway.clone();
-            run_detached(async move {
+            run_detached(|abandoned| async move {
                 gateway
-                    .admit_subject_export(permit, &idempotency_key, include)
+                    .admit_subject_export_unless(permit, &idempotency_key, include, &abandoned)
                     .await
             })
             .await
@@ -566,9 +595,9 @@ async fn read_export_page(
     position: Option<SubjectExportCursorV1>,
 ) -> Response {
     let gateway = gateway.clone();
-    run_detached(async move {
+    run_detached(|abandoned| async move {
         gateway
-            .read_subject_export(permit, export_id, position)
+            .read_subject_export_unless(permit, export_id, position, &abandoned)
             .await
     })
     .await
@@ -610,9 +639,9 @@ pub(crate) async fn read_export_member_route(
     match authority.authorize(gateway, None).await {
         Ok(permit) => {
             let gateway = gateway.clone();
-            run_detached(async move {
+            run_detached(|abandoned| async move {
                 gateway
-                    .read_subject_export_member(permit, export_id, index)
+                    .read_subject_export_member_unless(permit, export_id, index, &abandoned)
                     .await
             })
             .await

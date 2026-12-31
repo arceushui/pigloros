@@ -1,13 +1,17 @@
 //! The admission and reads of a Replay of the caller's own export.
 //!
 //! This is the Gateway side of `createReplay` and `getReplay`. Each store step
-//! runs as one command on the store worker. The routes are [`route`] and the
-//! worker's handler is [`worker`].
+//! runs as one command on the store worker; `createReplay` rebuilds its export
+//! in several. The routes are [`route`] and the worker's handler is
+//! [`worker`].
 
-use std::time::Instant;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 use pos_conformance::{ExecutionProfileV1, ReplayClaimV1, ReproManifestV1};
-use pos_core::{CanonicalBytes, CoreError, EventId, TimelineId};
+use pos_core::{CanonicalBytes, CoreError, EntityId, EventId, TimelineId};
 use pos_runtime::{ErasureExecutionHostV1, ExportReplayReleaseV1};
 use ulid::Ulid;
 
@@ -32,12 +36,13 @@ use crate::{
             worker::ConsentStopV1,
         },
         subject_export::{
-            rebuild_replay_export, replay_export_claim, ExportLimitsV1, ReplayExportQueryV1,
-            ReplayExportRecordV1, ReplayExportV1,
+            finish_replay_export, pin_replay_export, replay_export_claim, ExportBuildV1,
+            ExportKeepV1, ReplayExportQueryV1, ReplayExportRecordV1, ReplayExportV1,
+            StoredExportV1,
         },
     },
     subject_export::SubjectExportFailureV1,
-    Gateway, GatewayError, GatewayOperationPermitV1,
+    Gateway, GatewayError, GatewayOperationPermitV1, GatewayOperationV1,
 };
 
 pub mod route;
@@ -138,8 +143,14 @@ struct AdmitReplayV1 {
     profile_digest: [u8; 32],
     /// How the source export's consent stops the request.
     stop: Option<ConsentStopV1>,
-    export_limits: ExportLimitsV1,
     limits: CommitLimitsV1,
+}
+
+/// What the pin step of a `createReplay` build found.
+enum PinnedReplayV1 {
+    /// Another request with the key appended first.
+    Retried(CommittedReplayV1),
+    Build(Box<(StoredExportV1, ExportBuildV1)>),
 }
 
 /// How the admitting store command ended without a refusal of its own.
@@ -214,18 +225,18 @@ fn replay_binding(
         .map_err(source_failure)
 }
 
-/// Look the key up again, rebuild the export, check it and append the claim.
+/// Look the key up again, check the built export and append the claim.
 fn admit_replay(
     host: &mut ErasureExecutionHostV1,
     ledger: &CommitStateV1<'_>,
     admit: &AdmitReplayV1,
+    (stored, mut build): (StoredExportV1, ExportBuildV1),
 ) -> Result<AdmittedV1, ReplayErrorV1> {
     let held = lookup_replay(host, ledger, &admit.commit).map_err(CounterfactualErrorV1::from)?;
     if let Some(committed) = held {
         return Ok(AdmittedV1::Retried(committed));
     }
-    let export = rebuild_replay_export(host, admit.query, &admit.export_limits, Instant::now())
-        .map_err(source_failure)?;
+    let export = finish_replay_export(host, stored, &mut build).map_err(source_failure)?;
     let replay_claim = admissible_record(host, &export, admit)?;
     if let Some(stop) = admit.stop {
         return Ok(AdmittedV1::Stopped(stop));
@@ -243,7 +254,7 @@ impl Gateway {
     /// The steps run in this order: the Principal's in-flight slot, the claim
     /// of the key, then either the exact retry or the served class, the
     /// installed profile, the source export and, under the export build slot,
-    /// the rebuild and the commit.
+    /// the rebuild in steps and the commit under the decision taken again.
     ///
     /// # Errors
     /// The [`ReplayErrorV1`] of the first step that fails.
@@ -254,11 +265,29 @@ impl Gateway {
         request: ReplayRequestV1,
         served: bool,
     ) -> Result<ReplayReceiptV1, ReplayErrorV1> {
+        let abandoned = AtomicBool::new(false);
+        self.create_replay_unless(permit, idempotency_key, request, served, &abandoned)
+            .await
+    }
+
+    /// [`Self::create_replay`] for a request whose build ends once
+    /// `abandoned` is set.
+    pub(crate) async fn create_replay_unless(
+        &self,
+        permit: GatewayOperationPermitV1,
+        idempotency_key: &str,
+        request: ReplayRequestV1,
+        served: bool,
+        abandoned: &AtomicBool,
+    ) -> Result<ReplayReceiptV1, ReplayErrorV1> {
         let (acting, _slot, commit) =
             self.prepare_replay(&permit, idempotency_key, request, served)?;
         let (permit, admitted) = match self.held_replay(commit.clone()).await? {
             Some(committed) => (permit, AdmittedV1::Retried(committed)),
-            None if served => self.fresh_replay(permit, &acting, commit).await?,
+            None if served => {
+                self.fresh_replay(permit, &acting, commit, abandoned)
+                    .await?
+            }
             None => return Err(ReplayErrorV1::ProfileNotInstalled),
         };
         let (permit, committed) = match admitted {
@@ -366,12 +395,13 @@ impl Gateway {
     }
 
     /// A fresh request: the installed profile, the source export, then the
-    /// admitting command under the build slot.
+    /// build and the admitting command under the build slot.
     async fn fresh_replay(
         &self,
         permit: GatewayOperationPermitV1,
         acting: &ActingV1,
         commit: ReplayCommitV1,
+        abandoned: &AtomicBool,
     ) -> Result<(GatewayOperationPermitV1, AdmittedV1), ReplayErrorV1> {
         let release = match self.replay_trust().await {
             Some(ReplayTrustV1::Installed(installed)) => installed.release,
@@ -410,8 +440,7 @@ impl Gateway {
             commit,
             release,
             profile_digest,
-            stop: self.pinned_replay_stop(acting.actor, consent_ref),
-            export_limits: self.subject_exports.limits,
+            stop: None,
             limits: CommitLimitsV1 {
                 max_roots: self.limits.max_timelines,
                 host_roots: self.store.host_timelines().roots(),
@@ -419,15 +448,77 @@ impl Gateway {
                 requests_events: self.limits.max_events_per_timeline,
             },
         };
+        self.build_replay(permit, acting.actor, (admit, consent_ref), abandoned)
+            .await
+    }
+
+    /// Under the build slot: pin the export, rebuild it in steps and, under
+    /// the decision taken again, commit the claim.
+    async fn build_replay(
+        &self,
+        permit: GatewayOperationPermitV1,
+        actor: EntityId,
+        (mut admit, consent_ref): (AdmitReplayV1, EventId),
+        abandoned: &AtomicBool,
+    ) -> Result<(GatewayOperationPermitV1, AdmittedV1), ReplayErrorV1> {
         let slot = self.export_build_slot().map_err(source_failure)?;
+        let (stored, build) = match self.pinned_replay(&admit).await? {
+            PinnedReplayV1::Retried(committed) => {
+                return Ok((permit, AdmittedV1::Retried(committed)));
+            }
+            PinnedReplayV1::Build(pinned) => *pinned,
+        };
+        drop(permit);
+        let wanted = || {
+            !abandoned.load(Ordering::Acquire)
+                && self.pinned_replay_stop(actor, consent_ref).is_none()
+        };
+        let build = self
+            .store
+            .run_export_build(build, &wanted)
+            .await
+            .map_err(source_failure)?;
+        let permit = self
+            .authorize_operation(GatewayOperationV1::CREATE_REPLAY, Some(actor), None, None)
+            .await
+            .map_err(CounterfactualErrorV1::from)?;
+        admit.stop = self.pinned_replay_stop(actor, consent_ref);
+        let Some(build) = build else {
+            let permit = self.unstopped(permit, admit.stop).await?;
+            drop(permit);
+            let ended = CoreError::ErasureContainmentUnavailable;
+            return Err(source_failure(SubjectExportFailureV1::Store(ended)));
+        };
         let state = self.counterfactual.clone();
         let admitting = self.replay_command(move |host| {
-            state.commit_with(|ledger| admit_replay(host, ledger, &admit))
+            state.commit_with(|ledger| admit_replay(host, ledger, &admit, (stored, build)))
         });
         let admitted = self.telemetry.commit(admitting).await;
         // Released before any denial is recorded.
         drop(slot);
         admitted.map(|admitted| (permit, admitted))
+    }
+
+    /// The pin step of a `createReplay` build: the key again, then the pin.
+    async fn pinned_replay(&self, admit: &AdmitReplayV1) -> Result<PinnedReplayV1, ReplayErrorV1> {
+        let (query, commit) = (admit.query, admit.commit.clone());
+        let limits = self.subject_exports.limits;
+        let state = self.counterfactual.clone();
+        self.replay_command(move |host| {
+            let held = state
+                .commit_with(|ledger| lookup_replay(host, ledger, &commit))
+                .map_err(CounterfactualErrorV1::from)?;
+            held.map_or_else(
+                || {
+                    let kept = (ExportKeepV1::Nothing, &limits);
+                    pin_replay_export(host, query, kept, Instant::now())
+                        .map(|pinned| PinnedReplayV1::Build(Box::new(pinned)))
+                        .map_err(source_failure)
+                },
+                |committed| Ok(PinnedReplayV1::Retried(committed)),
+            )
+        })
+        .await
     }
 
     /// What the installed release gives a Replay, read off the async runtime;

@@ -1,19 +1,15 @@
 //! Export seals, `EXP1` and the manifest signature on a bound in-memory host.
 
 use pos_conformance::draft_execution_profile_bytes_v1;
-use std::{num::NonZeroU64, time::Duration};
+use std::time::Duration;
 
-use pos_core::{
-    subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, Seq,
-};
+use pos_core::{subject_exports_timeline, ConsentAuthorityErrorV1, ExportSealErasureHostV1, Seq};
 use pos_runtime::{
     decode_export_claim_v2, decode_export_manifest_v2, decode_export_replay_records_v1,
     encode_export_claim_v2, export_claim_entity_v1, export_manifest_digest_v2,
     export_manifest_signature_payload_v1, export_member_digest_v1, export_record_digest_v1,
-    subject_export_claim_key_v1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV2,
-    ExportExpectedFormV1, ExportManifestRowV1, ExportReplayRecordsV1, SubjectExportClassV1,
-    SubjectExportMemberFactV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    subject_export_claim_key_v1, ExportClaimV2, ExportExpectedFormV1, ExportReplayRecordsV1,
+    SubjectExportClassV1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 
 use super::super::tests::{
@@ -21,7 +17,10 @@ use super::super::tests::{
     exports_events, fresh_export_commit, member_bytes_of, owned_root, raw_claim, read_export_page,
     refusal_text, MustV1, EVENTS, PRINCIPAL,
 };
-use super::super::{is_export_results_root, sign_export_page, AdmittedExportV1, ExportAdmissionV1};
+use super::super::{
+    is_export_results_root, pin_new_export, pins::ExportRowIdV1, sign_export_page,
+    AdmittedExportV1, ExportAdmissionV1, ExportPinV1,
+};
 use super::*;
 use crate::export_signer::serve_export_signer;
 
@@ -287,27 +286,23 @@ fn a_fork_of_an_unavailable_ancestor_has_no_result() {
     let mut host = keyed_host(actor);
     let root = owned_root(&mut host, actor, 1);
     let fork = fork_at_head(&mut host, root);
-    let meta = host
-        .read_sender()
-        .must()
-        .fork_ancestry(fork)
-        .must()
-        .remove(0);
-    let read = ExportMemberReadBackV1 {
-        meta,
-        events: Vec::new(),
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let admission = sealing(ExportLimitsV1::SERVED);
+    let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+    let mut build = match export_ok(pinned).must() {
+        ExportPinV1::Build(new) => Some(new.build),
+        ExportPinV1::Retried(_) => None,
+    }
+    .ok_or("a fresh request builds")
+    .must();
+    while !export_ok(build.step(&mut host)).must() {}
+    build.forget_pinned_row(ExportRowIdV1::Timeline(root));
+    let folded = export_ok(plan_export_fold(&mut build)).must().into_folded();
+    let skipped = |timeline_id| ExportSkippedTimelineV1 {
+        timeline_id,
+        reason: ExportSkipReasonV1::AncestorUnreadable,
     };
-    let scope = FoldScopeV1 {
-        actor,
-        reads: BTreeMap::new(),
-        unavailable: BTreeSet::from([root]),
-    };
-    let mut budget = ExportReadBudgetV1 {
-        deadline: Instant::now(),
-        remaining_read_bytes: 0,
-    };
-    let folded = export_ok(fold_timeline(&mut host, &scope, &read, &mut budget)).must();
-    assert_eq!(folded, Err(ExportSkipReasonV1::AncestorUnreadable));
+    assert_eq!(folded.skipped, [skipped(fork)]);
 }
 
 /// An erased seal leaves `EXP1` without shared inputs or records.
@@ -369,52 +364,11 @@ fn raw_claim_with_seal(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1)
 
 #[test]
 fn a_claim_of_too_many_members_takes_no_seal() {
-    let actor = EntityId::new();
-    let member = export_built_member(TimelineId::new());
-    let pinned = |count: usize, revisions: u64| {
-        let revisions = (1..=revisions)
-            .filter_map(NonZeroU64::new)
-            .map(|revision| ExportClaimRevisionV1 {
-                key: GatewayRevisionKeyV1::new(
-                    GatewayRevisionKindV1::Preference,
-                    [3; 16],
-                    revision,
-                ),
-                available_at_creation: true,
-            })
-            .collect();
-        let timelines = (0..count)
-            .map(|_| ExportClaimTimelineV1 {
-                timeline_id: TimelineId::new(),
-                local_head: 0,
-                available_at_creation: true,
-            })
-            .collect();
-        claim_of(actor, timelines, revisions)
-    };
-    let built = [member];
-    assert!(export_can_seal(&pinned(1_022, 0), &built));
-    assert!(export_can_seal(&pinned(1_021, 1), &built));
-    assert!(!export_can_seal(&pinned(1_023, 0), &built));
-    assert!(!export_can_seal(&pinned(1_022, 1), &built));
-    assert!(!export_can_seal(&pinned(1, 0), &[]));
-}
-
-/// A readable `events` member of `timeline_id`.
-fn export_built_member(timeline_id: TimelineId) -> BuiltExportMemberV1 {
-    BuiltExportMemberV1 {
-        row: ExportManifestRowV1 {
-            source: ExportDataSourceV1::Timeline(timeline_id),
-            fact: SubjectExportMemberFactV1::TimelineReadable,
-            content: None,
-        },
-        bytes: None,
-        epoch: None,
-        read: Some(ExportMemberReadBackV1 {
-            meta: TimelineMeta::root_owned("t", EntityId::new()),
-            events: Vec::new(),
-        }),
-    }
+    assert!(export_can_seal(1_022, 0, true));
+    assert!(export_can_seal(1_021, 1, true));
+    assert!(!export_can_seal(1_023, 0, true));
+    assert!(!export_can_seal(1_022, 1, true));
+    assert!(!export_can_seal(1, 0, false));
 }
 
 #[test]
