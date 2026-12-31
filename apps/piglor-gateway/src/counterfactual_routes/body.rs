@@ -14,18 +14,16 @@ use crate::{
     decision_preview::route::is_execution_profile_id,
     executor::counterfactual::{
         commit::CommitRequestV1,
+        measure::is_measurable,
         records::{
             ensemble_request_fits, fork_request_fits, ConditionV1, EnsembleForkRequestV1,
-            EnsembleRequestV1, ForkRequestV1, InterventionRequestV1, ParentCutV1, RecordErrorV1,
-            MAX_MEMBERS,
+            EnsemblePlanRecordV1, EnsembleRequestV1, ForkRequestV1, InterventionRequestV1,
+            MeasureRequestV1, ParentCutV1, RecordErrorV1, MAX_MEASURES, MAX_MEMBERS,
         },
     },
     problem::{ProblemCodeV1, ProblemV1},
     revision::{canonical_ulid, domain_key},
 };
-
-/// The most measures the contract lets a request name.
-const MAX_MEASURES: usize = 16;
 
 /// The longest `state_schema_id` of a measure.
 const MAX_STATE_SCHEMA_ID_BYTES: usize = 256;
@@ -271,9 +269,9 @@ fn ensemble_fits(ensemble: &EnsembleRequestV1) -> Result<bool, RecordErrorV1> {
             label: only.label.clone(),
             interventions: only.interventions.clone(),
         }),
-        forks => ensemble
-            .to_bytes()
-            .map(|bytes| ensemble_request_fits(bytes.len(), forks.len())),
+        _ => ensemble.to_bytes().map(|bytes| {
+            ensemble_request_fits(bytes.len(), EnsemblePlanRecordV1::admission_len(ensemble))
+        }),
     }
 }
 
@@ -315,9 +313,6 @@ pub(super) fn fork_request(preview_id: &str, body: &Value) -> Result<CommitReque
 
 /// The refusal of what an ensemble body asks for and no run does yet.
 fn interim_refusal(body: &EnsembleBodyV1) -> Option<ProblemV1> {
-    if !body.measures.is_empty() {
-        return Some(not_run_yet("measures are not computed yet"));
-    }
     if body
         .conditions
         .iter()
@@ -325,17 +320,41 @@ fn interim_refusal(body: &EnsembleBodyV1) -> Option<ProblemV1> {
     {
         return Some(not_run_yet("replicates are not run yet"));
     }
-    body.conditions
+    if body
+        .conditions
         .iter()
         .any(|condition| condition.interventions.is_empty())
-        .then(|| not_run_yet("a condition needs an Intervention"))
+    {
+        return Some(not_run_yet("a condition needs an Intervention"));
+    }
+    measurable(&body.measures).is_none().then(|| {
+        not_run_yet("only the position and linear velocity of a world.body.v1 entity are measured")
+    })
+}
+
+/// The measures of a body as they are stored, when every one of them names a
+/// quantity that can be measured.
+fn measurable(measures: &[Value]) -> Option<Vec<MeasureRequestV1>> {
+    measures
+        .iter()
+        .map(|measure| {
+            let text = |name: &str| measure.get(name).and_then(Value::as_str);
+            let (schema, field) = (text("state_schema_id")?, text("field")?);
+            let entity_id = text("entity_id").and_then(canonical_ulid)?;
+            is_measurable(schema, field).then(|| MeasureRequestV1 {
+                state_schema_id: schema.to_owned(),
+                entity_id,
+                field: field.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Whether the arrays and the member counts of an ensemble body are within
 /// the contract's bounds.
 fn counted(body: &EnsembleBodyV1) -> bool {
     (1..=usize::from(MAX_MEMBERS)).contains(&body.conditions.len())
-        && body.measures.len() <= MAX_MEASURES
+        && body.measures.len() <= usize::from(MAX_MEASURES)
         && body
             .conditions
             .iter()
@@ -395,8 +414,8 @@ fn completed(mut request: EnsembleRequestV1) -> EnsembleRequestV1 {
 ///
 /// # Errors
 /// `400` for a body or path outside the contract, `413` for a request too
-/// large to store, and then `422` for measures, replicates or a condition
-/// without an Intervention.
+/// large to store, and then `422` for replicates, a condition without an
+/// Intervention or a measure of a quantity that is not measured.
 pub(super) fn ensemble_request(
     preview_id: &str,
     body: &Value,
@@ -407,6 +426,7 @@ pub(super) fn ensemble_request(
         .ok_or_else(malformed)?;
     let preview_id = preview_of(preview_id, &body.profile_id).ok_or_else(malformed)?;
     let refusal = interim_refusal(&body);
+    let measures = measurable(&body.measures).unwrap_or_default();
     let forks = body
         .conditions
         .into_iter()
@@ -423,6 +443,7 @@ pub(super) fn ensemble_request(
         horizon_ticks: body.horizon_ticks,
         profile_id: body.profile_id,
         forks,
+        measures,
     })))?;
     refusal.map_or(Ok(request), Err)
 }

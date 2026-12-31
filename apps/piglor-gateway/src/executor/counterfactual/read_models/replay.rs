@@ -61,6 +61,8 @@ pub(crate) struct ReplayViewV1 {
 pub(crate) struct LocatedReplayV1 {
     pub(crate) replay: StoredReplayV1,
     records: ReplayRecordsV1,
+    /// Whether the claim has its terminal marker.
+    marked: bool,
 }
 
 const fn read_error(error: ReplayInputErrorV1) -> CounterfactualReadErrorV1 {
@@ -111,10 +113,14 @@ pub(crate) fn locate_replay(
     marker
         .and_then(|marker| {
             (marker.is_none() || records.result.is_some())
-                .then_some(())
+                .then_some(marker.is_some())
                 .ok_or(CounterfactualReadErrorV1::Corrupt)
         })
-        .map(|()| LocatedReplayV1 { replay, records })
+        .map(|marked| LocatedReplayV1 {
+            replay,
+            records,
+            marked,
+        })
 }
 
 /// The served kebab-case text of a `VRR1` enum, which serializes in snake case.
@@ -160,20 +166,23 @@ pub(crate) fn read_replay(
     host: &mut ErasureExecutionHostV1,
     query: CounterfactualReadQueryV1,
 ) -> Result<ReplayViewV1, CounterfactualReadErrorV1> {
-    let LocatedReplayV1 { replay, records } = locate_replay(host, query)?;
+    let LocatedReplayV1 {
+        replay,
+        records,
+        marked,
+    } = locate_replay(host, query)?;
     let admitted_claim = records.content.replay_claim.as_str();
-    let ended = records.result.as_ref().map_or_else(
+    // A result without its marker is not reported: the run is not finished.
+    let result = records.result.as_ref().filter(|_| marked);
+    let ended = result.map_or_else(
         || Ok((admitted_claim.to_owned(), ReplayStateViewV1::Admitted)),
         |(record, _)| ended_state(record, admitted_claim),
     );
     mode_profile(host, replay.seq, replay.claim.mode_profile_digest)
         .and_then(|mode| ended.map(|ended| (mode, ended)))
         .map(|(mode, (replay_claim, state))| {
-            let generation = 1 + u64::from(records.result.is_some());
-            let digests = [records
-                .result
-                .as_ref()
-                .map(|(_, bytes)| *blake3::hash(bytes).as_bytes())];
+            let generation = 1 + u64::from(result.is_some());
+            let digests = [result.map(|(_, bytes)| *blake3::hash(bytes).as_bytes())];
             let provenance_digest = hashed_provenance(&ProvenanceV1 {
                 kind: PROVENANCE_KIND,
                 principal_id: replay.claim.principal_id,

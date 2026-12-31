@@ -22,9 +22,9 @@ use crate::executor::counterfactual::{
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
     records::{
-        ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EnsembleContentV1, EnsembleRequestV1,
-        EventRefV1, ForkContentV1, ForkRequestV1, InterventionRequestV1, ParentCutV1,
-        RequestedClaimV1,
+        ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EnsembleContentV1,
+        EnsemblePlanRecordV1, EnsembleRequestV1, EventRefV1, ForkContentV1, ForkRequestV1,
+        InterventionRequestV1, ParentCutV1, RequestedClaimV1,
     },
     timelines::actor_results_root,
 };
@@ -541,17 +541,20 @@ fn every_content_failure_has_its_answer() {
 fn an_ensemble_member_has_its_own_plan_digest() {
     let fork = StoredContentV1::Fork(content([1; 32]));
     assert_eq!(stored_plan_digest(&fork, 0), Some([1; 32]));
+    let forkless = EnsembleRequestV1 {
+        preview_id: request().preview_id,
+        parent_cut: request().parent_cut,
+        horizon_ticks: 10,
+        profile_id: request().profile_id,
+        forks: Vec::new(),
+        measures: Vec::new(),
+    };
+    let plan = EnsemblePlanRecordV1::launch(&forkless, [0; 32], &[[1; 32], [2; 32]]);
     let ensemble = StoredContentV1::Ensemble(EnsembleContentV1 {
-        request: EnsembleRequestV1 {
-            preview_id: request().preview_id,
-            parent_cut: request().parent_cut,
-            horizon_ticks: 10,
-            profile_id: request().profile_id,
-            forks: Vec::new(),
-        },
+        request: forkless,
         request_digest: [0; 32],
         ensemble_plan_digest: [0; 32],
-        plan_digests: vec![[1; 32], [2; 32]],
+        plan,
         consent_epoch: 42,
         consent_decision_digest: [0x77; 32],
         replay_claim: RequestedClaimV1::StructuralOnly,

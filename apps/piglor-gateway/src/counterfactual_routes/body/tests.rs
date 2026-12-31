@@ -111,6 +111,7 @@ fn an_ensemble_body_is_the_stored_request() {
             member(ConditionV1::Ordinary),
             member(ConditionV1::Adversarial),
         ],
+        measures: Vec::new(),
     });
     assert_eq!(ensemble_request(PREVIEW, &ensemble_body()), Ok(expected));
 }
@@ -215,6 +216,34 @@ fn a_measure_list_outside_the_contract_is_malformed() {
     }
 }
 
+const UNMEASURED: &str =
+    "only the position and linear velocity of a world.body.v1 entity are measured";
+
+#[test]
+fn the_position_and_linear_velocity_of_a_body_are_admitted_in_order() {
+    let fields = ["vel_lin_z", "pos_x"];
+    let list: Vec<Value> = fields.iter().map(|field| measure(field)).collect();
+    let body = with(ensemble_body(), "/measures", json!(list));
+    let Ok(CommitRequestV1::Ensemble(request)) = ensemble_request(PREVIEW, &body) else {
+        std::panic::resume_unwind(Box::new("expected an ensemble"));
+    };
+    let stored: Vec<_> = request
+        .measures
+        .iter()
+        .map(|measure| {
+            (
+                measure.state_schema_id.as_str(),
+                measure.entity_id,
+                measure.field.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        fields.map(|field| ("world.body.v1", id(TARGET), field))
+    );
+}
+
 #[test]
 fn what_no_run_does_yet_is_rejected() {
     let sixteen: Vec<Value> = (0..16)
@@ -235,7 +264,7 @@ fn what_no_run_does_yet_is_rejected() {
     let others = [
         (
             with(ensemble_body(), "/measures", json!(sixteen)),
-            "measures are not computed yet",
+            UNMEASURED,
         ),
         (
             with(ensemble_body(), "/conditions/0/interventions", json!([])),
@@ -259,7 +288,7 @@ fn what_no_run_does_yet_is_rejected() {
                     json!(format!("a:b-c_d.{}", "9".repeat(248)))
                 )]),
             ),
-            "measures are not computed yet",
+            UNMEASURED,
         ),
     ];
     for (body, detail) in replicated.into_iter().chain(others) {
@@ -331,6 +360,7 @@ fn one_condition_is_read_for_admission_to_refuse() {
             condition: ConditionV1::Adversarial,
             interventions: vec![intervention(None)],
         }],
+        measures: Vec::new(),
     });
     assert_eq!(ensemble_request(PREVIEW, &body), Ok(expected));
     // Its one member is still bounded.
@@ -420,7 +450,11 @@ fn a_request_that_does_not_fit_one_record_is_oversized() {
         item.rationale = Some("r".repeat(100));
     }
     let length = stored.to_bytes().map(|bytes| bytes.len());
-    assert_eq!(length.map(|len| ensemble_request_fits(len, 2)), Ok(false));
+    let plan = EnsemblePlanRecordV1::admission_len(&stored);
+    assert_eq!(
+        length.map(|len| ensemble_request_fits(len, plan)),
+        Ok(false)
+    );
     for explained in [first_refused, 2_048] {
         assert_eq!(
             ensemble_request(PREVIEW, &large(explained)),

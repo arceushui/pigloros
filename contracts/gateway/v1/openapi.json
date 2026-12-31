@@ -4229,7 +4229,7 @@
         "tags": [
           "ensemble"
         ],
-        "description": "Read an ensemble's result under the `ensemble.result.read` grant, in the read order of `getFork`: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). An ensemble that has no result yet is `404`; nothing produces a result yet, so every ensemble answers `404`.",
+        "description": "Read an ensemble's result under the `ensemble.result.read` grant, in the read order of `getFork`: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). An ensemble that has no result yet is `404`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/EnsembleId"
@@ -9180,7 +9180,7 @@
             "uniqueItems": true
           }
         },
-        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions, a non-empty `measures`, and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`. The room, target and cut rules of `CreateForkRequest` apply to every condition."
+        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`. The room, target and cut rules of `CreateForkRequest` apply to every condition."
       },
       "Ensemble": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",

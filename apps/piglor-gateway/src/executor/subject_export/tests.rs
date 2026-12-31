@@ -34,8 +34,10 @@ use super::*;
 use crate::host_timelines::actor_results_root;
 use crate::{
     executor::counterfactual::records::{
-        ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1, ForkProvenanceV1,
-        ForkRequestV1, InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1,
+        ConditionV1, CounterfactualClaimV1, EnsembleForkRequestV1, EnsemblePlanRecordV1,
+        EnsembleRequestV1, EnsembleResultRecordV1, FailureV1, ForkProvenanceV1, ForkRequestV1,
+        InterventionRequestV1, MeasuresOutcomeV1, MemberLabelsV1, MemberStateV1, ParentCutV1,
+        PeopleAfterCutV1, ReplayTierV1, RequestedClaimV1, ResultConditionV1, ResultMemberV1,
     },
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
@@ -3343,29 +3345,83 @@ fn fork_record() -> ForkContentV1 {
     }
 }
 
-fn ensemble_record() -> EnsembleContentV1 {
+fn ensemble_request() -> EnsembleRequestV1 {
     let member = |label: &str, condition| EnsembleForkRequestV1 {
         label: label.to_owned(),
         condition,
         interventions: record_interventions(),
     };
+    EnsembleRequestV1 {
+        preview_id: Ulid::from_bytes([6; 16]),
+        parent_cut: record_cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![
+            member("base", ConditionV1::Ordinary),
+            member("worst", ConditionV1::Adversarial),
+        ],
+        measures: Vec::new(),
+    }
+}
+
+fn ensemble_record() -> EnsembleContentV1 {
     EnsembleContentV1 {
-        request: EnsembleRequestV1 {
-            preview_id: Ulid::from_bytes([6; 16]),
-            parent_cut: record_cut(),
-            horizon_ticks: 10,
-            profile_id: "deterministic-local-v1".to_owned(),
-            forks: vec![
-                member("base", ConditionV1::Ordinary),
-                member("worst", ConditionV1::Adversarial),
-            ],
-        },
+        request: ensemble_request(),
         request_digest: [0x11; 32],
         ensemble_plan_digest: [0x44; 32],
-        plan_digests: vec![[0x22; 32], [0x55; 32]],
+        plan: plan_of([[0x22; 32], [0x55; 32]]),
         consent_epoch: 9,
         consent_decision_digest: [0x33; 32],
         replay_claim: RequestedClaimV1::Exact,
+    }
+}
+
+/// A plan record of two members with the plan digests `digests`.
+fn plan_of(digests: [[u8; 32]; 2]) -> EnsemblePlanRecordV1 {
+    EnsemblePlanRecordV1::launch(&ensemble_request(), [0x99; 32], &digests)
+}
+
+/// An Ensemble result whose completed member has the result digest `cfr1`.
+fn launch_result(cfr1: [u8; 32]) -> EnsembleResultRecordV1 {
+    let condition = |condition_index, label: &str| ResultConditionV1 {
+        condition_index,
+        label: label.to_owned(),
+        condition: ConditionV1::Ordinary,
+        common_random_numbers: true,
+        provider_change: None,
+        complete_members: 1,
+        excluded_members: 0,
+        exclusion_rate_differs_from_control: false,
+        mixed_models: false,
+        measures: Vec::new(),
+    };
+    let member = |ordinal| ResultMemberV1 {
+        ordinal,
+        condition_index: ordinal,
+        replicate_index: 0,
+        counterfactual_claim: CounterfactualClaimV1::ProfileRecomputation,
+        control_check: false,
+        state: MemberStateV1::Complete,
+        reached_tick: Some(10),
+        failure: None,
+        stop_reason: None,
+        cfr1_digest: Some(cfr1),
+        model_set: Vec::new(),
+        horizon_bound_ticks: None,
+        values: Vec::new(),
+    };
+    EnsembleResultRecordV1 {
+        claim_event_id: Ulid::from_bytes([3; 16]),
+        tier: ReplayTierV1::Strict,
+        control_check_recorded: false,
+        people_after_cut: PeopleAfterCutV1::Absent,
+        people_withheld: None,
+        control_check: None,
+        served_models: Vec::new(),
+        measures: Vec::new(),
+        measures_outcome: MeasuresOutcomeV1::Complete,
+        conditions: vec![condition(0, "base"), condition(1, "worst")],
+        members: vec![member(0), member(1)],
     }
 }
 
@@ -3384,6 +3440,8 @@ fn result_record() -> MemberResultV1 {
             retryable: false,
         }),
         fork_provenance: None,
+        labels: MemberLabelsV1::RECOMPUTED,
+        ensemble: None,
     }
 }
 
@@ -3808,7 +3866,7 @@ fn import_history<S: EventStore>(
     };
     let ensemble = EnsembleContentV1 {
         ensemble_plan_digest: ensemble_plan,
-        plan_digests: vec![plan, member_plan],
+        plan: plan_of([plan, member_plan]),
         consent_decision_digest: consent,
         ..ensemble_record()
     };
@@ -3842,6 +3900,11 @@ fn import_history<S: EventStore>(
             (claim_key, CONTENT_EVENT_TYPE, fork.to_payload().must()),
             (claim_key, CONTENT_EVENT_TYPE, ensemble.to_payload().must()),
             (claim_key, RESULT_EVENT_TYPE, completed.to_payload().must()),
+            (
+                claim_key,
+                ENSEMBLE_RESULT_EVENT_TYPE,
+                launch_result(cfr1).to_payload().must(),
+            ),
         ],
     );
     [cut, plan, member_plan, ensemble_plan, consent, suffix, cfr1]
@@ -3901,6 +3964,30 @@ fn withheld_events() -> [(EntityId, &'static str); 2] {
         (history_actor(), "retention.marker.v1"),
         (EntityId::from_ulid(Ulid(0x45)), "note"),
     ]
+}
+
+/// Whether a member of the export `export_id` that still reads holds the
+/// disclosed Ensemble result.
+fn exports_a_result(host: &mut ErasureExecutionHostV1, export_id: EventId) -> bool {
+    let actor = history_actor();
+    (0..3)
+        .filter_map(|index| member_bytes_of(host, actor, export_id, index).ok())
+        .any(|member| holds(&member, b"END1"))
+}
+
+#[test]
+fn an_erased_actor_root_exports_no_ensemble_result() {
+    let (mut host, _) = seeded_memory_host(|store| {
+        import_history(store, (history_actor(), "retention.marker.v1", vec![1]))
+    });
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let actor = history_actor();
+    let before = admitted_export(&mut host, actor, "k-1", EVERY_CLASS, &admission);
+    assert!(exports_a_result(&mut host, before.export_id));
+    host.freeze_timeline_for_test(export_results_root(actor));
+    assert!(!exports_a_result(&mut host, before.export_id));
+    let after = admitted_export(&mut host, actor, "k-2", EVERY_CLASS, &admission);
+    assert!(!exports_a_result(&mut host, after.export_id));
 }
 
 #[test]
