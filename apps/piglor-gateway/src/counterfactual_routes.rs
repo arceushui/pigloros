@@ -339,8 +339,6 @@ fn decide_consent(
     Ok((refs, consents.head().as_u64()))
 }
 
-/// What a recorded refusal answers: a known person is a property of the
-/// request, not a denial of the caller.
 /// The answer to a measure read that failed: an erased parent is answered as
 /// the admission checks before it answer one.
 fn measure_read_refusal(error: GatewayError) -> CounterfactualErrorV1 {
@@ -350,6 +348,8 @@ fn measure_read_refusal(error: GatewayError) -> CounterfactualErrorV1 {
     }
 }
 
+/// What a recorded refusal answers: a known person is a property of the
+/// request, not a denial of the caller.
 fn refused_answer(refusal: ConsentRefusalV1, recorded: GatewayError) -> CounterfactualErrorV1 {
     match recorded {
         GatewayError::AuthorizationDenied(_) if refusal == ConsentRefusalV1::KnownPerson => {

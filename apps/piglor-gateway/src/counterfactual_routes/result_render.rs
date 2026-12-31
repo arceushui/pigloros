@@ -11,6 +11,7 @@ use crate::{
     executor::counterfactual::records::{
         ConditionMeasureV1, ControlCheckV1, DistributionV1, EnsembleResultRecordV1, ExcludedV1,
         MeasureValueV1, MeasuresOutcomeV1, PairedV1, ResultConditionV1, ResultMemberV1, StatsV1,
+        StopReasonV1,
     },
 };
 
@@ -154,7 +155,7 @@ fn member_json(served: &[String], member: &ResultMemberV1) -> Value {
         "state": member.state.as_str(),
         "reached_tick": member.reached_tick,
         "failure": failure_json(member.failure.as_ref()),
-        "stop_reason": member.stop_reason.map(|reason| reason.as_str()),
+        "stop_reason": member.stop_reason.map(StopReasonV1::as_str),
         "served_models": models_json(served, &member.model_set),
         "horizon_bound_ticks": member.horizon_bound_ticks,
     })
