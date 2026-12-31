@@ -474,7 +474,10 @@ fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> T
         view.count_export_requests(TimelineId::new(), 1).map(drop),
     ];
     for claim in claims {
-        assert!(matches!(claim, Err(CoreError::ErasureContainmentUnavailable)));
+        assert!(matches!(
+            claim,
+            Err(CoreError::ErasureContainmentUnavailable)
+        ));
     }
     let quarantined = authority();
     quarantined.quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);

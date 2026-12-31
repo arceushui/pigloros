@@ -916,7 +916,10 @@ fn no_volume_at_all_is_not_a_complete_series() -> TestResult {
     let report = verify_saved_subject_export_series(&[], &[trusted()?])?;
     assert_eq!(report.gap, Some(SubjectExportSeriesGap::Volume(1)));
     assert_eq!(report.verdict(), SubjectExportSeriesVerdict::NotComplete);
-    assert_eq!(report.summary(), "volume 1 is missing\nseries: not complete");
+    assert_eq!(
+        report.summary(),
+        "volume 1 is missing\nseries: not complete"
+    );
     Ok(())
 }
 

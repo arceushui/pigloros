@@ -376,10 +376,9 @@ impl Row {
     /// The Timeline and first local sequence of the source key of a part.
     fn part(&self) -> Option<([u8; 16], u64)> {
         match (self.0, self.1.as_array()?.as_slice()) {
-            (EVENTS_CLASS | ENSEMBLE_CLASS, [id, first]) => Some((
-                fixed(id)?,
-                unsigned(first).filter(|first| *first != 0)?,
-            )),
+            (EVENTS_CLASS | ENSEMBLE_CLASS, [id, first]) => {
+                Some((fixed(id)?, unsigned(first).filter(|first| *first != 0)?))
+            }
             _ => None,
         }
     }

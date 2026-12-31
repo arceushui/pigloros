@@ -75,13 +75,16 @@ impl Timeline {
 
     /// Whether the saved rows hold every local sequence from 1 to `rows`.
     pub(super) fn covers(&self, rows: u64) -> bool {
-        let next = self.ranges.iter().fold(1, |next, &(first, end)| {
-            if first <= next {
-                next.max(end)
-            } else {
-                next
-            }
-        });
+        let next = self.ranges.iter().fold(
+            1,
+            |next, &(first, end)| {
+                if first <= next {
+                    next.max(end)
+                } else {
+                    next
+                }
+            },
+        );
         next > rows
     }
 }
@@ -114,8 +117,7 @@ impl Volume {
             .flatten()
             .ok_or(SubjectExportCheckError::MemberUnreadable(0))?;
         check_signature(&signature, &manifest_bytes, trusted)?;
-        let manifest =
-            Manifest::read(&manifest_bytes).ok_or(SubjectExportCheckError::Manifest)?;
+        let manifest = Manifest::read(&manifest_bytes).ok_or(SubjectExportCheckError::Manifest)?;
         Self::load(&members, manifest)
     }
 
