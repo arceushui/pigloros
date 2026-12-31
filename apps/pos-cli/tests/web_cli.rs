@@ -64,6 +64,8 @@ fn check_names_the_release_the_digest_and_each_missing_grant() -> TestResult {
                    missing permission export.create\n\
                    missing permission export.read\n\
                    missing permission export.member.read\n\
+                   missing permission replay.create\n\
+                   missing permission replay.read\n\
                    missing permission consent.revoke\n\
                    missing permission erasure.request\n\
                    missing permission erasure.read\n\

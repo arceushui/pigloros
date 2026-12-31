@@ -713,6 +713,9 @@ async fn refused_canaries(app: &Router) -> TestResult {
     );
     let (status, _) = post(app, "/v1/option-specs", "canary-duplicate-key", &duplicate).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let replay = json!({"canary-replay-member": "canary-replay-value"});
+    let (status, _) = post(app, "/v1/replays", "canary-replay-key", &replay).await?;
+    assert!(status.is_client_error());
     let truncated = "{\"name\":\"canary-broken-json".to_owned();
     let (status, _) = send(app, ("POST", "/v1/timelines"), &[], truncated).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);

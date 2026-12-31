@@ -8,7 +8,7 @@ import sys
 
 from . import compare as comparing
 from . import export, golden, shapes, transport
-from .api import Client, OPERATIONS, ProblemError
+from .api import Client, OPERATIONS, ProblemError, replay_id
 from .errors import (ClientError, UsageError, safe_text, EXIT_OK, EXIT_INTERNAL, EXIT_UNFINISHED)
 from .pending import Pending
 from .report import Output, exit_for, ADVERSARIAL_LABEL
@@ -49,6 +49,12 @@ def positive(text):
     if value < 1:
         raise ValueError
     return value
+
+
+def digest(text):
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise ValueError
+    return text
 
 
 def revision_ref(text):
@@ -165,7 +171,11 @@ def post(context, args, name, body, params=None, simulated=False, notes=()):
     notes = list(notes)
     if result.status == 202:
         notes.append("Admitted, not committed: poll the resource for the outcome.")
-    context.out.emit(name, result.data, simulated=simulated, notes=notes, status=result.status)
+    extra = {}
+    if name == "createReplay":
+        extra["replay_id"] = replay_id(result.data)
+        notes.append("Read the outcome with: replay get %s --wait" % extra["replay_id"])
+    context.out.emit(name, result.data, simulated=simulated, notes=notes, status=result.status, **extra)
     return EXIT_OK
 
 
@@ -368,6 +378,26 @@ def cmd_fork_create(c, a):
 FINISHED = ("complete", "incomplete", "failed", "degraded")
 
 
+def cmd_replay_create(c, a):
+    flags = (a.export, a.timeline, a.manifest_digest)
+    if a.file:
+        if any(flags):
+            raise UsageError("--file excludes --export, --timeline and --manifest-digest")
+        body = read_body(c, a.file, "CreateReplayRequest")
+    else:
+        if None in flags:
+            raise UsageError("give --file, or all of --export --timeline --manifest-digest")
+        body = check_request("CreateReplayRequest", {
+            "export_id": a.export, "expected_manifest_digest": a.manifest_digest, "timeline_id": a.timeline,
+            "reproducibility_class": a.reproducibility_class, "profile_id": a.profile,
+            "minimum_replay_claim": a.minimum_claim})
+    return post(c, a, "createReplay", body, simulated=True)
+
+
+def cmd_replay_get(c, a):
+    return poll(c, a, "getReplay", {"replay_id": a.id}, a.id, ("complete", "failed", "degraded"))
+
+
 def cmd_fork_get(c, a):
     return poll(c, a, "getFork", {"fork_id": a.id}, a.id, FINISHED)
 
@@ -490,8 +520,10 @@ def cmd_pending_retry(c, a):
     entry = find_pending(c, a.pending_key)
     c.client.actor = entry["actor"] or None
     result = c.client.resend(entry)
+    extra = {"replay_id": replay_id(result.data)} if entry["op"] == "createReplay" else {}
     c.out.emit(entry["op"], result.data, status=result.status,
-               simulated=entry["path"].startswith("/v1/decision-previews") or entry["op"] == "submitAction")
+               simulated=entry["path"].startswith("/v1/decision-previews")
+               or entry["op"] in ("submitAction", "createReplay"), **extra)
     return EXIT_OK
 
 
@@ -657,12 +689,20 @@ def build_parser():
     add("--ordinary", type=ulid, required=True)
     add("--adversarial", type=ulid, required=True)
 
-    s = group("replay", "Replays (draft, not served)")
-    add = command(s, "create", not_served, "request a Replay (not served)")
-    add.__self__.set_defaults(draft="createReplay")
-    add = command(s, "get", not_served, "read a Replay (not served)")
+    s = group("replay", "Replays of an exported Timeline (simulated)")
+    add = command(s, "create", cmd_replay_create, "request a Replay", keyed=True)
+    add("--file", help="a CreateReplayRequest, or -")
+    add("--export", type=ulid)
+    add("--timeline", type=ulid, help="one of your Timelines that the export holds")
+    add("--manifest-digest", type=digest, help="repro_manifest.digest from 'export get'")
+    accepted = shapes.SCHEMAS["CreateReplayRequest"]["properties"]["minimum_replay_claim"]["enum"]
+    add("--minimum-claim", default="exact", choices=accepted, help="the weakest claim you accept (default exact)")
+    add("--class", dest="reproducibility_class", default="recorded-replay",
+        choices=["recorded-replay", "profile-recomputation", "cross-profile-conformance"])
+    add("--profile", default="replay-v1")
+    add = command(s, "get", cmd_replay_get, "read a Replay")
     add("id", type=ulid)
-    add.__self__.set_defaults(draft="getReplay")
+    waiting(add)
 
     s = group("export", "export of your own data")
     add = command(s, "create", cmd_export_create, "request an export", keyed=True)

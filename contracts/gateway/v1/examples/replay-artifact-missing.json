@@ -1,0 +1,32 @@
+{
+  "name": "replay-artifact-missing",
+  "operation_id": "createReplay",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-13",
+      "content-type": "application/json"
+    },
+    "body": {
+      "export_id": "01JC0GATEWAYW90EXP0RT00001",
+      "expected_manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
+      "timeline_id": "01JC0GATEWAYF1XTVRET1ME000",
+      "reproducibility_class": "recorded-replay",
+      "profile_id": "replay-v1",
+      "minimum_replay_claim": "exact"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 409,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:artifact-missing",
+      "title": "Artifact missing",
+      "status": 409,
+      "detail": "the export holds no Replay record for this Timeline",
+      "instance": "/v1/replays",
+      "code": "artifact-missing",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

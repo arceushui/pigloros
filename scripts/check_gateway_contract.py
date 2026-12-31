@@ -888,13 +888,18 @@ def result_errors(example: dict) -> list[str]:
     return errors
 
 
-# The member list of each resource that has a `generation`; a Fork is its own member.
-RESOURCE_MEMBER_LISTS = {"getFork": None, "getEnsemble": "forks", "getEnsembleResult": "members"}
+# The member list of each resource that has a `generation`; a Fork and a Replay are their own.
+RESOURCE_MEMBER_LISTS = {
+    "getFork": None,
+    "getEnsemble": "forks",
+    "getEnsembleResult": "members",
+    "getReplay": None,
+}
 ENDED_STATES = ("complete", "incomplete", "failed", "degraded")
 
 
 def generation_errors(example: dict) -> list[str]:
-    """`generation` of a Fork, an ensemble and its result is 1 plus its ended members."""
+    """`generation` of a Fork, an ensemble, its result and a Replay is 1 plus its ended members."""
     operation_id = example["operation_id"]
     response = example["response"]
     if operation_id not in RESOURCE_MEMBER_LISTS or response["status"] != 200:

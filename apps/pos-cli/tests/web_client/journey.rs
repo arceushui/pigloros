@@ -5,7 +5,7 @@
 use std::{fs, path::Path, thread, time::Duration};
 
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{cdp::Browser, committed_client, in_air_gapped_namespace, Host, TestResult, Web};
 
@@ -189,6 +189,11 @@ fn assert_only_served_operations(seen: &[String]) -> TestResult {
 /// Whether the contract has `request` as an operation the Gateway serves. A draft one is not.
 fn is_served(request: &str) -> TestResult<bool> {
     let document: Value = serde_json::from_slice(&fs::read(format!("{CONTRACT}/openapi.json"))?)?;
+    serves(&document, request)
+}
+
+/// Whether the contract document `document` marks `request` as served.
+fn serves(document: &Value, request: &str) -> TestResult<bool> {
     let paths = document["paths"]
         .as_object()
         .ok_or("the contract's paths")?;
@@ -202,10 +207,15 @@ fn is_served(request: &str) -> TestResult<bool> {
 }
 
 #[test]
-fn a_draft_operation_is_not_a_served_one() -> TestResult {
+fn only_a_served_operation_of_the_contract_counts_as_served() -> TestResult {
     assert!(is_served("GET /v1/session")?);
-    assert!(!is_served("POST /v1/replays")?);
-    assert!(!is_served("GET /v1/replays/any")?);
+    assert!(!is_served("DELETE /v1/session")?);
+    assert!(!is_served("GET /v1/not-in-the-contract")?);
+    // The contract has no draft operation now, so one is made up here.
+    let document = json!({"paths": {"/v1/things/{id}": {
+        "get": {"x-pigloros-status": "draft"},
+    }}});
+    assert!(!serves(&document, "GET /v1/things/any")?);
     Ok(())
 }
 
