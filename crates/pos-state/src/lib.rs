@@ -558,6 +558,46 @@ impl ProjectionRegistry {
         self.record_applied_ancestry(refolded, timeline, ancestry)
     }
 
+    /// Keep the State folded from `timeline` after the inventory generation
+    /// was replaced.
+    ///
+    /// The State moves to the installed generation only inside the `Snapshot`
+    /// fence of `timeline` and of every scope in `ancestry`: exactly when
+    /// [`Self::refold_events`] of the same Events would be permitted there,
+    /// which would build the same State again. `ancestry` stays bound for
+    /// later reads of this Timeline.
+    ///
+    /// # Errors
+    /// Returns a closed source error, leaving the registry as it was, for
+    /// State of another Timeline, an invalid ancestry, or when the Timeline or
+    /// any contributing scope denies.
+    pub fn carry_into_current_generation(
+        &mut self,
+        timeline: TimelineId,
+        ancestry: &[TimelineMeta],
+    ) -> Result<(), AuthorityErrorV1> {
+        let gate = self
+            .erasure_gate
+            .as_ref()
+            .filter(|_| self.source_matches_timeline(timeline))
+            .map(Arc::clone)
+            .ok_or(AuthorityErrorV1::SourceUnavailable)?;
+        let mut carried = false;
+        let mut carry = || {
+            self.source = ProjectionSourceV1::bound(timeline, gate.inventory_generation().ok());
+            carried = true;
+        };
+        pos_core::with_fork_ancestry_fence(
+            &*gate,
+            timeline,
+            ancestry,
+            ErasureProtectedOperationV1::Snapshot,
+            &mut carry,
+        )
+        .map_err(|_| AuthorityErrorV1::SourceUnavailable)?;
+        self.record_applied_ancestry(carried, timeline, ancestry)
+    }
+
     /// Rebind a restored parent projection only after its child Fork has been
     /// committed and installed by the host. The child containment proof is
     /// checked before the inherited state can be exposed under that identity.
@@ -2139,6 +2179,68 @@ mod tests {
             ),
             Err(AuthorityErrorV1::SourceUnavailable)
         );
+    }
+
+    #[test]
+    fn carried_state_moves_to_the_installed_generation_inside_the_ancestry_fence() {
+        let parent = TimelineId::new();
+        let child = TimelineId::new();
+        let ancestry = [
+            TimelineMeta {
+                id: child,
+                ..TimelineMeta::forked_from(parent, Seq::ZERO, "child")
+            },
+            TimelineMeta {
+                id: parent,
+                ..TimelineMeta::root("parent")
+            },
+        ];
+        let entity = EntityId::new();
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        let mut registry = ProjectionRegistry::new().with_erasure_gate(gate.clone());
+        registry.register("events", Box::new(EntityStateProjection));
+        registry.apply_event(child, &make_event(entity));
+        // The inventory these Events were folded under has been replaced.
+        let replaced = Some(ErasureReferenceV1::from_digest([9; 32]));
+        registry.source = ProjectionSourceV1::bound(child, replaced);
+        assert!(registry.state_snapshot(child).is_err());
+
+        for (timeline, scopes) in [(parent, &ancestry[1..]), (child, &ancestry[..0])] {
+            assert_eq!(
+                registry.carry_into_current_generation(timeline, scopes),
+                Err(AuthorityErrorV1::SourceUnavailable)
+            );
+        }
+        test_ok(registry.carry_into_current_generation(child, &ancestry));
+        let count = test_ok(registry.state_for_reducer(child, "events", &entity))
+            .and_then(|state| state.get("event_count").and_then(serde_json::Value::as_u64));
+        assert_eq!(count, Some(1));
+
+        registry.source = ProjectionSourceV1::bound(child, replaced);
+        gate.block_timeline(parent);
+        assert_eq!(
+            registry.carry_into_current_generation(child, &ancestry),
+            Err(AuthorityErrorV1::SourceUnavailable)
+        );
+        assert_eq!(registry.source.generation(), replaced);
+    }
+
+    #[test]
+    fn nothing_is_carried_without_one_source_and_a_gate_that_runs() {
+        let timeline = TimelineId::new();
+        let ancestry = root_ancestry(timeline);
+        let mut mixed = open_projection_registry();
+        mixed.apply_event(timeline, &make_event(EntityId::new()));
+        mixed.apply_event(TimelineId::new(), &make_event(EntityId::new()));
+        let ungated = open_projection_registry().without_erasure_gate();
+        let idle = ProjectionRegistry::new()
+            .with_erasure_gate(Arc::new(pos_core::NonInvokingErasureGateForTest));
+        for mut registry in [mixed, ungated, idle] {
+            assert_eq!(
+                registry.carry_into_current_generation(timeline, &ancestry),
+                Err(AuthorityErrorV1::SourceUnavailable)
+            );
+        }
     }
 
     #[test]

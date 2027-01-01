@@ -6,7 +6,7 @@
 //! evidence lives in each Timeline's state, so a staged Timeline copy carries
 //! its evidence and a discarded copy discards it with its Events.
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use pos_core::{
     commit_epoch_for_append_v1, error::CoreError, AuthorityPersistenceStateV1,
@@ -223,6 +223,24 @@ impl GatewayModeBindingPortV1 for MemoryStore {
             .timelines
             .get(&timeline)
             .and_then(|state| commit_epoch_in_state(state, local_seq.as_u64())))
+    }
+
+    fn load_commit_epochs(
+        &self,
+        timeline: TimelineId,
+        first: Seq,
+        last: Seq,
+    ) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1> {
+        Ok(self
+            .timelines
+            .get(&timeline)
+            .into_iter()
+            .flat_map(|state| &state.commit_epochs)
+            .filter(|range| {
+                range.first_local_seq <= last.as_u64() && range.last_local_seq >= first.as_u64()
+            })
+            .map(|range| range.epoch)
+            .collect())
     }
 }
 

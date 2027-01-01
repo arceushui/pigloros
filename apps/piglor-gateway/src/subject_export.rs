@@ -9,9 +9,12 @@
 //! the stored consent re-check of a member read (P4), both with ADN1 denial
 //! evidence, the export seal of a new export, the signature of a served
 //! manifest, the store-wide single-flight build slot
-//! (`export_builds_in_flight`) and the typed outcomes. Each store step runs as
-//! one command on the store worker ([`crate::executor::subject_export`]), and
-//! the per-minute quota is checked and counted inside the commit command.
+//! (`export_builds_in_flight`) and the typed outcomes. A request builds its
+//! export in short commands on the store worker
+//! ([`crate::executor::subject_export`]): a pin step, build steps and a final
+//! step. The permit of its decision is held across the pin step and, decided
+//! again, across the final step; the per-minute quota is counted inside the
+//! final command of an admission.
 //!
 //! Nothing here names an HTTP type: the routes, the problem mapping and the
 //! rendering are slice S3.
@@ -38,14 +41,15 @@ use pos_runtime::{
 use crate::{
     authorization::{GatewayConsentV1, PendingAuthorityDenial},
     executor::subject_export::{
-        build_subject_export_member, commit_subject_export, lookup_subject_export,
-        lookup_subject_export_member, read_subject_export_page, sign_export_page, AdmittedExportV1,
-        ExportAdmissionV1, ExportCommitV1, ExportExcludedV1, ExportLimitsV1, ExportMemberReadV1,
-        ExportPageReadV1, ExportQuotaV1,
+        finish_export_member, finish_export_page, finish_new_export, lookup_subject_export,
+        lookup_subject_export_member, pin_export_member, pin_export_page, pin_new_export,
+        sign_export_page, AdmittedExportV1, ExportAdmissionV1, ExportBuildV1, ExportCommitV1,
+        ExportExcludedV1, ExportLimitsV1, ExportMemberReadV1, ExportPageReadV1, ExportPinV1,
+        ExportQuotaV1,
     },
     export_signer::ExportSignerV1,
     Gateway, GatewayAuthorization, GatewayAuthorizationRequest, GatewayError,
-    GatewayOperationPermitV1,
+    GatewayOperationPermitV1, GatewayOperationV1,
 };
 
 pub mod route;
@@ -194,6 +198,9 @@ pub(crate) struct SubjectExportsV1 {
     building: Arc<AtomicBool>,
     /// The export signing key of this serve, set by `Gateway::with_export_signer`.
     pub(crate) signer: Option<Arc<ExportSignerV1>>,
+    /// Runs at each pause between two commands of a build.
+    #[cfg(test)]
+    between_steps: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for SubjectExportsV1 {
@@ -203,6 +210,8 @@ impl Default for SubjectExportsV1 {
             quota: Arc::default(),
             building: Arc::default(),
             signer: None,
+            #[cfg(test)]
+            between_steps: None,
         }
     }
 }
@@ -276,14 +285,17 @@ impl Gateway {
     /// This is ADR-142 section 7 from step 4 on; the route answers steps 1
     /// to 3. The consent check comes first, then a read-only claim lookup:
     /// an exact retry is answered from its stored `EXQ2` without a build
-    /// slot. A fresh request takes the store-wide build slot and runs the
-    /// commit command. The permit is held until the last store command
-    /// settles and released before any denial is recorded.
+    /// slot. A fresh request takes the store-wide build slot, pins its cut,
+    /// releases the permit and builds its members in steps. The decision and
+    /// the consent are taken again for the final command, which appends the
+    /// claim; the claim records that consent. The permit is released before
+    /// any denial is recorded.
     ///
     /// # Errors
-    /// A recorded consent denial (`403`); [`SubjectExportFailureV1::BuildBusy`]
+    /// A recorded denial (`403`); [`SubjectExportFailureV1::BuildBusy`]
     /// while another build runs; the refusals of section 7 as their
-    /// [`SubjectExportFailureV1`] variants; and
+    /// [`SubjectExportFailureV1`] variants; the retryable store failure for
+    /// an item of the export that changed during the build; and
     /// [`GatewayError::AuthorizationUnavailable`] for a permit without a
     /// decision.
     pub async fn admit_subject_export(
@@ -292,12 +304,23 @@ impl Gateway {
         idempotency_key: &str,
         include: ExportIncludeV1,
     ) -> Result<SubjectExportReceiptV1, SubjectExportFailureV1> {
+        let abandoned = AtomicBool::new(false);
+        self.admit_subject_export_unless(permit, idempotency_key, include, &abandoned)
+            .await
+    }
+
+    /// [`Self::admit_subject_export`] for a request whose build ends once
+    /// `abandoned` is set.
+    pub(crate) async fn admit_subject_export_unless(
+        &self,
+        permit: GatewayOperationPermitV1,
+        idempotency_key: &str,
+        include: ExportIncludeV1,
+        abandoned: &AtomicBool,
+    ) -> Result<SubjectExportReceiptV1, SubjectExportFailureV1> {
         let (principal_id, actor) = export_acting(&permit)?;
-        let consent = self.export_create_consent(&permit, actor);
-        let (consent_ref, consent_digest) = match consent {
-            Ok(consent) => consent,
-            Err(refusal) => return Err(self.subject_export_denial(permit, refusal).await),
-        };
+        let (permit, (consent_ref, consent_digest)) =
+            self.export_create_permit(permit, actor).await?;
         let commit = ExportCommitV1 {
             principal_id,
             actor,
@@ -306,16 +329,17 @@ impl Gateway {
             consent_ref,
             consent_digest,
         };
-        let admitted = self.admit_export_commit(commit).await;
-        drop(permit);
-        admitted.map(|admitted| export_receipt(&admitted, idempotency_key))
+        self.admit_export_commit(permit, commit, abandoned)
+            .await
+            .map(|admitted| export_receipt(&admitted, idempotency_key))
     }
 
     /// Read one page of the export `export_id` under its decision's `permit`.
     ///
-    /// This is ADR-142 section 8 from step 4 on: the build slot, then one
-    /// store command that finds the claim, checks the cursor and rebuilds
-    /// every member. The operation is consent-exempt (D7).
+    /// A read takes the build slot, then a pin step
+    /// that finds the claim and checks the cursor, the build of every member
+    /// in steps, then the decision again for the final command, which makes
+    /// the page. The operation is consent-exempt.
     ///
     /// # Errors
     /// [`SubjectExportFailureV1::BuildBusy`] while another build runs; the
@@ -328,6 +352,20 @@ impl Gateway {
         export_id: EventId,
         cursor: Option<SubjectExportCursorV1>,
     ) -> Result<SubjectExportPageV1, SubjectExportFailureV1> {
+        let abandoned = AtomicBool::new(false);
+        self.read_subject_export_unless(permit, export_id, cursor, &abandoned)
+            .await
+    }
+
+    /// [`Self::read_subject_export`] for a request whose build ends once
+    /// `abandoned` is set.
+    pub(crate) async fn read_subject_export_unless(
+        &self,
+        permit: GatewayOperationPermitV1,
+        export_id: EventId,
+        cursor: Option<SubjectExportCursorV1>,
+        abandoned: &AtomicBool,
+    ) -> Result<SubjectExportPageV1, SubjectExportFailureV1> {
         let (principal_id, actor) = export_acting(&permit)?;
         let slot = self.export_build_slot()?;
         let read = ExportPageReadV1 {
@@ -337,10 +375,23 @@ impl Gateway {
             cursor,
         };
         let limits = self.subject_exports.limits;
+        let (stored, build) = self
+            .export_command(move |host| pin_export_page(host, &read, &limits, Instant::now()))
+            .await?;
+        drop(permit);
+        let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
+            !abandoned.load(Ordering::Acquire)
+        };
+        let build = self.built_export(build, &wanted).await?;
+        let permit = self
+            .authorize_operation(GatewayOperationV1::READ_EXPORT, Some(actor), None, None)
+            .await?;
         let signer = self.subject_exports.signer.clone();
         let page = self
             .export_command(move |host| {
-                read_subject_export_page(host, &read, &limits, Instant::now())
+                finish_export_page(host, &read, &stored, build)
                     .and_then(|page| sign_export_page(host, page, signer.as_deref()))
             })
             .await;
@@ -353,11 +404,12 @@ impl Gateway {
     ///
     /// This is ADR-142 section 9 from step 3 on: a read-only lookup, the
     /// stored consent re-check (before any build slot is held), the build
-    /// slot, then one store command that builds that member only.
+    /// slot, a pin step, the build of that member in steps, then the decision
+    /// and the consent again for the final command.
     ///
     /// # Errors
     /// [`SubjectExportFailureV1::NotFound`] for no claim, another caller's or
-    /// an index past the export; a recorded consent denial (`403`);
+    /// an index past the export; a recorded denial (`403`);
     /// [`SubjectExportFailureV1::BuildBusy`];
     /// [`SubjectExportFailureV1::MemberDeleted`] for a member without
     /// evidence; the internal-failure arm and the store failures.
@@ -366,6 +418,20 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         export_id: EventId,
         index: u64,
+    ) -> Result<Vec<u8>, SubjectExportFailureV1> {
+        let abandoned = AtomicBool::new(false);
+        self.read_subject_export_member_unless(permit, export_id, index, &abandoned)
+            .await
+    }
+
+    /// [`Self::read_subject_export_member`] for a request whose build ends
+    /// once `abandoned` is set.
+    pub(crate) async fn read_subject_export_member_unless(
+        &self,
+        permit: GatewayOperationPermitV1,
+        export_id: EventId,
+        index: u64,
+        abandoned: &AtomicBool,
     ) -> Result<Vec<u8>, SubjectExportFailureV1> {
         let (principal_id, actor) = export_acting(&permit)?;
         let read = ExportMemberReadV1 {
@@ -380,20 +446,44 @@ impl Gateway {
         let permit = self.export_member_consent(permit, consent_ref).await?;
         let slot = self.export_build_slot()?;
         let limits = self.subject_exports.limits;
+        let (stored, build) = self
+            .export_command(move |host| pin_export_member(host, &read, &limits, Instant::now()))
+            .await?;
+        drop(permit);
+        let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
+            !abandoned.load(Ordering::Acquire)
+                && self.standing_consent(actor, consent_ref).is_some()
+        };
+        let build = Box::pin(self.store.run_export_build(build, &wanted)).await?;
+        // The member's bytes are held from here to the final command.
+        #[cfg(test)]
+        self.pause_between_steps();
+        let permit = self
+            .authorize_operation(
+                GatewayOperationV1::READ_EXPORT_MEMBER,
+                Some(actor),
+                None,
+                None,
+            )
+            .await?;
+        let permit = self.export_member_consent(permit, consent_ref).await?;
+        let build = build.ok_or_else(export_ended)?;
         let bytes = self
-            .export_command(move |host| {
-                build_subject_export_member(host, &read, &limits, Instant::now())
-            })
+            .export_command(move |host| finish_export_member(host, &stored, read.index, build))
             .await;
         drop(slot);
         drop(permit);
         bytes
     }
 
-    /// The exact retry of step 5, or steps 6 and 7 of a fresh request.
+    /// The exact retry of step 5, or the build of a fresh request.
     async fn admit_export_commit(
         &self,
+        permit: GatewayOperationPermitV1,
         commit: ExportCommitV1,
+        abandoned: &AtomicBool,
     ) -> Result<AdmittedExportV1, SubjectExportFailureV1> {
         let found = self
             .export_command(move |host| lookup_subject_export(host, &commit))
@@ -401,9 +491,20 @@ impl Gateway {
         if let Some(admitted) = found {
             return Ok(admitted);
         }
+        Box::pin(self.build_export_commit(permit, commit, abandoned)).await
+    }
+
+    /// Under the build slot: pin the cut, build it in steps and, under the
+    /// decision taken again, commit the claim.
+    async fn build_export_commit(
+        &self,
+        permit: GatewayOperationPermitV1,
+        commit: ExportCommitV1,
+        abandoned: &AtomicBool,
+    ) -> Result<AdmittedExportV1, SubjectExportFailureV1> {
         let slot = self.export_build_slot()?;
         let release = self.export_release().await;
-        let admission = ExportAdmissionV1 {
+        let admission = Arc::new(ExportAdmissionV1 {
             limits: self.subject_exports.limits,
             quota: Arc::clone(&self.subject_exports.quota),
             excluded: ExportExcludedV1 {
@@ -412,13 +513,80 @@ impl Gateway {
                 counterfactual: self.counterfactual_timelines(),
             },
             release,
+        });
+        let pinning = Arc::clone(&admission);
+        let pinned = self
+            .export_command(move |host| pin_new_export(host, &commit, &pinning, Instant::now()))
+            .await?;
+        let new = match pinned {
+            ExportPinV1::Retried(admitted) => return Ok(admitted),
+            ExportPinV1::Build(new) => *new,
         };
+        drop(permit);
+        let wanted = || {
+            #[cfg(test)]
+            self.pause_between_steps();
+            !abandoned.load(Ordering::Acquire)
+                && self
+                    .standing_consent(commit.actor, commit.consent_ref)
+                    .is_some_and(|consent| consent.export_permitted())
+        };
+        let new = Box::pin(self.store.build_new_export(new, &wanted)).await?;
+        let (permit, checked) = self
+            .export_create_permit(
+                self.authorize_operation(
+                    GatewayOperationV1::CREATE_EXPORT,
+                    Some(commit.actor),
+                    None,
+                    None,
+                )
+                .await?,
+                commit.actor,
+            )
+            .await?;
+        let new = new.ok_or_else(export_ended)?;
+        let commit = commit.under(checked);
         let committing = self.export_command(move |host| {
-            commit_subject_export(host, &commit, &admission, Instant::now())
+            finish_new_export(host, &commit, &admission, new, Instant::now())
         });
         let admitted = self.telemetry.commit(committing).await;
         drop(slot);
+        drop(permit);
         admitted
+    }
+
+    /// The member work of a read; a build that is no longer wanted ends.
+    async fn built_export(
+        &self,
+        build: ExportBuildV1,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ExportBuildV1, SubjectExportFailureV1> {
+        Box::pin(self.store.run_export_build(build, wanted))
+            .await
+            .and_then(|build| build.ok_or_else(export_ended))
+    }
+
+    /// The consent `consent_ref` of `actor`, while the pinned consents hold
+    /// it unrevoked. It reads memory only.
+    fn standing_consent(&self, actor: EntityId, consent_ref: EventId) -> Option<GatewayConsentV1> {
+        self.authorization
+            .as_deref()
+            .and_then(GatewayAuthorization::principal_consents)
+            .and_then(|(consents, _)| consents.named_for(actor, consent_ref))
+            .filter(|consent| consent.revocation().is_none())
+    }
+
+    /// `permit` again with the consent `export.create` was decided under;
+    /// otherwise the permit is released and the denial recorded and returned.
+    async fn export_create_permit(
+        &self,
+        permit: GatewayOperationPermitV1,
+        actor: EntityId,
+    ) -> Result<(GatewayOperationPermitV1, (EventId, [u8; 32])), SubjectExportFailureV1> {
+        match self.export_create_consent(&permit, actor) {
+            Ok(consent) => Ok((permit, consent)),
+            Err(refusal) => Err(self.subject_export_denial(permit, refusal).await),
+        }
     }
 
     /// What the installed release answers for a replayable export, read off
@@ -523,6 +691,28 @@ impl Gateway {
             .unwrap_or_else(|error| Err(GatewayError::from(error).into()))
     }
 
+    /// Run the pause a test set.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn pause_between_steps(&self) {
+        self.subject_exports
+            .between_steps
+            .iter()
+            .for_each(|pause| pause());
+    }
+
+    /// This Gateway with `pause` run between two commands of each build.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_between_steps_for_test(
+        mut self,
+        pause: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.subject_exports.between_steps = Some(pause);
+        self
+    }
+
     /// This Gateway with `limits` as its Subject Export limits.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -534,6 +724,12 @@ impl Gateway {
         self.subject_exports.limits = limits;
         self
     }
+}
+
+/// The answer of a build that ended before its final step: the retryable
+/// failure of an export that changed under it.
+const fn export_ended() -> SubjectExportFailureV1 {
+    SubjectExportFailureV1::Store(CoreError::ErasureContainmentUnavailable)
 }
 
 /// The receipt of `admitted` under the presented key (P31).

@@ -1,11 +1,11 @@
 //! The Subject Export admission and reads on the production composition.
 //!
 //! ADR-142 S2: a bound `SQLite` store, a provisioned Local Principal whose
-//! one consent governs timeline creation, so a `timeline.create` decision
-//! is a consent-bound decision and a `decision-preview.create` one is on the
-//! root chain, and the `ExecutorStore::Host` store worker.
+//! one consent governs exports, so an `export.create` decision is a
+//! consent-bound decision and a `decision-preview.create` one is on the root
+//! chain, and the `ExecutorStore::Host` store worker.
 
-use std::io::Write as _;
+use std::{io::Write as _, sync::atomic::AtomicUsize};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use piglor_ledger::LedgerView;
@@ -25,8 +25,10 @@ use crate::{
     executor::decision_preview::tests::{actor, entity, PRINCIPAL},
     executor::subject_export::tests::{MustV1, EVENTS},
     local_principal::{
-        local_gateway, owner_seed::seed_gateway_grants, provision_on_host, LocalConsentDraftV1,
-        LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+        local_gateway,
+        owner_seed::{revoked_grant_view, revoked_view, seed_gateway_grants},
+        provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
+        LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     operation::ACTOR_ENTITY_HEADER,
@@ -75,7 +77,7 @@ async fn send_export_request(
 }
 
 /// The fixture Principal with one consent the actor grants itself over
-/// timeline creation, with `export_permitted` as given.
+/// exports, with `export_permitted` as given.
 fn provision_export(export_permitted: bool) -> LocalPrincipalProvisionV1 {
     let actor = actor().must();
     LocalPrincipalProvisionV1::try_new_provisioned(
@@ -83,7 +85,9 @@ fn provision_export(export_permitted: bool) -> LocalPrincipalProvisionV1 {
         [actor],
         [
             GatewayOperationV1::CREATE_DECISION_PREVIEW,
-            GatewayOperationV1::CREATE_TIMELINE,
+            GatewayOperationV1::CREATE_EXPORT,
+            GatewayOperationV1::READ_EXPORT,
+            GatewayOperationV1::READ_EXPORT_MEMBER,
             GatewayOperationV1::READ_EVENTS,
             GatewayOperationV1::READ_SESSION,
             GatewayOperationV1::REVOKE_CONSENT,
@@ -93,7 +97,7 @@ fn provision_export(export_permitted: bool) -> LocalPrincipalProvisionV1 {
             grantee: actor,
             grants: vec![LocalConsentGrantDraftV1 {
                 purpose: "operation".to_owned(),
-                data_categories: vec!["timeline".to_owned()],
+                data_categories: vec!["export".to_owned()],
                 export_permitted,
                 fork_permitted: false,
             }],
@@ -158,9 +162,9 @@ async fn operation_permit(
         .must()
 }
 
-/// A consent-bound permit: the fixture consent governs timeline creation.
+/// A consent-bound permit: the fixture consent governs exports.
 async fn consented(gateway: &Gateway) -> GatewayOperationPermitV1 {
-    operation_permit(gateway, GatewayOperationV1::CREATE_TIMELINE).await
+    operation_permit(gateway, GatewayOperationV1::CREATE_EXPORT).await
 }
 
 /// A permit decided on the root chain, where no consent governs.
@@ -560,11 +564,11 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() {
     drop(gateway);
 }
 
-/// Append `count` small Events to new roots of the fixture actor, at most
-/// 8,192 to each.
-async fn append_notes(gateway: &Gateway, count: usize) {
+/// Append `count` small Events of `entity` to new roots of the fixture actor,
+/// at most 8,192 to each.
+async fn append_notes(gateway: &Gateway, count: usize, entity: EntityId) {
     let draft = EventDraft::new(
-        EntityId::new(),
+        entity,
         Kind::new("note.kept"),
         CanonicalBytes::from_vec(vec![7]),
     );
@@ -587,9 +591,10 @@ async fn append_notes(gateway: &Gateway, count: usize) {
     }
 }
 
-/// An export of sealed Events is admitted and built. With
-/// `PIGLOROS_MEASURE_LARGEST` set, it grows until a limit refuses it, and the
-/// times are printed.
+/// An export of sealed Events is admitted and its first page read, with
+/// another entity's Events, whose rows are withheld, and with the actor's own,
+/// whose rows are kept. With `PIGLOROS_MEASURE_LARGEST` set, each export grows
+/// to 131,072 Events and the times are printed.
 #[tokio::test]
 async fn an_export_of_sealed_events_is_built_within_its_budget() {
     let measured = std::env::var_os("PIGLOROS_MEASURE_LARGEST").is_some();
@@ -598,11 +603,18 @@ async fn an_export_of_sealed_events_is_built_within_its_budget() {
     } else {
         &[64]
     };
+    for entity in [EntityId::new(), actor().must()] {
+        sealed_exports_fit(counts, entity).await;
+    }
+}
+
+/// Admit and read one export at each of `counts` Events of `entity`.
+async fn sealed_exports_fit(counts: &[usize], entity: EntityId) {
     let directory = tempfile::tempdir().must();
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
     let mut held = 0;
     for &count in counts {
-        append_notes(&gateway, count - held).await;
+        append_notes(&gateway, count - held, entity).await;
         held = count;
         let key = format!("k-{count}");
         let started = Instant::now();
@@ -610,27 +622,18 @@ async fn an_export_of_sealed_events_is_built_within_its_budget() {
             .admit_subject_export(consented(&gateway).await, &key, EVENTS)
             .await;
         let admitting = started.elapsed();
-        let mut reading = Duration::ZERO;
-        let mut read = Err("not admitted".to_owned());
-        if let Ok(receipt) = &admitted {
-            let started = Instant::now();
-            read = admitted_export(
-                gateway
-                    .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
-                    .await,
-            )
-            .map(drop);
-            reading = started.elapsed();
-        }
+        let export_id = admitted_export(admitted).must().export_id;
+        let started = Instant::now();
+        let read = gateway
+            .read_subject_export(rooted(&gateway).await, export_id, None)
+            .await;
+        let reading = started.elapsed();
+        admitted_export(read).must();
         writeln!(
             std::io::stderr().lock(),
-            "export of {count} Events: admit {admitting:?} {:?}, first page {reading:?} {read:?}",
-            admitted.as_ref().err(),
+            "export of {count} Events: admit {admitting:?}, first page {reading:?}",
         )
         .must();
-        if !measured {
-            assert_eq!(read, Ok(()));
-        }
     }
     gateway.shutdown().await.must();
 }
@@ -695,6 +698,435 @@ async fn a_replayable_export_is_sealed_and_its_pages_are_signed() {
     .must();
     assert_eq!(page.member_count, 3);
     assert!(page.signature.is_some());
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
+/// `gateway` with a withdrawal of `consent` through `app` run at each pause
+/// between two commands of a build.
+fn withdrawing(gateway: &Gateway, app: &Router, consent: EntityId) -> Gateway {
+    let app = app.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let pauses = AtomicUsize::new(0);
+    gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+                let body = json!({"consent_ref": consent.to_string()});
+                let request =
+                    send_export_request(&app, "POST", "/v1/me/consent-revocations", Some(&body));
+                let (status, _) = tokio::task::block_in_place(|| runtime.block_on(request));
+                assert_eq!(status, StatusCode::CREATED);
+            }
+        }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_route_is_answered_between_two_commands_of_a_build() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, app, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&answers);
+    let runtime = tokio::runtime::Handle::current();
+    let paused = gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            let request = send_export_request(&app, "GET", "/v1/session", None);
+            let (status, _) = tokio::task::block_in_place(|| runtime.block_on(request));
+            collected.lock().must().push(status);
+        }));
+    let admitted = paused
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .await;
+    admitted_export(admitted).must();
+    assert_eq!(*answers.lock().must(), [StatusCode::OK]);
+    drop(paused);
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
+/// A consent withdrawn while a build runs completes at once, and the request
+/// is then a recorded denial that appends and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
+    for member in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let ServedExport {
+            gateway,
+            app,
+            consent,
+        } = served_export(&directory, true).await;
+        owned_export_root(&gateway).await;
+        let export_id = if member {
+            let admitted = gateway
+                .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+                .await;
+            Some(admitted_export(admitted).must().export_id)
+        } else {
+            None
+        };
+        let paused = withdrawing(&gateway, &app, consent);
+        let refused = match export_id {
+            Some(export_id) => paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 1)
+                .await
+                .map(drop),
+            None => paused
+                .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+                .await
+                .map(drop),
+        };
+        assert!(
+            matches!(
+                refused,
+                Err(SubjectExportFailureV1::Gateway(
+                    GatewayError::AuthorizationDenied(_)
+                ))
+            ),
+            "{member}: {refused:?}"
+        );
+        assert_eq!(exports_recorded(&gateway).await, member);
+        drop(paused);
+        gateway.shutdown().await.must();
+        drop(gateway);
+        assert_eq!(denial_outcomes(&directory).len(), 1, "{member}");
+    }
+}
+
+/// The root grant revoked between two commands of a read is a recorded denial
+/// that sends nothing. `getExport` and `getExportMember` are decided on that
+/// grant; `createExport` is decided on the grant of its consent, which ends
+/// with the consent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
+    for member in [false, true] {
+        let directory = tempfile::tempdir().must();
+        let ServedExport { gateway, .. } = served_export(&directory, true).await;
+        owned_export_root(&gateway).await;
+        let admitted = gateway
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .await;
+        let export_id = admitted_export(admitted).must().export_id;
+        let authorization = gateway
+            .authorization
+            .clone()
+            .ok_or("a provisioned host has an authorizer")
+            .must();
+        let view = revoked_view(&provision_export(true)).must();
+        let runtime = tokio::runtime::Handle::current();
+        let calls = AtomicUsize::new(0);
+        let paused = gateway
+            .clone()
+            .with_between_steps_for_test(Arc::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let replaced = authorization.replace_authority(view.clone());
+                    tokio::task::block_in_place(|| runtime.block_on(replaced)).must();
+                }
+            }));
+        let refused = if member {
+            let read = paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 0)
+                .await;
+            read.map(drop)
+        } else {
+            let read = paused
+                .read_subject_export(rooted(&paused).await, export_id, None)
+                .await;
+            read.map(drop)
+        };
+        assert!(
+            matches!(
+                refused,
+                Err(SubjectExportFailureV1::Gateway(
+                    GatewayError::AuthorizationDenied(_)
+                ))
+            ),
+            "{member}: {refused:?}"
+        );
+        drop(paused);
+        gateway.shutdown().await.must();
+        drop(gateway);
+        assert_eq!(denial_outcomes(&directory).len(), 1, "{member}");
+    }
+}
+
+/// `gateway` with the grant of its consent revoked at its pause numbered
+/// `at`, counting its pauses in `pauses`.
+fn revoking_consent_grant(gateway: &Gateway, at: usize, pauses: &Arc<AtomicUsize>) -> Gateway {
+    let authorization = gateway
+        .authorization
+        .clone()
+        .ok_or("a provisioned host has an authorizer")
+        .must();
+    let runtime = tokio::runtime::Handle::current();
+    let counted = Arc::clone(pauses);
+    gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) + 1 == at {
+                let record = authorization
+                    .consented_record_for_test(|registry, grant| {
+                        let view = revoked_grant_view(registry, grant).must();
+                        Some(view.authority().clone())
+                    })
+                    .ok_or("the Principal's consent is pinned")
+                    .must();
+                let refreshed = authorization.refresh(Ok(record));
+                tokio::task::block_in_place(|| runtime.block_on(refreshed)).must();
+            }
+        }))
+}
+
+/// `createExport` is decided on the grant of its consent: revoked between two
+/// commands of the build, it is a recorded denial that appends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let paused = revoking_consent_grant(&gateway, 1, &Arc::default());
+    let refused = paused
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .await;
+    let refused = refused.map(drop);
+    assert!(
+        matches!(
+            refused,
+            Err(SubjectExportFailureV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(!exports_recorded(&gateway).await);
+    drop(paused);
+    gateway.shutdown().await.must();
+    drop(gateway);
+    assert_eq!(denial_outcomes(&directory).len(), 1);
+}
+
+/// The grant revoked after the last build step of `createExport`: every
+/// member is built, and the decision taken again for the final step refuses.
+/// An export with a Replay profile pauses again before its fold step, which
+/// is after that last build step.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consent_grant_revoked_after_the_last_build_step_refuses_create_export() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let actor = actor().must();
+    gateway
+        .store
+        .run_on_host(move |host| host.assign_test_person_key(actor).must())
+        .await
+        .must()
+        .ok_or("the host assigned the key")
+        .must();
+    let gateway = gateway.with_installed_profiles_for_test(Arc::new(Replayable));
+    let pause_count = Arc::new(AtomicUsize::new(0));
+    // One pause before the only build step, one before the only fold step.
+    let paused = revoking_consent_grant(&gateway, 2, &pause_count);
+    let refused = paused
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .await;
+    let refused = refused.map(drop);
+    assert!(
+        matches!(
+            refused,
+            Err(SubjectExportFailureV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(pause_count.load(Ordering::SeqCst), 2);
+    assert!(!exports_recorded(&gateway).await);
+    drop(paused);
+    gateway.shutdown().await.must();
+    drop(gateway);
+    assert_eq!(
+        denial_outcomes(&directory),
+        [AuthorizationOutcomeV1::RevokedAtFence]
+    );
+}
+
+/// A createExport request that goes away ends its build before the next step
+/// and leaves no claim; the same key then builds again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_create_export_request_leaves_no_claim() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(Some((entered, released)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let paused = gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let taken = hold.lock().must().take();
+            if let Some((entered, released)) = taken {
+                entered.send(()).must();
+                tokio::task::block_in_place(|| released.recv()).must();
+            }
+        }));
+    let app = router(AppState {
+        gateway: paused.clone(),
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    });
+    let body = json!({
+        "schema_version": 1,
+        "include": ["events"],
+        "external_copy_acknowledged": true,
+    });
+    let (requesting, sent) = (app.clone(), body.clone());
+    let request = tokio::spawn(async move {
+        send_export_request(&requesting, "POST", "/v1/me/exports", Some(&sent)).await
+    });
+    waiting.await.must();
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+    release.send(()).must();
+    // The detached build gives the slot back when it has ended.
+    while paused.export_build_slot().is_err() {
+        tokio::task::yield_now().await;
+    }
+    assert!(!exports_recorded(&gateway).await);
+    let (status, _) = send_export_request(&app, "POST", "/v1/me/exports", Some(&body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    drop((app, paused));
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
+/// A build that ends past its deadline or for a dropped request leaves no
+/// claim, frees the slot and counts nothing, so the same key then works and
+/// is the one claim counted.
+#[tokio::test]
+async fn a_build_that_ends_early_leaves_no_claim_slot_or_quota_behind() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let one = gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            per_minute: 1,
+            ..ExportLimitsV1::SERVED
+        });
+    let late = one
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            build_budget: Duration::ZERO,
+            per_minute: 1,
+            ..ExportLimitsV1::SERVED
+        });
+    let expired = late
+        .admit_subject_export(consented(&late).await, "k-1", EVENTS)
+        .await;
+    assert_eq!(
+        refused_text(expired),
+        "Gateway(EventReadTimeExceeded { maximum_micros: 0 })"
+    );
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let abandoning = Arc::clone(&abandoned);
+    let dropped = one.clone().with_between_steps_for_test(Arc::new(move || {
+        abandoning.store(true, Ordering::Release);
+    }));
+    let ended = dropped
+        .admit_subject_export_unless(consented(&dropped).await, "k-1", EVENTS, &abandoned)
+        .await;
+    assert_eq!(refused_text(ended), "Store(ErasureContainmentUnavailable)");
+    assert!(!exports_recorded(&gateway).await);
+    let admitted = one
+        .admit_subject_export(consented(&one).await, "k-1", EVENTS)
+        .await;
+    admitted_export(admitted).must();
+    let over = one
+        .admit_subject_export(consented(&one).await, "k-2", EVENTS)
+        .await;
+    assert!(refused_text(over).starts_with("QuotaExceeded"));
+    drop((one, late, dropped));
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
+/// `gateway` with `root` frozen at its first pause between two commands of a
+/// build.
+fn freezing(gateway: &Gateway, root: TimelineId) -> Gateway {
+    let inner = gateway.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let pauses = AtomicUsize::new(0);
+    gateway
+        .clone()
+        .with_between_steps_for_test(Arc::new(move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) == 0 {
+                let frozen = inner.store.subject_export_command(move |host| {
+                    host.freeze_timeline_for_test(root);
+                    Ok(())
+                });
+                tokio::task::block_in_place(|| runtime.block_on(frozen))
+                    .must()
+                    .must();
+            }
+        }))
+}
+
+/// A build step that meets a freeze ends its create, page read or member read
+/// as a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_freeze_met_by_a_build_step_ends_its_request_as_a_change() {
+    for request in 0..3 {
+        let directory = tempfile::tempdir().must();
+        let ServedExport { gateway, .. } = served_export(&directory, true).await;
+        let root = owned_export_root(&gateway).await;
+        let admitted = gateway
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .await;
+        let export_id = admitted_export(admitted).must().export_id;
+        let paused = freezing(&gateway, root);
+        let refused = match request {
+            0 => paused
+                .admit_subject_export(consented(&paused).await, "k-2", EVENTS)
+                .await
+                .map(drop),
+            1 => paused
+                .read_subject_export(rooted(&paused).await, export_id, None)
+                .await
+                .map(drop),
+            _ => paused
+                .read_subject_export_member(rooted(&paused).await, export_id, 0)
+                .await
+                .map(drop),
+        };
+        let refused = refused_text(refused);
+        assert_eq!(refused, "Store(ErasureContainmentUnavailable)", "{request}");
+        drop(paused);
+        gateway.shutdown().await.must();
+        drop(gateway);
+    }
+}
+
+/// A member read whose request is gone ends its build and sends nothing.
+#[tokio::test]
+async fn an_abandoned_member_read_sends_nothing() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let admitted = gateway
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+        .await;
+    let export_id = admitted_export(admitted).must().export_id;
+    let abandoned = AtomicBool::new(true);
+    let read = gateway
+        .read_subject_export_member_unless(rooted(&gateway).await, export_id, 0, &abandoned)
+        .await;
+    assert_eq!(refused_text(read), "Store(ErasureContainmentUnavailable)");
     gateway.shutdown().await.must();
     drop(gateway);
 }

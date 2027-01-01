@@ -118,7 +118,8 @@ use crate::fork_manifest_publication::{
 };
 use crate::fork_replay::NativeReadContextV1;
 use crate::person_seal::{
-    ensure_opened_bytes_bound, planned_event_bytes, PersonKeyAtV1, PersonSealerV1, PersonStoreKeyV1,
+    ensure_opened_bytes_bound, least_payload_bytes, planned_event_bytes, PersonKeyAtV1,
+    PersonSealerV1, PersonStoreKeyV1,
 };
 use crate::{
     ForkAppendSourcePermitV1, ForkClassifiedAppendReceiptV1, ForkClassifierRegistrarPermitV1,
@@ -821,6 +822,23 @@ impl MemoryStore {
         self.validated_erasure_gate()?;
         let timelines = self.timelines.values().map(|state| &state.timeline);
         Ok(crate::timeline_ids_named_from(timelines, prefix))
+    }
+
+    /// The person key that `timeline` is written under, also for one that an
+    /// erasure has frozen. No content is read.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for a key that
+    /// can't be read.
+    pub fn timeline_person_key(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        self.person_key_at(timeline)
     }
 
     /// The owner recorded for `timeline`, also for one that an erasure has
@@ -1569,7 +1587,39 @@ impl MemoryStore {
             bounds.max_elapsed_micros(),
         )?;
         self.plan_bounded_events(&chain, range, bounds, started)
+            .and_then(|plans| self.plans_before_stop(plans, bounds))
             .and_then(|plans| self.materialize_bounded_events(&plans, bounds, started))
+            .map(|mut events| {
+                let kept = bounds.events_before_stop(&events);
+                events.truncate(kept);
+                events
+            })
+    }
+
+    /// Cut the plans of a stopping read after the Event whose least opened
+    /// size brings the read to its stop, so no later Event is opened.
+    fn plans_before_stop(
+        &self,
+        plans: Vec<BoundedSegmentPage>,
+        bounds: EventReadBounds,
+    ) -> Result<Vec<BoundedSegmentPage>, CoreError> {
+        if !bounds.stops_at_bytes() {
+            return Ok(plans);
+        }
+        let mut counted = 0;
+        let mut kept = Vec::with_capacity(plans.len());
+        for mut plan in plans {
+            let sealed = self.person_key_at(plan.timeline)?.is_some();
+            let start = usize::try_from(plan.raw_start - 1).unwrap_or(usize::MAX);
+            let events = &self.state(plan.timeline).events[start..start.saturating_add(plan.take)];
+            let sizes = events.iter().map(|event| {
+                let name = event.event_type.as_str().len();
+                least_payload_bytes(event.payload.len(), name, sealed).saturating_add(name)
+            });
+            plan.take = bounds.take_before_stop(&mut counted, sizes);
+            kept.push(plan);
+        }
+        Ok(kept)
     }
 
     fn plan_bounded_events(
@@ -11241,6 +11291,66 @@ mod tests {
         assert_eq!(exhausted.len(), 1);
         assert_eq!(exhausted[0].seq.as_u64(), 4_098);
         BOUNDED_EVENTS_EXAMINED.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    /// A stopping read counts no Event of an owned Timeline whose key epoch is
+    /// missing.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_refuses_an_owned_timeline_without_a_key_epoch() {
+        let mut store = new_store();
+        let meta = TimelineMeta::root_owned("owned", EntityId::new());
+        let timeline = store.create_timeline_with_meta(meta).test_ok().id();
+        let draft = make_draft(EntityId::new(), b"0123456789");
+        store.append(timeline, &[draft]).test_ok();
+        store.key_epochs.remove(&timeline);
+        let bounds = EventReadBounds::new(64, 64, 1, 8).with_stop_after_bytes(0, 0);
+
+        let refused = store.read_bounded(timeline, SeqRange::all(), bounds);
+        assert!(matches!(
+            refused,
+            Err(CoreError::Storage(text)) if text == "an owned Timeline has no key epoch"
+        ));
+    }
+
+    /// Three Events on a root and two on its Fork, each of 20 payload and
+    /// type bytes, which a stopping read counts as 84.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_answers_through_the_event_that_reaches_its_stop() {
+        let mut store = new_store();
+        let root = store.create_timeline("root").test_ok();
+        let entity = EntityId::new();
+        let drafts: Vec<_> = (0..3).map(|_| make_draft(entity, b"0123456789")).collect();
+        store.append(root.id(), &drafts).test_ok();
+        let child = store.fork(root.id(), Seq::from_u64(3), "child").test_ok();
+        store.append(child.id(), &drafts[..2]).test_ok();
+        let bounds = EventReadBounds::new(64, 64, 1, 8);
+
+        for (stop, events, takes) in [
+            (0, 1, [1, 0]),
+            (168, 2, [2, 0]),
+            (169, 3, [3, 0]),
+            (253, 4, [3, 1]),
+            (100_000, 5, [3, 2]),
+        ] {
+            let stopping = bounds.with_stop_after_bytes(stop, 64);
+            let read = store
+                .read_bounded(child.id(), SeqRange::all(), stopping)
+                .test_ok();
+            assert_eq!(read.len(), events, "stop {stop}");
+            let chain = [root.id(), child.id()];
+            let planned = store
+                .plan_bounded_events(&chain, SeqRange::all(), stopping, Instant::now())
+                .and_then(|plans| store.plans_before_stop(plans, stopping))
+                .test_ok();
+            let planned: Vec<_> = planned.iter().map(|plan| plan.take).collect();
+            assert_eq!(planned, takes, "stop {stop}");
+        }
+        let whole = store
+            .read_bounded(child.id(), SeqRange::all(), bounds)
+            .test_ok();
+        assert_eq!(whole.len(), 5);
     }
 
     #[test]

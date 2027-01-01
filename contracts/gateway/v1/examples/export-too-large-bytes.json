@@ -23,7 +23,7 @@
       "type": "urn:pigloros:gateway:v1:problem:resource-limit-exceeded",
       "title": "Resource limit exceeded",
       "status": 409,
-      "detail": "subject export exceeds its bound of 8388608",
+      "detail": "subject export exceeds its bound of 16777216",
       "instance": "/v1/me/exports",
       "code": "resource-limit-exceeded",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",

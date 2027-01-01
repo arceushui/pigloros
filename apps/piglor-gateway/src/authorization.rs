@@ -1456,6 +1456,29 @@ impl GatewayAuthorization {
         )
     }
 
+    /// The pinned record with its first consent-bound chain replaced by what
+    /// `replace` makes of that chain's leaf grant.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn consented_record_for_test(
+        &self,
+        replace: impl FnOnce(
+            &AuthorityRegistrySnapshotV1,
+            &pos_core::CapabilityGrantV1,
+        ) -> Option<PersistedAuthorityV1>,
+    ) -> Option<GatewayAuthorityRecordV1> {
+        let pinned = self.pinned();
+        let view = pinned.consented.as_ref()?.views().first()?;
+        let grant = view.authority().chain().grants().last()?;
+        let chain = replace(&pinned.registry, grant)?;
+        let mut consented = pinned.consent_record.clone()?;
+        *consented.chains.first_mut()? = chain;
+        Some(GatewayAuthorityRecordV1 {
+            chain: pinned.view.authority().clone(),
+            consented: Some(consented),
+        })
+    }
+
     /// The registry the host currently decides with.
     #[cfg(test)]
     pub(crate) fn registry_for_test(&self) -> AuthorityRegistrySnapshotV1 {

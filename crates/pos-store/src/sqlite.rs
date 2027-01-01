@@ -113,8 +113,8 @@ use pos_core::{
 };
 
 use crate::person_seal::{
-    ensure_noted_key, ensure_opened_bytes_bound, event_header, planned_event_bytes, PersonKeyAtV1,
-    PersonSealerV1, PersonStoreKeyV1,
+    ensure_noted_key, ensure_opened_bytes_bound, event_header, least_payload_bytes,
+    planned_event_bytes, PersonKeyAtV1, PersonSealerV1, PersonStoreKeyV1,
 };
 use counterfactual_store::sealed_row::key_columns;
 
@@ -3926,11 +3926,63 @@ impl SqliteStore {
         let from = range.from.as_u64().max(1);
         let to = range.to.map_or(u64::MAX, Seq::as_u64);
         Self::plan_bounded_pages(conn, &chain, from, to, bounds, started)
+            .and_then(|plans| Self::pages_before_stop(conn, plans, bounds))
             .and_then(|plans| self.materialize_bounded_pages(conn, &plans, bounds, started))
             .map(EventReadPlaintextStaging)
             .and_then(|events| {
                 ensure_opened_bytes_bound(&events.0, bounds).map(|()| events.into_events())
             })
+            .map(|mut events| {
+                let kept = bounds.events_before_stop(&events);
+                drop(EventReadPlaintextStaging(events.split_off(kept)));
+                events
+            })
+    }
+
+    /// Cut the pages of a stopping read after the Event whose least opened
+    /// size brings the read to its stop, so no later Event is opened.
+    fn pages_before_stop(
+        conn: &Connection,
+        pages: Vec<BoundedSegmentPage>,
+        bounds: EventReadBounds,
+    ) -> Result<Vec<BoundedSegmentPage>, CoreError> {
+        if !bounds.stops_at_bytes() {
+            return Ok(pages);
+        }
+        let mut counted = 0;
+        let mut kept = Vec::with_capacity(pages.len());
+        for mut page in pages {
+            let sizes = Self::least_event_sizes(conn, &page)
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
+            page.take = bounds.take_before_stop(&mut counted, sizes);
+            let last = u64::try_from(page.take.saturating_sub(1)).unwrap_or(u64::MAX);
+            page.raw_to = Seq::from_u64(page.raw_from.as_u64().saturating_add(last));
+            kept.push(page);
+        }
+        Ok(kept)
+    }
+
+    /// The least payload-and-type size of each Event of one page, in order.
+    fn least_event_sizes(
+        conn: &Connection,
+        page: &BoundedSegmentPage,
+    ) -> rusqlite::Result<Vec<usize>> {
+        const SQL: &str = "SELECT length(CAST(payload AS BLOB)),
+                                length(CAST(event_type AS BLOB)), key_person IS NOT NULL
+                         FROM events
+                         WHERE timeline_id = ?1 AND seq >= ?2 AND seq <= ?3
+                         ORDER BY seq ASC";
+        let id = page.id.to_string();
+        let range = [seq_as_i64(page.raw_from), seq_as_i64(page.raw_to)];
+        conn.prepare(SQL).and_then(|mut statement| {
+            statement
+                .query_map(params![id, range[0], range[1]], |row| {
+                    let name = sqlite_usize_or_max(row.get(1)?);
+                    let stored = sqlite_usize_or_max(row.get(0)?);
+                    Ok(least_payload_bytes(stored, name, row.get(2)?).saturating_add(name))
+                })
+                .and_then(Iterator::collect)
+        })
     }
 
     fn plan_bounded_pages(
@@ -6230,6 +6282,23 @@ impl SqliteStore {
         self.validated_erasure_gate()?;
         self.all_timelines_unfiltered()
             .map(|timelines| crate::timeline_ids_named_from(timelines.iter(), prefix))
+    }
+
+    /// The person key that `timeline` is written under, also for one that an
+    /// erasure has frozen. No content is read.
+    ///
+    /// # Errors
+    /// The containment error of a store without a usable erasure gate or given
+    /// a permit of another gate, and [`CoreError::Storage`] for a key that
+    /// can't be read.
+    pub fn timeline_person_key(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        Self::person_key_at_on(&self.conn, timeline)
     }
 
     /// The owner recorded for `timeline`, also for one that an erasure has
@@ -21992,6 +22061,78 @@ mod tests {
         assert_eq!(exhausted[0].seq.as_u64(), 4_098);
         BOUNDED_METADATA_ROWS.with(|count| assert_eq!(count.get(), 1));
         BOUNDED_EVENT_ROWS.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    /// A stopping read whose least sizes cannot be read is a storage error:
+    /// for a missing table, a row without a type and one without a payload.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_refuses_sizes_it_cannot_read() {
+        let timeline = TimelineId::new();
+        let bounds = EventReadBounds::new(64, 64, 1, 8).with_stop_after_bytes(0, 0);
+        for (rows, expected) in [
+            ("", "no such table: events"),
+            (
+                "'x', NULL",
+                "Invalid column type Null at index: 1, name: length(CAST(event_type AS BLOB))",
+            ),
+            (
+                "NULL, 'x'",
+                "Invalid column type Null at index: 0, name: length(CAST(payload AS BLOB))",
+            ),
+        ] {
+            let conn = Connection::open_in_memory().test_ok();
+            if !rows.is_empty() {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE events (timeline_id, seq, payload, event_type, key_person);
+                     INSERT INTO events VALUES ('{timeline}', 1, {rows}, NULL);"
+                ))
+                .test_ok();
+            }
+            let page = BoundedSegmentPage {
+                id: timeline,
+                raw_from: Seq::from_u64(1),
+                raw_to: Seq::from_u64(1),
+                take: 1,
+                logical_offset: 0,
+                bounds,
+            };
+            let refused = SqliteStore::pages_before_stop(&conn, vec![page], bounds);
+            assert!(
+                matches!(&refused, Err(CoreError::Storage(text)) if text.starts_with(expected)),
+                "{expected}"
+            );
+        }
+    }
+
+    /// Three Events on a root and two on its Fork, each of 20 payload and
+    /// type bytes, which a stopping read counts as 84. No row past the stop
+    /// is materialised.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_answers_through_the_event_that_reaches_its_stop() {
+        let mut store = new_store();
+        let root = store.create_timeline("root").test_ok();
+        let entity = EntityId::new();
+        let drafts: Vec<_> = (0..3).map(|_| make_draft(entity, b"0123456789")).collect();
+        store.append(root.id(), &drafts).test_ok();
+        let child = store.fork(root.id(), Seq::from_u64(3), "child").test_ok();
+        store.append(child.id(), &drafts[..2]).test_ok();
+        let bounds = EventReadBounds::new(64, 64, 1, 8);
+
+        for (stop, events) in [(0, 1), (168, 2), (169, 3), (253, 4), (100_000, 5)] {
+            BOUNDED_EVENT_ROWS.with(|count| count.set(0));
+            let stopping = bounds.with_stop_after_bytes(stop, 64);
+            let read = store
+                .read_bounded(child.id(), SeqRange::all(), stopping)
+                .test_ok();
+            assert_eq!(read.len(), events, "stop {stop}");
+            BOUNDED_EVENT_ROWS.with(|count| assert_eq!(count.get(), events, "stop {stop}"));
+        }
+        let whole = store
+            .read_bounded(child.id(), SeqRange::all(), bounds)
+            .test_ok();
+        assert_eq!(whole.len(), 5);
     }
 
     #[test]

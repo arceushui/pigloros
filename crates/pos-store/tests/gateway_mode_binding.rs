@@ -112,6 +112,13 @@ fn commit_epoch(store: &dyn Store, timeline: TimelineId, seq: u64) -> Option<Non
     ok(store.load_commit_epoch(timeline, Seq::from_u64(seq)))
 }
 
+fn commit_epochs(store: &dyn Store, timeline: TimelineId, first: u64, last: u64) -> Vec<u64> {
+    ok(store.load_commit_epochs(timeline, Seq::from_u64(first), Seq::from_u64(last)))
+        .into_iter()
+        .map(NonZeroU64::get)
+        .collect()
+}
+
 fn kinds(store: &dyn Store) -> Vec<(GatewayModeBindingKindV1, GatewayModeBindingRecordV1)> {
     ok(store.load_mode_binding_history())
         .into_iter()
@@ -258,6 +265,24 @@ fn every_committed_range_keeps_the_epoch_it_committed_under() {
         );
         // The history entry of epoch 1 never changes.
         assert_eq!(kinds(store.as_ref())[0].1, record(LOCAL, 1, 1), "{name}");
+
+        for (first, last, epochs) in [
+            (1, 3, vec![1, 2]),
+            (1, 2, vec![1]),
+            (2, 2, vec![1]),
+            (2, 3, vec![1, 2]),
+            (3, 9, vec![2]),
+            (4, 9, vec![]),
+            (3, 2, vec![]),
+        ] {
+            assert_eq!(
+                commit_epochs(store.as_ref(), parent, first, last),
+                epochs,
+                "{name} {first}..={last}"
+            );
+        }
+        assert_eq!(commit_epochs(store.as_ref(), child, 1, 9), [2], "{name}");
+        assert!(commit_epochs(store.as_ref(), TimelineId::new(), 1, 9).is_empty());
     }
 }
 
@@ -434,6 +459,10 @@ fn sqlite_an_unreadable_binding_is_unavailable() {
     execute(&path, "DROP TABLE gateway_mode_commit_epochs");
     assert_eq!(
         store.load_commit_epoch(TimelineId::new(), Seq::from_u64(1)),
+        Err(GatewayModeBindingErrorV1::Unavailable)
+    );
+    assert_eq!(
+        store.load_commit_epochs(TimelineId::new(), Seq::from_u64(1), Seq::from_u64(2)),
         Err(GatewayModeBindingErrorV1::Unavailable)
     );
     execute(&path, "DROP TABLE gateway_mode_binding");
