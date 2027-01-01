@@ -126,8 +126,8 @@ Do this **before** you take back consent or erase.
 > no later erasure and no withdrawn consent removes it.
 
 Open **Finish**, then **Export your data**. Keep **Events of your Timelines**, **Preference and
-OptionSpec revisions** and **Requests and results of your Forks** ticked: together they are all your
-data.
+OptionSpec revisions** and **Requests and results of your Forks** ticked: together they are
+everything an export can hold.
 Tick **I understand that copies I save cannot be recalled** and
 choose **Make the export**.
 
@@ -137,7 +137,7 @@ the export you just made is volume 1, and the page says "Volume 1 of a series."
 Then, with the export shown under **Show export**, choose **Save export**. It saves that export and,
 in a series, every later volume, making the volumes that are not made yet. So stay on **Finish**
 and keep the page open until it says "The series has no more volumes.": opening another part of the
-page stops the save without a message. For all your data, start from volume 1. Your browser
+page stops the save without a message. To get all of it, start from volume 1. Your browser
 downloads one file for each volume, `export-<id>.zip`; if it asks whether the page may download
 several files, allow it, and check afterwards that you have a file for every volume. Unpacked, each
 file holds:
@@ -151,8 +151,8 @@ bytes in it. Save every volume **before** you take back consent or erase.
 
 The `.cbor` files are in a machine format, not for reading in a text editor. On an Air-Gapped
 computer the download is in the browser's own folder: ask your operator to copy it to you. An export
-is not a complete copy of everything on the computer: for example, Scenario Rooms and previews are
-not in it.
+is not a complete copy of everything about you on the computer: Scenario Rooms, previews, the Forks'
+own Timelines and what you did in other people's Timelines are not in it.
 
 Before it saves, the page checks that the list of contents is the one the export names. It does not
 check the signature. Read what it says afterwards:
