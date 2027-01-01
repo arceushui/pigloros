@@ -434,7 +434,7 @@ def vectors():
         "weight_vector_digest": weight_vector,
     }
     for name, record in records.items():
-        if name.startswith("record_unsent") or name in ("record_revoked", "record_withheld"):
+        if name.startswith("record_unsent") or name in HASHED:
             output[f"{name}_hash"] = decided(record)
     output |= state_vectors()
     output |= framing_vectors(prompt_root, mac1, output)
@@ -445,6 +445,7 @@ def domain_digest(domain, value):
     return digest(domain + cbor(value))
 
 
+HASHED = ("record_revoked", "record_closed", "record_rejected", "record_withheld")
 CHOICE = [[3, FRIEND, None, []], 8]
 WEIGHT_VECTORS = [
     [576813, 212207, 212207, 47349],
@@ -553,11 +554,8 @@ def framing_vectors(prompt_root, mac1, made):
     """One PIR1 and RCK1 pair whose every digest is computed from plaintexts."""
     observation = b"observation plaintext"
     prompt = "You are Ada."
-    answers = [
-        [RESIDENT, 3, 16, True],
-        [RESIDENT, 3, 32, False],
-        [FRIEND, 1, 16, True],
-    ]
+    # Given out of order; the list is encoded in order.
+    answers = sorted([[FRIEND, 1, 16, True], [RESIDENT, 3, 32, False]])
     observation_digest = keyed(
         PROVENANCE_KEY,
         b"PiglorOS.ProviderInput.Observation.v1\0" + digest(observation),

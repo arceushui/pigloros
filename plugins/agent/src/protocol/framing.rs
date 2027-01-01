@@ -176,16 +176,18 @@ impl ConsentAnswerV1 {
 pub struct ConsentAnswersV1(Vec<ConsentAnswerV1>);
 
 impl ConsentAnswersV1 {
+    /// Puts the answers in order of subject, grant and modality.
+    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError::InconsistentModelRecord`] for more than
-    /// 1,024 answers, or answers not ascending by subject, grant and modality
-    /// with each triple once.
-    pub fn try_new(answers: Vec<ConsentAnswerV1>) -> Result<Self, AgentDecisionError> {
-        let ordered = answers
+    /// 1,024 answers, or one subject, grant and modality answered twice.
+    pub fn try_new(mut answers: Vec<ConsentAnswerV1>) -> Result<Self, AgentDecisionError> {
+        answers.sort_unstable_by_key(ConsentAnswerV1::order);
+        let unique = answers
             .windows(2)
-            .all(|pair| pair[0].order() < pair[1].order());
-        (ordered && answers.len() <= MAX_ANSWERS)
+            .all(|pair| pair[0].order() != pair[1].order());
+        (unique && answers.len() <= MAX_ANSWERS)
             .then_some(Self(answers))
             .ok_or(AgentDecisionError::InconsistentModelRecord)
     }
@@ -202,7 +204,8 @@ impl ConsentAnswersV1 {
 
     /// # Errors
     ///
-    /// Returns [`AgentDecisionError`] for non-canonical or disordered input.
+    /// Returns [`AgentDecisionError`] for non-canonical input, which
+    /// includes answers out of order.
     pub fn decode(input: &[u8]) -> Result<Self, AgentDecisionError> {
         let answers = Fields::open(input, ANSWERS_LIMIT)
             .and_then(|mut fields| fields.rest(ConsentAnswerV1::read))

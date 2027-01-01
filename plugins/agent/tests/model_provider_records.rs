@@ -846,11 +846,14 @@ fn no_action_records_match_the_golden_vectors() {
         },
         one_attempt(),
     )));
-    let closed = without_response(no_action(ModelNoActionV2::ExchangeClosed, one_attempt()));
-    let rejected = without_response(no_action(
+    let closed = record(without_response(no_action(
+        ModelNoActionV2::ExchangeClosed,
+        one_attempt(),
+    )));
+    let rejected = record(without_response(no_action(
         ModelNoActionV2::Provider(DecisionNoActionCodeV1::ProviderTimeout),
         Some(hosted(vec![hosted_attempt()])),
-    ));
+    )));
     let mut withheld = render_fields();
     withheld.result = rendered(
         RenderOutcomeV2::Withheld {
@@ -866,8 +869,10 @@ fn no_action_records_match_the_golden_vectors() {
 
     assert_golden("record_revoked", &revoked.encode());
     assert_golden("record_revoked_hash", &revoked.hash());
-    assert_golden("record_closed", &record(closed).encode());
-    assert_golden("record_rejected", &record(rejected).encode());
+    assert_golden("record_closed", &closed.encode());
+    assert_golden("record_closed_hash", &closed.hash());
+    assert_golden("record_rejected", &rejected.encode());
+    assert_golden("record_rejected_hash", &rejected.hash());
     assert_golden("record_withheld", &withheld.encode());
     assert_golden("record_withheld_hash", &withheld.hash());
 }
@@ -1330,12 +1335,13 @@ fn every_tier_configuration_kind_and_refusal_reason_round_trips() {
 
 #[test]
 fn unknown_codes_are_rejected() {
-    let cases: [(Recode, Vec<u8>, usize, u8); 7] = [
+    let cases: [(Recode, Vec<u8>, usize, u8); 8] = [
         (recode_slot, slot().encode(), 2, 2),
         (recode_input, input().encode(), 7, 2),
         (recode_input, input().encode(), 9, 3),
         (recode_check, decision_check().encode(), 6, 2),
         (recode_issued, golden_bytes("issued_refused"), 5, 0),
+        (recode_issued, golden_bytes("issued_refused_prompt"), 5, 6),
         (recode_issued, golden_bytes("issued_render_reissue"), 2, 5),
         (recode_record, golden_bytes("record_decision"), 2, 5),
     ];

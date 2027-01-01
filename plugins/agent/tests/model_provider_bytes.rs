@@ -512,11 +512,11 @@ const fn answer(
     }
 }
 
+/// Two answers, out of order.
 fn consent_answers() -> Vec<ConsentAnswerV1> {
     vec![
-        answer(resident(), 3, ConsentModalityV1::Remember, true),
-        answer(resident(), 3, ConsentModalityV1::ExternalProcessing, false),
         answer(friend(), 1, ConsentModalityV1::Remember, true),
+        answer(resident(), 3, ConsentModalityV1::ExternalProcessing, false),
     ]
 }
 
@@ -528,7 +528,9 @@ fn consent_answers_match_their_golden_vectors() {
     assert_golden("answers_empty_digest", &none.digest(&PROVENANCE_KEY));
     assert_golden("answers", &some.encode());
     assert_golden("answers_digest", &some.digest(&PROVENANCE_KEY));
-    assert_eq!(some.answers(), consent_answers());
+    let mut ordered = consent_answers();
+    ordered.reverse();
+    assert_eq!(some.answers(), ordered);
     assert_eq!(ConsentAnswersV1::decode(&some.encode()), Ok(some));
     assert_eq!(ConsentAnswersV1::decode(&none.encode()), Ok(none));
     let timeline = TimelineId::from_ulid(Ulid::from(span(0x00)));
@@ -540,11 +542,17 @@ fn consent_answers_match_their_golden_vectors() {
 }
 
 #[test]
-fn consent_answers_are_ascending_unique_and_bounded() {
-    let mut reversed = consent_answers();
-    reversed.reverse();
+fn consent_answers_are_put_in_order_and_are_unique_and_bounded() {
     let mut twice = consent_answers();
-    twice[1] = answer(resident(), 3, ConsentModalityV1::Remember, false);
+    twice.push(answer(friend(), 1, ConsentModalityV1::Remember, false));
+    let mut by_modality = vec![
+        answer(resident(), 3, ConsentModalityV1::ExternalProcessing, true),
+        answer(resident(), 3, ConsentModalityV1::Remember, true),
+        answer(resident(), 2, ConsentModalityV1::ExternalProcessing, true),
+    ];
+    let sorted = ConsentAnswersV1::try_new(by_modality.clone()).test_ok();
+    by_modality.reverse();
+    assert_eq!(sorted.answers(), by_modality);
     let numbered = |count: u64| {
         (0..count)
             .map(|index| {
@@ -557,7 +565,7 @@ fn consent_answers_are_ascending_unique_and_bounded() {
             })
             .collect::<Vec<_>>()
     };
-    for refused in [reversed, twice, numbered(1025)] {
+    for refused in [twice, numbered(1025)] {
         assert_eq!(ConsentAnswersV1::try_new(refused), Err(REFUSED));
     }
     let largest = ConsentAnswersV1::try_new(numbered(1024)).test_ok();
@@ -575,7 +583,10 @@ fn consent_answers_are_ascending_unique_and_bounded() {
     if let Value::Array(answers) = &mut items {
         answers.reverse();
     }
-    assert_eq!(ConsentAnswersV1::decode(&to_cbor(&items)), Err(REFUSED));
+    assert_eq!(
+        ConsentAnswersV1::decode(&to_cbor(&items)),
+        Err(AgentDecisionError::MalformedWire)
+    );
 }
 
 fn binding() -> CatalogueBindingV1 {
