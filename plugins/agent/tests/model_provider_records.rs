@@ -1,5 +1,10 @@
+include!("model_provider_support/shared.rs");
+
 use ciborium::value::Value;
 use pos_core::ids::{EntityId, PluginId, TimelineId};
+use pos_plugin_agent::protocol::choice::{
+    AgentActionFieldsV2, AgentActionV2, ModelChoiceV1, ModelConfidenceV1, ProviderDecisionV2,
+};
 use pos_plugin_agent::protocol::content::{
     CatalogueEntryV1, ContentActV1, ContentObservationsV1, ContentReferenceV1, ContentRulesV1,
     ContentValueV1, EntityEntryV1, GoalV1, MemoryEntryV1, ObservedItemV1, PastActV1,
@@ -11,14 +16,20 @@ use pos_plugin_agent::protocol::model::{
     ProviderInputV1, ReplayCheckV1, ReplaySlotV1, RequestKindV1, TierV1,
 };
 use pos_plugin_agent::protocol::recording::{
-    DecisionRecordFieldsV2, DecisionRecordV2, EmbeddedRecordV1, IssuedRequestV1, ProviderRequestV2,
-    RefusedReissueV1, ReissueRefusalV1, RequestIssuedRecordV1, RequestIssuedV1,
+    DecisionRecordBodyV2, DecisionRecordFieldsV2, DecisionRecordV2, EmbeddedRecordV1,
+    IssuedRequestV1, ProviderRequestV2, RefusedReissueV1, ReissueRefusalV1, RequestIssuedRecordV1,
+    RequestIssuedV1, UnsentDecisionV2, UnsentReasonV1,
+};
+use pos_plugin_agent::protocol::result::{
+    scoring_token_bucket, DecisionOutcomeV2, LocalAttemptOutcomeV1, LocalAttemptRecordV1,
+    MadeWordsV2, ModelNoActionV2, ProviderOutcomeV2, ProviderReportV2, ProviderResultV2,
+    RenderOutcomeV2,
 };
 use pos_plugin_agent::protocol::{
-    AgentDecisionError, AgentDecisionRequestV1, AgentProviderProvenanceV1,
+    AgentDecisionError, AgentDecisionRequestV1, AgentProviderProvenanceV1, DecisionNoActionCodeV1,
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use ulid::Ulid;
 
 const PROVENANCE_KEY: [u8; 32] = [0x0B; 32];
@@ -34,63 +45,6 @@ type Sections = PromptContentSectionsV1<PastActV1>;
 
 /// Decodes one record and encodes it again.
 type Recode = fn(&[u8]) -> Result<Vec<u8>, AgentDecisionError>;
-
-trait TestValueExt<T> {
-    fn test_ok(self) -> T;
-}
-
-impl<T, E: std::fmt::Debug> TestValueExt<T> for Result<T, E> {
-    fn test_ok(self) -> T {
-        self.unwrap_or_else(|error| {
-            std::panic::resume_unwind(Box::new(format!("unexpected fixture error: {error:?}")))
-        })
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        write!(text, "{byte:02x}").test_ok();
-        text
-    })
-}
-
-fn golden() -> BTreeMap<String, String> {
-    serde_json::from_str(include_str!("vectors/model_provider/vectors.json")).test_ok()
-}
-
-fn assert_golden(name: &str, bytes: &[u8]) {
-    assert_eq!(golden().get(name), Some(&hex(bytes)), "{name}");
-}
-
-fn to_cbor(value: &Value) -> Vec<u8> {
-    let mut output = Vec::new();
-    ciborium::ser::into_writer(value, &mut output).test_ok();
-    output
-}
-
-fn from_cbor(bytes: &[u8]) -> Value {
-    ciborium::de::from_reader(bytes).test_ok()
-}
-
-fn span(start: u8) -> [u8; 16] {
-    std::array::from_fn(|index| start + u8::try_from(index).test_ok())
-}
-
-fn entity(start: u8) -> EntityId {
-    EntityId::from_ulid(Ulid::from(span(start)))
-}
-
-fn resident() -> EntityId {
-    entity(0x10)
-}
-
-fn friend() -> EntityId {
-    entity(0x30)
-}
-
-fn place() -> EntityId {
-    entity(0x40)
-}
 
 fn stranger() -> EntityId {
     entity(0x70)
@@ -463,23 +417,119 @@ fn sized(length: usize) -> EmbeddedRecordV1 {
     EmbeddedRecordV1::try_from(embedded_bytes(length)).test_ok()
 }
 
-fn result_item() -> EmbeddedRecordV1 {
-    embedded(vec![
-        Value::from(0),
-        Value::from(2),
-        Value::from(-1),
-        Value::Null,
-        Value::Text("ok".to_owned()),
-        Value::Array(vec![Value::Bytes(vec![9; 32])]),
-    ])
+/// `speech.tell` to the friend on topic 8.
+fn choice() -> ModelChoiceV1 {
+    ModelChoiceV1::try_new(CatalogueEntryV1 {
+        act: act(3, Some(ContentReferenceV1::Entity(friend())), None, vec![]),
+        topic: Some(8),
+    })
+    .test_ok()
 }
 
-fn attempt_item() -> EmbeddedRecordV1 {
+fn confidence(value: u32) -> ModelConfidenceV1 {
+    ModelConfidenceV1::try_from(value).test_ok()
+}
+
+fn answer() -> ProviderDecisionV2 {
+    ProviderDecisionV2::Answer {
+        choice: choice(),
+        confidence: confidence(2336),
+    }
+}
+
+fn chosen() -> DecisionOutcomeV2 {
+    DecisionOutcomeV2::Chosen {
+        choice: choice(),
+        confidence: confidence(2336),
+    }
+}
+
+fn local_attempt(
+    ordinal: u8,
+    outcome: LocalAttemptOutcomeV1,
+    loaded: bool,
+    token_bucket: Option<u8>,
+) -> LocalAttemptRecordV1 {
+    LocalAttemptRecordV1 {
+        ordinal,
+        outcome,
+        loaded_weights_digest: loaded.then(|| golden_digest("loaded_weights_digest")),
+        mee1_digest: golden_digest("environment_cpu_digest"),
+        token_bucket,
+    }
+}
+
+fn failed_attempt() -> LocalAttemptRecordV1 {
+    local_attempt(0, LocalAttemptOutcomeV1::EngineError, false, None)
+}
+
+fn answered_attempt(ordinal: u8) -> LocalAttemptRecordV1 {
+    local_attempt(ordinal, LocalAttemptOutcomeV1::Answered, true, Some(15))
+}
+
+fn local(
+    weight_vector_digest: Option<[u8; 32]>,
+    attempts: Vec<LocalAttemptRecordV1>,
+) -> ProviderReportV2 {
+    ProviderReportV2::Local {
+        weight_vector_digest,
+        loaded_weights_digest: golden_digest("loaded_weights_digest"),
+        mee1_digest: golden_digest("environment_cpu_digest"),
+        attempts,
+    }
+}
+
+const fn hosted(attempts: Vec<EmbeddedRecordV1>) -> ProviderReportV2 {
+    ProviderReportV2::Hosted {
+        served_model_digest: None,
+        public_model_id: None,
+        attempts,
+    }
+}
+
+fn hosted_attempt() -> EmbeddedRecordV1 {
     embedded(vec![
         Value::from(0),
         Value::from(0),
         Value::Bytes(vec![0x0A; 32]),
     ])
+}
+
+const fn decided(
+    outcome: DecisionOutcomeV2,
+    provider: Option<ProviderReportV2>,
+) -> ProviderResultV2 {
+    ProviderResultV2 {
+        outcome: ProviderOutcomeV2::Decision(outcome),
+        provider,
+    }
+}
+
+const fn no_action(
+    reason: ModelNoActionV2,
+    provider: Option<ProviderReportV2>,
+) -> ProviderResultV2 {
+    decided(DecisionOutcomeV2::NoAction(reason), provider)
+}
+
+const fn rendered(
+    outcome: RenderOutcomeV2,
+    provider: Option<ProviderReportV2>,
+) -> ProviderResultV2 {
+    ProviderResultV2 {
+        outcome: ProviderOutcomeV2::Render(outcome),
+        provider,
+    }
+}
+
+const fn words() -> RenderOutcomeV2 {
+    RenderOutcomeV2::Words {
+        artifact_digest: [0x0D; 32],
+        made: MadeWordsV2 {
+            length_bucket: 3,
+            check_code: 1,
+        },
+    }
 }
 
 fn decision_fields() -> DecisionRecordFieldsV2 {
@@ -491,9 +541,14 @@ fn decision_fields() -> DecisionRecordFieldsV2 {
         reissued_in_place: false,
         integrity_tag: decision_check().integrity_tag(&PROVENANCE_KEY),
         slot: slot(),
-        response_digest: Some([0x0C; 32]),
-        result: result_item(),
-        attempts: vec![attempt_item(), attempt_item()],
+        response_digest: Some(answer().response_digest()),
+        result: decided(
+            chosen(),
+            Some(local(
+                Some(golden_digest("weight_vector_digest")),
+                vec![failed_attempt(), answered_attempt(1)],
+            )),
+        ),
     }
 }
 
@@ -512,13 +567,27 @@ fn render_fields() -> DecisionRecordFieldsV2 {
         integrity_tag: render_check().integrity_tag(&PROVENANCE_KEY),
         slot: render_slot(),
         response_digest: None,
-        result: result_item(),
-        attempts: vec![],
+        result: rendered(words(), Some(hosted(vec![]))),
     }
 }
 
+fn sent(fields: DecisionRecordFieldsV2) -> Result<DecisionRecordV2, AgentDecisionError> {
+    DecisionRecordV2::try_new(DecisionRecordBodyV2::Sent(Box::new(fields)))
+}
+
 fn record(fields: DecisionRecordFieldsV2) -> DecisionRecordV2 {
-    DecisionRecordV2::try_new(fields).test_ok()
+    sent(fields).test_ok()
+}
+
+fn unsent(
+    slot: ReplaySlotV1,
+    reason: UnsentReasonV1,
+) -> Result<DecisionRecordV2, AgentDecisionError> {
+    DecisionRecordV2::try_new(DecisionRecordBodyV2::Unsent(Box::new(UnsentDecisionV2 {
+        request: request_v1(42),
+        slot,
+        reason,
+    })))
 }
 
 fn recode_slot(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
@@ -545,6 +614,18 @@ fn recode_record(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
     DecisionRecordV2::decode(bytes).map(|value| value.encode())
 }
 
+fn recode_response(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    ProviderDecisionV2::decode(bytes).map(|value| value.encode())
+}
+
+fn recode_action(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    AgentActionV2::decode(bytes).map(|value| value.encode())
+}
+
+fn recode_attempt(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
+    LocalAttemptRecordV1::decode(bytes).map(|value| value.encode())
+}
+
 fn recode_prompt(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
     PromptContentV1::decode(bytes, &rules()).map(|value| value.encode())
 }
@@ -553,7 +634,7 @@ fn recode_speech(bytes: &[u8]) -> Result<Vec<u8>, AgentDecisionError> {
     SpeechRenderContentV1::decode(bytes, &rules()).map(|value| value.encode())
 }
 
-const RECORDS: [(&str, Recode); 22] = [
+const RECORDS: [(&str, Recode); 35] = [
     ("slot", recode_slot),
     ("render_slot", recode_slot),
     ("input", recode_input),
@@ -574,53 +655,22 @@ const RECORDS: [(&str, Recode); 22] = [
     ("record_render", recode_record),
     ("record_reissued", recode_record),
     ("record_render_reissued", recode_record),
+    ("record_revoked", recode_record),
+    ("record_closed", recode_record),
+    ("record_rejected", recode_record),
+    ("record_withheld", recode_record),
+    ("record_unsent_unavailable", recode_record),
+    ("record_unsent_content", recode_record),
+    ("record_unsent_too_large", recode_record),
+    ("response_answer", recode_response),
+    ("response_no_action", recode_response),
+    ("action", recode_action),
+    ("attempt_failed", recode_attempt),
+    ("attempt_answered", recode_attempt),
+    ("issued_refused_prompt", recode_issued),
     ("prompt_content", recode_prompt),
     ("speech_content", recode_speech),
 ];
-
-fn unhex(text: &str) -> Vec<u8> {
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).test_ok(), 16).test_ok())
-        .collect()
-}
-
-fn golden_bytes(name: &str) -> Vec<u8> {
-    unhex(golden().get(name).map_or("", String::as_str))
-}
-
-/// The value with one node at a time replaced by a float.
-fn with_a_float(value: &Value) -> Vec<Value> {
-    let mut variants = vec![Value::Float(1.5)];
-    if let Value::Array(items) = value {
-        for (index, item) in items.iter().enumerate() {
-            for variant in with_a_float(item) {
-                let mut changed = items.clone();
-                changed[index] = variant;
-                variants.push(Value::Array(changed));
-            }
-        }
-    }
-    variants
-}
-
-/// The value with one array at a time cut to a shorter length.
-fn cut_short(value: &Value) -> Vec<Value> {
-    let mut variants = Vec::new();
-    if let Value::Array(items) = value {
-        for length in 0..items.len() {
-            variants.push(Value::Array(items[..length].to_vec()));
-        }
-        for (index, item) in items.iter().enumerate() {
-            for variant in cut_short(item) {
-                let mut changed = items.clone();
-                changed[index] = variant;
-                variants.push(Value::Array(changed));
-            }
-        }
-    }
-    variants
-}
 
 #[test]
 fn golden_vectors_are_decoded_and_encoded_exactly() {
@@ -705,6 +755,7 @@ fn every_tier_and_refusal_reason_matches_its_golden_vector() {
             "issued_refused_changed",
             ReissueRefusalV1::ContentChangedAtReissue,
         ),
+        ("issued_refused_prompt", ReissueRefusalV1::PromptTooLarge),
     ] {
         assert_golden(name, &refusal(render_slot(), reason).test_ok().encode());
     }
@@ -758,24 +809,503 @@ fn request_issued_records_match_the_golden_vectors() {
     );
 }
 
+/// The decision fields with another outcome and no response digest.
+fn without_response(result: ProviderResultV2) -> DecisionRecordFieldsV2 {
+    let mut fields = decision_fields();
+    fields.response_digest = None;
+    fields.result = result;
+    fields
+}
+
 #[test]
 fn decision_records_match_the_golden_vectors() {
     let decision = record(decision_fields());
-    let mut reissued = decision_fields();
+    let mut reissued = without_response(no_action(ModelNoActionV2::ConsentChangedBeforeSend, None));
     reissued.reissued_in_place = true;
-    reissued.response_digest = None;
-    reissued.attempts.truncate(1);
     let mut render_reissued = render_fields();
     render_reissued.reissued_in_place = true;
-    render_reissued.response_digest = Some([0x0C; 32]);
-    render_reissued.attempts = vec![attempt_item()];
+    render_reissued.result = rendered(words(), Some(hosted(vec![hosted_attempt()])));
 
     assert_golden("record_decision", &decision.encode());
     assert_golden("record_decision_hash", &decision.hash());
     assert_golden("record_render", &record(render_fields()).encode());
     assert_golden("record_reissued", &record(reissued).encode());
     assert_golden("record_render_reissued", &record(render_reissued).encode());
-    assert_eq!(decision.fields(), &decision_fields());
+    assert_eq!(
+        decision.body(),
+        &DecisionRecordBodyV2::Sent(Box::new(decision_fields()))
+    );
+}
+
+#[test]
+fn no_action_records_match_the_golden_vectors() {
+    let one_attempt = || Some(local(None, vec![answered_attempt(0)]));
+    let revoked = record(without_response(no_action(
+        ModelNoActionV2::ConsentChangedBeforeCommit {
+            consent_position: 812,
+        },
+        one_attempt(),
+    )));
+    let closed = record(without_response(no_action(
+        ModelNoActionV2::ExchangeClosed,
+        one_attempt(),
+    )));
+    let rejected = record(without_response(no_action(
+        ModelNoActionV2::Provider(DecisionNoActionCodeV1::ProviderTimeout),
+        Some(hosted(vec![hosted_attempt()])),
+    )));
+    let mut withheld = render_fields();
+    withheld.result = rendered(
+        RenderOutcomeV2::Withheld {
+            reason: ModelNoActionV2::ContentCheck,
+            made: Some(MadeWordsV2 {
+                length_bucket: 4,
+                check_code: 2,
+            }),
+        },
+        one_attempt(),
+    );
+    let withheld = record(withheld);
+
+    assert_golden("record_revoked", &revoked.encode());
+    assert_golden("record_revoked_hash", &revoked.hash());
+    assert_golden("record_closed", &closed.encode());
+    assert_golden("record_closed_hash", &closed.hash());
+    assert_golden("record_rejected", &rejected.encode());
+    assert_golden("record_rejected_hash", &rejected.hash());
+    assert_golden("record_withheld", &withheld.encode());
+    assert_golden("record_withheld_hash", &withheld.hash());
+}
+
+#[test]
+fn unsent_records_match_the_golden_vectors() {
+    for (name, reason) in [
+        (
+            "record_unsent_unavailable",
+            UnsentReasonV1::ProviderUnavailable,
+        ),
+        (
+            "record_unsent_content",
+            UnsentReasonV1::PromptContentInvalid,
+        ),
+        ("record_unsent_too_large", UnsentReasonV1::PromptTooLarge),
+    ] {
+        let kept = unsent(slot(), reason).test_ok();
+        assert_golden(name, &kept.encode());
+        assert_golden(&format!("{name}_hash"), &kept.hash());
+        assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
+    }
+    assert_eq!(
+        unsent(render_slot(), UnsentReasonV1::PromptTooLarge),
+        Err(AgentDecisionError::InconsistentModelRecord)
+    );
+    let bytes = golden_bytes("record_unsent_unavailable");
+    for (path, value) in [
+        (&[3, 3][..], Value::from(43)),
+        (&[4][..], Value::Bytes(vec![0; 32])),
+        (&[6][..], Value::from(2)),
+    ] {
+        let changed = patched(&bytes, path, value);
+        assert!(DecisionRecordV2::decode(&changed).is_err(), "{path:?}");
+    }
+    let short = patched(&bytes, &[3], Value::Array(vec![]));
+    assert_eq!(
+        DecisionRecordV2::decode(&short),
+        Err(AgentDecisionError::MalformedWire)
+    );
+}
+
+#[test]
+fn responses_actions_and_attempts_match_the_golden_vectors() {
+    let action = AgentActionV2::try_new(AgentActionFieldsV2 {
+        choice: choice(),
+        confidence: confidence(2336),
+        driver_tick: 7,
+        catalogue_hash: [0xAA; 32],
+        decision_record_hash: record(decision_fields()).hash(),
+    })
+    .test_ok();
+
+    assert_golden("response_answer", &answer().encode());
+    assert_golden("response_digest", &answer().response_digest());
+    assert_golden("response_no_action", &ProviderDecisionV2::NoAction.encode());
+    assert_golden("action", &action.encode());
+    assert_golden("attempt_failed", &failed_attempt().encode());
+    assert_golden("attempt_failed_digest", &failed_attempt().digest());
+    assert_golden("attempt_answered", &answered_attempt(1).encode());
+    assert_golden("attempt_answered_digest", &answered_attempt(1).digest());
+    assert_eq!(ProviderDecisionV2::decode(&answer().encode()), Ok(answer()));
+    assert_eq!(AgentActionV2::decode(&action.encode()), Ok(action.clone()));
+    assert_eq!(action.fields().driver_tick, 7);
+    assert_eq!(choice().entry().topic, Some(8));
+    assert_eq!(confidence(2336).get(), 2336);
+}
+
+#[test]
+fn a_choice_and_its_confidence_are_bounded() {
+    assert_eq!(confidence(0).get(), 0);
+    assert_eq!(confidence(1 << 20).get(), 1 << 20);
+    assert_eq!(
+        ModelConfidenceV1::try_from((1 << 20) + 1),
+        Err(AgentDecisionError::InvalidConfidence)
+    );
+    let values = |count| vec![ContentValueV1::Integer(-3); count];
+    let entry = |target, reference, count| CatalogueEntryV1 {
+        act: act(2, target, reference, values(count)),
+        topic: None,
+    };
+    let named = Some(ContentReferenceV1::Entity(friend()));
+    let ranked = Some(ContentReferenceV1::StandIn(0));
+    assert!(ModelChoiceV1::try_new(entry(named, named, 4)).is_ok());
+    for refused in [
+        entry(named, named, 5),
+        entry(ranked, None, 0),
+        entry(None, ranked, 0),
+    ] {
+        assert_eq!(
+            ModelChoiceV1::try_new(refused),
+            Err(AgentDecisionError::InconsistentModelRecord)
+        );
+    }
+    let wait = ModelChoiceV1::try_new(CatalogueEntryV1 {
+        act: act(0, None, None, vec![]),
+        topic: None,
+    })
+    .test_ok();
+    assert_eq!(
+        AgentActionV2::try_new(AgentActionFieldsV2 {
+            choice: wait,
+            confidence: confidence(1),
+            driver_tick: 7,
+            catalogue_hash: [0xAA; 32],
+            decision_record_hash: [0xAB; 32],
+        }),
+        Err(AgentDecisionError::InconsistentModelRecord)
+    );
+}
+
+#[test]
+fn local_attempts_have_closed_codes_and_four_ordinals() {
+    for (outcome, code, live) in [
+        (LocalAttemptOutcomeV1::Answered, 0, None),
+        (
+            LocalAttemptOutcomeV1::EngineError,
+            1,
+            Some(DecisionNoActionCodeV1::ProviderUnavailable),
+        ),
+        (
+            LocalAttemptOutcomeV1::OutOfMemory,
+            2,
+            Some(DecisionNoActionCodeV1::ProviderUnavailable),
+        ),
+        (
+            LocalAttemptOutcomeV1::Late,
+            3,
+            Some(DecisionNoActionCodeV1::ProviderUnavailable),
+        ),
+        (
+            LocalAttemptOutcomeV1::RefusedByHostCheck,
+            4,
+            Some(DecisionNoActionCodeV1::ResponseValueInvalid),
+        ),
+    ] {
+        assert_eq!(outcome.code(), code);
+        assert_eq!(outcome.live_no_action(), live);
+        let attempt = local_attempt(3, outcome, false, None);
+        assert_eq!(LocalAttemptRecordV1::decode(&attempt.encode()), Ok(attempt));
+    }
+    let bytes = failed_attempt().encode();
+    for (index, value) in [(2, 4), (3, 5)] {
+        let changed = patched(&bytes, &[index], Value::from(value));
+        assert_eq!(
+            LocalAttemptRecordV1::decode(&changed),
+            Err(AgentDecisionError::MalformedWire)
+        );
+    }
+    for (tokens, bucket) in [(1, 0), (2, 1), (3, 2), (4, 2), (5, 3), (u32::MAX, 32)] {
+        let tokens = NonZeroU32::new(tokens).unwrap_or(NonZeroU32::MIN);
+        assert_eq!(scoring_token_bucket(tokens), bucket, "{tokens}");
+    }
+}
+
+/// Every reason with its code.
+const REASONS: [(ModelNoActionV2, u8); 18] = [
+    (provider(DecisionNoActionCodeV1::ProviderUnavailable), 1),
+    (provider(DecisionNoActionCodeV1::ProviderTimeout), 2),
+    (provider(DecisionNoActionCodeV1::ProviderRejected), 3),
+    (provider(DecisionNoActionCodeV1::ProviderRateLimited), 4),
+    (provider(DecisionNoActionCodeV1::ProviderNoAction), 5),
+    (provider(DecisionNoActionCodeV1::ResponseTooLarge), 6),
+    (provider(DecisionNoActionCodeV1::ResponseMalformed), 7),
+    (
+        provider(DecisionNoActionCodeV1::ResponseVersionUnsupported),
+        8,
+    ),
+    (provider(DecisionNoActionCodeV1::ResponseValueInvalid), 9),
+    (ModelNoActionV2::PromptContentInvalid, 10),
+    (ModelNoActionV2::GateBlocked, 11),
+    (ModelNoActionV2::ConsentChangedBeforeSend, 12),
+    (
+        ModelNoActionV2::ConsentChangedBeforeCommit {
+            consent_position: 5,
+        },
+        13,
+    ),
+    (ModelNoActionV2::PromptTooLarge, 14),
+    (ModelNoActionV2::PresentationOnly, 15),
+    (ModelNoActionV2::ContentCheck, 16),
+    (ModelNoActionV2::TargetCap, 17),
+    (ModelNoActionV2::ExchangeClosed, 18),
+];
+
+const fn provider(code: DecisionNoActionCodeV1) -> ModelNoActionV2 {
+    ModelNoActionV2::Provider(code)
+}
+
+/// The decision record of a no-action outcome, if one may be made.
+fn decision_of(
+    reason: ModelNoActionV2,
+    reported: bool,
+    digest: Option<[u8; 32]>,
+) -> Result<DecisionRecordV2, AgentDecisionError> {
+    let report = reported.then(|| local(None, vec![]));
+    let mut fields = without_response(no_action(reason, report));
+    fields.response_digest = digest;
+    sent(fields)
+}
+
+#[test]
+fn every_reason_admits_only_its_provider_and_response_digest() {
+    let refused_bytes = Some([0x0C; 32]);
+    let rebuilt = Some(ProviderDecisionV2::NoAction.response_digest());
+    for (reason, code) in REASONS {
+        assert_eq!(reason.code(), code);
+        assert_eq!(reason.consent_position(), (code == 13).then_some(5));
+        let sent_to_a_provider = [2, 3, 4, 5, 6, 7, 8, 9, 11, 16, 17, 18].contains(&code);
+        let may_have_been = [1, 13].contains(&code);
+        let decision_may_hold = ![15, 16].contains(&code);
+        for reported in [false, true] {
+            for digest in [None, refused_bytes, rebuilt] {
+                let provider_agrees = may_have_been || reported == sent_to_a_provider;
+                let digest_agrees = match code {
+                    5 => digest == rebuilt,
+                    6 => true,
+                    7..=9 => digest.is_some(),
+                    _ => digest.is_none(),
+                };
+                let made = decision_of(reason, reported, digest);
+                assert_eq!(
+                    made.is_ok(),
+                    decision_may_hold && provider_agrees && digest_agrees,
+                    "{code} {reported} {digest:?}"
+                );
+                if let Ok(kept) = made {
+                    assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
+                }
+            }
+        }
+    }
+    let unknown = patched(&golden_bytes("record_closed"), &[9, 1, 1], Value::from(19));
+    assert_eq!(
+        DecisionRecordV2::decode(&unknown),
+        Err(AgentDecisionError::MalformedWire)
+    );
+    let stray_position = patched(&golden_bytes("record_closed"), &[9, 1, 2], Value::from(812));
+    assert!(DecisionRecordV2::decode(&stray_position).is_err());
+}
+
+#[test]
+fn a_render_result_agrees_with_its_reason() {
+    for (reason, code) in REASONS {
+        let sent_to_a_provider = [2, 3, 4, 5, 6, 7, 8, 9, 11, 16, 17, 18].contains(&code);
+        let may_have_been = [1, 13].contains(&code);
+        for reported in [false, true] {
+            let mut fields = render_fields();
+            fields.result = rendered(
+                RenderOutcomeV2::Withheld { reason, made: None },
+                reported.then(|| local(None, vec![])),
+            );
+            let made = sent(fields);
+            assert_eq!(
+                made.is_ok(),
+                may_have_been || reported == sent_to_a_provider,
+                "{code} {reported}"
+            );
+            if let Ok(kept) = made {
+                assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
+            }
+        }
+    }
+    record_refused(render_fields(), |fields| {
+        fields.response_digest = Some([0x0C; 32]);
+    });
+    record_refused(render_fields(), |fields| {
+        fields.result = rendered(words(), None);
+    });
+    record_refused(render_fields(), |fields| {
+        fields.result = rendered(
+            words(),
+            Some(local(Some([1; 32]), vec![answered_attempt(0)])),
+        );
+    });
+    let one_bucket = patched(&golden_bytes("record_withheld"), &[8, 1, 4], Value::Null);
+    assert!(DecisionRecordV2::decode(&one_bucket).is_err());
+}
+
+#[test]
+fn a_choice_needs_its_digest_provider_and_weight_vector() {
+    assert_eq!(chosen().rebuilt_response(), Some(answer()));
+    assert_eq!(
+        DecisionOutcomeV2::NoAction(ModelNoActionV2::TargetCap).rebuilt_response(),
+        None
+    );
+    record_refused(decision_fields(), |fields| fields.response_digest = None);
+    record_refused(decision_fields(), |fields| {
+        fields.response_digest = Some([0x0C; 32]);
+    });
+    record_refused(decision_fields(), |fields| fields.result.provider = None);
+    record_refused(decision_fields(), |fields| {
+        fields.result = decided(chosen(), Some(local(None, vec![answered_attempt(0)])));
+    });
+    record_refused(decision_fields(), |fields| {
+        fields.result = rendered(words(), Some(hosted(vec![])));
+    });
+    record_refused(decision_fields(), |fields| {
+        fields.result = decided(
+            DecisionOutcomeV2::Chosen {
+                choice: choice(),
+                confidence: confidence(0),
+            },
+            Some(local(Some([1; 32]), vec![answered_attempt(0)])),
+        );
+        fields.response_digest = Some(
+            ProviderDecisionV2::Answer {
+                choice: choice(),
+                confidence: confidence(0),
+            }
+            .response_digest(),
+        );
+    });
+    record_refused(decision_fields(), |fields| {
+        fields.result = no_action(
+            provider(DecisionNoActionCodeV1::ProviderUnavailable),
+            Some(local(Some([1; 32]), vec![])),
+        );
+        fields.response_digest = None;
+    });
+    let mut from_a_host = decision_fields();
+    from_a_host.result = decided(chosen(), Some(hosted(vec![])));
+    let kept = record(from_a_host);
+    assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
+}
+
+#[test]
+fn local_attempts_are_numbered_from_zero_and_at_most_four() {
+    let with = |ordinals: &[u8]| {
+        let mut fields = decision_fields();
+        fields.result = decided(
+            chosen(),
+            Some(local(
+                Some([1; 32]),
+                ordinals.iter().copied().map(answered_attempt).collect(),
+            )),
+        );
+        sent(fields)
+    };
+    assert!(with(&[0, 1, 2, 3]).is_ok());
+    for ordinals in [&[1][..], &[0, 0], &[0, 2], &[0, 1, 2, 3, 4]] {
+        assert_eq!(
+            with(ordinals),
+            Err(AgentDecisionError::InconsistentModelRecord),
+            "{ordinals:?}"
+        );
+    }
+}
+
+/// A decision, or a render withheld or made, on the local provider.
+fn admits_local(outcome: ProviderOutcomeV2, attempts: Vec<LocalAttemptRecordV1>) -> bool {
+    let mut fields = match outcome {
+        ProviderOutcomeV2::Decision(_) => decision_fields(),
+        ProviderOutcomeV2::Render(_) => render_fields(),
+    };
+    let chosen_digest = golden_digest("weight_vector_digest");
+    let weight_vector = (outcome == ProviderOutcomeV2::Decision(chosen())).then_some(chosen_digest);
+    if let ProviderOutcomeV2::Decision(DecisionOutcomeV2::NoAction(reason)) = &outcome {
+        let refused_bytes = [
+            provider(DecisionNoActionCodeV1::ResponseMalformed),
+            provider(DecisionNoActionCodeV1::ResponseValueInvalid),
+        ]
+        .contains(reason);
+        fields.response_digest = refused_bytes.then_some([0x0C; 32]);
+    }
+    fields.result = ProviderResultV2 {
+        outcome,
+        provider: Some(local(weight_vector, attempts)),
+    };
+    sent(fields)
+        .map(|kept| assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept)))
+        .is_ok()
+}
+
+const fn withheld(reason: ModelNoActionV2) -> ProviderOutcomeV2 {
+    ProviderOutcomeV2::Render(RenderOutcomeV2::Withheld { reason, made: None })
+}
+
+const fn unmade(reason: ModelNoActionV2) -> ProviderOutcomeV2 {
+    ProviderOutcomeV2::Decision(DecisionOutcomeV2::NoAction(reason))
+}
+
+#[test]
+fn a_local_result_is_that_of_its_last_attempt() {
+    use LocalAttemptOutcomeV1::{Answered, EngineError, Late, OutOfMemory, RefusedByHostCheck};
+    let unavailable = provider(DecisionNoActionCodeV1::ProviderUnavailable);
+    let invalid = provider(DecisionNoActionCodeV1::ResponseValueInvalid);
+    let choice = ProviderOutcomeV2::Decision(chosen());
+    let made = ProviderOutcomeV2::Render(words());
+    // For each last outcome: choice, words, reasons 1, 7 and 9, render reason 9.
+    for (last, admitted) in [
+        (Answered, [true, true, true, true, false, true]),
+        (EngineError, [false, false, true, false, false, true]),
+        (OutOfMemory, [false, false, true, false, false, true]),
+        (Late, [false, false, true, false, false, true]),
+        (RefusedByHostCheck, [false, false, false, false, true, true]),
+    ] {
+        let results = [
+            choice.clone(),
+            made.clone(),
+            unmade(unavailable),
+            unmade(provider(DecisionNoActionCodeV1::ResponseMalformed)),
+            unmade(invalid),
+            withheld(invalid),
+        ];
+        let attempts = vec![answered_attempt(0), local_attempt(1, last, true, None)];
+        assert_eq!(
+            results.map(|result| admits_local(result, attempts.clone())),
+            admitted,
+            "{last:?}"
+        );
+        assert!(admits_local(unmade(ModelNoActionV2::GateBlocked), attempts));
+    }
+    assert!(!admits_local(choice, vec![]));
+    assert!(!admits_local(made, vec![]));
+    assert!(admits_local(unmade(invalid), vec![]));
+}
+
+#[test]
+fn a_local_result_ran_on_what_its_last_attempt_ran_on() {
+    let choice = ProviderOutcomeV2::Decision(chosen());
+    let with = |change: fn(&mut LocalAttemptRecordV1)| {
+        let mut last = answered_attempt(1);
+        change(&mut last);
+        admits_local(choice.clone(), vec![failed_attempt(), last])
+    };
+    assert!(with(|_| ()));
+    assert!(with(|last| last.loaded_weights_digest = None));
+    assert!(!with(|last| last.loaded_weights_digest = Some([1; 32])));
+    assert!(!with(|last| last.mee1_digest = [1; 32]));
+    let mut earlier = failed_attempt();
+    earlier.mee1_digest = [1; 32];
+    assert!(admits_local(choice, vec![earlier, answered_attempt(1)]));
 }
 
 #[test]
@@ -882,6 +1412,7 @@ fn every_tier_configuration_kind_and_refusal_reason_round_trips() {
         ReissueRefusalV1::ContentUnavailable,
         ReissueRefusalV1::ContentChangedAtReissue,
         ReissueRefusalV1::StrictTierNoWords,
+        ReissueRefusalV1::PromptTooLarge,
     ] {
         let refused = refusal(render_slot(), reason).test_ok();
         assert_eq!(
@@ -891,28 +1422,20 @@ fn every_tier_configuration_kind_and_refusal_reason_round_trips() {
     }
 }
 
-/// The record with one top-level element replaced.
-fn patched(bytes: &[u8], index: usize, value: Value) -> Vec<u8> {
-    let mut tree = from_cbor(bytes);
-    if let Value::Array(items) = &mut tree {
-        items[index] = value;
-    }
-    to_cbor(&tree)
-}
-
 #[test]
 fn unknown_codes_are_rejected() {
-    let cases: [(Recode, Vec<u8>, usize, u8); 7] = [
+    let cases: [(Recode, Vec<u8>, usize, u8); 8] = [
         (recode_slot, slot().encode(), 2, 2),
         (recode_input, input().encode(), 7, 2),
         (recode_input, input().encode(), 9, 3),
         (recode_check, decision_check().encode(), 6, 2),
         (recode_issued, golden_bytes("issued_refused"), 5, 0),
+        (recode_issued, golden_bytes("issued_refused_prompt"), 5, 6),
         (recode_issued, golden_bytes("issued_render_reissue"), 2, 5),
-        (recode_record, golden_bytes("record_decision"), 2, 4),
+        (recode_record, golden_bytes("record_decision"), 2, 5),
     ];
     for (recode, bytes, index, code) in cases {
-        let unknown = patched(&bytes, index, Value::from(code));
+        let unknown = patched(&bytes, &[index], Value::from(code));
         assert!(recode(&unknown).is_err(), "{index} {code}");
     }
 }
@@ -960,7 +1483,7 @@ fn only_a_render_can_be_refused_for_want_of_words() {
 fn record_refused(mut fields: DecisionRecordFieldsV2, change: fn(&mut DecisionRecordFieldsV2)) {
     change(&mut fields);
     assert_eq!(
-        DecisionRecordV2::try_new(fields),
+        sent(fields),
         Err(AgentDecisionError::InconsistentModelRecord)
     );
 }
@@ -980,21 +1503,20 @@ fn a_decision_record_must_agree_with_its_request_and_slot() {
     });
 }
 
+/// A render record of a hosted provider with these attempts.
+fn hosted_render(attempts: Vec<EmbeddedRecordV1>) -> DecisionRecordFieldsV2 {
+    let mut fields = render_fields();
+    fields.result = rendered(words(), Some(hosted(attempts)));
+    fields
+}
+
 #[test]
-fn decision_record_items_and_attempts_are_bounded() {
-    let mut largest = decision_fields();
-    largest.result = sized(320);
-    largest.attempts = vec![sized(256); 4];
-    let largest = record(largest);
+fn hosted_attempts_are_bounded() {
+    let largest = record(hosted_render(vec![sized(256); 4]));
     assert_eq!(DecisionRecordV2::decode(&largest.encode()), Ok(largest));
 
-    record_refused(decision_fields(), |fields| fields.result = sized(321));
-    record_refused(decision_fields(), |fields| {
-        fields.attempts = vec![sized(257)];
-    });
-    record_refused(decision_fields(), |fields| {
-        fields.attempts = vec![attempt_item(); 5];
-    });
+    record_refused(hosted_render(vec![sized(257)]), |_| {});
+    record_refused(hosted_render(vec![hosted_attempt(); 5]), |_| {});
 }
 
 #[test]
@@ -1002,6 +1524,7 @@ fn an_embedded_record_is_one_bounded_canonical_array() {
     assert_eq!(sized(2048).as_bytes().len(), 2048);
     let flags = embedded(vec![Value::Bool(true), Value::Bool(false)]);
     assert_eq!(flags.as_bytes(), [0x82, 0xf5, 0xf4]);
+    assert_eq!(embedded(vec![Value::Null]).as_bytes(), [0x81, 0xf6]);
     let refused = [
         embedded_bytes(2049),
         vec![0x00],
@@ -1034,9 +1557,11 @@ fn an_embedded_record_is_no_deeper_than_its_decision_record_can_hold() {
         EmbeddedRecordV1::try_from(nested(17)),
         Err(AgentDecisionError::MalformedWire)
     );
-    let mut fields = decision_fields();
-    fields.result = deepest.clone();
-    fields.attempts = vec![deepest];
+    let mut fields = hosted_render(vec![deepest.clone()]);
+    fields.request = ProviderRequestV2::Render {
+        request: deepest,
+        request_hash: [8; 32],
+    };
     let kept = record(fields);
     assert_eq!(DecisionRecordV2::decode(&kept.encode()), Ok(kept));
 }
@@ -1106,16 +1631,13 @@ fn the_largest_fixed_field_records_are_decoded() {
     body.check = compared.clone();
     body.parent = Some([0xEE; 32]);
     let sent = issued(body).test_ok();
-    let mut fields = render_fields();
+    let mut fields = hosted_render(vec![sized(256); 4]);
     fields.request = ProviderRequestV2::Render {
         request: sized(2048),
         request_hash: [8; 32],
     };
     fields.reissued_in_place = true;
     fields.slot.tick = u64::MAX;
-    fields.response_digest = Some([0x0C; 32]);
-    fields.result = sized(320);
-    fields.attempts = vec![sized(256); 4];
     let kept = record(fields);
 
     assert_eq!(ReplaySlotV1::decode(&widest.encode()), Ok(widest));
