@@ -8,7 +8,7 @@ use ciborium::value::Value;
 const RESPONSE_LIMIT: usize = 256;
 const ACTION_LIMIT: usize = 512;
 const MAX_CHOICE_VALUES: usize = 4;
-const WAIT_ACT_KIND: u16 = 0;
+pub(crate) const WAIT_ACT_KIND: u16 = 0;
 const CERTAIN: u32 = 1 << 20;
 
 const RESPONSE_MAGIC: [u8; 4] = *b"PDP1";

@@ -1,0 +1,517 @@
+//! The speech rules: the golden catalogue sections, the scenes the decision
+//! text names, and the exact commit checks.
+
+include!("resident_support/shared.rs");
+
+use pos_core::ids::EntityId;
+use pos_plugin_agent::protocol::content::{
+    CatalogueEntryV1, ContentActV1, ContentObservationsV1, ContentReferenceV1, ContentRulesV1,
+    ContentValueV1, EntityEntryV1, ObservedItemV1, PromptContentSectionsV1, PromptContentV1,
+    ResidentStateV1,
+};
+use pos_plugin_agent::protocol::result::ModelNoActionV2;
+use pos_plugin_agent::protocol::AgentDecisionError;
+use pos_plugin_agent::resident::act::{ResidentHistoryV1, SpeechActV1, SpeechKindV1};
+use pos_plugin_agent::resident::speech::{check_commit, resident_catalogue};
+use pos_plugin_agent::resident::ResidentRoomV1;
+use SpeechKindV1::{Accept, Ask, Greet, Leave, Offer, Refuse, Tell};
+
+const CLOSED: Result<(), ModelNoActionV2> = Err(ModelNoActionV2::ExchangeClosed);
+const CAPPED: Result<(), ModelNoActionV2> = Err(ModelNoActionV2::TargetCap);
+
+fn r() -> EntityId {
+    id(0x10)
+}
+
+fn a() -> EntityId {
+    id(0xA0)
+}
+
+fn b() -> EntityId {
+    id(0xB0)
+}
+
+fn golden(name: &str) -> String {
+    let vectors: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("vectors/resident/vectors.json")).test_ok();
+    vectors.get(name).cloned().test_ok()
+}
+
+/// A room of two who may address each other on one topic.
+fn pair() -> ResidentRoomV1 {
+    let mut room = room(rules());
+    room.targets = [a(), b()].into();
+    room.speech_topics = [1].into();
+    room
+}
+
+fn history(resident: EntityId, acts: &[SpeechActV1]) -> ResidentHistoryV1 {
+    ResidentHistoryV1::try_new(resident, &items_of(resident, acts)).test_ok()
+}
+
+const fn name(kind: SpeechKindV1) -> &'static str {
+    match kind {
+        Greet => "greet",
+        Ask => "ask",
+        Tell => "tell",
+        Offer => "offer",
+        Accept => "accept",
+        Refuse => "refuse",
+        Leave => "leave",
+    }
+}
+
+/// What `actor` may say to `other` at `tick`, as `kind` or `kind@named`.
+fn offers(
+    room: &ResidentRoomV1,
+    acts: &[SpeechActV1],
+    actor: EntityId,
+    other: EntityId,
+    tick: u64,
+) -> Vec<String> {
+    let mut offers: Vec<String> = resident_catalogue(room, &history(actor, acts), tick)
+        .iter()
+        .filter_map(|entry| SpeechActV1::try_from_choice(tick, actor, entry).test_ok())
+        .filter(|offered| offered.target == other)
+        .map(|offered| {
+            let named = offered
+                .names
+                .map_or_else(String::new, |at| format!("@{at}"));
+            format!("{}{named}", name(offered.kind))
+        })
+        .collect();
+    offers.sort();
+    offers
+}
+
+fn check(
+    room: &ResidentRoomV1,
+    acts: &[SpeechActV1],
+    chosen: SpeechActV1,
+) -> Result<(), ModelNoActionV2> {
+    check_commit(room, &history(chosen.actor, acts), &chosen)
+}
+
+const STARTS: [&str; 4] = ["ask", "greet", "offer", "tell"];
+
+fn section(catalogue: Vec<CatalogueEntryV1>) -> String {
+    let people = [r(), a(), b()];
+    let content_rules = ContentRulesV1 {
+        entities: people.into(),
+        participant_kinds: [2].into(),
+        act_kinds: (0..=7).collect(),
+        ..ContentRulesV1::default()
+    };
+    let entities = people
+        .into_iter()
+        .zip(1..)
+        .map(|(entity, number): (_, u8)| EntityEntryV1::Named {
+            entity,
+            kind: 2,
+            display_name: format!("agent {number}"),
+        })
+        .collect();
+    let record = PromptContentV1::try_new(
+        PromptContentSectionsV1 {
+            observations: ContentObservationsV1 {
+                entities,
+                observed: Vec::new(),
+            },
+            memory: Vec::new(),
+            state: ResidentStateV1 {
+                resident: r(),
+                phase: 0,
+                goals: Vec::new(),
+                relationships: Vec::new(),
+            },
+            catalogue,
+            acts: Vec::new(),
+        },
+        &content_rules,
+    )
+    .test_ok();
+    hex(&record.encode())
+}
+
+#[test]
+fn the_catalogue_follows_a_talk_through_its_golden_sections() {
+    let mut room = room(rules());
+    room.targets = [r(), a(), b()].into();
+    room.speech_topics = [1].into();
+    let acts = [
+        act(2, a(), r(), Ask, Some(1), None),
+        act(4, r(), a(), Accept, Some(1), Some(2)),
+        act(6, r(), a(), Leave, None, None),
+        act(8, a(), r(), Greet, None, None),
+    ];
+    let history = history(r(), &acts);
+    for (tick, entries) in [(1, 9), (3, 11), (5, 10), (7, 5), (9, 9)] {
+        let catalogue = resident_catalogue(&room, &history, tick);
+        assert_eq!(catalogue.len(), entries, "Tick {tick}");
+        assert_eq!(section(catalogue), golden(&format!("catalogue_{tick}")));
+    }
+}
+
+#[test]
+fn a_cap_stops_what_is_started_and_nothing_else() {
+    let room = pair();
+    let mut acts = vec![
+        act(1, a(), b(), Greet, None, None),
+        act(2, a(), b(), Ask, Some(1), None),
+        act(3, a(), b(), Tell, Some(1), None),
+    ];
+    assert_eq!(offers(&room, &acts, a(), b(), 60), Vec::<String>::new());
+    assert_eq!(offers(&room, &acts, a(), b(), 61), STARTS);
+    acts.push(act(4, b(), a(), Greet, None, None));
+    acts.push(act(5, b(), a(), Offer, Some(1), None));
+    assert_eq!(
+        offers(&room, &acts, a(), b(), 6),
+        ["accept@5", "greet@4", "leave", "refuse@5"]
+    );
+    for free in [
+        act(7, a(), b(), Accept, Some(1), Some(5)),
+        act(7, a(), b(), Refuse, Some(1), Some(5)),
+        act(7, a(), b(), Greet, None, Some(4)),
+        act(7, a(), b(), Leave, None, None),
+    ] {
+        assert_eq!(check(&room, &acts, free), Ok(()), "{free:?}");
+    }
+    let capped = act(7, a(), b(), Offer, Some(1), None);
+    assert_eq!(check(&room, &acts, capped), CAPPED);
+}
+
+#[test]
+fn the_cap_is_counted_again_at_commit_and_replies_are_not_counted() {
+    let mut room = pair();
+    room.rules.commit_distance = 2;
+    let mut acts = vec![
+        act(1, a(), b(), Greet, None, None),
+        act(2, a(), b(), Tell, Some(1), None),
+        act(3, a(), b(), Accept, Some(1), Some(1)),
+        act(4, a(), b(), Greet, None, Some(1)),
+        act(5, a(), b(), Leave, None, None),
+    ];
+    let first = act(30, a(), b(), Ask, Some(1), None);
+    let second = act(31, a(), b(), Offer, Some(1), None);
+    assert_eq!(check(&room, &acts, first), Ok(()));
+    acts.push(first);
+    assert_eq!(check(&room, &acts, second), CAPPED);
+    room.rules.target_acts_max = 0;
+    assert_eq!(offers(&room, &[], a(), b(), 30), Vec::<String>::new());
+}
+
+#[test]
+fn an_offer_and_a_question_on_one_topic_are_both_answered() {
+    let room = pair();
+    let mut acts = vec![
+        act(1, b(), a(), Offer, Some(1), None),
+        act(2, b(), a(), Ask, Some(1), None),
+    ];
+    assert_eq!(
+        offers(&room, &acts, a(), b(), 3),
+        ["accept@2", "ask", "greet", "offer", "refuse@2", "tell"]
+    );
+    acts.push(act(4, a(), b(), Accept, Some(1), Some(2)));
+    for (tick, listed) in [(5, true), (8, true), (9, false)] {
+        let offered = offers(&room, &acts, a(), b(), tick);
+        assert_eq!(offered.contains(&"accept@1".to_owned()), listed, "{tick}");
+    }
+}
+
+#[test]
+fn a_waiting_offer_is_not_made_again_before_it_can_be_answered() {
+    let room = pair();
+    let acts = [
+        act(1, b(), a(), Offer, Some(1), None),
+        act(2, b(), a(), Ask, Some(1), None),
+        act(7, a(), b(), Accept, Some(1), Some(2)),
+        act(9, a(), b(), Accept, Some(1), Some(1)),
+    ];
+    assert!(!offers(&room, &acts, b(), a(), 14).contains(&"offer".to_owned()));
+    assert!(offers(&room, &acts, b(), a(), 15).contains(&"offer".to_owned()));
+}
+
+#[test]
+fn an_offer_whose_question_came_after_the_window_is_not_kept() {
+    let room = pair();
+    let acts = [
+        act(1, b(), a(), Offer, Some(1), None),
+        act(6, b(), a(), Ask, Some(1), None),
+        act(7, a(), b(), Accept, Some(1), Some(6)),
+    ];
+    let offered = offers(&room, &acts, a(), b(), 8);
+    assert!(!offered.iter().any(|entry| entry.starts_with("accept")));
+}
+
+#[test]
+fn the_same_thing_waits_for_the_window_and_the_delay() {
+    let room = pair();
+    let mut acts = vec![act(1, a(), b(), Ask, Some(1), None)];
+    assert!(!offers(&room, &acts, a(), b(), 6).contains(&"ask".to_owned()));
+    assert!(offers(&room, &acts, a(), b(), 7).contains(&"ask".to_owned()));
+    // Told no, the wait counts from the answer.
+    acts.push(act(5, b(), a(), Refuse, Some(1), Some(1)));
+    assert!(!offers(&room, &acts, a(), b(), 10).contains(&"ask".to_owned()));
+    assert!(offers(&room, &acts, a(), b(), 11).contains(&"ask".to_owned()));
+}
+
+#[test]
+fn one_answer_covers_a_question_asked_twice() {
+    let room = pair();
+    let mut acts = vec![
+        act(1, b(), a(), Ask, Some(1), None),
+        act(3, b(), a(), Ask, Some(1), None),
+        act(4, a(), b(), Accept, Some(1), Some(3)),
+    ];
+    let offered = offers(&room, &acts, a(), b(), 5);
+    assert!(!offered.iter().any(|entry| entry.starts_with("accept")));
+    let again = act(5, a(), b(), Accept, Some(1), Some(1));
+    assert_eq!(check(&room, &acts, again), CLOSED);
+    acts.truncate(2);
+    assert_eq!(check(&room, &acts, again), Ok(()));
+}
+
+#[test]
+fn an_answer_has_no_place_after_a_goodbye_and_keeps_it_past_the_window() {
+    let room = pair();
+    let mut acts = vec![act(1, b(), a(), Ask, Some(1), None)];
+    let late = act(40, a(), b(), Accept, Some(1), Some(1));
+    assert_eq!(check(&room, &acts, late), Ok(()));
+    let unseen = act(40, a(), b(), Accept, Some(1), Some(2));
+    assert_eq!(check(&room, &acts, unseen), CLOSED);
+    // A goodbye committed in the same Tick decides nothing.
+    acts.push(act(40, b(), a(), Leave, None, None));
+    assert_eq!(check(&room, &acts, late), Ok(()));
+    acts.push(act(3, b(), a(), Leave, None, None));
+    assert_eq!(check(&room, &acts, late), CLOSED);
+}
+
+#[test]
+fn one_greeting_back_covers_every_greeting_before_it() {
+    let room = pair();
+    let mut acts = vec![
+        act(1, a(), b(), Greet, None, None),
+        act(3, a(), b(), Greet, None, None),
+    ];
+    assert!(offers(&room, &acts, b(), a(), 4).contains(&"greet@3".to_owned()));
+    assert!(offers(&room, &acts, b(), a(), 7).contains(&"greet@3".to_owned()));
+    assert!(offers(&room, &acts, b(), a(), 8).contains(&"greet".to_owned()));
+    acts.push(act(4, b(), a(), Greet, None, Some(3)));
+    assert!(!offers(&room, &acts, b(), a(), 5).contains(&"greet@3".to_owned()));
+    let back = act(6, b(), a(), Greet, None, Some(3));
+    assert_eq!(check(&room, &acts, back), CLOSED);
+    acts.truncate(2);
+    acts.push(act(3, a(), b(), Leave, None, None));
+    assert_eq!(check(&room, &acts, back), CLOSED);
+}
+
+#[test]
+fn crossed_greetings_are_not_said_again() {
+    let mut room = pair();
+    room.rules.commit_distance = 2;
+    for other in [1, 3] {
+        let acts = [
+            act(1, a(), b(), Greet, None, None),
+            act(other, b(), a(), Greet, None, None),
+        ];
+        assert_eq!(
+            offers(&room, &acts, a(), b(), 4),
+            ["ask", "leave", "offer", "tell"]
+        );
+        assert_eq!(
+            offers(&room, &acts, b(), a(), 4),
+            ["ask", "leave", "offer", "tell"]
+        );
+    }
+    let acts = [
+        act(3, b(), a(), Greet, None, None),
+        act(4, a(), b(), Greet, None, None),
+    ];
+    let back = act(6, b(), a(), Greet, None, Some(4));
+    assert_eq!(check(&room, &acts, back), CLOSED);
+    // Said once the first could be heard, the second returns it.
+    let first = [act(1, a(), b(), Greet, None, None)];
+    assert!(offers(&room, &first, b(), a(), 2).contains(&"greet@1".to_owned()));
+}
+
+#[test]
+fn a_goodbye_is_returned_once_and_ends_the_talk() {
+    let room = pair();
+    let mut acts = vec![
+        act(1, a(), b(), Greet, None, None),
+        act(3, b(), a(), Greet, None, Some(1)),
+        act(5, a(), b(), Leave, None, None),
+    ];
+    assert_eq!(offers(&room, &acts, a(), b(), 6), Vec::<String>::new());
+    assert!(offers(&room, &acts, b(), a(), 9).contains(&"leave@5".to_owned()));
+    assert!(!offers(&room, &acts, b(), a(), 10).contains(&"leave@5".to_owned()));
+    let back = act(7, b(), a(), Leave, None, Some(5));
+    assert_eq!(check(&room, &acts, back), Ok(()));
+    acts.push(back);
+    assert_eq!(offers(&room, &acts, a(), b(), 8), Vec::<String>::new());
+    assert!(!offers(&room, &acts, b(), a(), 8).contains(&"leave@5".to_owned()));
+    assert_eq!(
+        check(&room, &acts, act(9, b(), a(), Leave, None, Some(5))),
+        CLOSED
+    );
+}
+
+#[test]
+fn two_who_say_goodbye_together_return_neither() {
+    let room = pair();
+    let acts = [
+        act(1, a(), b(), Greet, None, None),
+        act(3, b(), a(), Greet, None, Some(1)),
+        act(5, a(), b(), Leave, None, None),
+        act(5, b(), a(), Leave, None, None),
+    ];
+    assert_eq!(offers(&room, &acts, a(), b(), 6), Vec::<String>::new());
+    assert_eq!(offers(&room, &acts, b(), a(), 6), Vec::<String>::new());
+    // A goodbye still on its way is not said twice.
+    let twice = act(6, a(), b(), Leave, None, None);
+    assert_eq!(check(&room, &acts, twice), CLOSED);
+    let later = act(7, a(), b(), Leave, None, None);
+    assert_eq!(check(&room, &acts, later), Ok(()));
+}
+
+#[test]
+fn a_goodbye_can_be_said_only_to_one_who_has_spoken_lately() {
+    let room = pair();
+    let talk = [
+        act(1, a(), b(), Greet, None, None),
+        act(3, b(), a(), Greet, None, Some(1)),
+    ];
+    let leave = "leave".to_owned();
+    assert!(offers(&room, &talk, a(), b(), 7).contains(&leave));
+    assert!(!offers(&room, &talk, a(), b(), 8).contains(&leave));
+    let far_apart = [
+        act(1, a(), b(), Ask, Some(1), None),
+        act(7, b(), a(), Tell, Some(1), None),
+    ];
+    assert!(!offers(&room, &far_apart, a(), b(), 8).contains(&leave));
+    let one_sided = [act(3, b(), a(), Tell, Some(1), None)];
+    assert!(!offers(&room, &one_sided, a(), b(), 4).contains(&leave));
+}
+
+#[test]
+fn a_goodbye_is_not_returned_to_one_who_has_started_talking_again() {
+    let room = pair();
+    let acts = [
+        act(5, a(), b(), Leave, None, None),
+        act(8, a(), b(), Greet, None, None),
+    ];
+    let offered = offers(&room, &acts, b(), a(), 9);
+    assert!(!offered.contains(&"leave@5".to_owned()), "{offered:?}");
+}
+
+#[test]
+fn only_what_was_chosen_after_the_goodbye_is_speaking_first() {
+    let mut room = pair();
+    room.rules.commit_distance = 2;
+    let bye = act(5, a(), b(), Leave, None, None);
+    let unheard = [bye, act(7, b(), a(), Greet, None, None)];
+    assert_eq!(offers(&room, &unheard, a(), b(), 9), ["greet@7"]);
+    let started = act(9, a(), b(), Ask, Some(1), None);
+    assert_eq!(check(&room, &unheard, started), CLOSED);
+    let heard = [bye, act(8, b(), a(), Greet, None, None)];
+    assert_eq!(
+        offers(&room, &heard, a(), b(), 9),
+        ["ask", "greet@8", "offer", "tell"]
+    );
+    // A person's act was chosen when it was committed.
+    room.persons = [b()].into();
+    assert_eq!(
+        offers(&room, &unheard, a(), b(), 9),
+        ["ask", "greet@7", "offer", "tell"]
+    );
+    // Holding back ends after the goodbye ticks.
+    assert_eq!(offers(&room, &[bye], a(), b(), 15), Vec::<String>::new());
+    assert_eq!(offers(&room, &[bye], a(), b(), 16), STARTS);
+}
+
+#[test]
+fn a_catalogue_entry_and_an_observed_item_say_the_same_act() {
+    let accept = act(9, a(), b(), Accept, Some(3), Some(4));
+    let entry = accept.catalogue_entry();
+    assert_eq!(entry.topic, Some(3));
+    assert_eq!(entry.act.arguments, [ContentValueV1::Integer(4)]);
+    assert_eq!(
+        SpeechActV1::try_from_choice(9, a(), &entry),
+        Ok(Some(accept))
+    );
+    let content = ContentActV1 {
+        kind: 5,
+        target: Some(ContentReferenceV1::Entity(b())),
+        reference: None,
+        arguments: vec![ContentValueV1::Code(3), ContentValueV1::Integer(4)],
+    };
+    assert_eq!(SpeechActV1::try_from_content(9, a(), &content), Ok(accept));
+    let item = ObservedItemV1::Act {
+        tick: 9,
+        actor: a(),
+        act: content,
+        words: None,
+    };
+    assert_eq!(accept.item(), item);
+    let history = history(b(), &[accept]);
+    assert_eq!((history.resident(), history.acts()), (b(), &[accept][..]));
+}
+
+#[test]
+fn content_that_is_no_speech_act_is_refused() {
+    let greet = act(1, a(), b(), Greet, None, None).catalogue_entry().act;
+    let with = |change: fn(&mut ContentActV1)| {
+        let mut content = greet.clone();
+        change(&mut content);
+        SpeechActV1::try_from_content(1, a(), &content)
+    };
+    let refused = Err(AgentDecisionError::InconsistentModelRecord);
+    assert!(with(|_| ()).is_ok());
+    assert_eq!(with(|act| act.kind = 8), refused);
+    assert_eq!(with(|act| act.kind = 2), refused);
+    assert_eq!(with(|act| act.kind = 5), refused);
+    assert_eq!(with(|act| act.target = None), refused);
+    assert_eq!(
+        with(|act| act.target = Some(ContentReferenceV1::StandIn(1))),
+        refused
+    );
+    assert_eq!(
+        with(|act| act.reference = Some(ContentReferenceV1::StandIn(1))),
+        refused
+    );
+    assert_eq!(
+        with(|act| act.arguments = vec![ContentValueV1::Integer(-1)]),
+        refused
+    );
+    assert_eq!(
+        with(|act| act.arguments = vec![ContentValueV1::Boolean(true)]),
+        refused
+    );
+    assert_eq!(
+        with(|act| act.arguments = vec![ContentValueV1::Code(1)]),
+        refused
+    );
+    let mut named_ask = act(1, a(), b(), Ask, Some(1), None).catalogue_entry();
+    named_ask.act.arguments = vec![ContentValueV1::Integer(1)];
+    assert_eq!(
+        SpeechActV1::try_from_choice(1, a(), &named_ask),
+        Err(AgentDecisionError::InconsistentModelRecord)
+    );
+}
+
+#[test]
+fn a_history_holds_only_what_a_resident_did_or_heard() {
+    let others = act(1, a(), b(), Greet, None, None).item();
+    assert_eq!(
+        ResidentHistoryV1::try_new(r(), &[others]),
+        Err(AgentDecisionError::InconsistentModelRecord)
+    );
+    let fact = ObservedItemV1::Fact {
+        tick: 1,
+        entity: a(),
+        kind: 2,
+        value: ContentValueV1::Integer(1),
+    };
+    let history = ResidentHistoryV1::try_new(r(), &[fact]).test_ok();
+    assert_eq!(history.acts(), []);
+}
