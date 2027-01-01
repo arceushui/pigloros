@@ -37,6 +37,16 @@ class Cases(unittest.TestCase):
                 self.assertEqual(fixtures.main(["--check"], output, digests), 1)
             self.assertIn("denied/outcome.cbor, schema_digests.rs", said.getvalue())
 
+    def test_a_replay_outcome_holds_what_was_asked_of_the_replay(self) -> None:
+        # Without these a client that asks for another class, profile or claim would pass.
+        asked = ["/reproducibility_class", "/profile_id", "/minimum_replay_claim"]
+        for case in ["main-path", "missing-artifact-replay"]:
+            rules = json.loads((fixtures.OUTPUT / case / "rules.json").read_bytes())
+            self.assertEqual(rules["request_fields"]["createReplay"], asked, case)
+        outcome = (fixtures.OUTPUT / "missing-artifact-replay/outcome.cbor").read_bytes()
+        for value in ["recorded-replay", "replay-v1", "exact"]:
+            self.assertIn(fixtures.cbor(value), outcome)
+
     def test_a_family_without_cases_has_an_empty_array_schema(self) -> None:
         # Draft 2020-12 requires `prefixItems` to hold at least one schema.
         for family, names in fixtures.FAMILIES:

@@ -33,6 +33,8 @@ mod late;
 pub mod launch_path;
 #[path = "web_client/replay.rs"]
 pub mod replay;
+#[path = "web_client/resend.rs"]
+mod resend;
 #[path = "web_client/rules.rs"]
 pub mod rules;
 #[path = "web_client/saved_export.rs"]

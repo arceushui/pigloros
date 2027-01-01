@@ -77,6 +77,7 @@ REQUEST_FIELDS = {
     "createPreference": ["/weights"],
     "createEnsemble": ["/conditions", "/horizon_ticks", "/measures"],
     "createExport": ["/include"],
+    "createReplay": ["/reproducibility_class", "/profile_id", "/minimum_replay_claim"],
 }
 
 
@@ -86,6 +87,12 @@ def weights(*chosen: tuple[str, int]) -> dict:
 
 WEIGHTS = weights(("nature", 800_000), ("cost", -400_000))
 INCLUDE = {"/include": ["events", "revisions", "ensemble"]}
+# What both clients ask of a Replay. The export and the Timeline are the stand-in's.
+REPLAY = {
+    "/reproducibility_class": "recorded-replay",
+    "/profile_id": "replay-v1",
+    "/minimum_replay_claim": "exact",
+}
 SOCIETY = "01JC0GATEWAYW90S0C1ETY0001"
 
 
@@ -172,7 +179,7 @@ MAIN_PATH_RULES = {
         ],
         "createEnsemble": ["/conditions", "/horizon_ticks", "/measures", "/profile_id"],
         "createExport": ["/include"],
-        "createReplay": ["/reproducibility_class", "/profile_id", "/minimum_replay_claim"],
+        "createReplay": REQUEST_FIELDS["createReplay"],
     },
     "drop": [],
     "label": ["entity_id", "governance_ref", "privacy_export_ref", "target_entity_id"],
@@ -237,7 +244,7 @@ CASES = [
     ),
     case(
         "missing-artifact-replay",
-        [operation("createReplay", 409, code="artifact-missing")],
+        [operation("createReplay", 409, REPLAY, "artifact-missing")],
         # Both clients read the export for its manifest digest before they ask.
         claims=[{"operation": "getExport", "of": None, "state": "exported", "replay_claim": "exact"}],
     ),

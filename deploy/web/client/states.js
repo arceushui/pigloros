@@ -36,7 +36,11 @@ export const STATES = {
   "not-sent": ["⚠", "Not sent", "The Gateway was not reached. Nothing was sent."],
   later: ["⏸", "Refused for now", "It was not done. The same request may work later."],
   refused: ["⊘", "Refused", "It was not done."],
-  blocked: ["⏸", "Waiting for an earlier request", "Retry or discard the unsettled request first."],
+  blocked: [
+    "⏸",
+    "Waiting for an earlier request",
+    "Retry or discard the unsettled request first. This one was not sent.",
+  ],
   authorized: ["◔", "Authorized", "The erasure was authorized."],
   "access-frozen": ["❄", "Access frozen", "The data can no longer be used. It is not erased yet."],
   "destruction-dispatched": ["↻", "Destruction dispatched", "The order to destroy the data was sent."],
@@ -64,7 +68,8 @@ export function stateLine(state) {
 
 export const PROBLEMS = {
   "invalid-request": "The Gateway could not read the request. Check what you typed.",
-  "unsupported-version": "The Gateway does not support this version of the request.",
+  "unsupported-version":
+    "The Gateway does not support this version of the request. This browser will not send that same request again.",
   "incompatible-profile": "This Gateway is not set up to do this.",
   unauthenticated: "This computer isn't set up yet, or your sign-in is not accepted.",
   unauthorized: "You are not allowed to do this.",
@@ -100,6 +105,9 @@ export const PROBLEMS = {
 // The words for an answer that is not a success. A code this client does not know is read by
 // its status and whether it may be retried.
 export function problemWords(answer) {
+  if (answer.unsent) {
+    return "Not sent: the Gateway already refused this same request as a version it does not support.";
+  }
   if (answer.status === 0) {
     return "The web server did not answer. It may be stopped, or the connection was lost.";
   }

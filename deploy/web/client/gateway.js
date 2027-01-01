@@ -1,11 +1,30 @@
 // The only module that talks to the Gateway. Every other module asks it.
 
+import { blake3Hex } from "./starter-worlds/blake3.js";
+
 const API = "/v1";
 // The web server waits 60 seconds for the Gateway, so a longer silence is the server's.
 const TIMEOUT_MS = 70000;
+// A request the Gateway answered `unsupported-version` is never sent again, by anyone who uses
+// this browser. Only a digest of its method, target and body is kept.
+const REFUSED = "piglor.unsupported.";
+
+function refusedKey({ method = "GET", path, body = null }) {
+  return REFUSED + blake3Hex(new TextEncoder().encode(JSON.stringify([method, path, body])));
+}
+
+// The refusal of a request that is not sent, because the same one was refused before.
+function refusedBefore() {
+  const problem = { code: "unsupported-version", retryable: false };
+  return { status: 400, ok: false, data: null, problem, unsent: true };
+}
 
 // Sends one request as `actor`, once. A lost connection or a timeout answers status 0.
 export async function call(actor, request) {
+  const refused = refusedKey(request);
+  if (localStorage.getItem(refused) !== null) {
+    return refusedBefore();
+  }
   const headers = { "x-piglor-actor-entity": actor };
   if (request.key !== undefined) {
     headers["Idempotency-Key"] = request.key;
@@ -39,6 +58,9 @@ export async function call(actor, request) {
     answer.data = body;
   } else if (typeof body?.code === "string") {
     answer.problem = body;
+    if (body.code === "unsupported-version") {
+      localStorage.setItem(refused, "");
+    }
   }
   return answer;
 }

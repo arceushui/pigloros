@@ -54,8 +54,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 19609,
-      "blake3": "e1adfae6d4d44bbba4e23ea226ca5d7067af756bf794abb917ae4ee886ef8ec3"
+      "size": 20224,
+      "blake3": "4c20a9716cef1cdf89602fb6dd723b8bb91e8d94ce4f473c5b4169155d30b912"
     },
     {
       "path": "dom.js",
@@ -69,8 +69,8 @@
     },
     {
       "path": "gateway.js",
-      "size": 5824,
-      "blake3": "a344f6038c2f59748e5d70e661687ba7efc18feb8ba5e1f55a4974a5a5c7073a"
+      "size": 6716,
+      "blake3": "08e89ee445a7e3db2ea5501ec71d47db7153230965227c3a637b7d3df92dfb47"
     },
     {
       "path": "index.html",
@@ -79,8 +79,8 @@
     },
     {
       "path": "requests.js",
-      "size": 5015,
-      "blake3": "c15e7d64288607540556325bbd2c38d7476d3491beff3c8ee9c66d411ea69b93"
+      "size": 5281,
+      "blake3": "791835a7b9b1f804ba622e4158621795969448e1a611cf9890c1e3dc01b29d5f"
     },
     {
       "path": "starter-worlds/bind.js",
@@ -104,8 +104,8 @@
     },
     {
       "path": "states.js",
-      "size": 11861,
-      "blake3": "2b9c15be0c523d6ade73eea43860bc0467e7e8cc045bbebd9ff5acc6a28d45dd"
+      "size": 12088,
+      "blake3": "83136fbec08d08eeeda419a1e1e4d2813e3820edf6a7cb1d1f4330a94ca3f6e7"
     },
     {
       "path": "style.css",

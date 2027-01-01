@@ -18,6 +18,7 @@ const TITLES = { author: "Author", stage: "Stage", compare: "Compare", inspect: 
 const ID_KEY = "piglor.id";
 const REMEMBERED_KEY = "piglor.remembered";
 const CONTRACTS = ["1.0.0-draft", "1.0.0"];
+const EXPORT_SCHEMA = "urn:pigloros:gateway:v1:schema:export";
 const SWEEP_MS = 60000;
 const NETWORK = {
   absent: "no network",
@@ -154,6 +155,16 @@ function noteRedaction(generation) {
   }
 }
 
+// A read of one resource. The `generation` of an export is the redaction generation, so a rise
+// shows on any read of one.
+async function readResource(spec) {
+  const answer = await call(signed.person, spec);
+  if (answer.data?.schema_id === EXPORT_SCHEMA) {
+    noteRedaction(answer.data.generation);
+  }
+  return answer;
+}
+
 // The two signs that the Gateway gives of an erasure, on any read of an erasure.
 function erasureRead(erasure, data) {
   noteRedaction(data.redaction_generation);
@@ -212,7 +223,7 @@ function context() {
     },
     things: signed.things,
     requests: signed.requests,
-    read: (spec) => call(signed.person, spec),
+    read: readResource,
     onChange: (listener) => signed.listeners.push(listener),
     erasureRead,
   };
@@ -322,7 +333,7 @@ const READS = {
 
 async function checkThing(thing, place) {
   const { things, checked, drops } = signed;
-  const answer = await call(signed.person, READS[thing.kind](thing));
+  const answer = await readResource(READS[thing.kind](thing));
   // An erasure showed itself while this was read, so the answer may hold what is erased.
   if (signed.drops !== drops) {
     return;
@@ -395,6 +406,8 @@ function requestItem(record) {
         ? "not-sent"
         : answered;
   const answer = { status: record.status, problem: { code: record.code, retryable: record.retryable } };
+  // The same request is never sent again, so there is nothing to retry.
+  const resendable = record.code !== "unsupported-version";
   return h(
     "li",
     {},
@@ -404,7 +417,9 @@ function requestItem(record) {
     record.code && h("p", {}, `Last answer: ${problemWords(answer)}`),
     state === "unknown" && record.tries > 1 && record.code && verdict(answer) !== "unknown" &&
       h("p", { class: "hint" }, RETRY_PROVES_NOTHING),
-    asideButton(`retry:${record.key}`, { onclick: () => retry(record.key) }, `Retry: ${record.label}`),
+    resendable
+      ? asideButton(`retry:${record.key}`, { onclick: () => retry(record.key) }, `Retry: ${record.label}`)
+      : h("p", { class: "hint" }, "There is nothing to retry. It is kept here until you discard it."),
     asideButton(
       `discard:${record.key}`,
       { class: "quiet", onclick: () => signed.requests.remove(record.key) },
