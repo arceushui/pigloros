@@ -581,6 +581,10 @@ impl ExportBuildV1 {
             match stop {
                 Some(ExportStopV1::Volume) => return Ok(true),
                 Some(ExportStopV1::Part) => {
+                    // A row that fits no empty part fits no later one.
+                    if work.next == work.part_first {
+                        return Err(ExportBuildErrorV1::Internal);
+                    }
                     self.next_part(work)?;
                     if self.members.len() >= self.limits.data_members {
                         return Ok(true);

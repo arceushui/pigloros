@@ -1480,6 +1480,30 @@ fn revisions_export_outcome(
     }
 }
 
+/// A revision whose epoch reaches the mode-profile bound is taken; a first
+/// revision past the bound is the internal-failure arm.
+#[test]
+fn a_revision_at_the_mode_profile_bound_is_taken() {
+    let (mut host, actor) = host_with_one_revision();
+    let limits = |mode_profiles| ExportLimitsV1 {
+        mode_profiles,
+        ..ExportLimitsV1::SERVED
+    };
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", REVISIONS_ONLY),
+        &export_admission_of(limits(1)),
+    ))
+    .must();
+    assert_eq!(admitted.claim.revisions.len(), 1);
+    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    assert_eq!(admitted.claim.series.next, None);
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-2", limits(0)),
+        "Internal"
+    );
+}
+
 /// A revision erased between the pin and the first read is rebuilt by its
 /// current state: a tombstone member and a structural-only claim.
 #[test]

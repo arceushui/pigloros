@@ -1409,7 +1409,7 @@ fn export_full_cut(
     let listed = limits.data_members.saturating_add(1);
     let mut cut = export_cut(host, commit, &excluded, (start, limits))?;
     let room = listed.saturating_sub(cut.events.len());
-    cut.revisions = export_revision_cut(host, commit, (start, room))?;
+    cut.revisions = export_revision_cut(host, commit, (start, room), limits)?;
     if room > cut.revisions.len() {
         cut.ensemble = export_ensemble_pin(host, commit, roots, start)?;
     }
@@ -1422,6 +1422,7 @@ fn export_revision_cut(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
     (start, room): (Option<ExportPositionV1>, usize),
+    limits: &ExportLimitsV1,
 ) -> ExportResult<Vec<GatewayRevisionKeyV1>> {
     let from = match start {
         Some(ExportPositionV1::Root(_)) => return Ok(Vec::new()),
@@ -1441,7 +1442,7 @@ fn export_revision_cut(
             .take(room)
             .collect()
     })
-    .map_err(|error| export_build_failure(error, &ExportLimitsV1::SERVED))
+    .map_err(|error| export_build_failure(error, limits))
 }
 
 /// The results root of the `ensemble` member, when it is requested: the one

@@ -689,3 +689,180 @@ fn a_results_root_closed_before_its_volume_is_listed_unavailable() {
     );
     assert_eq!(second.claim.series.next, None);
 }
+
+/// The epochs the claim of `export` stores.
+fn claimed_epochs(export: &AdmittedExportV1) -> Vec<u64> {
+    export
+        .claim
+        .produced_under_epochs
+        .iter()
+        .map(|epoch| epoch.get())
+        .collect()
+}
+
+/// A row that passes a bound of an empty part ends the build at once, not in
+/// empty parts.
+#[test]
+fn a_row_that_fits_no_part_is_the_internal_failure() {
+    let served = ExportLimitsV1::SERVED;
+    for limits in [
+        ExportLimitsV1 {
+            part_read_bytes: ONE_EVENT - 1,
+            data_members: 2,
+            ..served
+        },
+        ExportLimitsV1 {
+            part_bytes: 1,
+            data_members: 2,
+            ..served
+        },
+    ] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        owned_root(&mut host, actor, 1);
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let refused = admit_export(&mut host, &commit, &export_admission_of(limits));
+        assert_eq!(refusal_text(refused), "Internal");
+    }
+}
+
+/// The epoch changes just after a size cut inside one read call: the volume
+/// that ends there lists no epoch of the later rows and holds no empty part,
+/// and the next one lists none of the earlier rows.
+#[test]
+fn an_epoch_change_after_a_size_cut_is_listed_only_by_the_next_volume() {
+    let by_epochs = ExportLimitsV1 {
+        mode_profiles: 1,
+        ..TWO_EVENT_PARTS
+    };
+    let by_read = ExportLimitsV1 {
+        read_bytes: 2 * ONE_EVENT,
+        ..TWO_EVENT_PARTS
+    };
+    for limits in [by_epochs, by_read] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        let root = owned_root(&mut host, actor, 2);
+        let mut host = migrate_export_host(host);
+        for byte in [2, 3] {
+            append_export_event(&mut host, root, actor, "note", vec![byte]);
+        }
+        let commit = fresh_export_commit(actor, "k-1", EVENTS);
+        let first = admitted(&mut host, &commit, limits);
+        assert_eq!(first.claim.series.next, Some(position(root, 3, Some(4))));
+        assert_eq!(claimed_epochs(&first), [1]);
+        assert_eq!(
+            rows(&parts(&mut host, actor, first.export_id)),
+            [(root, 1, 4, 2)]
+        );
+        let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+        let second = admitted(&mut host, &commit, limits);
+        assert_eq!(second.claim.series.next, None);
+        assert_eq!(claimed_epochs(&second), [2]);
+        assert_eq!(
+            rows(&parts(&mut host, actor, second.export_id)),
+            [(root, 3, 4, 2)]
+        );
+    }
+}
+
+/// A revision of one epoch more than the volume may hold ends it before the
+/// revision.
+#[test]
+fn a_revision_past_the_epoch_bound_ends_the_volume_before_it() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 1);
+    let mut host = migrate_export_host(host);
+    stored_revision(&mut host, GatewayRevisionKindV1::Preference, actor);
+    let limits = ExportLimitsV1 {
+        mode_profiles: 1,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-1", BOTH);
+    let first = admitted(&mut host, &commit, limits);
+    assert!(first.claim.revisions.is_empty());
+    assert_eq!(claimed_epochs(&first), [1]);
+    let commit = follow_on(actor, "k-2", BOTH, first.export_id);
+    let second = admitted(&mut host, &commit, limits);
+    let key = second.claim.revisions[0].key;
+    assert_eq!(
+        first.claim.series.next,
+        Some(ExportPositionV1::Revision(key))
+    );
+    assert_eq!(claimed_epochs(&second), [2]);
+    assert_eq!(second.claim.series.next, None);
+}
+
+/// A follow-on request decided under a newer consent is admitted, and its
+/// claim records that consent.
+#[test]
+fn a_follow_on_under_a_new_consent_records_it() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    for id in [1, 2, 3] {
+        root_at(&mut host, actor, id, 1);
+    }
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, ONE_MEMBER);
+    let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+    let second = admitted(&mut host, &commit, ONE_MEMBER);
+    let commit = follow_on(actor, "k-3", EVENTS, second.export_id)
+        .under((EventId::from_ulid(Ulid::from_bytes([7; 16])), [8; 32]));
+    let third = admitted(&mut host, &commit, ONE_MEMBER);
+    assert_eq!(second.claim.consent_digest, [6; 32]);
+    assert_eq!(third.claim.consent_digest, [8; 32]);
+    assert_eq!(third.claim.series.volume, 3);
+}
+
+/// What one volume holds that does not depend on its export ID: its pinned
+/// Timelines, its positions and the bytes of its data members.
+type VolumeV1 = (String, Option<ExportPositionV1>, Vec<Vec<u8>>);
+
+/// Every volume of the series of `actor` under `limits`.
+fn whole_series(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    limits: ExportLimitsV1,
+) -> Vec<VolumeV1> {
+    let mut volumes = Vec::new();
+    let mut commit = fresh_export_commit(actor, "k-0", EVENTS);
+    loop {
+        let export = admitted(host, &commit, limits);
+        let page = export_ok(read_export_page(host, actor, export.export_id, None)).must();
+        let members = (1..page.member_count)
+            .map(|index| export_ok(member_bytes_of(host, actor, export.export_id, index)).must())
+            .collect();
+        let next = export.claim.series.next;
+        volumes.push((format!("{:?}", export.claim.timelines), next, members));
+        if next.is_none() {
+            return volumes;
+        }
+        let key = format!("k-{}", volumes.len());
+        commit = follow_on(actor, &key, EVENTS, export.export_id);
+    }
+}
+
+/// The two stores cut a series at the same places into the same bytes. The
+/// rows are withheld ones, which hold no generated ID or time.
+#[test]
+fn both_stores_make_the_same_series() {
+    let directory = tempfile::tempdir().must();
+    let actor = EntityId::new();
+    let other = EntityId::new();
+    let limits = ExportLimitsV1 {
+        data_members: 2,
+        ..TWO_EVENT_PARTS
+    };
+    let [memory, sqlite] = [export_host(), sqlite_export_host(&directory)].map(|mut host| {
+        for (id, events) in [(1, 7_u8), (2, 0), (3, 3)] {
+            let root = root_at(&mut host, actor, id, 0);
+            for byte in 0..events {
+                append_export_event(&mut host, root, other, "note", vec![byte]);
+            }
+        }
+        whole_series(&mut host, actor, limits)
+    });
+    assert_eq!(memory.len(), 4);
+    assert_eq!(memory, sqlite);
+}

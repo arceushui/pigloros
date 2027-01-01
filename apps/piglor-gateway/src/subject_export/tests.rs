@@ -453,6 +453,70 @@ async fn a_member_read_after_revocation_is_refused_before_the_slot() {
     );
 }
 
+/// The members of a later volume are refused like any other once the consent
+/// it was made under is revoked.
+#[tokio::test]
+async fn a_later_volume_member_read_after_revocation_is_refused() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport {
+        gateway,
+        app,
+        consent,
+    } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    owned_export_root(&gateway).await;
+    let small = gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            data_members: 1,
+            ..ExportLimitsV1::SERVED
+        });
+    let first = admitted_export(
+        small
+            .admit_subject_export(consented(&small).await, "k-1", EVENTS, None)
+            .await,
+    )
+    .must();
+    let second = admitted_export(
+        small
+            .admit_subject_export(
+                consented(&small).await,
+                "k-2",
+                EVENTS,
+                Some(first.export_id),
+            )
+            .await,
+    )
+    .must();
+    let (status, _) = send_export_request(
+        &app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some(&json!({"consent_ref": consent.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let member = small
+        .read_subject_export_member(rooted(&small).await, second.export_id, 1)
+        .await;
+    assert!(
+        matches!(
+            member,
+            Err(SubjectExportFailureV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{member:?}"
+    );
+    drop(small);
+    gateway.shutdown().await.must();
+    drop(gateway);
+    assert_eq!(
+        denial_outcomes(&directory),
+        [AuthorizationOutcomeV1::RevokedAtFence]
+    );
+}
+
 /// On the `ExecutorStore::Host` composition a passed build deadline is the
 /// time-bound answer and appends nothing, and a bound ends a volume that the
 /// next request continues.
