@@ -4,6 +4,10 @@
     client_identity.py command-line
     client_identity.py web --pos target/release/pos
 
+A declaration says that a client was reviewed only when `reviews.json` of the client cases records
+a review of the client's source digest over the case files that are there now. Any change to
+either makes it unreviewed again.
+
 The digests are computed when asked, so they name the files that are there now. Each is BLAKE3
 over a domain tag, a zero byte and then either the framed files (the source and binary
 digests) or compact JSON with sorted keys (the build digest). A framed file is its path
@@ -28,6 +32,8 @@ ROOT = HERE.parent
 CONTRACT = "contracts/gateway/v1/openapi.json"
 COMMAND_LINE = "clients/clean-room-cli"
 WEB = "deploy/web/client"
+CASES = "fixtures/client-conformance"
+REVIEWS = f"{CASES}/reviews.json"
 # The files of the command-line client's program: no tests and no provenance.
 PROGRAM = ["pigloros.py", "pigloros_client"]
 PYTHON = {"python": "3.12", "start": ["python3", "-I", "pigloros.py"]}
@@ -37,9 +43,34 @@ BUILD_DOMAIN = b"PiglorOS.ClientBuild.v1\x00"
 BINARY_DOMAIN = b"PiglorOS.ClientBinary.v1\x00"
 
 
-def declaration(client: str) -> dict:
-    """What is true of `client` whatever its files hold."""
+def case_files_digest(root: Path) -> str:
+    """The BLAKE3 of the framed case files, without the record of the reviews."""
+    files = [
+        each for each in program_files(root, CASES, ["."]) if each != root / REVIEWS
+    ]
+    return golden.blake3(files_framing(root, files)).hex()
+
+
+def review_of(client: str, source_digest: str, root: Path) -> dict | None:
+    """The recorded review of `client` at `source_digest` over the present case files."""
+    recorded = json.loads((root / REVIEWS).read_bytes())["reviews"]
+    cases = case_files_digest(root)
+    for review in recorded:
+        if review["cases_digest"] == cases and review["clients"].get(client) == source_digest:
+            return review
+    return None
+
+
+def declaration(client: str, source_digest: str, root: Path) -> dict:
+    """What is true of `client` whatever its files hold, and who reviewed these files."""
     other = {"command-line": "web", "web": "command-line"}[client]
+    review = review_of(client, source_digest, root)
+    if review is None:
+        state = {"state": "not yet reviewed", "reviewer": None}
+        report = "not issued: no reviewer who wrote neither client has reviewed it"
+    else:
+        state = {"state": "reviewed", "reviewer": review["reviewer"], "date": review["date"]}
+        report = "not issued: it is not a CNR1"
     return {
         "format": "pigloros.client-declaration.v1",
         "client": client,
@@ -48,8 +79,8 @@ def declaration(client: str) -> dict:
         "shares_authorship_with": other,
         "technically_independent": True,
         "organisationally_independent": False,
-        "review": {"state": "not yet reviewed", "reviewer": None},
-        "report": "not issued: no reviewer who wrote neither client has reviewed it",
+        "review": state,
+        "report": report,
     }
 
 
@@ -123,7 +154,8 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--pos", type=Path, help="the built `pos` program that serves the web client")
     chosen = parser.parse_args(arguments)
     found = identity(chosen.client, chosen.pos)
-    print(json.dumps({**declaration(chosen.client), "implementation": found}, indent=1))
+    declared = declaration(chosen.client, found["source_digest"], ROOT)
+    print(json.dumps({**declared, "implementation": found}, indent=1))
     return 0
 
 

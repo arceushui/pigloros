@@ -101,11 +101,30 @@ class Identity(unittest.TestCase):
         with mock.patch.object(client_identity.subprocess, "run", return_value=done):
             self.assertEqual(client_identity.program_digest(Path("pos")), bytes([0xAB]) * 32)
 
+    def test_a_review_holds_only_for_the_source_and_the_cases_it_read(self) -> None:
+        source = self.command_line()["source_digest"]
+        self.write("fixtures/client-conformance/cases.json", "{}")
+        cases = client_identity.case_files_digest(self.root)
+        review = {"reviewer": "someone", "date": "a day", "cases_digest": cases}
+        review["clients"] = {"command-line": source}
+        self.write(client_identity.REVIEWS, json.dumps({"reviews": [review]}))
+        declared = client_identity.declaration("command-line", source, self.root)
+        self.assertEqual(
+            declared["review"], {"state": "reviewed", "reviewer": "someone", "date": "a day"}
+        )
+        self.assertEqual(declared["report"], "not issued: it is not a CNR1")
+        for client, digest in [("web", source), ("command-line", "0" * 64)]:
+            declared = client_identity.declaration(client, digest, self.root)
+            self.assertEqual(declared["review"]["state"], "not yet reviewed")
+        self.write("fixtures/client-conformance/cases.json", "{ }")
+        declared = client_identity.declaration("command-line", source, self.root)
+        self.assertEqual(declared["review"]["state"], "not yet reviewed")
+
     def test_the_declaration_is_printed_with_the_identity(self) -> None:
         with contextlib.redirect_stdout(io.StringIO()) as said:
             self.assertEqual(client_identity.main(["command-line"]), 0)
         printed = json.loads(said.getvalue())
-        self.assertEqual(printed["review"]["state"], "not yet reviewed")
+        self.assertIn(printed["review"]["state"], ["reviewed", "not yet reviewed"])
         self.assertFalse(printed["organisationally_independent"])
         self.assertIsNone(printed["implementation"]["organization_id"])
 
@@ -166,7 +185,6 @@ class Reports(unittest.TestCase):
                 "missing-artifact-replay": "non-executed",
             },
         )
-        self.assertEqual(report["review"]["state"], "not yet reviewed")
         self.assertIn("not issued", report["report"])
         self.assertEqual(report["format"], "pigloros.client-report.v1")
         self.assertNotIn(client_report.AIR_GAPPED, report["limitations"])

@@ -158,6 +158,7 @@ MAIN_PATH_RULES = {
         ],
         "createEnsemble": ["/conditions", "/horizon_ticks", "/measures", "/profile_id"],
         "createExport": ["/include"],
+        "createReplay": ["/reproducibility_class", "/profile_id", "/minimum_replay_claim"],
     },
     "drop": [],
     "label": ["entity_id", "governance_ref", "privacy_export_ref", "target_entity_id"],
@@ -175,8 +176,8 @@ STAND_IN_REASONS = {
     "and the client test hosts give no way to make a real worker stop part-way",
     "missing-artifact": "a Fork fails for a missing artifact only when a file it needs is "
     "gone from the host, and the client test hosts give no way to remove one",
-    "missing-artifact-replay": "the client test hosts install no replay-v1 profile, so a "
-    "real Gateway there refuses the Replay before it looks for any file",
+    "missing-artifact-replay": "the hosts of the failure cases install no replay-v1 profile, "
+    "so a real Gateway there refuses the Replay before it looks for any file",
 }
 # Why a client that a case leaves out cannot meet it.
 NOT_MET: dict[str, dict[str, str]] = {}
@@ -233,6 +234,8 @@ LIMITATIONS = [
     "A stand-in case blocks no network route of a client, so it says nothing about "
     "Air-Gapped network use.",
     "A transcript does not show what a client displays; each client's own tests cover that.",
+    "An outcome keeps the state and the claim of a Replay, not what it verified. The main-path "
+    "tests require the clients to be told that the Replay reproduced the Timeline exactly.",
 ]
 
 

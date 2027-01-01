@@ -114,13 +114,14 @@
     "local",
     "air-gapped"
    ],
-   "stand_in_reason": "the client test hosts install no replay-v1 profile, so a real Gateway there refuses the Replay before it looks for any file"
+   "stand_in_reason": "the hosts of the failure cases install no replay-v1 profile, so a real Gateway there refuses the Replay before it looks for any file"
   }
  ],
  "limitations": [
   "The stand-in answers are the contract's examples, some with a failure code, a state or the mode identity of the case changed. They prove nothing about the Gateway.",
   "The stand-in's Air-Gapped authoring context is the contract's example with a governance record id put in: the example names none, and a Scenario Room without one is not a valid request.",
   "A stand-in case blocks no network route of a client, so it says nothing about Air-Gapped network use.",
-  "A transcript does not show what a client displays; each client's own tests cover that."
+  "A transcript does not show what a client displays; each client's own tests cover that.",
+  "An outcome keeps the state and the claim of a Replay, not what it verified. The main-path tests require the clients to be told that the Replay reproduced the Timeline exactly."
  ]
 }

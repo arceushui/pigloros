@@ -7,9 +7,10 @@
 //! in a child of the test, with mounts of its own over `/var/lib` and `/run`. It needs
 //! `sudo -n`.
 //!
-//! The host installs fixture execution profiles, so the path goes through a committed Decision
-//! Preview, one simulated action and an ensemble of an ordinary and an adversarial Fork. Both
-//! hosts are set up from the same files, so their person and World body are the same.
+//! The host installs fixture execution profiles and signs its exports, so the path goes through
+//! a committed Decision Preview, one simulated action, an ensemble of an ordinary and an
+//! adversarial Fork, and a Replay of the person's export that reproduces it exactly. Both hosts
+//! are set up from the same files, so their person and World body are the same.
 
 use std::{
     fs,
@@ -67,7 +68,8 @@ use super::{
     bind,
     cdp::Browser,
     clean_room::{export_consent, Cli, ServedHost},
-    committed_client, gateway_app, open_host,
+    committed_client, gateway_app, keyed_client, open_host,
+    replay::ask_to_replay,
     signing::{
         bundle_root, credential_directory, signed, signer, Deployment, BUNDLE_ROOT, SIGNER_OWNER,
         SIGNER_SEED,
@@ -156,6 +158,7 @@ fn compare(mode: GatewayModeProfileIdV1, test: &str) -> TestResult {
         ["POST", "/v1/decision-previews/{id}/actions", 201],
         ["POST", "/v1/decision-previews/{id}/ensembles", 202],
         ["POST", "/v1/me/exports", 202],
+        ["POST", "/v1/replays", 202],
         ["POST", "/v1/me/consent-revocations", 201],
         ["POST", "/v1/me/exports", 403],
     ]);
@@ -190,6 +193,7 @@ fn expected_outcome(mode: GatewayModeProfileIdV1, setup: &Path) -> TestResult<Va
             {"operation": "getDecisionPreview", "of": 3, "state": "committed"},
             {"operation": "getEnsemble", "of": 5, "state": "complete", "replay_claim": "exact"},
             {"operation": "getExport", "of": 6, "state": "exported", "replay_claim": "exact"},
+            {"operation": "getReplay", "of": 7, "state": "complete", "replay_claim": "exact"},
         ],
         "refused_reads": [],
     }))
@@ -223,7 +227,7 @@ fn expected_room() -> Value {
     })
 }
 
-/// The nine state-changing requests of the path with the request fields the rules keep.
+/// The ten state-changing requests of the path with the request fields the rules keep.
 fn expected_operations(profile: &str) -> Value {
     let condition = |label: &str, name: &str, value_micro: i64| {
         json!({"label": label, "condition": name, "interventions": [{
@@ -262,6 +266,11 @@ fn expected_operations(profile: &str) -> Value {
             "/profile_id": profile,
         }},
         {"operation": "createExport", "status": 202, "fields": export},
+        {"operation": "createReplay", "status": 202, "fields": {
+            "/reproducibility_class": "recorded-replay",
+            "/profile_id": "replay-v1",
+            "/minimum_replay_claim": "exact",
+        }},
         {"operation": "revokeConsent", "status": 201},
         {"operation": "createExport", "status": 403, "code": "revoked", "fields": export},
     ])
@@ -468,7 +477,7 @@ fn command_line_transcript(
 
 /// Serve a new host behind the proxy until the parent closes the standard input.
 fn serve_the_command_line(mode: GatewayModeProfileIdV1) -> TestResult {
-    let host = keyed_host(mode, false)?;
+    let host = keyed_host(mode, true)?;
     let proxy = Proxy::start(host.gateway.address, Peer::RealGateway)?;
     announce(
         SERVING,
@@ -494,18 +503,20 @@ pub(super) fn reference(made: &Value, digest: &Value) -> TestResult<String> {
 }
 
 /// The path through the client's own commands: authoring, a preview, one simulated action and
-/// an ensemble, then the export, the consent and the refused export.
+/// an ensemble, then the export and its Replay, the consent and the refused export.
 fn drive_the_command_line(mode: GatewayModeProfileIdV1, host: &ServedHost) -> TestResult {
     let cli = Cli::new(host)?;
     let consent = export_consent(&cli, mode)?;
     let preview = ask_the_command_line_for_a_preview(&cli, mode, host)?;
-    act_and_fork(&cli, mode, &preview)?;
-    let create = ["export", "create", "--acknowledge-external-copies"];
-    let receipt = cli.data(&create)?;
-    let id = text(&receipt["request_id"])?;
-    cli.data(&["export", "get", id])?;
+    let forked = act_and_fork(&cli, mode, &preview)?;
+    let export = keyed_client::export(&cli)?;
+    keyed_client::replay(&cli, &export, &forked.timeline)?;
     cli.data(&["consent", "revoke", &consent])?;
-    cli.refused(3, "revoked", &create)
+    cli.refused(
+        3,
+        "revoked",
+        &["export", "create", "--acknowledge-external-copies"],
+    )
 }
 
 /// The profile both clients ask for.
@@ -672,7 +683,7 @@ fn web_transcript(mode: GatewayModeProfileIdV1, test: &str, setup: &Path) -> Tes
 
 /// The same path in the committed web client, served by `pos web` in front of the proxy.
 fn run_the_web_client(mode: GatewayModeProfileIdV1) -> TestResult {
-    let host = keyed_host(mode, false)?;
+    let host = keyed_host(mode, true)?;
     let proxy = Proxy::start(host.gateway.address, Peer::RealGateway)?;
     let web = Web::start(&committed_client(), proxy.address)?;
     let url = format!("http://localhost:{}/", web.port);
@@ -692,8 +703,11 @@ fn run_the_web_client(mode: GatewayModeProfileIdV1) -> TestResult {
     ])?;
     author(&mut browser)?;
     ask_for_a_preview(&mut browser)?;
-    act_and_compare(&mut browser)?;
-    export_and_take_back_consent(&mut browser)?;
+    let timeline = act(&mut browser)?;
+    compare_forks(&mut browser)?;
+    make_the_export(&mut browser)?;
+    replay_the_export(&mut browser, &timeline)?;
+    take_back_consent(&mut browser)?;
     browser.run(&["t.until(() => t.idle(), 'the last answer')"])?;
     browser.assert_clean(&url);
     browser.close()?;
@@ -750,8 +764,8 @@ fn read_until(button: &str, line: &str, words: &str) -> String {
     )
 }
 
-/// One simulated action on the preview, then the comparison of two Forks of it.
-fn act_and_compare(browser: &mut Browser) -> TestResult {
+/// One simulated action on the preview; answers the id of its factual Timeline.
+fn act(browser: &mut Browser) -> TestResult<String> {
     browser.run(&[
         "t.fill('X, in metres per second', '0.5', 'Propose a simulated action')",
         "t.fill('Z, in metres per second', '0.25', 'Propose a simulated action')",
@@ -760,6 +774,15 @@ fn act_and_compare(browser: &mut Browser) -> TestResult {
         "t.click('Submit simulated action', 'Propose a simulated action')",
         "t.sees('Simulated action is Event', 'Propose a simulated action')",
         "t.until(() => t.idle(), 'the factual Timeline')",
+    ])?;
+    // The page names the Timeline in the words that report the action.
+    let named = browser.eval("t.text().match(/ of Timeline ([0-9A-Z]{26})\\./)?.[1]")?;
+    Ok(text(&named)?.to_owned())
+}
+
+/// The comparison of two Forks of the preview.
+fn compare_forks(browser: &mut Browser) -> TestResult {
+    browser.run(&[
         "t.click('Compare')",
         "t.pick('Decision Preview', '', 'Compare two Forks')",
         "t.click('Compare the Forks', 'Compare two Forks')",
@@ -772,19 +795,46 @@ fn act_and_compare(browser: &mut Browser) -> TestResult {
     ])
 }
 
-fn export_and_take_back_consent(browser: &mut Browser) -> TestResult {
+/// Acknowledge the copies outside this host, whose box is the fourth input of the form.
+const ACKNOWLEDGE_COPIES: &str = "{\
+    const box = document.querySelectorAll('form[aria-label=\"Export your data\"] input')[3];\
+    if (!box.checked) box.click();\
+ }";
+
+fn make_the_export(browser: &mut Browser) -> TestResult {
     browser.run(&[
         "t.click('Finish')",
-        "document.querySelectorAll('form[aria-label=\"Export your data\"] input')[3].click()",
+        ACKNOWLEDGE_COPIES,
         "t.click('Make the export', 'Export your data')",
         "t.sees('was accepted.', 'Export your data')",
         "t.sees('Replay claim:')",
+    ])
+}
+
+/// Replay the factual Timeline `timeline` of the one export of the page, to its end.
+fn replay_the_export(browser: &mut Browser, timeline: &str) -> TestResult {
+    let listed = browser.eval(
+        "[...document.querySelectorAll('#replay-export-ids option')]\
+         .map((each) => each.value).join()",
+    )?;
+    ask_to_replay(browser, text(&listed)?, timeline)?;
+    browser.run(&[
+        "t.sees('was accepted.', 'Replay a Timeline')",
+        &read_until("Check Replay status", ".replay .state-line", "Finished."),
+        "t.sees('Verification: reproduced exactly.')",
+        "t.sees('Replay claim: exact')",
+    ])
+}
+
+fn take_back_consent(browser: &mut Browser) -> TestResult {
+    browser.run(&[
         "[...document.querySelectorAll('.consents li')]\
          .find((each) => each.textContent.includes(', allows export'))\
          .querySelector('button').click()",
         "document.querySelector('form[aria-label=\"Take back this consent\"] input').click()",
         "t.click('Take it back', 'Take back this consent')",
         "t.sees('was taken back.')",
+        ACKNOWLEDGE_COPIES,
         "t.click('Make the export', 'Export your data')",
         "t.sees('(code: revoked)', 'Export your data')",
     ])

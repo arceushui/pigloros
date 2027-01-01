@@ -1,0 +1,15 @@
+{
+ "format": "pigloros.client-reviews.v1",
+ "reviews": [
+  {
+   "reviewer": "a Claude Sonnet session that wrote neither client",
+   "date": "2026-12-31",
+   "commit": "7f0c35caa9b92c0ff90ddcb7e38288f96dfb1080",
+   "cases_digest": "2cfe50b5ac2300aa47ebc470b8e050a4789a6f58c91f43b57c1f51ede58aedf2",
+   "clients": {
+    "command-line": "4d8d7b4d68e82d107c2889c52e423df6072dacded5600b51b56d3a7db90b1263",
+    "web": "0e342ec429f7deb6e092f6c1aaded1e36b4c511f074eafc70fb5ee81a283c187"
+   }
+  }
+ ]
+}
