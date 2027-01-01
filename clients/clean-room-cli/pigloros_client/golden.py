@@ -29,9 +29,12 @@ def society_id(run_id):
 def add_parser(groups, common, seconds):
     p = groups.add_parser("golden-path", parents=[common],
                           help="run the whole walkthrough, from session to erasure",
-                          description="Runs the whole walkthrough. It exports everything (events, "
-                                      "revisions and ensemble), then ENDS BY ERASING your private data "
-                                      "on the Gateway, including data made before this run.")
+                          description="Runs the whole walkthrough. It exports the classes events, "
+                                      "revisions and ensemble, then ENDS BY ERASING your private data "
+                                      "on the Gateway, including data made before this run. An export "
+                                      "does not hold all your data (for instance no Scenario Room "
+                                      "Timelines or Decision Previews; see README.md), so erasing can "
+                                      "destroy data you have no copy of.")
     p.add_argument("--acknowledge-erasure", action="store_true")
     p.add_argument("--acknowledge-external-copies", action="store_true")
     p.add_argument("--consent", help="consent reference from the operator")
@@ -39,7 +42,8 @@ def add_parser(groups, common, seconds):
     p.add_argument("--run-id", help="repeat an interrupted run")
     p.add_argument("--wait-timeout", type=seconds, default=60.0)
     p.add_argument("--save-export", metavar="DIR",
-                   help="write the export to this new or empty directory, your only chance to keep a copy")
+                   help="write the export to this new or empty directory, your only chance to keep a copy "
+                        "of what an export holds")
     p.set_defaults(func=run)
 
 
@@ -335,8 +339,9 @@ class Run:
 
 def run(context, args):
     if not (args.acknowledge_erasure and args.acknowledge_external_copies):
-        raise UsageError("golden-path exports your data and then ERASES it, including data made before "
-                         "this run. Confirm with --acknowledge-erasure --acknowledge-external-copies")
+        raise UsageError("golden-path exports part of your data and then ERASES your private data, "
+                         "including data made before this run; an export does not hold all of it (see "
+                         "README.md). Confirm with --acknowledge-erasure --acknowledge-external-copies")
     if not context.client.actor:
         raise UsageError("name the acting entity with --actor or PIGLOROS_ACTOR")
     context.client.require_loopback("golden-path")

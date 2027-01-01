@@ -24,6 +24,7 @@ import tempfile
 
 from . import blake3, files
 from .api import ProblemError
+from .report import NOT_IN_EXPORT
 from .errors import ClientError, UsageError, EXIT_BAD_ANSWER, EXIT_UNFINISHED, EXIT_USAGE
 
 MANIFEST_DOMAIN = b"PiglorOS.GatewayExportManifest.v3\0"
@@ -33,7 +34,7 @@ GONE = ("deleted", "not-found-or-unavailable")
 # README "Client cache": for a series, these statuses mean "try again".
 AGAIN = (429, 503, 504)
 MORE_TRIES = 5
-DEFAULT_INCLUDE = ("events", "revisions", "ensemble")  # everything: nothing is erased unexported
+DEFAULT_INCLUDE = ("events", "revisions", "ensemble")  # every class, which is not all the data (NOT_IN_EXPORT)
 MAX_SAVED_FILE = 8388608  # export_member_bytes
 MAX_VOLUMES = 100000  # the contract sets none; this only ends a loop a broken server could feed
 VOLUME_FOLDER = re.compile(r"volume-[0-9]{4,6}(\.old-[0-9]{1,6})?\Z")
@@ -99,7 +100,7 @@ def series_of(listing):
     """Every served Export has the block; without it nobody can say the data is all there."""
     series = listing.get("series")
     if series is None:
-        raise ClientError("the export does not say its place in a series, so it may not be all your data",
+        raise ClientError("the export does not say its place in a series, so volumes may be missing",
                           EXIT_BAD_ANSWER)
     return series
 
@@ -530,7 +531,7 @@ def _discard(directory, opened, new):
 
 def notes(report):
     volumes = report.get("volumes", [report])
-    out = ["This saved export is an external copy: an erasure cannot recall it.",
+    out = [NOT_IN_EXPORT, "This saved export is an external copy: an erasure cannot recall it.",
            "Every saved member matches its digest: member 0 the manifest's, the others the listed one."]
     if any(v["signature"] == "signed" for v in volumes):
         out.append("signature.json is as the Gateway sent it: this client cannot check an Ed25519 signature.")
@@ -554,18 +555,18 @@ def notes(report):
         if lost:
             out.append("%sINCOMPLETE: members %s were saved here before, but that copy is damaged or out "
                        "of date and the Gateway did not give them again.%s Run the same command again "
-                       "later; if this stays, they can no longer be read: to save all the Gateway still "
-                       "has, use a new --dir."
+                       "later; if this stays, they can no longer be read: to save what an export can still "
+                       "give, use a new --dir."
                        % (where, ", ".join(map(str, lost)),
                           " What is left of the earlier save is in %s." % v["earlier"]
                           if v.get("earlier") else ""))
         if "volumes" in report and not v["complete"] and not v["missing"] and not lost:
             out.append("%sINCOMPLETE: the saved copy is not whole and the Gateway no longer gives what is "
-                       "needed. Keep the folder; to save all the Gateway still has, use a new --dir." % where)
+                       "needed. Keep the folder; to save what an export can still give, use a new --dir." % where)
         if v.get("replaced"):
             out.append("%ssaved files were damaged or missing; the volume has been fetched again.%s"
                        % (where, " The damaged folder is kept as %s." % v["earlier"] if v.get("earlier") else ""))
     if report.get("whole_series") is False:
-        out.append("INCOMPLETE: this is ONE VOLUME of a series, not all your data. Save every volume with: "
+        out.append("INCOMPLETE: this is ONE VOLUME of a series, not the whole of it. Save every volume with: "
                    "export save %s --series --dir NEW_DIRECTORY" % report["series"]["series_id"])
     return out

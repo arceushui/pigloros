@@ -29,8 +29,9 @@ and name nobody, may ask another host.
 
 **This ends by erasing your private data on the Gateway, including data you made before.** It
 cannot be undone. It makes and reads **every volume** of your export (see below) before it revokes
-or erases anything. The export holds everything: `events`, `revisions` and `ensemble`. It is read but
-not saved. To keep a copy, add
+or erases anything. The export asks for all three classes, `events`, `revisions` and `ensemble`, **but an export does not
+hold all your data** (see [What an export does not hold](#what-an-export-does-not-hold)): erasing
+can destroy data you have no copy of. The export is read but not saved. To keep a copy, add
 `--save-export <new or empty directory>`; if the copy is incomplete, nothing is revoked or
 erased.
 
@@ -112,14 +113,39 @@ outcome but `verified-exact` ends with exit code 9 and a note: for instance `div
 
 ## Keeping a copy of your export
 
-To get **all** your data:
+To get everything an export can give (which is **not all your data**, see below):
 
     python3 -I pigloros.py export create --acknowledge-external-copies
     python3 -I pigloros.py export save <EXPORT> --series --dir my-export
 
-There are three classes: `events` (your Timelines), `revisions` (Preferences and OptionSpecs) and
-`ensemble` (your counterfactual requests and results). Without `--include`, `export create` asks
-for all three. With `--include` it asks for exactly the classes you name.
+There are three classes: `events` (Timelines you own, and Forks made from them), `revisions`
+(your Preferences and OptionSpecs) and `ensemble` (records of your counterfactual requests and
+results). Without `--include`, `export create` asks for all three. With `--include` it asks for
+exactly the classes you name.
+
+### What an export does not hold
+
+An export is **not a copy of all your data**, even with all three classes and every volume. Do not
+erase in the belief that you have one. It does not hold:
+
+- the Timelines of your Scenario Rooms;
+- counterfactual Fork Timelines, and what those Forks computed after they branched;
+- your `counterfactual-results` Timelines as such: `ensemble` has only their request and result
+  records, other Events there being withheld;
+- Decision Previews;
+- host Timelines;
+- your Events in other Timelines, and Events by others about you.
+
+What it does hold is not always whole:
+
+- Many reads hide some content from you, and so does the export. In `events`, an Event of a type
+  its subject controls, or of another entity, is a **withheld row**: only its position is kept.
+  A Fork of yours that another entity owns has no owner named. (`ensemble` discloses a little more
+  than the reads do.)
+- The time of an unsigned Event is left out, and withheld rows have no hash, so the chain cannot be
+  checked again across them.
+- An erased revision keeps only its identity and subject, and erased or unavailable members have no
+  bytes.
 
 ### When it does not fit in one export
 
@@ -151,7 +177,7 @@ Every run checks the files of the volumes already saved (size and SHA-256, noted
   was a passing fault, this completes it. If the run brings nothing new, the folder is not changed.
 - **A member that cannot be read any more** (erased, or consent withdrawn) cannot be fetched, by
   any run. The series stays incomplete and the note names the members. Keep the folder: it may
-  hold the only copy. To save everything the Gateway still has, run the command with a new `--dir`.
+  hold the only copy. To save what an export can still give, run the command with a new `--dir`.
 
 An older folder is removed only when the new one has every file in it, byte for byte. A file that
 has the same name but other content now (an erasure changes the manifest, `members/0.cbor`) keeps

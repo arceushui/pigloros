@@ -710,10 +710,11 @@ def build_parser():
     add("id", type=ulid)
     waiting(add)
 
-    s = group("export", "export of your own data")
+    s = group("export", "export of your own data (it does not hold all of it)")
     add = command(s, "create", cmd_export_create, "request an export", keyed=True)
     add("--include", action="append", choices=["events", "revisions", "ensemble"],
-        help="a class to export, repeatable; without it all three")
+        help="a class to export, repeatable; without it all three, which is still "
+             "not all your data (see README.md)")
     add("--acknowledge-external-copies", action="store_true")
     add("--continue-from", type=ulid, metavar="EXPORT", help="make the next volume after this one")
     add = command(s, "get", cmd_export_get, "status and member list")

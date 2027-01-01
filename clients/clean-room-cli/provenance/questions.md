@@ -85,7 +85,9 @@
     evaluator. It requires `series`, which the schema leaves optional but says is always served.
 24. **What the walkthrough should include.** Step 10 does not say. *Decided by the
     product owner (2027-01-01):* by default `events`, `revisions` and `ensemble`, for
-    `export create` too, so that nobody erases data that was never exported.
+    `export create` too, so that nobody erases data that was never exported. *Note:* README "Subject scope" shows that
+    all three classes still leave data out (Room and counterfactual Timelines, Decision Previews and
+    more), so the default cannot achieve that aim; the client says so and does not claim otherwise.
 25. **A series that cannot be continued.** Nothing says what to do if a later volume can never be
     made (for instance, the store is full or the consent was revoked). *Assumed:* the series stays
     incomplete, and the walkthrough revokes and erases nothing.
