@@ -1031,7 +1031,6 @@ fn a_user_is_found_by_its_whole_name() {
 async fn an_answer_to_another_question_ends_the_connection() -> TestResult {
     let host = Host::switched_off()?;
     let (gateway, _, _) = host.composed(ResidentPlaceRunnerV1::default())?;
-    let store = &gateway.store;
     let of_start: [fn(&Request) -> bool; 4] = [
         |request| matches!(request, Request::Hello),
         is_start,
@@ -1041,30 +1040,41 @@ async fn an_answer_to_another_question_ends_the_connection() -> TestResult {
     for met in of_start {
         let service = Service::switched_on()?;
         service.play(once(met, Turn::Say(Answer::DoesNotFit)));
-        let started = LinkV1::start(&service.places(), store).await;
+        let started = LinkV1::start(&service.places(), &gateway.store).await;
         assert_eq!(started.err(), Some(Closed::Away));
         assert_eq!(service.count(met), 1);
     }
 
     // The store notes only one service's key file as the last one.
     let service = Service::switched_on()?;
-    let started = LinkV1::start(&service.places(), store).await;
+    let started = LinkV1::start(&service.places(), &gateway.store).await;
     let mut link = started?;
     let wrong = || Turn::Say(Answer::Missing);
     let lost = Some(Closed::Away);
     service.play(once(is_sync, wrong()));
-    assert_eq!(link.sync(store).await.err(), lost);
+    assert_eq!(link.sync(&gateway.store).await.err(), lost);
     service.play(once(is_reserve, wrong()));
-    assert_eq!(link.assign(store, room(1), false).await.err(), lost);
-    service.play(once(is_hand_out, wrong()));
-    assert_eq!(link.assign(store, room(1), false).await.err(), lost);
-    end_retention(store, room(1)).await.ok_or("not ended")?;
-    service.play(once(is_release, wrong()));
-    assert_eq!(link.assign(store, room(1), false).await.err(), lost);
-    service.play(once(is_destroy, wrong()));
-    assert_eq!(link.sync(store).await.err(), lost);
     assert_eq!(
-        states(store).await,
+        link.assign(&gateway.store, room(1), false).await.err(),
+        lost
+    );
+    service.play(once(is_hand_out, wrong()));
+    assert_eq!(
+        link.assign(&gateway.store, room(1), false).await.err(),
+        lost
+    );
+    end_retention(&gateway.store, room(1))
+        .await
+        .ok_or("not ended")?;
+    service.play(once(is_release, wrong()));
+    assert_eq!(
+        link.assign(&gateway.store, room(1), false).await.err(),
+        lost
+    );
+    service.play(once(is_destroy, wrong()));
+    assert_eq!(link.sync(&gateway.store).await.err(), lost);
+    assert_eq!(
+        states(&gateway.store).await,
         [ResidentKeyStateV1::DestructionPending]
     );
     drop(link);
