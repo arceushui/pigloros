@@ -186,6 +186,25 @@ pub enum TranscriptRuleV1 {
     LostAnswerMismatch,
 }
 
+impl TranscriptRuleV1 {
+    /// The stable error code of a transcript that broke the rule.
+    const fn code(self) -> &'static str {
+        match self {
+            Self::PeerMismatch => "peer-mismatch",
+            Self::OperationNotServed => "operation-not-served",
+            Self::InvalidRequest => "invalid-request",
+            Self::KeyReused => "idempotency-key-reused",
+            Self::UnsettledResent => "unsettled-request-resent",
+            Self::UnsupportedVersionResent => "unsupported-version-resent",
+            Self::UnknownCursor => "unknown-cursor",
+            Self::FailedRead => "failed-read",
+            Self::InvalidAnswer => "invalid-answer",
+            Self::ConflictingEvent => "conflicting-event",
+            Self::LostAnswerMismatch => "lost-answer-mismatch",
+        }
+    }
+}
+
 /// Why a transcript has no canonical outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TranscriptRejectionV1 {
@@ -208,19 +227,7 @@ impl TranscriptRejectionV1 {
             Self::Unavailable(TranscriptUnavailableV1::Unreadable) => "transcript-unreadable",
             Self::Unavailable(TranscriptUnavailableV1::Truncated) => "transcript-truncated",
             Self::Unavailable(TranscriptUnavailableV1::OverLimit) => "transcript-over-limit",
-            Self::Fail { rule, .. } => match rule {
-                TranscriptRuleV1::PeerMismatch => "peer-mismatch",
-                TranscriptRuleV1::OperationNotServed => "operation-not-served",
-                TranscriptRuleV1::InvalidRequest => "invalid-request",
-                TranscriptRuleV1::KeyReused => "idempotency-key-reused",
-                TranscriptRuleV1::UnsettledResent => "unsettled-request-resent",
-                TranscriptRuleV1::UnsupportedVersionResent => "unsupported-version-resent",
-                TranscriptRuleV1::UnknownCursor => "unknown-cursor",
-                TranscriptRuleV1::FailedRead => "failed-read",
-                TranscriptRuleV1::InvalidAnswer => "invalid-answer",
-                TranscriptRuleV1::ConflictingEvent => "conflicting-event",
-                TranscriptRuleV1::LostAnswerMismatch => "lost-answer-mismatch",
-            },
+            Self::Fail { rule, .. } => rule.code(),
         }
     }
 }
@@ -1993,12 +2000,21 @@ pub fn check_client_transcript_v1(
                 exchange: request.n,
             })?;
     }
-    run.finish(rules)?;
-    if lost != rules.lost_answers {
-        return Err(TranscriptRejectionV1::Fail {
-            rule: TranscriptRuleV1::LostAnswerMismatch,
-            exchange: 0,
-        });
-    }
+    run.finish(rules)
+        .and_then(|()| check_lost_answers(rules, &lost))?;
     Ok(run.outcome(rules))
+}
+
+/// The dropped exchanges must be those the case drops.
+fn check_lost_answers(
+    rules: &ClientFixtureRulesV1,
+    lost: &[String],
+) -> Result<(), TranscriptRejectionV1> {
+    if lost == rules.lost_answers {
+        return Ok(());
+    }
+    Err(TranscriptRejectionV1::Fail {
+        rule: TranscriptRuleV1::LostAnswerMismatch,
+        exchange: 0,
+    })
 }

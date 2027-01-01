@@ -249,9 +249,7 @@ impl CaptureV2 {
             Self::Room => &[(ROOM_SLOT, "/id")],
             Self::RoomRef => &[(ROOM_SLOT, "/id"), (ROOM_DIGEST_SLOT, "/provenance/digest")],
             Self::Erasure => &[(ERASURE_SLOT, "/request_id")],
-            Self::Export => &[(EXPORT_SLOT, "/request_id")],
-            Self::ExportManifest => &[(MANIFEST_DIGEST_SLOT, "/repro_manifest/digest")],
-            Self::Replay => &[(REPLAY_SEGMENT, "/request_id")],
+            Self::Export | Self::ExportManifest | Self::Replay => self.export_fills(),
             Self::Preference => &[
                 (PREFERENCE_SEGMENT, "/id"),
                 (PREFERENCE_DIGEST_SLOT, "/digest"),
@@ -272,6 +270,15 @@ impl CaptureV2 {
                 (ORDINARY_TIMELINE_SLOT, "/forks/0/timeline_id"),
                 (ADVERSARIAL_TIMELINE_SLOT, "/forks/1/timeline_id"),
             ],
+        }
+    }
+
+    /// The slots that an export capture or a Replay capture fills.
+    const fn export_fills(self) -> &'static [FillV2] {
+        match self {
+            Self::ExportManifest => &[(MANIFEST_DIGEST_SLOT, "/repro_manifest/digest")],
+            Self::Replay => &[(REPLAY_SEGMENT, "/request_id")],
+            _ => &[(EXPORT_SLOT, "/request_id")],
         }
     }
 }
