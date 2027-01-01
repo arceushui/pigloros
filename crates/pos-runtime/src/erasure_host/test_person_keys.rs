@@ -143,6 +143,19 @@ impl ErasureExecutionHostV1 {
             )
     }
 
+    /// Ask every run that holds opened data of one of `timelines` or of
+    /// `person` to stop, as a key step does, and answer whether one holds any.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn stop_opened_data_for_test(
+        &self,
+        timelines: &[pos_core::TimelineId],
+        person: EntityId,
+    ) -> bool {
+        super::person_data::person_owner(person)
+            .is_some_and(|owner| self.opened_data.ask_to_stop(timelines, owner))
+    }
+
     /// Destroy `person`'s test key.
     ///
     /// The key waits for its destruction first, as in an erasure. No row under

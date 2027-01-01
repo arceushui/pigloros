@@ -9,10 +9,11 @@
 //! result folds the inherited prefix too, read the same way under its own
 //! budget.
 //!
-//! The read never relies on a store bound error. It asks for at most 256
-//! Events per call with the `listEvents` per-call bounds, so the call's own
-//! totals are never reached, and after every chunk it charges the build's
-//! own read-byte total and checks the build's own deadline (ADR-142 P28).
+//! The read never relies on a store bound error. One call asks for at most
+//! 256 Events with the `listEvents` per-call bounds, so the call's own totals
+//! are never reached, and stops after the Event that brings it to 2 MiB. It
+//! then charges the build's own read-byte total and checks the build's own
+//! deadline. The caller asks again from the next sequence.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -25,12 +26,15 @@ use pos_core::{
 use super::{map_erasure_error, ErasureReadSenderV1, MapStoreErrorV1};
 use crate::community_plugin_host::cbor;
 use crate::subject_export::{
-    ExportReadBudgetV1, ExportReadErrorV1, ExportTimelineReadV1, EXPORT_READ_CHUNK_EVENTS_V1,
+    ExportReadBudgetV1, ExportReadErrorV1, EXPORT_READ_CALL_BYTES_V1, EXPORT_READ_CHUNK_EVENTS_V1,
     EXPORT_READ_EVENT_OVERHEAD_V1,
 };
 
 /// The local sequences one chunk spans after its first.
 const CHUNK_SPAN: u64 = EXPORT_READ_CHUNK_EVENTS_V1 as u64 - 1;
+
+/// What the store counts for one Event beside its payload and type.
+const CHUNK_EVENT_OVERHEAD_BYTES: usize = 64;
 
 /// The largest stored payload one chunk admits.
 const CHUNK_PAYLOAD_BYTES: usize = 262_144;
@@ -58,7 +62,8 @@ const CHUNK_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes_and_
     EXPORT_READ_CHUNK_EVENTS_V1,
     EXPORT_READ_CHUNK_EVENTS_V1 * (CHUNK_PAYLOAD_BYTES + CHUNK_EVENT_TYPE_BYTES),
     CHUNK_ELAPSED_MICROS,
-);
+)
+.with_stop_after_bytes(EXPORT_READ_CALL_BYTES_V1, CHUNK_EVENT_OVERHEAD_BYTES);
 
 impl ErasureReadSenderV1<'_> {
     /// The store's redaction generation (ADR-136 follow-up F2, ADR-142 P37).
@@ -193,67 +198,61 @@ impl ErasureReadSenderV1<'_> {
             .map_store_error()
     }
 
-    /// Read one `events` member's own segment up to `local_head` (ADR-142 P10).
+    /// Read one call of an `events` member's own segment, from local
+    /// sequence `first` up to `local_head`.
     ///
     /// The read runs inside `meta`'s `Export` ancestry fence. It never reads
-    /// the parent's chain hash. Every chunk is charged and then checks the
+    /// the parent's chain hash. The call is charged and then checks the
     /// deadline, so a member with `local_head` 0 reads no Event and checks
-    /// nothing. The Events come back with local sequences from 1.
+    /// nothing. The Events come back with local sequences, and the answer is
+    /// shorter than asked once it holds 2 MiB.
     ///
     /// # Errors
     /// [`ExportReadErrorV1::Host`] when the fence or a store read refuses,
     /// [`ErasureHostErrorV1::AccessFrozen`] for a frozen member or ancestor;
     /// [`ExportReadErrorV1::Consent`] when the consent authority refuses
     /// inside the fence's interval, before any Event is read;
-    /// [`ExportReadErrorV1::Incomplete`] when a chunk holds fewer Events than
-    /// it spans; [`ExportReadErrorV1::ReadBytesExceeded`] when the chunk's
-    /// read bytes pass the budget; [`ExportReadErrorV1::DeadlineExceeded`]
-    /// once the budget's deadline has passed.
+    /// [`ExportReadErrorV1::Incomplete`] when the answer holds fewer Events
+    /// than it spans below 2 MiB; [`ExportReadErrorV1::ReadBytesExceeded`]
+    /// when the call's read bytes pass the budget;
+    /// [`ExportReadErrorV1::DeadlineExceeded`] once the budget's deadline has
+    /// passed.
     pub fn read_export_timeline_member(
         &mut self,
         meta: &TimelineMeta,
+        first: u64,
         local_head: u64,
         budget: &mut ExportReadBudgetV1,
-    ) -> Result<ExportTimelineReadV1, ExportReadErrorV1> {
+    ) -> Result<Vec<Event>, ExportReadErrorV1> {
         let offset = export_fork_seq(meta);
-        self.export_fenced_events(meta.id, offset, local_head, budget)
-            .map(|events| ExportTimelineReadV1 { events })
+        self.export_fenced_events(meta.id, offset, (first, local_head), budget)
     }
 
-    /// Read the full logical history of one Timeline from its own segment.
+    /// Read one call of a Fork's inherited Events, from logical sequence
+    /// `first` up to its Fork point, inside the same `Export` ancestry fence
+    /// as a member.
     ///
-    /// A Fork's inherited Events, up to its Fork point, are read inside the
-    /// same `Export` ancestry fence as a member and charged to `budget`, which
-    /// is not the budget of the members. A root inherits none. `own` is the
-    /// Timeline's member read; its Events follow with their logical sequences,
-    /// so the whole answer is in Timeline Order.
+    /// A root inherits none. The Events come back with their logical
+    /// sequences.
     ///
     /// # Errors
-    /// The refusals of [`Self::read_export_timeline_member`], for the
-    /// inherited Events.
-    pub fn read_export_logical_history(
+    /// The refusals of [`Self::read_export_timeline_member`].
+    pub fn read_export_inherited_history(
         &mut self,
         meta: &TimelineMeta,
-        own: ExportTimelineReadV1,
+        first: u64,
         budget: &mut ExportReadBudgetV1,
     ) -> Result<Vec<Event>, ExportReadErrorV1> {
-        let fork_seq = export_fork_seq(meta);
-        let mut history = self.export_fenced_events(meta.id, 0, fork_seq, budget)?;
-        history.extend(
-            own.events
-                .into_iter()
-                .map(|event| export_logical_event(event, fork_seq)),
-        );
-        Ok(history)
+        self.export_fenced_events(meta.id, 0, (first, export_fork_seq(meta)), budget)
     }
 
-    /// The `count` Events after logical sequence `offset`, fenced for export
-    /// and renumbered from 1.
+    /// The Events `first ..= last` after logical sequence `offset`, fenced for
+    /// export and renumbered from `offset`, or as many as one call holds.
     fn export_fenced_events(
         &mut self,
         timeline: TimelineId,
         offset: u64,
-        count: u64,
+        span: (u64, u64),
         budget: &mut ExportReadBudgetV1,
     ) -> Result<Vec<Event>, ExportReadErrorV1> {
         let mut read = Err(ExportReadErrorV1::Incomplete);
@@ -264,38 +263,53 @@ impl ErasureReadSenderV1<'_> {
                 read = sender
                     .require_consent_in_interval()
                     .map_err(ExportReadErrorV1::Consent)
-                    .and_then(|()| sender.export_range_events(timeline, offset, count, budget));
+                    .and_then(|()| sender.export_call_events(timeline, offset, span, budget));
             },
         );
         fenced.map_err(ExportReadErrorV1::Host).and(read)
     }
 
-    fn export_range_events(
+    fn export_call_events(
         &mut self,
         timeline: TimelineId,
         offset: u64,
-        count: u64,
+        (first, last): (u64, u64),
         budget: &mut ExportReadBudgetV1,
     ) -> Result<Vec<Event>, ExportReadErrorV1> {
-        let mut events = Vec::new();
-        for first in (1..=count).step_by(EXPORT_READ_CHUNK_EVENTS_V1) {
-            let last = count.min(first.saturating_add(CHUNK_SPAN));
-            let range = SeqRange {
-                from: Seq::from_u64(offset.saturating_add(first)),
-                to: Some(Seq::from_u64(offset.saturating_add(last))),
-            };
-            let chunk = self
-                .read_bounded(timeline, range, CHUNK_BOUNDS)
-                .map_err(ExportReadErrorV1::Host)?;
-            charge_export_chunk(budget, &chunk, last - first + 1)?;
-            events.extend(
-                chunk
-                    .into_iter()
-                    .map(|event| export_local_event(event, offset)),
-            );
+        if first > last {
+            return Ok(Vec::new());
         }
-        Ok(events)
+        let last = last.min(first.saturating_add(CHUNK_SPAN));
+        let range = SeqRange {
+            from: Seq::from_u64(offset.saturating_add(first)),
+            to: Some(Seq::from_u64(offset.saturating_add(last))),
+        };
+        let events = self
+            .read_bounded(timeline, range, CHUNK_BOUNDS)
+            .map_err(ExportReadErrorV1::Host)?;
+        charge_export_call(budget, &events, last - first + 1)?;
+        Ok(events
+            .into_iter()
+            .map(|event| export_local_event(event, offset))
+            .collect())
     }
+}
+
+/// The full logical history of the Timeline `meta`: its `inherited` Events
+/// and then its `own` ones, which have local sequences, so the whole answer
+/// is in Timeline Order.
+#[must_use]
+pub fn export_logical_history_v1(
+    meta: &TimelineMeta,
+    mut inherited: Vec<Event>,
+    own: Vec<Event>,
+) -> Vec<Event> {
+    let fork_seq = export_fork_seq(meta);
+    inherited.extend(
+        own.into_iter()
+            .map(|event| export_logical_event(event, fork_seq)),
+    );
+    inherited
 }
 
 /// The parent sequence a Fork was cut at, 0 for a root.
@@ -303,18 +317,20 @@ fn export_fork_seq(meta: &TimelineMeta) -> u64 {
     meta.fork_point.map_or(0, |(_, fork_seq)| fork_seq.as_u64())
 }
 
-/// Charge one chunk that spans `expected` sequences to the build's budget.
-fn charge_export_chunk(
+/// Charge one call that spans `expected` sequences to the build's budget.
+fn charge_export_call(
     budget: &mut ExportReadBudgetV1,
-    chunk: &[Event],
+    events: &[Event],
     expected: u64,
 ) -> Result<(), ExportReadErrorV1> {
-    let cost = chunk
+    let cost = events
         .iter()
         .map(export_read_cost)
         .fold(0, u64::saturating_add);
+    let answered =
+        cbor::length(events.len()) == expected || cost >= cbor::length(EXPORT_READ_CALL_BYTES_V1);
     let remaining = budget.remaining_read_bytes.checked_sub(cost);
-    match (cbor::length(chunk.len()) == expected, remaining) {
+    match (answered, remaining) {
         (false, _) => Err(ExportReadErrorV1::Incomplete),
         (true, None) => Err(ExportReadErrorV1::ReadBytesExceeded),
         (true, Some(remaining)) => {

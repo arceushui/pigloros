@@ -60,9 +60,9 @@ pub const MAX_EXPORT_DATA_MEMBERS_V1: usize = MAX_EXPORT_MEMBERS_V1 - 1;
 /// The largest encoded member, in bytes (`export_member_bytes`).
 pub const MAX_EXPORT_MEMBER_BYTES_V1: usize = 8 * 1024 * 1024;
 /// The largest encoded total of the data members of one export (`export_bytes`).
-pub const MAX_EXPORT_BYTES_V1: usize = 8 * 1024 * 1024;
+pub const MAX_EXPORT_BYTES_V1: usize = 16 * 1024 * 1024;
 /// The most bytes one export build reads (`export_read_bytes`).
-pub const MAX_EXPORT_READ_BYTES_V1: u64 = 8 * 1024 * 1024;
+pub const MAX_EXPORT_READ_BYTES_V1: u64 = 16 * 1024 * 1024;
 /// The bytes a build counts per Event read, on top of its payload and type.
 pub const EXPORT_READ_EVENT_OVERHEAD_V1: u64 = 64;
 /// The largest `EXM1` manifest, in bytes (`repro_manifest_bytes`).
@@ -71,6 +71,9 @@ pub const MAX_EXPORT_MANIFEST_BYTES_V1: usize = 256 * 1024;
 pub const MAX_EXPORT_MODE_PROFILES_V1: usize = 64;
 /// The most Events one export read asks the store for at a time.
 pub const EXPORT_READ_CHUNK_EVENTS_V1: usize = 256;
+/// One export read stops after the Event that brings it to this many counted
+/// bytes.
+pub const EXPORT_READ_CALL_BYTES_V1: usize = 2 * 1024 * 1024;
 
 /// The member classes, in ascending class code order.
 pub const EXPORT_CLASSES_V1: [SubjectExportClassV1; 4] = [
@@ -169,6 +172,8 @@ const EVENT_SCHEMA_VERSION: u64 = 1;
 const CLAIM_FIELDS: usize = 11;
 const EVENTS_FIELDS: usize = 8;
 const REVISION_FIELDS: usize = 9;
+/// Room for what an `EXR1` record holds besides its content.
+const REVISION_FRAME_BYTES: usize = 512;
 const MANIFEST_FIELDS: usize = 10;
 const MANIFEST_ROW_FIELDS: usize = 9;
 const EVALUATOR_ROW_FIELDS: usize = 5;
@@ -612,13 +617,6 @@ pub enum ExportReadErrorV1 {
     DeadlineExceeded,
 }
 
-/// The own-segment Events of one `events` member.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportTimelineReadV1 {
-    /// The Events from local sequence 1 to the pinned head, renumbered local.
-    pub events: Vec<Event>,
-}
-
 /// The ADR-142 P13 code of a member class.
 #[must_use]
 pub const fn export_class_code_v1(class: SubjectExportClassV1) -> u64 {
@@ -854,11 +852,24 @@ pub fn export_event_rows_v1(
     local_head: u64,
     actor: EntityId,
 ) -> Result<Vec<ExportEventRowV1>, SubjectExportErrorV1> {
-    let rows: Result<Vec<_>, _> = (1..)
+    export_rows_to_head(export_event_rows_from_v1(events, 1, actor), local_head)
+}
+
+/// The rows of the part of an `events` member from local sequence `first`.
+///
+/// # Errors
+/// [`SubjectExportErrorV1::Invalid`] when the Events are not the local
+/// sequences from `first`, or a kept Event carries a signature without its
+/// identity or first-commit origin, or an identity alone.
+pub fn export_event_rows_from_v1(
+    events: &[Event],
+    first: u64,
+    actor: EntityId,
+) -> Result<Vec<ExportEventRowV1>, SubjectExportErrorV1> {
+    (first..)
         .zip(events)
         .map(|(position, event)| export_event_row(position, event, actor))
-        .collect();
-    export_rows_to_head(rows, local_head)
+        .collect()
 }
 
 /// The `EXE2` bytes of one Timeline member of `actor`'s export.
@@ -870,32 +881,192 @@ pub fn encode_export_events_member_v1(
     member: &ExportEventsMemberV1,
     actor: EntityId,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    let mut out = Vec::new();
-    cbor::array(&mut out, EVENTS_FIELDS);
-    cbor::text(&mut out, EVENTS_MAGIC);
-    cbor::unsigned(&mut out, RECORD_VERSION);
-    write_export_id(&mut out, member.timeline_id.inner());
-    let owner = member.actor_owned.then_some(actor.inner());
-    write_export_optional(&mut out, owner, write_export_id);
-    let fork = member.fork;
-    write_export_optional(
-        &mut out,
-        fork.map(|fork| fork.parent.inner()),
-        write_export_id,
-    );
-    write_export_optional(&mut out, fork.map(|fork| fork.fork_seq), cbor::unsigned);
-    cbor::unsigned(&mut out, cbor::length(member.rows.len()));
-    cbor::array(&mut out, member.rows.len());
-    for (position, row) in (1..).zip(&member.rows) {
-        write_export_row(&mut out, position, row);
+    let head = ExportEventsHeadV1 {
+        timeline_id: member.timeline_id,
+        actor_owned: member.actor_owned,
+        fork: member.fork,
+    };
+    let rows = cbor::length(member.rows.len());
+    let mut writer = ExportMemberWriterV1::events(head, actor, rows, true);
+    writer.push_event_rows(&member.rows);
+    writer.finish().map(export_kept_bytes)
+}
+
+/// The kept bytes of `written`, which the caller owns from here.
+fn export_kept_bytes(written: ExportWrittenMemberV1) -> Vec<u8> {
+    written
+        .bytes
+        .map_or_else(Vec::new, |mut bytes| std::mem::take(&mut *bytes))
+}
+
+/// What an `events` member says about its Timeline, before its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportEventsHeadV1 {
+    /// The Timeline.
+    pub timeline_id: TimelineId,
+    /// Whether the actor owns the Timeline, so that field 3 names it.
+    pub actor_owned: bool,
+    /// The Fork coordinates, or `None` for a root.
+    pub fork: Option<ExportForkPointV1>,
+}
+
+/// A Timeline member whose rows were all written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportWrittenMemberV1 {
+    /// The member digest of its bytes.
+    pub digest: [u8; 32],
+    /// The length of its bytes.
+    pub byte_size: u64,
+    /// Whether a row is withheld.
+    pub withheld: bool,
+    /// The bytes, when the writer was told to keep them, wiped when dropped.
+    pub bytes: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// One `EXE2` or `EXC1` member, written as its rows are given.
+///
+/// Its digest is taken as the rows are written, so the bytes need not be
+/// held.
+pub struct ExportMemberWriterV1 {
+    actor: EntityId,
+    rows: u64,
+    written: u64,
+    disclosable: bool,
+    withheld: bool,
+    size: usize,
+    digest: blake3::Hasher,
+    kept: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl ExportMemberWriterV1 {
+    /// Start the `events` member of `head` with `rows` rows.
+    #[must_use]
+    pub fn events(head: ExportEventsHeadV1, actor: EntityId, rows: u64, keep_bytes: bool) -> Self {
+        let mut out = Vec::new();
+        cbor::array(&mut out, EVENTS_FIELDS);
+        cbor::text(&mut out, EVENTS_MAGIC);
+        cbor::unsigned(&mut out, RECORD_VERSION);
+        write_export_id(&mut out, head.timeline_id.inner());
+        let owner = head.actor_owned.then_some(actor.inner());
+        write_export_optional(&mut out, owner, write_export_id);
+        let fork = head.fork;
+        write_export_optional(
+            &mut out,
+            fork.map(|fork| fork.parent.inner()),
+            write_export_id,
+        );
+        write_export_optional(&mut out, fork.map(|fork| fork.fork_seq), cbor::unsigned);
+        Self::started(out, actor, rows, keep_bytes)
     }
-    let disclosable = member
-        .rows
-        .iter()
-        .all(|row| export_row_is_disclosable(row, actor));
-    (disclosable && out.len() <= MAX_EXPORT_MEMBER_BYTES_V1)
-        .then_some(out)
-        .ok_or(SubjectExportErrorV1::Invalid)
+
+    /// Start the `ensemble` member of the results root `root` with `rows`
+    /// rows.
+    #[must_use]
+    pub fn ensemble(root: TimelineId, actor: EntityId, rows: u64, keep_bytes: bool) -> Self {
+        let mut out = Vec::new();
+        cbor::array(&mut out, EVENTS_FIELDS);
+        cbor::text(&mut out, ENSEMBLE_MAGIC);
+        cbor::unsigned(&mut out, RECORD_VERSION);
+        write_export_id(&mut out, root.inner());
+        write_export_id(&mut out, actor.inner());
+        out.push(CBOR_NULL);
+        out.push(CBOR_NULL);
+        Self::started(out, actor, rows, keep_bytes)
+    }
+
+    fn started(mut head: Vec<u8>, actor: EntityId, rows: u64, keep_bytes: bool) -> Self {
+        cbor::unsigned(&mut head, rows);
+        cbor::array(&mut head, usize::try_from(rows).unwrap_or(usize::MAX));
+        let mut digest = blake3::Hasher::new();
+        digest.update(MEMBER_DOMAIN);
+        let mut writer = Self {
+            actor,
+            rows,
+            written: 0,
+            disclosable: true,
+            withheld: false,
+            size: 0,
+            digest,
+            kept: keep_bytes.then(Zeroizing::default),
+        };
+        writer.append(&head);
+        writer
+    }
+
+    /// The local sequence of the next row.
+    #[must_use]
+    pub const fn next_position(&self) -> u64 {
+        self.written.saturating_add(1)
+    }
+
+    /// The length of the bytes written so far.
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Write the next rows of an `events` member.
+    pub fn push_event_rows(&mut self, rows: &[ExportEventRowV1]) {
+        for row in rows {
+            self.disclosable &= export_row_is_disclosable(row, self.actor);
+            self.withheld |= matches!(row, ExportEventRowV1::Withheld(_));
+            let mut out = Vec::new();
+            write_export_row(&mut out, self.next_position(), row);
+            self.written = self.next_position();
+            self.append(&out);
+        }
+    }
+
+    /// Write the next rows of an `ensemble` member.
+    pub fn push_ensemble_rows(&mut self, rows: &[ExportEnsembleRowV1]) {
+        for row in rows {
+            self.disclosable &= export_ensemble_row_is_disclosable(row);
+            self.withheld |= matches!(row, ExportEnsembleRowV1::Withheld(_));
+            let mut out = Vec::new();
+            write_export_ensemble_row(&mut out, self.next_position(), row);
+            self.written = self.next_position();
+            self.append(&out);
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.size = self.size.saturating_add(bytes.len());
+        self.digest.update(bytes);
+        if let Some(kept) = &mut self.kept {
+            export_extend_wiped(kept, bytes);
+        }
+    }
+
+    /// The written member.
+    ///
+    /// # Errors
+    /// [`SubjectExportErrorV1::Invalid`] when the rows written are not the
+    /// rows it was started with, a row may not be disclosed, or the bytes
+    /// pass 8 MiB.
+    pub fn finish(self) -> Result<ExportWrittenMemberV1, SubjectExportErrorV1> {
+        let complete = self.written == self.rows;
+        (complete && self.disclosable && self.size <= MAX_EXPORT_MEMBER_BYTES_V1)
+            .then(|| ExportWrittenMemberV1 {
+                digest: *self.digest.finalize().as_bytes(),
+                byte_size: cbor::length(self.size),
+                withheld: self.withheld,
+                bytes: self.kept,
+            })
+            .ok_or(SubjectExportErrorV1::Invalid)
+    }
+}
+
+/// Append `bytes` to `kept`, moving to a larger buffer by hand so that the
+/// one left behind is wiped.
+fn export_extend_wiped(kept: &mut Zeroizing<Vec<u8>>, bytes: &[u8]) {
+    let needed = kept.len().saturating_add(bytes.len());
+    if needed > kept.capacity() {
+        let room = needed.max(kept.capacity().saturating_mul(2));
+        let mut grown = Zeroizing::new(Vec::with_capacity(room));
+        grown.extend_from_slice(kept);
+        *kept = grown;
+    }
+    kept.extend_from_slice(bytes);
 }
 
 /// Read an `EXE2` member of `actor`'s export back.
@@ -914,26 +1085,26 @@ pub fn decode_export_events_member_v1(
     export_accepts(member, member_bytes, encoded)
 }
 
-/// The rows of the `ensemble` member from the results root's own Events.
+/// The rows of the part of the `ensemble` member from local sequence `first`
+/// of the results root's own Events.
 ///
-/// `events` hold local sequences from 1. An Event of a subject-controlled
+/// An Event of a subject-controlled
 /// type is withheld with reason 1. `disclose` answers the disclosed record of
 /// a counterfactual Event, whatever its entity, and `None` for any other
 /// Event, which is withheld with reason 2.
 ///
 /// # Errors
 /// The first error of `disclose`, and [`SubjectExportErrorV1::Invalid`] when
-/// the Events are not exactly local sequences 1 to `local_head`.
-pub fn export_ensemble_rows_v1(
+/// the Events are not the local sequences from `first`.
+pub fn export_ensemble_rows_from_v1(
     events: &[Event],
-    local_head: u64,
+    first: u64,
     disclose: &ExportDiscloseV1<'_>,
 ) -> Result<Vec<ExportEnsembleRowV1>, SubjectExportErrorV1> {
-    let rows: Result<Vec<_>, _> = (1..)
+    (first..)
         .zip(events)
         .map(|(position, event)| export_ensemble_row(position, event, disclose))
-        .collect();
-    export_rows_to_head(rows, local_head)
+        .collect()
 }
 
 /// The `EXC1` bytes of the `ensemble` member of `actor`'s export.
@@ -945,23 +1116,10 @@ pub fn encode_export_ensemble_member_v1(
     member: &ExportEnsembleMemberV1,
     actor: EntityId,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    let mut out = Vec::new();
-    cbor::array(&mut out, EVENTS_FIELDS);
-    cbor::text(&mut out, ENSEMBLE_MAGIC);
-    cbor::unsigned(&mut out, RECORD_VERSION);
-    write_export_id(&mut out, member.timeline_id.inner());
-    write_export_id(&mut out, actor.inner());
-    out.push(CBOR_NULL);
-    out.push(CBOR_NULL);
-    cbor::unsigned(&mut out, cbor::length(member.rows.len()));
-    cbor::array(&mut out, member.rows.len());
-    for (position, row) in (1..).zip(&member.rows) {
-        write_export_ensemble_row(&mut out, position, row);
-    }
-    let disclosable = member.rows.iter().all(export_ensemble_row_is_disclosable);
-    (disclosable && out.len() <= MAX_EXPORT_MEMBER_BYTES_V1)
-        .then_some(out)
-        .ok_or(SubjectExportErrorV1::Invalid)
+    let rows = cbor::length(member.rows.len());
+    let mut writer = ExportMemberWriterV1::ensemble(member.timeline_id, actor, rows, true);
+    writer.push_ensemble_rows(&member.rows);
+    writer.finish().map(export_kept_bytes)
 }
 
 /// Read an `EXC1` member of `actor`'s export back.
@@ -1008,13 +1166,16 @@ pub fn encode_export_revision_member_v1(
     member: &ExportRevisionMemberV1,
     actor: EntityId,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
-    let mut out = Vec::new();
+    // Room for the whole record, so that no copy of the content is left
+    // behind by a reallocation.
+    let present = member.present.as_ref();
+    let content = present.map_or(0, |stored| stored.content.len());
+    let mut out = Vec::with_capacity(content.saturating_add(REVISION_FRAME_BYTES));
     cbor::array(&mut out, REVISION_FIELDS);
     cbor::text(&mut out, REVISION_MAGIC);
     cbor::unsigned(&mut out, RECORD_VERSION);
     write_export_revision_key(&mut out, member.key);
     write_export_id(&mut out, member.subject.inner());
-    let present = member.present.as_ref();
     write_export_optional(&mut out, present, |out, present| {
         cbor::bytes(out, &present.digest);
     });

@@ -1297,9 +1297,15 @@ mod tests {
                     signature_owner_id, signature_role, signature_epoch, origin_timeline_id, 2 FROM events;")?;
             conn.execute_batch(&format!("UPDATE events SET {mutation} WHERE seq = 2"))?;
             assert!(matches!(raw_hash(&conn, timeline, 1)?, Err(CoreError::ArtifactUnavailable)));
-            // Ordinary semantics also reject this later selected row before
-            // their final range filter; the protected path must not skip it.
-            assert!(super::super::SqliteStore::read_unchecked_on(&conn, timeline, SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(1))).is_err());
+            // The ordinary chain hash also rejects this later row; the
+            // protected path must not skip it.
+            assert!(super::super::SqliteStore::compute_chain_hash_at_unchecked_on(
+                &conn,
+                &pos_crypto::chain::Blake3Hasher,
+                timeline,
+                Seq::from_u64(1),
+            )
+            .is_err());
         }
         Ok(())
     }

@@ -15,6 +15,8 @@ pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use person_data::{OpenedDataHoldV1, PersonDataSupportV1};
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 pub use qualified_store::ErasureHostCloseErrorV1;
+pub use subject_export_pins::{ExportPersonKeyV1, ExportRevisionRowV1};
+pub use subject_export_reads::export_logical_history_v1;
 #[cfg(target_os = "linux")]
 mod local_lifecycle;
 #[cfg(target_os = "linux")]
@@ -25,6 +27,7 @@ mod person_data;
 mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
+mod subject_export_pins;
 mod subject_export_reads;
 #[cfg(any(test, feature = "test-support"))]
 mod test_person_keys;
@@ -2544,6 +2547,14 @@ impl ErasureExecutionHostV1 {
         self.gate.freeze_timeline_for_test(timeline);
     }
 
+    /// Lift that freeze again, as a rejected erasure request does.
+    ///
+    /// This is available only to test targets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_timeline_freeze_for_test(&self, timeline: TimelineId) {
+        self.gate.lift_timeline_freeze_for_test(timeline);
+    }
+
     /// Borrow the owned store's ADR-106 bootstrap port.
     ///
     /// The composition root provisions FAH1 and opens the one
@@ -3124,6 +3135,21 @@ impl ErasureExecutionHostV1 {
         stop: Arc<AtomicBool>,
     ) -> OpenedDataHoldV1 {
         self.opened_data.hold(timeline, stop)
+    }
+
+    /// Say that a run now holds data opened under `person`'s key in memory,
+    /// until the returned value is dropped.
+    ///
+    /// A key step of that person meanwhile records their key as pending,
+    /// leaves it in its key file and sets `stop`, as
+    /// [`Self::hold_opened_data`] does for a Timeline.
+    #[must_use]
+    pub fn hold_opened_person_data(
+        &self,
+        person: EntityId,
+        stop: Arc<AtomicBool>,
+    ) -> OpenedDataHoldV1 {
+        self.opened_data.hold_person(person, stop)
     }
 
     /// Bind the independently owned consent authority before Gateway commands
@@ -8679,6 +8705,14 @@ mod tests {
             person_data::PersonDataStoreV1::recorded_timeline_owner(&self.inner, permit, timeline)
         }
 
+        fn timeline_person_key(
+            &self,
+            permit: &pos_core::HostTimelineReadPermitV1,
+            timeline: TimelineId,
+        ) -> Result<Option<pos_store::person_seal::PersonKeyAtV1>, CoreError> {
+            person_data::PersonDataStoreV1::timeline_person_key(&self.inner, permit, timeline)
+        }
+
         fn room_request_mac(
             &self,
             person: EntityId,
@@ -9224,6 +9258,23 @@ mod tests {
             local_seq: Seq,
         ) -> Result<Option<std::num::NonZeroU64>, pos_core::GatewayModeBindingErrorV1> {
             pos_core::GatewayModeBindingPortV1::load_commit_epoch(&self.inner, timeline, local_seq)
+        }
+
+        fn load_commit_epochs(
+            &self,
+            timeline: TimelineId,
+            first: Seq,
+            last: Seq,
+        ) -> Result<
+            std::collections::BTreeSet<std::num::NonZeroU64>,
+            pos_core::GatewayModeBindingErrorV1,
+        > {
+            pos_core::GatewayModeBindingPortV1::load_commit_epochs(
+                &self.inner,
+                timeline,
+                first,
+                last,
+            )
         }
     }
 
@@ -12242,11 +12293,18 @@ mod tests {
         let host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         let timeline = TimelineId::new();
         let stop = Arc::<AtomicBool>::default();
+        let person = EntityId::new();
+        let owner = pos_crypto::subject_key::subject_owner_id(person)?;
+        let owner = pos_core::OwnerIdV1::new(owner)?;
         let hold = host.hold_opened_data(timeline, Arc::clone(&stop));
-        assert!(host.opened_data.ask_to_stop(&[timeline]));
+        assert!(host.opened_data.ask_to_stop(&[timeline], owner));
         assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         drop(hold);
-        assert!(!host.opened_data.ask_to_stop(&[timeline]));
+        assert!(!host.opened_data.ask_to_stop(&[timeline], owner));
+        let hold = host.hold_opened_person_data(person, Arc::clone(&stop));
+        assert!(host.opened_data.ask_to_stop(&[], owner));
+        drop(hold);
+        assert!(!host.opened_data.ask_to_stop(&[], owner));
         Ok(())
     }
 

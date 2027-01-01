@@ -570,6 +570,8 @@ enum Command {
     },
     /// A boxed Write-class command that owns its execution and expiry.
     Action(Box<dyn WorkerCommandV1>),
+    /// A boxed Read-class command that owns its execution and expiry.
+    ReadAction(Box<dyn WorkerCommandV1>),
     #[cfg(test)]
     AppendIdentified {
         timeline: TimelineId,
@@ -619,6 +621,7 @@ impl Command {
         match self {
             Self::RootCount { .. }
             | Self::Read { .. }
+            | Self::ReadAction(_)
             | Self::ProtectedLogicalHead { .. }
             | Self::ErasureStatus { .. } => true,
             #[cfg(test)]
@@ -3497,7 +3500,7 @@ fn expire_command_impl(command: Command) {
         Command::Append { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
-        Command::Action(command) => command.expire_unrun(),
+        Command::Action(command) | Command::ReadAction(command) => command.expire_unrun(),
         #[cfg(test)]
         Command::AppendIdentified { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
@@ -3667,7 +3670,7 @@ fn execute_command_impl(state: &mut ExecutorState, command: Command) -> CommandE
             maximum,
             reply,
         } => execute_append_command(state, timeline, &drafts, maximum, reply),
-        Command::Action(command) => command.run_on_worker(state),
+        Command::Action(command) | Command::ReadAction(command) => command.run_on_worker(state),
         #[cfg(test)]
         Command::AppendIdentified {
             timeline,

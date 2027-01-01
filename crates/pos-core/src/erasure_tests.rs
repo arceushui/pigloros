@@ -2093,3 +2093,13 @@ fn a_gate_accepts_only_the_host_timeline_read_permit_it_minted() {
     assert!(!other.accepts_host_timeline_read(&permit));
     assert!(other.accepts_host_timeline_read(&other.host_timeline_read_permit()));
 }
+
+#[test]
+fn a_lifted_freeze_admits_the_timeline_again() {
+    let gate = ErasureContainmentGateV1::new_test_open();
+    let timeline = TimelineId::new();
+    let read = ErasureProtectedOperationV1::Read;
+    gate.freeze_timeline_for_test(timeline);
+    gate.lift_timeline_freeze_for_test(timeline);
+    assert_eq!(gate.authorize(timeline, read), Ok(()));
+}
