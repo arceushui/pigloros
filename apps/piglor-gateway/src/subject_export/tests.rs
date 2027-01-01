@@ -1233,8 +1233,7 @@ async fn a_claim_committed_between_the_lookup_and_the_pin_step_is_answered() {
     let directory = tempfile::tempdir().must();
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
     owned_export_root(&gateway).await;
-    let first = consented(&gateway).await;
-    let second = consented(&gateway).await;
+    let (first, second) = (consented(&gateway).await, consented(&gateway).await);
     let (release, held) = std::sync::mpsc::channel::<()>();
     // The store worker waits, so the claim lookup of the second request is
     // queued ahead of every command of the first.
