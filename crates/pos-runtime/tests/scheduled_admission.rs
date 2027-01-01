@@ -5619,11 +5619,15 @@ where
     let declared_edges =
         first.dependencies().record().edges().len() + second.dependencies().record().edges().len();
     assert_eq!(edges.len(), declared_edges);
-    let into_request = edges
+    // Beside the snapshot and step nodes, only the record and the action
+    // node input the request node.
+    let outputs = edges
         .iter()
         .filter(|edge| edge.source.artifact_digest == *request.as_bytes())
+        .filter(|edge| edge.consumer.scheduler_position != 0)
+        .filter(|edge| edge.consumer.output_ordinal != 0)
         .count();
-    assert_eq!(into_request, 2);
+    assert_eq!(outputs, 2);
 }
 
 #[test]
