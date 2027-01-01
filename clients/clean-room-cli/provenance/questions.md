@@ -101,3 +101,10 @@
     and mark" and must not persist managed representations). *Assumed:* a size and digest of a file in
     the person's own saved export is a "mark" and not a representation. The current `getExport` cannot
     serve instead, because after an erasure it no longer describes what was saved.
+28. **What settles a request that was only refused?** README "Retrying a keyed request" says a
+    `4xx` to the first send committed nothing; round 15's rule says a retryable one leaves it
+    unsettled "until it is settled", without saying by what. *Assumed:* a success, or a
+    non-retryable refusal when every send was refused. The same holds without a key.
+29. **Unsettled against erasure.** "Client cache" makes the client drop every unsettled request
+    after an erasure. *Assumed:* that wins over keeping it. The notes of `unsupported-version`
+    refusals are kept: they are digests, not requests or representations.

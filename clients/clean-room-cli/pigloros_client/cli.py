@@ -10,7 +10,7 @@ from . import compare as comparing
 from . import export, golden, shapes, transport
 from .api import Client, OPERATIONS, ProblemError, replay_id
 from .errors import (ClientError, UsageError, safe_text, EXIT_OK, EXIT_INTERNAL, EXIT_UNFINISHED)
-from .pending import Pending
+from .pending import Pending, gateway
 from .report import Output, exit_for, ADVERSARIAL_LABEL
 
 DEFAULT_URL = "http://127.0.0.1:8080"
@@ -505,8 +505,11 @@ def cmd_pending_list(c, a):
     good, bad = c.client.pending.scan()
 
     def row(e):
+        op = OPERATIONS.get(e["op"])
         return {"key": e["key"], "operation": e["op"], "path": e["path"], "actor": e["actor"],
-                "gateway": e["base"], "first_sent": e["created"]}
+                "gateway": e["base"], "first_sent": e["created"],
+                "idempotency_key": bool(op and op.keyed),
+                "outcome": "refused for now" if e.get("answered") else "unknown"}
 
     rows = [row(e) for e in good]
     rows += [dict(row(e) if e else {}, file=name, damaged=wrong) for name, e, wrong in bad]
@@ -516,7 +519,7 @@ def cmd_pending_list(c, a):
 
 def find_pending(c, key):
     for entry in c.client.pending.entries():
-        if entry["key"] == key and entry["base"] == c.client.target.url and (
+        if entry["key"] == key and gateway(entry["base"]) == gateway(c.client.target.url) and (
                 not c.client.actor or entry["actor"] == c.client.actor):
             return entry
     raise UsageError("no unsettled request with that key for this Gateway and actor")

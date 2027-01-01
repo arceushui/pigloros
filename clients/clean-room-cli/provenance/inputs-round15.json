@@ -1,0 +1,7 @@
+{
+ "contract_commit": "bbab9e7a81a2625334a1b0e2f7632759a93301ac",
+ "brief_sha256": "91350e9c5eb2b0da09a0942fd55d3c4821bf735c41c8772742110baa3a95ff24",
+ "model": "claude-sonnet-5-6",
+ "resumed_session": "4e2bb62b-9017-43fa-95b1-92aa8e6a2fe6",
+ "files": "contract/ (as in round 8) and BRIEF-15.md"
+}

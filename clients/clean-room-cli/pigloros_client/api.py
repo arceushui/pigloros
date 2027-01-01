@@ -1,11 +1,13 @@
 """The operations of the contract, and how one call is made safe.
 
-Rules for keyed POSTs (README "Idempotency"):
+Rules for requests other than GET (README "Idempotency"):
   * the request is written to the state directory before it is sent;
-  * every retry, now or in a later run, sends the same key and the same bytes;
-  * 200, 201 and 202 settle it. A 4xx to the first send committed nothing;
+  * it is unsettled after no answer, a 500, 503 or 504, or a retryable problem;
+  * while unsettled, a keyed one is sent only with the same key (and bytes), and
+    one without a key is not sent again;
+  * 200, 201 and 202 settle it, and so does a lasting 4xx if every send was refused;
   * once a 5xx or no answer left it open, no later error settles it.
-Other POSTs have no key, so they are sent at most once.
+After "unsupported-version" the same method, path and body are not sent again.
 """
 import json
 import re
@@ -16,6 +18,7 @@ import uuid
 from dataclasses import dataclass
 
 from . import problems, shapes, transport
+from .pending import same_body
 from .errors import (ClientError, UsageError, safe_text, EXIT_BAD_ANSWER, EXIT_REFUSED,
                      EXIT_RETRY_LATER, EXIT_UNKNOWN, EXIT_UNREACHABLE, EXIT_UNSUPPORTED,
                      EXIT_UNFINISHED, EXIT_USAGE)
@@ -130,6 +133,11 @@ class Result:
     size: int = 0
 
 
+def old_unknown(entry):
+    """Whether a recorded request may have committed."""
+    return not entry.get("answered")
+
+
 class _Changed(Exception):
     """Two pages of one read describe different things."""
 
@@ -216,7 +224,21 @@ class Client:
             path += "?" + urllib.parse.urlencode(query)
         return path
 
-    def call(self, name, params=None, query=None, body=None, key=None, expect=None, auth=None):
+    def _refuse_unsupported(self, op, path, text):
+        found = self.pending.refused_version(self.target.url, op.method, path, text)
+        if found:
+            raise ClientError("not sent: the Gateway has answered unsupported-version to this very request "
+                              "(same method, address and body), so it is not sent again. "
+                              + self._version_advice(found), EXIT_UNSUPPORTED)
+
+    def _version_advice(self, found):
+        return ("The client speaks v1 only: ask the operator which versions the Gateway serves, or send a "
+                "different request. The client keeps a note, with none of your data in it, in %s; only if "
+                "you delete that file will it send this request again." % safe_text(found, 300))
+
+    def call(self, name, params=None, query=None, body=None, key=None, expect=None, auth=None,
+             default_key=None):
+        """key is the person's own choice; default_key gives way to an unsettled request's key."""
         op = OPERATIONS[name]
         self.require_loopback(name)
         path = self._path(op, params or {}, query or {})
@@ -225,36 +247,68 @@ class Client:
             text = json.dumps(body, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
             if len(text) > transport.MAX_JSON_BYTES:
                 raise UsageError("the request is larger than 1 MiB")
-        entry, earlier_unknown = None, False
-        if op.keyed:
+        self._refuse_unsupported(op, path, text)
+        entry, old = None, None
+        if op.method != "GET":
             actor = self.actor or ""
             self.pending.refuse_doubtful()
-            if key is None:
-                found = self.pending.find_same(self.target.url, actor, name, path, text)
-                if found:
-                    key = found["key"]
+            whose = actor if op.actor else None
+            same = self.pending.find_same(self.target.url, whose, name, path, text)
+            if not op.keyed:
+                if same:
+                    raise self._not_twice(same[0])
+                key = "nokey-" + uuid.uuid4().hex  # names the record; it is never sent
+            elif key is None:
+                if same:
+                    key = same[0]["key"]
                     print("this request is still unsettled: sending it again with its earlier "
                           "Idempotency-Key %s" % key, file=sys.stderr)
                 else:
-                    key = "cli-" + uuid.uuid4().hex
+                    key = default_key or "cli-" + uuid.uuid4().hex
             if not KEY_PATTERN.match(key):
                 raise UsageError("an Idempotency-Key is 1 to 128 visible ASCII characters")
-            old = self.pending.find_key(self.target.url, actor, key)
-            earlier_unknown = old is not None  # settled ones are removed
-            if old and name == "submitAction" and time.time() - old["created"] > ACTION_RESEND_LIMIT:
+            if same and key not in [e["key"] for e in same]:
                 raise ClientError(
-                    "this action was first sent more than six days ago. The Gateway forgets action "
-                    "keys after seven, so sending it again could commit it twice. Read the Timeline "
-                    "to see whether it committed, then use 'pending drop'.", EXIT_UNKNOWN)
+                    "not sent: this request is still unsettled under Idempotency-Key %s, and under a new "
+                    "key it could be done twice. Run it without --key, or 'pending retry %s'; only "
+                    "'pending drop %s' makes the client forget it."
+                    % ((safe_text(same[0]["key"], 128),) * 3), EXIT_USAGE)
+            old = self.pending.find_key(self.target.url, whose, key)
+            if old:
+                actor = old["actor"]
+                if (old["op"], old["path"], same_body(old["body"])) == (name, path, same_body(text)):
+                    text = old["body"]
+                self._refuse_old_action(old)
             entry = self.pending.save(self.target.url, actor, key, name, path, text)
-        return self._send(name, op, path, text, key, expect or {}, auth, entry, earlier_unknown)
+        return self._send(name, op, path, text, key if op.keyed else None, expect or {}, auth, entry,
+                          old is not None and old_unknown(old), old is not None)
+
+    def _not_twice(self, entry):
+        key = safe_text(entry["key"], 128)
+        answered = entry.get("answered")
+        return ClientError(
+            "not sent: this request is still unsettled (%s), and this operation has no Idempotency-Key, "
+            "so sending it again could do it twice. Check whether it was done. 'pending drop %s' makes the "
+            "client forget it; then you can send it again."
+            % ("the Gateway refused it" if answered else "whether it was done is unknown", key),
+            EXIT_RETRY_LATER if answered else EXIT_UNKNOWN)
+
+    def _refuse_old_action(self, entry):
+        if (entry["op"] == "submitAction" and not entry.get("answered")
+                and time.time() - entry["created"] > ACTION_RESEND_LIMIT):
+            raise ClientError(
+                "this action was first sent more than six days ago. The Gateway forgets action "
+                "keys after seven, so sending it again could commit it twice. Read the Timeline "
+                "to see whether it committed, then use 'pending drop'.", EXIT_UNKNOWN)
 
     def resend(self, entry):
         """Send an unsettled request again exactly as it was recorded."""
         name = entry["op"]
         op = OPERATIONS.get(name)
-        if op is None or not op.keyed:
+        if op is None or op.method == "GET":
             raise UsageError("the recorded request names an unknown operation")
+        if not op.keyed:
+            raise self._not_twice(entry)
         self.require_loopback(name)
         if "check" not in entry:
             raise UsageError("this record cannot be verified (an earlier version wrote it, or it was "
@@ -263,9 +317,10 @@ class Client:
         template = re.sub(r"\\\{\w+\\\}", "[0-9A-Z]{26}", re.escape(op.path))
         if not re.fullmatch(template, entry["path"]):
             raise UsageError("the recorded request has an unexpected path")
-        if name == "submitAction" and time.time() - entry["created"] > ACTION_RESEND_LIMIT:
-            raise ClientError("too old to resend safely; see the Timeline, then 'pending drop'", EXIT_UNKNOWN)
-        return self._send(name, op, entry["path"], entry["body"], entry["key"], {}, None, entry, True)
+        self._refuse_unsupported(op, entry["path"], entry["body"])
+        self._refuse_old_action(entry)
+        return self._send(name, op, entry["path"], entry["body"], entry["key"], {}, None, entry,
+                          old_unknown(entry), True)
 
     def _headers(self, op, text, key, auth):
         headers = {"Accept": op.media + ", application/problem+json", "User-Agent": "pigloros-cli/1"}
@@ -365,8 +420,18 @@ class Client:
         else:
             answer.bad = "unexpected HTTP status %d (redirects are not followed)" % status
 
-    def _send(self, name, op, path, text, key, expect, auth, entry, unknown):
+    def _mark(self, entry, answered):
+        """If this fails the record stays as it was sent: outcome unknown."""
+        try:
+            self.pending.mark(entry, answered)
+        except OSError as e:
+            print("warning: cannot write to the state directory: %s" % e.strerror, file=sys.stderr)
+
+    def _send(self, name, op, path, text, key, expect, auth, entry, unknown, held):
+        """unknown: an earlier send may have committed. held: an earlier send left it unsettled."""
         number = 0
+        if entry:
+            self._mark(entry, False)  # from here until an answer, nobody knows
         while True:
             number += 1
             a = self._attempt(name, op, path, text, key, expect, auth, number)
@@ -382,6 +447,9 @@ class Client:
                 nothing_done = a.status == 503 and any(
                     p["code"] == code and only in (None, name) for code, only in NOTHING_DONE)
                 unknown = unknown or (write and a.status >= 500 and not nothing_done)
+                held = held or p["retryable"] or a.status in (500, 503, 504)
+                if p["code"] == "unsupported-version":
+                    p["note_file"] = self._note_version(op, path, text)
                 # A 500 is "retryable: false", yet the same key may be sent again.
                 again = p["retryable"] or (op.keyed and a.status == 500)
                 again = again and (not write or op.keyed)
@@ -407,21 +475,45 @@ class Client:
                     print("%s: %s; trying the same request again in %ss (attempt %d)" % (
                         name, safe_text(a.transport or a.bad or a.problem["code"] or "HTTP %d" % a.status, 200),
                         delay, number + 1), file=sys.stderr)
+                    refused_so_far = entry and held and not unknown
+                    if refused_so_far:  # an interrupt while waiting must not turn it into "unknown"
+                        self._mark(entry, True)
                     self.sleep(delay)
+                    if refused_so_far:
+                        self._mark(entry, False)
                     continue
-            self._fail(name, op, a, entry, unknown)
+            self._fail(name, op, a, entry, unknown, held)
 
-    def _fail(self, name, op, a, entry, unknown):
+    def _note_version(self, op, path, text):
+        try:
+            return self.pending.refuse_version(self.target.url, op.method, path, text)
+        except (OSError, ClientError) as e:
+            print("warning: cannot note in the state directory that this request must not be sent again "
+                  "(%s). Do not repeat it." % safe_text(e, 300), file=sys.stderr)
+            return None
+
+    def _fail(self, name, op, a, entry, unknown, held):
         write = op.method == "POST"
         if a.problem:
             p = a.problem
-            # A 4xx settles only while every send of this key was answered.
-            if entry and not unknown:
+            # A lasting 4xx settles only while every send was answered.
+            unsupported = p["code"] == "unsupported-version"
+            lasting = not p["retryable"] and a.status not in (500, 503, 504)
+            # This answer may itself be the lasting one that ends an earlier, passing refusal.
+            keep = entry and (unknown or (held and not lasting))
+            if entry and not keep:
                 self._forget(entry)
+            elif keep and not unknown:
+                self._mark(entry, True)
             note = "Retry after %d seconds." % a.retry_after if a.retry_after is not None else ""
+            if unsupported and p.get("note_file"):
+                note = "This request will not be sent again. " + self._version_advice(p["note_file"])
+            if keep and (unsupported or not unknown):
+                note = (note + " " + self._kept_note(op, entry, unsupported, unknown)).strip()
             if write and unknown:
                 code = EXIT_UNKNOWN
-                note = (note + " " + self._unknown_note(op, entry)).strip()
+                if not unsupported:
+                    note = (note + " " + self._unknown_note(op, entry)).strip()
             elif p["code"] == "unsupported-version":
                 code = EXIT_UNSUPPORTED
             elif p["retryable"]:
@@ -435,6 +527,9 @@ class Client:
         note = ""
         if write and unknown:
             note = " " + self._unknown_note(op, entry)
+        elif entry and held:
+            self._mark(entry, True)  # nothing left this time; an earlier refusal still stands
+            note = " " + self._kept_note(op, entry, False, False)
         elif entry:
             self._forget(entry)  # nothing was ever sent
         if a.version:
@@ -451,13 +546,25 @@ class Client:
         except ClientError as e:
             print("warning: %s" % e, file=sys.stderr)
 
+    def _kept_note(self, op, entry, unsupported, unknown):
+        key = entry["key"]
+        if unsupported:
+            return ("%sThe request stays recorded as unsettled; 'pending drop %s' forgets that record."
+                    % ("Whether an earlier send was committed is unknown. " if unknown else "", key))
+        if op.keyed:
+            return ("The request is kept as unsettled: run the same command again, or 'pending retry %s', to "
+                    "send it with the same Idempotency-Key. 'pending drop %s' forgets it." % (key, key))
+        return ("The request is kept as unsettled, and as this operation has no Idempotency-Key the client "
+                "will not send it again. Check whether it was done; 'pending drop %s' forgets it." % key)
+
     def _unknown_note(self, op, entry):
-        if entry:
+        if entry and op.keyed:
             return ("Whether it was committed is unknown. Run the same command again, or 'pending retry %s': "
                     "the same key and body are sent, so it cannot commit twice. It stays recorded until a "
                     "200, 201 or 202 answers it or you 'pending drop' it." % entry["key"])
-        return ("Whether it was committed is unknown, and this operation has no Idempotency-Key: "
-                "check before repeating it.")
+        return ("Whether it was committed is unknown, and this operation has no Idempotency-Key, so the "
+                "client will not send it again. Check whether it was done; 'pending drop %s' forgets it."
+                % entry["key"])
 
     # ----- paging -----------------------------------------------------------
     def events(self, timeline_id, from_seq=0, limit=None, max_pages=10000):

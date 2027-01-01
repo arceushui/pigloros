@@ -135,7 +135,7 @@ def _make(client, listing, key):
     body = {"schema_version": 1, "include": listing["include"], "external_copy_acknowledged": True,
             "continue_from": listing["id"]}
     try:
-        return patient(client, lambda: client.call("createExport", body=body, key=key)).data["request_id"]
+        return patient(client, lambda: client.call("createExport", body=body, default_key=key)).data["request_id"]
     except ProblemError as e:
         if e.code != "idempotency-conflict":
             raise

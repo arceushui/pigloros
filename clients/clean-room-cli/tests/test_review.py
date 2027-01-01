@@ -280,7 +280,8 @@ class Gateway(StubCase):
         self.stub.always["requestErasure"] = "erasure-admissions-closed"
         result = self.run_cli(*ERASE)
         self.assertEqual(result.code, 3, result.err)
-        self.assertEqual((len(self.stub.sent("requestErasure")), self.pending()), (1, []))
+        self.assertEqual(len(self.stub.sent("requestErasure")), 1)
+        self.assertEqual([e["outcome"] for e in self.pending()], ["refused for now"])
 
     def test_but_not_after_a_lost_answer(self):
         self.stub.script["requestErasure"] = ["cut", "erasure-admissions-closed"]
@@ -293,6 +294,38 @@ class Gateway(StubCase):
         self.stub.always["getFork"] = (status, body)
         self.assertEqual(self.run_cli("fork", "get", "01JC0GATEWAYW90F0RK0000001").code, 7)
         self.assertEqual(len(self.stub.sent("getFork")), 1)
+
+    def test_after_unsupported_version_the_same_request_is_never_sent_again(self):
+        status, body, _ = problem("unsupported-version", 400, False)
+        fork = ["fork", "get", "01JC0GATEWAYW90F0RK0000001"]
+        for operation, argv in (("getFork", fork), ("createPreference", ["preference", "create", "--weight", "a=1"]),
+                                ("createTimeline", ["timeline", "create"])):
+            with self.subTest(operation):
+                self.stub.script[operation] = [(status, body)]
+                result = self.run_cli(*argv)
+                self.assertEqual(result.code, 7, result.err)
+                self.assertIn("will not be sent again", result.err)
+                for _ in range(2):
+                    result = self.run_cli(*argv)
+                    self.assertEqual(result.code, 7, result.err)
+                    self.assertIn("unsupported", result.err)
+                self.assertEqual(len(self.stub.sent(operation)), 1)
+                self.assertEqual(self.pending(), [])
+        # Another target or body is another request.
+        self.run_cli("fork", "get", "01JC0GATEWAYW90F0RK0000002")
+        self.assertEqual(len(self.stub.sent("getFork")), 2)
+        self.assertEqual(self.run_cli("preference", "create", "--weight", "a=2").code, 0)
+
+    def test_unsupported_version_after_a_lost_answer(self):
+        status, body, _ = problem("unsupported-version", 400, False)
+        self.stub.script["createPreference"] = ["cut", (status, body)]
+        argv = ["preference", "create", "--weight", "a=1"]
+        result = self.run_cli(*argv, "--key", "k-v")
+        self.assertEqual(result.code, 5, result.err)
+        for attempt in (argv, ["pending", "retry", "k-v"]):
+            self.assertEqual(self.run_cli(*attempt).code, 7)
+        self.assertEqual(len(self.stub.sent("createPreference")), 2)
+        self.assertEqual(len(self.pending()), 1)
 
     def test_evidence_lists_may_use_the_same_cursor_string(self):
         status, body, _ = from_example("evidence-preview-only", {"preview_id": PREVIEW})

@@ -50,8 +50,8 @@ that failed. (A mistake in the command itself, found before anything is sent, pr
   skips the Forks and the comparison, carries on to erasure, reports itself `failed` and ends
   with exit code 9.
 - If anything else fails, or an outcome is unknown, it **stops before revoking or erasing**. After
-  exit 5, run again with the same run id; if the same step stays unknown, `pending drop` its key
-  or start a new run.
+  exit 5, run again with the same run id; if the same step stays unknown, `pending drop` its key.
+  A new run does not send an identical unsettled request under a new key (see below).
 - It prints a run id. Running again with `--run-id <id>` (and the same options) repeats the same
   requests, so nothing is committed twice. If it stopped after the consent was revoked, it tells
   you the command that finishes the erasure.
@@ -243,32 +243,53 @@ one. **A saved export is your copy: an erasure cannot recall it.**
 
 ## Lost connections and retries
 
-Most requests that change something carry an **Idempotency-Key**. The client writes the request
-down before sending it, and every retry sends the same key and the same bytes, so the Gateway
-does it only once. It retries by itself up to `--retries` times (3), also after a server error
-(500), and sits out a `Retry-After` of at most `--max-wait` seconds (60).
+Before sending anything that changes something, the client writes the request down. It is
+**unsettled** when there was no usable answer, the answer was `500`, `503` or `504`, or the problem
+is marked `retryable` (a `429`, say). It stays written down, also for later runs, until it is
+settled.
 
-- A `503` that says erasure admissions are closed, or that an erasure has to be repeated, means
-  nothing was done: on a first send it is a plain refusal (exit 3).
-- An unsupported version is never retried (exit 7).
-- A refusal of the **first** send means nothing was committed (a refused simulated action may
-  still leave an empty Timeline that counts against your limit).
-- Once an answer was lost or was a server error, **only a success settles it**. A later refusal
-  does not show that the first send did nothing, so the client reports *outcome unknown* (exit 5)
-  and keeps the request.
+Most requests that change something carry an **Idempotency-Key**. Every retry sends the same key
+and the same bytes, so the Gateway does it only once. The client retries by itself up to
+`--retries` times (3), also after a server error (500), and sits out a `Retry-After` of at most
+`--max-wait` seconds (60). While the request is unsettled:
 
-Then run the same command again, or `pending retry KEY`. `pending drop KEY` forgets it; repeating
-the command afterwards could then do it twice.
+- run the same command again, or `pending retry KEY`: the same key is sent;
+- the same request with another `--key` is refused (exit 2). Without `--key` the earlier key is
+  used, also by `golden-path` with another run id, through `localhost` instead of `127.0.0.1`, or
+  with the members of a `--file` in another order.
 
-- `action timeline` is not resent after six days, because the Gateway forgets action keys after
-  seven.
-- `timeline create`, `timeline signal`, `ledger predict` and `owntracks send` have no key in the
-  contract. They are sent **once**. If the answer is lost, check before repeating.
+`timeline create`, `timeline signal`, `ledger predict` and `owntracks send` have **no key** in the
+contract. An unsettled one is **not sent again**, not even after a `429`: the command says so (exit
+5, or 4 if it was only refused). Check whether it was done.
+
+`pending list` shows what is kept. `pending drop KEY` makes the client forget a request (for one
+without a key, `KEY` is the `nokey-...` name shown there). Sending it afterwards could do it twice.
+A different request does not replace an earlier unsettled one.
+
+What settles a request:
+
+- a success (`200`, `201`, `202`);
+- a refusal that is not retryable, if **every** send was refused (a refused simulated action may
+  still leave an empty Timeline that counts against your limit). A `503` that says erasure
+  admissions are closed, or that an erasure has to be repeated, means nothing was done (exit 3),
+  but the request stays unsettled like any `503`;
+- once an answer was lost or was a server error, **only a success**. A later refusal does not show
+  that the first send did nothing, so the client reports *outcome unknown* (exit 5);
+- you, with `pending drop`.
+
+`action timeline` with an unknown outcome is not resent after six days, because the Gateway forgets
+action keys after seven.
+
+**Unsupported version (exit 7).** When the Gateway answers `unsupported-version`, the client never
+sends that request (same method, address and body) to it again, reads included. It notes this in
+`unsupported/` in the state folder, in a file named by a digest that holds none of your data. Send
+a different request, or ask the operator which versions the Gateway serves. The client forgets only
+if you delete the file, which the message names.
 
 Unsettled requests are kept in `~/.local/state/pigloros-client/pending/` (or `--state-dir`),
 readable only by you. They hold what you sent, never a credential or an answer. Records that are
 links, too large, or changed since the client wrote them are not used. `pending list` shows them as
-`damaged`. While there is **any** such record, no request with an Idempotency-Key is sent, whatever
+`damaged`. While there is **any** such record, no request that changes something is sent, whatever
 it is: the record may be that very request, and a new key could do it twice. Check whether it was
 committed, then `pending drop` its file name (or key, if `pending list` can show it).
 `pending retry` also refuses records written by an earlier version of this client; run the original command again instead, which reuses the key.
@@ -276,6 +297,10 @@ committed, then `pending drop` its file name (or key, if `pending list` can show
 The state folder must be yours, not a symbolic link and not writable by others (`chmod go-w`);
 otherwise every command stops with exit 2 before anything is sent. Neither it nor an export folder
 may be written with `..` after a name.
+
+**Limits.** The client remembers only what is in its state folder: another `--state-dir`, a
+deleted folder, another port leading to the same Gateway or two commands running at the same moment
+get round the rules above.
 
 **After an erasure** reports that clients must drop their copies, **every** unsettled request is
 dropped, whoever it was for, with any damaged or half-written file beside it. One of them may

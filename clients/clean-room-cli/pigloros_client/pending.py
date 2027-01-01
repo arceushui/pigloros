@@ -2,6 +2,13 @@
 
 README "Client cache": a client may keep these, and drops them after an erasure.
 They hold what the person sent. They never hold a credential or an answer.
+
+A record without "answered" may have committed: only a success settles it. One
+with "answered" was refused each time it was sent, but the refusal may pass.
+A request without an Idempotency-Key has a record too, so it is not sent again.
+
+unsupported/ notes the requests refused as "unsupported-version". A file there is
+named by a digest of Gateway, method, path and body, and holds none of them.
 """
 import hashlib
 import json
@@ -11,9 +18,11 @@ import stat
 import sys
 import tempfile
 import time
+import urllib.parse
 
 from . import files
 from .errors import ClientError, safe_text, EXIT_USAGE
+from .transport import LOOPBACK_NAMES
 
 FIELDS = {"base": str, "actor": str, "key": str, "op": str, "path": str, "body": str, "created": int}
 MAX_ENTRY_BYTES = 3 * 1048576  # a 1 MiB body, escaped once more
@@ -22,8 +31,27 @@ KEY = re.compile(r"[!-~]{1,128}\Z")
 
 def checksum(entry):
     """Shows that a record is as the client wrote it. Not a defence against a forger."""
-    text = json.dumps([entry[name] for name in FIELDS], ensure_ascii=True)
+    values = [entry[name] for name in FIELDS]
+    if "answered" in entry:
+        values.append(entry["answered"])
+    text = json.dumps(values, ensure_ascii=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def gateway(base):
+    """localhost, 127.0.0.1 and ::1 with one port are one Gateway."""
+    try:
+        parts = urllib.parse.urlsplit(base)
+        if parts.hostname in LOOPBACK_NAMES:
+            return "this computer, port %s" % parts.port
+    except ValueError:
+        pass
+    return base
+
+
+def same_body(text):
+    """Equal for bodies that say the same, however their members are ordered."""
+    return None if text is None else json.dumps(json.loads(text), sort_keys=True)
 
 
 class Pending:
@@ -121,14 +149,15 @@ class Pending:
                               % (name, wrong, name), EXIT_USAGE)
 
     def find_same(self, base, actor, op, path, body):
-        for e in self.entries():
-            if (e["base"], e["actor"], e["op"], e["path"], e["body"]) == (base, actor, op, path, body):
-                return e
-        return None
+        """Every record of this request; actor None means the request carries none."""
+        wanted = (gateway(base), op, path, same_body(body))
+        return [e for e in self.entries()
+                if actor in (None, e["actor"])
+                and (gateway(e["base"]), e["op"], e["path"], same_body(e["body"])) == wanted]
 
     def find_key(self, base, actor, key):
         for e in self.entries():
-            if (e["base"], e["actor"], e["key"]) == (base, actor, key):
+            if (gateway(e["base"]), e["key"]) == (gateway(base), key) and actor in (None, e["actor"]):
                 return e
         return None
 
@@ -136,7 +165,7 @@ class Pending:
         entry = {"base": base, "actor": actor, "key": key, "op": op, "path": path,
                  "body": body, "created": int(time.time())}
         old = self.find_key(base, actor, key)
-        if old and (old["op"], old["path"], old["body"]) == (op, path, body):
+        if old and (old["op"], old["path"], same_body(old["body"])) == (op, path, same_body(body)):
             return old
         if old:
             raise ClientError("this Idempotency-Key belongs to a different unsettled request "
@@ -151,6 +180,44 @@ class Pending:
             raise ClientError("cannot record the request in the state directory, "
                               "so it was not sent: %s" % e.strerror, EXIT_USAGE) from None
         return entry
+
+    def mark(self, entry, answered):
+        """Note whether every send so far was refused. Raises OSError."""
+        if bool(entry.get("answered")) == answered:
+            return
+        changed = {k: v for k, v in entry.items() if k != "answered"}
+        if answered:
+            changed["answered"] = True
+        else:
+            # Earlier sends committed nothing: the Gateway's memory of the key starts now.
+            changed["created"] = int(time.time())
+        changed["check"] = checksum(changed)
+        self._write(self._path(changed), changed)
+        entry.clear()
+        entry.update(changed)
+
+    # ----- requests refused as unsupported-version -----------------------------
+    def _refusal(self, base, method, path, body):
+        ident = json.dumps([gateway(base), method, path, same_body(body)])
+        return os.path.join(self.state, "unsupported", hashlib.sha256(ident.encode("ascii")).hexdigest())
+
+    def refused_version(self, base, method, path, body):
+        """The file that notes this refusal, or None. Fails if that cannot be told."""
+        name = self._refusal(base, method, path, body)
+        self.check()
+        try:
+            os.lstat(name)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ClientError("not sent: cannot read the state directory: %s" % e.strerror, EXIT_USAGE) from None
+        return name
+
+    def refuse_version(self, base, method, path, body):
+        name = self._refusal(base, method, path, body)
+        self._make(os.path.dirname(name))
+        self._write(name, {"refused": "unsupported-version", "at": int(time.time())})
+        return name
 
     def _write(self, path, value):
         fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
