@@ -143,8 +143,10 @@ service also logs each reason: `journalctl -u piglor-inference`.
 | `the database lacks the reason of a destruction` | Put another database back |
 
 A copy that isn't ours can also turn up while the services run. Rooms with model residents then
-close as well, and `status` shows `Copy that isn't ours:`, also while that disk is away. They open
-again once a look finds a copy that the service may replace, or an empty marked place.
+close as well, and `status` shows `Copy that isn't ours:`. They stay closed if that disk is then
+unplugged, and open again once a look finds a copy that the service may replace, or an empty marked
+place. The service doesn't remember the copy across a new connection. After a restart with that
+disk still unplugged, the second place only counts as away, so plug it in again and check `status`.
 
 After an older database was put back, both key files are checked against it, each on its own.
 

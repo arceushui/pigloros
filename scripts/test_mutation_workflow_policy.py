@@ -110,7 +110,7 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "5e9ca898a50b0d18972f708f6343376d3dba0d1cb655c94ccbc3cdaa59e5629a"
+PLANNER_SHA256 = "41bcb50e4f033d29fb6a317e9910a452d23e21a0b8cbf1a71253995ef4f7ddca"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.

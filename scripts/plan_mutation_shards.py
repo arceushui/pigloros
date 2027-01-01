@@ -78,10 +78,10 @@ def spread(
 def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int]]]:
     """Give each shard its (package, slice, slices) runs.
 
-    Start with one slice per package and cut the package with the largest slice
-    once more, down to slices of ten mutants, keeping the cut whose largest
-    shard is lightest. Then use the fewest shards that keep that load, or the
-    load of a ten-mutant run if that is more.
+    Start with one slice per package and cut the package with the heaviest
+    slice once more, until that slice has ten mutants or fewer, keeping the cut
+    whose largest shard is lightest. Then use the fewest shards that keep that
+    load, or the load of a ten-mutant run if that is more.
     """
     counts: dict[str, int] = {}
     for package, _ in mutants:

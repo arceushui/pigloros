@@ -1098,7 +1098,7 @@ fn a_foreign_copy_stays_held_while_its_place_is_away() -> TestResult {
     let host = Host::backed_up()?;
     fs::copy(other.place.path().join(COPY), host.place.path().join(COPY))?;
     let mut holder = empty_holder(&host)?;
-    let mut look = |holder: &mut ResidentKeyHolder| -> TestResult {
+    let look = |holder: &mut ResidentKeyHolder| -> TestResult {
         let found = holder.begin_look(TIME)?.run();
         holder.take_look(&found)?;
         Ok(())
