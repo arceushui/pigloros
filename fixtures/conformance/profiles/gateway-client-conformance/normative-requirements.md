@@ -11,8 +11,8 @@ reads the Events of the factual, Fork and member Timelines, over fixture executi
 resident keys. A successful preview evidence read has no case: its body names consent ids under
 an `authorization` member, a name the conformance secret check refuses in a published bundle, so
 only the evidence refusals are pinned. No case covers the ledger
-prediction or OwnTracks operations. No case calls `createReplay` or `getReplay`, so the
-profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
+prediction or OwnTracks operations. The `createReplay` and `getReplay` cases are refusals: no
+case replays an export to its end, so the profile stays Draft. Scenario Room authoring is the immutable revision routes. No fixture relies on a live
 service or on the Gateway implementation as its oracle: every expected exchange is written by
 `scripts/generate_gateway_conformance_fixtures.py` from this text.
 
@@ -73,6 +73,8 @@ The path without its query names one route; any other path is outside the gramma
 | option-specs | `POST /v1/option-specs` | `option-spec.create` |
 | option-spec | `GET /v1/option-specs/:option-spec/revisions/:revision` | `option-spec.read` |
 | evidence | `GET /v1/decision-previews/:preview/evidence` | `preview-evidence.read` |
+| replays | `POST /v1/replays` | `replay.create` |
+| replay | `GET /v1/replays/:replay` | `replay.read` |
 | other-major | `GET /v2/session` | `session.read` |
 
 The `actions` and `preview-actions` routes need the same grant, `world.action.v1.submit`, so a
@@ -87,7 +89,8 @@ sets `capture` to `room`, and `:revision` is a positive decimal integer without 
 The literal `{erasure}` in a path is the `request_id` of the response of the last earlier sent
 exchange that sets `capture` to `erasure`, and `{export}` likewise of the last one that sets it to
 `export`. `:preview`, `:fork`, `:ensemble`, `:preference` and `:option-spec` are each any
-non-empty segment; the captures below fill the literals of the same names.
+non-empty segment; the captures below fill the literals of the same names. `:replay` is any
+non-empty segment too, and no capture fills it.
 
 A `room-ref` capture fills `{room}` and, from `provenance.digest`, `{room_digest}`. A
 `preference` capture fills `{preference}` from `id` and `{preference_digest}` from `digest`, and
@@ -164,7 +167,8 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   `ensemble.read` (resource `ensemble.status`, action `read`) and `ensemble.result.read`, and
   `preference.create`, `preference.read` (resource `preference.revision`, action `read`),
   `option-spec.create`, `option-spec.read` (resource `option-spec.revision`, action `read`) and
-  `preview-evidence.read`, records the
+  `preview-evidence.read`, and `replay.create` (resource `replay`, action `create`) and
+  `replay.read` (resource `replay.status`, action `read`), records the
   single-participant governance record `01JC0GATEWAYW90G0VERN00001`, and binds one consent of
   the fixture actor to itself, purpose `operation`, data categories `timeline` and `export`,
   export permitted, so it governs `timeline.create` and `export.create` and a room may name it as its `privacy_export_ref`. Its
@@ -182,7 +186,7 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   file key; the Principal is provisioned again, which records its consent; and the Gateway serves
   with Local erasure required. The key file, status file and trust state are in the sub-case's
   own directory. The Principal is granted the operations of `authorized-rooms` other than
-  `timeline.create`, and `timeline.events.read`, `erasure.request` and `erasure.read`; its one consent, by the fixture actor to itself, purpose `operation`, data
+  `timeline.create`, `replay.create` and `replay.read`, and `timeline.events.read`, `erasure.request` and `erasure.read`; its one consent, by the fixture actor to itself, purpose `operation`, data
   categories `decision-preview`, `ensemble`, `fork`, `option-spec`, `preference`,
   `scenario-room` and `scenario-room.revision`, permits Forks and no export. Its room requests
   the four reviewed Plugins `gateway-world-actions` and `society-area-a`, `-b` and `-c` `0.1.0`.
@@ -339,6 +343,11 @@ are 0.
   `unauthenticated` problem; on `authorized-rooms` a read of an unknown Preference or OptionSpec
   revision, and of the evidence of an unknown preview, is the `404` `not-found-or-unavailable`
   problem, and an evidence read without the actor header the `401` `unauthenticated` problem.
+  On `authorized`, which holds no Replay grant, a Replay create and read are each the `403`
+  `unauthorized` problem and a create without the actor header the `401` `unauthenticated`
+  problem; on `authorized-rooms` a read of an unknown Replay is the `404`
+  `not-found-or-unavailable` problem and a read without the actor header the `401`
+  `unauthenticated` problem.
 - **malformed** (`malformed-payload`): `cursor` with `from_seq` and `limit=101` are the `400`
   `invalid-request` problem; a Timeline ID that is not a ULID is `400` `invalid-request`;
   integer action `params` are the `422` `admission-rejected` problem, and nothing is committed;
@@ -361,7 +370,9 @@ are 0.
   not a ULID are the `400` `invalid-request` problem, each before the authority decision. On
   `authorized-rooms` a Preference weight outside [-1, 1], an OptionSpec of one option, a
   Preference or OptionSpec ID that is not a ULID, a preview ID that is not a ULID in an evidence
-  read and an unknown evidence query member are the `400` `invalid-request` problem.
+  read and an unknown evidence query member are the `400` `invalid-request` problem. On
+  `authorized` a Replay request of an unknown reproducibility class and a Replay ID that is not
+  a ULID are the `400` `invalid-request` problem, each before the authority decision.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.
@@ -397,7 +408,8 @@ are 0.
   person keys, a well-formed Preference and OptionSpec create and each one's exact retry are
   the `409` `incompatible-profile` problem, with nothing recorded, and one of `schema_version` 2
   is the `400` `unsupported-version` problem; a request under another API major (`GET
-  /v2/session`) is the `400` `unsupported-version` problem.
+  /v2/session`) is the `400` `unsupported-version` problem. On `authorized-rooms`, on a host
+  without person keys, a Replay request is the `409` `incompatible-profile` problem.
 - **independent-evaluation:** the digests of a health exchange and of a created Timeline with
   its empty page.
 

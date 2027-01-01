@@ -333,7 +333,8 @@ pub(super) fn bind_mode(
 /// itself, governs Timeline and export creation and permits no export. `authorized-rooms` may
 /// create Timelines, read its Session, revoke a consent, create, derive and read Scenario Rooms,
 /// create and read Decision Previews and their evidence, create and read Preferences and
-/// `OptionSpec`s, read Projections, submit simulated actions and request and read exports; it records the fixture governance record, and its one consent governs Timeline
+/// `OptionSpec`s, read Projections, submit simulated actions, request and read exports and create
+/// and read Replays; it records the fixture governance record, and its one consent governs Timeline
 /// and export creation and permits export, so a room may name it as its `privacy_export_ref`. The `authorized-erasure`
 /// compositions (#1449) may request and read their own erasures and nothing else.
 fn document(composition: CompositionV2, actor: EntityId) -> FixtureDocument {
@@ -409,6 +410,8 @@ fn consented_document(
                 GatewayOperationV1::CREATE_OPTION_SPEC,
                 GatewayOperationV1::READ_OPTION_SPEC,
                 GatewayOperationV1::READ_PREVIEW_EVIDENCE,
+                GatewayOperationV1::CREATE_REPLAY,
+                GatewayOperationV1::READ_REPLAY,
             ],
             Some(consent(true)),
             entity(GOVERNANCE_RECORD_ID),

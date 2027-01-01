@@ -2,7 +2,7 @@
   "claim_layer": "gateway-client-conformance",
   "case_id": "gateway-client-conformance-malformed",
   "family": "malformed",
-  "input_blake3_digest": "67c633da955ca62f7d78171f55fd8d2154709b0f31289f355ce1b868f802cdaf",
+  "input_blake3_digest": "fbb94784c4442fe20f6b1dea8ec60252924c0e582d360747e571b53e791e6f99",
   "status": "executed",
   "execution_result": {
     "evidence": "local-relaxation",

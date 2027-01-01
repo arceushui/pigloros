@@ -55,6 +55,8 @@ const OPTION_SPEC_SEGMENT: &str = "{option_spec}";
 pub(super) const EXPORT_SLOT: &str = "{export}";
 /// The route-table segment a path names an export member by: any non-empty segment.
 const MEMBER_SEGMENT: &str = "{member}";
+/// The route-table segment a path names a Replay by: any non-empty segment.
+const REPLAY_SEGMENT: &str = "{replay}";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -342,7 +344,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 32] = [
+const ROUTES: [RouteV2; 34] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -499,6 +501,16 @@ const ROUTES: [RouteV2; 32] = [
         events: 0,
     },
     RouteV2 {
+        path: "/v1/replays",
+        capability: "replay.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/replays/{replay}",
+        capability: "replay.read",
+        events: 0,
+    },
+    RouteV2 {
         path: "/v2/session",
         capability: "session.read",
         events: 0,
@@ -534,8 +546,8 @@ fn terminated_segments(path: &str) -> impl Iterator<Item = Option<&str>> {
 
 /// Whether a path segment names the route-table segment it pairs with.
 ///
-/// A Timeline, room, erasure, preview, Fork, Ensemble, Preference or `OptionSpec` segment takes
-/// any non-empty segment and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
+/// A Timeline, room, erasure, preview, Fork, Ensemble, Preference, `OptionSpec` or Replay segment
+/// takes any non-empty segment and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
 /// path only pairs with the end of the other.
 fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
@@ -543,7 +555,7 @@ fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
             Some(
                 TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | EXPORT_SLOT | PREVIEW_SEGMENT
                 | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT | PREFERENCE_SEGMENT
-                | OPTION_SPEC_SEGMENT,
+                | OPTION_SPEC_SEGMENT | REPLAY_SEGMENT,
             ),
             Some(segment),
         ) => !segment.is_empty(),
@@ -669,6 +681,7 @@ mod tests {
                         .replace(":preference", PREFERENCE_SEGMENT)
                         .replace(":option-spec", OPTION_SPEC_SEGMENT)
                         .replace(":export", EXPORT_SLOT)
+                        .replace(":replay", REPLAY_SEGMENT)
                         .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
                     capability.to_owned(),

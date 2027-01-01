@@ -86,8 +86,8 @@ refusal, since the Gateway holds no result, and no case calls the ledger
 prediction or OwnTracks operations. A successful preview evidence read is not
 covered, only its refusals: its answer lists consent ids under an
 `authorization` member, a name the conformance secret check refuses in a
-published bundle. No case calls createReplay or getReplay. Timeline and Event IDs, cursors
-and error messages are normalized away.
+published bundle. The createReplay and getReplay cases are refusals: no case replays an export.
+Timeline and Event IDs, cursors and error messages are normalized away.
 
 For the gateway-client-conformance layer: deletion-redaction is redaction from
 the public (spectator) listener, not ADR-060 deletion. The erasure cases admit
