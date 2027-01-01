@@ -294,7 +294,9 @@ class Run:
             self.done("export-save", "saveExport", report, simulated=True, notes=exporting.notes(report),
                       status="done" if whole else "incomplete", made=export["id"])
             if not whole:
-                self.stop("the saved export is incomplete; nothing was revoked or erased")
+                self.stop("the saved export is incomplete (see its notes); nothing was revoked or erased. "
+                          "Run again with the same --run-id%s" % (
+                              "" if "volumes" in report else " and a new --save-export directory"))
             return
         prefix = "export-"
         while True:

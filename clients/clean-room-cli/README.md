@@ -131,12 +131,30 @@ each one:
     my-export/volume-0002/ ...
 
 You may give the id of any volume. If it stops (busy Gateway, lost connection, full disk), run the
-**same command again**: saved volumes are kept and it goes on. It waits and tries again by itself
+**same command again**: it goes on (see below). It waits and tries again by itself
 when the Gateway is busy or slow (`429`, `503`, `504`). Until every volume is there the series is
 **incomplete** and the command does not exit 0. Do not revoke the consent before it has finished:
 members cannot be read afterwards. The volumes are not one moment in time; data added while you
 save may appear in a later volume. To make one volume by hand:
 `export create --continue-from <EXPORT> --acknowledge-external-copies`.
+
+### Running it again
+
+Every run checks the files of the volumes already saved (size and SHA-256, noted in `volumes.json`):
+
+- **Whole and complete:** left as it is.
+- **A file damaged or deleted** (also by a power cut): the volume is fetched again. The damaged
+  folder is kept as `volume-0002.old-1`, since it may hold files the Gateway no longer gives.
+- **Saved incomplete** because a member could not be read: the volume is fetched again. If that
+  was a passing fault, this completes it. If the run brings nothing new, the folder is not changed.
+- **A member that cannot be read any more** (erased, or consent withdrawn) cannot be fetched, by
+  any run. The series stays incomplete and the note names the members. Keep the folder: it may
+  hold the only copy. To save everything the Gateway still has, run the command with a new `--dir`.
+
+A series saved by an earlier version of this client has no file sizes and digests noted. Its files
+are compared with what the Gateway lists now, so after an erasure a volume may be called damaged
+although it is not; the old folder is kept all the same. If `volumes.json` itself is damaged, the
+client says so and changes nothing: save into a new `--dir`.
 
 ### One volume
 
@@ -153,7 +171,8 @@ The directory must be new, or empty, yours and closed to others (`chmod 700`); a
 refused. Nothing is written unless **every** member matches its digest (member 0 the manifest's).
 If one does not, for instance because an erasure came in between, the client starts again, and
 after three tries saves nothing (exit 6). A member that is listed but cannot be read makes the save
-incomplete (exit 9). **A saved export is your copy: an erasure cannot recall it.**
+incomplete (exit 9); such a directory is not filled in or checked later, so save again into a new
+one. **A saved export is your copy: an erasure cannot recall it.**
 
 ## What you see
 

@@ -93,3 +93,8 @@
     size is refused; and the manifest domain changed again (`v2` to `v3`), which rule 5 does not
     allow. *Assumed:* the current text; only `v3` is accepted.
 
+27. **Marks of saved files.** To notice a damaged save, `volumes.json` now notes the size and SHA-256
+    of each saved file. Looked in: README "Client cache" (a client may keep "kind, id, revision, time
+    and mark" and must not persist managed representations). *Assumed:* a size and digest of a file in
+    the person's own saved export is a "mark" and not a representation. The current `getExport` cannot
+    serve instead, because after an erasure it no longer describes what was saved.

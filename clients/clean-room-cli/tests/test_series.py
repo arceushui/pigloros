@@ -2,6 +2,8 @@
 import copy
 import json
 import os
+import shutil
+from unittest import mock
 
 from pigloros_client import blake3
 from pigloros_client.export import MANIFEST_DOMAIN, MEMBER_DOMAIN
@@ -150,13 +152,118 @@ class SavingASeries(StubCase):
         self.assertEqual(result.code, 0, result.err)
         self.assert_complete()
 
-    def test_a_volume_with_unreadable_members_stays_incomplete(self):
+    def refuse(self, times=1):
         status, body, _ = problem("deleted", 403, False)
-        self.stub.script["getExportMember"] = [(status, body)]
-        for _ in range(2):
+        self.stub.script["getExportMember"] = [(status, body)] * times
+
+    def member(self, volume=1, name="members/1.cbor"):
+        return os.path.join(self.dir, "volume-%04d" % volume, *name.split("/"))
+
+    def content(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_a_volume_saved_with_an_unreadable_member_is_fetched_again(self):
+        self.refuse()
+        result = self.save()
+        self.assertEqual(result.code, 9, result.err)
+        self.assertIn("Run the same command again later", " ".join(result.doc["notes"]))
+        self.stub.requests.clear()
+        result = self.save()
+        self.assertEqual(result.code, 0, result.err)
+        self.assert_complete()
+        self.assertEqual({r.params["export_id"] for r in self.stub.sent("getExportMember")}, {ident(1)})
+
+    def test_a_member_that_stays_unreadable_keeps_the_series_incomplete_and_the_files(self):
+        def gone(request):
+            if request.params["member_index"] == "1":
+                return problem("deleted", 403, False)[:2]
+            return self.series.member(request)
+
+        self.stub.script["getExportMember"] = [gone] * 100
+        for _ in range(3):
             result = self.save()
             self.assertEqual(result.code, 9, result.err)
             self.assertIn("INCOMPLETE", " ".join(result.doc["notes"]))
+            self.assertTrue(os.path.exists(self.member(name="members/0.cbor")))
+        self.assertFalse([n for n in os.listdir(self.dir) if ".old-" in n or n.startswith(".partial")])
+
+    def test_a_damaged_or_deleted_file_is_noticed_and_fetched_again(self):
+        self.assertEqual(self.save().code, 0)
+        whole = self.content(self.member(2))
+
+        def cut(path):
+            with open(path, "r+b") as handle:
+                handle.truncate(3)
+
+        def flip(path):
+            with open(path, "r+b") as handle:
+                handle.write(b"X")
+
+        def folder(path):
+            shutil.rmtree(os.path.dirname(os.path.dirname(path)))
+
+        for number, harm in enumerate((cut, flip, os.remove, folder), 1):
+            with self.subTest(harm=harm.__name__):
+                harm(self.member(2))
+                result = self.save()
+                self.assertEqual(result.code, 0, result.err)
+                self.assertIn("volume 2: saved files are damaged or missing", result.err)
+                self.assertEqual(self.content(self.member(2)), whole)
+
+    def test_damage_the_gateway_cannot_repair_is_reported_and_nothing_good_is_removed(self):
+        self.assertEqual(self.save().code, 0)
+        os.remove(self.member())
+        manifest = self.content(self.member(name="members/0.cbor"))
+
+        def gone(request):
+            if request.params["member_index"] == "1":
+                return problem("deleted", 403, False)[:2]
+            return self.series.member(request)
+
+        self.stub.script["getExportMember"] = [gone] * 100
+        for _ in range(2):
+            result = self.save()
+            self.assertEqual(result.code, 9, result.err)
+            self.assertIn("use a new --dir", " ".join(result.doc["notes"]))
+        kept = os.path.join(self.dir, "volume-0001.old-1", "members", "0.cbor")
+        self.assertEqual(self.content(kept), manifest)
+
+    def test_a_volume_an_earlier_version_saved_is_checked_too(self):
+        self.assertEqual(self.save().code, 0)
+        path = os.path.join(self.dir, "volumes.json")
+        index = json.loads(self.content(path))
+        for volume in index["volumes"]:
+            del volume["files"], volume["lost"]
+        with open(path, "w") as handle:
+            json.dump(index, handle)
+        self.stub.requests.clear()
+        self.assertEqual(self.save().code, 0)
+        self.assertEqual(self.stub.sent("getExportMember"), [])
+        os.remove(self.member(3))
+        result = self.save()
+        self.assertEqual(result.code, 0, result.err)
+        self.assertTrue(os.path.exists(self.member(3)))
+
+    def test_an_index_that_cannot_be_written_at_the_end_is_an_ordinary_error(self):
+        replace, calls = os.replace, []
+
+        def full(source, target):
+            if target.endswith("volumes.json"):
+                calls.append(target)
+                if len(calls) == 4:  # three volumes, then the closing write
+                    raise OSError(28, "No space left on device")
+            return replace(source, target)
+
+        with mock.patch("os.replace", full):
+            result = self.save()
+        self.assertEqual(result.code, 2, result.err)
+        self.assertIn("INCOMPLETE", result.err)
+        self.assertIn("No space left", result.err)
+        self.assertNotIn("internal client error", result.err)
+        self.assertFalse([n for n in os.listdir(self.dir) if n.startswith(".partial")])
+        self.assertEqual(self.save().code, 0)
+        self.assert_complete()
 
     def test_a_volume_that_does_not_follow_is_refused(self):
         original = self.series.listing
