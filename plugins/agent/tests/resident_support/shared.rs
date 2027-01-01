@@ -1,5 +1,5 @@
-// Fixtures shared by the `resident_speech`, `resident_step` and
-// `resident_traces` binaries, which all use every item here.
+// Fixtures shared by the `resident_prompt`, `resident_speech`, `resident_step`
+// and `resident_traces` binaries, which all use every item here.
 //
 // Each binary `include!`s this file, so the helpers are private items at its
 // crate root. Paths are fully qualified so the including file's imports never

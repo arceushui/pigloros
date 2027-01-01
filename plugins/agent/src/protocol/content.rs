@@ -132,6 +132,13 @@ impl ContentReferenceV1 {
         matches!(self, Self::Entity(_) | Self::StandIn(0))
     }
 
+    pub(crate) const fn entity(self) -> Option<EntityId> {
+        match self {
+            Self::Entity(entity) => Some(entity),
+            Self::StandIn(_) => None,
+        }
+    }
+
     fn write(&self, output: &mut Vec<u8>) {
         match self {
             Self::Entity(entity) => write_entity(output, *entity),
@@ -158,6 +165,28 @@ pub enum ContentValueV1 {
 }
 
 impl ContentValueV1 {
+    pub(crate) const fn entity(self) -> Option<EntityId> {
+        match self {
+            Self::Entity(entity) => Some(entity),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn code(self) -> Option<u16> {
+        match self {
+            Self::Code(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The Tick an integer names, as an answer's argument does.
+    fn named_tick(self) -> Option<u64> {
+        match self {
+            Self::Integer(value) => u64::try_from(value).ok(),
+            _ => None,
+        }
+    }
+
     pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         match self {
@@ -204,6 +233,13 @@ pub struct ContentActV1 {
 impl ContentActV1 {
     fn references(&self) -> impl Iterator<Item = ContentReferenceV1> + use<> {
         self.target.into_iter().chain(self.reference)
+    }
+
+    fn entities(&self) -> impl Iterator<Item = EntityId> + '_ {
+        let arguments = self.arguments.iter().copied();
+        self.references()
+            .filter_map(ContentReferenceV1::entity)
+            .chain(arguments.filter_map(ContentValueV1::entity))
     }
 
     fn write(&self, output: &mut Vec<u8>) {
@@ -255,6 +291,21 @@ impl ObservedItemV1 {
             Self::Fact { entity, .. } => *entity,
             Self::Act { actor, .. } => *actor,
         }
+    }
+
+    fn entities(&self) -> Vec<EntityId> {
+        match self {
+            Self::Fact { entity, value, .. } => [Some(*entity), value.entity()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            Self::Act { actor, act, .. } => [*actor].into_iter().chain(act.entities()).collect(),
+        }
+    }
+
+    /// Whether it is an act, or an utterance, that `named` leaves out.
+    fn is_unnamed_act(&self, named: &BTreeSet<(EntityId, u64)>) -> bool {
+        matches!(self, Self::Act { tick, actor, .. } if !named.contains(&(*actor, *tick)))
     }
 
     /// Items are ordered by Tick, actor key and content digest.
@@ -514,6 +565,19 @@ impl CatalogueEntryV1 {
     }
 }
 
+/// The acts a catalogue names, by who said each and when.
+pub(crate) fn named_acts(catalogue: &[CatalogueEntryV1]) -> BTreeSet<(EntityId, u64)> {
+    catalogue
+        .iter()
+        .filter_map(|entry| {
+            let actor = entry.act.target.and_then(ContentReferenceV1::entity)?;
+            let mut arguments = entry.act.arguments.iter().copied();
+            let tick = arguments.find_map(ContentValueV1::named_tick)?;
+            Some((actor, tick))
+        })
+        .collect()
+}
+
 /// One of the resident's own earlier acts, with the Tick it was committed in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PastActV1 {
@@ -562,6 +626,45 @@ impl PromptContentSectionsV1<PastActV1> {
 }
 
 impl PromptContentSectionsV1 {
+    /// The resident and every entity a section names.
+    fn mentioned(&self) -> BTreeSet<EntityId> {
+        let observed = self.observations.observed.iter();
+        let remembered = self.memory.iter().flat_map(|entry| &entry.values);
+        let offered = self.catalogue.iter().map(|entry| &entry.act);
+        observed
+            .flat_map(ObservedItemV1::entities)
+            .chain(remembered.copied().filter_map(ContentValueV1::entity))
+            .chain(self.state.relationships.iter().map(|held| held.entity))
+            .chain(offered.chain(&self.acts).flat_map(ContentActV1::entities))
+            .chain([self.state.resident])
+            .collect()
+    }
+
+    /// Keeps in the entity table the entities still named, and the stand-ins.
+    fn follow_entities(&mut self) {
+        let mentioned = self.mentioned();
+        self.observations.entities.retain(|entry| {
+            entry
+                .entity()
+                .is_none_or(|entity| mentioned.contains(&entity))
+        });
+    }
+
+    /// Takes out the memory entry with the lowest score, or with none left the
+    /// oldest observed act that no catalogue entry names.
+    fn drop_one(&mut self) -> bool {
+        if self.memory.pop().is_none() {
+            let named = named_acts(&self.catalogue);
+            let observed = &self.observations.observed;
+            let Some(oldest) = observed.iter().position(|item| item.is_unnamed_act(&named)) else {
+                return false;
+            };
+            self.observations.observed.remove(oldest);
+        }
+        self.follow_entities();
+        true
+    }
+
     fn sort(&mut self) {
         self.observations.sort();
         sort_memory(&mut self.memory);
@@ -611,6 +714,39 @@ impl PromptContentV1 {
         rules: &ContentRulesV1,
     ) -> Result<Self, AgentDecisionError> {
         Self::checked(sections.in_act_order(), rules)
+    }
+
+    /// Builds a record that fits 65,536 bytes, dropping what does not.
+    ///
+    /// The entity table keeps the entities the sections name. Memory entries go
+    /// first, lowest score first, and then the observed acts that no catalogue
+    /// entry names, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentDecisionError::InvalidPromptContent`] when the record
+    /// breaks the schema or is still over 65,536 bytes with nothing left to
+    /// drop.
+    pub fn try_fitted(
+        sections: PromptContentSectionsV1<PastActV1>,
+        rules: &ContentRulesV1,
+    ) -> Result<Self, AgentDecisionError> {
+        let mut sections = sections.in_act_order();
+        sections.sort();
+        sections.follow_entities();
+        let mut record = Self(sections);
+        while record.encode().len() > PROMPT_LIMIT && record.0.drop_one() {}
+        Self::checked(record.0, rules)
+    }
+
+    /// The record with one more item dropped, `None` where none may be.
+    ///
+    /// This is the one order of every drop: for 65,536 bytes, for a token bound
+    /// and for rebuilding what an earlier request dropped.
+    #[must_use]
+    pub fn drop_next(&self) -> Option<Self> {
+        let mut sections = self.0.clone();
+        sections.drop_one().then_some(Self(sections))
     }
 
     /// Checks sections whose acts are already in order.
