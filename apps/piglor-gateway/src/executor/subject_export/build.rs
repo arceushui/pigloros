@@ -453,7 +453,6 @@ impl ExportBuildV1 {
             return Ok(());
         }
         let meta = row.meta.clone().ok_or(ExportBuildErrorV1::Internal)?;
-        };
         let end = last.unwrap_or(local_head);
         let rows = last.map(|last| last.saturating_add(1).saturating_sub(first));
         let writer = self.new_writer(&meta, (ensemble, local_head), (first, rows));
