@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import functools
 import hashlib
 import json
 import os
@@ -30,6 +29,7 @@ import subprocess
 import sys
 import uuid
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 
 import epf1_budget_tool as tool
@@ -70,7 +70,7 @@ PROFILE = tuple(
 PER_ROW = PROFILE[2:]
 
 
-@functools.cache
+@cache
 def content_digest(content: bytes) -> str:
     """The BLAKE3 of a file's content, which is slow to compute here."""
     return blake3(content).hex()
