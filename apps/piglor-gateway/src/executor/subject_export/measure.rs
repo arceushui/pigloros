@@ -442,7 +442,7 @@ impl Seeder {
     /// `count` Preference revisions of about `length` content bytes.
     fn revisions(&mut self, bench: &mut Bench, count: usize, length: usize) {
         for _ in 0..count {
-            let id = Ulid::new();
+            let id = Ulid::generate();
             let content = (
                 PreferenceFamily::SCHEMA_ID,
                 1_u64,
@@ -742,7 +742,7 @@ fn lookups(
 ) {
     let timeline = subject_exports_timeline();
     let absent_entity = EntityId::new();
-    let absent = CorrelationId::from_ulid(Ulid::new());
+    let absent = CorrelationId::from_ulid(Ulid::generate());
     let successor = followed.unwrap_or(absent);
     let metrics = [
         "by_entity_hit_ms",
@@ -811,7 +811,7 @@ fn append_cost(bench: &mut Bench, stats: &mut Stats, label: &str) {
         let draft = claim_draft(
             EntityId::new(),
             SUBJECT_EXPORT_VOLUME_EVENT_TYPE_V1,
-            Some(CorrelationId::from_ulid(Ulid::new())),
+            Some(CorrelationId::from_ulid(Ulid::generate())),
         );
         let host = &mut bench.host;
         stats.timed(label, "append_one_claim_ms", || {
@@ -866,7 +866,7 @@ fn claim_case(stats: &mut Stats) {
                 SUBJECT_EXPORT_VOLUME_EVENT_TYPE_V1,
                 Some(correlation),
             ));
-            correlation = CorrelationId::from_ulid(Ulid::new());
+            correlation = CorrelationId::from_ulid(Ulid::generate());
         }
         bench
             .host
