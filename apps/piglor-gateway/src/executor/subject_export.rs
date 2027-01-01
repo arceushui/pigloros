@@ -394,8 +394,6 @@ struct BuiltExportMemberV1 {
     row: ExportManifestRowV1,
     /// Opened data, wiped when dropped.
     bytes: Option<Zeroizing<Vec<u8>>>,
-    /// Whether the digest of the content is still to be taken from `bytes`.
-    unhashed: bool,
     epoch: Option<NonZeroU64>,
     /// The Timeline read behind the member.
     #[cfg(target_os = "linux")]
@@ -527,8 +525,7 @@ impl StoreExecutor {
         while wanted() {
             let step =
                 self.subject_export_step(move |host| build.step(host).map(|done| (build, done)));
-            let (mut next, done) = export_ran(step.await)?;
-            next.hash_parts();
+            let (next, done) = export_ran(step.await)?;
             if done {
                 return Ok(Some(next));
             }
@@ -1656,7 +1653,6 @@ const fn unread_export_member(
             content: None,
         },
         bytes: None,
-        unhashed: false,
         epoch: None,
         #[cfg(target_os = "linux")]
         read: None,
@@ -1760,7 +1756,6 @@ fn export_built_member(
             }),
         },
         bytes: Some(Zeroizing::new(bytes)),
-        unhashed: false,
         epoch,
         #[cfg(target_os = "linux")]
         read: None,

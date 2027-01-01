@@ -422,6 +422,57 @@ fn the_epochs_of_a_dropped_timeline_are_not_claimed() {
     assert_eq!(claimed_epochs(&first), [1]);
 }
 
+/// The head of a row list is part of its part: the 24th row makes it one byte
+/// longer, so a bound one byte short of 24 rows takes 23.
+#[test]
+fn the_head_of_the_row_list_counts_towards_a_part() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 24);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let whole = admitted(&mut host, &commit, ExportLimitsV1::SERVED);
+    let limits = ExportLimitsV1 {
+        part_bytes: parts(&mut host, actor, whole.export_id)[0].4 - 1,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-2", EVENTS);
+    let cut = admitted(&mut host, &commit, limits);
+    assert_eq!(
+        rows(&parts(&mut host, actor, cut.export_id)),
+        [(root, 1, 24, 23), (root, 24, 24, 1)]
+    );
+}
+
+/// The pin step lists at most one more item than a volume takes, so a cut
+/// that the Events fill pins no results root.
+#[test]
+fn a_full_cut_pins_no_results_root() {
+    let include = ExportIncludeV1 {
+        events: true,
+        revisions: false,
+        ensemble: true,
+    };
+    for (data_members, listed) in [(1, 2), (2, 3)] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        root_at(&mut host, actor, 1, 1);
+        root_at(&mut host, actor, 2, 1);
+        let results = recorded_results_root(&mut host, actor);
+        seed_records(&mut host, results);
+        let admission = export_admission_of(ExportLimitsV1 {
+            data_members,
+            ..ExportLimitsV1::SERVED
+        });
+        let commit = fresh_export_commit(actor, "k-1", include);
+        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+        let items = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => new.build.items().len(),
+            ExportPinV1::Retried(_) => 0,
+        };
+        assert_eq!(items, listed);
+    }
+}
+
 /// A volume ends before a revision that does not fit; a first revision that
 /// does not fit is the internal-failure arm.
 #[test]
@@ -507,10 +558,7 @@ fn built(
     }
     .ok_or("a fresh request builds")
     .must();
-    while !export_ok(new.build.step(host)).must() {
-        new.build.hash_parts();
-    }
-    new.build.hash_parts();
+    while !export_ok(new.build.step(host)).must() {}
     new
 }
 

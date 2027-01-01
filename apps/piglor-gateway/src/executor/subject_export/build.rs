@@ -26,11 +26,11 @@ use pos_core::{
 };
 use pos_runtime::{
     export_ensemble_row_len_v1, export_ensemble_rows_from_v1, export_event_read_cost_v1,
-    export_event_row_len_v1, export_event_rows_from_v1, export_member_digest_v1,
-    ErasureExecutionHostV1, ExportDataSourceV1, ExportEnsembleHeadV1, ExportEnsembleRowV1,
-    ExportEventRowV1, ExportEventsHeadV1, ExportForkPointV1, ExportManifestRowV1,
-    ExportMemberContentV1, ExportMemberWriterV1, ExportPositionV1, ExportReadBudgetV1,
-    ExportReadErrorV1, ExportRevisionMemberV1, OpenedDataHoldV1, SubjectExportMemberFactV1,
+    export_event_row_len_v1, export_event_rows_from_v1, ErasureExecutionHostV1, ExportDataSourceV1,
+    ExportEnsembleHeadV1, ExportEnsembleRowV1, ExportEventRowV1, ExportEventsHeadV1,
+    ExportForkPointV1, ExportManifestRowV1, ExportMemberContentV1, ExportMemberWriterV1,
+    ExportPositionV1, ExportReadBudgetV1, ExportReadErrorV1, ExportRevisionMemberV1,
+    OpenedDataHoldV1, SubjectExportMemberFactV1,
 };
 
 #[cfg(target_os = "linux")]
@@ -546,8 +546,11 @@ impl ExportBuildV1 {
         if work.next > work.end {
             self.finish_timeline(*work)
         } else {
-            self.current = Some(work);
-            Ok(())
+            // A call that wrote no row would be made again for ever.
+            (work.next != first)
+                .then_some(())
+                .ok_or(ExportBuildErrorV1::Internal)
+                .map(|()| self.current = Some(work))
         }
     }
 
@@ -576,8 +579,12 @@ impl ExportBuildV1 {
             .map(export_event_read_cost_v1)
             .collect();
         let mut start = 0;
-        while start < costs.len() {
-            let rest = costs.get(start..).unwrap_or_default();
+        // A turn takes a row or starts the next part, so a call has at most
+        // one turn more than it has rows.
+        for _ in 0..=costs.len() {
+            let Some(rest @ [_, ..]) = costs.get(start..) else {
+                break;
+            };
             let (fit, stop) = self.fit_rows(work, &rows, (start, rest));
             let (taken, stop) = self.fit_epochs(host, work, (fit, stop))?;
             rows.push(&mut work.writer, (start, taken));
@@ -694,6 +701,8 @@ impl ExportBuildV1 {
         (first, own): (u64, OpenedEventsV1),
     ) -> BuildResult<()> {
         let written = writer.finish().ok().ok_or(ExportBuildErrorV1::Internal)?;
+        // Only the build of a claim does not know a part's row count. Such a
+        // part has no digest, which a claim does not list, and no bytes.
         let digest = written.digest.unwrap_or_default();
         let member = BuiltExportMemberV1 {
             row: ExportManifestRowV1 {
@@ -704,8 +713,7 @@ impl ExportBuildV1 {
                     byte_size: written.byte_size,
                 }),
             },
-            bytes: written.bytes,
-            unhashed: written.digest.is_none(),
+            bytes: written.digest.and(written.bytes),
             epoch: None,
             #[cfg(target_os = "linux")]
             read: Some(ExportMemberReadBackV1 {
@@ -797,20 +805,6 @@ impl ExportBuildV1 {
             .map(|member| self.members.push(member))
     }
 
-    /// Hash the parts whose writer could not, off the store worker.
-    pub(crate) fn hash_parts(&mut self) {
-        // Only a build that splits leaves a part unhashed, and it keeps no bytes.
-        for member in self.members.iter_mut().filter(|member| member.unhashed) {
-            member
-                .bytes
-                .take()
-                .zip(member.row.content.as_mut())
-                .into_iter()
-                .for_each(|(bytes, content)| content.digest = export_member_digest_v1(&bytes));
-            member.unhashed = false;
-        }
-    }
-
     /// Build the revisions that follow one another, on one port, so that
     /// their person key is looked up once.
     fn revision_run(
@@ -818,6 +812,7 @@ impl ExportBuildV1 {
         host: &mut ErasureExecutionHostV1,
         share: &mut ExportStepShareV1,
     ) -> BuildResult<()> {
+        let calls = share.calls;
         read_revisions(host, |port| {
             while share.has_room() && !self.is_done() {
                 let Some(&ExportItemV1::Revision { key, available }) = self.items.get(self.at)
@@ -826,7 +821,10 @@ impl ExportBuildV1 {
                 };
                 self.revision_member(port, share, (key, available))?;
             }
-            Ok(())
+            // A run that read nothing would be started again for ever.
+            (share.calls != calls)
+                .then_some(())
+                .ok_or(ExportBuildErrorV1::Internal)
         })
     }
 

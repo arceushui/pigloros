@@ -20,10 +20,7 @@ pub(super) fn built(
     host: &mut ErasureExecutionHostV1,
     mut build: ExportBuildV1,
 ) -> ExportResult<ExportBuildV1> {
-    while !build.step(host)? {
-        build.hash_parts();
-    }
-    build.hash_parts();
+    while !build.step(host)? {}
     Ok(build)
 }
 

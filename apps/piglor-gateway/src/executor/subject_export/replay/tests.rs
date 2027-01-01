@@ -296,10 +296,7 @@ fn built_new(
     }
     .ok_or("a fresh request builds")
     .must();
-    while !export_ok(new.build.step(host)).must() {
-        new.build.hash_parts();
-    }
-    new.build.hash_parts();
+    while !export_ok(new.build.step(host)).must() {}
     new
 }
 
@@ -362,6 +359,30 @@ fn another_persons_ancestor_hides_a_fork_without_a_withheld_row() {
     host.assign_test_person_key(other).must();
     let commit = fresh_export_commit(actor, "k-1", EVENTS);
     let admission = sealing(ExportLimitsV1::SERVED);
+    let mut new = built_new(&mut host, &commit, &admission);
+    let folded = export_ok(folded_of(&mut host, &mut new)).must();
+    let results: Vec<_> = folded
+        .results
+        .iter()
+        .map(|result| (result.timeline_id, result.event_count, result.hidden))
+        .collect();
+    assert_eq!(
+        (results, folded.skipped),
+        (vec![(fork, 1, true)], Vec::new())
+    );
+}
+
+/// An ancestor the export leaves out hides its Fork, though the actor owns
+/// both.
+#[test]
+fn a_fork_of_a_left_out_timeline_is_hidden() {
+    let actor = EntityId::new();
+    let mut host = keyed_host(actor);
+    let root = owned_root(&mut host, actor, 1);
+    let fork = fork_at_head(&mut host, root);
+    let mut admission = sealing(ExportLimitsV1::SERVED);
+    admission.excluded.host_roots.push(root);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
     let mut new = built_new(&mut host, &commit, &admission);
     let folded = export_ok(folded_of(&mut host, &mut new)).must();
     let results: Vec<_> = folded
