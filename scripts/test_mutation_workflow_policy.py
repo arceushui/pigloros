@@ -110,7 +110,7 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "9fc4fdea45e1f98355146c6b59234a4c5a608db0c1b14726baf1d809eba3045e"
+PLANNER_SHA256 = "5e9ca898a50b0d18972f708f6343376d3dba0d1cb655c94ccbc3cdaa59e5629a"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
@@ -1378,6 +1378,12 @@ class ShardPlannerTests(unittest.TestCase):
         ):
             with self.subTest(total=total):
                 self.assertEqual(len(self.check_plan({"a": total})), shards)
+
+    def test_a_gateway_mutant_weighs_four_others(self) -> None:
+        shards = self.check_plan({"a": 80, "piglor-gateway": 80})
+        slices = {package: of for runs in shards for package, _, of in runs}
+        self.assertEqual(slices["piglor-gateway"], 8)
+        self.assertEqual(slices["a"], 2)
 
     def test_random_mixes_are_covered_once_under_the_stated_bound(self) -> None:
         generator = random.Random(1901)
