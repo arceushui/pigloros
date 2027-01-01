@@ -1,0 +1,85 @@
+# Throwaway measurement of what one factual Tick costs. Never merged.
+name: tick-cost-measurement
+
+on:
+  push:
+    branches:
+      - diag/1940-tick-cost
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tick-cost-measurement
+  cancel-in-progress: true
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+  RUSTFLAGS: --cap-lints=warn -C force-frame-pointers=yes
+  CFLAGS: -fno-omit-frame-pointer
+  # The test fixtures refuse to build without debug assertions.
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
+  CARGO_PROFILE_RELEASE_DEBUG: "1"
+
+jobs:
+  measure:
+    name: Tick cost (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: owned, case: "20:2:20:1", ticks: 1500 }
+          - { name: unowned, case: "20:2:20:0", ticks: 1500 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+      - name: Install perf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
+      - name: Build the release test binary
+        run: cargo test --release --locked -p pos-runtime --features test-support --test tick_cost --no-run
+      - name: Measure
+        env:
+          M_CASE: ${{ matrix.case }}
+          M_MAX_TICKS: ${{ matrix.ticks }}
+        run: |
+          set -uo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          df -h /tmp
+          mkdir -p "$RUNNER_TEMP/perf"
+          M_PERF_DIR="$RUNNER_TEMP/perf" timeout 7000 \
+            cargo test --release --locked -p pos-runtime --features test-support \
+              --test tick_cost -- --ignored --nocapture --test-threads=1 2>&1 \
+            | tee measure.log
+      - name: Perf reports
+        if: always()
+        run: |
+          for window in early late; do
+            data="$RUNNER_TEMP/perf/perf-$window.data"
+            [ -f "$data" ] || continue
+            {
+              echo "## $window: by object"
+              perf report -i "$data" --no-children --sort dso -g none 2>/dev/null | head -25
+              echo "## $window: self"
+              perf report -i "$data" --no-children --sort dso,sym -g none 2>/dev/null | head -60
+              echo "## $window: inclusive"
+              perf report -i "$data" --children --sort sym -g none 2>/dev/null | head -120
+            } | cut -c1-260 | tee "perf-$window.txt"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tick-cost-${{ matrix.name }}
+          path: |
+            measure.log
+            perf-*.txt

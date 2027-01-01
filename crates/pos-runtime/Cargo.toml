@@ -89,5 +89,9 @@ required-features = ["test-support"]
 [[test]]
 name = "suite"
 
+[[test]]
+name = "tick_cost"
+required-features = ["test-support"]
+
 [lints]
 workspace = true

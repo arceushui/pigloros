@@ -2662,11 +2662,12 @@ impl SqliteStore {
     /// Every constructor, including the qualified owner-store binding,
     /// builds its store here.
     fn with_connection(
-        conn: Connection,
+        mut conn: Connection,
         writer_reservation_connection: Option<Connection>,
         hasher: Box<dyn Hasher>,
         erasure_inventory_data_version: i64,
     ) -> Self {
+        crate::diag_trace::install(&mut conn);
         Self {
             conn,
             writer_reservation_connection,

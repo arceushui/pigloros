@@ -219,6 +219,8 @@ pub use trusted_clock::MemoryTrustedClockAuthorityV1;
 pub use trusted_clock::SqliteTrustedClockAuthorityV1;
 
 #[cfg(feature = "sqlite")]
+pub mod diag_trace;
+#[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(all(feature = "sqlite", target_os = "linux"))]
 pub mod trust_policy_registry;
