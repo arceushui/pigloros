@@ -16,6 +16,8 @@ import unittest
 
 import yaml
 
+from ci_stage_policy import SafeDumper, SafeLoader
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECKER_PATH = ROOT / "scripts" / "check_cargo_crap_ci_policy.py"
@@ -40,13 +42,15 @@ SPEC.loader.exec_module(CHECKER)
 class CargoCrapCiPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
         with (ROOT / ".github/workflows/ci.yml").open(encoding="utf-8") as stream:
-            self.workflow = yaml.safe_load(stream)
+            self.workflow = yaml.load(stream, Loader=SafeLoader)
 
     def write(self, workflow: dict) -> pathlib.Path:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         fixture = pathlib.Path(directory.name) / "ci.yml"
-        fixture.write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
+        fixture.write_text(
+            yaml.dump(workflow, Dumper=SafeDumper, sort_keys=False), encoding="utf-8"
+        )
         return fixture
 
     def assert_rejected(self, mutate) -> None:

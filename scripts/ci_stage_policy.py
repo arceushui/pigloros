@@ -27,6 +27,15 @@ import json
 import os
 import subprocess
 
+import yaml
+
+# The libyaml parser is many times faster and reads the files under .github as
+# the Python one does; it accepts a few that the Python one refuses, such as a tab
+# before a value; check-pinned-yaml-references.py still refuses those.
+# A PyYAML built without libyaml uses the Python parser here too.
+SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+SafeDumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 RUST_SCOPE = "needs.ci_change_scope.outputs.rust"
 IN_RUST_SCOPE = f"({RUST_SCOPE} == 'true' || github.event_name != 'pull_request')"
 TESTED_SCOPE = "needs.ci_change_scope.outputs.tested"
