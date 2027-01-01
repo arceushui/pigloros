@@ -513,7 +513,7 @@ fn a_plan_leaves_out_the_rows_of_keys_that_stay() -> TestResult {
     assert_eq!(plan.store.destroyed, [key(2), key(4)]);
     assert!(plan.with_registry.is_empty());
     // The part of the file is as the check made it.
-    assert!(plan.file == file);
+    assert_eq!(plan.file, file);
     assert_eq!((file.file_id, file.number), (FILE, 5));
     Ok(())
 }
