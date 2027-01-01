@@ -1149,7 +1149,7 @@ fn a_series_command_needs_volumes_and_one_key_per_epoch() -> TestResult {
         &[series, volume, trusted, key, key][..],
     ] {
         let (code, text) = run(arguments)?;
-        assert_eq!(code, Some(2), "{arguments:?}");
+        assert_eq!(code, Some(2));
         assert!(text.starts_with("usage: "));
     }
     assert_eq!(run(&[series, volume, trusted, key])?.0, Some(0));
