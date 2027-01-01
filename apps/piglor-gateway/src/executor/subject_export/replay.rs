@@ -505,13 +505,12 @@ fn export_has_outside_ancestor(
     (actor, left_out): (EntityId, &BTreeSet<TimelineId>),
     ancestry: &[TimelineMeta],
 ) -> bool {
+    // From the root down: a Timeline is inside by its own owner or its parent.
     let mut inside = false;
-    let mut outside = false;
-    for (depth, meta) in ancestry.iter().enumerate().rev() {
+    ancestry.iter().skip(1).rev().any(|meta| {
         inside = !left_out.contains(&meta.id) && (inside || meta.owner == Some(actor));
-        outside |= depth > 0 && !inside;
-    }
-    outside
+        !inside
+    })
 }
 
 /// Why a Timeline whose history gave no result has none. Every pinned row was

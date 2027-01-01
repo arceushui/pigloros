@@ -294,3 +294,19 @@ fn holds_unlisted_file(members: &Path, listed: &BTreeSet<OsString>) -> bool {
 fn is_listed(entry: io::Result<fs::DirEntry>, listed: &BTreeSet<OsString>) -> bool {
     entry.is_ok_and(|entry| listed.contains(&entry.file_name()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Timeline;
+
+    /// Saved rows that stop one short of a count do not cover it.
+    #[test]
+    fn saved_ranges_cover_no_row_past_their_end() {
+        let timeline = Timeline {
+            ranges: vec![(1, 3)],
+            ..Timeline::default()
+        };
+        assert!(timeline.covers(2));
+        assert!(!timeline.covers(3));
+    }
+}

@@ -540,6 +540,51 @@ fn a_volume_ends_before_a_revision_that_does_not_fit() {
     );
 }
 
+/// A volume that starts at a revision lists none of the earlier ones, and one
+/// that starts at the results root lists no revision.
+#[test]
+fn a_later_volume_lists_no_revision_before_its_start() {
+    let include = ExportIncludeV1 {
+        events: true,
+        revisions: true,
+        ensemble: true,
+    };
+    let kind = GatewayRevisionKindV1::Preference;
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 1);
+    let results = recorded_results_root(&mut host, actor);
+    append_export_event(&mut host, results, actor, "note", vec![1]);
+    let mut keys = [(); 2].map(|()| {
+        let revision = stored_revision(&mut host, kind, actor);
+        GatewayRevisionKeyV1::new(kind, revision.id.to_bytes(), revision.revision)
+    });
+    keys.sort();
+    let [early, late] = keys;
+    let at_root = ExportPositionV1::Root(ExportPartPositionV1 {
+        timeline_id: results,
+        first_local_seq: 1,
+        local_head: None,
+    });
+    let mut commit = fresh_export_commit(actor, "k-1", include);
+    for (key, listed, next) in [
+        ("k-2", Vec::new(), Some(ExportPositionV1::Revision(early))),
+        ("k-3", vec![early], Some(ExportPositionV1::Revision(late))),
+        ("k-4", vec![late], Some(at_root)),
+        ("k-5", Vec::new(), None),
+    ] {
+        let volume = admitted(&mut host, &commit, ONE_MEMBER);
+        let revisions: Vec<_> = volume
+            .claim
+            .revisions
+            .iter()
+            .map(|revision| revision.key)
+            .collect();
+        assert_eq!((revisions, volume.claim.series.next), (listed, next));
+        commit = follow_on(actor, key, include, volume.export_id);
+    }
+}
+
 /// A later volume lists from its start position: a Fork whose parent sorts
 /// before it is listed, and so is what was added after volume 1.
 #[test]
