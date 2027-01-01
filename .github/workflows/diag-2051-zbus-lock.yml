@@ -1,7 +1,8 @@
 name: diag-2051-zbus-lock
 
-# Diagnostic: resolve Cargo.lock for the zbus security bump, changing only zbus
-# and what it requires, and publish it as an artifact. It pushes nothing.
+# Diagnostic: run the dependency-policy commands against the committed lockfile
+# of the zbus security bump. The first run of this file resolved that lockfile
+# with a precise update of zbus. It pushes nothing.
 on:
   push:
     branches: [diag/2051-zbus-lock]
@@ -21,14 +22,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.97.1
-      - name: Resolve the lockfile
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit,cargo-deny,cargo-shear
+          fallback: none
+      - name: cargo audit
+        run: cargo audit
+      - name: cargo deny check
+        run: cargo deny --locked check
+      - name: Check the Wasmtime pin and resolved feature set
         run: |
           set -euo pipefail
-          cargo update -p zbus --precise 6.12.0
-          cp Cargo.lock "${RUNNER_TEMP}/Cargo.lock"
-          git diff -- Cargo.lock
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: zbus-lock
-          path: ${{ runner.temp }}/Cargo.lock
-          if-no-files-found: error
+          cargo metadata --locked --all-features --format-version 1 \
+            | python3 scripts/check_wasmtime_feature_pin.py
+      - name: cargo shear (strict)
+        run: cargo shear --deny-warnings
