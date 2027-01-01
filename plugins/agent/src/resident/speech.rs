@@ -7,8 +7,9 @@ use crate::protocol::content::{CatalogueEntryV1, ContentActV1};
 use crate::protocol::result::ModelNoActionV2;
 use pos_core::ids::EntityId;
 
-/// The acts a resident may choose at request Tick `tick`: `wait` and what it
-/// may say to each other persona or agent participant.
+/// The acts a resident may choose at request Tick `tick`.
+///
+/// `wait` and what it may say to each other persona or agent participant.
 ///
 /// The content record puts the entries in canonical order.
 #[must_use]
@@ -39,8 +40,9 @@ pub fn resident_catalogue(
     entries
 }
 
-/// Checks a resident's chosen act at its commit Tick, `act.tick`, against what
-/// was committed before that Tick.
+/// Checks a resident's chosen act at its commit Tick, `act.tick`.
+///
+/// It is checked against what was committed before that Tick.
 ///
 /// The window is not checked again: what was chosen in time is still said.
 ///

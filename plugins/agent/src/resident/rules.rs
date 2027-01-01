@@ -1,5 +1,4 @@
-//! The resident room rules at their effective values, and what admission
-//! refuses of them.
+//! The resident room rules and what admission refuses of them.
 
 use pos_core::MAX_FORWARDED_EVENTS_PER_DRIVER_V1;
 use std::collections::BTreeMap;
@@ -96,8 +95,7 @@ impl RoomRules<'_> {
 }
 
 impl ResidentRulesV1 {
-    /// The effective rules of a room with `residents` model residents, or
-    /// `None` for a room whose rules give it none.
+    /// The effective rules of a room, `None` where they give it no residents.
     ///
     /// # Errors
     ///
@@ -146,8 +144,10 @@ impl ResidentRulesV1 {
             .ok_or(ResidentAdmissionError::RuleRange)
     }
 
-    /// Checks that no step of a request passes 256 entries and that the parts
-    /// of a resident's content that are never dropped fit 65,536 bytes.
+    /// Checks the bounds of one resident's decision content.
+    ///
+    /// No step of a request passes 256 entries, and the parts that are never
+    /// dropped fit 65,536 bytes.
     ///
     /// # Errors
     ///
@@ -160,8 +160,7 @@ impl ResidentRulesV1 {
             .ok_or(ResidentAdmissionError::CatalogueTooLarge)
     }
 
-    /// The most bytes the parts of one content record that are never dropped
-    /// can take.
+    /// The most bytes the never dropped parts of one content record take.
     #[must_use]
     pub fn fixed_content_bytes(&self, size: CatalogueSizeV1) -> usize {
         let targets = size.targets.min(STEP_ENTRIES);

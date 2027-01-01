@@ -48,7 +48,7 @@ fn town() -> ResidentRoomV1 {
     room
 }
 
-fn fields(resident: EntityId) -> StateRecordFieldsV1 {
+const fn fields(resident: EntityId) -> StateRecordFieldsV1 {
     StateRecordFieldsV1 {
         resident,
         horizon: Some(0),

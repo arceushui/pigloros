@@ -1,5 +1,4 @@
-//! The speech acts of act table version 1, and what passed between a resident
-//! and one other participant.
+//! The speech acts of act table version 1 and a resident's history of them.
 
 use super::ResidentRoomV1;
 use crate::protocol::choice::WAIT_ACT_KIND;
@@ -69,8 +68,9 @@ pub struct SpeechActV1 {
 }
 
 impl SpeechActV1 {
-    /// Reads an act as it is written among observed and own acts, where the
-    /// topic is the first argument.
+    /// Reads an act as it is written among observed and own acts.
+    ///
+    /// The topic, where there is one, is the first argument.
     ///
     /// # Errors
     ///
@@ -89,8 +89,7 @@ impl SpeechActV1 {
         }
     }
 
-    /// The act a catalogue entry says once committed at `tick`, `None` for
-    /// `wait`.
+    /// The act a catalogue entry says once committed, `None` for `wait`.
     ///
     /// # Errors
     ///
@@ -300,8 +299,9 @@ impl<'a> Dialogue<'a> {
             .any(|act| act.kind == SpeechKindV1::Leave && act.tick >= since)
     }
 
-    /// The Tick of the request that chose `act`; a person's act has none and
-    /// counts by its commit Tick.
+    /// The Tick of the request that chose `act`.
+    ///
+    /// A person's act has no request and counts by its commit Tick.
     pub(super) fn request_tick(&self, act: &SpeechActV1) -> u64 {
         let person = self.room.persons.contains(&act.actor);
         let distance = if person {

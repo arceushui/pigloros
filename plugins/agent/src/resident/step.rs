@@ -1,5 +1,4 @@
-//! What a resident keeps: its step, the rules of its memory, goals and
-//! friendships, and how they fade.
+//! What a resident keeps: memory, goals and friendships that fade.
 
 use super::act::{Dialogue, ResidentHistoryV1, SpeechActV1, SpeechKindV1};
 use super::rules::ResidentRulesV1;
@@ -135,8 +134,9 @@ impl Occurrence {
     }
 }
 
-/// The value `value`, last set at Tick `since`, reads as at `tick`: one point
-/// nearer 0 for every `fade_ticks` in between.
+/// What `value`, last set at Tick `since`, reads as at `tick`.
+///
+/// It is one point nearer 0 for every `fade_ticks` in between.
 #[must_use]
 pub fn faded(value: i64, since: u64, tick: u64, fade_ticks: u64) -> i64 {
     let lost = tick.saturating_sub(since).checked_div(fade_ticks);
@@ -481,8 +481,9 @@ fn first_goals(room: &ResidentRoomV1, before: &StateRecordFieldsV1) -> Vec<u16> 
     codes
 }
 
-/// The resident's step at Tick `tick`: the state Event it stages, or `None`
-/// where there is no new item and no goal to assign.
+/// The state Event the resident's step at Tick `tick` stages.
+///
+/// `None` where there is no new item and no goal to assign.
 ///
 /// `items` are the facts and acts the resident is given, older ones included,
 /// and its own acts. Those committed after the state's horizon and before
@@ -551,8 +552,9 @@ pub fn prompt_memory(state: &StateRecordV1) -> Vec<MemoryEntryV1> {
         .collect()
 }
 
-/// The state section of a resident's content as read at request Tick `tick`,
-/// without the relationships that have faded to nothing.
+/// The state section of a resident's content at request Tick `tick`.
+///
+/// A relationship that has faded to nothing is left out.
 #[must_use]
 pub fn prompt_state(
     rules: &ResidentRulesV1,

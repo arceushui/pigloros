@@ -1,5 +1,4 @@
-//! The behaviour of a model resident: what it may say and when, what it keeps
-//! and how its friendships fade.
+//! The behaviour of a model resident.
 //!
 //! Everything here is a pure function of the room's settings and of the items a
 //! resident is given. It reads no Event, no Projection and no clock.
