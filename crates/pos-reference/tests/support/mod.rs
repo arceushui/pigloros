@@ -1390,11 +1390,7 @@ fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
         evaluator_protocol_digest,
         hard_caps_digest,
     )?;
-    if let Some(selected) = selected {
-        request.subject_artifact_digest = selected.subject_digest;
-        request.implementation = selected.implementation.clone();
-        request.request_digest = request.digest()?;
-    }
+    bind_selected_subject(&mut request, selected)?;
     bind_exact_profile_output_cap(&mut request, exact_profile_byte_cap)?;
     Ok(Corpus {
         request: request.to_canonical_cbor()?,
@@ -1450,6 +1446,21 @@ fn bind_exact_profile_output_cap(
 ) -> TestResult<()> {
     if let Some(limit) = limit {
         request.output_capability.report_bytes_limit = limit;
+        request.output_capability.capability_digest =
+            request.expected_output_capability_digest()?;
+        request.request_digest = request.digest()?;
+    }
+    Ok(())
+}
+
+/// Name the corpus's own subject in the request, and bind the capability and digest to it.
+fn bind_selected_subject(
+    request: &mut EvaluationRequest,
+    selected: Option<&CorpusSelection>,
+) -> TestResult<()> {
+    if let Some(selected) = selected {
+        request.subject_artifact_digest = selected.subject_digest;
+        request.implementation = selected.implementation.clone();
         request.output_capability.capability_digest =
             request.expected_output_capability_digest()?;
         request.request_digest = request.digest()?;

@@ -12,7 +12,7 @@ use pos_reference::client_family::{
     client_family_executor_v1, client_family_record_v1, ClientFamilyAdapterV1, CLIENT_CAPABILITY,
     CLIENT_FAMILIES, CLIENT_PROVIDER_ID,
 };
-use pos_reference::client_transcript::GatewayContractV1;
+use pos_reference::client_transcript::{GatewayContractV1, TranscriptSetupErrorV1};
 use pos_reference::evaluator::{
     AdapterError, AttemptArtifact, AttemptTransportCaps, CaseAttempt, SubjectAdapter, SubjectResult,
 };
@@ -99,7 +99,7 @@ fn payload(
 
 fn pinned() -> TestResult<Value> {
     let digest = GatewayContractV1::parse(CONTRACT)
-        .map_err(|error| error.code())?
+        .map_err(TranscriptSetupErrorV1::code)?
         .digest();
     Ok(Value::Bytes(digest.to_vec()))
 }
@@ -157,7 +157,7 @@ fn attempt(payload: Vec<u8>) -> CaseAttempt {
 /// The record the adapter observes of a payload, with the transcripts of the named cases; an
 /// empty name list keeps none.
 fn observed(payload: Vec<u8>, transcripts: &[(&str, &[u8])]) -> TestResult<Option<Vec<u8>>> {
-    let contract = GatewayContractV1::parse(CONTRACT).map_err(|error| error.code())?;
+    let contract = GatewayContractV1::parse(CONTRACT).map_err(TranscriptSetupErrorV1::code)?;
     let transcripts: BTreeMap<String, Vec<u8>> = transcripts
         .iter()
         .map(|(case, bytes)| ((*case).to_owned(), bytes.to_vec()))
@@ -316,9 +316,9 @@ fn write(path: &Path, content: &[u8]) -> TestResult {
     Ok(())
 }
 
-/// A tree with a client, the contract, the generated family files and the evaluator's
-/// declaration and audit. The positive and denied families are replaced by ones that the
-/// vector transcript passes.
+/// A tree with a client, the contract, the generated family files and the independence files.
+///
+/// The positive and denied families are replaced by ones that the vector transcript passes.
 fn tree(root: &Path) -> TestResult {
     write(&root.join("clients/clean-room-cli/pigloros.py"), b"start")?;
     write(
@@ -409,7 +409,7 @@ fn a_reviewed_client_gets_one_cnr1_for_each_mode() -> TestResult {
     for (line, mode) in said.lines().zip(["local", "air-gapped"]) {
         let (name, report) = line.split_once(": ").ok_or_else(|| said.clone())?;
         assert_eq!(name, format!("command-line {mode}"));
-        let report: Json = serde_json::from_str(report)?;
+        let report: Json = serde_json::from_str(report).map_err(|_| said.clone())?;
         let positive = format!("client-conformance-positive-{mode}");
         let mut expected = serde_json::Map::new();
         expected.insert(positive, json!("pass"));

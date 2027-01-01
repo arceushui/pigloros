@@ -11,7 +11,9 @@ use super::subject_crate::client_family::{
     client_family_executor_v1, client_family_record_v1, ClientFamilyAdapterV1, CLIENT_CAPABILITY,
     CLIENT_FAMILIES, CLIENT_PROVIDER_ID, CLIENT_PROVIDER_VERSION,
 };
-use super::subject_crate::client_transcript::{GatewayContractV1, MAX_TRANSCRIPT_BYTES};
+use super::subject_crate::client_transcript::{
+    GatewayContractV1, TranscriptSetupErrorV1, MAX_TRANSCRIPT_BYTES,
+};
 use super::subject_crate::evaluator::evaluate;
 use super::subject_crate::evaluator_protocol::{
     CaseStatus, ImplementationIdentity, IndependenceEvidence, SubjectAdapterKind,
@@ -81,9 +83,10 @@ impl Identity {
     }
 }
 
-/// Build the corpus of one mode, evaluate one client against it and write the CNR1, its
-/// request, its bundle and its trust policy. The line names each family's outcome and the
-/// mandatory families that did not pass.
+/// Build the corpus of one mode, judge one client against it and write the CNR1.
+///
+/// Its request, bundle and trust policy are written beside it. The line returned names each
+/// family's outcome and the mandatory families that did not pass.
 ///
 /// # Errors
 /// Returns an error when an input is missing or the evaluator refuses the corpus.
@@ -219,7 +222,7 @@ fn report(request: &Request, output: &Path) -> TestResult<String> {
         reviewer_ids: vec![request.reviewer_id.clone()],
     })?;
     let contract = read_bounded(&request.contract, MAX_CONTRACT_BYTES)?;
-    let contract = GatewayContractV1::parse(&contract).map_err(|error| error.code())?;
+    let contract = GatewayContractV1::parse(&contract).map_err(TranscriptSetupErrorV1::code)?;
     let transcripts = transcripts(request)?;
     let mut adapter = ClientFamilyAdapterV1 {
         contract: &contract,
