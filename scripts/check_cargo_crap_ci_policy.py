@@ -21,6 +21,7 @@ from ci_stage_policy import (
     MATERIALIZE_IF,
     MAIN_REPORT_NEEDS,
     PREFLIGHT_STAGE_NEEDS,
+    SafeLoader,
     ci_gate_requires,
 )
 
@@ -587,7 +588,9 @@ def lcov_publishers(jobs: dict, root: pathlib.Path) -> list[dict]:
         if "uses" in job:
             require(str(job["uses"]).startswith("./"), "called workflows must be local files")
             try:
-                called = yaml.safe_load((root / job["uses"]).read_text(encoding="utf-8"))
+                called = yaml.load(
+                    (root / job["uses"]).read_text(encoding="utf-8"), Loader=SafeLoader
+                )
             except (OSError, UnicodeError) as error:
                 raise PolicyError(f"called workflow is unavailable: {error}") from error
             publishers += lcov_publishers(called["jobs"], root)
@@ -610,7 +613,7 @@ def check_workflow(
     check_coverage_merger(coverage_merger_path)
     check_coverage_converter(coverage_converter_path)
     with workflow_path.open(encoding="utf-8") as stream:
-        workflow = yaml.safe_load(stream)
+        workflow = yaml.load(stream, Loader=SafeLoader)
 
     require(isinstance(workflow, dict), "workflow root must be a mapping")
     require(

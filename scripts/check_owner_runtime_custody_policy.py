@@ -78,7 +78,7 @@ class PolicyError(ValueError):
     """A producer or execution graph differs from the reviewed evidence path."""
 
 
-class UniqueKeys(yaml.SafeLoader):
+class UniqueKeys(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     """Reject duplicate mappings instead of silently keeping their last value."""
 
 

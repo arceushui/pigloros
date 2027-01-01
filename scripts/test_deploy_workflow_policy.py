@@ -18,7 +18,7 @@ import unittest
 
 import yaml
 
-from ci_stage_policy import CORE_STAGE_NEEDS, DOCKER_BUILD_IF, IN_RUST_SCOPE
+from ci_stage_policy import CORE_STAGE_NEEDS, DOCKER_BUILD_IF, IN_RUST_SCOPE, SafeLoader
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -42,7 +42,7 @@ BASE_IMAGE = re.compile(
 
 
 def load(path: pathlib.Path) -> dict:
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=SafeLoader)
 
 
 def step_index(steps: list[dict], predicate, label: str) -> int:
