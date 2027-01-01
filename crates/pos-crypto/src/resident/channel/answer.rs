@@ -245,7 +245,7 @@ impl ResidentChannelStateV1 {
         out.unsigned(self.deletions_not_final);
         out.boolean(self.backup_proven);
         write_optional(out, self.second_place.as_ref(), |out, place| {
-            place.write(out)
+            place.write(out);
         });
         out.boolean(self.full);
     }
