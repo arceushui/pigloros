@@ -333,9 +333,10 @@ impl LinkV1 {
         if let Some(key_id) = key_of(&active, room) {
             return self.hand_out(key_id).await.map(Some);
         }
-        let reserved = match self.ask(Request::Reserve { kept_out_of_copy }).await? {
-            Answer::Reserved { key_id } => key_id,
-            _ => return Err(ProvenanceClosedV1::Away),
+        let Answer::Reserved { key_id: reserved } =
+            self.ask(Request::Reserve { kept_out_of_copy }).await?
+        else {
+            return Err(ProvenanceClosedV1::Away);
         };
         let Some(key_id) = reserved else {
             return Ok(None);
