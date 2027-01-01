@@ -13,7 +13,7 @@ use pos_core::{
     ExportSealErasureHostV1, Kind, Seq, TimelineId,
 };
 use pos_runtime::{
-    decode_export_claim_v2, export_record_digest_v1, ErasureExecutionHostV1, ExportReplayReleaseV1,
+    decode_export_claim_v3, export_record_digest_v1, ErasureExecutionHostV1, ExportReplayReleaseV1,
 };
 use pos_store::StoreConfig;
 use ulid::Ulid;
@@ -182,10 +182,15 @@ impl Lab {
     /// Export the actor's Timelines and give the request to replay
     /// `timeline` of it.
     fn exported(&mut self, timeline: TimelineId) -> ReplayRequestV1 {
+        self.exported_under(timeline, UNHURRIED)
+    }
+
+    /// [`Self::exported`] under `limits`.
+    fn exported_under(&mut self, timeline: TimelineId, limits: ExportLimitsV1) -> ReplayRequestV1 {
         let commit = fresh_export_commit(self.actor, "e-1", EVENTS);
         let admission = ExportAdmissionV1 {
             release: Some(self.release.release.clone()),
-            ..export_admission_of(UNHURRIED)
+            ..export_admission_of(limits)
         };
         let export =
             commit_subject_export(&mut self.host, &commit, &admission, Instant::now()).must();
@@ -549,7 +554,7 @@ fn an_export_that_changed_is_input_changed_on_both_stores() {
         let mut lab = Lab::new(config);
         let id = lab.admitted();
         let events = exports_events(&mut lab.host).must();
-        let seal_id = decode_export_claim_v2(events[0].payload.as_slice(), &is_export_results_root)
+        let seal_id = decode_export_claim_v3(events[0].payload.as_slice(), &is_export_results_root)
             .must()
             .seal_id
             .ok_or("no seal")
@@ -750,6 +755,7 @@ fn under_a_successor(
         manifest.evaluator_digest,
         record.member_digest,
         recorded_replay_closure_digest_v1(record.member_digest, &record.shared.licence),
+        record.part_digests[0],
     ];
     let running = composed(&lab.deployment);
     lab.deployment
@@ -778,7 +784,7 @@ fn a_successor_policy_stops_a_waiting_replay_without_reading() {
         Some(SafeErrorCodeV1::ProfileUnsupported),
     );
     for restarted in [false, true] {
-        for digest in 0..7 {
+        for digest in 0..8 {
             assert_eq!(
                 under_a_successor(digest, revoke_digest, restarted),
                 revoked,
@@ -795,6 +801,35 @@ fn a_successor_policy_stops_a_waiting_replay_without_reading() {
             unsupported,
             "{restarted}"
         );
+    }
+}
+
+/// A Timeline exported in parts, and a Fork of it that inherits across them,
+/// replay as their whole histories.
+#[test]
+fn a_split_timeline_and_its_fork_replay_exactly_on_both_stores() {
+    let directory = tempfile::tempdir().must();
+    for config in stores(&directory) {
+        let mut lab = Lab::new(config);
+        let root = owned_root(&mut lab.host, lab.actor, 6);
+        let fork = lab.fork(root, 5);
+        // Each Event is read as 69 bytes: two of them to a part.
+        let parts = ExportLimitsV1 {
+            part_read_bytes: 138,
+            ..UNHURRIED
+        };
+        let request = lab.exported_under(root, parts);
+        for (key, timeline) in [(b"r-1", root), (b"r-2", fork)] {
+            let request = ReplayRequestV1 {
+                timeline_id: timeline.inner(),
+                ..request.clone()
+            };
+            lab.quota = Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED));
+            let release = lab.release.release.clone();
+            let id = lab.admit_as(key, request, release).must();
+            let run = lab.run_of(id);
+            assert_eq!(recorded(&run_replay(&mut lab.host, &run)), "VerifiedExact");
+        }
     }
 }
 

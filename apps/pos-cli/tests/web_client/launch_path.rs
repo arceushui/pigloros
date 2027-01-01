@@ -231,7 +231,7 @@ fn expected_operations(profile: &str) -> Value {
             "field": "signal_a", "operation": "set", "value_micro": value_micro,
         }]})
     };
-    let export = json!({"/include": ["events", "revisions"]});
+    let export = json!({"/include": ["events", "revisions", "ensemble"]});
     json!([
         {"operation": "createScenarioRoom", "status": 201,
          "fields": {"/descriptor": expected_room()}},

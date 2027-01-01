@@ -2,8 +2,8 @@
 
 use pos_core::{EntityId, ErasureHostErrorV1, EventId, TimelineId};
 use pos_runtime::{
-    ErasureExecutionHostV1, ExportDataSourceV1, ExportExpectedFormV1, ExportReadErrorV1,
-    ExportReplaySharedV1, ExportSealV1,
+    export_timeline_digest_v1, ErasureExecutionHostV1, ExportDataSourceV1, ExportExpectedFormV1,
+    ExportReadErrorV1, ExportReplaySharedV1, ExportSealV1,
 };
 
 use super::{
@@ -38,8 +38,10 @@ pub(crate) struct ReplayExportRecordV1 {
     pub(crate) manifest: Vec<u8>,
     pub(crate) expected_form: ExportExpectedFormV1,
     pub(crate) expected: [u8; 32],
-    /// The digest of the Timeline's member.
+    /// The Timeline digest over `part_digests`.
     pub(crate) member_digest: [u8; 32],
+    /// The digest of each part of the Timeline, in order.
+    pub(crate) part_digests: Vec<[u8; 32]>,
 }
 
 /// One export rebuilt from its claim.
@@ -82,12 +84,18 @@ impl ReplayExportV1 {
         export_binding_digest(host.gateway_mode_binding())
     }
 
-    fn member_digest(&self, timeline: TimelineId) -> Option<[u8; 32]> {
+    /// The digests of the parts of `timeline`, when it has parts and every one
+    /// has bytes.
+    fn part_digests(&self, timeline: TimelineId) -> Option<Vec<[u8; 32]>> {
         self.rebuilt
             .members
             .iter()
-            .filter(|member| member.row.source == ExportDataSourceV1::Timeline(timeline))
-            .find_map(|member| member.row.content.map(|content| content.digest))
+            .filter(|member| {
+                matches!(member.row.source, ExportDataSourceV1::Timeline(id, _) if id == timeline)
+            })
+            .map(|member| member.row.content.map(|content| content.digest))
+            .collect::<Option<Vec<_>>>()
+            .filter(|digests| !digests.is_empty())
     }
 
     /// The record of `timeline`, if the export holds one.
@@ -100,13 +108,14 @@ impl ReplayExportV1 {
         records
             .shared
             .clone()
-            .zip(self.member_digest(timeline))
-            .map(|(shared, member_digest)| ReplayExportRecordV1 {
+            .zip(self.part_digests(timeline))
+            .map(|(shared, part_digests)| ReplayExportRecordV1 {
                 shared,
                 manifest: entry.manifest.clone(),
                 expected_form: entry.expected_form,
                 expected: entry.expected,
-                member_digest,
+                member_digest: export_timeline_digest_v1(&part_digests),
+                part_digests,
             })
     }
 
@@ -119,7 +128,7 @@ impl ReplayExportV1 {
         host: &mut ErasureExecutionHostV1,
     ) -> ExportResult<Option<ExportSealV1>> {
         let actor = self.stored.claim.actor_entity_id;
-        self.stored.seal_id.map_or(Ok(None), |seal_id| {
+        self.stored.claim.seal_id.map_or(Ok(None), |seal_id| {
             host.command_sender()
                 .and_then(|mut commands| {
                     commands.with_export_seals(|port| port.load_export_seal_of(seal_id, actor))

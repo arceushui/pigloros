@@ -239,7 +239,7 @@ async fn an_export_is_admitted_retried_and_read_through_the_gateway() {
     owned_export_root(&gateway).await;
     let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await,
     )
     .must();
@@ -256,7 +256,7 @@ async fn an_export_is_admitted_retried_and_read_through_the_gateway() {
     // An exact retry is answered with the identical receipt.
     let retried = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await,
     )
     .must();
@@ -305,7 +305,7 @@ async fn a_decision_on_the_root_chain_is_a_recorded_consent_denial() {
     let directory = tempfile::tempdir().must();
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
     let refusal = gateway
-        .admit_subject_export(rooted(&gateway).await, "k-1", EVENTS)
+        .admit_subject_export(rooted(&gateway).await, "k-1", EVENTS, None)
         .await;
     assert!(
         matches!(
@@ -332,7 +332,7 @@ async fn a_consent_without_export_permitted_is_a_recorded_denial() {
     let directory = tempfile::tempdir().must();
     let ServedExport { gateway, .. } = served_export(&directory, false).await;
     let refusal = gateway
-        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
         .await;
     assert!(
         matches!(
@@ -359,7 +359,7 @@ async fn one_build_runs_at_a_time_store_wide() {
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
     let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await,
     )
     .must();
@@ -368,11 +368,11 @@ async fn one_build_runs_at_a_time_store_wide() {
         .must();
     assert!(ExportBuildSlotV1::take_export_build_slot(&gateway.subject_exports.building).is_none());
     let fresh = gateway
-        .admit_subject_export(consented(&gateway).await, "k-2", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-2", EVENTS, None)
         .await;
     assert_eq!(refused_text(fresh), "BuildBusy");
     let retried = gateway
-        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
         .await;
     assert_eq!(admitted_export(retried).must(), receipt);
     let read = gateway
@@ -407,7 +407,7 @@ async fn a_member_read_after_revocation_is_refused_before_the_slot() {
     } = served_export(&directory, true).await;
     let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await,
     )
     .must();
@@ -453,13 +453,78 @@ async fn a_member_read_after_revocation_is_refused_before_the_slot() {
     );
 }
 
-/// ADR-142 P28 and P30 on the `ExecutorStore::Host` composition: a passed
-/// build deadline is the time-bound answer and a size refusal the
-/// `ExportBuildTooLarge` variant, and neither appends anything.
+/// The members of a later volume are refused like any other once the consent
+/// it was made under is revoked.
+#[tokio::test]
+async fn a_later_volume_member_read_after_revocation_is_refused() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport {
+        gateway,
+        app,
+        consent,
+    } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    owned_export_root(&gateway).await;
+    let small = gateway
+        .clone()
+        .with_subject_export_limits_for_test(ExportLimitsV1 {
+            data_members: 1,
+            ..ExportLimitsV1::SERVED
+        });
+    let first = admitted_export(
+        small
+            .admit_subject_export(consented(&small).await, "k-1", EVENTS, None)
+            .await,
+    )
+    .must();
+    let second = admitted_export(
+        small
+            .admit_subject_export(
+                consented(&small).await,
+                "k-2",
+                EVENTS,
+                Some(first.export_id),
+            )
+            .await,
+    )
+    .must();
+    let (status, _) = send_export_request(
+        &app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some(&json!({"consent_ref": consent.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let member = small
+        .read_subject_export_member(rooted(&small).await, second.export_id, 1)
+        .await;
+    assert!(
+        matches!(
+            member,
+            Err(SubjectExportFailureV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{member:?}"
+    );
+    drop(small);
+    gateway.shutdown().await.must();
+    drop(gateway);
+    assert_eq!(
+        denial_outcomes(&directory),
+        [AuthorizationOutcomeV1::RevokedAtFence]
+    );
+}
+
+/// On the `ExecutorStore::Host` composition a passed build deadline is the
+/// time-bound answer and appends nothing, and a bound ends a volume that the
+/// next request continues.
 #[tokio::test]
 async fn the_build_bounds_hold_on_the_host_composition() {
     let directory = tempfile::tempdir().must();
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
     owned_export_root(&gateway).await;
     let expired = gateway
         .clone()
@@ -468,26 +533,44 @@ async fn the_build_bounds_hold_on_the_host_composition() {
             ..ExportLimitsV1::SERVED
         });
     let late = expired
-        .admit_subject_export(consented(&expired).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&expired).await, "k-1", EVENTS, None)
         .await;
     assert_eq!(
         refused_text(late),
         "Gateway(EventReadTimeExceeded { maximum_micros: 0 })"
     );
+    assert!(!exports_recorded(&gateway).await);
     let small = gateway
         .clone()
         .with_subject_export_limits_for_test(ExportLimitsV1 {
-            data_members: 0,
+            data_members: 1,
             ..ExportLimitsV1::SERVED
         });
-    let large = small
-        .admit_subject_export(consented(&small).await, "k-1", EVENTS)
+    let first = small
+        .admit_subject_export(consented(&small).await, "k-1", EVENTS, None)
         .await;
+    let first = admitted_export(first).must().export_id;
+    let second = small
+        .admit_subject_export(consented(&small).await, "k-2", EVENTS, Some(first))
+        .await;
+    let second = admitted_export(second).must().export_id;
+    let mut series = Vec::new();
+    for export_id in [first, second] {
+        let page = small
+            .read_subject_export(rooted(&small).await, export_id, None)
+            .await;
+        series.push(admitted_export(page).must().series);
+    }
+    let volume = |volume, next_export_id, more| SubjectExportSeriesV1 {
+        series_id: first,
+        volume,
+        next_export_id,
+        more,
+    };
     assert_eq!(
-        refused_text(large),
-        "Gateway(ExportBuildTooLarge { maximum: 0 })"
+        series,
+        [volume(1, Some(second), true), volume(2, None, false)]
     );
-    assert!(!exports_recorded(&gateway).await);
     drop((expired, small));
     gateway.shutdown().await.must();
     drop(gateway);
@@ -522,7 +605,7 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() {
     assert_eq!(
         refused_text(
             gateway
-                .admit_subject_export(undecided().await.must(), "k-1", EVENTS)
+                .admit_subject_export(undecided().await.must(), "k-1", EVENTS, None)
                 .await
         ),
         unavailable
@@ -558,7 +641,11 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() {
             .await
             .map_err(|error| format!("{error:?}"))
             .must();
-        refused_text(gateway.admit_subject_export(permit, "k-1", EVENTS).await)
+        refused_text(
+            gateway
+                .admit_subject_export(permit, "k-1", EVENTS, None)
+                .await,
+        )
     };
     assert_eq!(outcome, "Gateway(StoreExecutorClosed)");
     drop(gateway);
@@ -619,7 +706,7 @@ async fn sealed_exports_fit(counts: &[usize], entity: EntityId) {
         let key = format!("k-{count}");
         let started = Instant::now();
         let admitted = gateway
-            .admit_subject_export(consented(&gateway).await, &key, EVENTS)
+            .admit_subject_export(consented(&gateway).await, &key, EVENTS, None)
             .await;
         let admitting = started.elapsed();
         let export_id = admitted_export(admitted).must().export_id;
@@ -686,7 +773,7 @@ async fn a_replayable_export_is_sealed_and_its_pages_are_signed() {
         .with_export_signer(signer);
     let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await,
     )
     .must();
@@ -737,7 +824,7 @@ async fn another_route_is_answered_between_two_commands_of_a_build() {
             collected.lock().must().push(status);
         }));
     let admitted = paused
-        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS, None)
         .await;
     admitted_export(admitted).must();
     assert_eq!(*answers.lock().must(), [StatusCode::OK]);
@@ -760,7 +847,7 @@ async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
         owned_export_root(&gateway).await;
         let export_id = if member {
             let admitted = gateway
-                .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+                .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
                 .await;
             Some(admitted_export(admitted).must().export_id)
         } else {
@@ -773,7 +860,7 @@ async fn a_consent_withdrawn_between_two_commands_is_a_recorded_denial() {
                 .await
                 .map(drop),
             None => paused
-                .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+                .admit_subject_export(consented(&paused).await, "k-1", EVENTS, None)
                 .await
                 .map(drop),
         };
@@ -805,7 +892,7 @@ async fn a_grant_revoked_between_two_commands_is_a_recorded_denial() {
         let ServedExport { gateway, .. } = served_export(&directory, true).await;
         owned_export_root(&gateway).await;
         let admitted = gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await;
         let export_id = admitted_export(admitted).must().export_id;
         let authorization = gateway
@@ -887,7 +974,7 @@ async fn a_consent_grant_revoked_during_create_export_is_a_recorded_denial() {
     owned_export_root(&gateway).await;
     let paused = revoking_consent_grant(&gateway, 1, &Arc::default());
     let refused = paused
-        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS, None)
         .await;
     let refused = refused.map(drop);
     assert!(
@@ -929,7 +1016,7 @@ async fn a_consent_grant_revoked_after_the_last_build_step_refuses_create_export
     // One pause before the only build step, one before the only fold step.
     let paused = revoking_consent_grant(&gateway, 2, &pause_count);
     let refused = paused
-        .admit_subject_export(consented(&paused).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&paused).await, "k-1", EVENTS, None)
         .await;
     let refused = refused.map(drop);
     assert!(
@@ -1027,7 +1114,7 @@ async fn a_build_that_ends_early_leaves_no_claim_slot_or_quota_behind() {
             ..ExportLimitsV1::SERVED
         });
     let expired = late
-        .admit_subject_export(consented(&late).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&late).await, "k-1", EVENTS, None)
         .await;
     assert_eq!(
         refused_text(expired),
@@ -1039,16 +1126,16 @@ async fn a_build_that_ends_early_leaves_no_claim_slot_or_quota_behind() {
         abandoning.store(true, Ordering::Release);
     }));
     let ended = dropped
-        .admit_subject_export_unless(consented(&dropped).await, "k-1", EVENTS, &abandoned)
+        .admit_subject_export_unless(consented(&dropped).await, "k-1", (EVENTS, None), &abandoned)
         .await;
     assert_eq!(refused_text(ended), "Store(ErasureContainmentUnavailable)");
     assert!(!exports_recorded(&gateway).await);
     let admitted = one
-        .admit_subject_export(consented(&one).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&one).await, "k-1", EVENTS, None)
         .await;
     admitted_export(admitted).must();
     let over = one
-        .admit_subject_export(consented(&one).await, "k-2", EVENTS)
+        .admit_subject_export(consented(&one).await, "k-2", EVENTS, None)
         .await;
     assert!(refused_text(over).starts_with("QuotaExceeded"));
     drop((one, late, dropped));
@@ -1086,13 +1173,13 @@ async fn a_freeze_met_by_a_build_step_ends_its_request_as_a_change() {
         let ServedExport { gateway, .. } = served_export(&directory, true).await;
         let root = owned_export_root(&gateway).await;
         let admitted = gateway
-            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
             .await;
         let export_id = admitted_export(admitted).must().export_id;
         let paused = freezing(&gateway, root);
         let refused = match request {
             0 => paused
-                .admit_subject_export(consented(&paused).await, "k-2", EVENTS)
+                .admit_subject_export(consented(&paused).await, "k-2", EVENTS, None)
                 .await
                 .map(drop),
             1 => paused
@@ -1119,7 +1206,7 @@ async fn an_abandoned_member_read_sends_nothing() {
     let ServedExport { gateway, .. } = served_export(&directory, true).await;
     owned_export_root(&gateway).await;
     let admitted = gateway
-        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS, None)
         .await;
     let export_id = admitted_export(admitted).must().export_id;
     let abandoned = AtomicBool::new(true);
@@ -1127,6 +1214,40 @@ async fn an_abandoned_member_read_sends_nothing() {
         .read_subject_export_member_unless(rooted(&gateway).await, export_id, 0, &abandoned)
         .await;
     assert_eq!(refused_text(read), "Store(ErasureContainmentUnavailable)");
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
+/// Poll `future` once, and answer whether it is still pending.
+#[cfg(target_os = "linux")]
+fn pending_after_one_poll<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    std::future::Future::poll(future, &mut context).is_pending()
+}
+
+/// A request whose claim another request of its key commits between its
+/// lookup and its pin step answers that claim.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_claim_committed_between_the_lookup_and_the_pin_step_is_answered() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let (first, second) = (consented(&gateway).await, consented(&gateway).await);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    // The store worker waits, so the claim lookup of the second request is
+    // queued ahead of every command of the first.
+    let mut holding = Box::pin(gateway.store.run_on_host(move |_| held.recv().must()));
+    assert!(pending_after_one_poll(holding.as_mut()));
+    let mut waiting = Box::pin(gateway.admit_subject_export(second, "k-1", EVENTS, None));
+    assert!(pending_after_one_poll(waiting.as_mut()));
+    release.send(()).must();
+    let kept = gateway
+        .admit_subject_export(first, "k-1", EVENTS, None)
+        .await;
+    let kept = admitted_export(kept).must();
+    assert_eq!(admitted_export(waiting.await).must(), kept);
+    holding.await.must();
     gateway.shutdown().await.must();
     drop(gateway);
 }
