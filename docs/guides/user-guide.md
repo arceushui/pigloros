@@ -134,15 +134,17 @@ A large history does not fit in one export. It is then a **series** of exports, 
 the export you just made is volume 1, and the page says "Volume 1 of a series."
 
 Then, with the export shown under **Show export**, choose **Save export**. It saves that export and,
-in a series, every later volume, making the volumes that are not made yet. So keep the page open
-until it says "The series has no more volumes." For all your data, start from volume 1. Your browser
+in a series, every later volume, making the volumes that are not made yet. So stay on **Finish**
+and keep the page open until it says "The series has no more volumes.": opening another part of the
+page stops the save without a message. For all your data, start from volume 1. Your browser
 downloads one file for each volume, `export-<id>.zip`; if it asks whether the page may download
-several files, allow it. Unpacked, each file holds:
+several files, allow it, and check afterwards that you have a file for every volume. Unpacked, each
+file holds:
 
 - `signature.json`: the computer's signature over that volume's list of contents;
 - `members/<number>.cbor`: each part of that volume. Number 0 is its list of contents.
 
-A series holds everything that was there when you made volume 1. The volumes are made one after
+A series holds everything of the kinds you ticked that was there when you made volume 1. The volumes are made one after
 another, so something you add meanwhile may be in it too, and data that is erased meanwhile has no
 bytes in it. Save every volume **before** you take back consent or erase.
 
@@ -165,7 +167,8 @@ check the signature. Read what it says afterwards:
     save the new one;
   - the answer about its signature "contradicts itself": the computer is at fault. Tell the person
     who set it up;
-  - "Try again later": the computer is busy, or took too long. Wait, then go on;
+- "Try again later", under a problem the computer answered with: it is busy, or took too long. Wait,
+  then go on;
 - "The series is not fully saved" names the volume to go on from: choose that export under **Show
   export** and press **Save export**. The volumes already saved stay good.
 
