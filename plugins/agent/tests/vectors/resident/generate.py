@@ -1,8 +1,9 @@
-"""Write the resident behaviour vectors.
+"""Write the resident behaviour and safety record vectors.
 
 `speech_model.py` gives the catalogues and commit checks, `step_model.py` the
 resident's steps and state, and the model provider generator the CBOR writer and
-BLAKE3. None of them shares code with the plugin. Regenerate with:
+BLAKE3. The policy, safety block and label records are written here. None of them
+shares code with the plugin. Regenerate with:
 
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3.11 generate.py
 """
@@ -257,9 +258,37 @@ def catalogue_scene():
     return output
 
 
+def policy_record():
+    """A PAP1: humans and AI, disclosed always, observe and act, version 7."""
+    seven = [b"PAP1", 1, 3, 0, 9, True, 7]
+    policy_hash = digest(b"PiglorOS.AiParticipationPolicy.v1\0" + cbor(seven))
+    return cbor([*seven, policy_hash])
+
+
+def safety_records():
+    """One ASB1 for a scope not granted and one where only wait is left."""
+
+    def blocked(tick, reason, record_hash):
+        catalogue = BASE.fill(0x21)
+        record = cbor([b"ASB1", 1, PEOPLE["R"], tick, catalogue, reason, record_hash])
+        assert len(record) <= 128
+        return record
+
+    return {
+        "policy": policy_record(),
+        "blocked_scope": blocked(9, 1, BASE.fill(0x22)),
+        "blocked_only_wait": blocked(10, 4, None),
+    }
+
+
+def labels_record():
+    topics = [[1, "weather"], [2, "money"]]
+    return {"labels": cbor([topics, [[1, "make a friend"]], [[3, "talk"]]])}
+
+
 if __name__ == "__main__":
     BASE.self_check()
-    vectors = first_state() | catalogue_scene()
+    vectors = first_state() | catalogue_scene() | safety_records() | labels_record()
     text = json.dumps({name: value.hex() for name, value in vectors.items()}, indent=2, sort_keys=True)
     (HERE / "vectors.json").write_text(text + "\n")
     runs = [trace(*run) for run in RUNS]

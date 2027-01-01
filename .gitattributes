@@ -15,3 +15,6 @@ fixtures/conformance/trust/*.tps1 binary
 deploy/web/client/** text eol=lf
 apps/pos-cli/tests/web_client/stand_in/* text eol=lf
 fixtures/client-conformance/*/*.cbor binary
+
+# The render digest holds the digest of the exact bytes of the renderer.
+plugins/agent/src/resident/render.rs text eol=lf
