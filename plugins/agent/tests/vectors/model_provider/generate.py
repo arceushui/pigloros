@@ -10,7 +10,10 @@ standard library only. Regenerate with:
 """
 
 import json
+import math
+import struct
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -432,6 +435,8 @@ def vectors():
         ),
         "loaded_weights_digest": loaded_weights,
         "weight_vector_digest": weight_vector,
+        # Log-probabilities nearer zero than one half, whose fixed point divides.
+        "weights_of_small_scores": step_weights([-0.01, -0.1, -0.125, -1.5], 100, 0),
     }
     for name, record in records.items():
         if name.startswith("record_unsent") or name in HASHED:
@@ -462,6 +467,26 @@ def exponential_table():
         table = [1 << 30]
         table += [int(Decimal(1 << 30) * (-ln2 * j / 4096).exp()) for j in range(1, 4096)]
     return b"".join(value.to_bytes(4, "big") for value in table)
+
+
+def step_weights(scores, temperature_milli, top_k):
+    """The weights of one step in parts per 2^20, in exact arithmetic."""
+    table = exponential_table()
+    exact = [Fraction(struct.unpack(">f", struct.pack(">f", s))[0]) for s in scores]
+    fixed = [max(math.floor(score * 2**24), -(2**31)) for score in exact]
+    # Stable, so that of equal scores the lower index ranks first.
+    ranked = sorted(range(len(fixed)), key=lambda index: -fixed[index])
+    kept = ranked[:1] if temperature_milli == 0 else ranked[: top_k or None]
+    raw = [0] * len(fixed)
+    for index in kept:
+        below = fixed[index] - fixed[ranked[0]]
+        tempered = below * 1000 // temperature_milli if temperature_milli else 0
+        steps = -tempered * 4096 // 11_629_079
+        entry = table[4 * (steps % 4096) :][:4]
+        raw[index] = int.from_bytes(entry, "big") >> (steps // 4096)
+    weights = [value * 2**20 // sum(raw) for value in raw]
+    weights[weights.index(max(weights))] += 2**20 - sum(weights)
+    return b"".join(weight.to_bytes(4, "big") for weight in weights)
 
 
 def closure_records():

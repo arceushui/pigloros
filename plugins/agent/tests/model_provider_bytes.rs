@@ -403,6 +403,16 @@ fn scores_become_the_pinned_weights() {
 }
 
 #[test]
+fn scores_nearer_zero_than_one_half_keep_their_fixed_point_value() {
+    let made = weights(&[-0.01, -0.1, -0.125, -1.5], sampled(100, 0));
+    let bytes: Vec<u8> = made
+        .iter()
+        .flat_map(|weight| weight.to_be_bytes())
+        .collect();
+    assert_golden("weights_of_small_scores", &bytes);
+}
+
+#[test]
 fn extreme_scores_are_converted_exactly() {
     let half = [ONE / 2, ONE / 2];
     let smallest = f32::from_bits(0x8000_0001);
