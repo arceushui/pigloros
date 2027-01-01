@@ -6,6 +6,10 @@
 mod tests {
     const UNIT: &str = include_str!("../../../deploy/systemd/piglor-inference.service");
     const GATEWAY: &str = include_str!("../../../deploy/systemd/air-gapped/piglor-gateway.service");
+    const LOCAL_GATEWAY: &str = include_str!("../../../deploy/systemd/piglor-gateway.service");
+    const OWNER_GATEWAY: &str =
+        include_str!("../../../deploy/systemd/owner-store/piglor-gateway.service");
+    const DROP_IN: &str = include_str!("../../../deploy/systemd/drop-ins/inference-keys.conf");
 
     fn starting_with<'a>(unit: &'a str, prefix: &str) -> Vec<&'a str> {
         unit.lines()
@@ -40,6 +44,23 @@ mod tests {
             ("ExecStart", &["ExecStart=/usr/bin/piglor-inference serve"][..]),
         ] {
             assert_eq!(starting_with(UNIT, setting), lines);
+        }
+    }
+
+    /// A unit that names a group that isn't there doesn't start, so only the
+    /// drop-in names it.
+    #[test]
+    fn only_the_drop_in_gives_the_gateway_the_services_group() {
+        let settings: Vec<&str> = DROP_IN
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(
+            settings,
+            ["[Service]", "SupplementaryGroups=pigloros-inference"]
+        );
+        for gateway in [GATEWAY, LOCAL_GATEWAY, OWNER_GATEWAY] {
+            assert!(!gateway.contains("pigloros-inference"));
         }
     }
 

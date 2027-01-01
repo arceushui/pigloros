@@ -48,7 +48,8 @@
 //!
 //! A host with resident keys starts them on the bound host
 //! ([`LocalErasureServeV1::hold_resident_keys`]), and their upkeep runs beside
-//! the driver.
+//! the driver. So does the connection with the inference service, which holds
+//! the provenance keys: a serve without this authority makes none.
 
 use std::{
     collections::BTreeSet,
@@ -84,8 +85,8 @@ use tokio::{sync::Notify, task::JoinHandle, time::MissedTickBehavior};
 use crate::executor::{StoreExecutor, WeakStoreExecutor};
 use crate::local_erasure_provision::{signer_material, LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME};
 use crate::resident_service::{
-    keep_resident_keys, ResidentKeysV1, ResidentPathsV1, ResidentPlaceRunnerV1,
-    ResidentServeErrorV1, ResidentSourceV1,
+    keep_inference_keys, keep_resident_keys, InferenceKeysV1, InferencePlacesV1, ResidentKeysV1,
+    ResidentPathsV1, ResidentPlaceRunnerV1, ResidentServeErrorV1, ResidentSourceV1,
 };
 use crate::telemetry::{TaskStateV1, TaskV1, TelemetryV1};
 use crate::Gateway;
@@ -402,6 +403,7 @@ impl LocalErasureServeV1 {
                 (driver, sweep)
             }),
             keys: self.keys,
+            inference: InferencePlacesV1::default(),
         }
     }
 }
@@ -412,6 +414,7 @@ impl LocalErasureServeV1 {
 pub struct LocalErasureStartV1 {
     started: Option<(LocalErasureDriverV1, LocalErasureSweepV1)>,
     keys: Option<Arc<ResidentKeysV1>>,
+    pub(crate) inference: InferencePlacesV1,
 }
 
 impl LocalErasureStartV1 {
@@ -425,7 +428,11 @@ impl LocalErasureStartV1 {
 /// The hook a served erasure admission calls so the driver runs at once
 /// instead of at its next tick.
 #[derive(Clone, Debug)]
-pub struct LocalErasureTriggerV1(Arc<Notify>, Option<Arc<ResidentKeysV1>>);
+pub struct LocalErasureTriggerV1(
+    Arc<Notify>,
+    Option<Arc<ResidentKeysV1>>,
+    Arc<InferenceKeysV1>,
+);
 
 impl LocalErasureTriggerV1 {
     /// A trigger without a driver that only hands a test's `keys` to the
@@ -433,7 +440,8 @@ impl LocalErasureTriggerV1 {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn of_keys_for_test(keys: Arc<ResidentKeysV1>) -> Self {
-        Self(Arc::default(), Some(keys))
+        let inference = InferenceKeysV1::new(InferencePlacesV1::default());
+        Self(Arc::default(), Some(keys), Arc::new(inference))
     }
 
     /// Report a new erasure admission.
@@ -444,6 +452,11 @@ impl LocalErasureTriggerV1 {
     /// The resident keys of the Gateway this trigger is bound to.
     pub(crate) const fn resident_keys(&self) -> Option<&Arc<ResidentKeysV1>> {
         self.1.as_ref()
+    }
+
+    /// The provenance keys of that Gateway, which the inference service holds.
+    pub(crate) const fn inference_keys(&self) -> &Arc<InferenceKeysV1> {
+        &self.2
     }
 }
 
@@ -484,10 +497,13 @@ impl LocalErasureDriverTaskV1 {
                     every,
                     gateway.counterfactual.wake_signal(),
                 );
+                let inference = Arc::new(InferenceKeysV1::new(started.inference));
+                let connected =
+                    keep_inference_keys(Arc::clone(&inference), gateway.store.downgrade(), every);
                 let task = tokio::spawn(async move {
-                    tokio::join!(driving, keeping);
+                    tokio::join!(driving, keeping, connected);
                 });
-                let trigger = LocalErasureTriggerV1(wake, started.keys);
+                let trigger = LocalErasureTriggerV1(wake, started.keys, inference);
                 gateway.bind_local_erasure_trigger(trigger.clone());
                 (trigger, task)
             }),
