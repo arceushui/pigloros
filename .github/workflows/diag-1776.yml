@@ -24,8 +24,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
           fallback: none
-      - name: tests of the scheduled passes
-        run: cargo nextest run -p pos-runtime --all-features --locked --no-fail-fast -E 'test(/scheduled_admission/)'
+      - name: tests of the changed areas
+        run: cargo nextest run -p pos-runtime --all-features --locked --no-fail-fast -E 'test(/scheduled_admission|factual_dependencies|counterfactual_evidence|deferred|unseen/)'
       - name: clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy -p pos-runtime --all-features --all-targets --locked -- -D warnings -W clippy::pedantic
+        run: cargo clippy -p pos-core -p pos-runtime --all-features --all-targets --locked -- -D warnings -W clippy::pedantic
