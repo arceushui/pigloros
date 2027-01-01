@@ -1524,6 +1524,7 @@ fn an_embedded_record_is_one_bounded_canonical_array() {
     assert_eq!(sized(2048).as_bytes().len(), 2048);
     let flags = embedded(vec![Value::Bool(true), Value::Bool(false)]);
     assert_eq!(flags.as_bytes(), [0x82, 0xf5, 0xf4]);
+    assert_eq!(embedded(vec![Value::Null]).as_bytes(), [0x81, 0xf6]);
     let refused = [
         embedded_bytes(2049),
         vec![0x00],

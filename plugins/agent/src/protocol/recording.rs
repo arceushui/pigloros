@@ -417,6 +417,15 @@ pub enum DecisionRecordBodyV2 {
     Unsent(Box<UnsentDecisionV2>),
 }
 
+impl DecisionRecordBodyV2 {
+    fn is_consistent(&self) -> bool {
+        match self {
+            Self::Sent(sent) => sent.is_consistent(),
+            Self::Unsent(unsent) => unsent.is_consistent(),
+        }
+    }
+}
+
 /// `PDR2`: the decision record of a model provider.
 ///
 /// It has a decision, a render and an unsent form.
@@ -430,11 +439,7 @@ impl DecisionRecordV2 {
     /// request, input, slot, response digest, result and attempts do not agree,
     /// or a nested record or the attempt count is over its bound.
     pub fn try_new(body: DecisionRecordBodyV2) -> Result<Self, AgentDecisionError> {
-        let consistent = match &body {
-            DecisionRecordBodyV2::Sent(sent) => sent.is_consistent(),
-            DecisionRecordBodyV2::Unsent(unsent) => unsent.is_consistent(),
-        };
-        consistent
+        body.is_consistent()
             .then_some(Self(body))
             .ok_or(AgentDecisionError::InconsistentModelRecord)
     }
