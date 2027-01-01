@@ -245,10 +245,11 @@ impl<'a> ConnectionV1<'a> {
     /// is finished.
     fn ask_holder(&mut self, request: ResidentChannelRequestV1) -> Result<()> {
         let holder = self.holder.as_mut().ok_or(ConnectionEndV1::OutOfTurn)?;
-        if self.started && matches!(request, ResidentChannelRequestV1::Destroy { .. }) {
-            self.service.remove_status();
-        }
         let answer = match request {
+            request @ ResidentChannelRequestV1::Destroy { .. } if self.started => {
+                self.service.remove_status();
+                use_keys(holder, request, self.full)?
+            }
             request if self.started => use_keys(holder, request, self.full)?,
             ResidentChannelRequestV1::Begin(plan) => begin(holder, plan)?,
             ResidentChannelRequestV1::Finish => {

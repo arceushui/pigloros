@@ -518,8 +518,11 @@ fn ask_for_no_such_key(mut client: Client) -> TestResult {
 #[test]
 fn the_status_is_taken_away_before_a_deletion() -> TestResult {
     let host = Host::switched_on()?;
-    host.serve()?;
-    let mut client = host.connect()?;
+    let (ours, theirs) = UnixStream::pair()?;
+    let mut service = host.service();
+    let serving = thread::spawn(move || service.converse(&theirs));
+    let mut client = Client(ours);
+    client.0.set_read_timeout(Some(WAIT))?;
     client.started()?;
     let key_id = client.reserve(false)?;
     assert_eq!(client.ask(&Request::HandOut { key_id })?, Answer::Done);
@@ -527,15 +530,32 @@ fn the_status_is_taken_away_before_a_deletion() -> TestResult {
     let status = host.run.path().join("keys.status.v1");
     assert!(status.exists());
 
-    // From here on no status can be written.
-    fs::create_dir(host.run.path().join("keys.status.v1.new"))?;
-    let destroy = Request::Destroy {
+    // The answer can't be sent, so no status is written after the deletion.
+    client.0.shutdown(Shutdown::Read)?;
+    client.send(&Request::Destroy {
         deletion: retention(vec![key_id]),
         time: TIME,
-    };
-    let destroyed = client.ask(&destroy)?;
-    assert!(matches!(destroyed, Answer::Destroyed { .. }));
-    // It is gone before the deletion is answered.
+    })?;
+    let end = serving.join().map_err(|_| "the service panicked")?;
+    assert_eq!(end, ConnectionEndV1::NotAnswered);
+    assert!(!status.exists());
+    Ok(())
+}
+
+#[test]
+fn a_status_that_cannot_be_written_leaves_none() -> TestResult {
+    let host = Host::switched_on()?;
+    host.serve()?;
+    let mut client = host.connect()?;
+    client.started()?;
+    client.hello()?;
+    let status = host.run.path().join("keys.status.v1");
+    assert!(status.exists());
+
+    // From here on no status can be written.
+    fs::create_dir(host.run.path().join("keys.status.v1.new"))?;
+    client.state(None)?;
+    client.hello()?;
     assert!(!status.exists());
     Ok(())
 }
@@ -926,6 +946,26 @@ fn a_look_that_comes_late_still_leads_to_a_copy() -> TestResult {
     late();
     sent.recv_timeout(WAIT)?();
     client.copy_is_confirmed()
+}
+
+/// What a copy changed is in the status without a question from the Gateway.
+#[test]
+fn the_status_is_written_again_after_a_copy() -> TestResult {
+    let host = Host::backed_up()?;
+    let sent = host.serve_hanging(TICK)?;
+    let mut client = host.connect()?;
+    let (file, _) = client.start()?;
+    let look = sent.recv_timeout(WAIT)?;
+    client.finish(&file)?;
+    // Answered once the status of the finished start is written.
+    client.hello()?;
+    look();
+    sent.recv_timeout(WAIT)?();
+    let status = host.run.path().join("keys.status.v1");
+    eventually("the status kept the old copy", || {
+        let text = fs::read_to_string(&status);
+        Ok(text.is_ok_and(|text| text.contains("\nConfirmed copy: number ")))
+    })
 }
 
 #[test]
