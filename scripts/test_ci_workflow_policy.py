@@ -27,6 +27,7 @@ import test_merge_owner_bridge_lcov as native_lcov_tests
 import test_qemu_guest_packages as qemu_guest_package_tests
 import test_qemu_guest_sources as qemu_guest_source_tests
 import owner_bridge_windows_workflow_policy as native_policy
+from check_memory_store_benchmark_ci_policy import GithubActionsLoader
 from check_owner_runtime_custody_policy import UniqueKeys
 from check_asan_ci_policy import EXPECTED_DISK_REPORT_STEP
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
@@ -3114,15 +3115,22 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 assert_ci_gate_contract(mutated)
 
     def test_the_fast_parser_reads_every_workflow_as_the_python_one_does(self) -> None:
-        paths = sorted((ROOT / ".github").rglob("*.yml"))
+        paths = sorted(
+            path for path in (ROOT / ".github").rglob("*") if path.suffix in (".yml", ".yaml")
+        )
         self.assertIn(CI_WORKFLOW_PATH, paths)
-        for path in paths:
-            with self.subTest(path=path.name):
-                text = path.read_text(encoding="utf-8")
-                self.assertEqual(
-                    yaml.load(text, Loader=stages.SafeLoader),
-                    yaml.load(text, Loader=yaml.SafeLoader),
-                )
+        for fast in (stages.SafeLoader, UniqueKeys, GithubActionsLoader):
+            python = type("PythonLoader", (yaml.SafeLoader,), {
+                "yaml_constructors": fast.yaml_constructors,
+                "yaml_implicit_resolvers": fast.yaml_implicit_resolvers,
+            })
+            for path in paths:
+                with self.subTest(loader=fast.__name__, path=path.name):
+                    text = path.read_text(encoding="utf-8")
+                    # The text form also tells True, 1 and 1.0 apart.
+                    self.assertEqual(
+                        repr(yaml.load(text, Loader=fast)), repr(yaml.load(text, Loader=python))
+                    )
 
     def test_ci_gate_accepts_only_the_expected_result_of_each_job(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]

@@ -29,8 +29,10 @@ import subprocess
 
 import yaml
 
-# The libyaml parser gives the same data many times faster; a PyYAML built
-# without it, as some local systems have, uses the Python one.
+# The libyaml parser is many times faster and reads the files under .github as
+# the Python one does; it accepts a few malformed ones, such as a tab before a
+# value, which check-pinned-yaml-references.py refuses with the Python parser.
+# A PyYAML built without libyaml uses the Python parser here too.
 SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 SafeDumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
