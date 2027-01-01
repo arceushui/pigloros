@@ -4,9 +4,15 @@ use std::io::Cursor;
 use thiserror::Error;
 use ulid::Ulid;
 
+pub mod choice;
+pub mod closure;
 pub mod content;
+pub mod framing;
 pub mod model;
 pub mod recording;
+pub mod result;
+pub mod sampling;
+pub mod state;
 mod wire;
 
 const MAX_ACTIONS: usize = 64;
@@ -66,6 +72,8 @@ pub enum AgentDecisionError {
     InconsistentModelRecord,
     #[error("content record breaks its closed schema")]
     InvalidPromptContent,
+    #[error("scores or weights of a choice step are invalid")]
+    InvalidChoiceStep,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -586,6 +594,24 @@ pub enum DecisionNoActionCodeV1 {
 }
 
 impl DecisionNoActionCodeV1 {
+    const ALL: [Self; 9] = [
+        Self::ProviderUnavailable,
+        Self::ProviderTimeout,
+        Self::ProviderRejected,
+        Self::ProviderRateLimited,
+        Self::ProviderNoAction,
+        Self::ResponseTooLarge,
+        Self::ResponseMalformed,
+        Self::ResponseVersionUnsupported,
+        Self::ResponseValueInvalid,
+    ];
+
+    fn from_code(code: u64) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|outcome| u64::from(outcome.code()) == code)
+    }
+
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -1187,23 +1213,10 @@ fn decode_result(value: Option<&Value>) -> Result<DecisionResultV1, AgentDecisio
     }
 }
 
-const fn decode_no_action_code(code: Option<u64>) -> Result<DecisionResultV1, AgentDecisionError> {
-    let Some(code) = code else {
-        return Err(AgentDecisionError::MalformedWire);
-    };
-    let no_action = match code {
-        1 => DecisionNoActionCodeV1::ProviderUnavailable,
-        2 => DecisionNoActionCodeV1::ProviderTimeout,
-        3 => DecisionNoActionCodeV1::ProviderRejected,
-        4 => DecisionNoActionCodeV1::ProviderRateLimited,
-        5 => DecisionNoActionCodeV1::ProviderNoAction,
-        6 => DecisionNoActionCodeV1::ResponseTooLarge,
-        7 => DecisionNoActionCodeV1::ResponseMalformed,
-        8 => DecisionNoActionCodeV1::ResponseVersionUnsupported,
-        9 => DecisionNoActionCodeV1::ResponseValueInvalid,
-        _ => return Err(AgentDecisionError::MalformedWire),
-    };
-    Ok(DecisionResultV1::NoAction(no_action))
+fn decode_no_action_code(code: Option<u64>) -> Result<DecisionResultV1, AgentDecisionError> {
+    code.and_then(DecisionNoActionCodeV1::from_code)
+        .map(DecisionResultV1::NoAction)
+        .ok_or(AgentDecisionError::MalformedWire)
 }
 
 fn write_array(output: &mut Vec<u8>, length: usize) {

@@ -57,10 +57,13 @@ impl Fields {
 
     pub(super) fn list<T>(&mut self, read: impl FnMut(Value) -> Decoded<T>) -> Decoded<Vec<T>> {
         self.value()
-            .and_then(array_of)?
-            .into_iter()
-            .map(read)
-            .collect()
+            .and_then(Self::of)
+            .and_then(|mut items| items.rest(read))
+    }
+
+    /// Reads every element not yet read.
+    pub(super) fn rest<T>(&mut self, read: impl FnMut(Value) -> Decoded<T>) -> Decoded<Vec<T>> {
+        self.0.by_ref().map(read).collect()
     }
 
     pub(super) fn optional<T>(
@@ -131,6 +134,16 @@ pub(super) fn encoded(write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     output
 }
 
+/// Whether the items are ascending by the encoded bytes `write` gives each,
+/// without duplicates.
+pub(super) fn is_ascending<T>(items: &[T], write: impl Fn(&T, &mut Vec<u8>)) -> bool {
+    let encodings: Vec<_> = items
+        .iter()
+        .map(|item| encoded(|output| write(item, output)))
+        .collect();
+    encodings.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 pub(super) fn write_null(output: &mut Vec<u8>) {
     output.push(0xf6);
 }
@@ -143,6 +156,12 @@ pub(super) fn write_int(output: &mut Vec<u8>, value: i128) {
     let major = u8::from(value < 0);
     let magnitude = if value < 0 { !value } else { value };
     write_header(output, major, u64::try_from(magnitude).unwrap_or(u64::MAX));
+}
+
+pub(super) fn write_optional_digest(output: &mut Vec<u8>, digest: Option<[u8; 32]>) {
+    write_optional(output, digest, |digest, output| {
+        write_bytes(output, &digest);
+    });
 }
 
 pub(super) fn write_entity(output: &mut Vec<u8>, entity: EntityId) {
