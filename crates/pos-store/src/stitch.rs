@@ -2,7 +2,8 @@
 //!
 //! Child timelines restart local `seq` at 1. Callers that read a forked timeline
 //! must see a single logical sequence: parent `0..=fork_seq` + child events,
-//! renumbered to `1..n`, then filtered by the requested [`SeqRange`].
+//! numbered `1..n`. Local sequences are contiguous, so a [`SeqRange`] selects
+//! one local window per segment and nothing outside it is read.
 
 use pos_core::{clock::Seq, event::Event, store::SeqRange};
 
@@ -35,24 +36,31 @@ pub(crate) fn plan_page(
     })
 }
 
-/// Assign logical seqs (`1..n` in chain order) and apply `range`.
+/// The local `seq` window that `range` selects from one segment, if it selects any.
 ///
-/// `segments` must already be in root→leaf order, each segment containing only
-/// that level's contribution (parent capped at `fork_seq`; leaf = own events).
-#[must_use]
-pub fn renumber_and_filter(
-    segments: impl IntoIterator<Item = Event>,
+/// The segment follows `prefix` inherited Events and holds its own up to `cap`,
+/// or up to its head without one.
+pub(crate) fn local_window(
+    prefix: u64,
+    cap: Option<u64>,
     range: SeqRange,
-) -> Vec<Event> {
-    segments
+) -> Option<(Seq, Option<Seq>)> {
+    let from = range.from.as_u64().saturating_sub(prefix);
+    let to = range
+        .to
+        .map(|to| to.as_u64().saturating_sub(prefix))
         .into_iter()
-        .enumerate()
-        .map(|(i, mut e)| {
-            e.seq = Seq::from_u64((i + 1) as u64);
-            e
-        })
-        .filter(|e| e.seq >= range.from && range.to.is_none_or(|to| e.seq <= to))
-        .collect()
+        .chain(cap)
+        .min();
+    to.is_none_or(|to| from.max(1) <= to)
+        .then(|| (Seq::from_u64(from), to.map(Seq::from_u64)))
+}
+
+/// Give Events that carry local sequences their logical ones, `prefix` higher.
+pub(crate) fn renumber(prefix: u64, events: &mut [Event]) {
+    for event in events {
+        event.seq = Seq::from_u64(prefix.saturating_add(event.seq.as_u64()));
+    }
 }
 
 #[cfg(test)]
@@ -87,24 +95,44 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn renumbers_colliding_raw_seqs_in_order() {
-        // Two levels both have local seq=1 — logical order must preserve segment order.
-        let out = renumber_and_filter(vec![ev(b"parent", 1), ev(b"child", 1)], SeqRange::all());
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].seq.as_u64(), 1);
-        assert_eq!(out[1].seq.as_u64(), 2);
-        assert_eq!(out[0].payload.as_slice(), b"parent");
-        assert_eq!(out[1].payload.as_slice(), b"child");
+        // Two levels both have local seq=1: logical order must preserve segment order.
+        let mut out = vec![ev(b"parent", 1), ev(b"child", 1), ev(b"child", 2)];
+        renumber(0, &mut out[..1]);
+        renumber(1, &mut out[1..]);
+        let seqs: Vec<u64> = out.iter().map(|event| event.seq.as_u64()).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+    }
+
+    fn window(prefix: u64, cap: Option<u64>, range: SeqRange) -> Option<(u64, Option<u64>)> {
+        local_window(prefix, cap, range).map(|(from, to)| (from.as_u64(), to.map(Seq::as_u64)))
+    }
+
+    fn bounded(from: u64, to: u64) -> SeqRange {
+        SeqRange::bounded(Seq::from_u64(from), Seq::from_u64(to))
     }
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn filters_by_logical_range() {
-        let out = renumber_and_filter(
-            vec![ev(b"a", 1), ev(b"b", 1), ev(b"c", 2)],
-            SeqRange::bounded(Seq::from_u64(2), Seq::from_u64(2)),
-        );
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].payload.as_slice(), b"b");
-        assert_eq!(out[0].seq.as_u64(), 2);
+    fn a_logical_range_selects_one_local_window_per_segment() {
+        let from_twelve = SeqRange::from_seq(Seq::from_u64(12));
+        for (prefix, cap, range, expected) in [
+            (0, None, SeqRange::all(), Some((0, None))),
+            (10, Some(5), SeqRange::all(), Some((0, Some(5)))),
+            (0, Some(10), from_twelve, None),
+            (10, Some(5), from_twelve, Some((2, Some(5)))),
+            (10, None, from_twelve, Some((2, None))),
+            (10, None, bounded(11, 13), Some((1, Some(3)))),
+            (10, None, bounded(13, 13), Some((3, Some(3)))),
+            (10, Some(2), bounded(13, 14), None),
+            (10, None, bounded(1, 10), None),
+            (10, None, bounded(1, 11), Some((0, Some(1)))),
+            (0, None, bounded(3, 2), None),
+        ] {
+            assert_eq!(
+                window(prefix, cap, range),
+                expected,
+                "{prefix} {cap:?} {range:?}"
+            );
+        }
     }
 }

@@ -255,6 +255,9 @@ mod owner_subject_seed;
 mod person_faults;
 mod person_tables;
 mod pipeline_admission;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod range_read_tests;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
 #[cfg(target_os = "linux")]
@@ -2741,6 +2744,7 @@ impl SqliteStore {
                     self.validate_erasure_schema()
                 }
             })
+            .and_then(|()| self.prepare_geographic_evidence_index(read_only))
             .and_then(|()| self.prepare_artifact_registration_schema(read_only))
             .and_then(|()| self.prepare_manifest_owner_admission_schema(read_only))
             .and_then(|()| {
@@ -2773,6 +2777,17 @@ impl SqliteStore {
             })
             // Last: the number says that every step above is done.
             .and_then(|()| self.finish_store(read_only))
+    }
+
+    /// Every writable open makes the index, for a database made without it too.
+    fn prepare_geographic_evidence_index(&self, read_only: bool) -> Result<(), CoreError> {
+        if read_only {
+            Ok(())
+        } else {
+            self.conn
+                .execute_batch(&geographic_evidence::index_sql())
+                .map_err(Self::into_storage_error)
+        }
     }
 
     fn prepare_artifact_registration_schema(&self, read_only: bool) -> Result<(), CoreError> {
@@ -3055,11 +3070,6 @@ impl SqliteStore {
              );",
             )
             .map_err(Self::into_storage_error)
-            .and_then(|()| {
-                self.conn
-                    .execute_batch(&geographic_evidence::index_sql())
-                    .map_err(Self::into_storage_error)
-            })
             .and_then(|()| {
                 self.conn
                     .execute_batch(&erasure_schema_ddl())
@@ -3674,40 +3684,41 @@ impl SqliteStore {
     ) -> Result<Vec<Event>, CoreError> {
         let chain = Self::fork_chain_on(conn, timeline)?;
         let mut all = EventReadPlaintextStaging::default();
-        for (index, &(member, _)) in chain.iter().enumerate() {
-            let logical_prefix = chain[index].1.as_u64();
-            if let Some((_, logical_fork)) = chain.get(index + 1) {
-                let local_limit = logical_fork
-                    .as_u64()
-                    .checked_sub(logical_prefix)
-                    .ok_or_else(|| {
-                        CoreError::Storage(format!(
-                            "Fork point precedes inherited history for timeline {member}"
-                        ))
-                    })?;
-                let local_head = Self::get_head_seq_on(conn, member)?.as_u64();
-                if local_limit > local_head {
-                    return Err(CoreError::Storage(format!(
-                        "Fork point exceeds parent logical Event head for timeline {member}"
-                    )));
-                }
-                all.0.extend(
-                    Self::read_own_events_on(
-                        conn,
-                        member,
-                        Seq::ZERO,
-                        Some(Seq::from_u64(local_limit)),
-                    )
-                    .and_then(|events| segment(member, events))?,
-                );
-            } else {
-                all.0.extend(
-                    Self::read_own_events_on(conn, member, Seq::ZERO, None)
-                        .and_then(|events| segment(member, events))?,
-                );
+        for (index, &(member, inherited)) in chain.iter().enumerate() {
+            let prefix = inherited.as_u64();
+            let cap = chain
+                .get(index + 1)
+                .map(|&(_, fork)| Self::inherited_events_on(conn, member, prefix, fork))
+                .transpose()?;
+            if let Some((from, to)) = crate::stitch::local_window(prefix, cap, range) {
+                let mut events = Self::read_own_events_on(conn, member, from, to)
+                    .and_then(|events| segment(member, events))?;
+                crate::stitch::renumber(prefix, &mut events);
+                all.0.append(&mut events);
             }
         }
-        Ok(crate::stitch::renumber_and_filter(all.into_events(), range))
+        Ok(all.into_events())
+    }
+
+    /// How many of its own Events `member` hands down to the Fork cut at `fork`.
+    fn inherited_events_on(
+        conn: &Connection,
+        member: TimelineId,
+        prefix: u64,
+        fork: Seq,
+    ) -> Result<u64, CoreError> {
+        let local_limit = fork.as_u64().checked_sub(prefix).ok_or_else(|| {
+            CoreError::Storage(format!(
+                "Fork point precedes inherited history for timeline {member}"
+            ))
+        })?;
+        let local_head = Self::get_head_seq_on(conn, member)?.as_u64();
+        if local_limit > local_head {
+            return Err(CoreError::Storage(format!(
+                "Fork point exceeds parent logical Event head for timeline {member}"
+            )));
+        }
+        Ok(local_limit)
     }
 
     fn read_own_events_limited_on(
@@ -3719,6 +3730,8 @@ impl SqliteStore {
         started: Option<Instant>,
         max_elapsed_micros: u64,
     ) -> Result<Vec<Event>, CoreError> {
+        // A blob sorts after every number and text, so a missing bound keeps every row,
+        // and unlike `OR ?3 IS NULL` the index search still ends at a given bound.
         const SQL: &str = "SELECT seq, event_id, entity_id, event_type, payload, wall_time,
                                 causation_id, correlation_id, schema_version, payload_hash, signature,
                                 signature_owner_id, signature_role, signature_epoch,
@@ -3726,7 +3739,7 @@ impl SqliteStore {
                          FROM events
                          WHERE timeline_id = ?1
                            AND seq >= ?2
-                           AND (?3 IS NULL OR seq <= ?3)
+                           AND seq <= coalesce(?3, x'')
                          ORDER BY seq ASC
                          LIMIT ?4";
         let inherited_prefix = read_origin_prefix(conn, timeline_id)?;

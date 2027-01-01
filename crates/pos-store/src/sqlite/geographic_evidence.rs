@@ -146,6 +146,46 @@ mod tests {
         Ok(())
     }
 
+    fn holds_the_index(store: &SqliteStore) -> rusqlite::Result<bool> {
+        store.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'idx_events_geographic')",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    #[test]
+    fn a_database_made_without_the_index_gets_it_on_its_next_writable_open() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("store.db");
+        let path = file.to_str().ok_or("non-UTF-8 path")?;
+        let store = SqliteStore::open(path)?;
+        let holder = add_timeline(&store, None)?;
+        let child = add_timeline(&store, Some(holder))?;
+        add_event(&store, holder, GEOGRAPHIC_EVENT_TYPE)?;
+        // An open requires the head to name the Events the Timeline holds.
+        store.conn.execute(
+            "UPDATE timelines SET head_seq = 1 WHERE id = ?1",
+            params![holder.to_string()],
+        )?;
+        store
+            .conn
+            .execute_batch("DROP INDEX idx_events_geographic")?;
+        drop(store);
+
+        // A read-only open makes nothing and answers the same.
+        let reader = SqliteStore::open_read_only(path)?;
+        assert!(!holds_the_index(&reader)?);
+        assert!(reader.timeline_contains_geographic_evidence(child)?);
+        drop(reader);
+
+        let store = SqliteStore::open(path)?;
+        assert!(holds_the_index(&store)?);
+        assert_events_searched_by_lineage(&store)?;
+        assert!(store.timeline_contains_geographic_evidence(child)?);
+        Ok(())
+    }
+
     #[test]
     fn a_presence_row_alone_is_evidence_for_the_lineage() -> TestResult {
         let store = SqliteStore::open_in_memory()?;
