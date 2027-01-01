@@ -41,9 +41,7 @@ use super::{
     load_export_revision,
     pins::{ExportPinsV1, ExportRowIdV1, ExportRowStateV1},
     read_revisions, subject_export_bound, subject_export_read_error, unread_export_member,
-    volume::{
-        export_epoch_fit, export_item_position, export_part_position, ExportAddedV1, ExportVolumeV1,
-    },
+    volume::{export_epoch_fit, export_part_position, ExportAddedV1, ExportVolumeV1},
     BuildResult, BuiltExportMemberV1, ExportBuildErrorV1, ExportLimitsV1, ExportResult,
 };
 use crate::subject_export::SubjectExportFailureV1;
@@ -210,9 +208,22 @@ enum ExportStopV1 {
     Volume,
 }
 
+/// The fields of an [`ExportItemV1::Timeline`].
+#[derive(Clone, Copy)]
+struct ExportTimelineStartV1 {
+    id: TimelineId,
+    first: u64,
+    local_head: u64,
+    last: Option<u64>,
+    ensemble: bool,
+    available: bool,
+}
+
 /// The Timeline a build is writing.
 struct ExportTimelineWorkV1 {
     meta: TimelineMeta,
+    /// The first local sequence of its item.
+    first: u64,
     local_head: u64,
     /// The last local sequence to read.
     end: u64,
@@ -370,27 +381,18 @@ impl ExportBuildV1 {
             return;
         }
         self.items.truncate(self.at);
-        let timelines: BTreeSet<TimelineId> = self
-            .members
+        let taken: BTreeSet<ExportRowIdV1> = self
+            .items
             .iter()
-            .filter_map(|member| match member.row.source {
-                ExportDataSourceV1::Timeline(id, _) | ExportDataSourceV1::Ensemble(id, _) => {
-                    Some(id)
-                }
-                ExportDataSourceV1::Revision(_) => None,
+            .map(|item| match *item {
+                ExportItemV1::Timeline { id, .. } => ExportRowIdV1::Timeline(id),
+                ExportItemV1::Revision { key, .. } => ExportRowIdV1::Revision(key),
             })
             .collect();
-        let revisions: BTreeSet<GatewayRevisionKeyV1> = self
-            .members
-            .iter()
-            .filter_map(|member| match member.row.source {
-                ExportDataSourceV1::Revision(key) => Some(key),
-                _ => None,
-            })
-            .collect();
-        if let Some(pins) = Arc::get_mut(&mut self.pins) {
-            pins.retain_taken(&timelines, &revisions);
-        }
+        // Nothing shares the pins before the volume is built.
+        Arc::get_mut(&mut self.pins)
+            .into_iter()
+            .for_each(|pins| pins.retain_taken(&taken));
         self.holds = self.pins.holds(host, &self.stop);
     }
 
@@ -406,7 +408,24 @@ impl ExportBuildV1 {
             return self.timeline_call(host, share, work);
         }
         match item {
-            ExportItemV1::Timeline { .. } => self.start_timeline(host, share, item),
+            ExportItemV1::Timeline {
+                id,
+                first,
+                local_head,
+                last,
+                ensemble,
+                available,
+            } => {
+                let start = ExportTimelineStartV1 {
+                    id,
+                    first,
+                    local_head,
+                    last,
+                    ensemble,
+                    available,
+                };
+                self.start_timeline(host, share, start)
+            }
             ExportItemV1::Revision { .. } => self.revision_run(host, share),
         }
     }
@@ -417,23 +436,20 @@ impl ExportBuildV1 {
         &mut self,
         host: &mut ErasureExecutionHostV1,
         share: &mut ExportStepShareV1,
-        item: ExportItemV1,
+        start: ExportTimelineStartV1,
     ) -> BuildResult<()> {
-        let ExportItemV1::Timeline {
+        let ExportTimelineStartV1 {
             id,
             first,
             local_head,
             last,
             ensemble,
             available,
-        } = item
-        else {
-            return Err(ExportBuildErrorV1::Internal);
-        };
+        } = start;
         if let Some(volume) = self.volume.as_mut() {
             volume.mark_timeline(self.members.len(), self.total);
             if self.members.len() >= self.limits.data_members {
-                volume.end(export_item_position(item));
+                volume.end(export_part_position(id, (first, local_head), ensemble));
                 return Ok(());
             }
         }
@@ -459,6 +475,7 @@ impl ExportBuildV1 {
         let writer = self.new_writer(&meta, (ensemble, local_head), (first, rows));
         let work = ExportTimelineWorkV1 {
             meta,
+            first,
             local_head,
             end,
             ensemble,
@@ -728,15 +745,8 @@ impl ExportBuildV1 {
     fn end_in_timeline(&mut self, work: ExportTimelineWorkV1) -> BuildResult<()> {
         let mark = self.volume.as_ref().map_or(0, |volume| volume.mark.members);
         let first_item = mark == 0;
-        let next = if first_item {
-            export_part_position(work.meta.id, (work.next, work.local_head), work.ensemble)
-        } else {
-            self.items
-                .get(self.at)
-                .copied()
-                .map(export_item_position)
-                .ok_or(ExportBuildErrorV1::Internal)?
-        };
+        let from = if first_item { work.next } else { work.first };
+        let next = export_part_position(work.meta.id, (from, work.local_head), work.ensemble);
         if first_item {
             self.keep_first_item(work)?;
         } else {
@@ -768,10 +778,10 @@ impl ExportBuildV1 {
     /// Restore the volume to what it held before the Timeline being built.
     fn drop_timeline(&mut self, members: usize) {
         self.members.truncate(members);
-        if let Some(volume) = self.volume.as_mut() {
+        self.volume.iter_mut().for_each(|volume| {
             self.total = volume.mark.total;
             volume.restore_mark();
-        }
+        });
     }
 
     fn end_volume(&mut self, next: ExportPositionV1) -> BuildResult<()> {
@@ -789,17 +799,15 @@ impl ExportBuildV1 {
 
     /// Hash the parts whose writer could not, off the store worker.
     pub(crate) fn hash_parts(&mut self) {
-        let keep_bytes = self.keep == ExportKeepV1::Bytes;
+        // Only a build that splits leaves a part unhashed, and it keeps no bytes.
         for member in self.members.iter_mut().filter(|member| member.unhashed) {
-            if let (Some(bytes), Some(content)) =
-                (member.bytes.as_ref(), member.row.content.as_mut())
-            {
-                content.digest = export_member_digest_v1(bytes);
-            }
+            member
+                .bytes
+                .take()
+                .zip(member.row.content.as_mut())
+                .into_iter()
+                .for_each(|(bytes, content)| content.digest = export_member_digest_v1(&bytes));
             member.unhashed = false;
-            if !keep_bytes {
-                member.bytes = None;
-            }
         }
     }
 
@@ -842,7 +850,7 @@ impl ExportBuildV1 {
             require_present(&revision)?;
         }
         let member = built_revision_member(self.actor, &revision)?;
-        if self.take_revision(&member, export_revision_cost(&revision))? {
+        if self.take_revision(key, &member, export_revision_cost(&revision))? {
             let member = self.without_unasked_bytes(member);
             self.push_member(member)?;
             self.at += 1;
@@ -852,7 +860,12 @@ impl ExportBuildV1 {
 
     /// Whether the volume takes the revision `member`; one it does not take
     /// ends it.
-    fn take_revision(&mut self, member: &BuiltExportMemberV1, cost: u64) -> BuildResult<bool> {
+    fn take_revision(
+        &mut self,
+        key: GatewayRevisionKeyV1,
+        member: &BuiltExportMemberV1,
+        cost: u64,
+    ) -> BuildResult<bool> {
         let size = member.row.content.map_or(0, |content| content.byte_size);
         let added = ExportAddedV1 {
             members: self.members.len() + 1,
@@ -873,9 +886,6 @@ impl ExportBuildV1 {
         if self.members.is_empty() {
             return Err(ExportBuildErrorV1::Internal);
         }
-        let ExportDataSourceV1::Revision(key) = member.row.source else {
-            return Err(ExportBuildErrorV1::Internal);
-        };
         volume.end(ExportPositionV1::Revision(key));
         Ok(false)
     }
