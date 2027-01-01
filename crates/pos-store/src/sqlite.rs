@@ -4535,7 +4535,7 @@ fn read_owned_timeline_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OwnedTim
 
 fn timeline_from_row(
     row: TimelineRow,
-    read_owner: impl FnOnce(TimelineId) -> Result<Option<EntityId>, CoreError>,
+    read_owner: impl FnOnce(&str, TimelineId) -> Result<Option<EntityId>, CoreError>,
 ) -> Result<Timeline, CoreError> {
     let mut timeline = timeline_fields_to_timeline(
         &row.id,
@@ -4546,7 +4546,7 @@ fn timeline_from_row(
         row.head_seq,
     )?;
     let timeline_name = timeline.meta.name.take().map(Zeroizing::new);
-    read_owner(timeline.id()).map(move |owner| {
+    read_owner(&row.id, timeline.id()).map(move |owner| {
         restore_timeline_name(&mut timeline, timeline_name);
         timeline.meta.owner = owner;
         timeline
@@ -6788,34 +6788,38 @@ impl SqliteStore {
     }
 
     fn all_timelines_unfiltered(&self) -> Result<Vec<Timeline>, CoreError> {
-        // Like `timeline_owner`, the join takes the first row for the
-        // canonical identity.
+        // The joined row is the owner only of a stored identity that is the
+        // canonical one apart from case. `timeline_owner` reads any other.
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT t.id, t.name, t.mode, t.parent_id, t.fork_seq, t.head_seq,
-                        o.rowid IS NOT NULL, o.owner_id
+                        o.timeline_id IS NOT NULL, o.owner_id
                  FROM timelines t
-                 LEFT JOIN timeline_owners o ON o.rowid = (
-                     SELECT rowid FROM timeline_owners
-                     WHERE timeline_id = upper(t.id) LIMIT 1
-                 )",
+                 LEFT JOIN timeline_owners o ON o.timeline_id = upper(t.id)",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let mut rows = Self::query_prepared(&mut stmt, &[])
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        Self::timelines_from_rows(&mut rows)
+        self.timelines_from_rows(&mut rows)
     }
 
-    fn timelines_from_rows(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<Timeline>, CoreError> {
+    fn timelines_from_rows(
+        &self,
+        rows: &mut rusqlite::Rows<'_>,
+    ) -> Result<Vec<Timeline>, CoreError> {
         let mut timelines = Vec::new();
-        while let Some((row, owner)) = Self::next_timeline_row(rows)? {
-            timelines.push(timeline_from_row(row, |_| {
-                owner
-                    .map_err(|error| CoreError::Storage(error.to_string()))?
-                    .as_deref()
-                    .map(parse_entity_id)
-                    .transpose()
+        while let Some((row, joined)) = Self::next_timeline_row(rows)? {
+            timelines.push(timeline_from_row(row, |stored, timeline| {
+                if stored.eq_ignore_ascii_case(&timeline.to_string()) {
+                    joined
+                        .map_err(|error| CoreError::Storage(error.to_string()))?
+                        .as_deref()
+                        .map(parse_entity_id)
+                        .transpose()
+                } else {
+                    self.timeline_owner(timeline)
+                }
             })?);
         }
         Ok(timelines)
@@ -6838,7 +6842,7 @@ impl SqliteStore {
     }
 
     fn timeline_from_row_with_owner(&self, row: TimelineRow) -> Result<Timeline, CoreError> {
-        timeline_from_row(row, |timeline| self.timeline_owner(timeline))
+        timeline_from_row(row, |_, timeline| self.timeline_owner(timeline))
     }
 }
 
@@ -24525,35 +24529,82 @@ mod tests {
             .test_ok();
     }
 
-    #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn timeline_scan_takes_each_first_owner_row_for_the_canonical_identity() {
-        let store = store_with_unchecked_owner_rows();
-        let (twice, lowercase, unowned) = (TimelineId::new(), TimelineId::new(), TimelineId::new());
-        let (first, second) = (EntityId::new(), EntityId::new());
-        insert_timeline_row(&store, &twice.to_string(), &"live");
-        insert_timeline_row(&store, &lowercase.to_string().to_lowercase(), &"live");
-        insert_timeline_row(&store, &unowned.to_string(), &"live");
-        insert_owner_row(&store, twice, &first.to_string());
-        insert_owner_row(&store, twice, &second.to_string());
-        insert_owner_row(&store, lowercase, &second.to_string());
-        insert_owner_row(&store, TimelineId::new(), &first.to_string());
-
-        let owners: Vec<_> = store
+    fn scanned_owners(store: &SqliteStore) -> Vec<(TimelineId, Option<EntityId>)> {
+        store
             .all_timelines_unfiltered()
             .test_ok()
             .iter()
             .map(|timeline| (timeline.id(), timeline.meta.owner))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_finds_owners_by_the_canonical_identity() {
+        let store = new_store();
+        let (canonical, lowercase, unowned) =
+            (TimelineId::new(), TimelineId::new(), TimelineId::new());
+        let (first, second) = (EntityId::new(), EntityId::new());
+        insert_timeline_row(&store, &canonical.to_string(), &"live");
+        insert_timeline_row(&store, &lowercase.to_string().to_lowercase(), &"live");
+        insert_timeline_row(&store, &unowned.to_string(), &"live");
+        insert_owner_row(&store, canonical, &first.to_string());
+        insert_owner_row(&store, lowercase, &second.to_string());
+        insert_owner_row(&store, TimelineId::new(), &first.to_string());
 
         assert_eq!(
-            owners,
+            scanned_owners(&store),
             [
-                (twice, Some(first)),
+                (canonical, Some(first)),
                 (lowercase, Some(second)),
                 (unowned, None)
             ]
         );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_ignores_the_joined_row_of_an_aliased_identity() {
+        let store = new_store();
+        let id = TimelineId::new();
+        // The first character holds three bits of the identity, so `8` reads
+        // as the `0` that it replaces.
+        let aliased = format!("8{}", &id.to_string()[1..]);
+        let (owner, other) = (EntityId::new(), EntityId::new());
+        insert_timeline_row(&store, &aliased, &"live");
+        insert_owner_row(&store, id, &owner.to_string());
+        store
+            .conn
+            .execute(
+                "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+                rusqlite::params![aliased, other.to_string()],
+            )
+            .test_ok();
+
+        assert_eq!(scanned_owners(&store), [(id, Some(owner))]);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_rejects_an_owner_index_entry_without_its_row() {
+        let store = new_store();
+        let id = TimelineId::new();
+        insert_timeline_row(&store, &id.to_string(), &"live");
+        insert_owner_row(&store, id, &EntityId::new().to_string());
+        // The table moves to an empty tree and its index keeps the entry.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE emptied (value TEXT);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema
+                 SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'emptied')
+                 WHERE type = 'table' AND name = 'timeline_owners';
+                 PRAGMA writable_schema = RESET;",
+            )
+            .test_ok();
+        assert_storage_err(store.all_timelines_unfiltered().map(|_| ()));
     }
 
     #[test]
