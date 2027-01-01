@@ -1257,6 +1257,12 @@ jobs:
         run: >
           scripts/check_gateway_restore_systemd.py target/debug/piglor-gateway
           target/debug/sign-conformance-report
+      - name: Build the inference service
+        run: cargo build -p piglor-inference --locked
+      - name: Run the provenance key script and its units under systemd
+        run: >
+          scripts/check_provenance_keys_systemd.py target/debug/piglor-gateway
+          target/debug/piglor-inference target/debug/sign-conformance-report
       - name: Refuse a release build of the hand-built credential feature
         run: |
           set -euo pipefail

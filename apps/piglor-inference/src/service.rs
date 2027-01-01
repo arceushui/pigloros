@@ -11,10 +11,10 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread;
 use std::time::Duration;
 
-use pos_core::{ResidentHolderV1, ResidentRoleV1};
 use pos_resident_keys::{ResidentKeyConfigV1, ResidentKeyErrorV1, ResidentStatusV1};
 use zeroize::Zeroizing;
 
+use crate::command::key_config;
 use crate::end::ConnectionEndV1;
 use crate::jobs::PlaceJobsV1;
 use crate::socket::{peer_is, read_request};
@@ -127,13 +127,11 @@ impl ServiceV1 {
     }
 
     fn config(&self) -> ResidentKeyConfigV1 {
-        ResidentKeyConfigV1 {
-            holder: ResidentHolderV1::Inference,
-            state_directory: self.settings.state_directory.clone(),
-            roles: vec![ResidentRoleV1::Provenance],
-            second_place: self.settings.second_place.clone(),
-            other_directories: vec![self.settings.gateway_state_directory.clone()],
-        }
+        key_config(
+            &self.settings.state_directory,
+            &self.settings.gateway_state_directory,
+            self.settings.second_place.as_deref(),
+        )
     }
 }
 

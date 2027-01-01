@@ -2,8 +2,9 @@
 //! decides whether a start may go on.
 //!
 //! A holder is the service that has one key file. Everything that touches a
-//! file exists only on Linux. The crate starts no thread, reads no environment
-//! variable and writes no log, and every time comes from the caller.
+//! file or a terminal exists only on Linux. The crate starts no thread, reads no
+//! environment variable and writes no log, and every time comes from the
+//! caller.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
@@ -13,6 +14,9 @@ mod facts;
 #[cfg(target_os = "linux")]
 mod holder;
 mod start;
+#[cfg(target_os = "linux")]
+pub mod terminal;
+mod utc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -38,6 +42,7 @@ pub use start::{
     check_start, log_for_new_file, resident_start_query, ResidentFilePlanV1, ResidentFileStateV1,
     ResidentRegistryActionV1, ResidentRevocationV1, ResidentStartPlanV1, ResidentStartRefusalV1,
 };
+pub use utc::resident_utc_text;
 
 /// The highest number noted under a file id, if any was.
 fn noted_number(files: &[ResidentNotedFileV1], file_id: [u8; 16]) -> Option<u64> {

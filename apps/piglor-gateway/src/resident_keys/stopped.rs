@@ -9,15 +9,14 @@ use pos_core::{
 use pos_crypto::resident::keys::{ResidentCheckingKeyV1, ResidentRecoveryPublicKeyV1};
 use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
-    ResidentFileFactsV1, ResidentFinishedV1, ResidentKeyConfigV1, ResidentKeyErrorV1,
-    ResidentKeyHolder, ResidentPlaceMountV1,
+    resident_utc_text, ResidentFileFactsV1, ResidentFinishedV1, ResidentKeyConfigV1,
+    ResidentKeyErrorV1, ResidentKeyHolder, ResidentPlaceMountV1,
 };
 use pos_store::sqlite::SqliteStore;
 
 use super::credentials::{file_key, FileKey};
 use super::status_file::{
-    read_resident_status_file, resident_status_text, resident_utc_text, ResidentTpmBindingV1,
-    NO_PROVEN_BACKUP,
+    read_resident_status_file, resident_status_text, ResidentTpmBindingV1, NO_PROVEN_BACKUP,
 };
 use super::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, RESIDENT_EARLIER_RUN_EXIT_CODE,

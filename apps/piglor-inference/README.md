@@ -5,7 +5,11 @@ file of its own, which the Gateway's user can't read. It calls no model yet.
 
 ```text
 piglor-inference serve [--second-place <absolute directory>]
+piglor-inference provenance-keys <command>
 ```
+
+How to set the service up, and to back up, restore and mend its key file, is in
+[the operator's guide](../../docs/provenance-keys-operator-guide.md).
 
 The service runs on Linux as the user `pigloros-inference`, under its
 [systemd unit](../../deploy/systemd/piglor-inference.service):
@@ -35,6 +39,13 @@ systemctl daemon-reload
 A Gateway that serves with `--require-local-erasure` connects, and tries again with pauses of 1 to
 60 seconds while the service is away. Only rooms with model residents need it: everything else of
 the Gateway starts and serves without it.
+
+`provenance-keys <command>` works on the key file while the service and the Gateway are stopped; run
+without a command it lists them. Each runs under a unit of its own, as the script
+[piglor-provenance-keys.sh](../../deploy/systemd/piglor-provenance-keys.sh) starts it. This program
+can't read the Gateway's database, so the script has `piglor-gateway provenance-keys` write what a
+command needs, and hands it over. The exit codes are those of `piglor-gateway resident-keys`: `80`
+for a refusal that changed nothing, `81` for an earlier run that was finished instead.
 
 The second place is the directory that the sealed copy is written to. A drop-in that names one also
 has to let the unit write there with `ReadWritePaths=`. It may not share a file system with the

@@ -10,6 +10,7 @@ mod tests {
     const OWNER_GATEWAY: &str =
         include_str!("../../../deploy/systemd/owner-store/piglor-gateway.service");
     const DROP_IN: &str = include_str!("../../../deploy/systemd/drop-ins/inference-keys.conf");
+    const SCRIPT: &str = include_str!("../../../deploy/systemd/piglor-provenance-keys.sh");
 
     fn starting_with<'a>(unit: &'a str, prefix: &str) -> Vec<&'a str> {
         unit.lines()
@@ -84,5 +85,34 @@ mod tests {
         assert_eq!(starting_with(UNIT, "After"), [daemons]);
         // A user namespace would hide the peer's user from the service.
         assert!(starting_with(UNIT, "PrivateUsers").is_empty());
+    }
+
+    /// The operator's commands, and with them a restore, open the key file
+    /// under units that are as closed as the service's.
+    #[test]
+    fn the_units_of_the_commands_are_as_closed_as_the_service() {
+        let settings: Vec<&str> = SCRIPT
+            .lines()
+            .map(|line| line.trim().trim_matches('"'))
+            .collect();
+        for setting in [
+            "LimitCORE=",
+            "NoNewPrivileges=",
+            "Private",
+            "InaccessiblePaths=",
+            "Protect",
+            "CapabilityBoundingSet=",
+            "AmbientCapabilities=",
+            "SystemCall",
+            "Restrict",
+            "LockPersonality=",
+            "MemoryDenyWriteExecute=",
+        ] {
+            let lines = starting_with(UNIT, setting);
+            assert!(!lines.is_empty(), "{setting}");
+            for line in lines {
+                assert!(settings.contains(&line), "{line}");
+            }
+        }
     }
 }

@@ -12,8 +12,9 @@ use pos_crypto::resident::channel::{
     resident_channel_frame_length_v1, resident_channel_frame_v1, ResidentChannelAnswerV1,
     ResidentChannelRequestV1,
 };
-use rustix::process::{dumpable_behavior, getrlimit, DumpableBehavior, Resource, Rlimit};
+use rustix::process::{dumpable_behavior, geteuid, getrlimit, DumpableBehavior, Resource, Rlimit};
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 use super::*;
 
@@ -65,6 +66,7 @@ impl Places {
             gateway_state_directory: self.other.path().to_path_buf(),
             socket: self.run.path().join("keys.sock"),
             status_file: self.run.path().join("keys.status.v1"),
+            binding_note: self.other.path().join("binding"),
             users,
             gateway_user: "town".to_owned(),
         })

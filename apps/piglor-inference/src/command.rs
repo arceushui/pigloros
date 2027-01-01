@@ -1,24 +1,22 @@
-//! The one command, and what it finds on its host.
+//! The command that serves, and what the program finds on its host.
 
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
-use pos_local_erasure_loader::credentials::{CredentialDirectoryV1, CredentialErrorV1};
+use pos_core::{ResidentHolderV1, ResidentRoleV1};
 use pos_local_erasure_loader::CREDENTIALS_DIRECTORY_VARIABLE;
-use rustix::process::geteuid;
+use pos_resident_keys::ResidentKeyConfigV1;
 use thiserror::Error;
-use zeroize::Zeroizing;
 
+use crate::credentials::{file_keys, FileKeyV1};
 use crate::hardening::harden_process;
 use crate::service::{ServiceV1, SettingsV1};
 use crate::socket::{bind, user_id};
 
 /// The credential of the file key that opens the provenance key file.
 pub const PROVENANCE_KEYS_CREDENTIAL_NAME: &str = "pigloros.provenance-keys";
-
-const FILE_KEY_BYTES: usize = 32;
 
 /// Why the service doesn't start, or ended.
 #[derive(Debug, Error)]
@@ -44,6 +42,8 @@ pub struct InferenceHostV1 {
     pub gateway_state_directory: PathBuf,
     pub socket: PathBuf,
     pub status_file: PathBuf,
+    /// The note of whether the credential was bound to a TPM.
+    pub binding_note: PathBuf,
     /// The table in which the Gateway's user is looked up.
     pub users: PathBuf,
     pub gateway_user: String,
@@ -61,9 +61,26 @@ impl InferenceHostV1 {
             gateway_state_directory: PathBuf::from("/var/lib/pigloros"),
             socket: PathBuf::from("/run/pigloros-inference/keys.sock"),
             status_file: PathBuf::from("/run/pigloros-inference/keys.status.v1"),
+            binding_note: PathBuf::from("/etc/pigloros/provenance-keys.credential"),
             users: PathBuf::from("/etc/passwd"),
             gateway_user: "pigloros".to_owned(),
         }
+    }
+}
+
+/// What the key file's holder is told about itself. The second place may not
+/// share the file system of the Gateway's state directory.
+pub(crate) fn key_config(
+    state_directory: &Path,
+    gateway_state_directory: &Path,
+    second_place: Option<&Path>,
+) -> ResidentKeyConfigV1 {
+    ResidentKeyConfigV1 {
+        holder: ResidentHolderV1::Inference,
+        state_directory: state_directory.to_path_buf(),
+        roles: vec![ResidentRoleV1::Provenance],
+        second_place: second_place.map(Path::to_path_buf),
+        other_directories: vec![gateway_state_directory.to_path_buf()],
     }
 }
 
@@ -118,39 +135,10 @@ fn gateway_uid(host: &InferenceHostV1) -> Result<u32, InferenceErrorV1> {
 
 /// The file key in the unit's credential directory, or none if it holds no
 /// credential.
-fn file_key(
-    directory: Option<&Path>,
-) -> Result<Option<Zeroizing<[u8; FILE_KEY_BYTES]>>, InferenceErrorV1> {
-    let Some(directory) = directory else {
-        return Ok(None);
-    };
-    match CredentialDirectoryV1::open(directory, geteuid().as_raw()) {
-        Err(CredentialErrorV1::Unavailable) => Ok(None),
-        opened => opened
-            .and_then(|directory| read_file_key(&directory))
-            .map_err(|_| InferenceErrorV1::Credential),
-    }
-}
-
-fn read_file_key(
-    directory: &CredentialDirectoryV1,
-) -> Result<Option<Zeroizing<[u8; FILE_KEY_BYTES]>>, CredentialErrorV1> {
-    let names = directory.names()?;
-    if names.is_empty() {
-        return Ok(None);
-    }
-    if names != [PROVENANCE_KEYS_CREDENTIAL_NAME] {
-        return Err(CredentialErrorV1::Invalid);
-    }
-    directory
-        .read(PROVENANCE_KEYS_CREDENTIAL_NAME, FILE_KEY_BYTES)
-        .and_then(|bytes| {
-            let mut key = Zeroizing::new([0; FILE_KEY_BYTES]);
-            (bytes.len() == FILE_KEY_BYTES)
-                .then(|| key.copy_from_slice(&bytes))
-                .map(|()| Some(key))
-                .ok_or(CredentialErrorV1::Invalid)
-        })
+fn file_key(directory: Option<&Path>) -> Result<Option<FileKeyV1>, InferenceErrorV1> {
+    file_keys(directory, false)
+        .map(|keys| keys.map(|keys| keys.current))
+        .map_err(|_| InferenceErrorV1::Credential)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use pos_core::{EntityId, WallTime};
+use pos_core::{EntityId, ResidentHolderV1, WallTime};
 use pos_crypto::resident::channel::{
     resident_channel_frame_length_v1, resident_channel_frame_v1, ResidentChannelAnswerV1 as Answer,
     ResidentChannelFilePlanV1, ResidentChannelFileV1, ResidentChannelPlaceV1,

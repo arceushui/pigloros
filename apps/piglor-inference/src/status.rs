@@ -1,8 +1,8 @@
 //! The file in which the running service says how it stands, for a status
 //! command that can't take the key file's lock.
 //!
-//! The file is not a public contract. It holds no key, check code, recovery
-//! key or path, and no id of a room or key.
+//! The file is not a public contract. It holds no key but the public checking
+//! key, and no check code, recovery key, path or id of a room or key.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -10,10 +10,18 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
-use pos_core::WallTime;
-use pos_resident_keys::{ResidentPlaceAnswerV1, ResidentStatusV1};
+use pos_core::{ResidentHolderV1, WallTime};
+use pos_crypto::resident::keys::ResidentCheckingKeyV1;
+use pos_crypto::resident::text::ResidentSignerTextV1;
+use pos_resident_keys::{
+    resident_utc_text, ResidentPlaceAnswerV1, ResidentReceiptStateV1, ResidentRestoreNoteV1,
+    ResidentStatusV1,
+};
 
 use crate::end::ConnectionEndV1;
+
+/// What the status and the set-up of a backup say until a copy is proven.
+pub(crate) const NO_PROVEN_BACKUP: &str = "No proven backup of the provenance key file. If the key file is lost, the records of rooms with model residents can't be checked any more.";
 
 const HEADER: &str = "PiglorOS.ProvenanceKeysStatus.v1";
 
@@ -44,18 +52,94 @@ pub(crate) fn status_text(standing: StandingV1, keys: Option<&ResidentStatusV1>)
     lines.join("\n")
 }
 
-fn key_lines(status: &ResidentStatusV1) -> [String; 5] {
+/// What the key file says for its operator. The second place is the last line.
+pub(crate) fn key_lines(status: &ResidentStatusV1) -> Vec<String> {
     let ready: usize = status.ready.iter().map(|(_, count)| count).sum();
-    [
+    let mut lines = vec![
         format!("Key file number: {}", status.file_number),
         status.confirmed_number.map_or_else(
             || "Confirmed copy: none".to_owned(),
             |number| format!("Confirmed copy: number {number}"),
         ),
         format!("Deletions not yet final: {}", status.deletions_not_final),
-        format!("Ready keys: {ready}"),
-        format!("Second place: {}", place_text(status.last_answer)),
-    ]
+        receipt_line(status.receipt),
+    ];
+    lines.extend(backup_lines(status));
+    lines.push(format!("Ready keys: {ready}"));
+    if status.file_is_large {
+        lines.push("Key file size: 16 MiB reached, so no key is made".to_owned());
+    }
+    lines.push(restore_line(status.restore));
+    lines.push(format!("Second place: {}", place_text(status.last_answer)));
+    lines
+}
+
+fn receipt_line(receipt: ResidentReceiptStateV1) -> String {
+    match receipt {
+        ResidentReceiptStateV1::NoCopy => "Receipt: none, because no copy is confirmed".to_owned(),
+        ResidentReceiptStateV1::AfterNextDeletion => {
+            "Receipt: none until the next deletion; keep the one you have".to_owned()
+        }
+        // A receipt of a confirmed copy has its text.
+        ResidentReceiptStateV1::Latest(receipt) => format!(
+            "Receipt, to keep: {}\nIt replaces your earlier ones. If the one you hold is later, keep yours: this key file is old.",
+            receipt.to_text().unwrap_or_default()
+        ),
+    }
+}
+
+/// The checking key, and a warning until a copy is confirmed and its check
+/// code is entered.
+fn backup_lines(status: &ResidentStatusV1) -> Vec<String> {
+    let mut lines = vec![
+        status.checking_key.map_or_else(
+            || "Backup: none. Set one up with set-up-backup.".to_owned(),
+            |checking_key| format!("Checking key: {}", checking_key_text(checking_key)),
+        ),
+        if status.check_code_entered {
+            "Check code: entered".to_owned()
+        } else {
+            "Check code: not entered".to_owned()
+        },
+    ];
+    if status.confirmed_number.is_none() || !status.check_code_entered {
+        lines.push(NO_PROVEN_BACKUP.to_owned());
+    }
+    lines
+}
+
+/// The text of the service's checking key.
+pub(crate) fn checking_key_text(checking_key: ResidentCheckingKeyV1) -> String {
+    ResidentSignerTextV1 {
+        holder: ResidentHolderV1::Inference,
+        checking_key,
+    }
+    .to_text()
+}
+
+fn restore_line(restore: Option<ResidentRestoreNoteV1>) -> String {
+    match restore {
+        None => "Last restore: none".to_owned(),
+        Some(ResidentRestoreNoteV1::Damaged) => "Last restore: its record is damaged".to_owned(),
+        Some(ResidentRestoreNoteV1::Restored {
+            time,
+            number,
+            without_receipt,
+            change_recovery_key,
+        }) => {
+            let mut line = format!(
+                "Last restore: {}, of copy number {number}",
+                resident_utc_text(time)
+            );
+            if without_receipt {
+                line.push_str(", without a receipt");
+            }
+            if change_recovery_key {
+                line.push_str(". Change the recovery key with change-recovery-key.");
+            }
+            line
+        }
+    }
 }
 
 const fn place_text(answer: Option<ResidentPlaceAnswerV1>) -> &'static str {
@@ -88,3 +172,38 @@ pub(crate) fn write_status_file(path: &Path, text: &str) -> io::Result<()> {
         .and_then(|mut file| file.write_all(content.as_bytes()))
         .and_then(|()| fs::rename(&unfinished, path))
 }
+
+/// A status file as it was read.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct StatusFileV1 {
+    pub(crate) written: WallTime,
+    pub(crate) text: String,
+}
+
+/// Reads the status file, or none if there is none. Only the service can
+/// write in its directory.
+pub(crate) fn read_status_file(path: &Path) -> io::Result<Option<StatusFileV1>> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.and_then(|content| {
+            parse(&content)
+                .map(Some)
+                .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        }),
+    }
+}
+
+fn parse(content: &str) -> Option<StatusFileV1> {
+    let (written, text) = content
+        .strip_prefix(HEADER)?
+        .strip_prefix('\n')?
+        .split_once('\n')?;
+    written.parse().ok().map(|micros| StatusFileV1 {
+        written: WallTime::from_micros(micros),
+        text: text.to_owned(),
+    })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

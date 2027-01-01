@@ -28,6 +28,21 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_key_command_lists_the_commands() -> Result<(), Box<dyn Error>> {
+        let output = Command::new(env!("CARGO_BIN_EXE_piglor-inference"))
+            .args(["provenance-keys", "other"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let printed = String::from_utf8(output.stderr)?;
+        assert!(
+            printed.starts_with("Error: Usage: piglor-inference provenance-keys <command>."),
+            "{printed}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_host_that_is_not_set_up_is_refused() -> Result<(), Box<dyn Error>> {
         let credentials = tempfile::tempdir()?;
         set_permissions(credentials.path(), Permissions::from_mode(0o755))?;

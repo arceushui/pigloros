@@ -92,6 +92,12 @@ Nothing is changed then.
 
 A resident key command that refuses is in the guide, under the same heading.
 
+On a host with the inference service, its key file never stops the Gateway: only rooms with model
+residents stay closed. The journal then has a line that starts with
+`piglor-gateway provenance keys:`, and the [provenance keys guide](provenance-keys-operator-guide.md)
+says what to do. A Gateway that fails with `status=216/GROUP` has that service's drop-in on a host
+without the service.
+
 ## Back up
 
 Make a backup:
@@ -137,7 +143,7 @@ the whole database, and a restore keeps the old database beside the new one.
 
 | Not in it | What to do |
 |---|---|
-| The resident key file, `/etc/credstore.encrypted`, the systemd host secret | **Never back these up**, also not in a whole-machine backup or snapshot ([why](resident-keys-operator-guide.md#what-to-keep-and-where)) |
+| The resident key file, `/var/lib/pigloros-inference`, `/etc/credstore.encrypted`, the systemd host secret | **Never back these up**, also not in a whole-machine backup or snapshot ([why](resident-keys-operator-guide.md#what-to-keep-and-where)) |
 | `trust-state.db` | An old copy could bring back revoked trust. Keep the genesis TPS1 and every successor off the host |
 | Your documents: `local-principal.toml`, `release-trust.toml`, the world bodies list | Keep them off the host |
 | The Prediction Ledger | Only if you set `LEDGER_SOURCE`: back those files up yourself. The shipped units don't set it |
