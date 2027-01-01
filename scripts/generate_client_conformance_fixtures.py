@@ -6,6 +6,11 @@ a case copied from the contract examples that its stand-in serves, and encoded b
 deterministic CBOR encoder below. It runs neither a Gateway nor a client, and shares no code
 with the transcript checker that it is compared with.
 
+The same cases are grouped into the seven fixture families of the test corpus from which the
+evaluator reports on a client: for each family the schema, the payload and the record of the
+expected outcomes. The record of the positive family is not written: it holds the main path,
+whose expected outcome each run derives.
+
 Run without arguments to write the files, or with --check to verify them.
 """
 
@@ -17,7 +22,12 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_report  # noqa: E402
+import generate_pmf1_golden_vectors as golden  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
+CONTRACT = ROOT / "contracts/gateway/v1/openapi.json"
 OUTPUT = ROOT / "fixtures/client-conformance"
 EXAMPLES = ROOT / "contracts/gateway/v1/examples"
 
@@ -51,6 +61,8 @@ def cbor(value: object) -> bytes:
     if isinstance(value, str):
         data = value.encode("utf-8")
         return head(3, len(data)) + data
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
     if isinstance(value, list):
         return head(4, len(value)) + b"".join(cbor(each) for each in value)
     if isinstance(value, dict):
@@ -163,7 +175,11 @@ MAIN_PATH_RULES = {
     "drop": [],
     "label": ["entity_id", "governance_ref", "privacy_export_ref", "target_entity_id"],
     "refused_reads": [],
+    "lost_answers": [],
 }
+
+# The operations whose answers the recorder drops, by case. No other case drops one.
+LOST_ANSWERS = {"lost-answer": ["createExport"]}
 
 # Why no real Gateway gives a stand-in case its answer. A case without a reason runs on one.
 STAND_IN_REASONS = {
@@ -243,7 +259,7 @@ def pretty(value: object) -> bytes:
     return (json.dumps(value, indent=1) + "\n").encode("utf-8")
 
 
-def rules(peer: str, refused_reads: list) -> dict:
+def rules(peer: str, refused_reads: list, lost_answers: list) -> dict:
     return {
         "format": "pigloros.client-fixture-rules.v1",
         "peer": peer,
@@ -251,12 +267,156 @@ def rules(peer: str, refused_reads: list) -> dict:
         "drop": [],
         "label": [],
         "refused_reads": refused_reads,
+        "lost_answers": lost_answers,
     }
+
+
+# The seven fixture families in the order of their codes, with the client cases each holds.
+FAMILIES = [
+    ("positive", ["main-path", "lost-answer"]),
+    ("denied", ["denied", "revoked"]),
+    ("malformed", []),
+    ("resource-exhaustion", []),
+    (
+        "deletion-redaction",
+        ["erased", "incomplete-fork", "missing-artifact", "missing-artifact-replay"],
+    ),
+    ("downgrade", ["unsupported-version"]),
+    ("independent-evaluation", []),
+]
+
+NORMATIVE = """# Client corpus: pigloros.fixture.client-conformance 1.0.0
+
+Each of the seven families has one fixture whose payload lists its client cases, each with its
+peer, its stand-in reason and its rules, and the digest of the pinned Gateway contract.
+
+A client is judged by the transcripts that a recorder kept of it. The offline checker judges
+each transcript under the rules of its case. The observed record of a family holds the outcome
+of each case in the order of the payload.
+
+- A case that breaks a rule has the outcome `rejected` with the rule's code, and its family
+  fails.
+- Otherwise a case without a readable transcript leaves its family not executed.
+- Otherwise the observed record equals the expected record byte for byte, or the family fails.
+
+The malformed, resource-exhaustion and independent-evaluation families hold no client case. They
+are not mandatory and are never executed.
+"""
+
+
+def limitations() -> str:
+    """What the reports of this corpus do not say."""
+    points = [
+        "They are engineering evidence. The corpus is signed with a test key, the evaluator "
+        "identity in them is a test build, and they are not issued reports. The production "
+        "evaluator binary dispatches only with a sandbox and an executor declaration, which no "
+        "client has.",
+        "A report holds one digest per family, not one per client case. The per-case results "
+        "stay in the report file.",
+        "A family shown as not executed may also hold a case that the report file shows as "
+        "failed: a missing transcript hides another case's different outcome.",
+        "The transcripts are recorded by the client tests before the evaluation. Nothing but "
+        "the CI job ties them to the named client build.",
+        "The evaluator is technically independent of the clients and not independent of them "
+        "in authorship or organisation: Claude models wrote the evaluator and both clients.",
+        "No report is issued or handed to anyone until a reviewer who wrote neither client "
+        "has reviewed the client and case files it was made from. The reviewer it names "
+        "reviewed the clients and case files, not the evaluator.",
+        "The corpus cannot support a Stable claim: each positive fixture lists one mode, the "
+        "evaluator has no authorship independence, and the profile is a Draft signed with a "
+        "test key.",
+        "The cases that a stand-in answers, in the deletion-redaction and downgrade families, "
+        "prove nothing about the Gateway.",
+        "The downgrade family shows only that a request refused as `unsupported-version` is "
+        "not sent again.",
+        "The evaluator runs as a library inside a test process, not as a separate process.",
+        "The claim and redaction fields describe only the comparison of each family record, not "
+        "what a client was told or what can still be replayed.",
+        "A transcript cannot show everything, including unblocked channels and Air-Gapped "
+        "network use.",
+        client_report.AIR_GAPPED,
+        *LIMITATIONS,
+    ]
+    return "# Limitations\n\n" + "".join(f"- {point}\n" for point in points)
+
+
+def family_schema(family: str, names: list) -> dict:
+    """The shape of a family's payload and record, both deterministic CBOR."""
+
+    def entries(members: dict) -> dict:
+        listed = [
+            {
+                "type": "object",
+                "properties": {"id": {"const": name}, **members},
+                "required": ["id", *members],
+            }
+            for name in names
+        ]
+        return {"type": "array", "prefixItems": listed, "items": False, "minItems": len(names)}
+
+    def form(version: str, members: dict) -> dict:
+        properties = {"format": {"const": version}, "family": {"const": family}, **members}
+        return {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        }
+
+    peer = {"peer": {"enum": ["real-gateway", "stand-in"]}, "rules": {"type": "object"}}
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": f"urn:pigloros:client-family:{family}:1",
+        "$defs": {
+            "payload": form(
+                "pigloros.client-family-payload.v1",
+                {"contract_digest": {"description": "32 bytes"}, "cases": entries(peer)},
+            ),
+            "record": form(
+                "pigloros.client-family-outcome.v1",
+                {"cases": entries({"outcome": {"type": "object"}})},
+            ),
+        },
+    }
+
+
+def family_files(case_rules: dict, expected: dict) -> dict[str, bytes]:
+    """The members of the corpus that do not depend on a run."""
+    contract = golden.blake3(CONTRACT.read_bytes())
+    generated = {
+        "families/normative-requirements.md": NORMATIVE.encode("utf-8"),
+        "families/limitations.md": limitations().encode("utf-8"),
+    }
+    for family, names in FAMILIES:
+        cases = []
+        for name in names:
+            entry = {"id": name, "peer": case_rules[name]["peer"], "rules": case_rules[name]}
+            if name in STAND_IN_REASONS:
+                entry["stand_in_reason"] = STAND_IN_REASONS[name]
+            cases.append(entry)
+        payload = {
+            "format": "pigloros.client-family-payload.v1",
+            "family": family,
+            "contract_digest": contract,
+            "cases": cases,
+        }
+        generated[f"families/{family}.schema.json"] = pretty(family_schema(family, names))
+        generated[f"families/{family}.payload.cbor"] = cbor(payload)
+        if "main-path" not in names:
+            record = {
+                "format": "pigloros.client-family-outcome.v1",
+                "family": family,
+                "cases": [{"id": name, "outcome": expected[name]} for name in names],
+            }
+            generated[f"families/{family}.record.cbor"] = cbor(record)
+    return generated
 
 
 def files() -> dict[str, bytes]:
     """Every generated file, by its path under the output folder."""
     generated = {"main-path/rules.json": pretty(MAIN_PATH_RULES)}
+    case_rules = {"main-path": MAIN_PATH_RULES}
+    expected = dict(CASES)
     listed = [
         {
             "id": "main-path",
@@ -269,7 +429,8 @@ def files() -> dict[str, bytes]:
     for name, outcome in CASES:
         reason = STAND_IN_REASONS.get(name)
         peer = "real-gateway" if reason is None else "stand-in"
-        generated[f"{name}/rules.json"] = pretty(rules(peer, outcome["refused_reads"]))
+        case_rules[name] = rules(peer, outcome["refused_reads"], LOST_ANSWERS.get(name, []))
+        generated[f"{name}/rules.json"] = pretty(case_rules[name])
         generated[f"{name}/outcome.cbor"] = cbor(outcome)
         not_met = NOT_MET.get(name, {})
         entry = {
@@ -291,7 +452,7 @@ def files() -> dict[str, bytes]:
             "limitations": LIMITATIONS,
         }
     )
-    return generated
+    return generated | family_files(case_rules, expected)
 
 
 def main(arguments: list[str] | None = None, output: Path = OUTPUT) -> int:

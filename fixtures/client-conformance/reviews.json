@@ -3,6 +3,7 @@
  "reviews": [
   {
    "reviewer": "a Claude Sonnet session that wrote neither client",
+   "reviewer_id": "claude-sonnet.client-review-2026-12-31",
    "date": "2026-12-31",
    "commit": "7f0c35caa9b92c0ff90ddcb7e38288f96dfb1080",
    "cases_digest": "2cfe50b5ac2300aa47ebc470b8e050a4789a6f58c91f43b57c1f51ede58aedf2",

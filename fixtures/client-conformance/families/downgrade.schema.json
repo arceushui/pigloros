@@ -1,0 +1,95 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:pigloros:client-family:downgrade:1",
+ "$defs": {
+  "payload": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-payload.v1"
+    },
+    "family": {
+     "const": "downgrade"
+    },
+    "contract_digest": {
+     "description": "32 bytes"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "unsupported-version"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      }
+     ],
+     "items": false,
+     "minItems": 1
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "contract_digest",
+    "cases"
+   ],
+   "additionalProperties": false
+  },
+  "record": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-outcome.v1"
+    },
+    "family": {
+     "const": "downgrade"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "unsupported-version"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      }
+     ],
+     "items": false,
+     "minItems": 1
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "cases"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

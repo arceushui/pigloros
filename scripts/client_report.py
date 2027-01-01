@@ -23,9 +23,9 @@ import generate_pmf1_golden_vectors as golden  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 CASES = client_identity.CASES
 NOT_A_CNR1 = (
-    "A CNR1 comes from the evaluator, over a signed fixture bundle and a CPF1 profile. The "
-    "profile catalog holds no profile for the client cases, and each of its providers "
-    "declares exactly seven fixtures, one for each family."
+    "This file gives the result of each case. The CNR1 of the client and mode groups the cases "
+    "into the seven fixture families; it is made only while a recorded review covers the "
+    "client and case files, and then stands beside this file."
 )
 AIR_GAPPED = "An Air-Gapped result is engineering evidence only."
 # What the exit codes of the offline checker say.

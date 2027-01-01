@@ -16,5 +16,6 @@
  },
  "drop": [],
  "label": [],
- "refused_reads": []
+ "refused_reads": [],
+ "lost_answers": []
 }

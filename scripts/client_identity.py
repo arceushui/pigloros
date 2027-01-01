@@ -70,7 +70,7 @@ def declaration(client: str, source_digest: str, root: Path) -> dict:
         report = "not issued: no reviewer who wrote neither client has reviewed it"
     else:
         state = {"state": "reviewed", "reviewer": review["reviewer"], "date": review["date"]}
-        report = "not issued: it is not a CNR1"
+        report = "not issued: a CNR1 over the test corpus is engineering evidence"
     return {
         "format": "pigloros.client-declaration.v1",
         "client": client,

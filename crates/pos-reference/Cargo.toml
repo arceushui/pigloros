@@ -50,5 +50,15 @@ rustix = { version = "1.1.4", default-features = false, features = [
 base64 = { workspace = true, features = ["alloc"] }
 rand = { workspace = true }
 
+[[bin]]
+name = "pos-reference-client-cnr1"
+# Builds a test-signed corpus with the `test-support` fixtures.
+required-features = ["test-support"]
+
+[[test]]
+name = "client_family_public"
+# Runs the program, which only a `test-support` build has.
+required-features = ["test-support"]
+
 [lints]
 workspace = true

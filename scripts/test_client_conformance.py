@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_cnr1  # noqa: E402
 import client_identity  # noqa: E402
 import client_report  # noqa: E402
 import generate_client_conformance_fixtures as fixtures  # noqa: E402
@@ -112,7 +113,9 @@ class Identity(unittest.TestCase):
         self.assertEqual(
             declared["review"], {"state": "reviewed", "reviewer": "someone", "date": "a day"}
         )
-        self.assertEqual(declared["report"], "not issued: it is not a CNR1")
+        self.assertEqual(
+            declared["report"], "not issued: a CNR1 over the test corpus is engineering evidence"
+        )
         for client, digest in [("web", source), ("command-line", "0" * 64)]:
             declared = client_identity.declaration(client, digest, self.root)
             self.assertEqual(declared["review"]["state"], "not yet reviewed")
@@ -216,6 +219,97 @@ class Reports(unittest.TestCase):
         self.keep("local", "denied", exit=3)
         with self.assertRaises(SystemExit):
             self.run_report("command-line", "local")
+
+
+class Cnr1(unittest.TestCase):
+    """The script that makes the CNR1s, over a tree with a test review record."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.kept = self.root / "kept"
+        self.kept.mkdir()
+        cases = self.root / client_identity.CASES
+        cases.mkdir(parents=True)
+        (cases / "cases.json").write_text("{}", encoding="utf-8")
+        self.record([])
+
+    def record(self, clients: list[str]) -> None:
+        review = {
+            "reviewer": "a test reviewer",
+            "reviewer_id": "test/reviewer",
+            "date": "a day",
+            "cases_digest": client_identity.case_files_digest(self.root),
+            "clients": {client: "source" for client in clients},
+        }
+        written = json.dumps({"reviews": [review]})
+        (self.root / client_identity.REVIEWS).write_text(written, encoding="utf-8")
+
+    def keep_main_paths(self, modes: list[str]) -> None:
+        for mode in modes:
+            (self.kept / f"{mode}.main-path.expected.cbor").write_bytes(b"expected")
+
+    def run_script(self, *ran: mock.Mock) -> tuple[int, str, list, list]:
+        identity = {"source_digest": "source"}
+        asked = []
+
+        def program(command: list, **_kwargs: object) -> mock.Mock:
+            asked.append(json.loads(Path(command[1]).read_bytes()))
+            return ran[len(asked) - 1]
+
+        arguments = ["--program", "program", "--pos", "pos"]
+        arguments += ["--transcripts", str(self.kept), "--output", str(self.root / "out")]
+        with mock.patch.object(
+            client_identity, "identity", return_value=identity
+        ) as identified, mock.patch.object(
+            client_cnr1.subprocess, "run", side_effect=program
+        ), contextlib.redirect_stdout(io.StringIO()) as said:
+            code = client_cnr1.main(arguments, self.root)
+        return code, said.getvalue(), asked, identified.call_args_list
+
+    def test_a_missing_main_path_record_stops_every_report(self) -> None:
+        self.keep_main_paths(["local"])
+        self.record(["command-line", "web"])
+        code, said, asked, identified = self.run_script()
+        self.assertEqual((code, asked, identified), (1, [], []))
+        self.assertIn("no expected main-path record for air-gapped", said)
+
+    def test_a_client_without_a_review_gets_no_report_and_no_failure(self) -> None:
+        self.keep_main_paths(["local", "air-gapped"])
+        code, said, asked, _ = self.run_script()
+        self.assertEqual((code, asked), (0, []))
+        self.assertEqual(
+            said, f"command-line: {client_cnr1.NOT_REVIEWED}\nweb: {client_cnr1.NOT_REVIEWED}\n"
+        )
+
+    def test_a_reviewed_client_is_reported_in_each_mode(self) -> None:
+        self.keep_main_paths(["local", "air-gapped"])
+        self.record(["command-line", "web"])
+        passed = mock.Mock(returncode=0, stdout='{"failed": []}\n', stderr="")
+        code, _, asked, identified = self.run_script(passed, passed, passed, passed)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [(each["client"], each["mode"]) for each in asked],
+            [(client, mode) for client in client_cnr1.CLIENTS for mode in client_cnr1.MODES],
+        )
+        self.assertEqual({each["reviewer_id"] for each in asked}, {"test/reviewer"})
+        # Only the web client is served by the `pos` program.
+        self.assertEqual(
+            [call.args[:2] for call in identified],
+            [("command-line", None), ("web", Path("pos"))],
+        )
+
+    def test_a_failed_family_or_program_fails_the_run(self) -> None:
+        self.keep_main_paths(["local", "air-gapped"])
+        self.record(["command-line"])
+        passed = mock.Mock(returncode=0, stdout='{"failed": []}', stderr="")
+        failed = mock.Mock(returncode=0, stdout='{"failed": ["one"]}', stderr="")
+        broken = mock.Mock(returncode=1, stdout="", stderr="it crashed")
+        self.assertEqual(self.run_script(failed, passed)[0], 1)
+        code, said, asked, _ = self.run_script(passed, broken)
+        self.assertEqual((code, len(asked)), (1, 2))
+        self.assertIn("command-line air-gapped: it crashed", said)
 
 
 if __name__ == "__main__":

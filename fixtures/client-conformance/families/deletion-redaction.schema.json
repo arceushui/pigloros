@@ -1,0 +1,206 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:pigloros:client-family:deletion-redaction:1",
+ "$defs": {
+  "payload": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-payload.v1"
+    },
+    "family": {
+     "const": "deletion-redaction"
+    },
+    "contract_digest": {
+     "description": "32 bytes"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "erased"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "incomplete-fork"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "missing-artifact"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "missing-artifact-replay"
+        },
+        "peer": {
+         "enum": [
+          "real-gateway",
+          "stand-in"
+         ]
+        },
+        "rules": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "peer",
+        "rules"
+       ]
+      }
+     ],
+     "items": false,
+     "minItems": 4
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "contract_digest",
+    "cases"
+   ],
+   "additionalProperties": false
+  },
+  "record": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-outcome.v1"
+    },
+    "family": {
+     "const": "deletion-redaction"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "erased"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "incomplete-fork"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "missing-artifact"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "id": {
+         "const": "missing-artifact-replay"
+        },
+        "outcome": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "id",
+        "outcome"
+       ]
+      }
+     ],
+     "items": false,
+     "minItems": 4
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "cases"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

@@ -175,6 +175,7 @@ write(
         "drop": ["at"],
         "label": ["consent_ref", "entity_id", "list"],
         "refused_reads": [{"operation": "getExport", "status": 403, "code": "revoked"}],
+        "lost_answers": ["createExport"],
     },
 )
 

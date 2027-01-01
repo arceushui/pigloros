@@ -42,6 +42,7 @@ fn rules_value() -> Value {
         "drop": [],
         "label": [],
         "refused_reads": [],
+        "lost_answers": [],
     })
 }
 
@@ -222,6 +223,7 @@ fn the_vector_transcript_gives_the_independently_encoded_outcome() -> TestResult
 fn the_recorded_transcript_counts_a_dropped_answer_and_its_retry_once() -> TestResult {
     let mut stand_in = rules_value();
     stand_in["peer"] = json!("stand-in");
+    stand_in["lost_answers"] = json!(["createExport"]);
     let result = check_bytes(&contract()?, &stand_in, RECORDED)?;
     let bytes = result.map_err(TranscriptRejectionV1::code)?;
     let decoded: ciborium::value::Value = ciborium::from_reader(bytes.as_slice())?;
@@ -230,6 +232,35 @@ fn the_recorded_transcript_counts_a_dropped_answer_and_its_retry_once() -> TestR
         decoded["operations"],
         json!([{"operation": "createExport", "status": 202}])
     );
+    Ok(())
+}
+
+#[test]
+fn a_dropped_exchange_must_be_the_one_the_case_drops() -> TestResult {
+    let withheld = |mut one: Value| {
+        one["answer"] = lost();
+        one["dropped"] = json!(true);
+        one
+    };
+    let drops_an_export = || {
+        let mut expecting = rules_value();
+        expecting["lost_answers"] = json!(["createExport"]);
+        expecting
+    };
+    let retried = vec![withheld(export("k", lost())), export("k", receipt())];
+    assert!(check_with(&drops_an_export(), retried.clone())?.is_ok());
+    let other = vec![
+        withheld(timeline("mine", lost())),
+        export("k", receipt()),
+    ];
+    for (rules_of_case, exchanges) in [
+        (drops_an_export(), vec![export("k", receipt())]),
+        (drops_an_export(), other),
+        (rules_value(), retried),
+    ] {
+        let result = check_with(&rules_of_case, exchanges)?;
+        assert_eq!(verdict_of(&result), ("lost-answer-mismatch", 0));
+    }
     Ok(())
 }
 

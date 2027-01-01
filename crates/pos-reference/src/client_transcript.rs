@@ -25,9 +25,10 @@
 //!
 //! One JSON object with `format` `pigloros.client-fixture-rules.v1`, `peer`,
 //! `request_fields` (operation id to the JSON pointers of the request body that the outcome
-//! keeps), `drop` and `label` (member names that the outcome leaves out or renames) and
+//! keeps), `drop` and `label` (member names that the outcome leaves out or renames),
 //! `refused_reads` (`operation`, `status` and optional `code` of each refused read the case
-//! expects).
+//! expects) and `lost_answers` (the operation ids of the exchanges whose answers the
+//! recorder must have dropped; a transcript whose dropped exchanges differ fails).
 //!
 //! # How exchanges are read
 //!
@@ -181,6 +182,8 @@ pub enum TranscriptRuleV1 {
     InvalidAnswer,
     /// Two reads of one Event differ.
     ConflictingEvent,
+    /// The dropped exchanges differ from those the case drops.
+    LostAnswerMismatch,
 }
 
 /// Why a transcript has no canonical outcome.
@@ -216,6 +219,7 @@ impl TranscriptRejectionV1 {
                 TranscriptRuleV1::FailedRead => "failed-read",
                 TranscriptRuleV1::InvalidAnswer => "invalid-answer",
                 TranscriptRuleV1::ConflictingEvent => "conflicting-event",
+                TranscriptRuleV1::LostAnswerMismatch => "lost-answer-mismatch",
             },
         }
     }
@@ -251,6 +255,7 @@ pub struct ClientFixtureRulesV1 {
     drop: BTreeSet<String>,
     label: BTreeSet<String>,
     refused_reads: Vec<RefusedRead>,
+    lost_answers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1316,6 +1321,7 @@ struct Recorded {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     answer: Option<RecordedAnswer>,
+    dropped: bool,
 }
 
 struct RecordedAnswer {
@@ -1384,6 +1390,7 @@ fn decode_exchange(exchange: Exchange) -> Result<Recorded, TranscriptRejectionV1
         headers: exchange.headers,
         body: body_bytes(&exchange.body)?,
         answer,
+        dropped: exchange.dropped,
     })
 }
 
@@ -1971,12 +1978,14 @@ pub fn check_client_transcript_v1(
         });
     }
     let mut run = Run::default();
+    let mut lost = Vec::new();
     for request in &exchanges {
         contract
             .judge(request)
             .and_then(|judged| {
                 let answer = request.answer.as_ref();
                 contract.check_answer(peer, judged.operation, answer)?;
+                lost.extend(request.dropped.then(|| judged.operation.id.clone()));
                 run.apply(rules, request, &judged)
             })
             .map_err(|rule| TranscriptRejectionV1::Fail {
@@ -1985,5 +1994,11 @@ pub fn check_client_transcript_v1(
             })?;
     }
     run.finish(rules)?;
+    if lost != rules.lost_answers {
+        return Err(TranscriptRejectionV1::Fail {
+            rule: TranscriptRuleV1::LostAnswerMismatch,
+            exchange: 0,
+        });
+    }
     Ok(run.outcome(rules))
 }

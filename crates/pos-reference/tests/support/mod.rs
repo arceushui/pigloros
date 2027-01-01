@@ -2,6 +2,10 @@ pub mod cbor {
     include!("cbor.rs");
 }
 
+pub mod client_corpus {
+    include!("client_corpus.rs");
+}
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -15,6 +19,9 @@ use ciborium::value::Value;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+// The crate under test, for the child modules: in the library's own build it is an alias that
+// only this module sees.
+use pos_reference as subject_crate;
 use pos_reference::evaluator::FixtureExecutorV1;
 use pos_reference::evaluator_build_identity::{
     verify_evaluator_build_identity, EvaluatorBuildEvidence, VerifiedEvaluatorBuildIdentity,
@@ -24,7 +31,7 @@ use pos_reference::evaluator_protocol::{
     EvaluationRequest, ImplementationIdentity, IndependenceEvidence, OutputCapability,
     SubjectAdapterKind,
 };
-use pos_reference::profile::ProviderKey;
+use pos_reference::profile::{IndependenceRequirements, ProviderKey};
 
 /// The deployment-operator key that signs every corpus TPS1. The
 /// root-selector installation fixture pins the same key as its TRS1 role 6.
@@ -836,6 +843,36 @@ struct CorpusOptions<'a> {
     /// Optional additional family-0 payloads appended after the 7 standard
     /// family fixtures (indexed at ordinals `7..7 + payloads.len()`).
     extra_payloads: Option<&'a [Vec<u8>]>,
+    /// What a corpus sets instead of the builder's placeholders.
+    selected: Option<&'a CorpusSelection>,
+}
+
+/// Whether one fixture is mandatory, and the modes it lists.
+pub struct FixtureScope {
+    pub mandatory: bool,
+    pub modes: Vec<u64>,
+}
+
+/// A second fixture of the first family: its case ID, oracle record and scope.
+pub struct SecondFixture {
+    pub case_id: String,
+    pub oracle: Vec<u8>,
+    pub scope: FixtureScope,
+}
+
+/// What a real corpus sets instead of the builder's placeholders.
+pub struct CorpusSelection {
+    /// The scope of each family's fixture, by family code.
+    pub scopes: [FixtureScope; 7],
+    /// A second fixture of family 0, which shares the first one's schema, payload and evidence.
+    pub second: Option<SecondFixture>,
+    /// The BLAKE3 digest of the subject artifact.
+    pub subject_digest: [u8; 32],
+    pub implementation: ImplementationIdentity,
+    pub normative: Vec<u8>,
+    pub limitations: Vec<u8>,
+    /// What the profile requires of the evaluator, with the declaration it names.
+    pub independence: IndependenceRequirements,
 }
 
 impl CorpusOptions<'_> {
@@ -846,6 +883,23 @@ impl CorpusOptions<'_> {
             abi_major: real.abi_major,
             abi_minor: real.abi_minor,
         })
+    }
+
+    fn scope(&self, family: u64) -> TestResult<(bool, Vec<u64>)> {
+        match self.selected {
+            Some(selected) => {
+                let scope = &selected.scopes[usize::try_from(family)?];
+                Ok((scope.mandatory, scope.modes.clone()))
+            }
+            None => Ok((true, vec![0, 1])),
+        }
+    }
+
+    /// The mandatory and modes fields of the family's fixture.
+    fn scope_values(&self, family: u64) -> TestResult<[Value; 2]> {
+        let (mandatory, modes) = self.scope(family)?;
+        let modes = array(modes.into_iter().map(uint).collect());
+        Ok([Value::Bool(mandatory), modes])
     }
 
     fn case_id(&self, family: u64) -> TestResult<String> {
@@ -881,6 +935,7 @@ impl Default for CorpusOptions<'_> {
             fixture_budgets: &DEFAULT_FIXTURE_BUDGETS,
             real: None,
             extra_payloads: None,
+            selected: None,
         }
     }
 }
@@ -1225,6 +1280,32 @@ pub fn real_provider_corpus(
     })
 }
 
+/// Build a corpus of a real provider's fixtures with everything `selected` sets.
+///
+/// # Errors
+/// Returns an error if canonical encoding or fixture construction fails.
+pub fn selected_provider_corpus(
+    real: &RealProviderFixtures,
+    selected: &CorpusSelection,
+    claim_layer: u64,
+    subject_adapter: SubjectAdapterKind,
+    mode: u64,
+) -> TestResult<Corpus> {
+    let mut budgets = [[0; 8]; 7];
+    for (family, budget) in (0_u64..).zip(budgets.iter_mut()) {
+        *budget = real_family(real, family)?.budget;
+    }
+    corpus_for_options(CorpusOptions {
+        mode,
+        claim_layer,
+        subject_adapter,
+        fixture_budgets: &budgets,
+        real: Some(real),
+        selected: Some(selected),
+        ..CorpusOptions::default()
+    })
+}
+
 fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
     let CorpusOptions {
         mode: _,
@@ -1243,6 +1324,7 @@ fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
         fixture_budgets,
         real: _,
         extra_payloads: _,
+        selected,
     } = options;
     let signing_key = SigningKey::from_bytes(&[9; 32]);
     let execution_profile = execution_profile(profile_mutation, budget_maximum(fixture_budgets))?;
@@ -1252,6 +1334,16 @@ fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
     let expected_output = b"accepted".to_vec();
     let mut members = support_members(&trust_policy, &execution_profile);
     mutate_support_members(&mut members, profile_mutation)?;
+    if let Some(selected) = selected {
+        members.insert(
+            "support/normative-requirements.md".to_owned(),
+            (selected.normative.clone(), 3),
+        );
+        members.insert(
+            "support/limitations.md".to_owned(),
+            (selected.limitations.clone(), 9),
+        );
+    }
     let evaluator_protocol_digest = member_hash(&members, "support/evaluator-protocol-v1.json")?;
     add_provider_contracts(&mut members, options)?;
     if let Some(bytes) = extra {
@@ -1298,12 +1390,17 @@ fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
         evaluator_protocol_digest,
         hard_caps_digest,
     )?;
+    if let Some(selected) = selected {
+        request.subject_artifact_digest = selected.subject_digest;
+        request.implementation = selected.implementation.clone();
+        request.request_digest = request.digest()?;
+    }
     bind_exact_profile_output_cap(&mut request, exact_profile_byte_cap)?;
     Ok(Corpus {
         request: request.to_canonical_cbor()?,
         archive,
         trust_policy,
-        subject_digest: SUBJECT_DIGEST,
+        subject_digest: selected.map_or(SUBJECT_DIGEST, |selected| selected.subject_digest),
         expected_output,
     })
 }
@@ -2076,15 +2173,16 @@ fn fixtures(
                         .collect()
                 },
             );
+            let [mandatory, modes] = options.scope_values(family)?;
             let mut fixture = vec![
                 text(&case_id),
-                Value::Bool(true),
+                mandatory,
                 uint(options.claim_layer),
                 uint(family),
                 provider,
                 uint(adapter_code(options.subject_adapter)),
                 bytes(&execution),
-                array(vec![uint(0), uint(1)]),
+                modes,
                 descriptor(members, &schema_path)?,
                 descriptor(members, &payload_path)?,
                 expectation.auxiliary,
@@ -2106,6 +2204,7 @@ fn fixtures(
             Ok(array(fixture))
         })
         .collect::<TestResult<Vec<Value>>>()?;
+    insert_second_fixture(&mut all_fixtures, members, options)?;
     if let Some(extra_payloads) = options.extra_payloads {
         append_extra_provider_fixtures(
             &mut all_fixtures,
@@ -2117,6 +2216,39 @@ fn fixtures(
         )?;
     }
     Ok(all_fixtures)
+}
+
+/// The member path of the second fixture's oracle.
+const SECOND_OUTPUT: &str = "fixtures/case-0-second.expected";
+
+/// Add the second fixture of family 0, if the corpus has one: the first with its own case ID,
+/// scope and oracle, in the order of the case IDs.
+fn insert_second_fixture(
+    fixtures: &mut Vec<Value>,
+    members: &mut BTreeMap<String, (Vec<u8>, u8)>,
+    options: CorpusOptions<'_>,
+) -> TestResult<()> {
+    let Some(second) = options.selected.and_then(|selected| selected.second.as_ref()) else {
+        return Ok(());
+    };
+    members.insert(SECOND_OUTPUT.to_owned(), (second.oracle.clone(), 1));
+    let mut fields = self::fields(fixtures[0].clone())?;
+    let first_id = fields[0].as_text().map(str::to_owned);
+    fields.pop();
+    fields[0] = text(&second.case_id);
+    fields[1] = Value::Bool(second.scope.mandatory);
+    fields[7] = array(second.scope.modes.iter().copied().map(uint).collect());
+    fields[11] = array(vec![
+        uint(0),
+        descriptor(members, SECOND_OUTPUT)?,
+        Value::Null,
+        Value::Null,
+    ]);
+    let digest = hash_contract("PiglorOS.Conformance.Fixture.v1", &array(fields.clone()))?;
+    fields.push(bytes(&digest));
+    let position = usize::from(first_id.is_none_or(|first| first < second.case_id));
+    fixtures.insert(position, array(fields));
+    Ok(())
 }
 
 fn append_extra_provider_fixtures(
@@ -2944,13 +3076,7 @@ fn profile(
             bytes(&member_hash(members, "support/evaluator-report-v1.cddl")?),
             hard_caps.clone(),
         ]),
-        array(vec![
-            Value::Bool(true),
-            Value::Bool(true),
-            Value::Bool(false),
-            bytes(&trust),
-            bytes(&[47; 32]),
-        ]),
+        independence_value(options, trust),
         bytes(&member_hash(
             members,
             "support/fixture-family-contract.json",
@@ -2959,6 +3085,29 @@ fn profile(
         bytes(&member_hash(members, "support/publication-review.json")?),
         Value::Null,
     ]))
+}
+
+/// The independence requirement of the profile.
+fn independence_value(options: CorpusOptions<'_>, trust: [u8; 32]) -> Value {
+    let (technical, authorship, organizational, declaration) =
+        options
+            .selected
+            .map_or((true, true, false, [47; 32]), |selected| {
+                let required = selected.independence;
+                (
+                    required.technical,
+                    required.authorship,
+                    required.organizational,
+                    required.declaration_digest,
+                )
+            });
+    array(vec![
+        Value::Bool(technical),
+        Value::Bool(authorship),
+        Value::Bool(organizational),
+        bytes(&trust),
+        bytes(&declaration),
+    ])
 }
 
 fn mutate_profile(profile: &mut Value, mutation: ProfileMutation) -> TestResult<()> {
@@ -3604,6 +3753,58 @@ fn array_fields_mut(value: &mut Value) -> TestResult<&mut Vec<Value>> {
     Ok(fields)
 }
 
+/// The expected results the manifest lists: one for each fixture that runs in the bundle's mode.
+fn expected_results(
+    members: &BTreeMap<String, (Vec<u8>, u8)>,
+    [execution, expected_output_digest]: [[u8; 32]; 2],
+    options: CorpusOptions<'_>,
+) -> TestResult<Vec<Value>> {
+    let mode = options.mode;
+    let mut listed = Vec::new();
+    for family in 0_u64..=6 {
+        let case_id = options.case_id(family)?;
+        let path = format!("fixtures/case-{family}.expected");
+        let modes = options.scope(family)?.1;
+        let runs = options.selected.is_none() || modes.contains(&mode);
+        listed.extend(runs.then_some((case_id, path)));
+    }
+    if let Some(second) = options.selected.and_then(|selected| selected.second.as_ref()) {
+        let runs = second.scope.modes.contains(&mode);
+        listed.extend(runs.then(|| (second.case_id.clone(), SECOND_OUTPUT.to_owned())));
+    }
+    if let Some(extra_payloads) = options.extra_payloads {
+        let provider_count = extra_payloads.len().div_ceil(7).max(1);
+        for provider_index in 1..provider_count {
+            for family in 0_u64..=6 {
+                let case_id = format!("case-{provider_index:02}-{family}");
+                listed.push((case_id, format!("fixtures/case-{family}.expected")));
+            }
+        }
+    }
+    let mut expected = listed
+        .into_iter()
+        .map(|(case_id, path)| -> TestResult<((String, Vec<u8>), Value)> {
+            let value = array(vec![
+                text(&case_id),
+                uint(options.claim_layer),
+                bytes(&execution),
+                uint(mode),
+                text(&path),
+                bytes(
+                    &members
+                        .get(&path)
+                        .map_or(expected_output_digest, |(member, _)| hash(member)),
+                ),
+            ]);
+            Ok(((case_id, canonical(&value)?), value))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    // CFB1 orders expected results by case ID text, then the rest of the key; the
+    // canonical CBOR bytes alone would order a shorter case ID first.
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(expected.into_iter().map(|(_, value)| value).collect())
+}
+
 fn archive(
     signing_key: &SigningKey,
     members: &BTreeMap<String, (Vec<u8>, u8)>,
@@ -3612,7 +3813,6 @@ fn archive(
 ) -> TestResult<Vec<u8>> {
     let CorpusOptions {
         mode,
-        claim_layer,
         bundle_mutation: mutation,
         ..
     } = options;
@@ -3637,51 +3837,7 @@ fn archive(
             ])
         })
         .collect();
-    let mut expected = (0_u64..=6)
-        .map(|family| -> TestResult<((String, Vec<u8>), Value)> {
-            let case_id = options.case_id(family)?;
-            let path = format!("fixtures/case-{family}.expected");
-            let value = array(vec![
-                text(&case_id),
-                uint(claim_layer),
-                bytes(&execution),
-                uint(mode),
-                text(&path),
-                bytes(
-                    &members
-                        .get(&path)
-                        .map_or(expected_output_digest, |(member, _)| hash(member)),
-                ),
-            ]);
-            Ok(((case_id, canonical(&value)?), value))
-        })
-        .collect::<TestResult<Vec<_>>>()?;
-    if let Some(extra_payloads) = options.extra_payloads {
-        let provider_count = extra_payloads.len().div_ceil(7).max(1);
-        for provider_index in 1..provider_count {
-            for family in 0_u64..=6 {
-                let case_id = format!("case-{provider_index:02}-{family}");
-                let path = format!("fixtures/case-{family}.expected");
-                let value = array(vec![
-                    text(&case_id),
-                    uint(claim_layer),
-                    bytes(&execution),
-                    uint(mode),
-                    text(&path),
-                    bytes(
-                        &members
-                            .get(&path)
-                            .map_or(expected_output_digest, |(member, _)| hash(member)),
-                    ),
-                ]);
-                expected.push(((case_id, canonical(&value)?), value));
-            }
-        }
-    }
-    // CFB1 orders expected results by case ID text, then the rest of the key; the
-    // canonical CBOR bytes alone would order a shorter case ID first.
-    expected.sort_by(|left, right| left.0.cmp(&right.0));
-    let expected: Vec<Value> = expected.into_iter().map(|(_, value)| value).collect();
+    let expected = expected_results(members, [execution, expected_output_digest], options)?;
     let mut manifest = array(vec![
         text("CFB1"),
         uint(0),

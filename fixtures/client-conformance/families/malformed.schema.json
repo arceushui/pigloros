@@ -1,0 +1,56 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "urn:pigloros:client-family:malformed:1",
+ "$defs": {
+  "payload": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-payload.v1"
+    },
+    "family": {
+     "const": "malformed"
+    },
+    "contract_digest": {
+     "description": "32 bytes"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [],
+     "items": false,
+     "minItems": 0
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "contract_digest",
+    "cases"
+   ],
+   "additionalProperties": false
+  },
+  "record": {
+   "type": "object",
+   "properties": {
+    "format": {
+     "const": "pigloros.client-family-outcome.v1"
+    },
+    "family": {
+     "const": "malformed"
+    },
+    "cases": {
+     "type": "array",
+     "prefixItems": [],
+     "items": false,
+     "minItems": 0
+    }
+   },
+   "required": [
+    "format",
+    "family",
+    "cases"
+   ],
+   "additionalProperties": false
+  }
+ }
+}
