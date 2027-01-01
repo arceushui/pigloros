@@ -1475,7 +1475,7 @@
         "x-pigloros-listeners": [
           "loopback"
         ],
-        "description": "Derive the next immutable revision of a Scenario Room from its head revision `parent_revision`. A complete new descriptor; there is no automatic merge. Requires `scenario-room.derive`, with the same persona and governance rules as `createScenarioRoom`.",
+        "description": "Derive the next immutable revision of a Scenario Room from its head revision `parent_revision`. A complete new descriptor; there is no automatic merge, except that the room's own `resident_key_backup` is kept when it is left out. Requires `scenario-room.derive`, with the same persona and governance rules as `createScenarioRoom`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RoomId"
@@ -7589,6 +7589,10 @@
           },
           "privacy_export_ref": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "resident_key_backup": {
+            "const": "none",
+            "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out when the room is created, the room asks for nothing. The choice is fixed then: a derived revision may repeat it, or leave it out and keep the room's own value, and one that names `none` for a room that did not set it is `400 invalid-request`."
           }
         }
       },
@@ -7609,7 +7613,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:derive-scenario-room-revision-request",
         "type": "object",
         "additionalProperties": false,
-        "description": "A complete new descriptor derived from `parent_revision`; there is no automatic merge.",
+        "description": "A complete new descriptor derived from `parent_revision`; there is no automatic merge, except that the room's own `resident_key_backup` is kept when it is left out.",
         "required": [
           "parent_revision",
           "descriptor"
@@ -7791,6 +7795,10 @@
           },
           "privacy_export_ref": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "resident_key_backup": {
+            "const": "none",
+            "description": "Present only for a room that asked for no backup of its resident keys, and then in every revision."
           },
           "correlation_id": {
             "type": "string",

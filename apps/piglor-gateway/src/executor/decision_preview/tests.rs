@@ -140,6 +140,7 @@ fn room(
         initial_conditions: Vec::new(),
         governance_ref: governance,
         privacy_export_ref: consent,
+        resident_key_backup: None,
     };
     room_made_by(host, input, crate::scenario_room::room_catalogue(), maker)
 }
