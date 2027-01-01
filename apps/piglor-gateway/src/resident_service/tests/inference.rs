@@ -1076,10 +1076,9 @@ async fn a_foreign_copy_closes_while_serving() -> TestResult {
     let service = Service::switched_on()?;
     let stopped = {
         let serving = serve_beside(&host, service.places())?;
-        let gateway = &serving.gateway;
         eventually!(
             "the start never finished",
-            gateway.provenance_keys().is_ok()
+            serving.gateway.provenance_keys().is_ok()
         );
         service.play(Box::new(|request, _| {
             if is_sync(request) {
@@ -1092,16 +1091,26 @@ async fn a_foreign_copy_closes_while_serving() -> TestResult {
             }
         }));
         let closed = Err(Closed::Refused(ResidentStartRefusalV1::CopyNotOurs));
-        eventually!("the rooms stayed open", gateway.provenance_keys() == closed);
+        eventually!(
+            "the rooms stayed open",
+            serving.gateway.provenance_keys() == closed
+        );
         assert_eq!(
-            gateway.room_provenance_key(room(1), false).await,
+            serving.gateway.room_provenance_key(room(1), false).await,
             Err(NoProvenanceKeyV1)
         );
         assert_eq!(service.count(is_reserve), 0);
 
         service.play(serve_all());
-        eventually!("the rooms stayed closed", gateway.provenance_keys().is_ok());
-        assert!(gateway.room_provenance_key(room(1), false).await.is_ok());
+        eventually!(
+            "the rooms stayed closed",
+            serving.gateway.provenance_keys().is_ok()
+        );
+        assert!(serving
+            .gateway
+            .room_provenance_key(room(1), false)
+            .await
+            .is_ok());
         // One connection served all of this.
         assert_eq!(service.count(is_start), 1);
         serving.stop().await
