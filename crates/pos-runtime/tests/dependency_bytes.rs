@@ -286,20 +286,31 @@ fn print_tables(label: &str, kind: &str, tables: &Tables) {
     }
 }
 
-/// Checkpoint the WAL, then report the file and every table and index.
-fn sample(label: &str, path: &Path, side: &Connection, tick: u64) {
-    let (busy, log, moved): (i64, i64, i64) = ok(side.query_row(
+/// Copy the database and its WAL while the store is idle, checkpoint the copy,
+/// then report the file and every table and index.
+///
+/// The live file is never checkpointed by another connection: the store takes
+/// that for an outside writer and refuses the next Tick.
+fn sample(label: &str, path: &Path, tick: u64) {
+    let copy_directory = ok(tempfile::tempdir());
+    let copy = copy_directory.path().join("town.db");
+    ok(std::fs::copy(path, &copy));
+    let wal_bytes = ok(std::fs::copy(
+        path.with_extension("db-wal"),
+        copy.with_extension("db-wal"),
+    ));
+    let conn = ok(Connection::open(&copy));
+    let (busy, log, moved): (i64, i64, i64) = ok(conn.query_row(
         "PRAGMA wal_checkpoint(TRUNCATE)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ));
     assert_eq!(busy, 0, "checkpoint was blocked");
-    let file = ok(std::fs::metadata(path)).len();
-    let wal = std::fs::metadata(path.with_extension("db-wal")).map_or(0, |found| found.len());
-    let free = number(side, "PRAGMA freelist_count");
-    let page = number(side, "PRAGMA page_size");
-    println!("M|{label}|SAMPLE|{tick}|file={file}|wal={wal}|free_pages={free}|page={page}|checkpoint={log}/{moved}");
-    for (name, bytes, _, _) in dbstat(side) {
+    let file = ok(std::fs::metadata(&copy)).len();
+    let free = number(&conn, "PRAGMA freelist_count");
+    let page = number(&conn, "PRAGMA page_size");
+    println!("M|{label}|SAMPLE|{tick}|file={file}|live_wal={wal_bytes}|free_pages={free}|page={page}|checkpoint={busy}/{log}/{moved}");
+    for (name, bytes, _, _) in dbstat(&conn) {
         println!("M|{label}|S|{tick}|{name}|{bytes}");
     }
 }
@@ -528,16 +539,16 @@ fn measure_1792() {
                 "M|{label}|ROLLOVER|tick={tick}|seconds={}",
                 started.elapsed().as_secs()
             );
-            sample(&label, &path, &side, tick);
+            sample(&label, &path, tick);
         } else if tick == 20 || tick % interval == 0 || tick == stop_at {
-            sample(&label, &path, &side, tick);
+            sample(&label, &path, tick);
             println!(
                 "M|{label}|ELAPSED|tick={tick}|seconds={}",
                 started.elapsed().as_secs()
             );
         }
     }
-    sample(&label, &path, &side, tick);
+    sample(&label, &path, tick);
     totals(&label, &side);
     drop(store);
     compaction(&label, directory.path(), &side);
