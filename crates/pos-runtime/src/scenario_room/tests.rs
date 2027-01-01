@@ -103,6 +103,7 @@ fn input() -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
         }],
         governance_ref: entity_id("01JC0GATEWAYW90G0VERN00001")?,
         privacy_export_ref: entity_id("01JC0GATEWAYW90PR1VACY0001")?,
+        resident_key_backup: None,
     })
 }
 
@@ -875,4 +876,104 @@ fn a_foreign_factory_is_not_the_reviewed_host_catalogue_entry() {
         refused.err().map(|error| error.to_string()),
         Some(RuntimeError::from(crate::OutputAdmissionErrorV1::PluginMismatch).to_string())
     );
+}
+
+/// The golden input of a room that declines the key backup.
+fn declined_input() -> Result<ScenarioRoomInputV1, ulid::DecodeError> {
+    let mut declined = input()?;
+    declined.resident_key_backup = Some(RoomKeyBackupV1::Declined);
+    Ok(declined)
+}
+
+#[test]
+fn a_stored_room_without_the_key_backup_member_keeps_its_bytes() -> TestResult {
+    // The golden payload was encoded before the member existed.
+    let stored = ScenarioRoomDescriptorV1::from_payload(GOLDEN_PAYLOAD.as_bytes())?;
+    assert_eq!(stored.input().resident_key_backup, None);
+    assert_eq!(std::str::from_utf8(stored.payload())?, GOLDEN_PAYLOAD);
+    assert_eq!(
+        stored.descriptor_hash(),
+        digest("12936318b503514ccaa4078d8f292f2adc59d1eeef43c095e54b4e9a5194ef75")?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_room_that_declines_the_key_backup_records_it() -> TestResult {
+    let hash = "1b1406fc7ba2225487125c596fb484d824067c803ed5288167dd56292d041755";
+    let expected = GOLDEN_PAYLOAD
+        .replace(
+            "12936318b503514ccaa4078d8f292f2adc59d1eeef43c095e54b4e9a5194ef75",
+            hash,
+        )
+        .replace(
+            r#""revision":1,"#,
+            r#""resident_key_backup":"none","revision":1,"#,
+        );
+    let declined = ScenarioRoomDescriptorV1::admit_first(
+        room_id()?,
+        correlation()?,
+        declined_input()?,
+        &catalogue(),
+    )?;
+    assert_eq!(std::str::from_utf8(declined.payload())?, expected);
+    assert_eq!(declined.descriptor_hash(), digest(hash)?);
+    assert_eq!(
+        ScenarioRoomDescriptorV1::from_payload(expected.as_bytes())?,
+        declined
+    );
+    for value in [r#""sealed""#, r#""None""#, "null", r#"{"none":null}"#] {
+        let tampered = expected.replace(
+            r#""resident_key_backup":"none""#,
+            &format!(r#""resident_key_backup":{value}"#),
+        );
+        assert_eq!(
+            ScenarioRoomDescriptorV1::from_payload(tampered.as_bytes()),
+            Err(ScenarioRoomErrorV1::CorruptPayload),
+            "{value}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_derived_revision_keeps_the_rooms_key_backup_choice() -> TestResult {
+    let declined = admit(declined_input()?)?;
+    let repeated = declined.admit_next(declined_input()?, &catalogue())?;
+    assert_eq!(
+        repeated.input().resident_key_backup,
+        Some(RoomKeyBackupV1::Declined)
+    );
+    // Leaving the member out copies the room's value, so it is the same revision.
+    assert_eq!(declined.admit_next(input()?, &catalogue())?, repeated);
+    let backed_up = admit(input()?)?;
+    assert_eq!(
+        backed_up
+            .admit_next(input()?, &catalogue())?
+            .input()
+            .resident_key_backup,
+        None
+    );
+    assert_eq!(
+        backed_up.admit_next(declined_input()?, &catalogue()).err(),
+        Some(invalid(ScenarioRoomFieldV1::ResidentKeyBackup))
+    );
+    Ok(())
+}
+
+#[test]
+fn only_none_names_a_key_backup_choice() {
+    assert_eq!(RoomKeyBackupV1::from_member(None), Ok(None));
+    assert_eq!(
+        RoomKeyBackupV1::from_member(Some("none")),
+        Ok(Some(RoomKeyBackupV1::Declined))
+    );
+    for value in ["", "None", "sealed"] {
+        assert_eq!(
+            RoomKeyBackupV1::from_member(Some(value)),
+            Err(invalid(ScenarioRoomFieldV1::ResidentKeyBackup)),
+            "{value}"
+        );
+    }
+    assert_eq!(RoomKeyBackupV1::Declined.as_str(), "none");
 }

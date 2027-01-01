@@ -1824,6 +1824,7 @@ fn room(registry: &PluginRegistry) -> TestResult<ScenarioRoomDescriptorV1> {
         initial_conditions: Vec::new(),
         governance_ref: entity(),
         privacy_export_ref: entity(),
+        resident_key_backup: None,
     };
     Ok(ScenarioRoomDescriptorV1::admit_first(
         entity(),

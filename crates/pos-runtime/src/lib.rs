@@ -156,12 +156,13 @@ pub use reviewed_policy::{
     MAX_PLUGIN_IMPLEMENTATION_ARTIFACT_BYTES_V1,
 };
 pub use scenario_room::{
-    RoomCorrelationIdV1, RoomInitialConditionV1, RoomParticipantKindV1, RoomParticipantV1,
-    RoomPluginEvidenceV1, RoomPluginRefV1, RoomPluginTrustV1, RoomRuleV1, ScenarioRoomCatalogueV1,
-    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomFieldV1, ScenarioRoomInputV1,
-    ScenarioRoomLimitV1, MAX_ROOM_DESCRIPTOR_BYTES_V1, MAX_ROOM_INITIAL_CONDITIONS_V1,
-    MAX_ROOM_PARTICIPANTS_V1, MAX_ROOM_PLUGINS_V1, MAX_ROOM_RULES_V1, MAX_ROOM_SAFE_INTEGER_V1,
-    MAX_ROOM_TICKS_V1, SCENARIO_ROOM_SCHEMA_VERSION_V1,
+    RoomCorrelationIdV1, RoomInitialConditionV1, RoomKeyBackupV1, RoomParticipantKindV1,
+    RoomParticipantV1, RoomPluginEvidenceV1, RoomPluginRefV1, RoomPluginTrustV1, RoomRuleV1,
+    ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomFieldV1,
+    ScenarioRoomInputV1, ScenarioRoomLimitV1, MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    MAX_ROOM_INITIAL_CONDITIONS_V1, MAX_ROOM_PARTICIPANTS_V1, MAX_ROOM_PLUGINS_V1,
+    MAX_ROOM_RULES_V1, MAX_ROOM_SAFE_INTEGER_V1, MAX_ROOM_TICKS_V1,
+    SCENARIO_ROOM_SCHEMA_VERSION_V1,
 };
 #[cfg(feature = "local-admission-host")]
 pub use scheduled_admission_host::LocalScheduledAdmissionHostV1;
