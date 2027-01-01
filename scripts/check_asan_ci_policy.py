@@ -14,6 +14,7 @@ from ci_stage_policy import (
     ASAN_IF,
     ASAN_NEEDS,
     PREFLIGHT_STAGE_NEEDS,
+    SafeLoader,
     ci_gate_requires,
 )
 
@@ -478,7 +479,7 @@ def check_workflow(
     check_serial_linker(ROOT / "scripts" / "asan" / "serial-link.sh")
     check_repository_nextest_configuration(workspace_root or ROOT)
     with workflow_path.open(encoding="utf-8") as stream:
-        workflow = yaml.safe_load(stream)
+        workflow = yaml.load(stream, Loader=SafeLoader)
 
     require(isinstance(workflow, dict), "workflow root must be a mapping")
     require("defaults" not in workflow, "workflow-level shell defaults are not allowed")
