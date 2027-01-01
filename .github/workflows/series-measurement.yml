@@ -19,15 +19,15 @@ jobs:
       matrix:
         include:
           - group: drop-and-revisions
-            cases: "drop:1024:0 drop:262144:0 drop:1024:1 revisions:100:0 revisions:65300:0"
+            cases: drop:1024:0 drop:262144:0 drop:1024:1 revisions:100:0 revisions:65300:0
           - group: pin
-            cases: "pin::0"
+            cases: pin::0
           - group: full
-            cases: "full::0"
+            cases: full::0
           - group: full-records
-            cases: "full::1"
+            cases: full::1
           - group: claims
-            cases: "claims::0"
+            cases: claims::0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

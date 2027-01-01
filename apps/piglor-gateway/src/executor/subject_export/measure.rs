@@ -655,13 +655,7 @@ fn pin_case(stats: &mut Stats) {
         let mut firsts = Vec::new();
         for run in 0..RUNS {
             let request = fresh_export_commit(bench.actor, &format!("{name}{run}"), include);
-            firsts.push(commit(
-                &mut bench.host,
-                &request,
-                false,
-                stats,
-                &first_item,
-            ));
+            firsts.push(commit(&mut bench.host, &request, false, stats, &first_item));
         }
         for (run, first) in firsts.iter().enumerate() {
             let request = follow_on(
