@@ -131,7 +131,8 @@ each one:
     my-export/volume-0002/ ...
 
 You may give the id of any volume. If it stops (busy Gateway, lost connection, full disk), run the
-**same command again**: it goes on (see below). It waits and tries again by itself
+**same command again**: it goes on (see below). After a full disk, free some space first; running
+it too early does no harm. It waits and tries again by itself
 when the Gateway is busy or slow (`429`, `503`, `504`). Until every volume is there the series is
 **incomplete** and the command does not exit 0. Do not revoke the consent before it has finished:
 members cannot be read afterwards. The volumes are not one moment in time; data added while you
@@ -166,6 +167,9 @@ writes the layout the contract gives for a saved export, readable only by you:
     my-export/signature.json        the manifest's signature (only if the export is signed)
     my-export/members/0.cbor        member 0, the manifest
     my-export/members/<index>.cbor  every other member; the last may hold the replay records
+
+If writing fails (a full disk), what was written is removed again, so the same command can be
+repeated. A run that is killed or loses power can leave files behind: then use a new directory.
 
 The directory must be new, or empty, yours and closed to others (`chmod 700`); a symbolic link is
 refused. Nothing is written unless **every** member matches its digest (member 0 the manifest's).
