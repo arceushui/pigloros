@@ -67,6 +67,7 @@ impl ExponentialTable {
         Self { roots }
     }
 
+    /// `T[index mod 4096]`: only the low 12 bits of `index` choose the roots.
     fn entry(&self, index: u64) -> u32 {
         let power = self
             .roots
@@ -97,7 +98,7 @@ fn fixed_point(score: f32) -> Result<i64, AgentDecisionError> {
     }
     let bits = score.to_bits();
     let field = (bits >> 23) & 0xff;
-    let mantissa = u64::from(bits & 0x007f_ffff) | (u64::from(field != 0) << 23);
+    let mantissa = u64::from(bits & 0x007f_ffff) + (u64::from(field != 0) << 23);
     let exponent = field.max(1);
     let magnitude = if exponent >= 126 {
         mantissa << (exponent - 126).min(40)
@@ -147,7 +148,7 @@ fn raw_weights(fixed: &[i64], order: &[usize], decoding: DecodingParametersV1) -
             .unwrap_or(0);
         let steps = tempered.unsigned_abs() * TABLE_ENTRIES / LN2_Q24;
         let shift = (steps / TABLE_ENTRIES).min(63);
-        raw[index] = u64::from(table.entry(steps % TABLE_ENTRIES)) >> shift;
+        raw[index] = u64::from(table.entry(steps)) >> shift;
     }
     raw
 }
