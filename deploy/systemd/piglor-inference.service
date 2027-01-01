@@ -1,6 +1,8 @@
 # Needs the system users pigloros-inference and pigloros.
 [Unit]
 Description=Piglor inference service, which holds the provenance keys
+# A path that does not exist yet is not hidden, so start after its daemon.
+After=nscd.service docker.service containerd.service crio.service k3s.service
 
 [Service]
 Type=exec

@@ -826,6 +826,15 @@ fn a_key_file_that_a_failed_write_closed_ends_the_connection() -> TestResult {
         time: TIME,
     })?;
     client.closed();
+    host.require_status(CLOSED)?;
+
+    let host = Host::switched_on()?;
+    host.serve()?;
+    let mut client = host.connect()?;
+    let (file, _) = client.start()?;
+    host.break_key_file()?;
+    client.send(&Request::Begin(plan(&file)))?;
+    client.closed();
     host.require_status(CLOSED)
 }
 

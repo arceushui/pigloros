@@ -57,6 +57,10 @@ mod tests {
         }
         let hidden = starting_with(GATEWAY, "InaccessiblePaths");
         assert_eq!(starting_with(UNIT, "InaccessiblePaths"), hidden);
+        // A path that does not exist yet is not hidden.
+        let daemons =
+            "After=nscd.service docker.service containerd.service crio.service k3s.service";
+        assert_eq!(starting_with(UNIT, "After"), [daemons]);
         // A user namespace would hide the peer's user from the service.
         assert!(starting_with(UNIT, "PrivateUsers").is_empty());
     }

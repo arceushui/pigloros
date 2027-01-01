@@ -154,7 +154,7 @@ fn a_service_that_cannot_start_says_why() -> TestResult {
     let open = private(0o755)?;
     let open_credentials = InferenceHostV1 {
         credential_directory: Some(open.path().to_path_buf()),
-        ..host.clone()
+        ..host
     };
     assert!(refused(&["serve"], &open_credentials).contains("pigloros.provenance-keys is refused"));
 

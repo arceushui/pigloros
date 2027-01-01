@@ -43,7 +43,8 @@ impl PlaceJobsV1 {
         self.out.strong_count() > 0
     }
 
-    /// Sends a job off. It counts as ended before `tell` has its answer.
+    /// Sends a job off. It counts as ended only after `tell` has passed its answer on, so
+    /// no second job starts while the answer waits.
     pub(crate) fn send_off<T: 'static>(
         &mut self,
         job: impl FnOnce() -> T + Send + 'static,
@@ -53,8 +54,8 @@ impl PlaceJobsV1 {
         self.out = Arc::downgrade(&token);
         (self.run)(Box::new(move || {
             let answer = job();
-            drop(token);
             tell(answer);
+            drop(token);
         }));
     }
 }
