@@ -515,3 +515,148 @@ fn a_history_holds_only_what_a_resident_did_or_heard() {
     let history = ResidentHistoryV1::try_new(r(), &[fact]).test_ok();
     assert_eq!(history.acts(), []);
 }
+
+/// The provisional range of the delay between a request and its commit.
+const DELAYS: [u64; 4] = [1, 2, 4, 8];
+
+fn delayed(distance: u64) -> ResidentRoomV1 {
+    let mut room = pair();
+    room.rules.commit_distance = distance;
+    room
+}
+
+fn lists(offered: &[String], kind: &str) -> bool {
+    offered.iter().any(|entry| entry.starts_with(kind))
+}
+
+#[test]
+fn an_offer_and_a_question_are_both_answered_at_every_delay() {
+    for d in DELAYS {
+        let room = delayed(d);
+        let offer = act(1, b(), a(), Offer, Some(1), None);
+        let ask = act(2, b(), a(), Ask, Some(1), None);
+        // Answered at once, or at the last Tick the question is listed.
+        for chosen in [3, 6] {
+            let both = [offer, ask];
+            assert!(offers(&room, &both, a(), b(), chosen).contains(&"accept@2".to_owned()));
+            let c = chosen + d;
+            let first = act(c, a(), b(), Accept, Some(1), Some(2));
+            assert_eq!(check(&room, &both, first), Ok(()), "{d}");
+            let acts = [offer, ask, first];
+            for (tick, listed) in [(c + 1, true), (c + 4, true), (c + 5, false)] {
+                let offered = offers(&room, &acts, a(), b(), tick);
+                assert_eq!(
+                    offered.contains(&"accept@1".to_owned()),
+                    listed,
+                    "{d} {tick}"
+                );
+            }
+            let second = act(c + 1 + d, a(), b(), Accept, Some(1), Some(1));
+            assert_eq!(check(&room, &acts, second), Ok(()), "{d}");
+        }
+    }
+}
+
+#[test]
+fn a_question_is_asked_again_only_after_the_window_and_the_delay() {
+    let ask = "ask".to_owned();
+    for d in DELAYS {
+        let room = delayed(d);
+        let asked = act(1, a(), b(), Ask, Some(1), None);
+        let unanswered = [asked];
+        assert!(!offers(&room, &unanswered, a(), b(), 5 + d).contains(&ask));
+        assert!(offers(&room, &unanswered, a(), b(), 6 + d).contains(&ask));
+        let no = 2 + d;
+        let refused = [asked, act(no, b(), a(), Refuse, Some(1), Some(1))];
+        assert!(!offers(&room, &refused, a(), b(), no + 4 + d).contains(&ask));
+        assert!(offers(&room, &refused, a(), b(), no + 5 + d).contains(&ask));
+    }
+}
+
+#[test]
+fn a_yes_and_a_goodbye_of_one_tick_both_commit_at_every_delay() {
+    for d in DELAYS {
+        let room = delayed(d);
+        let ask = act(1, b(), a(), Ask, Some(1), None);
+        let yes = act(2 + d, a(), b(), Accept, Some(1), Some(1));
+        let bye = act(2 + d, b(), a(), Leave, None, None);
+        assert_eq!(check(&room, &[ask, bye], yes), Ok(()), "{d}");
+        assert_eq!(check(&room, &[ask, yes], bye), Ok(()), "{d}");
+    }
+}
+
+#[test]
+fn one_goodbye_is_returned_once_at_every_delay() {
+    let named = "leave@5".to_owned();
+    for d in DELAYS {
+        let room = delayed(d);
+        let bye = act(5, a(), b(), Leave, None, None);
+        for (tick, listed) in [(6, true), (9, true), (10, false)] {
+            let offered = offers(&room, &[bye], b(), a(), tick);
+            assert_eq!(offered.contains(&named), listed, "{d} {tick}");
+        }
+        for chosen in [6, 9] {
+            let back = act(chosen + d, b(), a(), Leave, None, Some(5));
+            assert_eq!(check(&room, &[bye], back), Ok(()), "{d}");
+            let acts = [bye, back];
+            let next = chosen + d + 1;
+            let again = act(next, b(), a(), Leave, None, Some(5));
+            assert_eq!(check(&room, &acts, again), CLOSED, "{d}");
+            assert_eq!(offers(&room, &acts, b(), a(), next), Vec::<String>::new());
+            assert!(!lists(&offers(&room, &acts, a(), b(), next), "leave"));
+        }
+        let together = [bye, act(5, b(), a(), Leave, None, None)];
+        assert_eq!(offers(&room, &together, a(), b(), 6), Vec::<String>::new());
+        assert_eq!(offers(&room, &together, b(), a(), 6), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn replies_name_what_they_answer_at_every_delay() {
+    for d in DELAYS {
+        let mut room = delayed(d);
+        let asks = [
+            act(1, b(), a(), Ask, Some(1), None),
+            act(3, b(), a(), Ask, Some(1), None),
+        ];
+        let yes = act(4 + d, a(), b(), Accept, Some(1), Some(3));
+        let answered = [asks[0], asks[1], yes];
+        assert!(!lists(&offers(&room, &answered, a(), b(), 5 + d), "accept"));
+        let older = act(5 + d, a(), b(), Accept, Some(1), Some(1));
+        assert_eq!(check(&room, &answered, older), CLOSED, "{d}");
+        let late = [
+            act(1, b(), a(), Offer, Some(1), None),
+            act(6, b(), a(), Ask, Some(1), None),
+            act(7 + d, a(), b(), Accept, Some(1), Some(6)),
+        ];
+        assert!(!lists(&offers(&room, &late, a(), b(), 8 + d), "accept"));
+        // At the cap, a greeting is still returned.
+        room.rules.target_acts_max = 0;
+        let greeting = [act(1, a(), b(), Greet, None, None)];
+        assert_eq!(offers(&room, &greeting, b(), a(), 2), ["greet@1"]);
+    }
+}
+
+#[test]
+fn greetings_and_holding_back_follow_what_was_heard_at_every_delay() {
+    for d in DELAYS {
+        let room = delayed(d);
+        let bye = act(5, a(), b(), Leave, None, None);
+        let unheard = [bye, act(5 + d, b(), a(), Greet, None, None)];
+        let only = format!("greet@{}", 5 + d);
+        assert_eq!(offers(&room, &unheard, a(), b(), 6 + d), [only]);
+        let again = [bye, act(6 + d, a(), b(), Greet, None, None)];
+        assert!(!offers(&room, &again, b(), a(), 7 + d).contains(&"leave@5".to_owned()));
+        let greeting = act(1, a(), b(), Greet, None, None);
+        for apart in [0, d] {
+            let crossed = [greeting, act(1 + apart, b(), a(), Greet, None, None)];
+            assert!(!lists(&offers(&room, &crossed, a(), b(), 2 + d), "greet@"));
+            assert!(!lists(&offers(&room, &crossed, b(), a(), 2 + d), "greet@"));
+            let back = act(2 + 2 * d, a(), b(), Greet, None, Some(1 + apart));
+            assert_eq!(check(&room, &crossed, back), CLOSED, "{d} {apart}");
+        }
+        assert!(offers(&room, &[greeting], b(), a(), 2).contains(&"greet@1".to_owned()));
+        let returned = act(2 + d, b(), a(), Greet, None, Some(1));
+        assert_eq!(check(&room, &[greeting], returned), Ok(()), "{d}");
+    }
+}
