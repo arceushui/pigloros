@@ -60,6 +60,7 @@ fn room_of(values: [u64; 8]) -> ResidentRoomV1 {
     rules.memory_max_entries = usize::try_from(memory).test_ok();
     rules.relationships_max = usize::try_from(relationships).test_ok();
     let mut room = room(rules);
+    room.targets = RESIDENTS.map(id).into();
     room.memory_rules = memory_rules();
     room.goal_rules = goal_rules();
     room
