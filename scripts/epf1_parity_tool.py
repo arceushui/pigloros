@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -69,10 +70,16 @@ PROFILE = tuple(
 PER_ROW = PROFILE[2:]
 
 
+@functools.cache
+def content_digest(content: bytes) -> str:
+    """The BLAKE3 of a file's content, which is slow to compute here."""
+    return blake3(content).hex()
+
+
 def suite_digests() -> dict:
     """The BLAKE3 of every file of the program, by part and path."""
     return {
-        part: {path: blake3((ROOT / path).read_bytes()).hex() for path in paths}
+        part: {path: content_digest((ROOT / path).read_bytes()) for path in paths}
         for part, paths in SUITE.items()
     }
 

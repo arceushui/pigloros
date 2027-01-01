@@ -27,6 +27,13 @@ import json
 import os
 import subprocess
 
+import yaml
+
+# The libyaml parser gives the same data many times faster; a PyYAML built
+# without it, as some local systems have, uses the Python one.
+SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+SafeDumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 RUST_SCOPE = "needs.ci_change_scope.outputs.rust"
 IN_RUST_SCOPE = f"({RUST_SCOPE} == 'true' || github.event_name != 'pull_request')"
 TESTED_SCOPE = "needs.ci_change_scope.outputs.tested"

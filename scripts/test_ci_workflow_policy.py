@@ -3113,6 +3113,17 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ):
                 assert_ci_gate_contract(mutated)
 
+    def test_the_fast_parser_reads_every_workflow_as_the_python_one_does(self) -> None:
+        paths = sorted((ROOT / ".github").rglob("*.yml"))
+        self.assertIn(CI_WORKFLOW_PATH, paths)
+        for path in paths:
+            with self.subTest(path=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(
+                    yaml.load(text, Loader=stages.SafeLoader),
+                    yaml.load(text, Loader=yaml.SafeLoader),
+                )
+
     def test_ci_gate_accepts_only_the_expected_result_of_each_job(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
         needs = jobs["ci-gate"]["needs"]
