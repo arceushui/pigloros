@@ -169,7 +169,7 @@ fn every_range_of_a_fork_is_that_part_of_the_whole_timeline() -> TestResult {
 fn a_ranged_read_does_not_fail_for_a_corrupt_row_outside_it() -> TestResult {
     // A blob `seq` sorts after every number, so only a read without an upper
     // bound reaches it.
-    for corruption in ["schema_version = 2", "seq = x'01'"] {
+    for corruption in ["entity_id = x'0102'", "seq = x'01'"] {
         let mut store = new_store();
         let root = store.create_timeline("root")?.id();
         let entity = EntityId::new();
