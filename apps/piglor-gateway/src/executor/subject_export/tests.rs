@@ -2276,9 +2276,13 @@ fn sqlite_host(directory: &tempfile::TempDir) -> (ErasureExecutionHostV1, String
 }
 
 /// A binding port whose calls fail with one error, as a store that cannot
-/// read its binding tables answers.
+/// read its binding tables answers, and whose epoch lookups may answer.
 struct ScriptedBindingV1 {
     error: GatewayModeBindingErrorV1,
+    /// What a lookup of a range answers; `None` fails it.
+    range: Option<BTreeSet<NonZeroU64>>,
+    /// What a lookup of one commit answers.
+    commit: Result<Option<NonZeroU64>, GatewayModeBindingErrorV1>,
 }
 
 impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
@@ -2327,7 +2331,7 @@ impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
         _timeline: TimelineId,
         _local_seq: Seq,
     ) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1> {
-        Err(self.error)
+        self.commit
     }
 
     fn load_commit_epochs(
@@ -2336,7 +2340,7 @@ impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
         _first: Seq,
         _last: Seq,
     ) -> Result<BTreeSet<NonZeroU64>, GatewayModeBindingErrorV1> {
-        Err(self.error)
+        self.range.clone().ok_or(self.error)
     }
 }
 
@@ -2353,7 +2357,11 @@ fn a_failing_binding_port_is_a_store_failure() {
         ),
         (GatewayModeBindingErrorV1::Unavailable, UNAVAILABLE_BINDING),
     ] {
-        let port = ScriptedBindingV1 { error };
+        let port = ScriptedBindingV1 {
+            error,
+            range: None,
+            commit: Err(error),
+        };
         let mut epochs = BTreeSet::new();
         let lookup = volume::export_epoch_fit(&port, timeline, (1, 1), (&mut epochs, 64));
         assert_eq!(lookup, Err(ExportBuildErrorV1::Binding(error)));
@@ -2365,6 +2373,30 @@ fn a_failing_binding_port_is_a_store_failure() {
             refusal_text(export_claim_binding(&port, Seq::from_u64(1), [0; 32])),
         ];
         assert_eq!(answers, [expected; 3]);
+    }
+}
+
+/// A range that holds more epochs than fit is counted commit by commit: a
+/// commit without an epoch fits, and a lookup that fails is a binding
+/// failure.
+#[test]
+fn a_range_past_the_epoch_bound_is_counted_commit_by_commit() {
+    let timeline = TimelineId::new();
+    let error = GatewayModeBindingErrorV1::Unavailable;
+    let two: BTreeSet<NonZeroU64> = [1, 2].into_iter().filter_map(NonZeroU64::new).collect();
+    for (commit, expected, claimed) in [
+        (Ok(None), Ok(3), 0),
+        (Ok(Some(NonZeroU64::MIN)), Ok(3), 1),
+        (Err(error), Err(ExportBuildErrorV1::Binding(error)), 0),
+    ] {
+        let port = ScriptedBindingV1 {
+            error,
+            range: Some(two.clone()),
+            commit,
+        };
+        let mut epochs = BTreeSet::new();
+        let kept = volume::export_epoch_fit(&port, timeline, (1, 3), (&mut epochs, 1));
+        assert_eq!((kept, epochs.len()), (expected, claimed));
     }
 }
 
@@ -2763,7 +2795,7 @@ pub(super) fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecut
     reopened_export_host(directory)
 }
 
-fn export_store_path(directory: &tempfile::TempDir) -> String {
+pub(super) fn export_store_path(directory: &tempfile::TempDir) -> String {
     directory
         .path()
         .join("signed.db")

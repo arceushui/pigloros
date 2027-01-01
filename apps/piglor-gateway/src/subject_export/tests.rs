@@ -1217,3 +1217,38 @@ async fn an_abandoned_member_read_sends_nothing() {
     gateway.shutdown().await.must();
     drop(gateway);
 }
+
+/// Poll `future` once, and answer whether it is still pending.
+#[cfg(target_os = "linux")]
+fn pending_after_one_poll<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    std::future::Future::poll(future, &mut context).is_pending()
+}
+
+/// A request whose claim another request of its key commits between its
+/// lookup and its pin step answers that claim.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_claim_committed_between_the_lookup_and_the_pin_step_is_answered() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let first = consented(&gateway).await;
+    let second = consented(&gateway).await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    // The store worker waits, so the claim lookup of the second request is
+    // queued ahead of every command of the first.
+    let mut holding = Box::pin(gateway.store.run_on_host(move |_| held.recv().must()));
+    assert!(pending_after_one_poll(holding.as_mut()));
+    let mut waiting = Box::pin(gateway.admit_subject_export(second, "k-1", EVENTS, None));
+    assert!(pending_after_one_poll(waiting.as_mut()));
+    release.send(()).must();
+    let kept = gateway
+        .admit_subject_export(first, "k-1", EVENTS, None)
+        .await;
+    let kept = admitted_export(kept).must();
+    assert_eq!(admitted_export(waiting.await).must(), kept);
+    holding.await.must();
+    gateway.shutdown().await.must();
+    drop(gateway);
+}

@@ -487,6 +487,14 @@ fn an_inconsistent_manifest_fails() -> TestResult {
         saved.edit_row(row, field, value)?;
         assert_eq!(saved.check()?, Err(Failure::Manifest), "row {row} {field}");
     }
+    // A revision whose ID is not one, listed under the `ref` of that key.
+    let source_key = Value::Array(vec![uint(1), Value::Bytes(vec![1; 15]), uint(1)]);
+    let reference = member_ref(2, &source_key)?;
+    let mut saved = Saved::load()?;
+    saved
+        .edit_row(3, 1, source_key)?
+        .edit_row(3, 2, reference)?;
+    assert_eq!(saved.check()?, Err(Failure::Manifest), "revision ID");
     Ok(())
 }
 
@@ -521,15 +529,21 @@ fn the_replay_records_row_is_the_last_and_names_this_export() -> TestResult {
     Ok(())
 }
 
+/// The `ref` of the row of `class` whose source key is `source_key`.
+fn member_ref(class: u64, source_key: &Value) -> TestResult<Value> {
+    let listed = encode(&Value::Array(vec![uint(class), source_key.clone()]))?;
+    let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &listed);
+    Ok(Value::Bytes(reference.to_vec()))
+}
+
 /// A frozen Timeline row, with the `ref` of its Timeline.
 fn frozen_row(template: &Value, number: u128) -> TestResult<Value> {
     let source_key = Value::Array(vec![Value::Bytes(number.to_be_bytes().to_vec()), uint(1)]);
-    let listed = encode(&Value::Array(vec![uint(1), source_key.clone()]))?;
-    let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &listed);
+    let reference = member_ref(1, &source_key)?;
     let mut row = template.clone();
     let fields = items(&mut row)?;
     fields[1] = source_key;
-    fields[2] = Value::Bytes(reference.to_vec());
+    fields[2] = reference;
     Ok(row)
 }
 
@@ -575,6 +589,73 @@ fn a_member_that_differs_from_the_manifest_fails() -> TestResult {
     Ok(())
 }
 
+/// A part that is no canonical array, or has a row without a tag and a local
+/// sequence, is refused.
+#[test]
+fn a_part_that_cannot_be_read_fails() -> TestResult {
+    let part = Saved::load()?.member(1)?;
+    let with_row = |row: Vec<Value>| -> TestResult<Vec<u8>> {
+        let mut value = decode(&part)?;
+        items(&mut value)?[8] = Value::Array(vec![Value::Array(row)]);
+        encode(&value)
+    };
+    let bodies = [
+        ("not canonical", [part.as_slice(), &[0]].concat()),
+        ("not an array", encode(&uint(0))?),
+        ("tag", with_row(vec![Value::Text("kept".into())])?),
+        (
+            "local sequence",
+            with_row(vec![uint(1), Value::Text("one".into())])?,
+        ),
+    ];
+    for (name, bytes) in bodies {
+        let mut saved = Saved::load()?;
+        saved.relist(1, bytes)?;
+        assert_eq!(saved.check()?, Err(Failure::TimelinePart(1)), "{name}");
+    }
+    Ok(())
+}
+
+/// A later volume whose one part starts at the last local sequence: no row
+/// may follow it.
+#[test]
+fn a_part_whose_rows_pass_the_last_local_sequence_fails() -> TestResult {
+    let mut saved = Saved::load()?;
+    saved.members.truncate(2);
+    let mut part = decode(&saved.member(1)?)?;
+    let fields = items(&mut part)?;
+    fields[6] = uint(u64::MAX);
+    fields[7] = uint(u64::MAX);
+    // A withheld row at that sequence.
+    fields[8] = Value::Array(vec![Value::Array(vec![uint(1), uint(u64::MAX)])]);
+    let bytes = encode(&part)?;
+    let listed = digest(b"PiglorOS.GatewayExportMember.v1\0", &bytes);
+    let size = u64::try_from(bytes.len())?;
+    let id = Value::Bytes(ROOT.to_vec());
+    let source_key = Value::Array(vec![id.clone(), uint(u64::MAX)]);
+    let reference = member_ref(1, &source_key)?;
+    saved.members[1] = Some(bytes);
+    saved.edit_manifest(|manifest| {
+        manifest[7] = Value::Bytes(vec![0x52; 16]);
+        manifest[8] = uint(2);
+        manifest[9] = Value::Bytes(vec![0x52; 16]);
+        manifest[10] = Value::Array(vec![uint(1), id, uint(u64::MAX), uint(u64::MAX)]);
+        let rows = items(&mut manifest[13])?;
+        rows.truncate(1);
+        let row = items(&mut rows[0])?;
+        row[1] = source_key;
+        row[2] = reference;
+        row[6] = Value::Bytes(listed.to_vec());
+        row[7] = uint(size);
+        row[9] = Value::Null;
+        let claim = row[4].clone();
+        manifest[12] = claim;
+        Ok(())
+    })?;
+    assert_eq!(saved.check()?, Err(Failure::TimelinePart(1)));
+    Ok(())
+}
+
 #[test]
 fn members_are_read_up_to_their_bounds() -> TestResult {
     // A revision is in no record, so only the manifest binds its bytes.
@@ -617,7 +698,7 @@ fn entry(records: &mut [Value], at: usize) -> TestResult<&mut Vec<Value>> {
 #[test]
 fn replay_records_that_differ_from_the_manifest_fail() -> TestResult {
     type Edit = fn(&mut Vec<Value>) -> TestResult;
-    let edits: [(&str, Edit); 12] = [
+    let edits: [(&str, Edit); 13] = [
         ("magic", |records| {
             records[0] = Value::Text("EXP2".into());
             Ok(())
@@ -641,6 +722,10 @@ fn replay_records_that_differ_from_the_manifest_fail() -> TestResult {
         }),
         ("no shared inputs", |records| {
             records[3] = Value::Null;
+            Ok(())
+        }),
+        ("empty profile", |records| {
+            items(&mut records[3])?[0] = Value::Bytes(vec![0x80]);
             Ok(())
         }),
         ("licence", |records| {
@@ -1064,7 +1149,7 @@ fn a_series_command_needs_volumes_and_one_key_per_epoch() -> TestResult {
         &[series, volume, trusted, key, key][..],
     ] {
         let (code, text) = run(arguments)?;
-        assert_eq!(code, Some(2), "{arguments:?}");
+        assert_eq!(code, Some(2));
         assert!(text.starts_with("usage: "));
     }
     assert_eq!(run(&[series, volume, trusted, key])?.0, Some(0));

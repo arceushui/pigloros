@@ -1,6 +1,6 @@
 //! A large export made as parts of Timelines and volumes of a series.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pos_core::{EntityId, EventId, GatewayRevisionKindV1, Seq, TimelineId};
 use pos_runtime::{
@@ -11,12 +11,13 @@ use pos_runtime::{
 use ulid::Ulid;
 
 use super::tests::{
-    admit_export, append_export_event, export_admission_of, export_host, export_ok, exports_events,
-    fresh_export_commit, member_bytes_of, migrate_export_host, owned_root, pinned_export_timeline,
-    read_export_page, recorded_results_root, refusal_text, seed_records, sqlite_export_host,
-    stored_revision, MustV1, BOTH, EVENTS, REVISIONS_ONLY,
+    admit_export, append_export_event, export_admission_of, export_host, export_ok,
+    export_store_path, exports_events, fresh_export_commit, member_bytes_of, migrate_export_host,
+    owned_root, pinned_export_timeline, read_export_page, recorded_results_root, refusal_text,
+    seed_records, sqlite_export_host, stored_revision, MustV1, BOTH, EVENTS, REVISIONS_ONLY,
 };
 use super::*;
+use crate::executor::decision_preview::tests::erase;
 use crate::host_timelines::actor_results_root;
 
 /// The read bytes of an Event of one byte of payload: the payload, the type
@@ -398,6 +399,107 @@ fn the_epoch_bound_drops_a_later_timeline_and_cuts_a_first_one() {
     assert_eq!(epochs(&third), [2]);
 }
 
+/// A later Timeline is dropped after its epoch was read: the volume claims
+/// only the epochs of what it holds.
+#[test]
+fn the_epochs_of_a_dropped_timeline_are_not_claimed() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let a = root_at(&mut host, actor, 1, 1);
+    let b = root_at(&mut host, actor, 2, 0);
+    let mut host = migrate_export_host(host);
+    for byte in [1, 2] {
+        append_export_event(&mut host, b, actor, "note", vec![byte]);
+    }
+    let limits = ExportLimitsV1 {
+        read_bytes: 2 * ONE_EVENT,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, limits);
+    assert_eq!(first.claim.timelines, [pinned_export_timeline(a, 1, true)]);
+    assert_eq!(first.claim.series.next, Some(position(b, 1, None)));
+    assert_eq!(claimed_epochs(&first), [1]);
+}
+
+/// The head of a row list is part of its part: the 24th row makes it one byte
+/// longer, so a bound one byte short of 24 rows takes 23.
+#[test]
+fn the_head_of_the_row_list_counts_towards_a_part() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 24);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let whole = admitted(&mut host, &commit, ExportLimitsV1::SERVED);
+    let limits = ExportLimitsV1 {
+        part_bytes: parts(&mut host, actor, whole.export_id)[0].4 - 1,
+        ..ExportLimitsV1::SERVED
+    };
+    let commit = fresh_export_commit(actor, "k-2", EVENTS);
+    let cut = admitted(&mut host, &commit, limits);
+    assert_eq!(
+        rows(&parts(&mut host, actor, cut.export_id)),
+        [(root, 1, 24, 23), (root, 24, 24, 1)]
+    );
+}
+
+/// A claim's build does not know the row count of a part it starts, and
+/// hashes the part once it is written: the digest is the one of the bytes a
+/// read serves.
+#[test]
+fn a_split_part_of_a_claim_has_the_digest_of_the_bytes_a_read_serves() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 4);
+    let admission = export_admission_of(TWO_EVENT_PARTS);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let new = built(&mut host, &commit, &admission);
+    let claimed: Vec<_> = new
+        .build
+        .members()
+        .iter()
+        .map(|member| member.row.content.map(|content| content.digest))
+        .collect();
+    let now = Instant::now();
+    let export = export_ok(finish_new_export(&mut host, &commit, &admission, new, now)).must();
+    let served: Vec<_> = [1, 2]
+        .map(|index| member_bytes_of(&mut host, actor, export.export_id, index))
+        .into_iter()
+        .map(|read| Some(export_member_digest_v1(&export_ok(read).must())))
+        .collect();
+    assert_eq!(claimed, served);
+}
+
+/// The pin step lists at most one more item than a volume takes, so a cut
+/// that the Events fill pins no results root.
+#[test]
+fn a_full_cut_pins_no_results_root() {
+    let include = ExportIncludeV1 {
+        events: true,
+        revisions: false,
+        ensemble: true,
+    };
+    for (data_members, listed) in [(1, 2), (2, 3)] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        root_at(&mut host, actor, 1, 1);
+        root_at(&mut host, actor, 2, 1);
+        let results = recorded_results_root(&mut host, actor);
+        seed_records(&mut host, results);
+        let admission = export_admission_of(ExportLimitsV1 {
+            data_members,
+            ..ExportLimitsV1::SERVED
+        });
+        let commit = fresh_export_commit(actor, "k-1", include);
+        let pinned = pin_new_export(&mut host, &commit, &admission, Instant::now());
+        let items = match export_ok(pinned).must() {
+            ExportPinV1::Build(new) => new.build.items().len(),
+            ExportPinV1::Retried(_) => 0,
+        };
+        assert_eq!(items, listed);
+    }
+}
+
 /// A volume ends before a revision that does not fit; a first revision that
 /// does not fit is the internal-failure arm.
 #[test]
@@ -436,6 +538,51 @@ fn a_volume_ends_before_a_revision_that_does_not_fit() {
         refusal_text(admit_export(&mut host, &commit, &tiny)),
         "Internal"
     );
+}
+
+/// A volume that starts at a revision lists none of the earlier ones, and one
+/// that starts at the results root lists no revision.
+#[test]
+fn a_later_volume_lists_no_revision_before_its_start() {
+    let include = ExportIncludeV1 {
+        events: true,
+        revisions: true,
+        ensemble: true,
+    };
+    let kind = GatewayRevisionKindV1::Preference;
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 1);
+    let results = recorded_results_root(&mut host, actor);
+    append_export_event(&mut host, results, actor, "note", vec![1]);
+    let mut keys = [(); 2].map(|()| {
+        let revision = stored_revision(&mut host, kind, actor);
+        GatewayRevisionKeyV1::new(kind, revision.id.to_bytes(), revision.revision)
+    });
+    keys.sort();
+    let [early, late] = keys;
+    let at_root = ExportPositionV1::Root(ExportPartPositionV1 {
+        timeline_id: results,
+        first_local_seq: 1,
+        local_head: None,
+    });
+    let mut commit = fresh_export_commit(actor, "k-1", include);
+    for (key, listed, next) in [
+        ("k-2", Vec::new(), Some(ExportPositionV1::Revision(early))),
+        ("k-3", vec![early], Some(ExportPositionV1::Revision(late))),
+        ("k-4", vec![late], Some(at_root)),
+        ("k-5", Vec::new(), None),
+    ] {
+        let volume = admitted(&mut host, &commit, ONE_MEMBER);
+        let revisions: Vec<_> = volume
+            .claim
+            .revisions
+            .iter()
+            .map(|revision| revision.key)
+            .collect();
+        assert_eq!((revisions, volume.claim.series.next), (listed, next));
+        commit = follow_on(actor, key, include, volume.export_id);
+    }
 }
 
 /// A later volume lists from its start position: a Fork whose parent sorts
@@ -865,4 +1012,179 @@ fn both_stores_make_the_same_series() {
     });
     assert_eq!(memory.len(), 4);
     assert_eq!(memory, sqlite);
+}
+
+/// A revision the volume left out is no longer pinned, so erasing it before
+/// the final step does not stop the volume.
+#[test]
+fn a_revision_the_volume_left_out_is_no_longer_pinned() {
+    let kind = GatewayRevisionKindV1::Preference;
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 1);
+    let mut stored = [(); 2].map(|()| stored_revision(&mut host, kind, actor));
+    stored.sort_by_key(|revision| revision.id);
+    let [taken, left] = stored.map(|revision| {
+        let key = GatewayRevisionKeyV1::new(kind, revision.id.to_bytes(), revision.revision);
+        (revision, key)
+    });
+    let admission = export_admission_of(ExportLimitsV1 {
+        data_members: 2,
+        ..ExportLimitsV1::SERVED
+    });
+    let commit = fresh_export_commit(actor, "k-1", BOTH);
+    let new = built(&mut host, &commit, &admission);
+    erase(&mut host, kind, &left.0).must();
+    let now = Instant::now();
+    let export = export_ok(finish_new_export(&mut host, &commit, &admission, new, now)).must();
+    assert_eq!(export.claim.revisions.len(), 1);
+    assert_eq!(export.claim.revisions[0].key, taken.1);
+    assert_eq!(
+        export.claim.series.next,
+        Some(ExportPositionV1::Revision(left.1))
+    );
+}
+
+/// A part longer than a member may be is the internal failure, wherever the
+/// build ends it: at the end of its Timeline, before the next part and where
+/// the volume ends.
+#[test]
+fn a_part_past_the_member_bound_is_the_internal_failure() {
+    const PAYLOAD: usize = 256 * 1024;
+    // The payload, the type `note` and 64.
+    const EVENT: u64 = 256 * 1024 + 4 + 64;
+    let unbounded = ExportLimitsV1 {
+        bytes: usize::MAX,
+        read_bytes: u64::MAX,
+        part_bytes: usize::MAX,
+        part_read_bytes: u64::MAX,
+        ..ExportLimitsV1::SERVED
+    };
+    for limits in [
+        unbounded,
+        ExportLimitsV1 {
+            part_read_bytes: 33 * EVENT,
+            ..unbounded
+        },
+        ExportLimitsV1 {
+            read_bytes: 33 * EVENT,
+            ..unbounded
+        },
+    ] {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        let root = owned_root(&mut host, actor, 0);
+        for _ in 0..34 {
+            append_export_event(&mut host, root, actor, "note", vec![1; PAYLOAD]);
+        }
+        let refused = commit_subject_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &export_admission_of(limits),
+            Instant::now() + Duration::from_hours(1),
+        );
+        assert_eq!(refusal_text(refused), "Internal");
+    }
+}
+
+/// Run `statements` on the store in `directory`, beside its host.
+fn damage(directory: &tempfile::TempDir, statements: &str) {
+    rusqlite::Connection::open(export_store_path(directory))
+        .and_then(|connection| connection.execute_batch(statements))
+        .must();
+}
+
+/// The number of claims the store in `directory` holds.
+fn claim_count(directory: &tempfile::TempDir) -> i64 {
+    rusqlite::Connection::open(export_store_path(directory))
+        .and_then(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM events \
+                 WHERE event_type IN ('export.request.v1', 'export.volume.v1')",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .must()
+}
+
+/// A successor that cannot be looked up fails the page read and the
+/// follow-on, and neither answers as if there were none.
+#[test]
+fn a_successor_that_cannot_be_looked_up_is_a_store_failure() {
+    let directory = tempfile::tempdir().must();
+    let mut host = sqlite_export_host(&directory);
+    let actor = EntityId::new();
+    for id in [1, 2] {
+        root_at(&mut host, actor, id, 1);
+    }
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let first = admitted(&mut host, &commit, ONE_MEMBER);
+    damage(&directory, "DROP INDEX idx_events_export_successor");
+    let page = read_export_page(&mut host, actor, first.export_id, None);
+    assert!(refusal_text(page).starts_with("Store("));
+    let commit = follow_on(actor, "k-2", EVENTS, first.export_id);
+    let refused = admit_export(&mut host, &commit, &export_admission_of(ONE_MEMBER));
+    assert!(refusal_text(refused).starts_with("Store("));
+    assert_eq!(claim_count(&directory), 1);
+}
+
+/// A new series is not admitted while the ceiling cannot be counted.
+#[test]
+fn a_ceiling_that_cannot_be_counted_admits_no_series() {
+    let directory = tempfile::tempdir().must();
+    let mut host = sqlite_export_host(&directory);
+    let actor = EntityId::new();
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    export_ok(admit_export(&mut host, &commit, &admission)).must();
+    damage(&directory, "DROP INDEX idx_events_export_series");
+    let commit = fresh_export_commit(actor, "k-2", EVENTS);
+    let refused = admit_export(&mut host, &commit, &admission);
+    assert!(refusal_text(refused).starts_with("Store("));
+    assert_eq!(claim_count(&directory), 1);
+}
+
+/// Unreadable key rows leave the results roots unknown, so the final step of
+/// a volume, an exact retry and a new series are store failures.
+#[test]
+fn unreadable_key_rows_stop_every_step_that_needs_a_results_root() {
+    let directory = tempfile::tempdir().must();
+    let mut host = sqlite_export_host(&directory);
+    let actor = EntityId::new();
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let kept = fresh_export_commit(actor, "k-1", EVENTS);
+    export_ok(admit_export(&mut host, &kept, &admission)).must();
+    let pending = fresh_export_commit(actor, "k-2", EVENTS);
+    let new = built(&mut host, &pending, &admission);
+    damage(
+        &directory,
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (0, x'00', x'00')",
+    );
+    let now = Instant::now();
+    let finished = finish_new_export(&mut host, &pending, &admission, new, now);
+    assert!(refusal_text(finished).starts_with("Store("));
+    let retried = admit_export(&mut host, &kept, &admission);
+    assert!(refusal_text(retried).starts_with("Store("));
+    let fresh = fresh_export_commit(actor, "k-3", EVENTS);
+    let refused = admit_export(&mut host, &fresh, &admission);
+    assert!(refusal_text(refused).starts_with("Store("));
+    assert_eq!(claim_count(&directory), 1);
+}
+
+/// Revisions that cannot be listed admit no volume.
+#[test]
+fn revisions_that_cannot_be_listed_are_a_store_failure() {
+    let directory = tempfile::tempdir().must();
+    let mut host = sqlite_export_host(&directory);
+    let actor = EntityId::new();
+    damage(&directory, "DROP TABLE gateway_revision_tombstones");
+    let commit = fresh_export_commit(actor, "k-1", REVISIONS_ONLY);
+    let refused = admit_export(
+        &mut host,
+        &commit,
+        &export_admission_of(ExportLimitsV1::SERVED),
+    );
+    assert!(refusal_text(refused).starts_with("Store("));
+    assert_eq!(claim_count(&directory), 0);
 }

@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 use pos_core::{GatewayModeBindingPortV1, Seq, TimelineId};
 use pos_runtime::{ExportPartPositionV1, ExportPositionV1};
 
-use super::{build::ExportItemV1, BuildResult, ExportBuildErrorV1, ExportLimitsV1};
+use super::{BuildResult, ExportBuildErrorV1, ExportLimitsV1};
 
 /// The state of a volume before the Timeline a build is in.
 #[derive(Clone, Debug, Default)]
@@ -99,20 +99,6 @@ pub(super) const fn export_part_position(
         ExportPositionV1::Root(part)
     } else {
         ExportPositionV1::Timeline(part)
-    }
-}
-
-/// The position of an item no part of which was taken.
-pub(super) const fn export_item_position(item: ExportItemV1) -> ExportPositionV1 {
-    match item {
-        ExportItemV1::Timeline {
-            id,
-            first,
-            local_head,
-            ensemble,
-            ..
-        } => export_part_position(id, (first, local_head), ensemble),
-        ExportItemV1::Revision { key, .. } => ExportPositionV1::Revision(key),
     }
 }
 

@@ -115,27 +115,23 @@ impl ExportPinsV1 {
         }
     }
 
-    /// Keep the rows of `timelines` with their ancestors, of `revisions` and
-    /// of the seal.
-    pub(super) fn retain_taken(
-        &mut self,
-        timelines: &BTreeSet<TimelineId>,
-        revisions: &BTreeSet<GatewayRevisionKeyV1>,
-    ) {
-        let mut chained = BTreeSet::new();
-        for timeline in timelines {
-            let mut next = Some(*timeline);
-            while let Some(id) = next.filter(|id| chained.insert(*id)) {
-                next = self
-                    .row(ExportRowIdV1::Timeline(id))
-                    .and_then(|row| parent_of(row.meta.as_ref()));
+    /// Keep the rows of `taken` and of the ancestors of its Timelines.
+    pub(super) fn retain_taken(&mut self, taken: &BTreeSet<ExportRowIdV1>) {
+        let mut kept = taken.clone();
+        for id in taken {
+            let mut next = self.parent_row(*id);
+            while let Some(parent) = next.filter(|parent| kept.insert(*parent)) {
+                next = self.parent_row(parent);
             }
         }
-        self.rows.retain(|id, _| match id {
-            ExportRowIdV1::Timeline(timeline) => chained.contains(timeline),
-            ExportRowIdV1::Revision(key) => revisions.contains(key),
-            ExportRowIdV1::Seal(_) => true,
-        });
+        self.rows.retain(|id, _| kept.contains(id));
+    }
+
+    /// The row of the parent of the pinned Timeline `id`.
+    fn parent_row(&self, id: ExportRowIdV1) -> Option<ExportRowIdV1> {
+        self.row(id)
+            .and_then(|row| parent_of(row.meta.as_ref()))
+            .map(ExportRowIdV1::Timeline)
     }
 
     pub(super) fn row(&self, id: ExportRowIdV1) -> Option<&ExportRowV1> {
