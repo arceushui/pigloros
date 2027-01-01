@@ -1539,18 +1539,10 @@ impl MemoryStore {
                     .and_then(|prefix| {
                         chain.segment_length(self, i, *tid).and_then(|length| {
                             let held = all.len();
-                            if let Some((from, to)) =
-                                crate::stitch::local_window(prefix, Some(length), range)
-                            {
-                                let events = &self.state(*tid).events;
-                                let start = events.partition_point(|event| event.seq < from);
-                                all.extend(
-                                    events[start..]
-                                        .iter()
-                                        .take_while(|event| to.is_none_or(|to| event.seq <= to))
-                                        .cloned(),
-                                );
-                            }
+                            let events = &self.state(*tid).events;
+                            all.extend_from_slice(crate::stitch::selected(
+                                events, prefix, length, range,
+                            ));
                             self.open_events(*tid, &mut all[held..]).map(|()| {
                                 crate::stitch::renumber(prefix, &mut all[held..]);
                                 all

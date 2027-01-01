@@ -56,6 +56,14 @@ pub(crate) fn local_window(
         .then(|| (Seq::from_u64(from), to.map(Seq::from_u64)))
 }
 
+/// The Events of one segment, in `seq` order, that `range` selects.
+pub(crate) fn selected(events: &[Event], prefix: u64, length: u64, range: SeqRange) -> &[Event] {
+    local_window(prefix, Some(length), range).map_or_else(Default::default, |(from, to)| {
+        let rest = &events[events.partition_point(|event| event.seq < from)..];
+        &rest[..rest.partition_point(|event| to.is_none_or(|to| event.seq <= to))]
+    })
+}
+
 /// Give Events that carry local sequences their logical ones, `prefix` higher.
 pub(crate) fn renumber(prefix: u64, events: &mut [Event]) {
     for event in events {
@@ -109,6 +117,21 @@ mod tests {
 
     fn bounded(from: u64, to: u64) -> SeqRange {
         SeqRange::bounded(Seq::from_u64(from), Seq::from_u64(to))
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_segment_gives_the_events_its_window_holds() {
+        let events = [ev(b"a", 1), ev(b"b", 2), ev(b"c", 3)];
+        let payloads = |range| {
+            selected(&events, 10, 2, range)
+                .iter()
+                .map(|event| event.payload.as_slice())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(payloads(SeqRange::all()), [b"a", b"b"]);
+        assert_eq!(payloads(bounded(12, 20)), [b"b"]);
+        assert!(payloads(bounded(13, 20)).is_empty());
     }
 
     #[test]
