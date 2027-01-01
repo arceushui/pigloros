@@ -296,6 +296,7 @@ fn is_listed(entry: io::Result<fs::DirEntry>, listed: &BTreeSet<OsString>) -> bo
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::Timeline;
 
