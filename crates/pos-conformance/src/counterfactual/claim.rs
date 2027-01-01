@@ -43,13 +43,16 @@ pub enum EndogenousResponseSourceV1 {
 }
 
 impl CounterfactualClaimV1 {
+    /// Every claim with its wire text, in declaration order.
+    pub const TEXTS: [(&'static str, Self); 2] = [
+        ("profile-recomputation", Self::ProfileRecomputation),
+        ("recorded-counterfactual", Self::RecordedCounterfactual),
+    ];
+
     /// The wire text of the claim.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ProfileRecomputation => "profile-recomputation",
-            Self::RecordedCounterfactual => "recorded-counterfactual",
-        }
+        Self::TEXTS[self as usize].0
     }
 
     /// Whether a run making this claim may take an endogenous response from

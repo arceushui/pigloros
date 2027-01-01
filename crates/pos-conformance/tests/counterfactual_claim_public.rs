@@ -25,6 +25,13 @@ fn a_claim_has_its_wire_text_and_the_recorded_claim_is_the_weaker_one() {
         ["profile-recomputation", "recorded-counterfactual"]
     );
     assert_eq!(RECOMPUTED.max(RECORDED), RECORDED);
+    assert_eq!(
+        CounterfactualClaimV1::TEXTS,
+        [
+            ("profile-recomputation", RECOMPUTED),
+            ("recorded-counterfactual", RECORDED),
+        ]
+    );
 }
 
 #[test]

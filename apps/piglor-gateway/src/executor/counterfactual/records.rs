@@ -206,16 +206,7 @@ impl Named for MemberStateV1 {
 }
 
 impl Named for CounterfactualClaimV1 {
-    const TABLE: &'static [(&'static str, Self)] = &[
-        (
-            Self::ProfileRecomputation.as_str(),
-            Self::ProfileRecomputation,
-        ),
-        (
-            Self::RecordedCounterfactual.as_str(),
-            Self::RecordedCounterfactual,
-        ),
-    ];
+    const TABLE: &'static [(&'static str, Self)] = &Self::TEXTS;
 }
 
 impl Named for ReplayTierV1 {
