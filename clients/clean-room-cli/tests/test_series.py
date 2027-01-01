@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import shutil
+import stat
 import unittest
 from unittest import mock
 
@@ -307,6 +308,46 @@ class SavingASeries(StubCase):
         self.assertEqual(result.code, 9, result.err)  # one volume of three
         self.assertNotIn("cannot write", result.err)
         self.assertTrue(os.path.exists(os.path.join(single, "members", "0.cbor")))
+
+    def full_disk(self):
+        """Folders can still be made, but no file's content reaches the disk."""
+        sync = os.fsync
+
+        def full(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(28, "No space left on device")
+            return sync(fd)
+
+        return mock.patch("os.fsync", full)
+
+    def test_running_again_while_and_after_the_disk_is_full(self):
+        for _ in range(3):
+            with self.full_disk():
+                result = self.save()
+            self.assertEqual(result.code, 2, result.err)
+            self.assertIn("No space left", result.err)
+            self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(self.save().code, 0)
+        self.assert_complete()
+
+    def test_one_volume_can_be_saved_again_after_a_full_disk(self):
+        for made_before in (False, True):
+            with self.subTest(made_before=made_before):
+                target = os.path.join(self.tmp, "single-%d" % made_before)
+                if made_before:
+                    os.mkdir(target, 0o700)
+                with self.full_disk():
+                    self.assertEqual(self.run_cli("export", "save", ident(1), "--dir", target).code, 2)
+                self.assertEqual(os.path.exists(target) and os.listdir(target), made_before and [])
+                self.assertEqual(self.run_cli("export", "save", ident(1), "--dir", target).code, 9)
+
+    def test_a_directory_an_earlier_full_disk_left_without_an_index_is_taken(self):
+        os.makedirs(os.path.join(self.dir, "volume-0001.old-1", "members"), 0o700)
+        os.chmod(self.dir, 0o700)
+        os.mkdir(os.path.join(self.dir, ".partial-volume-0001"), 0o700)
+        result = self.save()
+        self.assertEqual(result.code, 0, result.err)
+        self.assertNotIn(".partial-volume-0001", os.listdir(self.dir))
 
     def test_an_index_that_cannot_be_written_at_the_end_is_an_ordinary_error(self):
         replace, calls = os.replace, []

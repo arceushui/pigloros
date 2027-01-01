@@ -54,7 +54,11 @@ def check_directory(directory, series=False):
         names = os.listdir(directory)
         if series:
             others = [n for n in names if not n.startswith(PARTIAL)]
-            if others and not (INDEX in others and all(n == INDEX or VOLUME_FOLDER.match(n) for n in others)):
+            # Without volumes.json no volume was ever put in place, but a run may have set aside
+            # what an earlier, cut-off run left (volume-NNNN.old-N).
+            known = all(n == INDEX or (VOLUME_FOLDER.match(n) and (INDEX in others or ".old-" in n))
+                        for n in others)
+            if not known:
                 raise UsageError("the export directory must be new, empty, or hold an earlier save of "
                                  "this series")
         elif names:
@@ -274,17 +278,23 @@ def _save_volume(client, listing, directory, series_id, done):
         _write_index(directory, series_id, done, False)
         return report([])
     _prepare(directory)
-    partial = os.path.join(directory, PARTIAL + folder)
-    left = None
-    if os.path.lexists(partial):  # from a run that was cut off; it may hold the only copy of something
-        left = _spare(directory, folder)
-        os.rename(partial, os.path.join(directory, left))
+    # What cut-off runs left is not touched until the new copy is written: writing may fail.
+    unfinished = re.compile(re.escape(PARTIAL + folder) + r"(\.[0-9]+)?\Z")
+    leftovers = sorted(n for n in os.listdir(directory) if unfinished.match(n))
+    partial = os.path.join(directory, next(
+        name for name in ["%s%s" % (PARTIAL, folder)] + ["%s%s.%d" % (PARTIAL, folder, n)
+                                                          for n in range(1, len(leftovers) + 2)]
+        if name not in leftovers))
     marks = _write(partial, fetched, signature)
     lost = sorted(_number(n) for n in (held | {_name(i) for i in (entry or {}).get("lost", [])}) - set(marks)
                   if n != SIGNATURE)
-    if left and _covered(os.path.join(directory, left), partial):
-        shutil.rmtree(os.path.join(directory, left))
-        left = None
+    left = None
+    for name in leftovers:  # one may hold the only copy of something
+        if _covered(os.path.join(directory, name), partial):
+            shutil.rmtree(os.path.join(directory, name))
+        else:
+            left = _spare(directory, folder)
+            os.rename(os.path.join(directory, name), os.path.join(directory, left))
     if there and not damaged and (missing or lost) and _covered(partial, path):
         shutil.rmtree(partial)  # it holds nothing that is not saved already
         entry["lost"] = lost
@@ -465,11 +475,15 @@ def _open_folder(name, parent=None):
 
 
 def _write(directory, fetched, signature):
-    """Write one export and flush it to disk; returns the mark of each file."""
-    opened, marks = [], {}
-    directory = files.plain(directory)
+    """Write one export and flush it to disk; returns the mark of each file.
+
+    All of it or nothing: when writing fails, what this call wrote is removed, so that the
+    command can be run again into the same directory.
+    """
+    opened, marks, new, written = [], {}, False, False
     try:
         directory = files.plain(directory)
+        new = not os.path.lexists(directory)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         opened.append(_open_folder(directory))
         os.mkdir("members", 0o700, dir_fd=opened[0])
@@ -484,15 +498,34 @@ def _write(directory, fetched, signature):
         for folder in reversed(opened):
             os.fsync(folder)
         _sync_folder(os.path.dirname(directory) or ".")
+        written = True
     except files.Unsafe as e:
         raise ClientError("not writing the export: the directory changed: %s" % e, EXIT_USAGE) from None
     except OSError as e:
-        raise ClientError("cannot write the export (%s); what is in the directory is incomplete"
+        raise ClientError("cannot write the export (%s)"
                           % e.strerror, EXIT_USAGE) from None
     finally:
+        if not written:
+            _discard(directory, opened, new)
         for folder in opened:
             os.close(folder)
     return marks
+
+
+def _discard(directory, opened, new):
+    """Remove a half-written export: only what _write itself made."""
+    try:
+        if len(opened) == 2:  # members/ was made here, in a directory that held nothing
+            for name in os.listdir(opened[1]):
+                os.unlink(name, dir_fd=opened[1])
+            os.rmdir("members", dir_fd=opened[0])
+            if SIGNATURE in os.listdir(opened[0]):
+                os.unlink(SIGNATURE, dir_fd=opened[0])
+        if new:
+            os.rmdir(directory)
+    except OSError as e:
+        print("could not remove the half-written export in %s (%s)" % (directory, e.strerror),
+              file=sys.stderr)
 
 
 def notes(report):
