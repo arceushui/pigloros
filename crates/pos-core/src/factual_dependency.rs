@@ -501,7 +501,7 @@ pub fn factual_event_schema_id(event_type: &str) -> u32 {
 ///
 /// They are its Event-type ID and, for a type a provider rule can class, the
 /// fixed ID of that rule.
-pub fn factual_node_schema_ids(event_type: &str) -> impl Iterator<Item = u32> {
+pub fn factual_node_schema_ids(event_type: &str) -> impl Iterator<Item = u32> + use<> {
     let request = (event_type == PROVIDER_REQUEST_EVENT_TYPE)
         .then_some(FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1);
     let response = PROVIDER_RESPONSE_EVENT_TYPES
