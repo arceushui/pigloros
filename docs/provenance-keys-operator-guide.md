@@ -126,8 +126,9 @@ start with the Gateway is finished, **why the last start was refused**, and the 
 The daily check of the copy and every retry run only while the Gateway is connected.
 
 `Trouble:` names what else went wrong since the last finished start, such as a missing credential, a
-held key file or a lost connection. It is cleared by the next finished start. The service also logs
-each reason: `journalctl -u piglor-inference`.
+held key file or an answer that couldn't be sent. A connection that the Gateway just closes isn't
+named. The next finished start clears it, unless that start has something to report itself. The
+service also logs each reason: `journalctl -u piglor-inference`.
 
 ## When something goes wrong
 

@@ -123,14 +123,13 @@ impl ServiceV1 {
         fs::remove_file(&self.settings.status_file).ok();
     }
 
-    /// Writes the status file. A write that fails is made again at the next
-    /// change.
+    /// Writes the status file. A write that fails leaves none, and is made
+    /// again at the next change.
     fn write_status(&self, keys: Option<&ResidentStatusV1>) {
-        write_status_file(
-            &self.settings.status_file,
-            &status_text(self.standing, keys),
-        )
-        .ok();
+        let text = status_text(self.standing, keys);
+        if write_status_file(&self.settings.status_file, &text).is_err() {
+            self.remove_status();
+        }
     }
 
     fn config(&self) -> ResidentKeyConfigV1 {

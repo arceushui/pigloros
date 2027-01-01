@@ -443,6 +443,11 @@ fn holds_a_key(bytes: &[u8], digests: &[Hash]) -> TestResult<bool> {
 fn no_key_leaves_the_service() -> TestResult {
     let host = Host::switched_on()?;
     host.serve()?;
+    // A first connection makes the keys, so that the next start names them.
+    let mut first = host.connect()?;
+    first.started()?;
+    first.hello()?;
+    drop(first);
     let mut client = host.connect()?;
     let mut said = Vec::new();
     let mut ask = |client: &mut Client, request: Request| -> TestResult<Answer> {
@@ -454,6 +459,7 @@ fn no_key_leaves_the_service() -> TestResult {
     let Answer::Read { file, .. } = ask(&mut client, Request::Start)? else {
         return Err("no file".into());
     };
+    assert!(!file.keys.is_empty());
     ask(&mut client, Request::Begin(plan(&file)))?;
     ask(&mut client, Request::Finish)?;
     let mut handed_out = Vec::new();
@@ -492,6 +498,16 @@ fn no_key_leaves_the_service() -> TestResult {
     Ok(())
 }
 
+/// The search finds a key as it is and as hex digits.
+#[test]
+fn a_key_is_found_where_it_is() -> TestResult {
+    let known = [ResidentKeyV1::new([1; 16], [7; 32])?.material_digest()];
+    assert!(holds_a_key(&[7; 32], &known)?);
+    assert!(holds_a_key("07".repeat(32).as_bytes(), &known)?);
+    assert!(!holds_a_key(&[8; 40], &known)?);
+    Ok(())
+}
+
 /// Ends the connection with a trouble that is logged.
 fn ask_for_no_such_key(mut client: Client) -> TestResult {
     client.send(&Request::HandOut { key_id: [9; 16] })?;
@@ -519,7 +535,7 @@ fn the_status_is_taken_away_before_a_deletion() -> TestResult {
     };
     let destroyed = client.ask(&destroy)?;
     assert!(matches!(destroyed, Answer::Destroyed { .. }));
-    client.hello()?;
+    // It is gone before the deletion is answered.
     assert!(!status.exists());
     Ok(())
 }
