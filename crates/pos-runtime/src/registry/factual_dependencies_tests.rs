@@ -729,7 +729,7 @@ fn an_unseen_deferred_response_needs_a_subscription_to_both_its_types() {
     for input in [committed_event(2), named(hash(44))] {
         for one in ["runtime.recorded_output", "agent.action"] {
             assert_eq!(
-                declares_an_unseen_response(&[one], input.clone()),
+                declares_an_unseen_response(&[one], input),
                 Err(FactualDependencyErrorV1::UndeclarableInput)
             );
         }
