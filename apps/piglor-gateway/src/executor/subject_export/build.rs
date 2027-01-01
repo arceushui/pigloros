@@ -443,8 +443,9 @@ impl ExportBuildV1 {
             .ok_or(ExportBuildErrorV1::Internal)?;
         let fact = match row.state {
             ExportRowStateV1::Hidden => Some(SubjectExportMemberFactV1::TimelineHidden),
-            _ => (!available || !row.readable())
-                .then_some(SubjectExportMemberFactV1::TimelineFrozen),
+            _ => {
+                (!available || !row.readable()).then_some(SubjectExportMemberFactV1::TimelineFrozen)
+            }
         };
         if let Some(fact) = fact {
             let source = export_timeline_source(id, first, ensemble);
