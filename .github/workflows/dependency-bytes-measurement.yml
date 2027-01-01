@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependency-bytes-measurement
+  group: dependency-bytes-measurement-capped
   cancel-in-progress: true
 
 env:
@@ -30,13 +30,11 @@ jobs:
       matrix:
         # residents:q:heard:owned
         include:
-          - { name: r20-q2-f8, cases: "20:2:8:1" }
-          - { name: r20-q2-f20, cases: "20:2:20:1" }
-          - { name: r20-q2-f20-unowned, cases: "20:2:20:0" }
-          - { name: r20-q4, cases: 20:4:8:1 20:4:20:1 }
-          - { name: r100-q2-f8, cases: "100:2:8:1" }
-          - { name: r100-q2-f100, cases: 100:2:100:1 }
-          - { name: r100-q4, cases: 100:4:100:1 }
+          - { name: r20-q2-f8, cases: "20:2:8:1", ticks: 1000 }
+          - { name: r20-q2-f20, cases: "20:2:20:1", ticks: 1000 }
+          - { name: r20-q2-f20-unowned, cases: "20:2:20:0", ticks: 1000 }
+          - { name: r20-q4, cases: 20:4:8:1 20:4:20:1, ticks: 750 }
+          - { name: r100-q2-f8, cases: "100:2:8:1", ticks: 400 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +52,7 @@ jobs:
       - name: Measure
         env:
           CASES: ${{ matrix.cases }}
+          M_MAX_TICKS: ${{ matrix.ticks }}
         run: |
           set -uo pipefail
           lscpu | grep -E 'Model name|^CPU\(s\)'

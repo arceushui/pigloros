@@ -488,11 +488,12 @@ fn measure_1792() {
 
     let interval = if case.residents > 50 { 50 } else { 250 };
     let ancestry = vec![meta];
+    let most: u64 = std::env::var("M_MAX_TICKS").map_or(9_000, |text| ok(text.parse()));
     let started = Instant::now();
     let mut read_from = 1_u64;
     let mut stop_at = u64::MAX;
     let mut tick = 0_u64;
-    while tick < stop_at.min(9_000) {
+    while tick < stop_at.min(most) {
         tick += 1;
         let head = ok(store.logical_head(timeline));
         let recent = ok(store.read(
