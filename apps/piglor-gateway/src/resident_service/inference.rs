@@ -254,7 +254,7 @@ impl InferenceKeysV1 {
 /// How the keys stand by what the service said of them. Rooms with model
 /// residents close while its second place holds a copy that it may not
 /// replace.
-fn told(state: ResidentChannelStateV1) -> ProvenanceStateV1 {
+const fn told(state: ResidentChannelStateV1) -> ProvenanceStateV1 {
     match state.second_place {
         Some(ResidentChannelPlaceV1::NotOurs) => Err(ProvenanceClosedV1::Refused(
             ResidentStartRefusalV1::CopyNotOurs,
