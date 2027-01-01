@@ -80,6 +80,15 @@ def notes_for(data):
                      "database could still matter.")
     if data.get("deletion_final") is True:
         notes.append("Deletion is final.")
+    series = data.get("series")
+    if isinstance(series, dict) and "members" in data:
+        if series["more"]:
+            then = ("the next one is %s" % series["next_export_id"] if series["next_export_id"] else
+                    "make the next with: export create --continue-from %s" % data["id"])
+            notes.append("Volume %d of a series, and MORE of your data remains: %s" % (series["volume"], then))
+        elif series["volume"] > 1:
+            notes.append("Volume %d, the last of series %s; the earlier ones hold the rest"
+                         % (series["volume"], series["series_id"]))
     for member in data.get("members", []):
         if member.get("state") == "evidence-missing":
             notes.append("DELETED or unavailable: export member %d has no bytes" % member["index"])

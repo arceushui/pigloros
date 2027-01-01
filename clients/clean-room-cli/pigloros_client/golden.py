@@ -82,7 +82,9 @@ class Run:
 
     def post(self, step, name, body, params=None, simulated=False, notes=()):
         self.at(step, name, simulated)
-        data = self.client.call(name, params, body=body, key=self.key(step)).data
+        data = exporting.patient(self.client, lambda: self.client.call(
+            name, params, body=body, key=self.key(step))).data if name == "createExport" else \
+            self.client.call(name, params, body=body, key=self.key(step)).data
         self.done(step, name, data, simulated=simulated, notes=notes,
                   made=data.get("request_id") or data.get("id") or data.get("event_id"))
         return data
@@ -253,40 +255,65 @@ class Run:
         self.done("comparison", "compareForks", data, simulated=True,
                   notes=["The second Fork is the " + ADVERSARIAL_LABEL])
 
-    def read_members(self, export_id, export):
+    def read_members(self, export, prefix):
+        export_id = export["id"]
         for member in export["members"]:
-            step = "export-member-%d" % member["index"]
+            step = "%smember-%d" % (prefix, member["index"])
             if member["state"] == "evidence-missing":
                 self.record(step, "unavailable")
                 continue
             self.at(step, "getExportMember", True)
-            data = self.client.call("getExportMember",
-                                    {"export_id": export_id, "member_index": member["index"]}).data
+            data = exporting.patient(self.client, lambda: self.client.call(
+                "getExportMember", {"export_id": export_id, "member_index": member["index"]})).data
             self.done(step, "getExportMember", {"member_index": member["index"], "byte_size": len(data)},
                       simulated=True)
 
-    def export_revoke_erase(self, consent):
-        client = self.client
-        receipt = self.post("export", "createExport", {
-            "schema_version": 1, "include": ["events", "revisions"], "external_copy_acknowledged": True})
-        export_id = receipt["request_id"]
-        self.at("export-status", "getExport")
-        export = client.export(export_id)
+    def export_status(self, step, export_id):
+        self.at(step, "getExport")
+        export = exporting.read(self.client, export_id)
         usable = export["state"] in ("exported", "degraded")
-        self.done("export-status", "getExport", export, made=export_id,
-                  status="done" if usable else export["state"])
+        self.done(step, "getExport", export, made=export_id, status="done" if usable else export["state"])
         if not usable:
             self.stop("the export is %s" % export["state"])
-        if self.args.save_export:
+        return export
+
+    def export_all(self):
+        """Every volume, before anything is revoked or erased."""
+        client, directory = self.client, self.args.save_export
+        receipt = self.post("export", "createExport", {
+            "schema_version": 1, "include": list(exporting.EVERYTHING), "external_copy_acknowledged": True})
+        export = self.export_status("export-status", receipt["request_id"])
+        if directory:
             self.at("export-save", "saveExport", True)
-            report = exporting.save(client, export_id, self.args.save_export)
-            missing = report["missing"]
+            if exporting.series_of(export)["more"]:
+                report = exporting.save_series(client, export["id"], directory)
+                whole = report["complete"]
+            else:
+                report = exporting.save(client, export["id"], directory)
+                whole = not report["missing"]
             self.done("export-save", "saveExport", report, simulated=True, notes=exporting.notes(report),
-                      status="incomplete" if missing else "done", made=export_id)
-            if missing:
+                      status="done" if whole else "incomplete", made=export["id"])
+            if not whole:
                 self.stop("the saved export is incomplete; nothing was revoked or erased")
-        else:
-            self.read_members(export_id, export)
+            return
+        prefix = "export-"
+        while True:
+            self.read_members(export, prefix)
+            series = exporting.series_of(export)
+            if not series["more"]:
+                return
+            number = series["volume"] + 1
+            self.at("export-volume-%d" % number, "createExport")
+            export = exporting.next_volume(client, export, self.key("export-%d" % number))
+            prefix = "export-v%d-" % number
+            self.done("export-volume-%d" % number, "getExport", export, made=export["id"],
+                      status="done" if export["state"] in ("exported", "degraded") else export["state"])
+            if export["state"] not in ("exported", "degraded"):
+                self.stop("volume %d of the export is %s" % (number, export["state"]))
+
+    def export_revoke_erase(self, consent):
+        client = self.client
+        self.export_all()
 
         self.post("consent-revocation", "revokeConsent", {"consent_ref": consent})
         receipt = self.post("erasure", "requestErasure",
@@ -310,7 +337,7 @@ def run(context, args):
         raise UsageError("name the acting entity with --actor or PIGLOROS_ACTOR")
     context.client.require_loopback("golden-path")
     if args.save_export:
-        exporting.check_directory(args.save_export)
+        exporting.check_directory(args.save_export, series=True)
     args.run_id = args.run_id or secrets.token_hex(8)
     for value in (args.consent, args.world_body):
         if value and not re.fullmatch(r"[0-7][0-9A-HJKMNP-TV-Z]{25}", value):

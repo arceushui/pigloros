@@ -445,17 +445,23 @@ def cmd_evidence(c, a):
 
 
 def cmd_export_save(c, a):
-    export.check_directory(a.dir)
-    report = export.save(c.client, a.id, a.dir)
+    export.check_directory(a.dir, a.series)
+    report = (export.save_series if a.series else export.save)(c.client, a.id, a.dir)
     c.out.emit("saveExport", report, simulated=True, notes=export.notes(report))
-    return EXIT_UNFINISHED if report["missing"] else EXIT_OK
+    whole = report["complete"] if a.series else report["whole_series"] and not report["missing"]
+    return EXIT_OK if whole else EXIT_UNFINISHED
 
 
 def cmd_export_create(c, a):
     if not a.acknowledge_external_copies:
         raise UsageError("copies you receive cannot be recalled; confirm with --acknowledge-external-copies")
-    body = {"schema_version": 1, "include": a.include or ["events", "revisions"],
+    include = a.include
+    if not include and a.continue_from:
+        include = export.read(c.client, a.continue_from)["include"]  # a series keeps one include
+    body = {"schema_version": 1, "include": include or list(export.EVERYTHING),
             "external_copy_acknowledged": True}
+    if a.continue_from:
+        body["continue_from"] = a.continue_from
     return post(c, a, "createExport", check_request("CreateExportRequest", body))
 
 
@@ -708,6 +714,7 @@ def build_parser():
     add = command(s, "create", cmd_export_create, "request an export", keyed=True)
     add("--include", action="append", choices=["events", "revisions", "ensemble"])
     add("--acknowledge-external-copies", action="store_true")
+    add("--continue-from", type=ulid, metavar="EXPORT", help="make the next volume after this one")
     add = command(s, "get", cmd_export_get, "status and member list")
     add("id", type=ulid)
     add("--cursor")
@@ -719,6 +726,8 @@ def build_parser():
     add = command(s, "save", cmd_export_save, "write every member to files")
     add("id", type=ulid)
     add("--dir", required=True, help="new or empty directory")
+    add("--series", action="store_true",
+        help="save every volume, making those not made yet; run again to go on")
 
     s = group("consent", "consent")
     command(s, "revoke", cmd_revoke, "revoke a consent", keyed=True)("consent_ref", type=ulid)
@@ -767,6 +776,8 @@ def run(argv, secrets):
     client = Client(target, actor, Pending(option("state_dir", None) or default_state_dir()),
                     transport.Log(option("log", None), secrets), secrets,
                     timeout=timeout, retries=retries, max_wait=option("max_wait", 60.0))
+    if option("timeout", None) is None:
+        client.slow_timeout = 60.0
     client.log.check()
     client.pending.check()
     context = Context(client, Output(client, secrets, sys.stdout))

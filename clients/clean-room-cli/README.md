@@ -28,7 +28,8 @@ and name nobody, may ask another host.
         --acknowledge-erasure --acknowledge-external-copies
 
 **This ends by erasing your private data on the Gateway, including data you made before.** It
-cannot be undone. Your export is read but not saved. To keep a copy, add
+cannot be undone. It makes and reads **every volume** of your export (see below) before it revokes
+or erases anything. The export is read but not saved. To keep a copy, add
 `--save-export <new or empty directory>`; if the copy is incomplete, nothing is revoked or
 erased.
 
@@ -68,7 +69,7 @@ that failed. (A mistake in the command itself, found before anything is sent, pr
 | `ensemble` | `create --preview ID --file`, `get ID [--wait]`, `result ID` |
 | `compare` | `forks --ordinary ID --adversarial ID` |
 | `replay` | `create --export ID --timeline ID --manifest-digest D` (or `--file`), `get ID [--wait]` |
-| `export` | `create --acknowledge-external-copies`, `get ID [--all]`, `member ID INDEX`, `save ID --dir DIR` |
+| `export` | `create --acknowledge-external-copies [--include C] [--continue-from ID]`, `get ID [--all]`, `member ID INDEX`, `save ID --dir DIR [--series]` |
 | `consent` | `revoke CONSENT` |
 | `erasure` | `request --scope private-subject-data --impact-acknowledged`, `status ID` |
 | `pending` | `list`, `retry KEY`, `drop KEY` |
@@ -96,7 +97,8 @@ A Replay checks one of your Timelines against the records kept in one of your ex
         --timeline <TIMELINE>
     python3 -I pigloros.py replay get <REPLAY> --wait
 
-The export must include `events`. `<TIMELINE>` is the id of one of your own Timelines; the export's
+The export must include `events`, and `--export` is the volume that holds the whole Timeline (a
+Timeline cut across two volumes has no Replay record). `<TIMELINE>` is the id of one of your own Timelines; the export's
 member list does not show Timeline ids. `replay create` prints `replay_id`: use that, not
 `data.request_id`. Only `recorded-replay` with `replay-v1` is served, which is the default; the
 default `--minimum-claim` is `exact`; the others are `exact-authoritative-with-redacted-views`,
@@ -109,8 +111,38 @@ outcome but `verified-exact` ends with exit code 9 and a note: for instance `div
 
 ## Keeping a copy of your export
 
+To get **all** your data:
+
+    python3 -I pigloros.py export create --acknowledge-external-copies
+    python3 -I pigloros.py export save <EXPORT> --series --dir my-export
+
+`export create` asks for all three classes unless you name some with `--include`: `events` (your
+Timelines), `revisions` (Preferences and OptionSpecs) and `ensemble` (your counterfactual requests
+and results).
+
+### When it does not fit in one export
+
+A large history is a **series** of **volumes**, each an export of its own. `export get` says when
+more data remains. With `--series` the client makes every volume that does not exist yet and saves
+each one:
+
+    my-export/volumes.json            which volumes are here (ids and marks only)
+    my-export/volume-0001/            signature.json and members/, as below
+    my-export/volume-0002/ ...
+
+You may give the id of any volume. If it stops (busy Gateway, lost connection, full disk), run the
+**same command again**: saved volumes are kept and it goes on. It waits and tries again by itself
+when the Gateway is busy or slow (`429`, `503`, `504`). Until every volume is there the series is
+**incomplete** and the command does not exit 0. Do not revoke the consent before it has finished:
+members cannot be read afterwards. The volumes are not one moment in time; data added while you
+save may appear in a later volume. To make one volume by hand:
+`export create --continue-from <EXPORT> --acknowledge-external-copies`.
+
+### One volume
+
     python3 -I pigloros.py export save <EXPORT> --dir my-export
 
+saves only that volume. If it is not the whole series, it says so and exits 9. It
 writes the layout the contract gives for a saved export, readable only by you:
 
     my-export/signature.json        the manifest's signature (only if the export is signed)
@@ -135,6 +167,8 @@ incomplete (exit 9). **A saved export is your copy: an erasure cannot recall it.
   Calibration that does not exist is shown as unavailable, never as a score.
 - One page is read by default for events, Projections and exports; `--all` follows every page. A
   note says when more follows.
+- Building an export takes the Gateway a while. Unless you give `--timeout`, export requests and
+  `replay create` may take 60 seconds each. Checking digests adds about a second per MiB.
 - `--all` collects at most 32 MiB of answers. Events and Projections then print what they have,
   say where to continue, and exit 9; exports and evidence stop with exit 9.
 - If the pages of an export describe different versions of it, they are not mixed: the read starts

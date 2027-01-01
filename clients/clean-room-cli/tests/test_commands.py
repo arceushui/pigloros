@@ -171,7 +171,8 @@ class Commands(StubCase):
     def test_export_consent_erasure(self):
         self.ok("export", "create", "--acknowledge-external-copies", operation="createExport")
         self.assertEqual(self.stub.sent("createExport")[-1].json(),
-                         known("CreateExportRequest", sent_body("export-admitted")))
+                         dict(known("CreateExportRequest", sent_body("export-admitted")),
+                              include=["events", "revisions", "ensemble"]))  # everything, by default
         self.ok("export", "get", EXPORT, "--all", operation="getExport")
         doc = self.ok("export", "member", EXPORT, "1", operation="getExportMember")
         self.assertEqual(base64.b64decode(doc["data"]["content_base64"]).hex(),
