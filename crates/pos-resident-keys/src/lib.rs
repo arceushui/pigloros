@@ -35,7 +35,7 @@ pub use holder::{
     ResidentStartDoneV1, ResidentStartedAgainV1, ResidentStatusV1,
 };
 pub use start::{
-    check_start, log_for_new_file, resident_start_query, ResidentFileStateV1,
+    check_start, log_for_new_file, resident_start_query, ResidentFilePlanV1, ResidentFileStateV1,
     ResidentRegistryActionV1, ResidentRevocationV1, ResidentStartPlanV1, ResidentStartRefusalV1,
 };
 
