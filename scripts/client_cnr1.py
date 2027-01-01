@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Make the CNR1 of each client and mode from what the tests of the clients keep.
 
-A CNR1 names the reviewer of the client and case files it was made from, so none is made for a
-client whose present files no recorded review covers. The program that makes one builds the
+A CNR1 names the reviewer of the client, case and recording files it was made from, so none is
+made for a client whose present files no recorded review covers. The program that makes one builds the
 corpus from the family files, the kept transcripts and the main path's expected records; the
 main path's record of both modes must be there, or nothing is made.
 """

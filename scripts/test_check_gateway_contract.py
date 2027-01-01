@@ -655,6 +655,20 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(errors(299, done), ["no golden example answers 299"])
         self.assertEqual(errors(200, {}), ["an expected body selects no member"])
 
+    def test_a_payload_may_not_expect_a_body_that_selects_no_member(self) -> None:
+        schema = generator.family_schema("positive")
+        context = generator.provider_context("positive")
+        payload = json.loads(generator.render_family("positive", context).payload)
+        exchange = next(
+            exchange
+            for subcase in payload["subcases"]
+            for exchange in subcase["exchanges"]
+            if "selected" in exchange["expect"].get("body", {})
+        )
+        self.assertEqual(generator.schema_errors(payload, schema, schema), [])
+        exchange["expect"]["body"] = {"selected": {}}
+        self.assertNotEqual(generator.schema_errors(payload, schema, schema), [])
+
     def test_an_expected_answer_under_another_api_major_is_its_unsupported_version(self) -> None:
         subject = contract()
         body = {

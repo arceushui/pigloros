@@ -322,8 +322,9 @@ def limitations() -> str:
         "The evaluator is technically independent of the clients and not independent of them "
         "in authorship or organisation: Claude models wrote the evaluator and both clients.",
         "No report is issued or handed to anyone until a reviewer who wrote neither client "
-        "has reviewed the client and case files it was made from. The reviewer it names "
-        "reviewed the clients and case files, not the evaluator.",
+        "has reviewed the client, case and recording files it was made from. The recording "
+        "files are those that shape the transcripts and the expected records. The reviewer it "
+        "names reviewed these files, not the evaluator.",
         "The corpus cannot support a Stable claim: each positive fixture lists one mode, the "
         "evaluator has no authorship independence, and the profile is a Draft signed with a "
         "test key.",

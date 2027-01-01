@@ -25,7 +25,7 @@ CASES = client_identity.CASES
 NOT_A_CNR1 = (
     "This file gives the result of each case. The CNR1 of the client and mode groups the cases "
     "into the seven fixture families; it is made only while a recorded review covers the "
-    "client and case files, and then stands beside this file."
+    "client, case and recording files, and then stands beside this file."
 )
 AIR_GAPPED = "An Air-Gapped result is engineering evidence only."
 # What the exit codes of the offline checker say.

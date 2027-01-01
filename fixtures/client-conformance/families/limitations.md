@@ -5,7 +5,7 @@
 - A family shown as not executed may also hold a case that the report file shows as failed: a missing transcript hides another case's different outcome.
 - The transcripts are recorded by the client tests before the evaluation. Nothing but the CI job ties them to the named client build.
 - The evaluator is technically independent of the clients and not independent of them in authorship or organisation: Claude models wrote the evaluator and both clients.
-- No report is issued or handed to anyone until a reviewer who wrote neither client has reviewed the client and case files it was made from. The reviewer it names reviewed the clients and case files, not the evaluator.
+- No report is issued or handed to anyone until a reviewer who wrote neither client has reviewed the client, case and recording files it was made from. The recording files are those that shape the transcripts and the expected records. The reviewer it names reviewed these files, not the evaluator.
 - The corpus cannot support a Stable claim: each positive fixture lists one mode, the evaluator has no authorship independence, and the profile is a Draft signed with a test key.
 - The cases that a stand-in answers, in the deletion-redaction and downgrade families, prove nothing about the Gateway.
 - The downgrade family shows only that a request refused as `unsupported-version` is not sent again.

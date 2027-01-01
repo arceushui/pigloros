@@ -5,9 +5,9 @@
     client_identity.py web --pos target/release/pos
 
 A declaration says that a client was reviewed only when `reviews.json` of the client cases records
-a review of the client's source digest over the case files that are there now, which include the
-source files of the test program that writes the expected records and keeps the transcripts. Any
-change to either makes it unreviewed again.
+a review of the client's source digest over the case files and the recording files that are there
+now: what shapes the expected records and the transcripts, such as the test program that keeps
+them. Any change to one of them makes it unreviewed again.
 
 The digests are computed when asked, so they name the files that are there now. Each is BLAKE3
 over a domain tag, a zero byte and then either the framed files (the source and binary
@@ -35,13 +35,23 @@ COMMAND_LINE = "clients/clean-room-cli"
 WEB = "deploy/web/client"
 CASES = "fixtures/client-conformance"
 REVIEWS = f"{CASES}/reviews.json"
-# The source files of the test program that drives both clients: it writes the main path's
-# expected records and keeps the transcripts that the reports are made from.
-RECORDERS = [
+# What shapes the main path's expected records and the transcripts beside the case files and the
+# client under review: the test program that drives both clients, the host it sets up, the shape
+# it confines them in, the contract it answers from, and the manifest that says what both are
+# granted.
+RECORDING = [
+    "apps/piglor-gateway/src/test_composition.rs",
+    "apps/piglor-gateway/src/test_composition",
+    "apps/piglor-gateway/tests/data/air_gapped_closure",
     "apps/pos-cli/tests/web_browser.rs",
     "apps/pos-cli/tests/web_client",
     "apps/pos-gateway-conformance-adapter/src/subject/grant_fixture.rs",
+    "contracts/gateway/v1",
     "crates/pos-local-erasure-loader/tests/support/signing.rs",
+    "crates/pos-reference/tests/vectors/client_transcript/recorded.json",
+    "deploy/web/client/manifest.json",
+    "scripts/air-gapped-namespace.sh",
+    "scripts/air_gapped_seccomp_exec.py",
 ]
 # The files of the command-line client's program: no tests and no provenance.
 PROGRAM = ["pigloros.py", "pigloros_client"]
@@ -53,16 +63,16 @@ BINARY_DOMAIN = b"PiglorOS.ClientBinary.v1\x00"
 
 
 def case_files_digest(root: Path) -> str:
-    """The BLAKE3 of the framed case files and recorder files, without the record of the
+    """The BLAKE3 of the framed case files and recording files, without the record of the
     reviews."""
-    files = program_files(root, ".", [CASES, *RECORDERS])
+    files = program_files(root, ".", [CASES, *RECORDING])
     return golden.blake3(
         files_framing(root, [each for each in files if each != root / REVIEWS])
     ).hex()
 
 
 def review_of(client: str, source_digest: str, root: Path) -> dict | None:
-    """The recorded review of `client` at `source_digest` over the present case and recorder
+    """The recorded review of `client` at `source_digest` over the present case and recording
     files."""
     recorded = json.loads((root / REVIEWS).read_bytes())["reviews"]
     cases = case_files_digest(root)

@@ -138,13 +138,20 @@ class Identity(unittest.TestCase):
         declared = client_identity.declaration("command-line", source, self.root)
         self.assertEqual(declared["review"]["state"], "not yet reviewed")
 
-    def test_a_changed_recorder_file_lapses_the_review(self) -> None:
+    def test_a_changed_recording_file_lapses_the_review(self) -> None:
         source = self.command_line()["source_digest"]
         for name in [
             "apps/pos-cli/tests/web_browser.rs",
             "apps/pos-cli/tests/web_client/launch_path.rs",
             "apps/pos-cli/tests/web_client/transcript_proxy.rs",
             "apps/pos-cli/tests/web_client/failures.rs",
+            "apps/piglor-gateway/src/test_composition.rs",
+            "apps/piglor-gateway/src/test_composition/profiles.rs",
+            "apps/piglor-gateway/tests/data/air_gapped_closure/manifest.json",
+            "contracts/gateway/v1/examples/session-local.json",
+            "contracts/gateway/v1/problem-types.json",
+            "deploy/web/client/manifest.json",
+            "scripts/air-gapped-namespace.sh",
         ]:
             self.write(name, "before")
             cases = client_identity.case_files_digest(self.root)
@@ -155,17 +162,44 @@ class Identity(unittest.TestCase):
             self.write(name, "after")
             self.assertIsNone(client_identity.review_of("command-line", source, self.root), name)
 
-    def test_the_recorder_files_are_those_of_the_browser_test(self) -> None:
+    def test_no_file_that_the_browser_test_names_is_left_out(self) -> None:
         root = client_identity.ROOT
-        tests = root / "apps/pos-cli/tests"
-        reviewed = set(client_identity.program_files(root, ".", client_identity.RECORDERS))
-        program = (tests / "web_browser.rs").read_text(encoding="utf-8")
-        modules = re.findall(r'#\[path = "([^"]+)"\]', program)
-        self.assertIn("web_client/launch_path.rs", modules)
-        for module in modules:
-            self.assertIn(Path(os.path.normpath(tests / module)), reviewed, module)
-        for entry in client_identity.RECORDERS:
+        crate = root / "apps/pos-cli"
+        reviewed = set(
+            client_identity.program_files(
+                root, ".", [client_identity.CASES, *client_identity.RECORDING]
+            )
+        ) - {root / client_identity.REVIEWS}
+        # The clients under test: each is named by its own source digest.
+        clients = {root / client_identity.WEB, root / client_identity.COMMAND_LINE}
+        program = [crate / "tests/web_browser.rs", *(crate / "tests/web_client").rglob("*")]
+        modules = re.findall(r'#\[path = "([^"]+)"\]', program[0].read_text(encoding="utf-8"))
+        program.extend(crate / "tests" / module for module in modules)
+        named = set()
+        for source in program:
+            if source.suffix not in (".rs", ".py", ".js"):
+                continue
+            text = source.read_text(encoding="utf-8")
+            # A path is relative to the crate or to the file that names it.
+            for literal in re.findall(r'"(/?(?:\.\./)+[^"{}]*|tests/[^"{}]*)"', text):
+                bases = (crate, source.parent)
+                found = {Path(os.path.normpath(f"{base}/{literal}")) for base in bases}
+                existing = [path for path in found if path.exists()]
+                self.assertTrue(existing, f"{source.name}: {literal}")
+                named.update(existing)
+            if "piglor_gateway::" in text and "test_composition" in text:
+                named.add(root / "apps/piglor-gateway/src/test_composition.rs")
+                named.add(root / "apps/piglor-gateway/src/test_composition")
+        self.assertIn(crate / "tests/web_client/launch_path.rs", program)
+        self.assertIn(root / "contracts/gateway/v1", named)
+        for path in named - clients:
+            files = set(client_identity.program_files(root, ".", [path.relative_to(root)]))
+            files.discard(root / client_identity.REVIEWS)
+            self.assertTrue(files, path)
+            self.assertLessEqual(files, reviewed, path)
+        for entry in client_identity.RECORDING:
             self.assertTrue((root / entry).exists(), entry)
+        self.assertIn(root / client_identity.WEB / "manifest.json", reviewed)
 
     def test_the_declaration_is_printed_with_the_identity(self) -> None:
         with contextlib.redirect_stdout(io.StringIO()) as said:
