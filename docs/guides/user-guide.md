@@ -130,11 +130,21 @@ OptionSpec revisions** ticked. Tick **Requests and results of your Forks** too i
 Tick **I understand that copies I save cannot be recalled** and
 choose **Make the export**.
 
-Then, with the export shown under **Show export**, choose **Save export**. Your browser downloads one
-file, `export-<id>.zip`. Unpacked, it holds:
+A large history does not fit in one export. It is then a **series** of exports, called **volumes**:
+the export you just made is volume 1, and the page says "Volume 1 of a series."
 
-- `signature.json`: the computer's signature over the list of contents;
-- `members/<number>.cbor`: each part of the export. Number 0 is the list of contents.
+Then, with the export shown under **Show export**, choose **Save export**. It saves that export and,
+in a series, every later volume, making the volumes that are not made yet. So keep the page open
+until it says "The series has no more volumes." For all your data, start from volume 1. Your browser
+downloads one file for each volume, `export-<id>.zip`; if it asks whether the page may download
+several files, allow it. Unpacked, each file holds:
+
+- `signature.json`: the computer's signature over that volume's list of contents;
+- `members/<number>.cbor`: each part of that volume. Number 0 is its list of contents.
+
+A series holds everything that was there when you made volume 1. The volumes are made one after
+another, so something you add meanwhile may be in it too, and data that is erased meanwhile has no
+bytes in it. Save every volume **before** you take back consent or erase.
 
 The `.cbor` files are in a machine format, not for reading in a text editor. On an Air-Gapped
 computer the download is in the browser's own folder: ask your operator to copy it to you. An export
@@ -146,14 +156,18 @@ check the signature. Read what it says afterwards:
 
 - "Members not saved" names parts that have lost their data since; the saved export is then not
   completely checked;
+- "Members with no bytes now" names parts that are listed but whose data is erased or withheld;
 - "The export is unsigned" means there is no `signature.json`, and nothing proves who made the
   export. Tell the person who set the computer up;
-- "Nothing was saved" says why:
+- "Nothing was saved", or "This volume was not saved" for a later volume, says why:
   - the export "did not match its list of contents, or kept changing": choose **Save export** again;
   - it "has no list of contents any more": saving again can't help. Choose **Make the export** and
     save the new one;
   - the answer about its signature "contradicts itself": the computer is at fault. Tell the person
-    who set it up.
+    who set it up;
+  - "Try again later": the computer is busy, or took too long. Wait, then go on;
+- "The series is not fully saved" names the volume to go on from: choose that export under **Show
+  export** and press **Save export**. The volumes already saved stay good.
 
 ## 9. Replay a Timeline of an export
 
@@ -166,7 +180,8 @@ must hold your keys. A normal setup is refused with "This Gateway is not set up 
 Make the export after that setup, with **Events of your Timelines** ticked. Then, under **Finish**,
 **Replay a Timeline**:
 
-- **Export**: choose your export, or type its id.
+- **Export**: choose your export, or type its id. In a series, choose the volume that holds the
+  Timeline.
 - **Timeline**: choose a Timeline that is in that export, or type its id. The Timeline of your
   simulated actions is under **Timelines** in **Your things**.
 - **Weakest claim to accept**: leave it at **exact** unless you accept less.
@@ -180,7 +195,7 @@ claim** says how much can still be checked, and a matching result never makes it
 
 | You see | It means |
 | --- | --- |
-| "A needed file is missing." | The export holds no record to replay that Timeline from. |
+| "A needed file is missing." | The export holds no record to replay that Timeline from. A Timeline too large for one volume is split across volumes and has none. |
 | "What is left is not enough to Replay this." | The export's claim is weaker than the one you chose. |
 | "Not found, or not available to you." | The export or the Timeline is not yours, or the Timeline is not in that export. |
 | "This Gateway is not set up to do this." | The computer can't replay, or another release of the program made the export. Make a new one. |
@@ -197,7 +212,8 @@ what else a consent covers. On a standard setup:
 
 Choose **Take back consent**, tick the box and choose **Take it back**. **This cannot be undone.**
 From then on, what the consent covered is refused. Taking back consent stops future use. It
-**deletes nothing**.
+**deletes nothing**. The exports you made under it can't be saved any more, so save every volume
+first.
 
 ## 11. Erase your data
 
