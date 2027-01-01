@@ -23,8 +23,8 @@ use pos_core::{
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
     ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
     ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
-    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
-    ResidentWithdrawnV1, StoredErasureManifestV1, TimelineId, WallTime,
+    ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1, StoredErasureManifestV1, TimelineId, WallTime,
     EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
@@ -227,6 +227,35 @@ fn ensure_not_erased_since(
     Ok(())
 }
 
+/// Whether a row that is not destroyed has this assignment.
+fn is_assigned(
+    records: &impl ResidentRecordsV1,
+    assignment: ResidentKeyAssignmentV1,
+) -> Outcome<bool> {
+    key_rows(records).map(|rows| {
+        rows.iter()
+            .any(|row| row.assignment == assignment && row.state != ResidentKeyStateV1::Destroyed)
+    })
+}
+
+/// Refuses a room whose retention has ended, and a second provenance key of a
+/// room while the first is not destroyed.
+fn ensure_room_takes(
+    records: &impl ResidentRecordsV1,
+    assignment: ResidentKeyAssignmentV1,
+) -> Outcome<()> {
+    let room_ended = assignment.room().map_or(Ok(false), |room| {
+        has(records, RETENTION_ENDING, &room.inner().to_bytes())
+    })?;
+    if room_ended {
+        return Err(ResidentKeyStoreErrorV1::RetentionEnded);
+    }
+    if assignment.role() == ResidentRoleV1::Provenance && is_assigned(records, assignment)? {
+        return Err(ResidentKeyStoreErrorV1::RoomHasKey);
+    }
+    Ok(())
+}
+
 pub(crate) fn assign(
     records: &mut impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
@@ -237,12 +266,7 @@ pub(crate) fn assign(
     ensure_resident_id_v1(key_id)?;
     ensure_standalone_resident_role_v1(assignment.role())?;
     ensure_unused_id(records, key_id)?;
-    let room_ended = assignment.room().map_or(Ok(false), |room| {
-        has(records, RETENTION_ENDING, &room.inner().to_bytes())
-    })?;
-    if room_ended {
-        return Err(ResidentKeyStoreErrorV1::RetentionEnded);
-    }
+    ensure_room_takes(records, assignment)?;
     if let Some((grant, _)) = assignment.grant() {
         if has(records, GRANT_ENDING, &grant_key(grant))? {
             return Err(ResidentKeyStoreErrorV1::GrantEnded);
