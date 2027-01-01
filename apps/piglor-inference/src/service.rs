@@ -3,6 +3,7 @@
 
 mod connection;
 
+use std::fs;
 use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -114,6 +115,12 @@ impl ServiceV1 {
             refusal: None,
             trouble: record.map(ConnectionEndV1::KeyFile),
         };
+    }
+
+    /// Takes the status file away before a change that can make a deletion
+    /// that it calls final not final.
+    fn remove_status(&self) {
+        fs::remove_file(&self.settings.status_file).ok();
     }
 
     /// Writes the status file. A write that fails is made again at the next

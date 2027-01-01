@@ -20,10 +20,13 @@ only rooms with model residents are closed.
 
 - A Gateway with [Local erasure](../apps/piglor-gateway/README.md#local-erasure-authority) that
   serves with `--require-local-erasure`. Without an erasure identity `switch-on` is refused.
-- The program at `/usr/bin/piglor-inference`, a service user of its own, the units and the script,
-  installed as root:
+- The program at `/usr/bin/piglor-inference`, a service user of its own, the units and the script.
+  The release folder has the units and the script, but **not the program yet**: build it from the
+  source of the same version as the Gateway, with
+  `cargo build --release --locked -p piglor-inference`. Then, as root:
 
   ```bash
+  install -m 0755 target/release/piglor-inference /usr/bin/piglor-inference
   useradd --system --user-group --no-create-home pigloros-inference
   install -m 0755 deploy/systemd/piglor-provenance-keys.sh /usr/local/sbin/piglor-provenance-keys
   install -m 0644 deploy/systemd/piglor-inference.service /etc/systemd/system/
@@ -122,6 +125,10 @@ start with the Gateway is finished, **why the last start was refused**, and the 
 
 The daily check of the copy and every retry run only while the Gateway is connected.
 
+`Trouble:` names what else went wrong since the last finished start, such as a missing credential, a
+held key file or a lost connection. It is cleared by the next finished start. The service also logs
+each reason: `journalctl -u piglor-inference`.
+
 ## When something goes wrong
 
 | `Refused start:` says | What to do |
@@ -165,5 +172,6 @@ For keys that can't be restored. The records of a room whose key is lost can't b
 
 The script then has the database record the lost keys. If that fails, the next start is refused for
 lost keys; run `start-again`, which names them again. The copy at the second place is of the old key
-file and isn't overwritten: remove it. Then start both services, note the new receipt and back up
-the database.
+file and isn't overwritten: remove it. After `start-again-without-old-file` with a backup, set the
+place up again with `add-second-place`, as the command says. Then start both services, prove the new
+copy, note the new receipt and back up the database.

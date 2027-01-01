@@ -95,7 +95,7 @@ A resident key command that refuses is in the guide, under the same heading.
 On a host with the inference service, its key file never stops the Gateway: only rooms with model
 residents stay closed. The journal then has a line that starts with
 `piglor-gateway provenance keys:`, and the [provenance keys guide](provenance-keys-operator-guide.md)
-says what to do. A Gateway that fails with `status=216/GROUP` has that service's drop-in on a host
+says what to do. The service's own journal is `journalctl -u piglor-inference`. A Gateway that fails with `status=216/GROUP` has that service's drop-in on a host
 without the service.
 
 ## Back up
@@ -190,6 +190,11 @@ systemctl stop piglor-gateway \
 If it stopped part way, don't go on: fix the cause and run it all again. Don't run it again after it
 has succeeded: it would keep the new program and units as the previous ones.
 
+On a host with the inference service, the two programs move together too: stop
+`piglor-inference` with the Gateway, keep its old program, and install `piglor-inference` of the same
+version, as the [provenance keys guide](provenance-keys-operator-guide.md#before-you-start) builds
+it. Start it before the Gateway, and put its old program back whenever you put the Gateway's back.
+
 On an Air-Gapped host the program and the closure always move together. Next, from the new
 [release folder](../apps/piglor-gateway/README.md#release-bundle), which holds `closure`, check the
 new closure, keep the old one and put the new one in its place:
@@ -277,6 +282,7 @@ removed. At the end the script names every `replaced-*.db` copy.
 It refuses, and leaves the database as it was, when:
 
 - the Gateway or one of its units runs;
+- a provenance key command runs;
 - the backup doesn't match its manifest or fails the database checks;
 - the backup is of another mode than the installed unit serves;
 - there isn't enough free space;
@@ -511,6 +517,8 @@ signing key, the trust state and the resident key file.
 6. Resident keys: follow the [guide](resident-keys-operator-guide.md#a-restore). Without a copy of
    the key file, [start again](resident-keys-operator-guide.md#starting-again): every Preference and
    OptionSpec whose key is lost reads `410 deleted` from then on, and the command says how many.
+   On a host with the inference service, do the same for its key file, as the
+   [provenance keys guide](provenance-keys-operator-guide.md#a-restore) says.
 7. Start, check health, then do the steps under [Restore](#restore).
 
 This path has not been tried as a whole.

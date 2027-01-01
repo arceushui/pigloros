@@ -207,12 +207,18 @@ impl<'a> ConnectionV1<'a> {
             }
             return self.say_file(Some(look.answer()));
         }
+        // A look can find a copy that isn't ours, which holds back what was
+        // final.
+        if self.started {
+            self.service.remove_status();
+        }
         // Before the start is finished this notes the look and gives no job.
         let job = self
             .holder
             .as_mut()
             .and_then(|holder| holder.prepare_copy(look, now).ok())
             .flatten();
+        self.show_status();
         if let Some(job) = job {
             self.send_off(move || job.run(), EventV1::Copied);
         }
@@ -225,12 +231,23 @@ impl<'a> ConnectionV1<'a> {
         if let Some(holder) = self.holder.as_mut() {
             holder.confirm(copied, WallTime::now()).ok();
         }
+        self.show_status();
+    }
+
+    /// Writes the status file anew while a start is finished.
+    fn show_status(&self) {
+        if let Some(holder) = self.holder.as_ref().filter(|_| self.started) {
+            self.service.write_status(Some(&holder.status()));
+        }
     }
 
     /// Answers what needs the open key file, and looks after it once the start
     /// is finished.
     fn ask_holder(&mut self, request: ResidentChannelRequestV1) -> Result<()> {
         let holder = self.holder.as_mut().ok_or(ConnectionEndV1::OutOfTurn)?;
+        if self.started && matches!(request, ResidentChannelRequestV1::Destroy { .. }) {
+            self.service.remove_status();
+        }
         let answer = match request {
             request if self.started => use_keys(holder, request, self.full)?,
             ResidentChannelRequestV1::Begin(plan) => begin(holder, plan)?,

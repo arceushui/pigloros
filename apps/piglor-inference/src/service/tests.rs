@@ -11,14 +11,16 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use pos_core::{EntityId, ResidentHolderV1, WallTime};
+use pos_core::{EntityId, Hash, ResidentHolderV1, WallTime};
 use pos_crypto::resident::channel::{
     resident_channel_frame_length_v1, resident_channel_frame_v1, ResidentChannelAnswerV1 as Answer,
     ResidentChannelFilePlanV1, ResidentChannelFileV1, ResidentChannelPlaceV1,
     ResidentChannelRefusalV1, ResidentChannelRequestV1 as Request, ResidentChannelStateV1,
 };
-use pos_crypto::resident::key_file::ResidentDeletionV1;
-use pos_crypto::resident::keys::{ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1};
+use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentKeyFileV1};
+use pos_crypto::resident::keys::{
+    ResidentKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1,
+};
 use pos_resident_keys::{
     ResidentFileActionsV1, ResidentFilePlanV1, ResidentKeyHolder, ResidentPlaceAnswerV1,
 };
@@ -408,6 +410,117 @@ fn keys_are_reserved_handed_out_released_and_destroyed() -> TestResult {
         assert_eq!((key.handed_out, key.kept_out_of_copy), (is_kept, is_kept));
     }
     assert_eq!((file.log.len(), file.held_numbers), (1, vec![3]));
+    Ok(())
+}
+
+/// Whether any 32 bytes of `bytes`, as they are or as hex digits, are the
+/// material of one of the keys with these digests.
+fn holds_a_key(bytes: &[u8], digests: &[Hash]) -> TestResult<bool> {
+    let from_hex = bytes.windows(64).filter_map(|window| {
+        let text = std::str::from_utf8(window).ok()?;
+        let mut found = [0; 32];
+        for (index, byte) in found.iter_mut().enumerate() {
+            let pair = text.get(2 * index..2 * index + 2)?;
+            *byte = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(found)
+    });
+    let as_they_are = bytes
+        .windows(32)
+        .filter_map(|window| <[u8; 32]>::try_from(window).ok());
+    for material in as_they_are.chain(from_hex) {
+        let digest = ResidentKeyV1::new([1; 16], material)?.material_digest();
+        if digests.contains(&digest) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// No key of the file is in a message, in what the service logs or in its
+/// status.
+#[test]
+fn no_key_leaves_the_service() -> TestResult {
+    let host = Host::switched_on()?;
+    host.serve()?;
+    let mut client = host.connect()?;
+    let mut said = Vec::new();
+    let mut ask = |client: &mut Client, request: Request| -> TestResult<Answer> {
+        said.extend(request.to_bytes()?);
+        let answer = client.ask(&request)?;
+        said.extend(answer.to_bytes()?);
+        Ok(answer)
+    };
+    let Answer::Read { file, .. } = ask(&mut client, Request::Start)? else {
+        return Err("no file".into());
+    };
+    ask(&mut client, Request::Begin(plan(&file)))?;
+    ask(&mut client, Request::Finish)?;
+    let mut handed_out = Vec::new();
+    for kept_out_of_copy in [false, true] {
+        let reserve = Request::Reserve { kept_out_of_copy };
+        let Answer::Reserved {
+            key_id: Some(key_id),
+        } = ask(&mut client, reserve)?
+        else {
+            return Err("no key".into());
+        };
+        ask(&mut client, Request::HandOut { key_id })?;
+        handed_out.push(key_id);
+    }
+    ask(&mut client, sync(None))?;
+
+    let bytes = fs::read(host.key_file())?;
+    let key_file = ResidentKeyFileV1::open(&bytes, &file_key(), ResidentHolderV1::Inference)?;
+    let keys = key_file.shared.keys.iter();
+    let keys: Vec<_> = keys.chain(&key_file.host.kept_out_keys).collect();
+    assert!(handed_out
+        .iter()
+        .all(|id| keys.iter().any(|entry| entry.key.id() == *id)));
+    let digests: Vec<_> = keys
+        .iter()
+        .map(|entry| entry.key.material_digest())
+        .collect();
+
+    // The status of the started connection, and then of the ended one.
+    client.hello()?;
+    said.extend(fs::read(host.run.path().join("keys.status.v1"))?);
+    ask_for_no_such_key(client)?;
+    said.extend(host.status()?.into_bytes());
+    said.extend(host.log.text().into_bytes());
+    assert!(!holds_a_key(&said, &digests)?);
+    Ok(())
+}
+
+/// Ends the connection with a trouble that is logged.
+fn ask_for_no_such_key(mut client: Client) -> TestResult {
+    client.send(&Request::HandOut { key_id: [9; 16] })?;
+    client.closed();
+    Ok(())
+}
+
+#[test]
+fn the_status_is_taken_away_before_a_deletion() -> TestResult {
+    let host = Host::switched_on()?;
+    host.serve()?;
+    let mut client = host.connect()?;
+    client.started()?;
+    let key_id = client.reserve(false)?;
+    assert_eq!(client.ask(&Request::HandOut { key_id })?, Answer::Done);
+    client.hello()?;
+    let status = host.run.path().join("keys.status.v1");
+    assert!(status.exists());
+
+    // From here on no status can be written.
+    fs::create_dir(host.run.path().join("keys.status.v1.new"))?;
+    let destroy = Request::Destroy {
+        deletion: retention(vec![key_id]),
+        time: TIME,
+    };
+    let destroyed = client.ask(&destroy)?;
+    assert!(matches!(destroyed, Answer::Destroyed { .. }));
+    client.hello()?;
+    assert!(!status.exists());
     Ok(())
 }
 

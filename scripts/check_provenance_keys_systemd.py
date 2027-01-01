@@ -299,6 +299,14 @@ def starting_again(gateway: Gateway) -> None:
     status_says(FINISHED, "Backup: none.")
     stop_both(gateway)
 
+    # Stopped before step 3, then run again: what it finished is still said.
+    final = digest(FINAL)
+    root("mv", FINAL, NEW)
+    finished = keys(*command, code=81)
+    check("had written the key file under the new file key" in finished, "the report was lost")
+    check(digest(FINAL) == final and not exists(NEW), "step 3 didn't run")
+    nothing_handed_over_is_left()
+
 
 def drill(binary: str, inference: str, signer_tool: str, work: str) -> str:
     """Returns the private recovery key of this run."""

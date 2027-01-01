@@ -29,6 +29,7 @@ LINKED = (
     "docs/gateway-operator-runbook.md",
     "docs/resident-keys-operator-guide.md",
     "apps/piglor-gateway/README.md",
+    "docs/provenance-keys-operator-guide.md",
 )
 # A Markdown link: its text, which may hold brackets, its target and the target's heading.
 LINK = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(([^)#\s]*)(#[^)\s]*)?\)")

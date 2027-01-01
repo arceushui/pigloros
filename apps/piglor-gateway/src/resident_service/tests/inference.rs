@@ -38,6 +38,8 @@ enum Turn {
     Bytes(Vec<u8>),
     /// Never answer it.
     Silent,
+    /// Do what was asked and close the connection before the answer.
+    Lost,
 }
 
 type Script = Box<dyn FnMut(&Request, Option<&mut ResidentKeyHolder>) -> Turn + Send>;
@@ -63,6 +65,10 @@ const fn is_start(request: &Request) -> bool {
 
 const fn is_begin(request: &Request) -> bool {
     matches!(request, Request::Begin(_))
+}
+
+const fn is_finish(request: &Request) -> bool {
+    matches!(request, Request::Finish)
 }
 
 const fn is_sync(request: &Request) -> bool {
@@ -212,6 +218,10 @@ fn converse(
             Turn::Serve => answer(&mut holder, state, request),
             Turn::Say(answer) => Some(answer),
             Turn::Silent => continue,
+            Turn::Lost => {
+                answer(&mut holder, state, request);
+                None
+            }
             Turn::Bytes(bytes) => {
                 stream.write_all(&bytes).ok();
                 None
@@ -888,9 +898,15 @@ async fn no_key_is_given_without_one_left_or_without_the_store() -> TestResult {
 async fn a_refused_start_is_recorded_and_told() -> TestResult {
     let host = Host::switched_off()?;
     let service = Service::switched_on()?;
+    let older = fs::read(service.key_file_path())?;
     let (gateway, _, _) = host.composed(ResidentPlaceRunnerV1::default())?;
     let started = LinkV1::start(&service.places(), &gateway.store).await;
-    drop(started?);
+    let mut link = started?;
+    // The store's note passes the number of the older file.
+    let given = link.assign(&gateway.store, room(1), false).await?;
+    assert!(given.is_some());
+    link.sync(&gateway.store).await?;
+    drop(link);
     gateway.shutdown().await?;
     drop(gateway);
     fs::remove_file(service.key_file_path())?;
@@ -898,9 +914,10 @@ async fn a_refused_start_is_recorded_and_told() -> TestResult {
     let refused = Err(Closed::Refused(ResidentStartRefusalV1::KeyFileLostOrOld));
     let stopped = {
         let serving = serve_beside(&host, service.places())?;
-        for unreadable in [false, true] {
-            if unreadable {
-                fs::write(service.key_file_path(), b"no key file")?;
+        // A lost file, then an older one, then one that can't be read.
+        for content in [None, Some(older), Some(b"no key file".to_vec())] {
+            if let Some(content) = content {
+                fs::write(service.key_file_path(), content)?;
                 fs::set_permissions(service.key_file_path(), Permissions::from_mode(0o600))?;
             }
             let starts = service.count(is_start);
@@ -926,6 +943,107 @@ async fn a_refused_start_is_recorded_and_told() -> TestResult {
     };
     stopped?;
     Ok(())
+}
+
+/// A start, once more if the first connection is lost.
+async fn start_through(places: &InferencePlacesV1, store: &StoreExecutor) -> TestResult<LinkV1> {
+    let first = LinkV1::start(places, store).await;
+    match first {
+        Ok(link) => Ok(link),
+        Err(closed) => {
+            assert_eq!(closed, Closed::Away);
+            let again = LinkV1::start(places, store).await;
+            Ok(again?)
+        }
+    }
+}
+
+/// The key of room 1, asked for once more on a new connection if the first is
+/// lost.
+async fn assign_through(
+    link: LinkV1,
+    service: &Service,
+    store: &StoreExecutor,
+) -> TestResult<(LinkV1, [u8; 16])> {
+    let mut link = link;
+    let assigned = link.assign(store, room(1), false).await;
+    let given = match assigned {
+        Ok(given) => given,
+        Err(closed) => {
+            assert_eq!(closed, Closed::Away);
+            link = start_through(&service.places(), store).await?;
+            // The start marks the key of every row.
+            let handed_out = service.key_file()?.host.handed_out;
+            for row in rows(store).await {
+                assert!(handed_out.contains(&row.key_id));
+            }
+            link.assign(store, room(1), false).await?
+        }
+    };
+    Ok((link, given.ok_or("no key was given")?))
+}
+
+/// A sync, once more on a new connection if the first is lost.
+async fn sync_through(
+    link: LinkV1,
+    places: &InferencePlacesV1,
+    store: &StoreExecutor,
+) -> TestResult {
+    let mut link = link;
+    let synced = link.sync(store).await;
+    if let Err(closed) = synced {
+        assert_eq!(closed, Closed::Away);
+        link = start_through(places, store).await?;
+        link.sync(store).await?;
+    }
+    drop(link);
+    Ok(())
+}
+
+/// Start, assign and destroy, with the connection lost once at `met`.
+async fn lost_once(met: fn(&Request) -> bool, turn: Turn) -> TestResult {
+    let host = Host::switched_off()?;
+    let service = Service::switched_on()?;
+    let (gateway, _, _) = host.composed(ResidentPlaceRunnerV1::default())?;
+    let places = service.places();
+    service.play(once(met, turn));
+
+    let link = start_through(&places, &gateway.store).await?;
+    let (link, key_id) = assign_through(link, &service, &gateway.store).await?;
+    let found: Vec<_> = rows(&gateway.store)
+        .await
+        .iter()
+        .map(|row| row.key_id)
+        .collect();
+    assert_eq!(found, [key_id]);
+    assert!(service.key_file()?.host.handed_out.contains(&key_id));
+
+    end_retention(&gateway.store, room(1))
+        .await
+        .ok_or("not ended")?;
+    sync_through(link, &places, &gateway.store).await?;
+    assert_eq!(
+        states(&gateway.store).await,
+        [ResidentKeyStateV1::Destroyed]
+    );
+    assert!(!service.holds(key_id)?);
+    // The connection was lost, so another start was made.
+    assert!(service.count(is_start) > 1);
+    gateway.shutdown().await?;
+    Ok(())
+}
+
+/// A connection that is lost around any step of a start, an assignment or a
+/// destruction loses no key: another start and another try finish it.
+#[tokio::test]
+async fn a_connection_lost_at_any_step_is_made_good() -> TestResult {
+    lost_once(is_begin, Turn::Lost).await?;
+    lost_once(is_finish, Turn::Lost).await?;
+    lost_once(is_reserve, Turn::Lost).await?;
+    // Between the commit of the row and the mark in the key file.
+    lost_once(is_hand_out, Turn::Bytes(Vec::new())).await?;
+    lost_once(is_hand_out, Turn::Lost).await?;
+    lost_once(is_destroy, Turn::Lost).await
 }
 
 /// A host without the service, and one whose provenance keys were never

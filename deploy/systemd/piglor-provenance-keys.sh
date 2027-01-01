@@ -452,9 +452,15 @@ case "${ended}" in
     exit 80
     ;;
   'exited 81')
+    # A starting again said what it finished into the file of the lost keys.
+    [[ ! -s "${lost}" ]] || cat -- "${lost}" >&2
     put_in_place
+    again="the command"
+    if [[ "${command}" == start-again-without-old-file ]]; then
+      again=start-again
+    fi
     say "An earlier run was finished and its credential is in place, but what you asked for" \
-      "wasn't done. Run the command again if it is still needed."
+      "wasn't done. Run ${again} if it is still needed."
     exit 81
     ;;
   *)

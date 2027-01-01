@@ -272,6 +272,18 @@ fn every_refusal_of_the_key_file_says_what_to_do() {
         ),
         (Key::BackupExists, "There is a backup already."),
         (
+            Key::KeyFileNotRead,
+            "The key file that is there couldn't be read.",
+        ),
+        (
+            Key::KeyFileNotPrivate,
+            "The key file that is there isn't a private file",
+        ),
+        (
+            Key::KeyFileTooLarge,
+            "The key file that is there is larger than a key file can be.",
+        ),
+        (
             Key::RestoreNotFinished,
             "The key file is written, but the record of its restore can't be finished.",
         ),
