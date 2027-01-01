@@ -32,6 +32,7 @@ const DEFAULTS: ResidentRulesV1 = ResidentRulesV1 {
     target_acts_max: 3,
     target_window: 60,
     goodbye_ticks: 10,
+    quiet_ticks: 10,
     fade_ticks: 100,
 };
 
@@ -58,6 +59,7 @@ fn every_rule_is_read_at_its_largest_value() {
         ("resident_target_acts_max", 16),
         ("resident_target_window", 256),
         ("resident_goodbye_ticks", 256),
+        ("resident_quiet_ticks", 256),
         ("resident_fade_ticks", 1_000_000),
     ]);
     assert_eq!(
@@ -71,6 +73,7 @@ fn every_rule_is_read_at_its_largest_value() {
             target_acts_max: 16,
             target_window: 256,
             goodbye_ticks: 256,
+            quiet_ticks: 256,
             fade_ticks: 1_000_000,
         }))
     );
@@ -100,6 +103,8 @@ fn a_value_outside_its_range_is_refused() {
         ("resident_target_window", 0),
         ("resident_target_window", 257),
         ("resident_goodbye_ticks", 257),
+        ("resident_quiet_ticks", 0),
+        ("resident_quiet_ticks", 257),
         ("resident_fade_ticks", 1_000_001),
         ("resident_tier_max", -1),
     ] {

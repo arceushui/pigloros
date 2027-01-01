@@ -51,6 +51,7 @@ const fn rules() -> pos_plugin_agent::resident::rules::ResidentRulesV1 {
         target_acts_max: 3,
         target_window: 60,
         goodbye_ticks: 10,
+        quiet_ticks: 10,
         fade_ticks: 100,
     }
 }

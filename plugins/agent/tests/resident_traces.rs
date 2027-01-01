@@ -1,5 +1,6 @@
 //! The plugin against the Python models, Tick by Tick: commit checks and
-//! catalogues against the speech model, steps and state against the step model.
+//! catalogues against the speech model, steps and state against the step model,
+//! from the whole history and from the acts the host names alone.
 
 include!("resident_support/shared.rs");
 include!("resident_support/rooms.rs");
@@ -23,8 +24,8 @@ type Commit = (usize, usize, u16, Option<u16>, Option<u64>, u8);
 
 #[derive(Deserialize)]
 struct Run {
-    /// w, d, K, W, cap, fade, memory and relationship limits.
-    rules: [u64; 8],
+    /// w, d, K, Q, W, cap, fade, memory and relationship limits.
+    rules: [u64; 9],
     ticks: Vec<Line>,
     states: Vec<String>,
 }
@@ -49,12 +50,13 @@ const fn kind_of(code: u16) -> SpeechKindV1 {
     }
 }
 
-fn room_of(values: [u64; 8]) -> ResidentRoomV1 {
-    let [window, distance, goodbye, cap_window, cap, fade, memory, relationships] = values;
+fn room_of(values: [u64; 9]) -> ResidentRoomV1 {
+    let [window, distance, goodbye, quiet, cap_window, cap, fade, memory, relationships] = values;
     let mut rules = rules();
     rules.act_window = window;
     rules.commit_distance = distance;
     rules.goodbye_ticks = goodbye;
+    rules.quiet_ticks = quiet;
     rules.target_window = cap_window;
     rules.target_acts_max = usize::try_from(cap).test_ok();
     rules.fade_ticks = fade;
@@ -71,7 +73,69 @@ fn history(resident: EntityId, acts: &[SpeechActV1]) -> ResidentHistoryV1 {
     ResidentHistoryV1::try_new(resident, &items_of(resident, acts)).test_ok()
 }
 
-fn commit(room: &ResidentRoomV1, tick: u64, row: Commit, acts: &mut Vec<SpeechActV1>) {
+/// The acts the host names for the resident of `state` at the step of `tick`.
+fn named(
+    room: &ResidentRoomV1,
+    state: &StateRecordV1,
+    acts: &[SpeechActV1],
+    tick: u64,
+) -> Vec<SpeechActV1> {
+    let rules = &room.rules;
+    let resident = state.fields().resident;
+    let (window, distance) = (rules.act_window, rules.commit_distance);
+    let horizon = state
+        .fields()
+        .horizon
+        .unwrap_or_else(|| tick.saturating_sub(window + 1));
+    let since = horizon.saturating_sub(3 * window + 2 * distance);
+    let replies_since = horizon.saturating_sub(4 * window + 2 * distance);
+    let own_since = tick.saturating_sub(
+        (4 * window + 2 * distance)
+            .max(rules.target_window)
+            .max(rules.goodbye_ticks)
+            .max(rules.quiet_ticks),
+    );
+    let mine: Vec<&SpeechActV1> = acts
+        .iter()
+        .filter(|act| act.actor == resident || act.target == resident)
+        .collect();
+    let keep = |act: &SpeechActV1| {
+        let goodbye = act.kind == SpeechKindV1::Leave;
+        let reply = matches!(act.kind, SpeechKindV1::Accept | SpeechKindV1::Refuse);
+        // The latest goodbye between the two, or the latest other word to it.
+        let stands = (goodbye || act.target == resident)
+            && !mine.iter().any(|after| {
+                after.tick > act.tick
+                    && (after.kind == SpeechKindV1::Leave) == goodbye
+                    && ((after.actor, after.target) == (act.actor, act.target)
+                        || goodbye && (after.actor, after.target) == (act.target, act.actor))
+            });
+        stands
+            || act.tick >= since
+            || (act.actor == resident && act.tick >= own_since)
+            || (act.target == resident && reply && act.tick >= replies_since)
+    };
+    mine.iter()
+        .copied()
+        .filter(|&act| {
+            keep(act)
+                || mine.iter().any(|answer| {
+                    answer.tick >= since
+                        && answer.names == Some(act.tick)
+                        && (answer.actor, answer.target) == (act.target, act.actor)
+                })
+        })
+        .copied()
+        .collect()
+}
+
+fn commit(
+    room: &ResidentRoomV1,
+    states: &[StateRecordV1; 3],
+    tick: u64,
+    row: Commit,
+    acts: &mut Vec<SpeechActV1>,
+) {
     let (actor, target, kind, topic, names, expected) = row;
     let chosen = act(
         tick,
@@ -82,6 +146,9 @@ fn commit(room: &ResidentRoomV1, tick: u64, row: Commit, acts: &mut Vec<SpeechAc
         names,
     );
     let checked = check_commit(room, &history(chosen.actor, acts), &chosen);
+    let heard = named(room, &states[actor], acts, tick);
+    let again = check_commit(room, &history(chosen.actor, &heard), &chosen);
+    assert_eq!(again, checked, "{row:?} at Tick {tick}");
     let outcome = match checked {
         Ok(()) => 0,
         Err(ModelNoActionV2::TargetCap) => 17,
@@ -143,14 +210,20 @@ fn replay(run: &Run) {
     let mut states = RESIDENTS.map(|start| StateRecordV1::empty(id(start)));
     for (line, tick) in run.ticks.iter().zip(1_u64..) {
         for &row in &line.commits {
-            commit(&room, tick, row, &mut acts);
+            commit(&room, &states, tick, row, &mut acts);
         }
         for (index, state) in states.iter_mut().enumerate() {
             let resident = state.fields().resident;
+            let heard = named(&room, state, &acts, tick);
             let offered = catalogue_line(&room, resident, &acts, tick);
             assert_eq!(offered, line.catalogues[index], "{index} at Tick {tick}");
+            let narrowed = catalogue_line(&room, resident, &heard, tick);
+            assert_eq!(narrowed, offered, "{index} at Tick {tick}");
+            let mut again = state.clone();
             let staged = step(&room, state, tick, &acts, &society);
             assert_eq!(staged, line.events[index], "{index} at Tick {tick}");
+            let renamed = step(&room, &mut again, tick, &heard, &society);
+            assert_eq!(renamed, staged, "{index} at Tick {tick}");
         }
         if let Some(value) = line.fact {
             society.push(ObservedItemV1::Fact {

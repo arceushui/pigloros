@@ -49,8 +49,9 @@ pub fn resident_catalogue(
 /// # Errors
 ///
 /// Returns [`ModelNoActionV2::ExchangeClosed`] where the act has no place any
-/// more or is none the resident could have chosen, or
-/// [`ModelNoActionV2::TargetCap`] for a starting act at the cap.
+/// more, being answered, closed by a goodbye, held back, just said or overtaken
+/// by what was said since it was chosen, or is none the resident could have
+/// chosen; or [`ModelNoActionV2::TargetCap`] for a starting act at the cap.
 pub fn check_commit(
     room: &ResidentRoomV1,
     history: &ResidentHistoryV1,
@@ -109,6 +110,20 @@ impl<'a> Dialogue<'a> {
             .rfind(|act| act.kind == kind && act.topic == topic)
     }
 
+    /// The Tick of the latest goodbye between the two, whoever said it.
+    fn latest_goodbye(&self, tick: u64) -> Option<u64> {
+        self.before(tick)
+            .iter()
+            .rfind(|act| act.kind == SpeechKindV1::Leave)
+            .map(|leave| leave.tick)
+    }
+
+    /// The questions and offers the resident committed before `tick`.
+    fn questions(&self, tick: u64) -> impl Iterator<Item = &'a SpeechActV1> + use<'_, 'a> {
+        self.said(tick, self.resident)
+            .filter(|act| matches!(act.kind, SpeechKindV1::Ask | SpeechKindV1::Offer))
+    }
+
     /// The question or offer of `actor` that the other may still answer.
     fn open_item(
         &self,
@@ -152,6 +167,29 @@ impl<'a> Dialogue<'a> {
                 })
     }
 
+    /// Whether a question or offer was awaiting its answer at some Tick from
+    /// the commit distance before `tick` to `tick`.
+    fn was_awaiting(&self, tick: u64, kind: SpeechKindV1, topic: Option<u16>) -> bool {
+        (tick.saturating_sub(self.room.rules.commit_distance)..=tick)
+            .any(|earlier| self.awaiting(earlier, kind, topic))
+    }
+
+    /// Whether the resident is still waiting to be answered.
+    fn waiting(&self, tick: u64) -> bool {
+        self.questions(tick)
+            .any(|item| self.was_awaiting(tick, item.kind, item.topic))
+    }
+
+    /// Whether a question or offer made since the latest goodbye went
+    /// unanswered, and the resident stopped waiting for it lately.
+    fn gave_up(&self, tick: u64) -> bool {
+        let until = tick.saturating_sub(self.room.rules.commit_distance);
+        let from = until.saturating_sub(self.room.rules.act_window);
+        self.questions(tick)
+            .filter(|item| !self.closed(tick, item.tick) && !self.answered(tick, item))
+            .any(|item| (from..until).any(|earlier| self.awaiting(earlier, item.kind, item.topic)))
+    }
+
     /// Whether `act` is the other's reply to an act of `kind`.
     fn replies(&self, act: &SpeechActV1, kind: SpeechKindV1) -> bool {
         if kind == SpeechKindV1::Greet {
@@ -174,24 +212,37 @@ impl<'a> Dialogue<'a> {
             || self
                 .said(tick, self.other)
                 .any(|act| recent(act) && self.replies(act, kind))
-            || (awaits
-                && (tick.saturating_sub(distance)..=tick)
-                    .any(|earlier| self.awaiting(earlier, kind, topic)))
+            || (awaits && self.was_awaiting(tick, kind, topic))
     }
 
-    /// Whether the resident said goodbye lately and the other has not chosen to
-    /// speak since it could hear it.
+    /// Whether the other has spoken again: an act other than a goodbye, chosen
+    /// after `since` could be heard.
+    fn spoke_since(&self, tick: u64, since: u64) -> bool {
+        self.said(tick, self.other)
+            .any(|act| act.kind != SpeechKindV1::Leave && self.request_tick(act) > since)
+    }
+
+    /// Whether a goodbye passed between the two lately, either way, and the
+    /// other has not spoken again.
     fn holding_back(&self, tick: u64) -> bool {
-        self.said(tick, self.resident)
-            .rfind(|act| act.kind == SpeechKindV1::Leave)
-            .is_some_and(|leave| {
-                tick - leave.tick <= self.room.rules.goodbye_ticks
-                    && !self.said(tick, self.other).any(|act| {
-                        !matches!(
-                            act.kind,
-                            SpeechKindV1::Accept | SpeechKindV1::Refuse | SpeechKindV1::Leave
-                        ) && self.request_tick(act) > leave.tick
-                    })
+        let rules = &self.room.rules;
+        let span = rules.goodbye_ticks.max(rules.act_window);
+        self.latest_goodbye(tick)
+            .is_some_and(|left| tick - left <= span && !self.spoke_since(tick, left))
+    }
+
+    /// Whether a hello may be started: no answer is awaited, and nothing was
+    /// said for the quiet ticks or a goodbye came last.
+    fn apart(&self, tick: u64) -> bool {
+        let since = tick.saturating_sub(self.room.rules.quiet_ticks);
+        let spoke = self
+            .before(tick)
+            .iter()
+            .rfind(|act| act.kind != SpeechKindV1::Leave)
+            .map(|act| act.tick);
+        !self.waiting(tick)
+            && spoke.is_none_or(|at| {
+                at < since || self.latest_goodbye(tick).is_some_and(|left| left >= at)
             })
     }
 
@@ -237,20 +288,15 @@ impl<'a> Dialogue<'a> {
                 let since = goodbye.tick.saturating_sub(rules.commit_distance);
                 goodbye.tick.saturating_add(rules.act_window) >= tick
                     && !self.left_since(tick, since)
-                    && !self.said(tick, self.other).any(|act| {
-                        act.kind != SpeechKindV1::Leave && self.request_tick(act) > goodbye.tick
-                    })
+                    && !self.spoke_since(tick, goodbye.tick)
             })
     }
 
-    /// Whether both have spoken lately, so that there is a talk to end.
+    /// Whether there is a talk to end: both have spoken since the latest
+    /// goodbye, and did so lately or the resident was met with silence.
     fn talking(&self, tick: u64) -> bool {
         let rules = &self.room.rules;
-        let left = self
-            .before(tick)
-            .iter()
-            .rfind(|act| act.kind == SpeechKindV1::Leave)
-            .map(|leave| leave.tick);
+        let left = self.latest_goodbye(tick);
         let last = |actor| {
             self.said(tick, actor)
                 .rfind(|act| act.kind != SpeechKindV1::Leave && left.is_none_or(|at| act.tick > at))
@@ -260,8 +306,9 @@ impl<'a> Dialogue<'a> {
         last(self.resident)
             .zip(last(self.other))
             .is_some_and(|(own, theirs)| {
-                own.max(theirs).saturating_add(rules.act_window) >= tick
-                    && own.abs_diff(theirs) <= gap
+                let lately = own.max(theirs).saturating_add(rules.act_window) >= tick
+                    && own.abs_diff(theirs) <= gap;
+                lately || self.gave_up(tick)
             })
     }
 
@@ -290,7 +337,8 @@ impl<'a> Dialogue<'a> {
             .open_greeting(tick)
             .map(|greeting| Some(greeting.tick))
             .or_else(|| {
-                (may_start && !self.said_lately(tick, SpeechKindV1::Greet, None)).then_some(None)
+                let fresh = may_start && !self.said_lately(tick, SpeechKindV1::Greet, None);
+                (fresh && self.apart(tick)).then_some(None)
             });
         if let Some(names) = greeting {
             entries.push(self.entry(tick, SpeechKindV1::Greet, None, names));
@@ -298,7 +346,7 @@ impl<'a> Dialogue<'a> {
         let goodbye = self
             .open_goodbye(tick)
             .map(|goodbye| Some(goodbye.tick))
-            .or_else(|| self.talking(tick).then_some(None));
+            .or_else(|| (!self.waiting(tick) && self.talking(tick)).then_some(None));
         if let Some(names) = goodbye {
             entries.push(self.entry(tick, SpeechKindV1::Leave, None, names));
         }
@@ -331,6 +379,19 @@ impl<'a> Dialogue<'a> {
         }
     }
 
+    /// Whether what was said since a starting act was chosen leaves it no
+    /// place: a goodbye, and for a hello any word but a hello.
+    fn overtaken(&self, act: &SpeechActV1) -> bool {
+        let chosen = self.request_tick(act);
+        self.before(act.tick)
+            .iter()
+            .filter(|said| said.tick >= chosen)
+            .any(|said| {
+                said.kind == SpeechKindV1::Leave
+                    || (act.kind == SpeechKindV1::Greet && said.kind != SpeechKindV1::Greet)
+            })
+    }
+
     /// Whether the chosen act still has a place at its commit Tick.
     fn has_place(&self, act: &SpeechActV1) -> bool {
         let tick = act.tick;
@@ -345,9 +406,17 @@ impl<'a> Dialogue<'a> {
                         own.kind == SpeechKindV1::Greet && own.tick.saturating_add(distance) >= at
                     })
             }
-            (SpeechKindV1::Leave, Some(at)) => !self.left_since(tick, at.saturating_sub(distance)),
-            (SpeechKindV1::Leave, None) => !self.left_since(tick, self.request_tick(act)),
-            _ => !self.holding_back(tick) && !self.said_lately(tick, act.kind, act.topic),
+            (SpeechKindV1::Leave, Some(at)) => {
+                !self.left_since(tick, at.saturating_sub(distance)) && !self.spoke_since(tick, at)
+            }
+            (SpeechKindV1::Leave, None) => {
+                !self.left_since(tick, self.request_tick(act)) && !self.waiting(tick)
+            }
+            _ => {
+                !self.holding_back(tick)
+                    && !self.overtaken(act)
+                    && !self.said_lately(tick, act.kind, act.topic)
+            }
         }
     }
 }

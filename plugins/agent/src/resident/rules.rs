@@ -45,8 +45,11 @@ pub struct ResidentRulesV1 {
     /// What one resident may start with one participant in `target_window`.
     pub target_acts_max: usize,
     pub target_window: u64,
-    /// Ticks for which a resident holds back after saying goodbye.
+    /// Ticks for which a goodbye between two keeps a resident from starting
+    /// anything with the other, never less than `act_window`.
     pub goodbye_ticks: u64,
+    /// Ticks without a word between two before a new hello can be said.
+    pub quiet_ticks: u64,
     /// Ticks without contact per point a friendship loses; 0 for no fading.
     pub fade_ticks: u64,
 }
@@ -130,6 +133,7 @@ impl ResidentRulesV1 {
             target_acts_max: room.size_or("resident_target_acts_max", 0..=16, 3)?,
             target_window: room.count_or("resident_target_window", 1..=256, 60)?,
             goodbye_ticks: room.count_or("resident_goodbye_ticks", 0..=256, 10)?,
+            quiet_ticks: room.count_or("resident_quiet_ticks", 1..=256, 10)?,
             fade_ticks: room.count_or("resident_fade_ticks", 0..=1_000_000, 100)?,
         };
         if tier == 0 {

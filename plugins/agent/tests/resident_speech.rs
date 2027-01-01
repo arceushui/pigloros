@@ -143,10 +143,10 @@ fn the_catalogue_follows_a_talk_through_its_golden_sections() {
         act(2, a(), r(), Ask, Some(1), None),
         act(4, r(), a(), Accept, Some(1), Some(2)),
         act(6, r(), a(), Leave, None, None),
-        act(8, a(), r(), Greet, None, None),
+        act(18, a(), r(), Greet, None, None),
     ];
     let history = history(r(), &acts);
-    for (tick, entries) in [(1, 9), (3, 11), (5, 10), (7, 5), (9, 9)] {
+    for (tick, entries) in [(1, 9), (3, 10), (5, 9), (7, 5), (19, 9)] {
         let catalogue = resident_catalogue(&room, &history, tick);
         assert_eq!(catalogue.len(), entries, "Tick {tick}");
         assert_eq!(section(catalogue), golden(&format!("catalogue_{tick}")));
@@ -165,19 +165,24 @@ fn a_cap_stops_what_is_started_and_nothing_else() {
     assert_eq!(offers(&room, &acts, a(), b(), 61), STARTS);
     acts.push(act(4, b(), a(), Greet, None, None));
     acts.push(act(5, b(), a(), Offer, Some(1), None));
+    // No goodbye while the question is waiting to be answered.
     assert_eq!(
         offers(&room, &acts, a(), b(), 6),
+        ["accept@5", "greet@4", "refuse@5"]
+    );
+    assert_eq!(
+        offers(&room, &acts, a(), b(), 8),
         ["accept@5", "greet@4", "leave", "refuse@5"]
     );
     for free in [
-        act(7, a(), b(), Accept, Some(1), Some(5)),
-        act(7, a(), b(), Refuse, Some(1), Some(5)),
-        act(7, a(), b(), Greet, None, Some(4)),
-        act(7, a(), b(), Leave, None, None),
+        act(8, a(), b(), Accept, Some(1), Some(5)),
+        act(8, a(), b(), Refuse, Some(1), Some(5)),
+        act(8, a(), b(), Greet, None, Some(4)),
+        act(8, a(), b(), Leave, None, None),
     ] {
         assert_eq!(check(&room, &acts, free), Ok(()), "{free:?}");
     }
-    let capped = act(7, a(), b(), Offer, Some(1), None);
+    let capped = act(8, a(), b(), Offer, Some(1), None);
     assert_eq!(check(&room, &acts, capped), CAPPED);
 }
 
@@ -210,7 +215,7 @@ fn an_offer_and_a_question_on_one_topic_are_both_answered() {
     ];
     assert_eq!(
         offers(&room, &acts, a(), b(), 3),
-        ["accept@2", "ask", "greet", "offer", "refuse@2", "tell"]
+        ["accept@2", "ask", "offer", "refuse@2", "tell"]
     );
     acts.push(act(4, a(), b(), Accept, Some(1), Some(2)));
     for (tick, listed) in [(5, true), (8, true), (9, false)] {
@@ -281,14 +286,14 @@ fn a_talk_after_a_goodbye_takes_no_act_of_the_goodbyes_tick() {
 }
 
 #[test]
-fn an_answer_does_not_end_the_holding_back() {
+fn an_answer_ends_the_holding_back() {
     let room = pair();
     let acts = [
         act(3, a(), b(), Ask, Some(1), None),
         act(5, a(), b(), Leave, None, None),
         act(7, b(), a(), Accept, Some(1), Some(3)),
     ];
-    assert_eq!(offers(&room, &acts, a(), b(), 8), Vec::<String>::new());
+    assert_eq!(offers(&room, &acts, a(), b(), 8), ["offer", "tell"]);
 }
 
 #[test]
@@ -355,7 +360,11 @@ fn one_greeting_back_covers_every_greeting_before_it() {
     ];
     assert!(offers(&room, &acts, b(), a(), 4).contains(&"greet@3".to_owned()));
     assert!(offers(&room, &acts, b(), a(), 7).contains(&"greet@3".to_owned()));
-    assert!(offers(&room, &acts, b(), a(), 8).contains(&"greet".to_owned()));
+    // Greeted lately, the two are not apart until the quiet ticks have passed.
+    for (tick, listed) in [(8, false), (13, false), (14, true)] {
+        let offered = offers(&room, &acts, b(), a(), tick);
+        assert_eq!(lists(&offered, "greet"), listed, "{tick}");
+    }
     acts.push(act(4, b(), a(), Greet, None, Some(3)));
     assert!(!offers(&room, &acts, b(), a(), 5).contains(&"greet@3".to_owned()));
     let back = act(6, b(), a(), Greet, None, Some(3));
@@ -445,10 +454,13 @@ fn a_goodbye_can_be_said_only_to_one_who_has_spoken_lately() {
     assert!(offers(&room, &talk, a(), b(), 7).contains(&leave));
     assert!(!offers(&room, &talk, a(), b(), 8).contains(&leave));
     let far_apart = [
-        act(1, a(), b(), Ask, Some(1), None),
+        act(1, a(), b(), Tell, Some(1), None),
         act(7, b(), a(), Tell, Some(1), None),
     ];
     assert!(!offers(&room, &far_apart, a(), b(), 8).contains(&leave));
+    // One met with silence can still say goodbye.
+    let unanswered = [act(1, a(), b(), Ask, Some(1), None), far_apart[1]];
+    assert!(offers(&room, &unanswered, a(), b(), 8).contains(&leave));
     let one_sided = [act(3, b(), a(), Tell, Some(1), None)];
     assert!(!offers(&room, &one_sided, a(), b(), 4).contains(&leave));
 }
@@ -669,14 +681,23 @@ fn a_question_is_asked_again_only_after_the_window_and_the_delay() {
 }
 
 #[test]
-fn a_yes_and_a_goodbye_of_one_tick_both_commit_at_every_delay() {
+fn news_and_a_goodbye_of_one_tick_both_commit_at_every_delay() {
     for d in DELAYS {
         let room = delayed(d);
+        let told = act(1, b(), a(), Tell, Some(1), None);
+        let news = act(2 + d, a(), b(), Tell, Some(1), None);
+        let bye = act(2 + d, b(), a(), Leave, None, None);
+        assert_eq!(check(&room, &[told, bye], news), Ok(()), "{d}");
+        assert_eq!(check(&room, &[told, news], bye), Ok(()), "{d}");
+        // A yes still lands, but no goodbye is said while waiting for one.
         let ask = act(1, b(), a(), Ask, Some(1), None);
         let yes = act(2 + d, a(), b(), Accept, Some(1), Some(1));
-        let bye = act(2 + d, b(), a(), Leave, None, None);
         assert_eq!(check(&room, &[ask, bye], yes), Ok(()), "{d}");
-        assert_eq!(check(&room, &[ask, yes], bye), Ok(()), "{d}");
+        assert_eq!(check(&room, &[ask, yes], bye), CLOSED, "{d}");
+        // News chosen before the goodbye could be heard is not said.
+        let first = act(5, a(), b(), Leave, None, None);
+        let late = act(5 + d, b(), a(), Tell, Some(1), None);
+        assert_eq!(check(&room, &[first], late), CLOSED, "{d}");
     }
 }
 
@@ -754,4 +775,191 @@ fn greetings_and_holding_back_follow_what_was_heard_at_every_delay() {
         let returned = act(2 + d, b(), a(), Greet, None, Some(1));
         assert_eq!(check(&room, &[greeting], returned), Ok(()), "{d}");
     }
+}
+
+fn starts_something(offered: &[String]) -> bool {
+    offered.iter().any(|entry| STARTS.contains(&entry.as_str()))
+}
+
+/// Hellos committed at Ticks 1 and 3, and then `more`.
+fn after_hellos(more: &[SpeechActV1]) -> Vec<SpeechActV1> {
+    let mut acts = vec![
+        act(1, a(), b(), Greet, None, None),
+        act(3, b(), a(), Greet, None, Some(1)),
+    ];
+    acts.extend_from_slice(more);
+    acts
+}
+
+#[test]
+fn neither_says_hello_again_until_they_have_been_apart() {
+    let room = pair();
+    let acts = after_hellos(&[]);
+    for (one, other) in [(a(), b()), (b(), a())] {
+        for (tick, listed) in [(13, false), (14, true)] {
+            let offered = offers(&room, &acts, one, other, tick);
+            assert_eq!(lists(&offered, "greet"), listed, "{tick}");
+        }
+    }
+}
+
+#[test]
+fn a_goodbye_holds_both_back_from_the_latest_one() {
+    let room = pair();
+    let bye = act(5, a(), b(), Leave, None, None);
+    for (returned, free) in [(7, 18), (10, 21)] {
+        let acts = after_hellos(&[bye, act(returned, b(), a(), Leave, None, Some(5))]);
+        for (one, other) in [(a(), b()), (b(), a())] {
+            for (tick, listed) in [(free - 1, false), (free, true)] {
+                let offered = offers(&room, &acts, one, other, tick);
+                assert_eq!(starts_something(&offered), listed, "{returned} {tick}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_goodbye_holds_back_no_less_than_the_act_window() {
+    let acts = after_hellos(&[act(5, a(), b(), Leave, None, None)]);
+    for quiet_after_goodbye in [0, 1] {
+        let mut room = pair();
+        room.rules.goodbye_ticks = quiet_after_goodbye;
+        for (one, other) in [(a(), b()), (b(), a())] {
+            for (tick, listed) in [(9, false), (10, true)] {
+                let offered = offers(&room, &acts, one, other, tick);
+                assert_eq!(starts_something(&offered), listed, "{tick}");
+            }
+        }
+    }
+    let room = pair();
+    for tick in 6..=9 {
+        assert_eq!(offers(&room, &acts, b(), a(), tick), ["leave@5"], "{tick}");
+    }
+}
+
+#[test]
+fn one_met_with_silence_says_goodbye_after_giving_up() {
+    let mut room = pair();
+    room.speech_topics = [1, 2].into();
+    let leave = "leave".to_owned();
+    let listed = |acts: &[SpeechActV1], tick| offers(&room, acts, a(), b(), tick).contains(&leave);
+    let early = after_hellos(&[act(5, a(), b(), Ask, Some(1), None)]);
+    for (tick, expected) in (6..=10)
+        .map(|tick| (tick, false))
+        .chain((11..=14).map(|tick| (tick, true)))
+        .chain([(15, false)])
+    {
+        assert_eq!(listed(&early, tick), expected, "{tick}");
+    }
+    let asked = act(9, a(), b(), Ask, Some(1), None);
+    for first in [
+        None,
+        Some(act(5, a(), b(), Tell, Some(1), None)),
+        Some(act(5, a(), b(), Ask, Some(2), None)),
+    ] {
+        let mut acts = after_hellos(&[asked]);
+        acts.extend(first);
+        for (tick, expected) in [(14, false), (15, true), (18, true), (19, false)] {
+            assert_eq!(listed(&acts, tick), expected, "{first:?} {tick}");
+        }
+    }
+}
+
+#[test]
+fn no_hello_is_started_while_an_answer_is_awaited() {
+    let mut room = pair();
+    room.rules.quiet_ticks = 1;
+    let acts = after_hellos(&[act(5, a(), b(), Ask, Some(1), None)]);
+    for tick in 6..=10 {
+        let offered = offers(&room, &acts, a(), b(), tick);
+        assert!(!lists(&offered, "greet"), "{tick}");
+    }
+    assert!(lists(&offers(&room, &acts, a(), b(), 11), "greet"));
+}
+
+#[test]
+fn a_question_left_behind_an_answered_offer_is_still_given_up_on() {
+    let mut room = delayed(8);
+    room.rules.act_window = 16;
+    room.rules.goodbye_ticks = 0;
+    room.rules.quiet_ticks = 1;
+    let acts = after_hellos(&[
+        act(20, a(), b(), Ask, Some(1), None),
+        act(36, a(), b(), Offer, Some(1), None),
+        act(60, b(), a(), Accept, Some(1), Some(36)),
+    ]);
+    let leave = "leave".to_owned();
+    for (tick, listed) in [(84, false), (85, true), (100, true), (101, false)] {
+        let offered = offers(&room, &acts, a(), b(), tick);
+        assert_eq!(offered.contains(&leave), listed, "{tick}");
+    }
+}
+
+#[test]
+fn only_silence_lets_a_talk_be_ended_late() {
+    let mut room = delayed(4);
+    let answered = [
+        act(1, a(), b(), Ask, Some(1), None),
+        act(5, b(), a(), Accept, Some(1), Some(1)),
+    ];
+    assert_eq!(offers(&room, &answered, a(), b(), 10), ["offer", "tell"]);
+    // A question closed by the goodbye after it is not silence.
+    room.persons = [b()].into();
+    room.rules.act_window = 1;
+    room.rules.goodbye_ticks = 0;
+    let closed = [
+        act(9, a(), b(), Ask, Some(1), None),
+        act(10, b(), a(), Leave, None, None),
+        act(11, b(), a(), Tell, Some(1), None),
+        act(11, a(), b(), Tell, Some(1), None),
+    ];
+    assert_eq!(offers(&room, &closed, a(), b(), 15), ["ask", "offer"]);
+}
+
+#[test]
+fn a_persons_goodbye_is_not_returned_once_they_speak_again() {
+    let mut room = pair();
+    room.persons = [b()].into();
+    let acts = [
+        act(5, b(), a(), Leave, None, None),
+        act(6, b(), a(), Tell, Some(1), None),
+    ];
+    assert!(offers(&room, &acts, a(), b(), 6).contains(&"leave@5".to_owned()));
+    assert_eq!(offers(&room, &acts, a(), b(), 7), ["ask", "offer", "tell"]);
+    let back = act(7, a(), b(), Leave, None, Some(5));
+    assert_eq!(check(&room, &acts, back), CLOSED);
+    assert_eq!(check(&room, &acts[..1], back), Ok(()));
+}
+
+#[test]
+fn a_goodbye_and_a_word_of_one_tick_leave_the_two_apart() {
+    let mut room = pair();
+    room.rules.quiet_ticks = 30;
+    let acts = [
+        act(5, a(), b(), Leave, None, None),
+        act(5, b(), a(), Tell, Some(1), None),
+    ];
+    assert_eq!(offers(&room, &acts, a(), b(), 15), Vec::<String>::new());
+    assert_eq!(offers(&room, &acts, a(), b(), 16), STARTS);
+}
+
+#[test]
+fn what_was_said_since_the_choice_leaves_a_starting_act_no_place() {
+    let mut room = delayed(8);
+    room.rules.goodbye_ticks = 0;
+    let bye = [act(11, b(), a(), Leave, None, None)];
+    let chosen_with_it = act(19, a(), b(), Tell, Some(1), None);
+    assert_eq!(check(&room, &bye, chosen_with_it), CLOSED);
+    let chosen_after = act(20, a(), b(), Tell, Some(1), None);
+    assert_eq!(check(&room, &bye, chosen_after), Ok(()));
+    let room = pair();
+    let hello = act(20, a(), b(), Greet, None, None);
+    let news = [act(19, b(), a(), Tell, Some(1), None)];
+    assert_eq!(check(&room, &news, hello), CLOSED);
+    let reply = act(20, a(), b(), Tell, Some(1), None);
+    assert_eq!(check(&room, &news, reply), Ok(()));
+    let greeted = [act(19, b(), a(), Greet, None, None)];
+    assert_eq!(check(&room, &greeted, hello), Ok(()));
+    let earlier = [act(18, b(), a(), Tell, Some(1), None)];
+    assert_eq!(check(&room, &earlier, hello), Ok(()));
 }

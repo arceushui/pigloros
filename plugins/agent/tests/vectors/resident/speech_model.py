@@ -7,12 +7,13 @@ from collections import namedtuple
 
 Act = namedtuple("Act", "c n actor target kind topic names")
 START = ("greet", "ask", "tell", "offer")
+SPEECH = START + ("accept", "refuse")
 
 
 class Town:
-    def __init__(self, residents, topics, w=4, d=1, K=10, W=60, cap=3):
+    def __init__(self, residents, topics, w=4, d=1, K=10, W=60, cap=3, Q=10):
         self.res, self.topics = residents, topics
-        self.w, self.d, self.K, self.W, self.cap = w, d, K, W, cap
+        self.w, self.d, self.K, self.W, self.cap, self.Q = w, d, K, W, cap, Q
         self.acts = []          # committed, in commit order
         self.pending = []       # (T_c, n, actor, target, kind, topic, names)
         self.drops = []
@@ -25,6 +26,13 @@ class Town:
     def last_leave(self, T, x, y):
         l = self.between(T, x, y, ("leave",))
         return l[-1].c if l else None
+
+    def goodbye(self, T, x, y):
+        """the Tick of the latest leave between the two, whoever said it, or -1"""
+        return max((a.c for a in self.either(T, x, y) if a.kind == "leave"), default=-1)
+
+    def either(self, T, x, y):
+        return self.between(T, x, y) + self.between(T, y, x)
 
     def closed(self, T, x, y, a):
         """a leave passed between x and y at or after a"""
@@ -77,15 +85,6 @@ class Town:
             return None
         return b
 
-    def talking(self, T, r, y):
-        L = max([v for v in (self.last_leave(T, r, y), self.last_leave(T, y, r)) if v is not None], default=-1)
-        mine = [a for a in self.between(T, r, y, START + ("accept", "refuse")) if a.c > L]
-        theirs = [a for a in self.between(T, y, r, START + ("accept", "refuse")) if a.c > L]
-        if not mine or not theirs:
-            return False
-        p, q = mine[-1].c, theirs[-1].c
-        return max(p, q) >= T - self.w and abs(p - q) <= self.w + self.d
-
     def awaiting(self, T, r, x, topic, kind):
         """r's ask/offer to x is open, or unanswered and waiting behind the other, which is open"""
         if self.open_item(T, x, r, topic, kind):
@@ -99,6 +98,51 @@ class Town:
         o = self.open_item(T, x, r, topic, "offer" if kind == "ask" else "ask")
         return bool(o) and it.c < o.c <= it.c + self.w
 
+    def was_awaiting(self, T, r, x, topic, kind):
+        """awaiting its answer at some Tick from T-d to T"""
+        return any(self.awaiting(t, r, x, topic, kind) for t in range(max(0, T - self.d), T + 1))
+
+    def waiting(self, T, r, x):
+        return any(self.was_awaiting(T, r, x, p, k) for p in self.topics for k in ("ask", "offer"))
+
+    def gave_up(self, T, r, x):
+        """an unanswered ask or offer since the last goodbye awaited at a Tick from T-d-w to T-d-1"""
+        left = self.goodbye(T, r, x)
+        for p in self.topics:
+            for kind in ("ask", "offer"):
+                for t in range(max(0, T - self.d - self.w), max(0, T - self.d)):
+                    mine = [a for a in self.between(t, r, x, (kind,)) if a.topic == p]
+                    if mine and mine[-1].c > left and not self.answered(T, x, r, mine[-1]) \
+                            and self.awaiting(t, r, x, p, kind):
+                        return True
+        return False
+
+    def talk_to_end(self, T, r, x):
+        left = self.goodbye(T, r, x)
+        mine = [a.c for a in self.between(T, r, x, SPEECH) if a.c > left]
+        theirs = [a.c for a in self.between(T, x, r, SPEECH) if a.c > left]
+        if not mine or not theirs:
+            return False
+        p, q = mine[-1], theirs[-1]
+        lately = max(p, q) >= T - self.w and abs(p - q) <= self.w + self.d
+        return lately or self.gave_up(T, r, x)
+
+    def apart(self, T, r, x):
+        """no answer awaited, and nothing passed for Q Ticks or a goodbye came last"""
+        if self.waiting(T, r, x):
+            return False
+        both = self.either(T, r, x)
+        recent = [a for a in both if a.c >= T - self.Q]
+        if not recent:
+            return True
+        byes = [a.c for a in recent if a.kind == "leave"]
+        return bool(byes) and not any(a.kind != "leave" and a.c > max(byes) for a in both)
+
+    def overtaken(self, T, r, x, kind, n):
+        """something said from the request Tick n on leaves a starting act no place"""
+        return any(a.c >= n and (a.kind == "leave" or (kind == "greet" and a.kind != "greet"))
+                   for a in self.either(T, r, x))
+
     def said_lately(self, T, r, x, kind, topic):
         """the same thing (kind, target, topic) said, or answered, in the last w+d Ticks"""
         since = T - self.w - self.d
@@ -106,17 +150,16 @@ class Town:
             return True
         if kind == "greet":
             return any(z.c >= since and z.names for z in self.between(T, x, r, ("greet",)))
-        if kind in ("ask", "offer") and any(self.awaiting(t, r, x, topic, kind)
-                                            for t in range(max(0, T - self.d), T + 1)):
+        if kind in ("ask", "offer") and self.was_awaiting(T, r, x, topic, kind):
             return True
         return any(z.c >= since and z.names[1] == kind and z.topic == topic
                    for z in self.between(T, x, r, ("accept", "refuse")))
 
     def holding_back(self, T, x, y):
-        L = self.last_leave(T, x, y)
-        if L is None or T - L > self.K:
+        L = self.goodbye(T, x, y)
+        if L < 0 or T - L > max(self.K, self.w):
             return False
-        return not any(a.n > L for a in self.between(T, y, x, START))
+        return not any(a.n > L for a in self.between(T, y, x, SPEECH))
 
     def capped(self, T, x, y, extra=0):
         n = sum(1 for a in self.between(T, x, y, START) if a.c >= T - self.W + 1 and a.names is None)
@@ -134,11 +177,11 @@ class Town:
             # a greeting and a goodbye carry no topic
             if g:
                 out.append(("greet", x, None, (g.c, "greet")))
-            elif not block and not self.said_lately(T, r, x, "greet", None):
+            elif not block and not self.said_lately(T, r, x, "greet", None) and self.apart(T, r, x):
                 out.append(("greet", x, None, None))
             if bye:
                 out.append(("leave", x, None, (bye.c, "leave")))
-            elif self.talking(T, r, x):
+            elif not self.waiting(T, r, x) and self.talk_to_end(T, r, x):
                 out.append(("leave", x, None, None))
             for p in self.topics:
                 opens = [i for i in (self.open_item(T, r, x, p, "ask"), self.open_item(T, r, x, p, "offer")) if i]
@@ -172,11 +215,12 @@ class Town:
             elif kind == "greet" and names:
                 ok = not self.greeted_since(T, r, x, names[0] - self.d) and not self.closed(T, r, x, names[0])
             elif kind == "leave" and names:
-                ok = not self.left_since(T, r, x, names[0] - self.d)
+                ok = not self.left_since(T, r, x, names[0] - self.d) \
+                    and not any(a.kind != "leave" and a.n > names[0] for a in self.between(T, x, r))
             elif kind == "leave":
-                ok = not self.left_since(T, r, x, n)
+                ok = not self.left_since(T, r, x, n) and not self.waiting(T, r, x)
             else:
-                ok = not self.said_lately(T, r, x, kind, topic)
+                ok = not self.said_lately(T, r, x, kind, topic) and not self.overtaken(T, r, x, kind, n)
                 ok = ok and not self.holding_back(T, r, x) and not self.capped(T, r, x)
             if ok:
                 self.acts.append(Act(T, n, r, x, kind, topic, names))

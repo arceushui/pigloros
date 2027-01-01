@@ -40,13 +40,13 @@ WEIGHTS = {
     "bye": dict(wait=1, greet=2, ask=1, tell=1, offer=1, accept=1, refuse=1, leave=30),
 }
 
-# w, d, K, W, cap, fade, memory_max, rel_max, style, seed
+# w, d, K, Q, W, cap, fade, memory_max, rel_max, style, seed
 RUNS = [
-    (4, 1, 10, 60, 3, 100, 64, 32, "mix", 1),
-    (2, 2, 2, 8, 2, 3, 3, 1, "busy", 2),
-    (4, 4, 10, 60, 3, 7, 24, 2, "busy", 3),
-    (1, 1, 0, 60, 16, 0, 64, 32, "bye", 4),
-    (16, 8, 10, 256, 16, 2, 20, 32, "mix", 5),
+    (4, 1, 10, 10, 60, 3, 100, 64, 32, "mix", 1),
+    (2, 2, 2, 3, 8, 2, 3, 3, 1, "busy", 2),
+    (4, 4, 10, 10, 60, 3, 7, 24, 2, "busy", 3),
+    (1, 1, 0, 1, 60, 16, 0, 64, 32, "bye", 4),
+    (16, 8, 10, 30, 256, 16, 2, 20, 32, "mix", 5),
 ]
 TICKS = 70
 
@@ -99,11 +99,14 @@ def named_tick(names):
 
 def refusal(town, tick, dropped):
     """Reason 17 for the cap alone, else 18."""
-    _, _, actor, target, kind, topic, names = dropped
+    _, request, actor, target, kind, topic, names = dropped
     starting = kind in speech_model.START and names is None
     if not starting or town.said_lately(tick, actor, target, kind, topic):
         return 18
-    return 18 if town.holding_back(tick, actor, target) else 17
+    closed = town.holding_back(tick, actor, target) or town.overtaken(
+        tick, actor, target, kind, request
+    )
+    return 18 if closed else 17
 
 
 def commit_row(act, outcome):
@@ -117,9 +120,11 @@ def commit_row(act, outcome):
     ]
 
 
-def trace(w, d, goodbye, window, cap, fade, memory_max, rel_max, style, seed):
+def trace(w, d, goodbye, quiet, window, cap, fade, memory_max, rel_max, style, seed):
     rng = random.Random(seed)
-    town = speech_model.Town(["A", "B", "C"], ["p", "q"], w=w, d=d, K=goodbye, W=window, cap=cap)
+    town = speech_model.Town(
+        ["A", "B", "C"], ["p", "q"], w=w, d=d, K=goodbye, W=window, cap=cap, Q=quiet
+    )
     rules = room(w, d, fade, memory_max, rel_max)
     states = {name: step_model.empty_state() for name in "ABC"}
     ticks, facts = [], []
@@ -157,7 +162,7 @@ def trace(w, d, goodbye, window, cap, fade, memory_max, rel_max, style, seed):
         ticks.append(line)
     speech_model.check(town)
     return {
-        "rules": [w, d, goodbye, window, cap, fade, memory_max, rel_max],
+        "rules": [w, d, goodbye, quiet, window, cap, fade, memory_max, rel_max],
         "ticks": ticks,
         "states": [
             cbor(step_model.state_record(PEOPLE[name], states[name])).hex()
@@ -232,12 +237,12 @@ def catalogue_scene():
         (1, "A"): ("ask", "R"),
         (3, "R"): ("accept", "A"),
         (5, "R"): ("leave", "A"),
-        (7, "A"): ("greet", "R"),
+        (17, "A"): ("greet", "R"),
     }
     output, counts = {}, []
-    for tick in range(12):
+    for tick in range(20):
         town.commit(tick)
-        if tick in (1, 3, 5, 7, 9):
+        if tick in (1, 3, 5, 7, 19):
             entries = town.catalogue(tick, "R")
             counts.append(len(entries))
             output[f"catalogue_{tick}"] = catalogue_content(entries)
@@ -248,7 +253,7 @@ def catalogue_scene():
                 town.pending.append(
                     (tick + town.d, tick, name, choice[1], choice[0], choice[2], choice[3])
                 )
-    assert counts == [9, 11, 10, 5, 9], counts
+    assert counts == [9, 10, 9, 5, 9], counts
     return output
 
 
