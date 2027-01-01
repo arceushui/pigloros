@@ -73,7 +73,7 @@ impl AiParticipationPolicyV1 {
     }
 
     /// The record's first `length` elements without the hash.
-    fn unhashed(&self, length: usize) -> Vec<u8> {
+    fn unhashed(self, length: usize) -> Vec<u8> {
         let fields = &self.0;
         let mut output = record_start(length, POLICY_MAGIC, 1);
         write_uint(&mut output, u64::from(fields.participant_categories));

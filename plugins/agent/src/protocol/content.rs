@@ -12,7 +12,7 @@ use super::wire::{
 use super::{decode_array, write_array, write_text, write_uint, AgentDecisionError};
 use ciborium::value::Value;
 use pos_core::ids::EntityId;
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{cmp::Reverse, collections::BTreeSet, iter};
 
 const PROMPT_LIMIT: usize = 65_536;
 const SPEECH_LIMIT: usize = 16_384;
@@ -299,7 +299,7 @@ impl ObservedItemV1 {
                 .into_iter()
                 .flatten()
                 .collect(),
-            Self::Act { actor, act, .. } => [*actor].into_iter().chain(act.entities()).collect(),
+            Self::Act { actor, act, .. } => iter::once(*actor).chain(act.entities()).collect(),
         }
     }
 
@@ -636,7 +636,7 @@ impl PromptContentSectionsV1 {
             .chain(remembered.copied().filter_map(ContentValueV1::entity))
             .chain(self.state.relationships.iter().map(|held| held.entity))
             .chain(offered.chain(&self.acts).flat_map(ContentActV1::entities))
-            .chain([self.state.resident])
+            .chain(iter::once(self.state.resident))
             .collect()
     }
 
