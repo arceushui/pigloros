@@ -158,7 +158,7 @@ pub enum ContentValueV1 {
 }
 
 impl ContentValueV1 {
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         match self {
             Self::Integer(value) => {
@@ -180,7 +180,7 @@ impl ContentValueV1 {
         }
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let mut fields = Fields::of(value)?;
         let tag: u8 = fields.int()?;
         match tag {
@@ -408,13 +408,13 @@ pub struct GoalV1 {
 }
 
 impl GoalV1 {
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         write_uint(output, u64::from(self.goal));
         write_int(output, i128::from(self.progress));
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let mut fields = Fields::of(value)?;
         Ok(Self {
             goal: fields.int()?,
@@ -494,7 +494,7 @@ pub struct CatalogueEntryV1 {
 }
 
 impl CatalogueEntryV1 {
-    fn write(&self, output: &mut Vec<u8>) {
+    pub(super) fn write(&self, output: &mut Vec<u8>) {
         write_array(output, 2);
         self.act.write(output);
         write_optional(output, self.topic, |topic, output| {
@@ -502,7 +502,7 @@ impl CatalogueEntryV1 {
         });
     }
 
-    fn read(value: Value) -> Decoded<Self> {
+    pub(super) fn read(value: Value) -> Decoded<Self> {
         let mut fields = Fields::of(value)?;
         Ok(Self {
             act: fields.value().and_then(ContentActV1::read)?,
