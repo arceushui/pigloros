@@ -1546,27 +1546,28 @@ impl MemoryStore {
         // Collect the chain of timelines from root to this one
         let chain = self.fork_chain(timeline_id)?;
 
-        // Build the full logical event sequence
+        // Collect the selected window of each segment, numbered logically.
         chain
             .timelines
             .iter()
             .enumerate()
             .try_fold(Vec::new(), |mut all, (i, tid)| {
-                self.timeline(*tid).and_then(|_| {
-                    let state = self.state(*tid);
-                    let events = &state.events;
-                    let length = chain.segment_length(self, i, *tid)?;
-                    let held = all.len();
-                    all.extend(
-                        events
-                            .iter()
-                            .filter(|event| event.seq.as_u64() <= length)
-                            .cloned(),
-                    );
-                    self.open_events(*tid, &mut all[held..]).map(|()| all)
-                })
+                self.timeline(*tid)
+                    .and_then(|_| chain.segment_prefix(i))
+                    .and_then(|prefix| {
+                        chain.segment_length(self, i, *tid).and_then(|length| {
+                            let held = all.len();
+                            let events = &self.state(*tid).events;
+                            all.extend_from_slice(crate::stitch::selected(
+                                events, prefix, length, range,
+                            ));
+                            self.open_events(*tid, &mut all[held..]).map(|()| {
+                                crate::stitch::renumber(prefix, &mut all[held..]);
+                                all
+                            })
+                        })
+                    })
             })
-            .map(|all| crate::stitch::renumber_and_filter(all, range))
     }
 
     /// Select a logical page without cloning Events outside the requested range.

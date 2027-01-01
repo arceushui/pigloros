@@ -255,6 +255,9 @@ mod owner_subject_seed;
 mod person_faults;
 mod person_tables;
 mod pipeline_admission;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod range_read_tests;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
 #[cfg(target_os = "linux")]
@@ -2724,7 +2727,9 @@ impl SqliteStore {
         store_version::require_store_version(&self.conn)
             .and_then(|()| self.prepare_schema(initialize_schema, read_only))?;
         self.validate_event_signature_schema()?;
-        self.validate_event_sequence_invariant()?;
+        // A build can take long, so only an accepted database gets the index.
+        self.validate_event_sequence_invariant()
+            .and_then(|()| self.prepare_geographic_evidence_index(read_only))?;
         // WAL initialization may advance this connection's data_version. The
         // bound inventory baseline must describe the fully opened store.
         self.erasure_inventory_data_version = sqlite_data_version(&self.conn)
@@ -2773,6 +2778,17 @@ impl SqliteStore {
             })
             // Last: the number says that every step above is done.
             .and_then(|()| self.finish_store(read_only))
+    }
+
+    /// Every writable open makes the index, for a database made without it too.
+    fn prepare_geographic_evidence_index(&self, read_only: bool) -> Result<(), CoreError> {
+        if read_only {
+            Ok(())
+        } else {
+            self.conn
+                .execute_batch(&geographic_evidence::index_sql())
+                .map_err(Self::into_storage_error)
+        }
     }
 
     fn prepare_artifact_registration_schema(&self, read_only: bool) -> Result<(), CoreError> {
@@ -3674,40 +3690,41 @@ impl SqliteStore {
     ) -> Result<Vec<Event>, CoreError> {
         let chain = Self::fork_chain_on(conn, timeline)?;
         let mut all = EventReadPlaintextStaging::default();
-        for (index, &(member, _)) in chain.iter().enumerate() {
-            let logical_prefix = chain[index].1.as_u64();
-            if let Some((_, logical_fork)) = chain.get(index + 1) {
-                let local_limit = logical_fork
-                    .as_u64()
-                    .checked_sub(logical_prefix)
-                    .ok_or_else(|| {
-                        CoreError::Storage(format!(
-                            "Fork point precedes inherited history for timeline {member}"
-                        ))
-                    })?;
-                let local_head = Self::get_head_seq_on(conn, member)?.as_u64();
-                if local_limit > local_head {
-                    return Err(CoreError::Storage(format!(
-                        "Fork point exceeds parent logical Event head for timeline {member}"
-                    )));
-                }
-                all.0.extend(
-                    Self::read_own_events_on(
-                        conn,
-                        member,
-                        Seq::ZERO,
-                        Some(Seq::from_u64(local_limit)),
-                    )
-                    .and_then(|events| segment(member, events))?,
-                );
-            } else {
-                all.0.extend(
-                    Self::read_own_events_on(conn, member, Seq::ZERO, None)
-                        .and_then(|events| segment(member, events))?,
-                );
+        for (index, &(member, inherited)) in chain.iter().enumerate() {
+            let prefix = inherited.as_u64();
+            let cap = chain
+                .get(index + 1)
+                .map(|&(_, fork)| Self::inherited_events_on(conn, member, prefix, fork))
+                .transpose()?;
+            if let Some((from, to)) = crate::stitch::local_window(prefix, cap, range) {
+                let mut events = Self::read_own_events_on(conn, member, from, to)
+                    .and_then(|events| segment(member, events))?;
+                crate::stitch::renumber(prefix, &mut events);
+                all.0.append(&mut events);
             }
         }
-        Ok(crate::stitch::renumber_and_filter(all.into_events(), range))
+        Ok(all.into_events())
+    }
+
+    /// How many of its own Events `member` hands down to the Fork cut at `fork`.
+    fn inherited_events_on(
+        conn: &Connection,
+        member: TimelineId,
+        prefix: u64,
+        fork: Seq,
+    ) -> Result<u64, CoreError> {
+        let local_limit = fork.as_u64().checked_sub(prefix).ok_or_else(|| {
+            CoreError::Storage(format!(
+                "Fork point precedes inherited history for timeline {member}"
+            ))
+        })?;
+        let local_head = Self::get_head_seq_on(conn, member)?.as_u64();
+        if local_limit > local_head {
+            return Err(CoreError::Storage(format!(
+                "Fork point exceeds parent logical Event head for timeline {member}"
+            )));
+        }
+        Ok(local_limit)
     }
 
     fn read_own_events_limited_on(
@@ -3719,19 +3736,9 @@ impl SqliteStore {
         started: Option<Instant>,
         max_elapsed_micros: u64,
     ) -> Result<Vec<Event>, CoreError> {
-        const SQL: &str = "SELECT seq, event_id, entity_id, event_type, payload, wall_time,
-                                causation_id, correlation_id, schema_version, payload_hash, signature,
-                                signature_owner_id, signature_role, signature_epoch,
-                                origin_timeline_id, origin_logical_seq
-                         FROM events
-                         WHERE timeline_id = ?1
-                           AND seq >= ?2
-                           AND (?3 IS NULL OR seq <= ?3)
-                         ORDER BY seq ASC
-                         LIMIT ?4";
         let inherited_prefix = read_origin_prefix(conn, timeline_id)?;
         let sql_limit = limit.map_or(i64::MAX, |value| i64::try_from(value).unwrap_or(i64::MAX));
-        let prepared = conn.prepare(SQL);
+        let prepared = conn.prepare(own_events_sql(to));
         let mut stmt = prepared.map_err(|error| CoreError::Storage(error.to_string()))?;
         let timeline_id_param = timeline_id.to_string();
         let from_param = seq_as_i64(from);
@@ -6475,8 +6482,12 @@ impl SqliteStore {
         if at_seq == Seq::ZERO {
             return Ok(hash);
         }
-        for event in
-            Self::read_unchecked_on(conn, timeline, SeqRange::bounded(Seq::from_u64(1), at_seq))?
+        // The hash checks the whole lineage and counts Events to the cut, as the
+        // protected Fork replay path does.
+        let cut = usize::try_from(at_seq.as_u64()).unwrap_or(usize::MAX);
+        for event in Self::read_unchecked_on(conn, timeline, SeqRange::all())?
+            .into_iter()
+            .take(cut)
         {
             hash = hasher.hash_event(&hash, event.id.to_string().as_bytes(), &event.payload);
         }
@@ -16495,6 +16506,34 @@ fn read_append_context(
         origin_logical_seq,
         origin_sql_seq,
     })
+}
+
+/// A Timeline's own Events from `?2` in `seq` order, under one upper-bound term.
+macro_rules! own_events_sql {
+    ($upper:literal) => {
+        concat!(
+            "SELECT seq, event_id, entity_id, event_type, payload, wall_time,
+                    causation_id, correlation_id, schema_version, payload_hash, signature,
+                    signature_owner_id, signature_role, signature_epoch,
+                    origin_timeline_id, origin_logical_seq
+             FROM events
+             WHERE timeline_id = ?1 AND seq >= ?2 AND ",
+            $upper,
+            " ORDER BY seq ASC LIMIT ?4"
+        )
+    };
+}
+
+/// The statement of a read, with or without an upper bound.
+///
+/// One statement for both would not end its index search at the bound. Without
+/// one, `?3` is `NULL` and every row from `?2` is kept, whatever its `seq` holds.
+const fn own_events_sql(to: Option<Seq>) -> &'static str {
+    if to.is_some() {
+        own_events_sql!("seq <= ?3")
+    } else {
+        own_events_sql!("?3 IS NULL")
+    }
 }
 
 fn read_origin_prefix(conn: &Connection, timeline: TimelineId) -> Result<u64, CoreError> {
