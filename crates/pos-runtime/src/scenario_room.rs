@@ -1233,6 +1233,7 @@ impl WireDescriptor {
     }
 
     fn into_parts(self) -> Option<WireParts> {
+        let documents = self.document_digests();
         let participants = self
             .participants
             .iter()
@@ -1268,7 +1269,6 @@ impl WireDescriptor {
                     .zip(hex_bytes::<32>(&self.descriptor_hash).map(Hash::from_bytes)),
             );
         let key_backup = RoomKeyBackupV1::from_member(self.resident_key_backup.as_deref()).ok();
-        let documents = self.document_digests();
         let lists = participants
             .zip(initial_conditions)
             .zip(key_backup.zip(documents));

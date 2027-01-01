@@ -169,12 +169,7 @@ non_interference_qemu:
   - crates/pos-store/**
   - crates/pos-time/**
   - fixtures/conformance/**
-  - plugins/agent/src/lib.rs
-  - plugins/agent/src/protocol.rs
-  - plugins/agent/src/provider.rs
-  - plugins/agent/src/provider_driver.rs
-  - plugins/agent/src/reducer.rs
-  - plugins/agent/src/replay.rs
+  - plugins/agent/**
   - plugins/community/wit/pigloros-plugin.wit
   - plugins/entities/rule-agent/src/lib.rs
   - plugins/entities/rule-agent/src/reducer.rs
