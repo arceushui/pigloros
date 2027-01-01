@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pos_core::{
     CoreError, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, Seq, SeqRange,
-    TimelineId,
+    TimelineId, TimelineMeta,
 };
 
 use super::tests::{make_draft, new_store, owned_timeline};
@@ -89,51 +89,68 @@ fn a_short_read_takes_the_same_steps_however_long_the_timeline_is() -> TestResul
     Ok(())
 }
 
-/// Two Forks deep: three Events, two after the second, one after the third.
-fn forked(store: &mut dyn EventStore) -> Result<TimelineId, CoreError> {
+/// Timelines and the payloads each one holds: a root, Forks of it and of its
+/// Fork, one whose middle segment gives no Event and one forked before any.
+fn forked(
+    store: &mut dyn EventStore,
+    owned: bool,
+) -> Result<Vec<(TimelineId, &'static str)>, CoreError> {
     let entity = EntityId::new();
     let draft = |payload: &[u8]| make_draft(entity, payload);
-    let root = store.create_timeline("root")?.id();
+    let root = if owned {
+        store.create_timeline_with_meta(TimelineMeta::root_owned("root", EntityId::new()))?
+    } else {
+        store.create_timeline("root")?
+    }
+    .id();
     store.append(root, &[draft(b"a"), draft(b"b"), draft(b"c")])?;
     let child = store.fork(root, Seq::from_u64(2), "child")?.id();
     store.append(child, &[draft(b"d"), draft(b"e")])?;
     let grandchild = store.fork(child, Seq::from_u64(3), "grandchild")?.id();
     store.append(grandchild, &[draft(b"f")])?;
-    Ok(grandchild)
+    let skipping = store.fork(child, Seq::from_u64(2), "skipping")?.id();
+    store.append(skipping, &[draft(b"g")])?;
+    let early = store.fork(root, Seq::ZERO, "early")?.id();
+    store.append(early, &[draft(b"h")])?;
+    Ok(vec![
+        (root, "abc"),
+        (child, "abde"),
+        (grandchild, "abdf"),
+        (skipping, "abg"),
+        (early, "h"),
+    ])
 }
 
-fn assert_every_range_is_a_part_of_the_whole(store: &mut dyn EventStore) -> TestResult {
+fn assert_every_range_is_a_part_of_the_whole(
+    store: &mut dyn EventStore,
+    owned: bool,
+) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let timeline = forked(store)?;
-    let numbered = |range: SeqRange| -> Result<Vec<(u64, Vec<u8>)>, CoreError> {
-        Ok(store
-            .read(timeline, range)?
-            .iter()
-            .map(|event| (event.seq.as_u64(), event.payload.as_slice().to_vec()))
-            .collect())
-    };
-    let whole = numbered(SeqRange::all())?;
-    assert_eq!(
-        whole,
-        vec![
-            (1, b"a".to_vec()),
-            (2, b"b".to_vec()),
-            (3, b"d".to_vec()),
-            (4, b"f".to_vec()),
-        ]
-    );
-    for from in 0..=5 {
-        for to in (0..=5).map(Some).chain([None]) {
-            let range = SeqRange {
-                from: Seq::from_u64(from),
-                to: to.map(Seq::from_u64),
-            };
-            let part: Vec<(u64, Vec<u8>)> = whole
+    for (timeline, payloads) in forked(store, owned)? {
+        let numbered = |range: SeqRange| -> Result<Vec<(u64, Vec<u8>)>, CoreError> {
+            Ok(store
+                .read(timeline, range)?
                 .iter()
-                .filter(|(seq, _)| *seq >= from && to.is_none_or(|to| *seq <= to))
-                .cloned()
-                .collect();
-            assert_eq!(numbered(range)?, part, "{from} {to:?}");
+                .map(|event| (event.seq.as_u64(), event.payload.as_slice().to_vec()))
+                .collect())
+        };
+        let whole: Vec<(u64, Vec<u8>)> = (1..)
+            .zip(payloads.bytes().map(|payload| vec![payload]))
+            .collect();
+        assert_eq!(numbered(SeqRange::all())?, whole, "{owned} {payloads}");
+        for from in 0..=5 {
+            for to in (0..=5).map(Some).chain([None]) {
+                let range = SeqRange {
+                    from: Seq::from_u64(from),
+                    to: to.map(Seq::from_u64),
+                };
+                let part: Vec<(u64, Vec<u8>)> = whole
+                    .iter()
+                    .filter(|(seq, _)| *seq >= from && to.is_none_or(|to| *seq <= to))
+                    .cloned()
+                    .collect();
+                assert_eq!(numbered(range)?, part, "{owned} {payloads} {from} {to:?}");
+            }
         }
     }
     Ok(())
@@ -141,6 +158,31 @@ fn assert_every_range_is_a_part_of_the_whole(store: &mut dyn EventStore) -> Test
 
 #[test]
 fn every_range_of_a_fork_is_that_part_of_the_whole_timeline() -> TestResult {
-    assert_every_range_is_a_part_of_the_whole(&mut SqliteStore::open_in_memory()?)?;
-    assert_every_range_is_a_part_of_the_whole(&mut MemoryStore::new())
+    for owned in [false, true] {
+        assert_every_range_is_a_part_of_the_whole(&mut SqliteStore::open_in_memory()?, owned)?;
+        assert_every_range_is_a_part_of_the_whole(&mut MemoryStore::new(), owned)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_ranged_read_does_not_fail_for_a_corrupt_row_outside_it() -> TestResult {
+    // A blob `seq` sorts after every number, so only a read without an upper
+    // bound reaches it.
+    for corruption in ["schema_version = 2", "seq = x'01'"] {
+        let mut store = new_store();
+        let root = store.create_timeline("root")?.id();
+        let entity = EntityId::new();
+        let draft = |payload: &[u8]| make_draft(entity, payload);
+        store.append(root, &[draft(b"a"), draft(b"b"), draft(b"c")])?;
+        store
+            .conn
+            .execute_batch(&format!("UPDATE events SET {corruption} WHERE seq = 3"))?;
+        let first_two = SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(2));
+        assert_eq!(store.read(root, first_two)?.len(), 2, "{corruption}");
+        for range in [SeqRange::all(), SeqRange::from_seq(Seq::from_u64(3))] {
+            assert!(store.read(root, range).is_err(), "{corruption} {range:?}");
+        }
+    }
+    Ok(())
 }

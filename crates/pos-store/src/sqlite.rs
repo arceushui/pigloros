@@ -2727,7 +2727,9 @@ impl SqliteStore {
         store_version::require_store_version(&self.conn)
             .and_then(|()| self.prepare_schema(initialize_schema, read_only))?;
         self.validate_event_signature_schema()?;
-        self.validate_event_sequence_invariant()?;
+        // A build can take long, so only an accepted database gets the index.
+        self.validate_event_sequence_invariant()
+            .and_then(|()| self.prepare_geographic_evidence_index(read_only))?;
         // WAL initialization may advance this connection's data_version. The
         // bound inventory baseline must describe the fully opened store.
         self.erasure_inventory_data_version = sqlite_data_version(&self.conn)
@@ -2744,7 +2746,6 @@ impl SqliteStore {
                     self.validate_erasure_schema()
                 }
             })
-            .and_then(|()| self.prepare_geographic_evidence_index(read_only))
             .and_then(|()| self.prepare_artifact_registration_schema(read_only))
             .and_then(|()| self.prepare_manifest_owner_admission_schema(read_only))
             .and_then(|()| {
@@ -3070,6 +3071,11 @@ impl SqliteStore {
              );",
             )
             .map_err(Self::into_storage_error)
+            .and_then(|()| {
+                self.conn
+                    .execute_batch(&geographic_evidence::index_sql())
+                    .map_err(Self::into_storage_error)
+            })
             .and_then(|()| {
                 self.conn
                     .execute_batch(&erasure_schema_ddl())
@@ -3730,21 +3736,9 @@ impl SqliteStore {
         started: Option<Instant>,
         max_elapsed_micros: u64,
     ) -> Result<Vec<Event>, CoreError> {
-        // A blob sorts after every number and text, so a missing bound keeps every row,
-        // and unlike `OR ?3 IS NULL` the index search still ends at a given bound.
-        const SQL: &str = "SELECT seq, event_id, entity_id, event_type, payload, wall_time,
-                                causation_id, correlation_id, schema_version, payload_hash, signature,
-                                signature_owner_id, signature_role, signature_epoch,
-                                origin_timeline_id, origin_logical_seq
-                         FROM events
-                         WHERE timeline_id = ?1
-                           AND seq >= ?2
-                           AND seq <= coalesce(?3, x'')
-                         ORDER BY seq ASC
-                         LIMIT ?4";
         let inherited_prefix = read_origin_prefix(conn, timeline_id)?;
         let sql_limit = limit.map_or(i64::MAX, |value| i64::try_from(value).unwrap_or(i64::MAX));
-        let prepared = conn.prepare(SQL);
+        let prepared = conn.prepare(own_events_sql(to));
         let mut stmt = prepared.map_err(|error| CoreError::Storage(error.to_string()))?;
         let timeline_id_param = timeline_id.to_string();
         let from_param = seq_as_i64(from);
@@ -16443,6 +16437,34 @@ fn read_append_context(
         origin_logical_seq,
         origin_sql_seq,
     })
+}
+
+/// A Timeline's own Events from `?2` in `seq` order, under one upper-bound term.
+macro_rules! own_events_sql {
+    ($upper:literal) => {
+        concat!(
+            "SELECT seq, event_id, entity_id, event_type, payload, wall_time,
+                    causation_id, correlation_id, schema_version, payload_hash, signature,
+                    signature_owner_id, signature_role, signature_epoch,
+                    origin_timeline_id, origin_logical_seq
+             FROM events
+             WHERE timeline_id = ?1 AND seq >= ?2 AND ",
+            $upper,
+            " ORDER BY seq ASC LIMIT ?4"
+        )
+    };
+}
+
+/// The statement of a read, with or without an upper bound.
+///
+/// One statement for both would not end its index search at the bound. Without
+/// one, `?3` is `NULL` and every row from `?2` is kept, whatever its `seq` holds.
+const fn own_events_sql(to: Option<Seq>) -> &'static str {
+    if to.is_some() {
+        own_events_sql!("seq <= ?3")
+    } else {
+        own_events_sql!("?3 IS NULL")
+    }
 }
 
 fn read_origin_prefix(conn: &Connection, timeline: TimelineId) -> Result<u64, CoreError> {

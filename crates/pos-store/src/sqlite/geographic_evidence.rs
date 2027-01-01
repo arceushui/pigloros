@@ -53,7 +53,7 @@ pub(super) fn query_sql() -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use pos_core::TimelineId;
-    use rusqlite::params;
+    use rusqlite::{params, Connection};
 
     use super::*;
     use crate::sqlite::SqliteStore;
@@ -154,11 +154,9 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_database_made_without_the_index_gets_it_on_its_next_writable_open() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let file = directory.path().join("store.db");
-        let path = file.to_str().ok_or("non-UTF-8 path")?;
+    /// A closed store without the index, whose root holds one geographic Event
+    /// and has one Fork, which is returned.
+    fn store_without_the_index(path: &str) -> Result<TimelineId, Box<dyn std::error::Error>> {
         let store = SqliteStore::open(path)?;
         let holder = add_timeline(&store, None)?;
         let child = add_timeline(&store, Some(holder))?;
@@ -171,7 +169,49 @@ mod tests {
         store
             .conn
             .execute_batch("DROP INDEX idx_events_geographic")?;
-        drop(store);
+        Ok(child)
+    }
+
+    /// The refusal of a writable open of a database changed by `change`, and
+    /// whether the refused database holds the index.
+    fn refused_after(change: &str) -> Result<(String, bool), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("store.db");
+        let path = file.to_str().ok_or("non-UTF-8 path")?;
+        store_without_the_index(path)?;
+        Connection::open(path)?.execute_batch(change)?;
+        let refusal = SqliteStore::open(path).err().ok_or("the open succeeded")?;
+        let held = Connection::open(path)?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_events_geographic')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((refusal.to_string(), held))
+    }
+
+    #[test]
+    fn a_refused_database_gets_no_index() -> TestResult {
+        let (refusal, held) = refused_after("UPDATE timelines SET head_seq = 7")?;
+        assert!(refusal.contains("contiguous"), "{refusal}");
+        assert!(!held);
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_made_refuses_the_open() -> TestResult {
+        let (refusal, held) = refused_after("CREATE TABLE idx_events_geographic(taken)")?;
+        assert!(refusal.contains("idx_events_geographic"), "{refusal}");
+        assert!(!held);
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_made_without_the_index_gets_it_on_its_next_writable_open() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("store.db");
+        let path = file.to_str().ok_or("non-UTF-8 path")?;
+        let child = store_without_the_index(path)?;
 
         // A read-only open makes nothing and answers the same.
         let reader = SqliteStore::open_read_only(path)?;
