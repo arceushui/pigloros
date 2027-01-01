@@ -22,8 +22,10 @@ import sys
 
 # Loads are counted in mutants. A run spends about 260 s on its build and
 # baseline before its first mutant and a caught mutant takes 25 to 64 s, so a
-# run weighs six mutants.
+# run weighs six mutants. A Gateway mutant builds and runs its suite in about
+# 150 s, so it counts as four.
 RUN_WEIGHT = 6
+PACKAGE_WEIGHTS = {"piglor-gateway": 4}
 # The planner does not cut a slice of this many mutants or fewer.
 MUTANTS_PER_SLICE = 10
 MAX_SHARDS = 24
@@ -76,10 +78,10 @@ def spread(
 def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int]]]:
     """Give each shard its (package, slice, slices) runs.
 
-    Start with one slice per package and cut the package with the largest slice
-    once more, down to slices of ten mutants, keeping the cut whose largest
-    shard is lightest. Then use the fewest shards that keep that load, or the
-    load of a ten-mutant run if that is more.
+    Start with one slice per package and cut the package with the heaviest
+    slice once more, until that slice has ten mutants or fewer, keeping the cut
+    whose largest shard is lightest. Then use the fewest shards that keep that
+    load, or the load of a ten-mutant run if that is more.
     """
     counts: dict[str, int] = {}
     for package, _ in mutants:
@@ -92,11 +94,15 @@ def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int
         """Mutants in one slice, the largest by default, as round-robin cuts it."""
         return len(range(index, counts[package], slices[package]))
 
+    def weight(package: str, index: int = 0) -> int:
+        """What that slice's mutants weigh."""
+        return size(package, index) * PACKAGE_WEIGHTS.get(package, 1)
+
     best_load, best_units = None, []
     while True:
         units = [
             (
-                RUN_WEIGHT + size(package, index),
+                RUN_WEIGHT + weight(package, index),
                 package, index, slices[package],
             )
             for package in counts
@@ -105,7 +111,7 @@ def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int
         load = spread(units, MAX_SHARDS)[0]
         if best_load is None or load < best_load:
             best_load, best_units = load, units
-        largest = max(counts, key=size)
+        largest = max(counts, key=weight)
         # More slices only add weight, so none can beat an even split of it.
         if (
             size(largest) <= MUTANTS_PER_SLICE

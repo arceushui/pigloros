@@ -41,6 +41,7 @@ members = [
   "apps/pos-sandbox-evidence-adapter",
   "apps/pos-gateway-conformance-adapter",
   "apps/piglor-gateway",
+  "apps/piglor-inference",
   "apps/piglor-ledger",
   "apps/piglor-owner",
   "apps/piglor-world-client",

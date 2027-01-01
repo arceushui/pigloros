@@ -31,8 +31,8 @@ use ulid::Ulid;
 
 use super::*;
 use crate::{
-    check_start, ResidentFileActionsV1, ResidentFileStateV1, ResidentPlaceAnswerV1,
-    ResidentStartRefusalV1,
+    check_start, ResidentFileActionsV1, ResidentFilePlanV1, ResidentFileStateV1,
+    ResidentPlaceAnswerV1, ResidentStartRefusalV1,
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -104,8 +104,11 @@ fn plan_of(holder: &ResidentKeyHolder, file: ResidentFileActionsV1) -> ResidentS
         number: None,
     };
     ResidentStartPlanV1 {
-        accepted: (holder.content.shared.file_id, holder.content.shared.number),
-        file,
+        file: ResidentFilePlanV1 {
+            file_id: holder.content.shared.file_id,
+            number: holder.content.shared.number,
+            actions: file,
+        },
         store: ResidentStartActionsV1 {
             holder: ResidentHolderV1::Gateway,
             highest_time: WallTime::from_micros(0),

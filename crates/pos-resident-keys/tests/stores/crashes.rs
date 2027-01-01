@@ -118,7 +118,11 @@ fn check_notes<D: Database>(town: &Town<D>, scene: &Scene, stop: Stop) -> TestRe
 /// A further start has nothing to do.
 fn check_quiet<D: Database>(town: &mut Town<D>, stop: Stop) -> TestResult {
     let plan = town.start()?;
-    assert_eq!(plan.file, ResidentFileActionsV1::default(), "{stop:?}");
+    assert_eq!(
+        plan.file.actions,
+        ResidentFileActionsV1::default(),
+        "{stop:?}"
+    );
     assert!(plan.revoke.is_empty(), "{stop:?}");
     assert!(plan.repeated.is_empty(), "{stop:?}");
     assert!(plan.store.destroyed.is_empty(), "{stop:?}");

@@ -4,8 +4,8 @@
 The crate keeps one holder's key file and copy. Its normal dependencies are a
 closed list, so no store adapter, runtime, SQLite, network, async or plugin
 crate is a direct one; `rustix` is for Linux only, and it has no build
-dependency. Tests may use more. Only the Gateway may depend on the crate; the
-host inference service joins that list when it exists.
+dependency. Tests may use more. Only the two holders may depend on the crate:
+the Gateway and the host inference service.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ CRATE = "pos-resident-keys"
 NORMAL = frozenset({"pos-core", "pos-crypto", "getrandom", "thiserror", "zeroize"})
 LINUX = 'cfg(target_os = "linux")'
 LINUX_ONLY = frozenset({"rustix"})
-DEPENDANTS = frozenset({"piglor-gateway"})
+DEPENDANTS = frozenset({"piglor-gateway", "piglor-inference"})
 SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
