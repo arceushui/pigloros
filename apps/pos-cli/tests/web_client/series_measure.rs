@@ -126,7 +126,10 @@ fn web_save(url: &str, person: &str, run: usize) -> TestResult {
     let ended = "document.body.innerText.includes('The series has no more volumes.') \
                  || document.body.innerText.includes('is not fully saved')";
     while browser.eval(ended)? != json!(true) {
-        assert!(saving.elapsed() < Duration::from_secs(900), "the save hangs");
+        assert!(
+            saving.elapsed() < Duration::from_secs(900),
+            "the save hangs"
+        );
         thread::sleep(Duration::from_millis(100));
     }
     let saved = saving.elapsed();
