@@ -5556,8 +5556,6 @@ const ACTOR: Named = ("third", "agent.action");
 /// A request admitted at Tick 1 is answered at Tick 2 by a record and an
 /// action that each input their step node and the request node, and every
 /// edge of the two Ticks reads back as `IDP1` in canonical order.
-///
-/// The Ticks are seeded because the adapters write no factual rows yet.
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn a_deferred_response_is_recorded<B>(mut store: B)
@@ -5582,16 +5580,6 @@ where
         FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1
     );
     let request = request.coordinate().artifact_digest();
-    let issued = first.dependencies().record().clone();
-    store.seed(
-        host.timeline,
-        &[SeededTick {
-            record: issued,
-            first_seq: Seq::from_u64(1),
-            last_seq: Seq::from_u64(1),
-            event_nodes: vec![(Seq::from_u64(1), request)],
-        }],
-    );
 
     emit(&request_plan, &[]);
     for plan in [&record_plan, &action_plan] {
@@ -5611,16 +5599,6 @@ where
         assert_eq!(response.input_digests(), expected);
     }
 
-    let answered = second.dependencies().record().clone();
-    store.seed(
-        host.timeline,
-        &[SeededTick {
-            record: answered,
-            first_seq: Seq::from_u64(2),
-            last_seq: Seq::from_u64(3),
-            event_nodes: Vec::new(),
-        }],
-    );
     let scope = DependencyReadScopeV1::ParentPrefix {
         timeline: host.timeline,
         through_tick: 2,
@@ -5638,9 +5616,9 @@ where
         .map(|edge| ok(InputDependencyV1::from_canonical_cbor(edge.as_bytes())))
         .collect();
     ok(validate_input_dependency_order_v1(&edges));
-    let recorded =
+    let declared_edges =
         first.dependencies().record().edges().len() + second.dependencies().record().edges().len();
-    assert_eq!(edges.len(), recorded);
+    assert_eq!(edges.len(), declared_edges);
     let into_request = edges
         .iter()
         .filter(|edge| edge.source.artifact_digest == *request.as_bytes())
