@@ -478,12 +478,6 @@ fn an_inconsistent_manifest_fails() -> TestResult {
         // a record digest on a frozen Timeline or a revision
         (2, 9, digest.clone()),
         (3, 9, digest.clone()),
-        // a revision whose ID is not one
-        (
-            3,
-            1,
-            Value::Array(vec![uint(1), Value::Bytes(vec![1; 15]), uint(1)]),
-        ),
         // the `EXP1` row
         (RECORDS_ROW, 8, Value::Array(vec![uint(4); 5])),
         (RECORDS_ROW, 9, digest),
@@ -493,6 +487,12 @@ fn an_inconsistent_manifest_fails() -> TestResult {
         saved.edit_row(row, field, value)?;
         assert_eq!(saved.check()?, Err(Failure::Manifest), "row {row} {field}");
     }
+    // A revision whose ID is not one, listed under the `ref` of that key.
+    let source_key = Value::Array(vec![uint(1), Value::Bytes(vec![1; 15]), uint(1)]);
+    let reference = member_ref(2, &source_key)?;
+    let mut saved = Saved::load()?;
+    saved.edit_row(3, 1, source_key)?.edit_row(3, 2, reference)?;
+    assert_eq!(saved.check()?, Err(Failure::Manifest), "revision ID");
     Ok(())
 }
 
@@ -527,15 +527,21 @@ fn the_replay_records_row_is_the_last_and_names_this_export() -> TestResult {
     Ok(())
 }
 
+/// The `ref` of the row of `class` whose source key is `source_key`.
+fn member_ref(class: u64, source_key: &Value) -> TestResult<Value> {
+    let listed = encode(&Value::Array(vec![uint(class), source_key.clone()]))?;
+    let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &listed);
+    Ok(Value::Bytes(reference.to_vec()))
+}
+
 /// A frozen Timeline row, with the `ref` of its Timeline.
 fn frozen_row(template: &Value, number: u128) -> TestResult<Value> {
     let source_key = Value::Array(vec![Value::Bytes(number.to_be_bytes().to_vec()), uint(1)]);
-    let listed = encode(&Value::Array(vec![uint(1), source_key.clone()]))?;
-    let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &listed);
+    let reference = member_ref(1, &source_key)?;
     let mut row = template.clone();
     let fields = items(&mut row)?;
     fields[1] = source_key;
-    fields[2] = Value::Bytes(reference.to_vec());
+    fields[2] = reference;
     Ok(row)
 }
 
@@ -625,8 +631,7 @@ fn a_part_whose_rows_pass_the_last_local_sequence_fails() -> TestResult {
     let size = u64::try_from(bytes.len())?;
     let id = Value::Bytes(ROOT.to_vec());
     let source_key = Value::Array(vec![id.clone(), uint(u64::MAX)]);
-    let reference = encode(&Value::Array(vec![uint(1), source_key.clone()]))?;
-    let reference = digest(b"PiglorOS.GatewayExportMemberRef.v1\0", &reference);
+    let reference = member_ref(1, &source_key)?;
     saved.members[1] = Some(bytes);
     saved.edit_manifest(|manifest| {
         manifest[7] = Value::Bytes(vec![0x52; 16]);
@@ -637,7 +642,7 @@ fn a_part_whose_rows_pass_the_last_local_sequence_fails() -> TestResult {
         rows.truncate(1);
         let row = items(&mut rows[0])?;
         row[1] = source_key;
-        row[2] = Value::Bytes(reference.to_vec());
+        row[2] = reference;
         row[6] = Value::Bytes(listed.to_vec());
         row[7] = uint(size);
         row[9] = Value::Null;
