@@ -523,13 +523,15 @@ fn a_split_timeline_has_one_record() {
     );
 }
 
-/// An ancestor that is in another volume is not hidden.
+/// An ancestor that is in another volume is not hidden, and stays pinned when
+/// the volume leaves a later Timeline out.
 #[test]
 fn a_fork_of_a_timeline_of_an_earlier_volume_is_not_hidden() {
     let actor = EntityId::new();
     let mut host = keyed_host(actor);
     let root = root_at(&mut host, actor, 1, 1);
     let fork = fork_at_head(&mut host, root);
+    root_at(&mut host, actor, u128::MAX, 1);
     let limits = ExportLimitsV1 {
         data_members: 1,
         ..ExportLimitsV1::SERVED
