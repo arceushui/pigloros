@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from ci_stage_policy import COVERAGE_IF, PREFLIGHT_STAGE_IF, PREFLIGHT_STAGE_NEEDS
+from ci_stage_policy import COVERAGE_IF, PREFLIGHT_STAGE_IF, PREFLIGHT_STAGE_NEEDS, SafeLoader
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -204,7 +204,7 @@ EXPECTED_BENCHMARK_JOB = {
 }
 
 
-class GithubActionsLoader(yaml.SafeLoader):
+class GithubActionsLoader(SafeLoader):
     """Safely load Actions YAML using its YAML 1.2 boolean spelling."""
 
 
@@ -217,7 +217,7 @@ GithubActionsLoader.yaml_implicit_resolvers = {
         for tag, pattern in resolvers
         if tag != "tag:yaml.org,2002:bool"
     ]
-    for first_character, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    for first_character, resolvers in SafeLoader.yaml_implicit_resolvers.items()
 }
 GithubActionsLoader.add_implicit_resolver(
     "tag:yaml.org,2002:bool",

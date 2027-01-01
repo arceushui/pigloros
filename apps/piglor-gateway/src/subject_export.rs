@@ -353,7 +353,7 @@ impl Gateway {
             consent_ref,
             consent_digest,
         };
-        Box::pin(self.admit_export_commit(permit, commit, abandoned))
+        self.admit_export_commit(permit, commit, abandoned)
             .await
             .map(|admitted| export_receipt(&admitted, idempotency_key))
     }
@@ -515,6 +515,17 @@ impl Gateway {
         if let Some(admitted) = found {
             return Ok(admitted);
         }
+        Box::pin(self.build_export_commit(permit, commit, abandoned)).await
+    }
+
+    /// Under the build slot: pin the cut, build it in steps and, under the
+    /// decision taken again, commit the claim.
+    async fn build_export_commit(
+        &self,
+        permit: GatewayOperationPermitV1,
+        commit: ExportCommitV1,
+        abandoned: &AtomicBool,
+    ) -> Result<AdmittedExportV1, SubjectExportFailureV1> {
         let slot = self.export_build_slot()?;
         let release = self.export_release().await;
         let admission = Arc::new(ExportAdmissionV1 {

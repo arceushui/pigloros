@@ -262,6 +262,20 @@ impl Lab {
         }
     }
 
+    /// The export `query` names, pinned and built as a request builds it.
+    fn built_export_of(
+        &mut self,
+        query: ReplayExportQueryV1,
+    ) -> Result<(StoredExportV1, ExportBuildV1), ReplayErrorV1> {
+        let limits = (ExportKeepV1::Nothing, &UNHURRIED);
+        pin_replay_export(&mut self.host, query, limits, Instant::now())
+            .and_then(|(stored, mut build)| {
+                while !build.step(&mut self.host)? {}
+                Ok((stored, build))
+            })
+            .map_err(source_failure)
+    }
+
     /// [`Self::admit_as`] with `built` run between the export's build and the
     /// admission.
     fn admit_after(
@@ -272,18 +286,11 @@ impl Lab {
         built: impl FnOnce(&mut ErasureExecutionHostV1),
     ) -> Result<Ulid, ReplayErrorV1> {
         let admit = self.admission(key, request, release);
-        let query = admit.query;
+        let export = self.built_export_of(admit.query)?;
         let ledger = CommitStateV1 {
             quota: &self.quota,
             timelines: &self.timelines,
         };
-        let limits = (ExportKeepV1::Nothing, &UNHURRIED);
-        let export = pin_replay_export(&mut self.host, query, limits, Instant::now())
-            .and_then(|(stored, mut build)| {
-                while !build.step(&mut self.host)? {}
-                Ok((stored, build))
-            })
-            .map_err(source_failure)?;
         built(&mut self.host);
         admit_replay(&mut self.host, &ledger, &admit, export).map(|admitted| match admitted {
             AdmittedV1::Fresh(committed) | AdmittedV1::Retried(committed) => {
@@ -1706,4 +1713,27 @@ fn the_final_command_answers_a_seal_or_registry_it_cannot_read() {
     ] {
         assert_eq!(finished_after(statement), expected, "{statement}");
     }
+}
+
+/// A consent stopped after the last build step stops the admission, which
+/// claims nothing.
+#[test]
+fn a_consent_stopped_after_the_build_claims_nothing() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let mut admit = lab.admission(b"r-1", request, release);
+    admit.stop = Some(ConsentStopV1::Revoked);
+    let export = lab.built_export_of(admit.query).must();
+    let ledger = CommitStateV1 {
+        quota: &lab.quota,
+        timelines: &lab.timelines,
+    };
+    let admitted = admit_replay(&mut lab.host, &ledger, &admit, export);
+    assert!(matches!(
+        admitted,
+        Ok(AdmittedV1::Stopped(ConsentStopV1::Revoked))
+    ));
+    assert_eq!(scan_requests(&mut lab.host).must().events.len(), 0);
 }
