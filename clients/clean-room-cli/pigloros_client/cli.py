@@ -458,7 +458,7 @@ def cmd_export_create(c, a):
     include = a.include
     if not include and a.continue_from:
         include = export.read(c.client, a.continue_from)["include"]  # a series keeps one include
-    body = {"schema_version": 1, "include": include or list(export.EVERYTHING),
+    body = {"schema_version": 1, "include": include or list(export.DEFAULT_INCLUDE),
             "external_copy_acknowledged": True}
     if a.continue_from:
         body["continue_from"] = a.continue_from

@@ -31,6 +31,7 @@ class Series:
 
     def __init__(self, stub, size, made=1):
         self.size, self.made, self.keys = size, made, {}
+        self.include = INCLUDE  # of the series there is, until a new one is asked for
         stub.always.update(createExport=self.create, getExport=self.get, getExportMember=self.member)
 
     def listing(self, volume):
@@ -40,7 +41,7 @@ class Series:
             index = member["index"]
             domain = MEMBER_DOMAIN if index else MANIFEST_DOMAIN
             member.update(byte_size=len(data(volume, index)), digest=blake3.hexdigest(domain + data(volume, index)))
-        body.update(id=ident(volume), include=INCLUDE, member_count=2)
+        body.update(id=ident(volume), include=self.include, member_count=2)
         body["repro_manifest"].update(digest=body["members"][0]["digest"], byte_size=len(data(volume, 0)))
         body["series"] = {"series_id": ident(1), "volume": volume, "more": volume < self.size,
                           "next_export_id": ident(volume + 1) if volume < self.made else None}
@@ -53,6 +54,8 @@ class Series:
         before = request.json().get("continue_from")
         volume = int(before[-5:]) + 1 if before else 1
         key = request.headers["idempotency-key"]
+        if not before:
+            self.include = request.json()["include"]
         if volume <= self.made and before and self.keys.get(volume) != key:
             status, body, _ = problem("idempotency-conflict", 409, False)
             return status, body
@@ -349,6 +352,22 @@ class SavingASeries(StubCase):
         self.assertEqual(result.code, 0, result.err)
         self.assertNotIn(".partial-volume-0001", os.listdir(self.dir))
 
+    def test_a_folder_that_cannot_be_made_is_one_error_and_no_more(self):
+        target = os.path.join(self.tmp, "read-only", "out")
+        os.mkdir(os.path.dirname(target), 0o700)
+        makedirs = os.makedirs
+
+        def refuse(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError(13, "Permission denied")
+            return makedirs(path, *args, **kwargs)
+
+        with mock.patch("os.makedirs", refuse):
+            result = self.run_cli("export", "save", ident(1), "--dir", target)
+        self.assertEqual(result.code, 2, result.err)
+        self.assertIn("cannot write the export (Permission denied)", result.err)
+        self.assertNotIn("half-written", result.err)
+
     def test_an_index_that_cannot_be_written_at_the_end_is_an_ordinary_error(self):
         replace, calls = os.replace, []
 
@@ -428,6 +447,17 @@ class WalkthroughWithASeries(GoldenPath):
 
     def order(self):
         return [r.operation for r in self.stub.requests]
+
+    def test_ensemble_is_exported_only_when_asked_for(self):
+        for extra, include in (([], ["events", "revisions"]),
+                               (["--include-ensemble"], ["events", "revisions", "ensemble"])):
+            with self.subTest(extra=extra):
+                self.series.made = 0
+                self.stub.requests.clear()
+                result = self.run_cli(*ARGS, *extra)
+                self.assertEqual(result.code, 0, result.err)
+                sent = [r.json()["include"] for r in self.stub.sent("createExport")]
+                self.assertEqual(sent, [include, include])  # both volumes
 
     def test_all_volumes_are_read_before_anything_is_erased(self):
         result = self.run_cli(*ARGS)

@@ -33,7 +33,7 @@ GONE = ("deleted", "not-found-or-unavailable")
 # README "Client cache": for a series, these statuses mean "try again".
 AGAIN = (429, 503, 504)
 MORE_TRIES = 5
-EVERYTHING = ("events", "revisions", "ensemble")  # the classes a request may name
+DEFAULT_INCLUDE = ("events", "revisions")  # "ensemble" only when the person asks
 MAX_SAVED_FILE = 8388608  # export_member_bytes
 MAX_VOLUMES = 100000  # the contract sets none; this only ends a loop a broken server could feed
 VOLUME_FOLDER = re.compile(r"volume-[0-9]{4,6}(\.old-[0-9]{1,6})?\Z")
@@ -521,7 +521,7 @@ def _discard(directory, opened, new):
             os.rmdir("members", dir_fd=opened[0])
             if SIGNATURE in os.listdir(opened[0]):
                 os.unlink(SIGNATURE, dir_fd=opened[0])
-        if new:
+        if new and os.path.lexists(directory):  # it may be that it could not be made
             os.rmdir(directory)
     except OSError as e:
         print("could not remove the half-written export in %s (%s)" % (directory, e.strerror),
