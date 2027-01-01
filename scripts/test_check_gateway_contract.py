@@ -640,6 +640,20 @@ class CheckGatewayContractTest(unittest.TestCase):
             with self.assertRaisesRegex(checker.ContractError, "no gateway-client-conformance"):
                 checker.check_fixtures(subject, oracles=Path(empty))
 
+    def test_an_expected_answer_may_name_only_some_members(self) -> None:
+        subject = contract()
+        path = "/v1/replays/{replay}"
+
+        def errors(status: int, selected: dict) -> list[str]:
+            return checker.selected_errors(subject, "GET", path, status, selected)
+
+        done = {"/state": "complete", "/execution_profile/profile_id": "replay-v1"}
+        self.assertEqual(errors(200, done | {"/id": "{replay}"}), [])
+        for missing in ("/stat", "/execution_profile/stat", "/state/stat", "state"):
+            self.assertIn("lacks a selected member", errors(200, {missing: "complete"})[0])
+        self.assertIn("'ended'", errors(200, {"/state": "ended"})[0])
+        self.assertEqual(errors(299, done), ["no golden example answers 299"])
+
     def test_an_expected_answer_under_another_api_major_is_its_unsupported_version(self) -> None:
         subject = contract()
         body = {

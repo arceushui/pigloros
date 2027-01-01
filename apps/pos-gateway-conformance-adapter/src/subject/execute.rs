@@ -720,6 +720,23 @@ async fn stop_workers(workers: Option<Workers>) {
     }
 }
 
+/// `observation` with, when the expected body names the members it compares under
+/// `selected`, only those members of its JSON body, each under its JSON pointer.
+fn compared(mut observation: Value, expect: &Value) -> Value {
+    let selected = expect.pointer("/body/selected").and_then(Value::as_object);
+    if let (Some(selected), Some(body)) = (selected, observation.pointer("/body/json")) {
+        let members: Map<String, Value> = selected
+            .keys()
+            .filter_map(|member| {
+                body.pointer(member)
+                    .map(|value| (member.clone(), value.clone()))
+            })
+            .collect();
+        observation["body"] = json!({ "selected": members });
+    }
+    observation
+}
+
 /// Send every exchange of a sub-case in order and record its observations.
 async fn exchange_all(
     (gateway, workers): (Gateway, Option<Workers>),
@@ -764,11 +781,12 @@ async fn exchange_all(
             }
             let parsed = serde_json::from_slice::<Value>(&bytes).ok();
             slots.capture(exchange.capture(), parsed.as_ref());
-            observation_v1(
+            let observed = observation_v1(
                 status,
                 cache_control.as_deref(),
                 parsed.map(|value| substitute_captured_v1(value, &slots.captured())),
-            )
+            );
+            compared(observed, &exchange.expect)
         } else {
             json!({"refused": "capability-denied"})
         };
@@ -796,7 +814,7 @@ async fn exchange_all(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        answer, bind_mode, compose, entity, fixture_principal, keyed_gateway, provision_phase,
+        answer, bind_mode, compared, compose, entity, fixture_principal, keyed_gateway, provision_phase,
         settled, stop_workers, store_host, AnswerV2, ScratchStore, Slots, WAIT_LIMIT,
     };
     use crate::subject::keyed_fixture::KeyedGatewayV1;
@@ -998,6 +1016,29 @@ mod tests {
         });
         slots.capture(Some(CaptureV2::Preview), Some(&malformed));
         assert_eq!(slots.captured(), Vec::new());
+    }
+
+    #[test]
+    fn a_selected_body_compares_only_the_members_it_names() {
+        let observed = serde_json::json!({
+            "status": 200,
+            "body": {"json": {"state": "complete", "result": {"digest": "aa"}, "id": "x"}},
+        });
+        let expect = serde_json::json!({
+            "status": 200,
+            "body": {"selected": {"/state": "admitted", "/result/digest": "bb", "/absent": null}},
+        });
+        assert_eq!(
+            compared(observed.clone(), &expect),
+            serde_json::json!({
+                "status": 200,
+                "body": {"selected": {"/state": "complete", "/result/digest": "aa"}},
+            })
+        );
+        let whole = serde_json::json!({"status": 200, "body": {"json": {}}});
+        assert_eq!(compared(observed.clone(), &whole), observed);
+        let text = serde_json::json!({"status": 200, "body": "non-json"});
+        assert_eq!(compared(text.clone(), &expect), text);
     }
 
     #[test]

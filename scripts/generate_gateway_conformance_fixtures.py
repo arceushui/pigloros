@@ -135,11 +135,10 @@ ROOM_GRANTS = [
     "world.action.v1.submit",
 ]
 # The operations the `authorized-keyed` fixture Principal is granted: the web client's and the
-# Fork's, sorted. Its one consent permits Forks and no export.
+# Fork's, sorted. Its one consent permits Forks and export.
 KEYED_GRANTS = sorted(
-    set(ROOM_GRANTS)
-    - {"fork.create", "fork.read", "replay.create", "replay.read", "timeline.create"}
-    | {"erasure.read", "erasure.request", "fork.create", "fork.read", "timeline.events.read"}
+    set(ROOM_GRANTS) - {"timeline.create"}
+    | {"erasure.read", "erasure.request", "timeline.events.read"}
 )
 # The slots each capture fills (requirements section 2).
 CAPTURE_SLOTS = {
@@ -149,6 +148,8 @@ CAPTURE_SLOTS = {
     "room-ref": ("{room}", "{room_digest}"),
     "erasure": ("{erasure}",),
     "export": ("{export}",),
+    "export-manifest": ("{manifest_digest}",),
+    "replay": ("{replay}",),
     "preference": ("{preference}", "{preference_digest}"),
     "option-spec": ("{option_spec}", "{option_spec_digest}"),
     "preview": ("{preview}", "{profile_digest}"),
@@ -1880,9 +1881,95 @@ def keyed_counterfactuals() -> list[Exchange]:
     ]
 
 
+def selected(members: dict) -> dict:
+    """An expected body that compares only the members it names, by JSON pointer."""
+    return {"selected": members}
+
+
+def keyed_replay() -> list[Exchange]:
+    """The actor exports their events and replays the factual Timeline to a verified-exact
+    end. The profile digests, the provenance digests and the result digest cover run-local
+    bytes, so each answer compares only the members the contract fixes."""
+    volume = {
+        "/schema_id": "urn:pigloros:gateway:v1:schema:export",
+        "/id": "{export}",
+        "/include": ["events"],
+        "/state": "exported",
+        "/series/volume": 1,
+        "/series/next_export_id": None,
+        "/series/more": False,
+        "/repro_manifest/signature": "signed",
+        "/replay_claim": "exact",
+    }
+    request = {
+        "export_id": "{export}",
+        "expected_manifest_digest": "{manifest_digest}",
+        "timeline_id": "{factual}",
+        "reproducibility_class": "recorded-replay",
+        "profile_id": "replay-v1",
+        "minimum_replay_claim": "exact",
+    }
+    receipt = {
+        "/schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "/request_id": "{replay}",
+        "/operation_id": "{replay}",
+        "/state": "admitted",
+        "/operation_url": f"{REPLAYS_PATH}/<ulid>",
+        "/idempotency_key_digest": golden.blake3(b"keyed-replay").hex(),
+        "/bound_inputs/manifest": "{manifest_digest}",
+    }
+    done = {
+        "/schema_id": "urn:pigloros:gateway:v1:schema:replay",
+        "/id": "{replay}",
+        "/generation": 2,
+        "/mode_profile": LOCAL_MODE_PROFILE,
+        "/execution_profile/profile_kind": "epf1",
+        "/execution_profile/state": "installed",
+        "/execution_profile/profile_id": "replay-v1",
+        "/availability": AVAILABLE,
+        "/export_id": "{export}",
+        "/timeline_id": "<ulid>",
+        "/state": "complete",
+        "/manifest_digest": "{manifest_digest}",
+        "/reproducibility_class": "recorded-replay",
+        "/verification_outcome": "verified-exact",
+        "/replay_claim": "exact",
+        "/divergence_report_digest": None,
+        "/failure": None,
+    }
+    return [
+        keyed_post(
+            EXPORTS_PATH,
+            export_request(),
+            observed(202, json_body(export_receipt("keyed-export"))),
+            "export",
+            "keyed-export",
+        ),
+        Exchange(
+            "loopback",
+            "GET",
+            f"{EXPORTS_PATH}/{{export}}",
+            observed(200, selected(volume)),
+            actor=True,
+            capture="export-manifest",
+        ),
+        keyed_post(
+            REPLAYS_PATH, request, observed(202, selected(receipt)), "replay", "keyed-replay"
+        ),
+        Exchange(
+            "loopback",
+            "GET",
+            f"{REPLAYS_PATH}/{{replay}}",
+            observed(200, selected(done)),
+            actor=True,
+            until=("/state", "complete"),
+        ),
+    ]
+
+
 def keyed_exchanges() -> list[Exchange]:
     """The decision path of a host with person keys and installed execution profiles."""
-    listed = [{"consent_ref": "{consent}", "export_permitted": False, "state": "granted"}]
+    listed = [{"consent_ref": "{consent}", "export_permitted": True, "state": "granted"}]
     body = session_body("gateway-mode-local-v1", "local", "denied", KEYED_GRANTS, 3, listed)
     return [
         session(observed(200, json_body(body)), capture="consent"),
@@ -1892,6 +1979,7 @@ def keyed_exchanges() -> list[Exchange]:
         keyed_action(),
         timeline_events("{factual}", events_page([world_action_view([0.5, 0.25])])),
         *keyed_counterfactuals(),
+        *keyed_replay(),
     ]
 
 
@@ -2010,7 +2098,7 @@ def positive_subcases() -> list[SubCase]:
         SubCase(
             "pos.16",
             "a Preference and OptionSpec give a committed preview, an action, a Fork and an "
-            "Ensemble with their Events",
+            "Ensemble with their Events, and an export replays the factual Timeline",
             "authorized-keyed",
             keyed_exchanges(),
         ),
@@ -2906,6 +2994,17 @@ def family_schema(family: str) -> dict:
                                 "additionalProperties": False,
                                 "required": ["json"],
                                 "properties": {"json": {}},
+                            },
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["selected"],
+                                "properties": {
+                                    "selected": {
+                                        "type": "object",
+                                        "propertyNames": {"pattern": "^/"},
+                                    }
+                                },
                             },
                         ]
                     },

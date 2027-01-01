@@ -2,7 +2,7 @@
 //!
 //! It is set up in an operator's order: the Local Principal, the world bodies, Local erasure,
 //! resident keys, then the Principal again, which records its consent under a person key. It
-//! serves over fixture execution profiles with the Fork worker running. Every key file, status
+//! serves over fixture execution profiles with an export key and the Fork worker running. Every key file, status
 //! file and trust state is in the sub-case's own directory, never in the host's own places.
 
 use std::fs::Permissions;
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use piglor_gateway::counterfactual_service::{
     rebuild_counterfactual_state, CounterfactualWorkerTaskV1,
 };
+use piglor_gateway::export_signer::{serve_export_signer, ExportSignerV1};
 use piglor_gateway::local_erasure_composition::{
     LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
 };
@@ -49,8 +50,9 @@ const FILE_KEY: [u8; 32] = [0x77; 32];
 /// The seed of the key that signs the consent grant.
 const GRANT_SIGNER_SEED: [u8; 32] = [0x66; 32];
 
-/// The operations of the fixture Local Principal: those of the web client, and the Fork's.
-const OPERATIONS: [GatewayOperationV1; 25] = [
+/// The operations of the fixture Local Principal: those of the web client, the Fork's and the
+/// Replay's.
+const OPERATIONS: [GatewayOperationV1; 27] = [
     GatewayOperationV1::READ_SESSION,
     GatewayOperationV1::CREATE_SCENARIO_ROOM,
     GatewayOperationV1::DERIVE_SCENARIO_ROOM,
@@ -76,12 +78,15 @@ const OPERATIONS: [GatewayOperationV1; 25] = [
     GatewayOperationV1::REVOKE_CONSENT,
     GatewayOperationV1::REQUEST_ERASURE,
     GatewayOperationV1::READ_ERASURE,
+    GatewayOperationV1::CREATE_REPLAY,
+    GatewayOperationV1::READ_REPLAY,
 ];
 
-/// The data categories of the Principal's one consent, which permits Forks and no export.
-const CATEGORIES: [&str; 7] = [
+/// The data categories of the Principal's one consent, which permits Forks and export.
+const CATEGORIES: [&str; 8] = [
     "decision-preview",
     "ensemble",
+    "export",
     "fork",
     "option-spec",
     "preference",
@@ -163,7 +168,7 @@ fn principal_document() -> String {
          [[consent.grants]]\n\
          purpose = \"operation\"\n\
          data_categories = [{}]\n\
-         export_permitted = false\n\
+         export_permitted = true\n\
          fork_permitted = true\n",
         operations.join(", "),
         categories.join(", "),
@@ -303,12 +308,18 @@ fn serve(
     })
     .map(|serve| serve_with_test_resident_keys(serve, &root.join("resident")))
     .and_then(|serve| held_host(store, serve))
-    .and_then(|(host, binding, started)| {
+    .and_then(|(mut host, binding, started)| {
+        // With no credential directory the export key is made in memory and registered.
+        serve_export_signer(&mut host, true, None)
+            .ok()
+            .map(|signer| (host, binding, started, signer))
+    })
+    .and_then(|(host, binding, started, signer)| {
         private_directory(root.join("profiles"))
             .and_then(|directory| {
                 provision_test_profiles(&directory, DeploymentScopeV1::Local, None)
             })
-            .and_then(|profiles| start(host, &binding, profiles, started))
+            .and_then(|profiles| start(host, &binding, profiles, (started, signer)))
     })
 }
 
@@ -337,7 +348,7 @@ fn start(
     host: ErasureExecutionHostV1,
     binding: &GatewayModeBindingV1,
     profiles: TestProfiles,
-    started: LocalErasureStartV1,
+    (started, signer): (LocalErasureStartV1, Option<ExportSignerV1>),
 ) -> Option<(Gateway, Workers, Runtime)> {
     // The host table is one thread's own, and the worker builds each Fork's registry on the
     // runtime's threads.
@@ -355,6 +366,7 @@ fn start(
                 let installed = (profiles.table.as_slice(), profiles.trust_state.as_path());
                 local_gateway_with_test_profiles(host, binding, installed)
                     .ok()
+                    .map(|gateway| gateway.with_export_signer(signer))
                     .and_then(|gateway| {
                         runtime
                             .block_on(rebuild_counterfactual_state(&gateway, &started, binding))

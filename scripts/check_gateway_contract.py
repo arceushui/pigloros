@@ -19,7 +19,8 @@ fixtures disagree:
    valid for its status; an example that states its response `headers` states every required
    header of that response, each valid for its schema, and no undeclared one;
 4. every expected exchange of `fixtures/conformance/inputs/gateway-client-conformance/` is a
-   JSON response valid for its served operation and status. Those fixtures are executed against
+   JSON response valid for its served operation and status; one that names only some members
+   names members of a golden example that stays valid with their expected values. Those fixtures are executed against
    the served routers by `apps/pos-gateway-conformance-adapter`, so a served response that
    drifts from the description fails one of the two checks. An exchange that reaches a Draft
    operation fails: a Draft operation is never mistaken for a served one;
@@ -189,6 +190,8 @@ PLACEHOLDERS = {
     "{room_digest}": "ab" * 32,
     "{preference_digest}": "ab" * 32,
     "{option_spec_digest}": "ab" * 32,
+    "{replay}": SAMPLE_ULID,
+    "{manifest_digest}": "ab" * 32,
 }
 
 
@@ -1695,6 +1698,44 @@ def exchange_errors(
     return errors or contract.problem_errors(status, body, path, path)
 
 
+def overlaid(body: object, selected: dict) -> object | None:
+    """`body` with each selected member replaced, or None when it lacks one of them."""
+    body = copy.deepcopy(body)
+    for member, value in selected.items():
+        root, *path, name = member.split("/") if member.startswith("/") else ("", member, "")
+        target = body
+        for part in path:
+            target = target.get(part) if isinstance(target, dict) else None
+        if not isinstance(target, dict) or name not in target:
+            return None
+        target[name] = restore(value, name)
+    return body
+
+
+def selected_errors(
+    contract: Contract, method: str, concrete: str, status: int, selected: dict
+) -> list[str]:
+    """Check an expected fixture response that names only some members. Each must be a member of
+    a golden example of the operation and status, and the example must stay valid with the
+    expected values in place of its own."""
+    template, operation = contract.operation_for(method, concrete)
+    failures = []
+    for name, example in load_examples():
+        response = example["response"]
+        answers = (example["operation_id"], response["status"])
+        if answers != (operation["operationId"], status):
+            continue
+        body = overlaid(response.get("body"), selected)
+        if body is None:
+            failures.append(f"{name} lacks a selected member")
+            continue
+        errors = contract.response_errors(operation, status, body, template, concrete)
+        if not errors:
+            return []
+        failures.append(f"{name}: {errors[0]}")
+    return failures or [f"no golden example answers {status}"]
+
+
 def check_fixtures(
     contract: Contract, inputs: Path = FIXTURE_INPUTS, oracles: Path = FIXTURE_ORACLES
 ) -> int:
@@ -1727,10 +1768,13 @@ def check_fixtures(
                     .replace("{erasure}", SAMPLE_ULID)
                     .replace("{export}", SAMPLE_ULID)
                 )
-                body = restore(expect["body"]["json"])
-                errors = exchange_errors(
-                    contract, exchange["method"], concrete, expect["status"], body
-                )
+                method, status = exchange["method"], expect["status"]
+                if "selected" in expect["body"]:
+                    chosen = expect["body"]["selected"]
+                    errors = selected_errors(contract, method, concrete, status, chosen)
+                else:
+                    body = restore(expect["body"]["json"])
+                    errors = exchange_errors(contract, method, concrete, status, body)
                 if errors:
                     raise ContractError(f"{where}: {errors[:3]}")
                 count += 1

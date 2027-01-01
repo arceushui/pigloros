@@ -53,9 +53,12 @@ const PREFERENCE_SEGMENT: &str = "{preference}";
 const OPTION_SPEC_SEGMENT: &str = "{option_spec}";
 /// The literal a path names the captured subject export by.
 pub(super) const EXPORT_SLOT: &str = "{export}";
+/// The literal a request names the manifest digest of the captured export by.
+const MANIFEST_DIGEST_SLOT: &str = "{manifest_digest}";
 /// The route-table segment a path names an export member by: any non-empty segment.
 const MEMBER_SEGMENT: &str = "{member}";
-/// The route-table segment a path names a Replay by: any non-empty segment.
+/// The route-table segment a path names a Replay by: any non-empty segment. A `replay`
+/// capture fills the same literal.
 const REPLAY_SEGMENT: &str = "{replay}";
 
 #[derive(Deserialize)]
@@ -186,6 +189,10 @@ pub(super) enum CaptureV2 {
     Erasure,
     /// The `request_id` of the response fills [`EXPORT_SLOT`].
     Export,
+    /// The manifest digest of the response's export fills [`MANIFEST_DIGEST_SLOT`].
+    ExportManifest,
+    /// The `request_id` of the response fills [`REPLAY_SEGMENT`].
+    Replay,
     /// The `id` and `digest` of the response fill the Preference slots.
     Preference,
     /// The `id` and `digest` of the response fill the `OptionSpec` slots.
@@ -210,7 +217,7 @@ pub(super) enum CaptureV2 {
 pub(super) type FillV2 = (&'static str, &'static str);
 
 /// Every slot literal a capture can fill.
-pub(super) const SLOTS: [&str; 18] = [
+pub(super) const SLOTS: [&str; 20] = [
     TIMELINE_SLOT,
     CONSENT_SLOT,
     ROOM_SLOT,
@@ -229,6 +236,8 @@ pub(super) const SLOTS: [&str; 18] = [
     FORK_TIMELINE_SLOT,
     ORDINARY_TIMELINE_SLOT,
     ADVERSARIAL_TIMELINE_SLOT,
+    MANIFEST_DIGEST_SLOT,
+    REPLAY_SEGMENT,
 ];
 
 impl CaptureV2 {
@@ -241,6 +250,8 @@ impl CaptureV2 {
             Self::RoomRef => &[(ROOM_SLOT, "/id"), (ROOM_DIGEST_SLOT, "/provenance/digest")],
             Self::Erasure => &[(ERASURE_SLOT, "/request_id")],
             Self::Export => &[(EXPORT_SLOT, "/request_id")],
+            Self::ExportManifest => &[(MANIFEST_DIGEST_SLOT, "/repro_manifest/digest")],
+            Self::Replay => &[(REPLAY_SEGMENT, "/request_id")],
             Self::Preference => &[
                 (PREFERENCE_SEGMENT, "/id"),
                 (PREFERENCE_DIGEST_SLOT, "/digest"),
