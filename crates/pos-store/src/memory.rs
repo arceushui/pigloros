@@ -11293,7 +11293,7 @@ mod tests {
         BOUNDED_EVENTS_EXAMINED.with(|count| assert_eq!(count.get(), 1));
     }
 
-    /// A stopping read counts no Event of an owned Timeline whose key epoch is
+    /// A stopping read plans no Event of an owned Timeline whose key epoch is
     /// missing.
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -11304,9 +11304,11 @@ mod tests {
         let draft = make_draft(EntityId::new(), b"0123456789");
         store.append(timeline, &[draft]).test_ok();
         store.key_epochs.remove(&timeline);
-        let bounds = EventReadBounds::new(64, 64, 1, 8).with_stop_after_bytes(0, 0);
+        let bounds = EventReadBounds::new(1 << 20, 64, 1, 8).with_stop_after_bytes(0, 0);
 
-        let refused = store.read_bounded(timeline, SeqRange::all(), bounds);
+        let refused = store
+            .plan_bounded_events(&[timeline], SeqRange::all(), bounds, Instant::now())
+            .and_then(|plans| store.plans_before_stop(plans, bounds));
         assert!(matches!(
             refused,
             Err(CoreError::Storage(text)) if text == "an owned Timeline has no key epoch"
