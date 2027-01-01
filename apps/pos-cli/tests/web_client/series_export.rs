@@ -195,7 +195,10 @@ fn unpack(archive: &Path) -> TestResult<Saved> {
     let name = format!("export-{}.zip", manifest.export_id);
     assert!(archive.ends_with(&name), "{}", archive.display());
     assert!(
-        members.keys().copied().eq(0..=manifest.members.len().try_into()?),
+        members
+            .keys()
+            .copied()
+            .eq(0..=manifest.members.len().try_into()?),
         "{:?}",
         members.keys()
     );
