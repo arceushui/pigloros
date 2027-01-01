@@ -37,6 +37,8 @@ pub mod replay;
 pub mod rules;
 #[path = "web_client/saved_export.rs"]
 mod saved_export;
+#[path = "web_client/series_export.rs"]
+mod series_export;
 #[path = "web_client/sources.rs"]
 mod sources;
 #[path = "web_client/starter_worlds.rs"]

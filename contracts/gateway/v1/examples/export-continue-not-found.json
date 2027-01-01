@@ -1,9 +1,9 @@
 {
-  "name": "export-too-large-read-bytes",
+  "name": "export-continue-not-found",
   "operation_id": "createExport",
   "request": {
     "headers": {
-      "Idempotency-Key": "client-1-73",
+      "Idempotency-Key": "client-1-76",
       "content-type": "application/json",
       "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
     },
@@ -13,19 +13,20 @@
         "events",
         "revisions"
       ],
-      "external_copy_acknowledged": true
+      "external_copy_acknowledged": true,
+      "continue_from": "01JC0GATEWAYW90EXP0RT00001"
     }
   },
   "request_valid": true,
   "response": {
-    "status": 409,
+    "status": 404,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:resource-limit-exceeded",
-      "title": "Resource limit exceeded",
-      "status": 409,
-      "detail": "subject export exceeds its bound of 16777216",
+      "type": "urn:pigloros:gateway:v1:problem:not-found-or-unavailable",
+      "title": "Not found or unavailable",
+      "status": 404,
+      "detail": "the export to continue from was not found",
       "instance": "/v1/me/exports",
-      "code": "resource-limit-exceeded",
+      "code": "not-found-or-unavailable",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

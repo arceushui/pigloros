@@ -934,10 +934,11 @@ def read_export(
     return Exchange("loopback", "GET", path, expect, actor=actor)
 
 
-# The length of the `EXM2` of an `events` export without a data member: its fields are the
-# magic, the version, three 16-byte IDs, one include code, no binding, the claim code and no
-# member.
-EMPTY_MANIFEST_BYTES = 63
+# The length of the `EXM3` of the one volume of an `events` export without a data member: its
+# fields are the magic, the version, three 16-byte IDs, one include code, no binding, the series
+# ID (16 bytes), the volume number, no predecessor, start or next position, the claim code and
+# no member.
+EMPTY_MANIFEST_BYTES = 84
 
 
 def export_receipt(key: str) -> dict:
@@ -999,6 +1000,7 @@ def empty_export() -> dict:
         "replay_claim": "exact",
         "repro_manifest": manifest | {"replay_claim": "exact", "signature": "unsigned"},
         "schema_id": "urn:pigloros:gateway:v1:schema:export",
+        "series": {"more": False, "next_export_id": None, "series_id": "{export}", "volume": 1},
         "state": "exported",
     }
 

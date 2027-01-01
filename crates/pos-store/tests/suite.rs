@@ -59,6 +59,8 @@ mod erasure_inventory;
 mod erasure_persistence;
 mod erasure_redaction_generation;
 mod erasure_rejoin_public;
+#[cfg(feature = "sqlite")]
+mod export_claim_reads;
 mod export_seal;
 #[cfg(feature = "sqlite")]
 mod factory_contract;

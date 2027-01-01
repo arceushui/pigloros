@@ -1405,7 +1405,6 @@ const fn bound_problem(error: &GatewayError) -> ProblemShape {
             false,
         ),
         GatewayError::CompatibilityReadTruncated { .. }
-        | GatewayError::ExportBuildTooLarge { .. }
         | GatewayError::ProjectionFoldTooLarge { .. } => {
             (Code::ResourceLimitExceeded, StatusCode::CONFLICT, false)
         }
