@@ -26,7 +26,7 @@ pub mod failures;
 #[path = "web_client/journey.rs"]
 pub mod journey;
 #[path = "web_client/keyed_client.rs"]
-mod keyed_client;
+pub mod keyed_client;
 #[path = "web_client/late.rs"]
 mod late;
 #[path = "web_client/launch_path.rs"]
