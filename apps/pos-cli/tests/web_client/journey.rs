@@ -64,7 +64,7 @@ fn journey(mode: GatewayModeProfileIdV1, badge: &str) -> TestResult {
     assert_only_served_operations(&host.gateway.take())
 }
 
-fn sign_in(browser: &mut Browser, person: &str, badge: &str) -> TestResult {
+pub(super) fn sign_in(browser: &mut Browser, person: &str, badge: &str) -> TestResult {
     let typed = format!("t.fill('Your id', '{}')", person.to_lowercase());
     browser.run(&[
         "t.sees('Mode: not known until you sign in')",

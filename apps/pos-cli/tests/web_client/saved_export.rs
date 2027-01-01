@@ -26,7 +26,7 @@ fn member(index: u8) -> Value {
 fn listed() -> TestResult<Value> {
     let (_, mut export) = response("export-signed")?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"PiglorOS.GatewayExportManifest.v2\0");
+    hasher.update(b"PiglorOS.GatewayExportManifest.v3\0");
     hasher.update(member(0).to_string().as_bytes());
     export["repro_manifest"]["digest"] = json!(hasher.finalize().to_hex().to_string());
     Ok(export)

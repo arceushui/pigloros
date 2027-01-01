@@ -2977,6 +2977,15 @@ impl SqliteStore {
                  state_cbor BLOB NOT NULL
              );
              CREATE UNIQUE INDEX IF NOT EXISTS idx_events_event_id ON events(event_id);
+             CREATE INDEX IF NOT EXISTS idx_events_export_claim
+             ON events(timeline_id, entity_id)
+             WHERE event_type IN ('export.request.v1', 'export.volume.v1');
+             CREATE INDEX IF NOT EXISTS idx_events_export_successor
+             ON events(timeline_id, correlation_id)
+             WHERE event_type = 'export.volume.v1';
+             CREATE INDEX IF NOT EXISTS idx_events_export_series
+             ON events(timeline_id)
+             WHERE event_type = 'export.request.v1';
              CREATE TABLE IF NOT EXISTS append_identities (
                  dedup_key BLOB PRIMARY KEY CHECK (length(dedup_key) = 32),
                  scope_key BLOB NOT NULL CHECK (length(scope_key) = 32),
@@ -4509,6 +4518,38 @@ fn read_timeline_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineRow> {
         parent_id: row.get(3)?,
         fork_seq: row.get(4)?,
         head_seq: row.get(5)?,
+    })
+}
+
+/// A Timeline row with its stored owner. The owner is read apart, so a damaged
+/// Timeline row is reported before a damaged owner row.
+type OwnedTimelineRow = (TimelineRow, rusqlite::Result<Option<String>>);
+
+fn read_owned_timeline_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OwnedTimelineRow> {
+    let timeline = read_timeline_row(row)?;
+    let owner = row
+        .get::<_, bool>(6)
+        .and_then(|owned| owned.then(|| row.get(7)).transpose());
+    Ok((timeline, owner))
+}
+
+fn timeline_from_row(
+    row: TimelineRow,
+    read_owner: impl FnOnce(&str, TimelineId) -> Result<Option<EntityId>, CoreError>,
+) -> Result<Timeline, CoreError> {
+    let mut timeline = timeline_fields_to_timeline(
+        &row.id,
+        row.name,
+        &row.mode,
+        row.parent_id,
+        row.fork_seq,
+        row.head_seq,
+    )?;
+    let timeline_name = timeline.meta.name.take().map(Zeroizing::new);
+    read_owner(&row.id, timeline.id()).map(move |owner| {
+        restore_timeline_name(&mut timeline, timeline_name);
+        timeline.meta.owner = owner;
+        timeline
     })
 }
 
@@ -6747,9 +6788,16 @@ impl SqliteStore {
     }
 
     fn all_timelines_unfiltered(&self) -> Result<Vec<Timeline>, CoreError> {
+        // The joined row is the owner only of a stored identity that is the
+        // canonical one apart from case. `timeline_owner` reads any other.
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, mode, parent_id, fork_seq, head_seq FROM timelines")
+            .prepare(
+                "SELECT t.id, t.name, t.mode, t.parent_id, t.fork_seq, t.head_seq,
+                        o.timeline_id IS NOT NULL, o.owner_id
+                 FROM timelines t
+                 LEFT JOIN timeline_owners o ON o.timeline_id = upper(t.id)",
+            )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let mut rows = Self::query_prepared(&mut stmt, &[])
             .map_err(|error| CoreError::Storage(error.to_string()))?;
@@ -6761,13 +6809,25 @@ impl SqliteStore {
         rows: &mut rusqlite::Rows<'_>,
     ) -> Result<Vec<Timeline>, CoreError> {
         let mut timelines = Vec::new();
-        while let Some(row) = Self::next_timeline_row(rows)? {
-            timelines.push(self.timeline_from_row_with_owner(row)?);
+        while let Some((row, joined)) = Self::next_timeline_row(rows)? {
+            timelines.push(timeline_from_row(row, |stored, timeline| {
+                if stored.eq_ignore_ascii_case(&timeline.to_string()) {
+                    joined
+                        .map_err(|error| CoreError::Storage(error.to_string()))?
+                        .as_deref()
+                        .map(parse_entity_id)
+                        .transpose()
+                } else {
+                    self.timeline_owner(timeline)
+                }
+            })?);
         }
         Ok(timelines)
     }
 
-    fn next_timeline_row(rows: &mut rusqlite::Rows<'_>) -> Result<Option<TimelineRow>, CoreError> {
+    fn next_timeline_row(
+        rows: &mut rusqlite::Rows<'_>,
+    ) -> Result<Option<OwnedTimelineRow>, CoreError> {
         #[cfg(test)]
         if FAIL_ROWS_NEXT.with(std::cell::Cell::get) {
             return Err(CoreError::Storage(
@@ -6776,26 +6836,13 @@ impl SqliteStore {
         }
         rows.next()
             .map_err(|e| CoreError::Storage(e.to_string()))?
-            .map(read_timeline_row)
+            .map(read_owned_timeline_row)
             .transpose()
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
 
     fn timeline_from_row_with_owner(&self, row: TimelineRow) -> Result<Timeline, CoreError> {
-        let mut timeline = timeline_fields_to_timeline(
-            &row.id,
-            row.name,
-            &row.mode,
-            row.parent_id,
-            row.fork_seq,
-            row.head_seq,
-        )?;
-        let timeline_name = timeline.meta.name.take().map(Zeroizing::new);
-        self.timeline_owner(timeline.id()).map(move |owner| {
-            restore_timeline_name(&mut timeline, timeline_name);
-            timeline.meta.owner = owner;
-            timeline
-        })
+        timeline_from_row(row, |_, timeline| self.timeline_owner(timeline))
     }
 }
 
@@ -7048,6 +7095,45 @@ impl SqliteStore {
         )?;
         crate::finalize_committed_origins(timeline, inherited_prefix, &mut ordered)?;
         self.write_committed_rows(timeline, head_seq, prev_hash, &ordered)
+    }
+}
+
+/// The reads of export claims name their index, so that a change of schema
+/// or statement fails instead of scanning.
+const EXPORT_CLAIM_BY_ENTITY: &str = "SELECT event_id FROM events \
+     INDEXED BY idx_events_export_claim \
+     WHERE timeline_id = ?1 AND entity_id = ?2 \
+     AND event_type IN ('export.request.v1', 'export.volume.v1') LIMIT 1";
+const EXPORT_CLAIM_BY_CORRELATION: &str = "SELECT event_id FROM events \
+     INDEXED BY idx_events_export_successor \
+     WHERE timeline_id = ?1 AND correlation_id = ?2 \
+     AND event_type = 'export.volume.v1' LIMIT 1";
+const EXPORT_REQUEST_COUNT: &str = "SELECT COUNT(*) FROM (SELECT 1 FROM events \
+     INDEXED BY idx_events_export_series \
+     WHERE timeline_id = ?1 AND event_type = 'export.request.v1' LIMIT ?2)";
+
+impl SqliteStore {
+    /// The claim Event that `statement` locates for `value` on `timeline`.
+    fn read_located_export_claim(
+        &self,
+        timeline: TimelineId,
+        statement: &str,
+        value: &str,
+    ) -> Result<Option<Event>, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            store
+                .conn
+                .query_row(statement, params![timeline.to_string(), value], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(|error| CoreError::Storage(error.to_string()))
+        })
+        .and_then(|located| {
+            located.map_or(Ok(None), |id| {
+                parse_event_id(&id).and_then(|id| self.read_event_by_id(timeline, id))
+            })
+        })
     }
 }
 
@@ -7806,6 +7892,7 @@ impl EventStore for SqliteStore {
         permit: &pos_core::HostTimelineReadPermitV1,
         owner: pos_core::EntityId,
         excluded: &[TimelineId],
+        from: Option<TimelineId>,
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
@@ -7821,7 +7908,7 @@ impl EventStore for SqliteStore {
                 withheld: false,
             })
             .collect();
-        pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum)
+        pos_core::select_subject_timeline_scope(rows, owner, excluded, from, maximum)
             .into_iter()
             .map(|row| {
                 let fence = self.with_erasure_read_filter(
@@ -7833,6 +7920,45 @@ impl EventStore for SqliteStore {
                 crate::subject_scope_row_with_flags(row, fence, geographic)
             })
             .collect()
+    }
+
+    fn read_export_claim_by_entity(
+        &self,
+        timeline: TimelineId,
+        entity: pos_core::EntityId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(timeline, EXPORT_CLAIM_BY_ENTITY, &entity.to_string())
+    }
+
+    fn read_export_claim_by_correlation(
+        &self,
+        timeline: TimelineId,
+        correlation: pos_core::CorrelationId,
+    ) -> Result<Option<Event>, CoreError> {
+        self.read_located_export_claim(
+            timeline,
+            EXPORT_CLAIM_BY_CORRELATION,
+            &correlation.to_string(),
+        )
+    }
+
+    fn count_export_requests(
+        &self,
+        timeline: TimelineId,
+        maximum: usize,
+    ) -> Result<usize, CoreError> {
+        self.with_erasure_read_fence(timeline, ErasureProtectedOperationV1::Read, |store| {
+            let limit = i64::try_from(maximum.saturating_add(1)).unwrap_or(i64::MAX);
+            store
+                .conn
+                .query_row(
+                    EXPORT_REQUEST_COUNT,
+                    params![timeline.to_string(), limit],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| CoreError::Storage(error.to_string()))
+                .map(|count| usize::try_from(count).unwrap_or(0))
+        })
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {
@@ -24012,7 +24138,7 @@ mod tests {
         gate.freeze_timeline_for_test(both);
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let flags = rows
             .iter()
@@ -24047,7 +24173,7 @@ mod tests {
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
         let rows = store
-            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], None, 10)
             .test_ok();
         let withheld = rows
             .iter()
@@ -24055,6 +24181,80 @@ mod tests {
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(withheld.get(&parent), Some(&true));
         assert_eq!(withheld.get(&child), Some(&true));
+    }
+
+    fn query_plan(
+        store: &SqliteStore,
+        statement: &str,
+        parameters: &[&dyn rusqlite::ToSql],
+    ) -> String {
+        store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .and_then(|mut statement| {
+                statement
+                    .query_map(parameters, |row| row.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .test_ok()
+            .join("\n")
+    }
+
+    #[test]
+    fn each_export_claim_query_searches_its_own_index() {
+        let store = new_store();
+        for (statement, index) in [
+            (EXPORT_CLAIM_BY_ENTITY, "idx_events_export_claim"),
+            (EXPORT_CLAIM_BY_CORRELATION, "idx_events_export_successor"),
+        ] {
+            let plan = query_plan(&store, statement, params!["timeline", "value"]);
+            assert!(plan.starts_with("SEARCH events USING "), "{plan}");
+            assert!(plan.contains(&format!("INDEX {index} ")), "{plan}");
+        }
+        let plan = query_plan(&store, EXPORT_REQUEST_COUNT, params!["timeline", 2]);
+        assert!(plan.contains("SEARCH events USING "), "{plan}");
+        assert!(plan.contains("INDEX idx_events_export_series "), "{plan}");
+    }
+
+    #[test]
+    fn an_export_claim_read_without_its_index_fails_instead_of_scanning() {
+        let mut store = new_store();
+        let timeline = store.create_timeline("exports").test_ok().id();
+        store
+            .conn
+            .execute_batch(
+                "DROP INDEX idx_events_export_claim;
+                 DROP INDEX idx_events_export_successor;
+                 DROP INDEX idx_events_export_series;",
+            )
+            .test_ok();
+        let by_entity = store.read_export_claim_by_entity(timeline, EntityId::new());
+        assert_storage_err(by_entity);
+        let by_correlation =
+            store.read_export_claim_by_correlation(timeline, pos_core::CorrelationId::new());
+        assert_storage_err(by_correlation);
+        assert_storage_err(store.count_export_requests(timeline, 1));
+    }
+
+    #[test]
+    fn a_claim_row_with_a_malformed_event_id_is_refused() {
+        let mut store = new_store();
+        let timeline = store.create_timeline("exports").test_ok().id();
+        let entity = EntityId::new();
+        let draft = EventDraft::new(
+            entity,
+            Kind::new("export.request.v1"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        store.append(timeline, &[draft]).test_ok();
+        store
+            .conn
+            .execute("UPDATE events SET event_id = 'not-a-ulid'", [])
+            .test_ok();
+        let error = store
+            .read_export_claim_by_entity(timeline, entity)
+            .test_err();
+        assert!(matches!(error, CoreError::Serialization(_)));
     }
 
     #[test]
@@ -24067,7 +24267,8 @@ mod tests {
             .clone()
             .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
         let permit = gate.host_timeline_read_permit();
-        let result = store.list_subject_timeline_scope_for_host(&permit, EntityId::new(), &[], 1);
+        let owner = EntityId::new();
+        let result = store.list_subject_timeline_scope_for_host(&permit, owner, &[], None, 1);
         FAIL_ROWS_NEXT.with(|f| f.set(false));
         assert_storage_err(result.map(|_| ()));
     }
@@ -24289,6 +24490,166 @@ mod tests {
             .test_ok();
         let err = store.list_timelines().test_err();
         assert!(matches!(err, CoreError::Serialization(_)));
+    }
+
+    /// A store whose owner table accepts any rows.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn store_with_unchecked_owner_rows() -> SqliteStore {
+        let store = new_store();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE timeline_owners;
+                 CREATE TABLE timeline_owners (timeline_id TEXT, owner_id, key_epoch INTEGER);",
+            )
+            .test_ok();
+        store
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn insert_timeline_row(store: &SqliteStore, id: &str, mode_column: &dyn rusqlite::ToSql) {
+        let genesis = pos_crypto::chain::genesis_hash();
+        store
+            .conn
+            .execute(
+                "INSERT INTO timelines (id, mode, head_seq, chain_head) VALUES (?1, ?2, 0, ?3)",
+                rusqlite::params![id, mode_column, genesis.as_bytes().as_slice()],
+            )
+            .test_ok();
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn insert_owner_row(store: &SqliteStore, id: TimelineId, owner: &dyn rusqlite::ToSql) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+                rusqlite::params![id.to_string(), owner],
+            )
+            .test_ok();
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn scanned_owners(store: &SqliteStore) -> Vec<(TimelineId, Option<EntityId>)> {
+        store
+            .all_timelines_unfiltered()
+            .test_ok()
+            .iter()
+            .map(|timeline| (timeline.id(), timeline.meta.owner))
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_finds_owners_by_the_canonical_identity() {
+        let store = new_store();
+        let (canonical, lowercase, unowned) =
+            (TimelineId::new(), TimelineId::new(), TimelineId::new());
+        let (first, second) = (EntityId::new(), EntityId::new());
+        insert_timeline_row(&store, &canonical.to_string(), &"live");
+        insert_timeline_row(&store, &lowercase.to_string().to_lowercase(), &"live");
+        insert_timeline_row(&store, &unowned.to_string(), &"live");
+        insert_owner_row(&store, canonical, &first.to_string());
+        insert_owner_row(&store, lowercase, &second.to_string());
+        insert_owner_row(&store, TimelineId::new(), &first.to_string());
+
+        assert_eq!(
+            scanned_owners(&store),
+            [
+                (canonical, Some(first)),
+                (lowercase, Some(second)),
+                (unowned, None)
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_ignores_the_joined_row_of_an_aliased_identity() {
+        let store = new_store();
+        let id = TimelineId::new();
+        // The first character holds three bits of the identity, so `8` reads
+        // as the `0` that it replaces.
+        let aliased = format!("8{}", &id.to_string()[1..]);
+        let (owner, other) = (EntityId::new(), EntityId::new());
+        insert_timeline_row(&store, &aliased, &"live");
+        insert_owner_row(&store, id, &owner.to_string());
+        store
+            .conn
+            .execute(
+                "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+                rusqlite::params![aliased, other.to_string()],
+            )
+            .test_ok();
+
+        assert_eq!(scanned_owners(&store), [(id, Some(owner))]);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_rejects_an_owner_index_entry_without_its_row() {
+        let store = new_store();
+        let id = TimelineId::new();
+        insert_timeline_row(&store, &id.to_string(), &"live");
+        insert_owner_row(&store, id, &EntityId::new().to_string());
+        // The table moves to an empty tree and its index keeps the entry.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE emptied (value TEXT);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema
+                 SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'emptied')
+                 WHERE type = 'table' AND name = 'timeline_owners';
+                 PRAGMA writable_schema = RESET;",
+            )
+            .test_ok();
+        assert_storage_err(store.all_timelines_unfiltered().map(|_| ()));
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_rejects_an_owner_row_without_text() {
+        for owner in [rusqlite::types::Value::Null, 7_i64.into()] {
+            let store = store_with_unchecked_owner_rows();
+            let id = TimelineId::new();
+            insert_timeline_row(&store, &id.to_string(), &"live");
+            insert_owner_row(&store, id, &owner);
+            assert_storage_err(store.all_timelines_unfiltered().map(|_| ()));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_rejects_an_invalid_owner_ulid() {
+        let store = store_with_unchecked_owner_rows();
+        let id = TimelineId::new();
+        insert_timeline_row(&store, &id.to_string(), &"live");
+        insert_owner_row(&store, id, &"not-ulid");
+        let err = store.all_timelines_unfiltered().test_err();
+        assert!(matches!(err, CoreError::Serialization(_)));
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn timeline_scan_reports_a_damaged_timeline_before_its_damaged_owner() {
+        let store = store_with_unchecked_owner_rows();
+        insert_timeline_row(&store, "not-ulid", &"live");
+        store
+            .conn
+            .execute(
+                "INSERT INTO timeline_owners (timeline_id) VALUES ('NOT-ULID')",
+                [],
+            )
+            .test_ok();
+        let err = store.all_timelines_unfiltered().test_err();
+        assert!(matches!(err, CoreError::Serialization(_)));
+
+        let store = store_with_unchecked_owner_rows();
+        let id = TimelineId::new();
+        insert_timeline_row(&store, &id.to_string(), &b"live".as_slice());
+        insert_owner_row(&store, id, &"not-ulid");
+        assert_storage_err(store.all_timelines_unfiltered().map(|_| ()));
     }
 
     #[test]

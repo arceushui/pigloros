@@ -618,10 +618,9 @@ impl<'a> Inputs<'a> {
             self.record.member_digest,
         ];
         TrustPolicySnapshotV1::from_canonical_cbor(current).is_ok_and(|current| {
-            current
-                .revoked_artifact_digests
-                .iter()
-                .any(|revoked| named.contains(revoked))
+            current.revoked_artifact_digests.iter().any(|revoked| {
+                named.contains(revoked) || self.record.part_digests.contains(revoked)
+            })
         })
     }
 
