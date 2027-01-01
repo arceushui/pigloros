@@ -182,9 +182,11 @@ fn a_first_step_takes_its_goals_and_tick_0_can_hold_no_event() {
 
 #[test]
 fn goals_advance_to_their_target_and_no_further() {
-    let mut room = town();
-    room.rules.goals_max = 8;
-    let start = state(fields(r()));
+    let room = town();
+    let start = state(StateRecordFieldsV1 {
+        goals: [1, 2, 3].map(|goal| GoalV1 { goal, progress: 0 }).into(),
+        ..fields(r())
+    });
     let acts = [
         act(1, r(), a(), Greet, None, None),
         act(2, r(), a(), Greet, None, None),
