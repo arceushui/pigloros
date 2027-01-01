@@ -23,7 +23,7 @@ REMOTE = ["--url", "http://192.0.2.1:8080"]
 
 class OtherHosts(StubCase):
     def test_nothing_about_the_person_is_sent_to_another_computer(self):
-        for argv in (["session", "show"], CREATE, ERASE, ["timeline", "create"],
+        for argv in (["session", "show"], CREATE, ERASE, ["timeline", "create", "--name", "t"],
                      ["ledger", "predict", "--file", self.file("p", {
                          "title": "t", "statement": "s", "predicted_outcome": "o", "confidence": 0.5,
                          "made_at": "a", "resolve_by": "b", "osf_link": "c"})],
@@ -299,7 +299,7 @@ class Gateway(StubCase):
         status, body, _ = problem("unsupported-version", 400, False)
         fork = ["fork", "get", "01JC0GATEWAYW90F0RK0000001"]
         for operation, argv in (("getFork", fork), ("createPreference", ["preference", "create", "--weight", "a=1"]),
-                                ("createTimeline", ["timeline", "create"])):
+                                ("createTimeline", ["timeline", "create", "--name", "t"])):
             with self.subTest(operation):
                 self.stub.script[operation] = [(status, body)]
                 result = self.run_cli(*argv)
@@ -403,7 +403,7 @@ class UrlsAndLogs(StubCase):
     @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
     def test_a_log_that_cannot_be_written_does_not_hide_the_answer(self):
         log = os.path.join(self.tmp, "log")
-        for argv, member in ((["timeline", "create"], "id"), (CREATE, "id")):
+        for argv, member in ((["timeline", "create", "--name", "t"], "id"), (CREATE, "id")):
             with self.subTest(argv=argv[0]), self.full_disk():
                 result = self.run_cli("--log", log, *argv)
                 self.assertEqual(result.code, 0, result.err)

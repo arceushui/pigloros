@@ -130,7 +130,7 @@ class Retries(StubCase):
         self.assertEqual(len(self.keys_and_bodies("createPreference")), 1)
 
     def test_operations_without_a_key_are_never_repeated(self):
-        for operation, argv in (("createTimeline", ["timeline", "create"]),
+        for operation, argv in (("createTimeline", ["timeline", "create", "--name", "t"]),
                                 ("appendSignal", ["timeline", "signal", TIMELINE, "--dimension", "trust",
                                                   "--value", "1"])):
             with self.subTest(operation):

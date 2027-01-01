@@ -66,19 +66,43 @@ that failed. (A mistake in the command itself, found before anything is sent, pr
 | `option-spec` | `create --file`, `get ID REV` |
 | `preview` | `create --room ID:REV:DIGEST --preference ... --option-spec ... --profile P`, `get ID [--wait]`, `evidence ID [--ensemble ID] [--all]` |
 | `action` | `simulate --preview ID --body-entity ID --kind impulse --params X Z --observed-seq N`, `timeline ID --file` |
-| `timeline` | `create [--name]`, `events ID [--all]`, `projection ID [--all]`, `signal ID --dimension D --value V` |
+| `timeline` | `create --name N`, `events ID [--all]`, `projection ID [--all]`, `signal ID --dimension D --value V` |
 | `fork` | `create --preview ID ...`, `get ID [--wait]` |
 | `ensemble` | `create --preview ID --file`, `get ID [--wait]`, `result ID` |
 | `compare` | `forks --ordinary ID --adversarial ID` |
 | `replay` | `create --export ID --timeline ID --manifest-digest D` (or `--file`), `get ID [--wait]` |
 | `export` | `create --acknowledge-external-copies [--include C] [--continue-from ID]`, `get ID [--all]`, `member ID INDEX`, `save ID --dir DIR [--series]` |
 | `consent` | `revoke CONSENT` |
-| `erasure` | `request --scope private-subject-data --impact-acknowledged`, `status ID` |
+| `erasure` | `request --scope private-subject-data` (or `consented-shared-data`) `--impact-acknowledged`, `status ID` |
 | `pending` | `list`, `retry KEY`, `drop KEY` |
 | `ledger`, `host`, `owntracks` | `ledger show`, `ledger predict --file`, `host health`, `owntracks send` |
 
 `--file` takes a JSON request body shaped like the contract's examples (`-` reads standard
 input). For rooms you may give just the descriptor.
+
+### Refused before sending (exit 2)
+
+The client does not send what the contract says cannot be accepted, and says why:
+
+- anything outside the published shape or limits: `--limit` is 1 to 100, a member index 0 to 1023,
+  a cursor must be passed as it was given, and `timeline create` needs `--name`;
+- labels and rationales over 128 **bytes**, and text that is not valid UTF-8;
+- a Signal whose `--entity` is not the `--actor`; an action whose two actor IDs differ or whose
+  `params` are whole numbers (write `1.0`);
+- rooms naming Plugins other than the four the Gateway ships, each `0.1.0`;
+- `replay-v1` for a preview, Fork or ensemble, and `live-*` profiles for a Fork or ensemble;
+- Interventions out of order, with gaps in `ordinal`, or outside the Fork's Ticks as far as the
+  request shows;
+- ensembles with fewer than 2 conditions, no adversarial one, a condition without Interventions,
+  `replicates`, `reissue_content_mode` or `min_complete`, or a measure other than `world.body.v1`
+  positions and linear velocities;
+- a Replay other than `recorded-replay` with `replay-v1`;
+- erasure of `public-record`, `aggregate` or `structural-audit-metadata`, which are always kept.
+
+Some of these are things v1 does not serve **yet**; a later contract needs a client update. Rules
+that depend on what the host holds (consents, heads, installed profiles, the room's limits) and
+limits on the host's binary encoding (4,096 bytes for a room descriptor or an action, 262,144 for
+counterfactual content) are left to the Gateway.
 
 `preview evidence` shows what a preview rests on; with `--ensemble` also what each simulated rule
 read. That is not a claim of cause.

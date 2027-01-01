@@ -108,3 +108,8 @@
 29. **Unsettled against erasure.** "Client cache" makes the client drop every unsettled request
     after an erasure. *Assumed:* that wins over keeping it. The notes of `unsupported-version`
     refusals are kept: they are digests, not requests or representations.
+30. **What "cannot accept" covers.** Besides schemas and limits, README states refusals for things
+    not served yet (ensemble controls and replicates, other Replay pairings, Fork profiles).
+    *Assumed:* the client refuses these too. It still sends members a closed schema does not
+    declare (with a warning, for later contracts), and `catalogue_version` other than 1, which
+    "A refused action" documents sending on purpose.
