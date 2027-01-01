@@ -151,10 +151,10 @@ Every run checks the files of the volumes already saved (size and SHA-256, noted
   any run. The series stays incomplete and the note names the members. Keep the folder: it may
   hold the only copy. To save everything the Gateway still has, run the command with a new `--dir`.
 
-A series saved by an earlier version of this client has no file sizes and digests noted. Its files
-are compared with what the Gateway lists now, so after an erasure a volume may be called damaged
-although it is not; the old folder is kept all the same. If `volumes.json` itself is damaged, the
-client says so and changes nothing: save into a new `--dir`.
+An older folder is removed only when the new one has every file in it, byte for byte. A file that
+has the same name but other content now (an erasure changes the manifest, `members/0.cbor`) keeps
+the older folder. The same goes for what a cut-off run left behind. If `volumes.json` itself is
+damaged, the client says so and changes nothing: save into a new `--dir`.
 
 ### One volume
 

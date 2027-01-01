@@ -10,8 +10,8 @@ A large history is a series of volumes. A saved series is one such folder per
 volume, <directory>/volume-NNNN, and <directory>/volumes.json, which holds only
 ids and marks (README "Client cache" lets a client keep those): among the marks,
 the size and SHA-256 of each saved file, so that a later run can tell whether the
-copy is still whole, also after an erasure. Nothing saved is ever overwritten or
-removed unless every file in it is intact and has been saved anew.
+copy is still whole, also after an erasure. Nothing saved is ever overwritten, and
+an older folder is removed only if the new one has every file of it, byte for byte.
 """
 import hashlib
 import json
@@ -239,13 +239,13 @@ def _save_volume(client, listing, directory, series_id, done):
         raise UsageError("%s in the export directory is not this volume" % folder)
     held, good, damaged = set(), set(), False
     if there:
-        held, good, damaged = _inspect(path, entry, listing)
+        held, good, damaged = _inspect(path, entry)
     elif entry:
-        held, damaged = set(entry.get("files", {})), True  # the whole folder is gone
+        held, damaged = set(entry["files"]), True  # the whole folder is gone
 
     def report(missing, replaced=False):
         current = done[number]
-        saved = set(current.get("files", {}))
+        saved = set(current["files"])
         return dict(_summary(listing), folder=folder, missing=missing, lost=current.get("lost", []),
                     complete=current["complete"], earlier=current.get("earlier"), replaced=replaced,
                     without_bytes=[m["index"] for m in listing["members"]
@@ -275,25 +275,28 @@ def _save_volume(client, listing, directory, series_id, done):
         return report([])
     _prepare(directory)
     partial = os.path.join(directory, PARTIAL + folder)
-    if os.path.lexists(partial):
-        shutil.rmtree(partial)  # left by a run that was cut off; refuses a link
+    left = None
+    if os.path.lexists(partial):  # from a run that was cut off; it may hold the only copy of something
+        left = _spare(directory, folder)
+        os.rename(partial, os.path.join(directory, left))
     marks = _write(partial, fetched, signature)
     lost = sorted(_number(n) for n in (held | {_name(i) for i in (entry or {}).get("lost", [])}) - set(marks)
                   if n != SIGNATURE)
-    if there and not damaged and set(marks) <= good and (missing or lost):
+    if left and _covered(os.path.join(directory, left), partial):
+        shutil.rmtree(os.path.join(directory, left))
+        left = None
+    if there and not damaged and (missing or lost) and _covered(partial, path):
         shutil.rmtree(partial)  # it holds nothing that is not saved already
-        entry["files"] = {n: entry.get("files", {}).get(n) or _mark_file(os.path.join(path, n)) for n in good}
         entry["lost"] = lost
+        if left:
+            entry["earlier"] = left
         _write_index(directory, series_id, done, False)
         return report(sorted(missing))
     new = {"volume": number, "export_id": listing["id"], "complete": not missing and not lost,
            "files": marks, "lost": lost}
-    aside = None
-    if there:
-        aside = next(name for name in ("%s.old-%d" % (folder, n) for n in range(1, 1000000))
-                     if not os.path.lexists(os.path.join(directory, name)))
-    redundant = aside and not damaged and held <= set(marks)
-    earlier = aside if aside and not redundant else (entry or {}).get("earlier")
+    aside = _spare(directory, folder) if there else None
+    redundant = aside and not damaged and _covered(path, partial)
+    earlier = left or (aside if aside and not redundant else (entry or {}).get("earlier"))
     if earlier:
         new["earlier"] = earlier
     done[number] = new
@@ -309,6 +312,32 @@ def _save_volume(client, listing, directory, series_id, done):
     return report(sorted(missing), replaced=damaged)
 
 
+def _spare(directory, folder):
+    """A name for an older folder that is not taken."""
+    return next(name for name in ("%s.old-%d" % (folder, n) for n in range(1, 1000000))
+                if not os.path.lexists(os.path.join(directory, name)))
+
+
+def _covered(old, new):
+    """Whether folder new has every file of folder old, with the same bytes."""
+    def fail(error):
+        raise error
+
+    try:
+        files.check(os.lstat(old), stat.S_ISDIR, 0o077)
+        for folder, folders, names in os.walk(old, onerror=fail):
+            if any(os.path.islink(os.path.join(folder, n)) for n in folders):
+                return False
+            for name in names:
+                path = os.path.join(folder, name)
+                other = os.path.join(new, os.path.relpath(path, old))
+                if files.read_own(path, MAX_SAVED_FILE) != files.read_own(other, MAX_SAVED_FILE):
+                    return False
+    except (OSError, files.Unsafe):
+        return False
+    return True
+
+
 def _name(index):
     return "members/%d.cbor" % index
 
@@ -321,61 +350,25 @@ def _mark(data):
     return [len(data), hashlib.sha256(data).hexdigest()]
 
 
-def _mark_file(path):
-    return _mark(files.read_own(path, MAX_SAVED_FILE))
-
-
-def _inspect(path, entry, listing):
+def _inspect(path, entry):
     """(files the volume held, those still intact, whether anything is wrong with it)."""
     for folder in (path, os.path.join(path, "members")):
         try:
             files.check(os.lstat(folder), stat.S_ISDIR, 0o077)
         except FileNotFoundError:
-            return set(entry.get("files", {})), set(), True
+            return set(entry["files"]), set(), True
         except files.Unsafe as e:
             raise UsageError("not using %s in the export directory: %s"
                              % (os.path.basename(path), e)) from None
-    marks = entry.get("files")
-    if marks is None:
-        return _inspect_unmarked(path, entry, listing)
+    marks = entry["files"]
     good = set()
     for name, mark in marks.items():
         try:
-            if _mark_file(os.path.join(path, name)) == mark:
+            if _mark(files.read_own(os.path.join(path, name), MAX_SAVED_FILE)) == mark:
                 good.add(name)
         except (OSError, files.Unsafe):
             pass
     return set(marks), good, good != set(marks)
-
-
-def _inspect_unmarked(path, entry, listing):
-    """A volume an earlier version saved: all there is to check it against is the Gateway."""
-    manifest = listing["repro_manifest"] or {}
-    listed = {_name(m["index"]): m for m in listing["members"] if m["digest"] is not None}
-    held = {"members/" + n for n in os.listdir(os.path.join(path, "members"))}
-    held = {n for n in held if SAVED_NAME.match(n)}
-    if os.path.lexists(os.path.join(path, SIGNATURE)):
-        held.add(SIGNATURE)
-    good = set()
-    for name in held:
-        try:
-            data = files.read_own(os.path.join(path, name), MAX_SAVED_FILE)
-            if name == SIGNATURE:
-                ok = isinstance(json.loads(data), dict)  # cut short, it does not parse
-            else:
-                index = _number(name)
-                ok = name in listed and _matches(
-                    data, listed[name], MEMBER_DOMAIN if index else MANIFEST_DOMAIN,
-                    listed[name]["digest"] if index else manifest.get("digest"))
-            if ok:
-                good.add(name)
-        except (OSError, ValueError, files.Unsafe):
-            pass
-    wanted = set(listed) | ({SIGNATURE} if listing.get("manifest_signature") else set())
-    damaged = good != held or (entry["complete"] and not wanted <= held)
-    if entry["complete"] and not damaged:
-        entry["files"] = {n: _mark_file(os.path.join(path, n)) for n in good}
-    return held, good, damaged
 
 
 def _prepare(directory):
@@ -405,7 +398,7 @@ def _usable(entry):
     earlier = entry.get("earlier")
     return (type(entry["volume"]) is int and isinstance(entry["export_id"], str)
             and type(entry["complete"]) is bool
-            and all(SAVED_NAME.match(name) for name in entry.get("files") or {})
+            and isinstance(entry["files"], dict) and all(SAVED_NAME.match(name) for name in entry["files"])
             and all(type(i) is int and 0 <= i < 10000 for i in entry.get("lost", []))
             and (earlier is None or bool(VOLUME_FOLDER.match(earlier))))
 
@@ -427,7 +420,12 @@ def _write_index(directory, series_id, done, complete):
 
 def _sync_folder(path):
     """Make the names in a directory survive a power cut."""
-    folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except PermissionError:
+        # It may be entered but not listed (another owner's, mode 0711): it cannot be opened to be
+        # flushed. Only the folder above the person's own can be like that.
+        return
     try:
         os.fsync(folder)
     finally:
@@ -469,6 +467,7 @@ def _open_folder(name, parent=None):
 def _write(directory, fetched, signature):
     """Write one export and flush it to disk; returns the mark of each file."""
     opened, marks = [], {}
+    directory = files.plain(directory)
     try:
         directory = files.plain(directory)
         os.makedirs(directory, mode=0o700, exist_ok=True)

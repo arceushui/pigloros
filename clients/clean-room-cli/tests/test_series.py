@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import shutil
+import unittest
 from unittest import mock
 
 from pigloros_client import blake3
@@ -229,21 +230,83 @@ class SavingASeries(StubCase):
         kept = os.path.join(self.dir, "volume-0001.old-1", "members", "0.cbor")
         self.assertEqual(self.content(kept), manifest)
 
-    def test_a_volume_an_earlier_version_saved_is_checked_too(self):
-        self.assertEqual(self.save().code, 0)
-        path = os.path.join(self.dir, "volumes.json")
-        index = json.loads(self.content(path))
-        for volume in index["volumes"]:
-            del volume["files"], volume["lost"]
-        with open(path, "w") as handle:
-            json.dump(index, handle)
-        self.stub.requests.clear()
-        self.assertEqual(self.save().code, 0)
-        self.assertEqual(self.stub.sent("getExportMember"), [])
-        os.remove(self.member(3))
+    def test_an_older_file_whose_content_changed_on_the_server_is_kept(self):
+        def gone(request):
+            if request.params["export_id"] == ident(1) and request.params["member_index"] == "1":
+                return problem("deleted", 403, False)[:2]
+            return self.series.member(request)
+
+        self.stub.script["getExportMember"] = [gone] * 100
+        self.assertEqual(self.save().code, 9)
+        before = self.content(self.member(name="members/0.cbor"))
+        # An erasure: the same files are saved again later, but the manifest is another one.
+        after = before + b" after the erasure"
+        self.change_manifest(after)
+        self.stub.script["getExportMember"] = []
+        self.stub.always["getExportMember"] = self.with_manifest(after)
         result = self.save()
         self.assertEqual(result.code, 0, result.err)
-        self.assertTrue(os.path.exists(self.member(3)))
+        self.assertEqual(self.content(self.member(name="members/0.cbor")), after)
+        kept = os.path.join(self.dir, "volume-0001.old-1", "members", "0.cbor")
+        self.assertEqual(self.content(kept), before)
+
+    def change_manifest(self, manifest):
+        original = self.series.listing
+
+        def listing(volume):
+            body = original(volume)
+            if volume == 1:
+                digest = blake3.hexdigest(MANIFEST_DOMAIN + manifest)
+                body["repro_manifest"]["digest"] = digest
+                body["members"][0].update(byte_size=len(manifest), digest=digest)
+            return body
+
+        self.series.listing = listing
+
+    def with_manifest(self, manifest):
+        def member(request):
+            if request.params["export_id"] == ident(1) and request.params["member_index"] == "0":
+                return 200, manifest, {"Content-Type": "application/cbor"}
+            return self.series.member(request)
+
+        return member
+
+    def leave_partial(self, extra=None):
+        """As after a run cut off between noting volume 2 and putting it in place."""
+        self.assertEqual(self.save().code, 0)
+        partial = os.path.join(self.dir, ".partial-volume-0002")
+        os.rename(os.path.join(self.dir, "volume-0002"), partial)
+        if extra:
+            with open(os.path.join(partial, "members", "1.cbor"), "wb") as handle:
+                handle.write(extra)
+
+    def test_what_a_cut_off_run_left_is_removed_only_if_saved_again(self):
+        self.leave_partial()
+        self.assertEqual(self.save().code, 0)
+        self.assert_complete()
+
+    def test_what_a_cut_off_run_left_is_kept_if_it_differs(self):
+        self.leave_partial(b"the only copy")
+        self.assertEqual(self.save().code, 0)
+        kept = os.path.join(self.dir, "volume-0002.old-1", "members", "1.cbor")
+        self.assertEqual(self.content(kept), b"the only copy")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can list any folder")
+    def test_a_folder_above_that_cannot_be_listed(self):
+        above = os.path.join(self.tmp, "above")
+        self.dir = os.path.join(above, "out")
+        single = os.path.join(above, "single")
+        for path in (above, self.dir, single):
+            os.mkdir(path, 0o700)
+        os.chmod(above, 0o100)
+        self.addCleanup(os.chmod, above, 0o700)
+        for _ in range(2):
+            result = self.save()
+            self.assertEqual(result.code, 0, result.err)
+        result = self.run_cli("export", "save", ident(1), "--dir", single + "/")
+        self.assertEqual(result.code, 9, result.err)  # one volume of three
+        self.assertNotIn("cannot write", result.err)
+        self.assertTrue(os.path.exists(os.path.join(single, "members", "0.cbor")))
 
     def test_an_index_that_cannot_be_written_at_the_end_is_an_ordinary_error(self):
         replace, calls = os.replace, []
