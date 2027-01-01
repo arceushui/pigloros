@@ -124,10 +124,10 @@ fn step(
     state: &mut StateRecordV1,
     tick: u64,
     acts: &[SpeechActV1],
-    facts: &[ObservedItemV1],
+    society: &[ObservedItemV1],
 ) -> String {
     let mut items = items_of(state.fields().resident, acts);
-    items.extend_from_slice(facts);
+    items.extend_from_slice(society);
     let Some(event) = resident_step(room, state, tick, &items).test_ok() else {
         return "-".to_owned();
     };
@@ -138,7 +138,7 @@ fn step(
 fn replay(run: &Run) {
     let room = room_of(run.rules);
     let mut acts = Vec::new();
-    let mut facts = Vec::new();
+    let mut society = Vec::new();
     let mut states = RESIDENTS.map(|start| StateRecordV1::empty(id(start)));
     for (line, tick) in run.ticks.iter().zip(1_u64..) {
         for &row in &line.commits {
@@ -148,11 +148,11 @@ fn replay(run: &Run) {
             let resident = state.fields().resident;
             let offered = catalogue_line(&room, resident, &acts, tick);
             assert_eq!(offered, line.catalogues[index], "{index} at Tick {tick}");
-            let staged = step(&room, state, tick, &acts, &facts);
+            let staged = step(&room, state, tick, &acts, &society);
             assert_eq!(staged, line.events[index], "{index} at Tick {tick}");
         }
         if let Some(value) = line.fact {
-            facts.push(ObservedItemV1::Fact {
+            society.push(ObservedItemV1::Fact {
                 tick,
                 entity: id(SOCIETY),
                 kind: 2,
