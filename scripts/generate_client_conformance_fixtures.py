@@ -354,6 +354,8 @@ def family_schema(family: str, names: list) -> dict:
             }
             for name in names
         ]
+        if not listed:
+            return {"type": "array", "maxItems": 0}
         return {"type": "array", "prefixItems": listed, "items": False, "minItems": len(names)}
 
     def form(version: str, members: dict) -> dict:

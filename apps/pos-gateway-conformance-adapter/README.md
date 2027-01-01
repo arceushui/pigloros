@@ -64,7 +64,8 @@ fixture document. The `authorized-consented` composition also grants
   directory.
 - No subject export member read is a `200` case: its CBOR body is not JSON.
 - An expected body of `{"selected": {<JSON pointer>: <value>}}` compares only the members it
-  names, for an answer that holds digests of run-local bytes, such as a Replay's.
+  names, for an answer that holds digests of run-local bytes, such as a Replay's. One that
+  names no member matches nothing.
 - Observations are normalized as the profile text states: a value equal to the captured
   consent, room, erasure or export becomes `{consent}`, `{room}`, `{erasure}` or `{export}`, and
   ULID `id`,

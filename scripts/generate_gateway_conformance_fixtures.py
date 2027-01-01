@@ -3002,6 +3002,7 @@ def family_schema(family: str) -> dict:
                                 "properties": {
                                     "selected": {
                                         "type": "object",
+                                        "minProperties": 1,
                                         "propertyNames": {"pattern": "^/"},
                                     }
                                 },
@@ -3123,6 +3124,8 @@ def schema_errors(value: object, schema: dict, root: dict, where: str = "$") -> 
             if "items" in schema:
                 found.extend(schema_errors(item, schema["items"], root, f"{where}[{index}]"))
     if isinstance(value, dict):
+        if len(value) < schema.get("minProperties", 0):
+            found.append(f"{where}: member count")
         found.extend(f"{where}: missing {key}" for key in schema.get("required", []) if key not in value)
         properties = schema.get("properties", {})
         for key, item in value.items():

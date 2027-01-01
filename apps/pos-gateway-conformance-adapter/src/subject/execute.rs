@@ -721,9 +721,13 @@ async fn stop_workers(workers: Option<Workers>) {
 }
 
 /// `observation` with, when the expected body names the members it compares under
-/// `selected`, only those members of its JSON body, each under its JSON pointer.
+/// `selected`, only those members of its JSON body, each under its JSON pointer. An expected
+/// body that names no member keeps the whole body, which therefore never equals it.
 fn compared(mut observation: Value, expect: &Value) -> Value {
-    let selected = expect.pointer("/body/selected").and_then(Value::as_object);
+    let selected = expect
+        .pointer("/body/selected")
+        .and_then(Value::as_object)
+        .filter(|selected| !selected.is_empty());
     if let (Some(selected), Some(body)) = (selected, observation.pointer("/body/json")) {
         let members: Map<String, Value> = selected
             .keys()
@@ -1036,6 +1040,8 @@ mod tests {
                 "body": {"selected": {"/state": "complete", "/result/digest": "aa"}},
             })
         );
+        let none = serde_json::json!({"status": 200, "body": {"selected": {}}});
+        assert_eq!(compared(observed.clone(), &none), observed);
         let whole = serde_json::json!({"status": 200, "body": {"json": {}}});
         assert_eq!(compared(observed.clone(), &whole), observed);
         let text = serde_json::json!({"status": 200, "body": "non-json"});

@@ -1718,6 +1718,8 @@ def selected_errors(
     """Check an expected fixture response that names only some members. Each must be a member of
     a golden example of the operation and status, and the example must stay valid with the
     expected values in place of its own."""
+    if not selected:
+        return ["an expected body selects no member"]
     template, operation = contract.operation_for(method, concrete)
     failures = []
     for name, example in load_examples():

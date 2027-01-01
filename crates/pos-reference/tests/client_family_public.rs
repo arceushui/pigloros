@@ -295,17 +295,26 @@ fn the_generated_payloads_name_the_pinned_contract_and_readable_rules() -> TestR
     for (family, ids) in [
         ("positive", &["main-path", "lost-answer"][..]),
         ("denied", &["denied", "revoked"]),
+        (
+            "deletion-redaction",
+            &[
+                "erased",
+                "incomplete-fork",
+                "missing-artifact",
+                "missing-artifact-replay",
+            ],
+        ),
         ("downgrade", &["unsupported-version"]),
         ("malformed", &[]),
     ] {
         let payload = fs::read(cases().join(format!("families/{family}.payload.cbor")))?;
-        let kept: Vec<_> = ids.iter().map(|id| (*id, TRANSCRIPT)).collect();
-        // The vector transcript is not of these cases: a case whose rules were read fails.
-        assert_eq!(
-            observed(payload, &kept)?.is_some(),
-            !ids.is_empty(),
-            "{family}"
-        );
+        // The vector transcript is not of these cases: a case whose rules were read fails,
+        // even when it is the only one that has a transcript.
+        for id in ids {
+            let kept = [(*id, TRANSCRIPT)];
+            assert!(observed(payload.clone(), &kept)?.is_some(), "{family} {id}");
+        }
+        assert_eq!(observed(payload, &[])?, None, "{family}");
     }
     Ok(())
 }

@@ -255,7 +255,7 @@ Any other value, including a malformed ID or cursor, stays as it is, so the exch
 match.
 
 An expected `body` is `{"json": <value>}`, `"non-json"` or `{"selected": {<JSON pointer>:
-<value>, …}}`. The last one compares only the members it names: when the response bytes are one
+<value>, …}}`, which names at least one member. The last one compares only the members it names: when the response bytes are one
 JSON value, the observed body is `{"selected": …}` with each named member of the normalized
 value under its pointer, and a named pointer the value does not resolve is left out, so the
 exchange does not match. No other member of the response body is compared; the status and the

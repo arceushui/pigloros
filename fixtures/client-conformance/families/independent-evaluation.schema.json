@@ -16,9 +16,7 @@
     },
     "cases": {
      "type": "array",
-     "prefixItems": [],
-     "items": false,
-     "minItems": 0
+     "maxItems": 0
     }
    },
    "required": [
@@ -40,9 +38,7 @@
     },
     "cases": {
      "type": "array",
-     "prefixItems": [],
-     "items": false,
-     "minItems": 0
+     "maxItems": 0
     }
    },
    "required": [

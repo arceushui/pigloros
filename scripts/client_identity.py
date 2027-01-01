@@ -5,8 +5,9 @@
     client_identity.py web --pos target/release/pos
 
 A declaration says that a client was reviewed only when `reviews.json` of the client cases records
-a review of the client's source digest over the case files that are there now. Any change to
-either makes it unreviewed again.
+a review of the client's source digest over the case files that are there now, which include the
+source files of the test program that writes the expected records and keeps the transcripts. Any
+change to either makes it unreviewed again.
 
 The digests are computed when asked, so they name the files that are there now. Each is BLAKE3
 over a domain tag, a zero byte and then either the framed files (the source and binary
@@ -34,6 +35,14 @@ COMMAND_LINE = "clients/clean-room-cli"
 WEB = "deploy/web/client"
 CASES = "fixtures/client-conformance"
 REVIEWS = f"{CASES}/reviews.json"
+# The source files of the test program that drives both clients: it writes the main path's
+# expected records and keeps the transcripts that the reports are made from.
+RECORDERS = [
+    "apps/pos-cli/tests/web_browser.rs",
+    "apps/pos-cli/tests/web_client",
+    "apps/pos-gateway-conformance-adapter/src/subject/grant_fixture.rs",
+    "crates/pos-local-erasure-loader/tests/support/signing.rs",
+]
 # The files of the command-line client's program: no tests and no provenance.
 PROGRAM = ["pigloros.py", "pigloros_client"]
 PYTHON = {"python": "3.12", "start": ["python3", "-I", "pigloros.py"]}
@@ -44,15 +53,17 @@ BINARY_DOMAIN = b"PiglorOS.ClientBinary.v1\x00"
 
 
 def case_files_digest(root: Path) -> str:
-    """The BLAKE3 of the framed case files, without the record of the reviews."""
-    files = [
-        each for each in program_files(root, CASES, ["."]) if each != root / REVIEWS
-    ]
-    return golden.blake3(files_framing(root, files)).hex()
+    """The BLAKE3 of the framed case files and recorder files, without the record of the
+    reviews."""
+    files = program_files(root, ".", [CASES, *RECORDERS])
+    return golden.blake3(
+        files_framing(root, [each for each in files if each != root / REVIEWS])
+    ).hex()
 
 
 def review_of(client: str, source_digest: str, root: Path) -> dict | None:
-    """The recorded review of `client` at `source_digest` over the present case files."""
+    """The recorded review of `client` at `source_digest` over the present case and recorder
+    files."""
     recorded = json.loads((root / REVIEWS).read_bytes())["reviews"]
     cases = case_files_digest(root)
     for review in recorded:

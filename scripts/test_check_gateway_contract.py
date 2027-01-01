@@ -653,6 +653,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertIn("lacks a selected member", errors(200, {missing: "complete"})[0])
         self.assertIn("'ended'", errors(200, {"/state": "ended"})[0])
         self.assertEqual(errors(299, done), ["no golden example answers 299"])
+        self.assertEqual(errors(200, {}), ["an expected body selects no member"])
 
     def test_an_expected_answer_under_another_api_major_is_its_unsupported_version(self) -> None:
         subject = contract()

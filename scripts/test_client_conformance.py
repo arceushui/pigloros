@@ -6,6 +6,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import re
 import sys
 import tempfile
 import unittest
@@ -34,6 +36,17 @@ class Cases(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as said:
                 self.assertEqual(fixtures.main(["--check"], output, digests), 1)
             self.assertIn("denied/outcome.cbor, schema_digests.rs", said.getvalue())
+
+    def test_a_family_without_cases_has_an_empty_array_schema(self) -> None:
+        # Draft 2020-12 requires `prefixItems` to hold at least one schema.
+        for family, names in fixtures.FAMILIES:
+            defs = fixtures.family_schema(family, names)["$defs"]
+            for form in defs.values():
+                cases = form["properties"]["cases"]
+                if names:
+                    self.assertEqual(len(cases["prefixItems"]), len(names), family)
+                else:
+                    self.assertEqual(cases, {"type": "array", "maxItems": 0}, family)
 
     def test_the_encoder_gives_the_deterministic_forms(self) -> None:
         # RFC 8949 appendix A and section 4.2.1.
@@ -124,6 +137,35 @@ class Identity(unittest.TestCase):
         self.write("fixtures/client-conformance/cases.json", "{ }")
         declared = client_identity.declaration("command-line", source, self.root)
         self.assertEqual(declared["review"]["state"], "not yet reviewed")
+
+    def test_a_changed_recorder_file_lapses_the_review(self) -> None:
+        source = self.command_line()["source_digest"]
+        for name in [
+            "apps/pos-cli/tests/web_browser.rs",
+            "apps/pos-cli/tests/web_client/launch_path.rs",
+            "apps/pos-cli/tests/web_client/transcript_proxy.rs",
+            "apps/pos-cli/tests/web_client/failures.rs",
+        ]:
+            self.write(name, "before")
+            cases = client_identity.case_files_digest(self.root)
+            review = {"reviewer": "someone", "date": "a day", "cases_digest": cases}
+            review["clients"] = {"command-line": source}
+            self.write(client_identity.REVIEWS, json.dumps({"reviews": [review]}))
+            self.assertIsNotNone(client_identity.review_of("command-line", source, self.root))
+            self.write(name, "after")
+            self.assertIsNone(client_identity.review_of("command-line", source, self.root), name)
+
+    def test_the_recorder_files_are_those_of_the_browser_test(self) -> None:
+        root = client_identity.ROOT
+        tests = root / "apps/pos-cli/tests"
+        reviewed = set(client_identity.program_files(root, ".", client_identity.RECORDERS))
+        program = (tests / "web_browser.rs").read_text(encoding="utf-8")
+        modules = re.findall(r'#\[path = "([^"]+)"\]', program)
+        self.assertIn("web_client/launch_path.rs", modules)
+        for module in modules:
+            self.assertIn(Path(os.path.normpath(tests / module)), reviewed, module)
+        for entry in client_identity.RECORDERS:
+            self.assertTrue((root / entry).exists(), entry)
 
     def test_the_declaration_is_printed_with_the_identity(self) -> None:
         with contextlib.redirect_stdout(io.StringIO()) as said:

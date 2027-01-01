@@ -17,10 +17,12 @@ trailers. It is not a dependency or similarity analysis.
   (`apps/pos-cli/src/web.rs` and `apps/pos-cli/src/web/`) name no item of either
   crate. The code that runs in the browser is JavaScript and holds none of it.
 - **BLAKE3 and CBOR.** Each client has its own code for what it needs of them.
-  The evaluator uses the Rust crates `blake3` and `ciborium`.
+  The evaluator uses the Rust crates `blake3` and `ciborium`. The web client's
+  server shares one of them: `pos web` checks the files it serves with the same
+  Rust `blake3` crate as the evaluator.
 - **Shared inputs.** The clients were written against the public contract,
-  `contracts/gateway/v1/`, and the evaluator's transcript checker reads that
-  contract and its examples.
+  `contracts/gateway/v1/`. The evaluator's transcript checker reads only that
+  contract's `openapi.json`, not its examples.
 - **Authorship, from commit trailers.** The client folders' commits name Claude
   Sonnet 5.6, except one web client commit with no trailer. The commits of
   `crates/pos-reference` name Claude Opus 5.5, Claude Sonnet 5.5, Claude Sonnet
