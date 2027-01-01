@@ -60,6 +60,7 @@ fn input() -> ScenarioRoomInputV1 {
         initial_conditions: Vec::new(),
         governance_ref: governance,
         privacy_export_ref: governance,
+        resident_key_backup: None,
     }
 }
 
