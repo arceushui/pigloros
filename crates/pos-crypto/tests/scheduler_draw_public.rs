@@ -4,8 +4,8 @@ use pos_crypto::scheduler_draw::{scheduler_draw, DrawCoordinatesV1};
 
 fn counting<const N: usize>(from: u8) -> [u8; N] {
     let mut bytes = [0; N];
-    for (byte, value) in bytes.iter_mut().zip(from..) {
-        *byte = value;
+    for (slot, value) in bytes.iter_mut().zip(from..) {
+        *slot = value;
     }
     bytes
 }

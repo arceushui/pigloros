@@ -184,11 +184,8 @@ fn a_model_closure_refuses_other_constants() {
         (vec![11, 0], Value::from(0)),
     ]);
     for (path, value) in changes {
-        let changed = patched(&bytes, &path, value);
-        assert!(
-            ModelArtifactClosureV1::decode(&changed).is_err(),
-            "{path:?}"
-        );
+        let other = patched(&bytes, &path, value);
+        assert!(ModelArtifactClosureV1::decode(&other).is_err(), "{path:?}");
     }
     assert_eq!(
         ModelArtifactClosureV1::decode(&vec![0; 32_769]),
@@ -619,7 +616,7 @@ fn a_bound_input_and_its_check_are_made_of_the_framed_digests() {
         request_v1_digest: [0x74; 32],
         observation_digest: observed,
         state_digest: remembered,
-        content_root: golden_digest("prompt_root"),
+        content_root_digest: golden_digest("prompt_root"),
         prompt_digest: prompt,
         configuration,
         tier: TierV1::Strict,
