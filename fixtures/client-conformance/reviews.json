@@ -3,13 +3,13 @@
  "reviews": [
   {
    "reviewer": "a Claude Sonnet session that wrote neither client",
-   "reviewer_id": "claude-sonnet.client-review-2026-12-31",
-   "date": "2026-12-31",
-   "commit": "7f0c35caa9b92c0ff90ddcb7e38288f96dfb1080",
-   "cases_digest": "2cfe50b5ac2300aa47ebc470b8e050a4789a6f58c91f43b57c1f51ede58aedf2",
+   "reviewer_id": "claude-sonnet.client-review-2027-01-02",
+   "date": "2027-01-02",
+   "commit": "92bc707ae6b94817ecb64540cc2e083232a72f7f",
+   "cases_digest": "6224a3e326702e6328af8b296eb11f1ce510b26f7461240594aedad2a52ebdaf",
    "clients": {
-    "command-line": "4d8d7b4d68e82d107c2889c52e423df6072dacded5600b51b56d3a7db90b1263",
-    "web": "0e342ec429f7deb6e092f6c1aaded1e36b4c511f074eafc70fb5ee81a283c187"
+    "command-line": "8ffa7d706464d8ad576213301c90d5ae9fba972a045eb14215d0dfaa1fdc2862",
+    "web": "af208622ed375c54eaa7dd9e438b1aecb19232064b062a5bd176867d60ec5f44"
    }
   }
  ]
