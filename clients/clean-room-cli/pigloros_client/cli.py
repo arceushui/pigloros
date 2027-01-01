@@ -458,7 +458,7 @@ def cmd_export_create(c, a):
     include = a.include
     if not include and a.continue_from:
         include = export.read(c.client, a.continue_from)["include"]  # a series keeps one include
-    body = {"schema_version": 1, "include": include or list(export.EVERYTHING),
+    body = {"schema_version": 1, "include": include or list(export.DEFAULT_INCLUDE),
             "external_copy_acknowledged": True}
     if a.continue_from:
         body["continue_from"] = a.continue_from
@@ -710,9 +710,11 @@ def build_parser():
     add("id", type=ulid)
     waiting(add)
 
-    s = group("export", "export of your own data")
+    s = group("export", "export of your own data (it does not hold all of it)")
     add = command(s, "create", cmd_export_create, "request an export", keyed=True)
-    add("--include", action="append", choices=["events", "revisions", "ensemble"])
+    add("--include", action="append", choices=["events", "revisions", "ensemble"],
+        help="a class to export, repeatable; without it all three, which is still "
+             "not all your data (see README.md)")
     add("--acknowledge-external-copies", action="store_true")
     add("--continue-from", type=ulid, metavar="EXPORT", help="make the next volume after this one")
     add = command(s, "get", cmd_export_get, "status and member list")

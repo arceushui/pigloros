@@ -173,6 +173,9 @@ class Commands(StubCase):
         self.assertEqual(self.stub.sent("createExport")[-1].json(),
                          dict(known("CreateExportRequest", sent_body("export-admitted")),
                               include=["events", "revisions", "ensemble"]))  # everything, by default
+        self.ok("export", "create", "--acknowledge-external-copies", "--include", "events",
+                operation="createExport")
+        self.assertEqual(self.stub.sent("createExport")[-1].json()["include"], ["events"])  # fewer, when named
         self.ok("export", "get", EXPORT, "--all", operation="getExport")
         doc = self.ok("export", "member", EXPORT, "1", operation="getExportMember")
         self.assertEqual(base64.b64decode(doc["data"]["content_base64"]).hex(),
