@@ -152,8 +152,7 @@ impl<'a> Dialogue<'a> {
             answer.tick.saturating_add(window) >= tick
                 && named.kind == partner(item.kind)
                 && answer.topic == item.topic
-                && named.tick > item.tick
-                && named.tick <= item.tick.saturating_add(window)
+                && (item.tick..=item.tick.saturating_add(window)).contains(&named.tick)
         })
     }
 
@@ -167,7 +166,7 @@ impl<'a> Dialogue<'a> {
                 .filter(|item| !self.closed(tick, item.tick) && !self.answered(tick, item))
                 .zip(self.open_item(tick, self.resident, partner(kind), topic))
                 .is_some_and(|(item, open)| {
-                    open.tick > item.tick && open.tick <= item.tick.saturating_add(window)
+                    (item.tick..=item.tick.saturating_add(window)).contains(&open.tick)
                 })
     }
 

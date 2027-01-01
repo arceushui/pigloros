@@ -174,7 +174,6 @@ impl<'a> Dialogue<'a> {
         let chosen = self.request_tick(reply);
         let window = self.room.rules.act_window;
         reply.names.is_none()
-            && said.tick < chosen
             && chosen <= said.tick.saturating_add(window)
             && self
                 .said(chosen, said.actor)
@@ -205,12 +204,12 @@ impl<'a> Dialogue<'a> {
     }
 
     /// The act at which `said` counts: its response, or of two crossed
-    /// greetings the later, and the resident's own where they share a Tick.
+    /// greetings the later.
     fn counted_at(&self, said: &'a SpeechActV1) -> Option<&'a SpeechActV1> {
-        let order = |act: &SpeechActV1| (act.tick, act.actor == self.resident);
         self.response(said).map(|reply| {
-            if self.crossed(said, reply) && order(said) > order(reply) {
-                said
+            if self.crossed(said, reply) {
+                // Both acts of one Tick are applied in it, so either serves.
+                std::cmp::max_by_key(said, reply, |act| act.tick)
             } else {
                 reply
             }
@@ -253,7 +252,7 @@ struct Working {
 
 /// A memory entry's score: salience first, then recency.
 fn memory_score(entry: &StateMemoryV1) -> u64 {
-    (u64::from(entry.salience) << 32) | (entry.tick & u64::from(u32::MAX))
+    (u64::from(entry.salience) << 32) + (entry.tick & u64::from(u32::MAX))
 }
 
 /// A memory entry's place: the higher score first, then the lower key digest.

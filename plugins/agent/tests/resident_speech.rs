@@ -1033,3 +1033,31 @@ fn a_hello_waits_on_no_answered_or_closed_question() {
         assert_eq!(lists(&offered, "greet"), listed, "{tick}");
     }
 }
+
+#[test]
+fn an_answer_does_not_cover_a_question_of_its_own_tick() {
+    let room = pair_with(1, true);
+    let acts = [
+        act(1, a(), b(), Ask, Some(1), None),
+        act(12, b(), a(), Accept, Some(1), Some(1)),
+        act(12, a(), b(), Ask, Some(1), None),
+    ];
+    assert_eq!(
+        offers(&room, &acts, b(), a(), 13),
+        ["accept@12", "ask", "leave", "offer", "refuse@12", "tell"]
+    );
+}
+
+#[test]
+fn an_answered_question_does_not_wait_behind_an_open_offer() {
+    let room = pair_with(1, true);
+    let acts = [
+        act(1, a(), b(), Ask, Some(1), None),
+        act(2, b(), a(), Accept, Some(1), Some(1)),
+        act(5, a(), b(), Offer, Some(1), None),
+    ];
+    for tick in 8..=10 {
+        let offered = offers(&room, &acts, a(), b(), tick);
+        assert_eq!(offered, ["ask", "tell"], "{tick}");
+    }
+}

@@ -174,6 +174,8 @@ fn a_first_step_takes_its_goals_and_tick_0_can_hold_no_event() {
     let goals = [1, 2, 3].map(|goal| GoalV1 { goal, progress: 0 });
     assert_eq!(next.fields().goals, goals);
     assert_eq!(step(&room, &next, 6, &[]), None);
+    // Once observed, a resident that holds no goal takes none.
+    assert_eq!(step(&room, &state(fields(r())), 6, &[]), None);
     assert_eq!(
         resident_step(&room, &empty, 0, &[]),
         Err(AgentDecisionError::InconsistentModelRecord)
@@ -517,6 +519,24 @@ fn two_greetings_that_crossed_answer_each_other() {
             held(r(), 20, 0, 10, 4, Some(4))
         ]
     );
+}
+
+#[test]
+fn crossed_greetings_seen_by_two_steps_count_at_the_later_one() {
+    for (first, second) in [(a(), r()), (r(), a())] {
+        let acts = [
+            act(4, first, second, Greet, None, None),
+            act(5, second, first, Greet, None, None),
+        ];
+        for (resident, other) in [(r(), a()), (a(), r())] {
+            let one = after(&town(), &state(fields(resident)), 5, &acts[..1]);
+            let heard = [held(other, 10, 0, 0, 4, None)];
+            assert_eq!(one.fields().relationships, heard);
+            let two = after(&town(), &one, 6, &acts);
+            let answered = [held(other, 20, 0, 10, 5, Some(5))];
+            assert_eq!(two.fields().relationships, answered);
+        }
+    }
 }
 
 #[test]
