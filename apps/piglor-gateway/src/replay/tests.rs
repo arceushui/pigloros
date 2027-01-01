@@ -1657,9 +1657,14 @@ fn finished_after(statement: &str) -> String {
 /// the attempt.
 #[test]
 fn the_final_command_answers_a_seal_or_registry_it_cannot_read() {
+    // The last byte of the sealed row changes, so the row still names its key
+    // and no longer opens.
     for (statement, expected) in [
         (
-            "UPDATE gateway_export_seals SET content = x'00'",
+            "UPDATE gateway_export_seals SET content = CAST(
+                 substr(content, 1, length(content) - 1)
+                 || CASE substr(content, -1) WHEN x'00' THEN x'01' ELSE x'00' END
+             AS BLOB)",
             "internal-safe-failure",
         ),
         ("UPDATE key_registry SET state_cbor = x'00'", "Retry"),
