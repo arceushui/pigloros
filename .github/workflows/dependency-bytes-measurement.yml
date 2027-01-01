@@ -1,0 +1,81 @@
+# Throwaway measurement of the SQLite bytes one factual Tick takes. Never merged.
+name: dependency-bytes-measurement
+
+on:
+  push:
+    branches:
+      - diag/1792-bytes-per-tick
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-bytes-measurement
+  cancel-in-progress: true
+
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+  RUSTFLAGS: --cap-lints=warn
+  # The test fixtures refuse to build without debug assertions.
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "false"
+
+jobs:
+  measure:
+    name: Dependency bytes (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        # residents:q:heard:owned
+        include:
+          - { name: r20-q2-f8, cases: "20:2:8:1" }
+          - { name: r20-q2-f20, cases: "20:2:20:1" }
+          - { name: r20-q2-f20-unowned, cases: "20:2:20:0" }
+          - { name: r20-q4, cases: "20:4:8:1 20:4:20:1" }
+          - { name: r100-q2-f8, cases: "100:2:8:1" }
+          - { name: r100-q2-f100, cases: "100:2:100:1" }
+          - { name: r100-q4, cases: "100:4:100:1" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dependency-bytes-measurement
+          save-if: false
+          cache-on-failure: true
+      - name: Build the release test binary
+        run: cargo test --release --locked -p pos-runtime --features test-support --test dependency_bytes --no-run
+      - name: Measure
+        env:
+          CASES: ${{ matrix.cases }}
+        run: |
+          set -uo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -m
+          df -h /tmp
+          failed=0
+          for case in $CASES; do
+            echo "== $case"
+            if ! M_CASE="$case" timeout 8000 \
+              cargo test --release --locked -p pos-runtime --features test-support \
+                --test dependency_bytes -- --ignored --nocapture --test-threads=1 2>&1 | tee -a measure.log
+            then
+              echo "M|$case|FAILED" | tee -a measure.log
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Result lines
+        if: always()
+        run: grep -o 'M|.*' measure.log | grep -v '|S|' | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: measure-${{ matrix.name }}
+          path: measure.log
