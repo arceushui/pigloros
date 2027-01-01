@@ -21,6 +21,7 @@ use pos_core::{
     ProvisionalTickShapeV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
     TickDependencyRecordV1, TimelineId, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1,
     FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
+    FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1, FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1,
     FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
 };
 use ulid::Ulid;
@@ -892,4 +893,42 @@ fn an_empty_shape_yields_an_empty_record_at_the_context_tick() {
     assert_eq!(record.origin(), RecordedNodeOriginV1::Provisional);
     assert!(record.nodes().is_empty());
     assert!(record.edges().is_empty());
+}
+
+#[test]
+fn a_deferred_response_inputs_only_its_step_node_and_the_request_node() {
+    let issued = vec![output("agent.request_issued.v1", AUTHORITATIVE, Vec::new())];
+    let shape = single(driver(ALPHA, 1, Vec::new(), issued));
+    let first = ok(assemble(FIRST_TICK, &shape));
+    let request = find(&first, ALPHA, 1);
+    assert_eq!(
+        request.coordinate().schema_id(),
+        FACTUAL_PROVIDER_REQUEST_SCHEMA_ID_V1
+    );
+    assert_eq!(
+        request.provenance_digest(),
+        expected_provenance(ALPHA, FactualRuleV1::ProviderRequest)
+    );
+
+    let inputs = || vec![prior_input(FactualPriorNodeV1::from_record(request))];
+    let outputs = vec![
+        output("runtime.recorded_output", AUTHORITATIVE, inputs()),
+        output("agent.action", AUTHORITATIVE, inputs()),
+    ];
+    let shape = single(driver(ALPHA, 1, Vec::new(), outputs));
+    let second = ok(assemble(FIRST_TICK + 1, &shape));
+    let step = find(&second, ALPHA, 0).coordinate().artifact_digest();
+    let mut expected = vec![step, request.coordinate().artifact_digest()];
+    expected.sort_unstable();
+    // The step, the record and the action: no snapshot node.
+    assert_eq!(second.nodes().len(), 3);
+    for ordinal in [1, 2] {
+        let node = find(&second, ALPHA, ordinal);
+        assert_eq!(
+            node.coordinate().schema_id(),
+            FACTUAL_PROVIDER_RESPONSE_SCHEMA_ID_V1
+        );
+        assert_eq!(node.class(), ENDOGENOUS);
+        assert_eq!(node.input_digests(), expected);
+    }
 }
