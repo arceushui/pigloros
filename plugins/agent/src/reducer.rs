@@ -39,9 +39,7 @@ impl Reducer for AgentReducer {
             );
 
             let action = if protocol::is_agent_action_wire(event.payload.as_slice()) {
-                protocol::AgentActionV1::decode(event.payload.as_slice())
-                    .ok()
-                    .map(|payload| payload.action_id().to_owned())
+                wire_action(event.payload.as_slice())
             } else {
                 ciborium::from_reader::<ActionPayload, _>(event.payload.as_slice())
                     .ok()
@@ -52,4 +50,20 @@ impl Reducer for AgentReducer {
             }
         }
     }
+}
+
+/// The name of a `PAA1` action: a provider's action id or a model's act.
+fn wire_action(payload: &[u8]) -> Option<String> {
+    protocol::AgentActionV1::decode(payload)
+        .ok()
+        .map(|action| action.action_id().to_owned())
+        .or_else(|| model_act(payload))
+}
+
+/// A model's act by name, without its target or topic.
+fn model_act(payload: &[u8]) -> Option<String> {
+    protocol::choice::AgentActionV2::decode(payload)
+        .ok()
+        .and_then(|action| action.act_name())
+        .map(str::to_owned)
 }
