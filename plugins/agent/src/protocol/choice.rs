@@ -8,22 +8,60 @@ use ciborium::value::Value;
 const RESPONSE_LIMIT: usize = 256;
 const ACTION_LIMIT: usize = 512;
 const MAX_CHOICE_VALUES: usize = 4;
-const WAIT_ACT_KIND: u16 = 0;
-/// The names of act table version 1, by act kind.
-const ACT_NAMES: [&str; 8] = [
-    "wait",
-    "speech.greet",
-    "speech.ask",
-    "speech.tell",
-    "speech.offer",
-    "speech.accept",
-    "speech.refuse",
-    "speech.leave",
-];
+pub(crate) const WAIT_ACT_KIND: u16 = 0;
 const CERTAIN: u32 = 1 << 20;
 
 const RESPONSE_MAGIC: [u8; 4] = *b"PDP1";
 const ACTION_MAGIC: [u8; 4] = *b"PAA1";
+
+/// A kind of speech act, numbered as act table version 1 numbers it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpeechKindV1 {
+    Greet = 1,
+    Ask = 2,
+    Tell = 3,
+    Offer = 4,
+    Accept = 5,
+    Refuse = 6,
+    Leave = 7,
+}
+
+impl SpeechKindV1 {
+    const ALL: [Self; 7] = [
+        Self::Greet,
+        Self::Ask,
+        Self::Tell,
+        Self::Offer,
+        Self::Accept,
+        Self::Refuse,
+        Self::Leave,
+    ];
+
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    /// The act's name in act table version 1.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Greet => "speech.greet",
+            Self::Ask => "speech.ask",
+            Self::Tell => "speech.tell",
+            Self::Offer => "speech.offer",
+            Self::Accept => "speech.accept",
+            Self::Refuse => "speech.refuse",
+            Self::Leave => "speech.leave",
+        }
+    }
+
+    /// The kind of `code`; `None` for `wait` and for a code the table lacks.
+    #[must_use]
+    pub fn from_code(code: u16) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.code() == code)
+    }
+}
 
 /// A model's confidence in parts per 2^20; 0 means unknown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,9 +215,7 @@ impl AgentActionV2 {
     /// The act's name; `None` for a kind that act table version 1 does not list.
     #[must_use]
     pub fn act_name(&self) -> Option<&'static str> {
-        ACT_NAMES
-            .get(usize::from(self.0.choice.entry().act.kind))
-            .copied()
+        SpeechKindV1::from_code(self.0.choice.entry().act.kind).map(SpeechKindV1::name)
     }
 
     #[must_use]

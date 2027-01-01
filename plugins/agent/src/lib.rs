@@ -28,6 +28,7 @@ pub mod provider;
 pub mod provider_driver;
 mod reducer;
 pub mod replay;
+pub mod resident;
 
 pub use confidence::{Confidence, InvalidConfidence};
 pub use provider::{AgentDecisionProvider, FixtureAgentDecisionProvider, FixtureProviderCallCount};

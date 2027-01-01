@@ -244,7 +244,7 @@ pub enum ObservedItemV1 {
 }
 
 impl ObservedItemV1 {
-    const fn tick(&self) -> u64 {
+    pub(crate) const fn tick(&self) -> u64 {
         match self {
             Self::Fact { tick, .. } | Self::Act { tick, .. } => *tick,
         }
@@ -255,6 +255,12 @@ impl ObservedItemV1 {
             Self::Fact { entity, .. } => *entity,
             Self::Act { actor, .. } => *actor,
         }
+    }
+
+    /// Items are ordered by Tick, actor key and content digest.
+    pub(crate) fn order(&self) -> (u64, EntityId, [u8; 32]) {
+        let digest = content_digest(&encoded(|output| self.write(output)));
+        (self.tick(), self.actor_key(), digest)
     }
 
     const fn is_utterance(&self) -> bool {
@@ -337,10 +343,7 @@ impl ContentObservationsV1 {
     /// Puts observed items in (Tick, actor key, content digest) order.
     fn sort(&mut self) {
         self.entities.sort_by_key(EntityEntryV1::order);
-        self.observed.sort_by_cached_key(|item| {
-            let digest = content_digest(&encoded(|output| item.write(output)));
-            (item.tick(), item.actor_key(), digest)
-        });
+        self.observed.sort_by_cached_key(ObservedItemV1::order);
     }
 
     fn is_valid(
