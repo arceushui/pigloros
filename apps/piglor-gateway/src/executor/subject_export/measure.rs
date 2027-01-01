@@ -346,21 +346,73 @@ fn member(bench: &mut Bench, export_id: EventId, index: u64) -> Vec<u8> {
     build_subject_export_member(&mut bench.host, &read, &LIMITS, Instant::now()).must()
 }
 
+/// Every build step of one read, with the longest of them.
+fn read_steps(
+    host: &mut ErasureExecutionHostV1,
+    build: &mut ExportBuildV1,
+    stats: &mut Stats,
+    (item, prefix): (&str, &str),
+) {
+    let mut steps = 0_usize;
+    let mut longest = Duration::ZERO;
+    loop {
+        let at = Instant::now();
+        let done = build.step(host).must();
+        longest = longest.max(at.elapsed());
+        steps += 1;
+        build.hash_parts();
+        if done {
+            break;
+        }
+    }
+    stats.add(item, &format!("{prefix}_steps"), counted(steps));
+    stats.add(item, &format!("{prefix}_longest_step_ms"), ms(longest));
+}
+
 /// Time the page read and the reads of member 0 and of member 1 of
-/// `export_id`.
-fn reads(bench: &mut Bench, export_id: EventId, stats: &mut Stats) {
+/// `export_id`, and each store command of the first two.
+fn reads(bench: &mut Bench, export_id: EventId, stats: &mut Stats, item: &str) {
     for _ in 0..RUNS {
         reset_peak();
-        let listed = stats.timed("read", "page_ms", || page(bench, export_id));
-        stats.add("read", "page_rss_peak_mib", status_mib("VmHWM"));
+        let read = ExportPageReadV1 {
+            export_id,
+            principal_id: PRINCIPAL,
+            actor: bench.actor,
+            cursor: None,
+        };
+        let host = &mut bench.host;
+        let started = Instant::now();
+        let (stored, mut build) = stats.timed(item, "page_pin_ms", || {
+            pin_export_page(host, &read, &LIMITS, Instant::now()).must()
+        });
+        read_steps(host, &mut build, stats, (item, "page"));
+        let listed = stats.timed(item, "page_final_ms", || {
+            finish_export_page(host, &read, &stored, build).must()
+        });
+        stats.add(item, "page_ms", ms(started.elapsed()));
+        stats.add(item, "page_rss_peak_mib", status_mib("VmHWM"));
         stats.add(
-            "read",
+            item,
             "members",
             listed.member_count.to_string().parse().must(),
         );
-        stats.timed("read", "member_0_ms", || member(bench, export_id, 0));
+        let read = ExportMemberReadV1 {
+            export_id,
+            principal_id: PRINCIPAL,
+            actor: bench.actor,
+            index: 0,
+        };
+        let started = Instant::now();
+        let (stored, mut build) = stats.timed(item, "member_0_pin_ms", || {
+            pin_export_member(host, &read, &LIMITS, Instant::now()).must()
+        });
+        read_steps(host, &mut build, stats, (item, "member_0"));
+        stats.timed(item, "member_0_final_ms", || {
+            finish_export_member(host, &stored, read.index, build).must()
+        });
+        stats.add(item, "member_0_ms", ms(started.elapsed()));
         if listed.member_count > 1 {
-            stats.timed("read", "member_1_ms", || member(bench, export_id, 1));
+            stats.timed(item, "member_1_ms", || member(bench, export_id, 1));
         }
     }
 }
@@ -443,18 +495,7 @@ impl Seeder {
     fn revisions(&mut self, bench: &mut Bench, count: usize, length: usize) {
         for _ in 0..count {
             let id = Ulid::generate();
-            let content = (
-                PreferenceFamily::SCHEMA_ID,
-                1_u64,
-                id.to_string(),
-                1_u64,
-                None::<u64>,
-                bench.actor.to_string(),
-                vec![("q".repeat(length), 500_000_i64)],
-                GatewayRevisionBlindV1::new([7; 32]),
-            );
-            let mut bytes = Vec::new();
-            ciborium::into_writer(&content, &mut bytes).must();
+            let bytes = preference_content(bench.actor, id, length);
             self.items.payload_bytes += u64::try_from(bytes.len()).must();
             raw_revision(
                 &mut bench.host,
@@ -467,6 +508,46 @@ impl Seeder {
             self.items.revision_count += 1;
         }
     }
+}
+
+fn preference_content(actor: EntityId, id: Ulid, length: usize) -> Vec<u8> {
+    let content = (
+        PreferenceFamily::SCHEMA_ID,
+        1_u64,
+        id.to_string(),
+        1_u64,
+        None::<u64>,
+        actor.to_string(),
+        vec![("q".repeat(length), 500_000_i64)],
+        GatewayRevisionBlindV1::new([7; 32]),
+    );
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&content, &mut bytes).must();
+    bytes
+}
+
+/// The largest dimension length the revision store accepts, found on a store
+/// of its own.
+fn largest_dimension() -> usize {
+    let mut probe = bench();
+    let (mut low, mut high) = (1_usize, 65_536_usize);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        let id = Ulid::generate();
+        let bytes = preference_content(probe.actor, id, middle);
+        let stored = raw_revision(
+            &mut probe.host,
+            GatewayRevisionKindV1::Preference,
+            id,
+            probe.actor,
+            bytes,
+        );
+        match stored {
+            Ok(_) => low = middle,
+            Err(_) => high = middle - 1,
+        }
+    }
+    low
 }
 
 /// Read every data member of every volume, and check that their union is what
@@ -587,7 +668,17 @@ fn drop_case(stats: &mut Stats) {
 
 /// Item 2: 1,022 revisions of `M_PAYLOAD` content bytes.
 fn revision_case(stats: &mut Stats) {
-    let length = number("M_PAYLOAD", 100);
+    let asked = number("M_PAYLOAD", 100);
+    let length = if asked > 1_000 {
+        let largest = largest_dimension();
+        stats.note(&format!(
+            "asked dimension bytes={asked}, largest stored={largest}, its content bytes={}",
+            preference_content(EntityId::new(), Ulid::generate(), largest).len()
+        ));
+        asked.min(largest)
+    } else {
+        asked
+    };
     let mut bench = bench();
     let mut seeder = Seeder::default();
     seeder.revisions(&mut bench, 1_022, length);
@@ -602,7 +693,7 @@ fn revision_case(stats: &mut Stats) {
         first.get_or_insert(volumes);
     }
     let volumes = first.ok_or("a series").must();
-    reads(&mut bench, volumes[0].export_id, stats);
+    reads(&mut bench, volumes[0].export_id, stats, "read volume 1");
     union(&mut bench, &volumes, &seeder.items, stats);
     stats.print();
 }
@@ -649,6 +740,15 @@ fn pin_case(stats: &mut Stats) {
         path,
         directory,
     };
+    // Whether the reopened host, which has no person key file, is what refuses
+    // a revisions export.
+    key_file_probe(&mut bench, "nokey", stats);
+    bench.host.assign_test_person_key(actor).must();
+    key_file_probe(&mut bench, "withkey", stats);
+    pin_parts(&mut bench, stats);
+    stats.print();
+    raw_queries(&bench.path, stats);
+    stats.print();
     for (name, include) in [("timelines", BOTH), ("revisions", REVISIONS)] {
         let first_item = format!("{name} volume 1");
         let next_item = format!("{name} volume 2");
@@ -670,8 +770,154 @@ fn pin_case(stats: &mut Stats) {
             ));
             commit(&mut bench.host, &request, false, stats, &next_item);
         }
-        reads(&mut bench, firsts[0].export_id, stats);
+        reads(
+            &mut bench,
+            firsts[0].export_id,
+            stats,
+            &format!("{name} read"),
+        );
         stats.print();
+    }
+}
+
+/// One revision load and one revisions-only build, with what each answers.
+fn key_file_probe(bench: &mut Bench, label: &str, stats: &Stats) {
+    let actor = bench.actor;
+    let keys = read_revisions(&mut bench.host, |port| {
+        port.gateway_revisions_of_subject(actor, 4_096)
+            .map_err(export_revision_failure)
+    })
+    .ok()
+    .unwrap_or_default();
+    let key = *keys.first().ok_or("a revision").must();
+    let loaded = bench
+        .host
+        .command_sender()
+        .must()
+        .with_gateway_revisions(|port| port.load_gateway_revision(key).map(|found| found.is_some()))
+        .must();
+    stats.note(&format!("{label}: load_gateway_revision={loaded:?}"));
+    let request = fresh_export_commit(actor, label, REVISIONS);
+    let admission = admission(false);
+    let built = pin_new_export(&mut bench.host, &request, &admission, Instant::now()).and_then(
+        |pin| match pin {
+            ExportPinV1::Build(mut new) => loop {
+                if new.build.step(&mut bench.host)? {
+                    break Ok(new.build.members().len());
+                }
+            },
+            ExportPinV1::Retried(_) => Ok(0),
+        },
+    );
+    stats.note(&format!(
+        "{label}: revisions-only build members={:?}",
+        built.map_err(|error| format!("{error:?}"))
+    ));
+}
+
+/// The parts of one pin step of a `BOTH` volume 1, each timed on its own.
+fn pin_parts(bench: &mut Bench, stats: &mut Stats) {
+    let actor = bench.actor;
+    let admission = admission(false);
+    for run in 0..RUNS {
+        let request = fresh_export_commit(actor, &format!("parts{run}"), BOTH);
+        let host = &mut bench.host;
+        let roots = stats.timed("parts", "roots_ms", || export_roots(host).must());
+        let rooms = stats.timed("parts", "room_timelines_ms", || {
+            host.read_fenced(|reads| room_timelines(reads)).must()
+        });
+        let excluded = admission.excluded.export_excluded_timelines(actor, &roots);
+        let left_out = [excluded, rooms].concat();
+        let rows = stats.timed("parts", "scope_ms", || {
+            host.read_fenced(|reads| {
+                reads.export_subject_timeline_scope(actor, &left_out, None, LIMITS.data_members)
+            })
+            .must()
+        });
+        let entries = stats.timed("parts", "cut_entries_ms", || {
+            export_cut_entries(host, &rows).must()
+        });
+        stats.timed("parts", "revision_cut_ms", || {
+            export_revision_cut(host, &request, (None, 0), &LIMITS).must()
+        });
+        let mut pins = ExportPinsV1::new(actor);
+        stats.timed("parts", "pin_timelines_ms", || {
+            for entry in &entries {
+                drop(pin_cut_timeline(host, &mut pins, entry, false).must());
+            }
+        });
+        stats.timed("parts", "timeline_reads_ms", || {
+            for row in &rows {
+                drop(host.read_fenced(|reads| reads.timeline(row.id)).must());
+            }
+        });
+        stats.timed("parts", "timeline_keys_ms", || {
+            for row in &rows {
+                drop(
+                    host.read_sender()
+                        .and_then(|mut reads| reads.export_timeline_key(row.id))
+                        .must(),
+                );
+            }
+        });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holds = stats.timed("parts", "holds_ms", || pins.holds(host, &stop));
+        stats.timed("parts", "drop_holds_ms", || drop(holds));
+        stats.add("parts", "scope_rows", counted(rows.len()));
+        let pin = stats.timed("parts", "whole_pin_ms", || {
+            pin_new_export(host, &request, &admission, Instant::now()).must()
+        });
+        drop(pin);
+    }
+}
+
+/// The store's Timeline list query with its owner lookup for each row, and one
+/// joined query in its place, on a connection of their own.
+fn raw_queries(path: &str, stats: &mut Stats) {
+    const SCAN: &str = "SELECT id, name, mode, parent_id, fork_seq, head_seq FROM timelines";
+    const OWNER: &str = "SELECT owner_id FROM timeline_owners WHERE timeline_id = ?1";
+    const JOIN: &str = "SELECT t.id, t.name, t.mode, t.parent_id, t.fork_seq, t.head_seq, \
+        o.owner_id FROM timelines t LEFT JOIN timeline_owners o ON o.timeline_id = t.id";
+    const NAMED: &str = "SELECT id FROM timelines WHERE instr(name, ?1) = 1";
+    let connection = rusqlite::Connection::open(path).must();
+    let scan = |sql: &str, joined: bool| {
+        let mut statement = connection.prepare(sql).must();
+        let mut rows = statement.query([]).must();
+        let mut read = Vec::new();
+        while let Some(row) = rows.next().must() {
+            let id: String = row.get(0).must();
+            let name: Option<String> = row.get(1).must();
+            let owner: Option<String> = if joined { row.get(6).must() } else { None };
+            read.push((id, name, owner));
+        }
+        read
+    };
+    for _ in 0..RUNS {
+        let rows = stats.timed("sql", "scan_ms", || scan(SCAN, false));
+        stats.add("sql", "rows", counted(rows.len()));
+        stats.timed("sql", "owner_per_row_ms", || {
+            for (id, _, _) in &rows {
+                let owner = connection.query_row(OWNER, [id], |row| row.get::<_, String>(0));
+                drop(owner);
+            }
+        });
+        stats.timed("sql", "owner_per_row_cached_ms", || {
+            for (id, _, _) in &rows {
+                let owner = connection
+                    .prepare_cached(OWNER)
+                    .and_then(|mut found| found.query_row([id], |row| row.get::<_, String>(0)));
+                drop(owner);
+            }
+        });
+        drop(stats.timed("sql", "join_ms", || scan(JOIN, true)));
+        stats.timed("sql", "named_ms", || {
+            let mut statement = connection.prepare(NAMED).must();
+            let found = statement
+                .query_map(["room:"], |row| row.get::<_, String>(0))
+                .must()
+                .count();
+            assert_eq!(found, 0);
+        });
     }
 }
 
@@ -682,7 +928,7 @@ fn full_case(stats: &mut Stats) {
     let seeding = Instant::now();
     // Larger than one volume, of 1 KiB and of 256 KiB Events.
     let timeline = Seeder::timeline(&mut bench);
-    seeder.events(&mut bench, timeline, 65_536, 1_024, true);
+    seeder.events(&mut bench, timeline, 131_072, 1_024, true);
     let timeline = Seeder::timeline(&mut bench);
     seeder.events(&mut bench, timeline, 256, 262_144, true);
     // Withheld rows only, ended by the read bound.
@@ -716,8 +962,9 @@ fn full_case(stats: &mut Stats) {
     }
     stats.print();
     let volumes = first.ok_or("a series").must();
-    for volume in &volumes {
-        reads(&mut bench, volume.export_id, stats);
+    for (index, volume) in volumes.iter().enumerate() {
+        let item = format!("read volume {}", index + 1);
+        reads(&mut bench, volume.export_id, stats, &item);
         stats.print();
     }
     union(&mut bench, &volumes, &seeder.items, stats);

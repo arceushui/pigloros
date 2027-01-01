@@ -19,16 +19,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: drop-and-revisions
-            cases: drop:1024:0 drop:262144:0 drop:1024:1 revisions:100:0 revisions:65300:0
+          - group: revisions
+            cases: revisions:65536:0
           - group: pin
             cases: pin::0
           - group: full
             cases: full::0
           - group: full-records
             cases: full::1
-          - group: claims
-            cases: claims::0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
