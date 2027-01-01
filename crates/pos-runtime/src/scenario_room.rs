@@ -22,8 +22,8 @@
 //! `pos-runtime`, unconditionally, with no feature flag.
 //!
 //! Every string the encoder writes is drawn from an alphabet that RFC 8785
-//! writes verbatim (ULIDs, lower-case hex, lower-case keys, dotted versions
-//! and four kind names), so no string needs an escape.
+//! writes verbatim (ULIDs, lower-case hex, lower-case keys, dotted versions,
+//! four kind names and one key backup choice), so no string needs an escape.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -75,6 +75,7 @@ pub enum ScenarioRoomFieldV1 {
     Dimension,
     ConditionValue,
     ConditionEntity,
+    ResidentKeyBackup,
 }
 
 /// The Scenario Room limit a refused input exceeds.
@@ -176,6 +177,41 @@ pub struct RoomInitialConditionV1 {
     pub value_micro: i64,
 }
 
+/// What a room asks about the backup of its resident keys. A room that
+/// doesn't set it asks for nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomKeyBackupV1 {
+    /// No backup: the room's resident keys are to stay out of the sealed copy.
+    Declined,
+}
+
+impl RoomKeyBackupV1 {
+    /// The wire value of the choice.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Declined => "none",
+        }
+    }
+
+    /// The choice an optional `resident_key_backup` member names: `None` for
+    /// a member that is left out.
+    ///
+    /// # Errors
+    /// [`ScenarioRoomFieldV1::ResidentKeyBackup`] for any value but `none`.
+    pub fn from_member(value: Option<&str>) -> Result<Option<Self>, ScenarioRoomErrorV1> {
+        value
+            .map(|value| {
+                (value == Self::Declined.as_str())
+                    .then_some(Self::Declined)
+                    .ok_or(ScenarioRoomErrorV1::InvalidField(
+                        ScenarioRoomFieldV1::ResidentKeyBackup,
+                    ))
+            })
+            .transpose()
+    }
+}
+
 /// The participant-authored members of one ADR-041 descriptor.
 ///
 /// The server-owned members (room ID, revision, correlation ID and the three
@@ -194,6 +230,8 @@ pub struct ScenarioRoomInputV1 {
     pub initial_conditions: Vec<RoomInitialConditionV1>,
     pub governance_ref: EntityId,
     pub privacy_export_ref: EntityId,
+    /// Left out of the descriptor unless the room asks for no backup.
+    pub resident_key_backup: Option<RoomKeyBackupV1>,
 }
 
 /// The runtime-generated correlation identity of one room: sixteen bytes
@@ -392,10 +430,14 @@ impl ScenarioRoomDescriptorV1 {
     }
 
     /// Admit the revision after `self`: same room and correlation ID, the next
-    /// revision number, and a complete new input (no automatic merge).
+    /// revision number, and a complete new input (no automatic merge). The one
+    /// member carried over is `resident_key_backup`: the input may repeat the
+    /// room's value or leave it out.
     ///
     /// # Errors
-    /// The refusals of [`Self::admit_first`], and
+    /// The refusals of [`Self::admit_first`],
+    /// [`ScenarioRoomFieldV1::ResidentKeyBackup`] for an input that names a
+    /// backup choice the room didn't make, and
     /// [`ScenarioRoomLimitV1::Revision`] after revision 2^53 - 1.
     pub fn admit_next(
         &self,
@@ -408,7 +450,29 @@ impl ScenarioRoomDescriptorV1 {
             .ok_or(ScenarioRoomErrorV1::LimitExceeded(
                 ScenarioRoomLimitV1::Revision,
             ))
-            .and_then(|next| Self::admit(self.room_id, next, self.correlation_id, input, catalogue))
+            .and_then(|next| {
+                self.with_own_key_backup(input).and_then(|input| {
+                    Self::admit(self.room_id, next, self.correlation_id, input, catalogue)
+                })
+            })
+    }
+
+    /// `input` with this room's own key backup choice, which is fixed when the
+    /// room is created.
+    fn with_own_key_backup(
+        &self,
+        mut input: ScenarioRoomInputV1,
+    ) -> Result<ScenarioRoomInputV1, ScenarioRoomErrorV1> {
+        let own = self.input.resident_key_backup;
+        match input.resident_key_backup {
+            Some(asked) if own != Some(asked) => Err(ScenarioRoomErrorV1::InvalidField(
+                ScenarioRoomFieldV1::ResidentKeyBackup,
+            )),
+            _ => {
+                input.resident_key_backup = own;
+                Ok(input)
+            }
+        }
     }
 
     fn admit(
@@ -501,7 +565,7 @@ impl ScenarioRoomDescriptorV1 {
     /// with its RFC 8785 value.
     fn members(&self) -> Vec<(&'static str, String)> {
         let input = &self.input;
-        vec![
+        let mut members = vec![
             ("room_id", string(&self.room_id.to_string())),
             ("revision", self.revision.to_string()),
             ("schema_version", input.schema_version.to_string()),
@@ -553,7 +617,13 @@ impl ScenarioRoomDescriptorV1 {
                 string(&hex(self.plugin_composition_hash.as_bytes())),
             ),
             ("rule_set_hash", string(&hex(self.rule_set_hash.as_bytes()))),
-        ]
+        ];
+        members.extend(
+            input
+                .resident_key_backup
+                .map(|backup| ("resident_key_backup", string(backup.as_str()))),
+        );
+        members
     }
 
     /// The room this revision belongs to.
@@ -936,6 +1006,8 @@ struct WireDescriptor {
     initial_conditions: Vec<WireCondition>,
     governance_ref: String,
     privacy_export_ref: String,
+    #[serde(default)]
+    resident_key_backup: Option<String>,
     correlation_id: String,
     plugin_composition_hash: String,
     rule_set_hash: String,
@@ -1007,7 +1079,9 @@ impl WireDescriptor {
                     .map(Hash::from_bytes)
                     .zip(hex_bytes::<32>(&self.descriptor_hash).map(Hash::from_bytes)),
             );
-        identity.zip(participants.zip(initial_conditions)).map(
+        let key_backup = RoomKeyBackupV1::from_member(self.resident_key_backup.as_deref()).ok();
+        let lists = participants.zip(initial_conditions).zip(key_backup);
+        identity.zip(lists).map(
             |(
                 (
                     (
@@ -1016,7 +1090,7 @@ impl WireDescriptor {
                     ),
                     stored_hashes,
                 ),
-                (participants, initial_conditions),
+                ((participants, initial_conditions), resident_key_backup),
             )| WireParts {
                 room_id,
                 revision,
@@ -1050,6 +1124,7 @@ impl WireDescriptor {
                     initial_conditions,
                     governance_ref: refs.0,
                     privacy_export_ref: refs.1,
+                    resident_key_backup,
                 },
             },
         )
