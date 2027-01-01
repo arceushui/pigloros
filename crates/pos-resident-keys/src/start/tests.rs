@@ -550,7 +550,7 @@ fn the_inference_service_logs_only_ended_retentions() -> TestResult {
 }
 
 /// The facts of a key file in another process, as that process tells them.
-fn told(file: ResidentChannelFileV1) -> ResidentFileFactsV1 {
+fn from_channel(file: ResidentChannelFileV1) -> ResidentFileFactsV1 {
     let held: BTreeSet<u64> = file.held_numbers.into_iter().collect();
     let keys = file.keys.into_iter().map(|key| ResidentKeyFactV1 {
         key_id: key.key_id,
@@ -594,7 +594,7 @@ fn a_start_is_planned_from_what_another_process_tells_of_its_file() -> TestResul
         handed_out,
         kept_out_of_copy: false,
     };
-    let file = told(ResidentChannelFileV1 {
+    let file = from_channel(ResidentChannelFileV1 {
         file_id: FILE,
         number: 5,
         dropped_through: 0,
