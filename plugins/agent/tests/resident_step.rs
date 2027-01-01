@@ -226,7 +226,7 @@ fn the_same_thing_heard_again_is_remembered_harder() {
         salience: 110,
         tick: 20,
     };
-    assert_eq!(second.fields().memory, [entry.clone()]);
+    assert_eq!(second.fields().memory, std::slice::from_ref(&entry));
     assert_eq!(
         prompt_memory(&second),
         [MemoryEntryV1 {
