@@ -271,7 +271,9 @@ fn answer(
             .begin_file_start(&file_plan(plan), now)
             .map_or(Answer::Stale, |left| Answer::Begun { left: left.entries }),
         Request::Finish => {
-            holder.finish_start().ok()?;
+            if holder.finish_start().is_err() {
+                return None;
+            }
             Answer::Finished {
                 note: holder.store_note().file,
             }
