@@ -223,15 +223,14 @@ impl Lab {
         self.admit_after(key, request, release, |_| {})
     }
 
-    /// [`Self::admit_as`] with `built` run between the export's build and the
-    /// admission.
-    fn admit_after(
+    /// What the admitting command of `request` under `release` and `key` runs
+    /// with.
+    fn admission(
         &mut self,
         key: &[u8],
         request: ReplayRequestV1,
         release: ExportReplayReleaseV1,
-        built: impl FnOnce(&mut ErasureExecutionHostV1),
-    ) -> Result<Ulid, ReplayErrorV1> {
+    ) -> AdmitReplayV1 {
         let query = ReplayExportQueryV1 {
             export_id: EventId::from_ulid(request.export_id),
             principal_id: PRINCIPAL,
@@ -248,7 +247,7 @@ impl Lab {
         let profile_digest = installed_profile_digest(&release, "replay-v1")
             .ok_or("no profile digest")
             .must();
-        let admit = AdmitReplayV1 {
+        AdmitReplayV1 {
             query,
             commit,
             release,
@@ -260,7 +259,20 @@ impl Lab {
                 actor_root_events: 64,
                 requests_events: 64,
             },
-        };
+        }
+    }
+
+    /// [`Self::admit_as`] with `built` run between the export's build and the
+    /// admission.
+    fn admit_after(
+        &mut self,
+        key: &[u8],
+        request: ReplayRequestV1,
+        release: ExportReplayReleaseV1,
+        built: impl FnOnce(&mut ErasureExecutionHostV1),
+    ) -> Result<Ulid, ReplayErrorV1> {
+        let admit = self.admission(key, request, release);
+        let query = admit.query;
         let ledger = CommitStateV1 {
             quota: &self.quota,
             timelines: &self.timelines,
@@ -1596,4 +1608,102 @@ fn a_freeze_after_the_build_admits_no_claim() {
         host.freeze_timeline_for_test(timeline);
     });
     assert!(refused.is_err());
+}
+
+/// A claim appended under the key since the retry lookup answers the pin step
+/// of the same request, and refuses that of another request.
+#[tokio::test]
+async fn the_pin_step_answers_a_key_claimed_since_the_lookup() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let timeline = owned_root(&mut lab.host, lab.actor, 1);
+    let request = lab.exported(timeline);
+    let release = lab.release.release.clone();
+    let id = lab.admit(request.clone(), release.clone()).must();
+    let other = ReplayRequestV1 {
+        minimum_replay_claim: RequestedClaimV1::ExactAuthoritativeWithRedactedViews,
+        ..request.clone()
+    };
+    let same = lab.admission(b"r-1", request, release.clone());
+    let conflicting = lab.admission(b"r-1", other, release);
+    let actor = lab.actor;
+    let gateway = Gateway::unprotected_for_harness(lab.host).must();
+    let abandoned = AtomicBool::new(false);
+    let mut answers = Vec::new();
+    for admit in [same, conflicting] {
+        let built = gateway
+            .build_replay(
+                gateway
+                    .authorize_operation(GatewayOperationV1::CREATE_REPLAY, Some(actor), None, None)
+                    .await
+                    .must(),
+                actor,
+                (admit, EventId::new()),
+                &abandoned,
+            )
+            .await
+            .map(|(_, admitted)| admitted);
+        answers.push(match built {
+            Ok(AdmittedV1::Retried(committed)) => Ok(committed.claim_event_id),
+            Ok(_) => Err("built anew".to_owned()),
+            Err(refusal) => Err(format!("{refusal:?}")),
+        });
+    }
+    drop(gateway);
+    assert_eq!(
+        answers,
+        [
+            Ok(id),
+            Err("Counterfactual(IdempotencyConflict)".to_owned())
+        ]
+    );
+}
+
+/// The result of the final command of an attempt on a `SQLite` store, when
+/// `statement` changed the store after the checks, while no host was open.
+fn finished_after(statement: &str) -> String {
+    let directory = tempfile::tempdir().must();
+    let path = store_path(&directory).must();
+    let mut lab = Lab::new(StoreConfig::Sqlite { path: path.clone() });
+    let id = lab.admitted();
+    let run = lab.run_of(id);
+    let pending = match checked_attempt(&mut lab.host, &run) {
+        ReplayPendingV1::Open(open, _) => {
+            ReplayPendingV1::Open(open, ReplayHistoryStateV1::Unreadable)
+        }
+        refused @ ReplayPendingV1::Refused(..) => refused,
+    };
+    drop(lab.host);
+    let changed = rusqlite::Connection::open(&path)
+        .and_then(|connection| connection.execute(statement, []))
+        .must();
+    assert!(changed >= 1, "{statement}");
+    lab.host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    attach_offline_writer_v1(lab.host.gateway_mode_binding()).must();
+    lab.host.assign_test_person_key(lab.actor).must();
+    recorded(&finish_replay_run(&mut lab.host, &run, pending))
+}
+
+/// The final command reads the seal and the signing keys again: a seal that no
+/// longer decodes is recorded, and a key registry that cannot be read repeats
+/// the attempt.
+#[test]
+fn the_final_command_answers_a_seal_or_registry_it_cannot_read() {
+    // The last byte of the sealed row changes, so the row still names its key
+    // and no longer opens.
+    for (statement, expected) in [
+        (
+            "UPDATE gateway_export_seals SET content = CAST(
+                 substr(content, 1, length(content) - 1)
+                 || CASE substr(content, -1) WHEN x'00' THEN x'01' ELSE x'00' END
+             AS BLOB)",
+            "internal-safe-failure",
+        ),
+        ("UPDATE key_registry SET state_cbor = x'00'", "Retry"),
+    ] {
+        assert_eq!(finished_after(statement), expected, "{statement}");
+    }
 }

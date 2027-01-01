@@ -1208,3 +1208,63 @@ async fn a_replay_of_an_erased_export_is_marked_and_read_as_deleted() {
     finish(&scene.served).await;
     drop(scene);
 }
+
+/// A pause that ends the task it is met on.
+fn end_the_task() {
+    std::panic::resume_unwind(Box::new("the pause ends the task"))
+}
+
+/// A `createReplay` whose task ends without an answer is the internal failure.
+#[tokio::test]
+async fn a_create_replay_task_that_ends_without_an_answer_is_internal() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    pause_between(&mut scene, Arc::new(end_the_task));
+    let ended = replay(&scene.served.app, "r-1", &body).await;
+    assert_eq!(
+        answer(&ended),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("internal-safe-failure")
+        )
+    );
+    finish(&scene.served).await;
+    drop(scene);
+}
+
+/// A trust state that stops being readable during an attempt repeats it, and
+/// the repeats end as temporarily unavailable.
+#[tokio::test]
+async fn a_trust_state_lost_during_an_attempt_ends_the_replay_as_unavailable() {
+    let directory = tempfile::tempdir().must();
+    let deployment = Deployment::provisioned(LOCAL).must();
+    let mut scene = installed(scene(&directory).await, &deployment);
+    note(&scene, actor().must()).await;
+    let export = exported(&scene.served.app, "e-1").await;
+    let body = replay_of(&export, &scene.timeline);
+    let id = export_id_of(&replay(&scene.served.app, "r-1", &body).await);
+    // The pauses of the first attempt are before its build step and its fold
+    // step.
+    let trust = deployment.path();
+    let pauses = AtomicUsize::new(0);
+    pause_between(
+        &mut scene,
+        Arc::new(move || {
+            if pauses.fetch_add(1, Ordering::SeqCst) == 1 {
+                rusqlite::Connection::open(&trust)
+                    .and_then(|connection| {
+                        connection.execute("DELETE FROM deployment_trust_audit", [])
+                    })
+                    .must();
+            }
+        }),
+    );
+    let marked = handle(&scene.served.gateway, &id).await;
+    assert_eq!(marked, ClaimOutcomeV1::Marked);
+    assert_eq!(stored_failure(&scene).await, "temporarily-unavailable");
+    finish(&scene.served).await;
+    drop(scene);
+}

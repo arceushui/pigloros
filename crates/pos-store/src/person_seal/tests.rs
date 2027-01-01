@@ -940,6 +940,36 @@ fn reads_the_timeline_key<S: SealingStoreV1>(
     Ok(())
 }
 
+/// A gate that holds no verified inventory reads no key, not even with its own
+/// permit.
+fn reads_no_key_without_an_inventory<S: SealingStoreV1>(
+    store: &mut S,
+    read: impl Fn(&S, &HostTimelineReadPermitV1, TimelineId) -> Result<Option<PersonKeyAtV1>, CoreError>,
+) -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let permit = gate.host_timeline_read_permit();
+    assert!(matches!(
+        read(store, &permit, TimelineId::new()),
+        Err(CoreError::ErasureContainmentUnavailable)
+    ));
+    Ok(())
+}
+
+#[test]
+fn the_memory_store_reads_no_key_without_an_inventory() -> TestResult {
+    reads_no_key_without_an_inventory(&mut MemoryStore::new(), MemoryStore::timeline_person_key)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_store_reads_no_key_without_an_inventory() -> TestResult {
+    reads_no_key_without_an_inventory(
+        &mut SqliteStore::open_in_memory()?,
+        SqliteStore::timeline_person_key,
+    )
+}
+
 #[test]
 fn the_memory_store_reads_the_timeline_key() -> TestResult {
     reads_the_timeline_key(&mut MemoryStore::new(), MemoryStore::timeline_person_key)

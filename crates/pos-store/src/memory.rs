@@ -11359,6 +11359,26 @@ mod tests {
         BOUNDED_EVENTS_EXAMINED.with(|count| assert_eq!(count.get(), 1));
     }
 
+    /// A stopping read counts no Event of an owned Timeline whose key epoch is
+    /// missing.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_refuses_an_owned_timeline_without_a_key_epoch() {
+        let mut store = new_store();
+        let meta = TimelineMeta::root_owned("owned", EntityId::new());
+        let timeline = store.create_timeline_with_meta(meta).test_ok().id();
+        let draft = make_draft(EntityId::new(), b"0123456789");
+        store.append(timeline, &[draft]).test_ok();
+        store.key_epochs.remove(&timeline);
+        let bounds = EventReadBounds::new(64, 64, 1, 8).with_stop_after_bytes(0, 0);
+
+        let refused = store.read_bounded(timeline, SeqRange::all(), bounds);
+        assert!(matches!(
+            refused,
+            Err(CoreError::Storage(text)) if text == "an owned Timeline has no key epoch"
+        ));
+    }
+
     /// Three Events on a root and two on its Fork, each of 20 payload and
     /// type bytes, which a stopping read counts as 84.
     #[test]

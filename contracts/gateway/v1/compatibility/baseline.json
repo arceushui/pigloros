@@ -7651,6 +7651,10 @@
           },
           "descriptor_hash": {
             "$ref": "urn:pigloros:gateway:v1:schema:digest"
+          },
+          "resident_key_backup": {
+            "const": "none",
+            "description": "Present only for a room that asked for no backup of its resident keys, and then in every revision."
           }
         }
       },
@@ -7806,6 +7810,10 @@
           },
           "privacy_export_ref": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "resident_key_backup": {
+            "const": "none",
+            "description": "`none` asks for no backup of the room's resident keys, and the room's record shows it. The Gateway assigns no room keys yet. Left out when the room is created, the room asks for nothing. The choice is fixed then: a derived revision may repeat it, or leave it out and keep the room's own value, and one that names `none` for a room that did not set it is `400 invalid-request`."
           }
         }
       },

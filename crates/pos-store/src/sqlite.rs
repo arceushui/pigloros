@@ -22151,6 +22151,48 @@ mod tests {
         BOUNDED_EVENT_ROWS.with(|count| assert_eq!(count.get(), 1));
     }
 
+    /// A stopping read whose least sizes cannot be read is a storage error:
+    /// for a missing table, a row without a type and one without a payload.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_stopping_read_refuses_sizes_it_cannot_read() {
+        let timeline = TimelineId::new();
+        let bounds = EventReadBounds::new(64, 64, 1, 8).with_stop_after_bytes(0, 0);
+        for (rows, expected) in [
+            ("", "no such table: events"),
+            (
+                "'x', NULL",
+                "Invalid column type Null at index: 1, name: length(CAST(event_type AS BLOB))",
+            ),
+            (
+                "NULL, 'x'",
+                "Invalid column type Null at index: 0, name: length(CAST(payload AS BLOB))",
+            ),
+        ] {
+            let conn = Connection::open_in_memory().test_ok();
+            if !rows.is_empty() {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE events (timeline_id, seq, payload, event_type, key_person);
+                     INSERT INTO events VALUES ('{timeline}', 1, {rows}, NULL);"
+                ))
+                .test_ok();
+            }
+            let page = BoundedSegmentPage {
+                id: timeline,
+                raw_from: Seq::from_u64(1),
+                raw_to: Seq::from_u64(1),
+                take: 1,
+                logical_offset: 0,
+                bounds,
+            };
+            let refused = SqliteStore::pages_before_stop(&conn, vec![page], bounds);
+            assert!(
+                matches!(&refused, Err(CoreError::Storage(text)) if text.starts_with(expected)),
+                "{expected}"
+            );
+        }
+    }
+
     /// Three Events on a root and two on its Fork, each of 20 payload and
     /// type bytes, which a stopping read counts as 84. No row past the stop
     /// is materialised.

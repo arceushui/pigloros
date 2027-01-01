@@ -335,6 +335,76 @@ fn two_builds_of_one_request_append_one_claim() {
     assert_eq!(exports_events(&mut stage.host).must().len(), 1);
 }
 
+/// The claim is looked up again at the final step, so a build whose key was
+/// claimed for another request meanwhile is refused.
+#[test]
+fn a_key_claimed_for_another_request_during_a_build_refuses_it() {
+    let mut stage = stage(false, 1);
+    let first = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let second = fresh_export_commit(stage.actor, "k-1", BOTH);
+    let admitted = pinned(&mut stage.host, &first, &served());
+    let refused = pinned(&mut stage.host, &second, &served());
+    export_ok(finish(&mut stage.host, &first, &served(), admitted)).must();
+    let answer = finish(&mut stage.host, &second, &served(), refused);
+    assert_eq!(refusal_text(answer), "IdempotencyConflict");
+    assert_eq!(exports_events(&mut stage.host).must().len(), 1);
+}
+
+/// The redaction generation is read again at the final step, so a page whose
+/// cursor went stale during its build is refused.
+#[test]
+fn a_cursor_that_goes_stale_during_a_page_build_is_refused() {
+    let mut stage = stage(false, 1);
+    let commit = fresh_export_commit(stage.actor, "k-1", EVENTS);
+    let admitted = export_ok(admit_export(&mut stage.host, &commit, &served())).must();
+    let first = read_export_page(&mut stage.host, stage.actor, admitted.export_id, None);
+    let read = ExportPageReadV1 {
+        export_id: admitted.export_id,
+        principal_id: PRINCIPAL,
+        actor: stage.actor,
+        cursor: Some(SubjectExportCursorV1 {
+            generation: export_ok(first).must().generation,
+            next_index: 0,
+        }),
+    };
+    let limits = ExportLimitsV1::SERVED;
+    let pin = pin_export_page(&mut stage.host, &read, &limits, Instant::now());
+    let (stored, mut build) = export_ok(pin).must();
+    while !export_ok(build.step(&mut stage.host)).must() {}
+    stage.host.raise_redaction_generation_for_test().must();
+    let page = finish_export_page(&mut stage.host, &read, &stored, build);
+    assert_eq!(refusal_text(page), "StaleCursor");
+}
+
+/// A commit epoch that no lookup can decode refuses the step that reads the
+/// Events it covers.
+#[test]
+fn an_undecodable_commit_epoch_refuses_the_step_that_reads_it() {
+    let StageV1 {
+        host,
+        actor,
+        directory,
+        ..
+    } = stage(true, 1);
+    drop(host);
+    let directory = directory.ok_or("a SQLite stage").must();
+    let changed = rusqlite::Connection::open(directory.path().join("signed.db"))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+            connection.execute(
+                "UPDATE gateway_mode_commit_epochs SET binding_epoch = 0",
+                [],
+            )
+        })
+        .must();
+    assert!(changed >= 1);
+    let mut host = reopened_export_host(&directory);
+    host.assign_test_person_key(actor).must();
+    let commit = fresh_export_commit(actor, "k-1", EVENTS);
+    let mut new = pinned(&mut host, &commit, &served());
+    assert_eq!(refusal_text(new.build.step(&mut host)), CHANGED);
+}
+
 /// The ceiling is checked again at the final step.
 #[test]
 fn a_claim_past_the_ceiling_at_the_final_step_appends_nothing() {
@@ -1850,6 +1920,28 @@ mod linux {
             let again = admit_export(&mut host, &second, &served());
             assert_eq!(again.is_err(), refuses_new, "{statement}");
         }
+    }
+
+    /// A refused fold step whose pinned rows can no longer be read is
+    /// answered with the refusal of that read.
+    #[test]
+    fn a_refused_fold_step_over_unreadable_rows_is_not_skipped() {
+        let mut stage = stage(true, 1);
+        let fork = fork_at(&mut stage, 1);
+        let (_new, mut fold) = planned(&mut stage, &sealing());
+        let mut timeline = loop {
+            let next = export_ok(fold.next_timeline()).must();
+            let timeline = next.ok_or("the Fork is folded").must();
+            if timeline.timeline() == fork {
+                break timeline;
+            }
+        };
+        let directory = stage.directory.as_ref().ok_or("a SQLite stage").must();
+        rusqlite::Connection::open(directory.path().join("signed.db"))
+            .and_then(|connection| connection.execute("CREATE TABLE elsewhere (x)", []))
+            .must();
+        let step = export_fold_step(&mut stage.host, &mut timeline, &fold.context());
+        assert_eq!(refusal_text(step.map(drop)), CHANGED);
     }
 
     /// A Timeline of one Event, its Fork at the head and the pinned export of

@@ -222,3 +222,78 @@ impl TimelineFoldV1 {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::time::Duration;
+
+    use pos_core::{EntityId, Event};
+
+    use super::super::{
+        replay::world_reducers,
+        tests::{append_export_event, export_host, export_ok, MustV1},
+    };
+    use super::*;
+
+    /// The first step of the fold of an owned root whose own Events are two of
+    /// its Events as `arranged` answers them.
+    fn first_step(
+        arranged: impl FnOnce(&mut Vec<Event>),
+        mut may_continue: impl FnMut() -> bool,
+    ) -> Result<bool, TimelineFoldErrorV1> {
+        let mut host = export_host();
+        let actor = EntityId::new();
+        let root = host
+            .command_sender()
+            .must()
+            .create_owned_timeline("t", actor)
+            .must();
+        let mut events: Vec<Event> = [0_u8, 1]
+            .map(|byte| append_export_event(&mut host, root.meta.id, actor, "note", vec![byte]))
+            .into();
+        arranged(&mut events);
+        let reducers = export_ok(world_reducers()).must();
+        let fold = TimelineFoldV1::new(vec![root.meta], OpenedEventsV1::new(events), reducers);
+        let mut budget = ExportReadBudgetV1 {
+            deadline: Instant::now() + Duration::from_mins(1),
+            remaining_read_bytes: 0,
+        };
+        let mut fold = export_ok(fold).must();
+        fold.step(&mut host, &mut budget, &mut may_continue)
+    }
+
+    #[test]
+    fn a_step_folds_a_root_without_reading() {
+        let stepped = first_step(|_| {}, || true);
+        assert!(matches!(stepped, Ok(true)), "{stepped:?}");
+    }
+
+    #[test]
+    fn a_step_answers_a_history_out_of_timeline_order() {
+        let stepped = first_step(|events| events.swap(0, 1), || true);
+        assert!(
+            matches!(
+                stepped,
+                Err(TimelineFoldErrorV1::Fold(
+                    ExportTimelineResultErrorV1::NonCanonicalOrder
+                ))
+            ),
+            "{stepped:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_answers_a_stop_of_the_host() {
+        let stepped = first_step(|_| {}, || false);
+        assert!(
+            matches!(
+                stepped,
+                Err(TimelineFoldErrorV1::Fold(
+                    ExportTimelineResultErrorV1::Stopped
+                ))
+            ),
+            "{stepped:?}"
+        );
+    }
+}
